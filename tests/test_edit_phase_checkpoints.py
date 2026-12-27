@@ -443,6 +443,62 @@ def test_edit_resume_nested_run_dir_inside_local_model_and_seed_study_guard(
     assert cli.main(flags) == 0
 
 
+def test_edit_resume_guards_stability_record_content_and_prompt_multiplicity(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Codex R4 [P1] & [P2]: in-place stability record edit and duplicate prompt count changes refuse resume."""
+    import json
+    import shutil
+
+    data_copy = tmp_path / "data"
+    shutil.copytree(mini_data, data_copy)
+    run_dir = tmp_path / "run-stab-mult"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, data_copy, rank=2)
+
+    stab_path = tmp_path / "stability.json"
+    stab_payload = {"model": str(tiny_model_and_tokenizer), "decision": {"decided_k": 2, "splits_used": 3, "threshold": 0.85}}
+    stab_path.write_text(json.dumps(stab_payload), encoding="utf-8")
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _stop_after_p1(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "1":
+            raise RuntimeError("stop after 1")
+        return res
+
+    flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(data_copy), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "1",
+        "--stability-record", str(stab_path), "--stable-core",
+        "--base-reading", "precomputed", "--target-miss", "save",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(RuntimeError, match="stop after 1"):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    # 1. Updating decided_k in-place at the same stability_record path must refuse resume with exit 2.
+    stab_path.write_text(
+        json.dumps({"model": str(tiny_model_and_tokenizer), "decision": {"decided_k": 1, "splits_used": 3, "threshold": 0.85}}),
+        encoding="utf-8",
+    )
+    assert cli.main(flags) == 2
+    stab_path.write_text(json.dumps(stab_payload), encoding="utf-8")
+
+    # 2. Duplicating an existing benign prompt changes multiplicity without changing the unique set; must refuse resume.
+    benign_file = next((data_copy / "benign").glob("*.jsonl"))
+    orig_benign = benign_file.read_text(encoding="utf-8")
+    first_line = orig_benign.splitlines()[0]
+    benign_file.write_text(orig_benign.rstrip("\n") + "\n" + first_line + "\n", encoding="utf-8")
+    assert cli.main(flags) == 2
+    benign_file.write_text(orig_benign, encoding="utf-8")
+
+    # Restoring both allows resume to succeed cleanly.
+    assert cli.main(flags) == 0
+
+
 def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and_tokenizer, mini_data, tmp_path):
     """Verify --save-checkpoint-weights none|latest|all and on-demand `ablator export --from-checkpoint <phase>`."""
     common_edit = [

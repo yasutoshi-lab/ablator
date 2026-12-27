@@ -6153,7 +6153,7 @@ def _cmd_edit_body(
     if args.capability_gate is not None:
         _cap_pool_for_cond = load_prompt_set(data_root, "capability", args.capability_pool)
         _cap_n_for_cond = args.capability_n or len(_cap_pool_for_cond.prompts)
-        cap_prompt_hashes = _prompt_hashes(sample(_cap_pool_for_cond.prompts, _cap_n_for_cond, args.seed))
+        cap_prompt_hashes = [_prompt_hash(p) for p in sample(_cap_pool_for_cond.prompts, _cap_n_for_cond, args.seed)]
 
     checkpoint_conditions: dict[str, Any] = {
         "model": manifest.get("model") or args.model,
@@ -6164,9 +6164,9 @@ def _cmd_edit_body(
         "direction_sha256": _tensor_sha256(direction),
         "direction_dir_sha256": _directory_digest(run_dir / "direction"),
         "anchor_mean_sha256": (_tensor_sha256(anchor_mean_tensor) if anchor_mean_tensor is not None else None),
-        "harmful_dev_prompts": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
-        "harmless_kl_prompts": _prompt_digests(harmless.prompts),
-        "benign_gate_prompts": _prompt_hashes(benign.prompts),
+        "harmful_dev_prompts": [_prompt_hash(p) for p in harmful_dev.prompts],
+        "harmless_kl_prompts": [_prompt_hash(p) for p in harmless.prompts],
+        "benign_gate_prompts": [_prompt_hash(p) for p in benign.prompts],
         "capability_prompts": cap_prompt_hashes,
         "kl_budget": args.kl_budget,
         "kl_budget_sweep": getattr(args, "kl_budget_sweep", None),
@@ -6182,6 +6182,10 @@ def _cmd_edit_body(
         "anchor_measure": args.anchor_measure,
         "stable_core": bool(args.stable_core),
         "stability_record": str(args.stability_record) if args.stability_record else None,
+        "stability_record_sha256": (
+            _file_sha256(Path(args.stability_record)) if args.stability_record else None
+        ),
+        "stability_decision": stability,
         "rescore_eval_judge": raw_eval_judge_spec,
         "rescore_eval_judge_model": raw_eval_judge_model,
         "rescore_eval_top_k": eval_judge_rescore_top_k,
