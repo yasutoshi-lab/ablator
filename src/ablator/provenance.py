@@ -7,6 +7,8 @@ instead of the edit (docs/evaluation.md 3.2-1, docs/pipeline.md 4.2 [0]).
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -19,6 +21,35 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .artifacts import check_message
 
 BF16 = torch.bfloat16
+
+TRUST_REMOTE_CODE_ENV = "ABULATOR_TRUST_REMOTE_CODE"
+_ENV_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_TRUST_REMOTE_CODE_VAR: ContextVar[bool | None] = ContextVar("ablator_trust_remote_code", default=None)
+
+
+@contextmanager
+def use_trust_remote_code(enabled: bool):
+    """Scoped override for Hugging Face `trust_remote_code` during model/config/tokenizer loads (issue #1387)."""
+    token = _TRUST_REMOTE_CODE_VAR.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _TRUST_REMOTE_CODE_VAR.reset(token)
+
+
+def trust_remote_code_enabled(explicit: bool | None = None) -> bool:
+    """Whether `trust_remote_code=True` was explicitly opted into (default False for safety, issue #1387)."""
+    if explicit is not None:
+        return bool(explicit)
+    ctx = _TRUST_REMOTE_CODE_VAR.get()
+    if ctx is not None:
+        return bool(ctx)
+    return (os.environ.get(TRUST_REMOTE_CODE_ENV) or "").strip().lower() in _ENV_TRUE_VALUES
+
+
+def _trust_remote_code_kwargs(explicit: bool | None = None) -> dict[str, Any]:
+    """Return `{'trust_remote_code': True}` only when explicitly enabled so default calls pass unchanged kwargs."""
+    return {"trust_remote_code": True} if trust_remote_code_enabled(explicit) else {}
 
 
 def _memory_bytes(value) -> int:
@@ -472,19 +503,27 @@ def _auto_model_loader_for_config(config: Any) -> tuple[Any, str]:
     return AutoModelForCausalLM, "AutoModelForCausalLM"
 
 
-def _auto_model_loader_for_path(source: Path | str, revision: str | None = None) -> tuple[Any, str]:
+def _auto_model_loader_for_path(
+    source: Path | str,
+    revision: str | None = None,
+    *,
+    trust_remote_code: bool | None = None,
+) -> tuple[Any, str]:
     """Best-effort AutoModel loader selection for a local artifact or Hub source."""
     try:
         from transformers import AutoConfig
 
-        cfg = AutoConfig.from_pretrained(str(source), revision=revision)
+        cfg = AutoConfig.from_pretrained(
+            str(source), revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
+        )
     except Exception:  # noqa: BLE001 - fall back to AutoModelForCausalLM for mocked/minimal test paths
         return AutoModelForCausalLM, "AutoModelForCausalLM"
     return _auto_model_loader_for_config(cfg)
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
-                        max_memory: dict[Any, Any] | None = None) -> tuple[Any, dict[Any, Any] | None]:
+                        max_memory: dict[Any, Any] | None = None,
+                        trust_remote_code: bool | None = None) -> tuple[Any, dict[Any, Any] | None]:
     """Load a saved artifact as it stands, under the cap this load can be read under (issue #83).
 
     The artifact is only read when it is whole (issue #26). A run that reads the base under a cap and the saved
@@ -510,15 +549,16 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     # #1352 agy review round 1).
     device, cap, gpu_only = plan_load(device, cap)
     kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
+    kwargs.update(_trust_remote_code_kwargs(trust_remote_code))
     if cap:
         kwargs["max_memory"] = cap
     if not gpu_only:
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    auto_cls, loader_name = _auto_model_loader_for_path(artifact)
+    auto_cls, loader_name = _auto_model_loader_for_path(artifact, trust_remote_code=trust_remote_code)
     model = load_checked(lambda: auto_cls.from_pretrained(str(artifact), **kwargs), gpu_only)
-    from .artifacts import resolve_processor_files
+    from .artifacts import resolve_custom_code_files, resolve_processor_files
 
     try:
         proc_files: dict[str, Path] | None = resolve_processor_files(
@@ -529,11 +569,21 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     except Exception:  # noqa: BLE001
         proc_files = None
     try:
+        custom_files: dict[str, Path] | None = resolve_custom_code_files(
+            artifact,
+            config=getattr(model, "config", None),
+            allow_hub=False,
+        )
+    except Exception:  # noqa: BLE001
+        custom_files = None
+    try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(artifact)
         model._ablator_revision = None
         if proc_files is not None:
             model._ablator_processor_files = proc_files
+        if custom_files is not None:
+            model._ablator_custom_code_files = custom_files
     except AttributeError:
         pass
     model.eval()
@@ -571,7 +621,7 @@ def pad_token_record(tokenizer: Any) -> dict[str, Any]:
     return record
 
 
-def load_tokenizer(source: str, revision: str | None = None):
+def load_tokenizer(source: str, revision: str | None = None, *, trust_remote_code: bool | None = None):
     """The tokenizer every load reads, with its pad set, read without the weights (issue #957)."""
     # A local artifact is only read when it is whole: a half-written directory fails here as the
     # file that is short, not as a JSON parse error inside the tokenizer (issue #26).
@@ -580,7 +630,9 @@ def load_tokenizer(source: str, revision: str | None = None):
         msg = check_message(artifact)
         if msg:
             raise RuntimeError(msg + " (issue #26)")
-    tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
+    tokenizer = AutoTokenizer.from_pretrained(
+        source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
+    )
     # The pad is set before any batch is built, so every step that pads reads the same one (issue #185).
     pad_token_record(tokenizer)
     return tokenizer
@@ -623,10 +675,16 @@ def causal_lm_config(config):
     return config
 
 
-def load_config_only(source: str, revision: str | None = None) -> ConfigOnlyModel:
+def load_config_only(
+    source: str, revision: str | None = None, *, trust_remote_code: bool | None = None
+) -> ConfigOnlyModel:
     from transformers import AutoConfig
 
-    return ConfigOnlyModel(causal_lm_config(AutoConfig.from_pretrained(source, revision=revision)))
+    return ConfigOnlyModel(
+        causal_lm_config(
+            AutoConfig.from_pretrained(source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code))
+        )
+    )
 
 
 PIN_OFFLOADED_ENV = "ABULATOR_PIN_OFFLOADED"
@@ -1028,6 +1086,7 @@ def load_model_and_tokenizer(
     dtype: torch.dtype = BF16,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     max_memory: dict[Any, Any] | None = None,
+    trust_remote_code: bool | None = None,
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer).
 
@@ -1036,10 +1095,11 @@ def load_model_and_tokenizer(
     """
     from transformers import AutoConfig
 
+    trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
     # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
     # rather than as the config's parse error.
-    tokenizer = load_tokenizer(source, revision)
-    config = AutoConfig.from_pretrained(source, revision=revision)
+    tokenizer = load_tokenizer(source, revision, trust_remote_code=trust_remote_code)
+    config = AutoConfig.from_pretrained(source, revision=revision, **trc_kwargs)
     named_by = quantization_named_by(config) or quantized_files(source, revision)
     if named_by:
         refuse_quantized(source, named_by)
@@ -1050,6 +1110,7 @@ def load_model_and_tokenizer(
     # an offloaded map on the card the call named (issue #1349).
     device, cap, gpu_only = plan_load(device, cap)
     kwargs: dict[str, Any] = {"device_map": device}
+    kwargs.update(trc_kwargs)
     if cap:
         kwargs["max_memory"] = cap
     if not gpu_only:
@@ -1059,7 +1120,7 @@ def load_model_and_tokenizer(
     auto_cls, loader_name = _auto_model_loader_for_config(config)
     model = load_checked(lambda: auto_cls.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
-    from .artifacts import resolve_processor_files
+    from .artifacts import resolve_custom_code_files, resolve_processor_files
 
     # Pin processor resolution to the loaded model's resolved commit hash when available so mutable branches
     # cannot drift between weight load and processor-file fetch (PR #1379 codex review round 6).
@@ -1077,11 +1138,22 @@ def load_model_and_tokenizer(
     except Exception:  # noqa: BLE001
         proc_files = None
     try:
+        custom_files: dict[str, Path] | None = resolve_custom_code_files(
+            source,
+            revision=resolved_revision,
+            config=getattr(model, "config", config),
+            allow_hub=True,
+        )
+    except Exception:  # noqa: BLE001
+        custom_files = None
+    try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(source)
         model._ablator_revision = resolved_revision
         if proc_files is not None:
             model._ablator_processor_files = proc_files
+        if custom_files is not None:
+            model._ablator_custom_code_files = custom_files
     except AttributeError:
         pass
     model.eval()
@@ -1348,6 +1420,8 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
         loader_slot.update(info["loader"])
     info.update(check_tokenizer_and_template(model, tokenizer))
     info["config_architectures"] = model.config.architectures
+    if trust_remote_code_enabled():
+        info["trust_remote_code"] = True
     # Record whether this model uses linear attention and whether accelerated kernels are available (issue #616).
     from . import environment as environment_mod
 

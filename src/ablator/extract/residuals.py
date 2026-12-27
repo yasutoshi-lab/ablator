@@ -116,6 +116,30 @@ def final_norm_module(model):
     return None
 
 
+def _expected_final_norm_calls(model) -> int:
+    """Expected number of times `final_norm` runs in one forward pass (issue #1387).
+
+    Standard decoders run `final_norm` once. Looped Transformers (e.g. Nanbeige4.3-3B with `num_loops=2` and
+    `skip_loop_final_norm=False`) apply `final_norm` at the end of every loop while returning the final loop's
+    `hidden_states`, so `captured[-1]` aligns with `outputs.hidden_states[-1]`.
+    """
+    cfg = getattr(model, "config", None)
+    if cfg is not None and hasattr(cfg, "get_text_config"):
+        try:
+            cfg = cfg.get_text_config()
+        except Exception:  # noqa: BLE001
+            pass
+    if cfg is None or bool(getattr(cfg, "skip_loop_final_norm", False)):
+        return 1
+    loop_weights = getattr(cfg, "loop_loss_weights", None)
+    if isinstance(loop_weights, (list, tuple)) and len(loop_weights) > 0:
+        return len(loop_weights) + 1
+    num_loops = getattr(cfg, "num_loops", None)
+    if isinstance(num_loops, int) and not isinstance(num_loops, bool) and num_loops >= 1:
+        return num_loops
+    return 1
+
+
 @torch.no_grad()
 def collect_hidden_states(
     model,
@@ -168,10 +192,11 @@ def collect_hidden_states(
             else:
                 stacked = torch.stack([s.to(torch.float32).cpu() for s in slices])
             if last_row_before_norm:
-                if len(captured) != 1:
+                expected_calls = _expected_final_norm_calls(model)
+                if len(captured) not in (1, expected_calls):
                     raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "
                                      "cannot be read as the one residual it reads (issue #382)")
-                stacked[-1] = captured[0].to(torch.float32).cpu()
+                stacked[-1] = captured[-1].to(torch.float32).cpu()
             # (L+1, batch, hidden)
             all_states.append(stacked)
             if progress is not None:
