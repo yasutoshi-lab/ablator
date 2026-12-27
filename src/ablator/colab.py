@@ -1,0 +1,1593 @@
+"""Remote end-to-end execution of ``ablator`` on Google Colab GPUs via ``google-colab-cli``.
+
+Design policy:
+- Remote self-contained execution: provisions a Google Colab GPU VM, syncs the repository via ``rsync`` over
+  ``colab ssh --proxy-mode``, runs ``run.sh`` (and optional ``ablator capability`` between ``export`` and
+  ``report``/``publish`` so card evidence matches the exported artifact), uploads large BF16 weights directly to
+  Hugging Face Hub from Colab via ``[7] publish``, pulls back lightweight artifacts (manifest, reports, eval logs,
+  directions) to the local workspace, and always tears down the VM with ``colab stop`` to prevent idle CU burn.
+- Strict GPU selection with NO fallback:
+  - Default GPU profile is ``a100-highmem`` (``colab new --gpu A100 --high-mem``).
+  - ``h100``, ``g4``, ``l4``, and ``t4`` are used ONLY when explicitly requested via ``--gpu <profile>``.
+  - If the requested GPU cannot be allocated (e.g. HTTP 503 capacity shortage, HTTP 412/429) or if post-allocation
+    hardware verification detects a downgrade/mismatch, the session is immediately stopped and the command exits
+    non-zero without falling back to any other GPU or machine shape.
+- Secret hygiene: ``HF_TOKEN`` is never passed on command lines, printed to logs, or written to manifests; it is
+  streamed over SSH stdin to a mode-0600 file on the remote VM and shredded/removed on driver exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REMOTE_WORK_ROOT = "/content"
+REMOTE_REPO_DIR = "/content/ablator"
+REMOTE_ENV_FILE = "/content/.ablator_colab_env"
+REMOTE_DRIVER_SCRIPT = "/content/ablator_colab_driver.sh"
+REMOTE_LOG_FILE = "/content/ablator_job.log"
+REMOTE_RC_FILE = "/content/ablator_job.rc"
+REMOTE_PID_FILE = "/content/ablator_job.pid"
+
+DEFAULT_GPU_PROFILE = "a100-highmem"
+DEFAULT_REMOTE_POLL_SECONDS = 15.0
+DEFAULT_USAGE_POLL_SECONDS = 300.0
+DEFAULT_ASSIGN_RETRIES = 0
+DEFAULT_REQUEST_TIMEOUT = 60.0
+DEFAULT_SSH_CONNECT_TIMEOUT = 30
+
+# Paths excluded when syncing local repo -> remote Colab VM.
+SYNC_UP_EXCLUDES: tuple[str, ...] = (
+    ".git/",
+    ".venv/",
+    "runs/",
+    "reports/",
+    "vendor/",
+    "ablation-research/",
+    "__pycache__/",
+    "*.pyc",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".mypy_cache/",
+)
+
+# Large weight directories excluded by default when pulling remote run_dir -> local run_dir.
+# Weights are uploaded directly to Hugging Face Hub from Colab (`[7] publish`).
+PULL_DOWN_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "artifacts/",
+    "artifacts-gguf/",
+    "edit_checkpoints/",
+)
+
+_USAGE_BALANCE_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units", re.IGNORECASE)
+_USAGE_RATE_RE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr", re.IGNORECASE)
+_USAGE_ACTIVE_RE = re.compile(r"Active assignments:\s*([0-9]+)", re.IGNORECASE)
+_SESSION_LINE_RE = re.compile(
+    r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*Hardware:\s*(?P<hardware>[^|]+?)\s*\|\s*"
+    r"Shape:\s*(?P<shape>[^|]+?)\s*\|\s*Variant:\s*(?P<variant>[^|]+?)(?:\s*\|\s*Status:\s*(?P<status>.+))?$"
+)
+
+
+@dataclass(frozen=True)
+class ColabGpuProfile:
+    """Strictly validated Colab GPU allocation profile (no fallback)."""
+
+    name: str
+    colab_gpu: str
+    high_mem: bool
+    expected_hardware: str
+    expected_shape: str | None
+    expected_gpu_tokens: tuple[str, ...]
+    min_vram_mib: int
+    min_ram_gib: int
+    description: str
+
+
+GPU_PROFILES: dict[str, ColabGpuProfile] = {
+    "a100-highmem": ColabGpuProfile(
+        name="a100-highmem",
+        colab_gpu="A100",
+        high_mem=True,
+        expected_hardware="A100",
+        expected_shape="High-RAM",
+        expected_gpu_tokens=("a100",),
+        # Reject T4 (~15 GiB) and L4 (~23 GiB); verify High-RAM via min_ram_gib & Shape=High-RAM.
+        min_vram_mib=38000,
+        min_ram_gib=120,
+        description="NVIDIA A100 High-RAM (default; no fallback)",
+    ),
+    "h100": ColabGpuProfile(
+        name="h100",
+        colab_gpu="H100",
+        high_mem=False,
+        expected_hardware="H100",
+        expected_shape=None,
+        expected_gpu_tokens=("h100",),
+        min_vram_mib=75000,
+        min_ram_gib=120,
+        description="NVIDIA H100 80GB (explicit opt-in only; no fallback)",
+    ),
+    "g4": ColabGpuProfile(
+        name="g4",
+        colab_gpu="G4",
+        high_mem=False,
+        expected_hardware="G4",
+        expected_shape=None,
+        expected_gpu_tokens=("rtx pro 6000", "rtx 6000", "g4"),
+        min_vram_mib=90000,
+        min_ram_gib=120,
+        description="NVIDIA G4 / RTX PRO 6000 Blackwell 96GB (explicit opt-in only; no fallback)",
+    ),
+    "l4": ColabGpuProfile(
+        name="l4",
+        colab_gpu="L4",
+        high_mem=False,
+        expected_hardware="L4",
+        expected_shape=None,
+        expected_gpu_tokens=("l4",),
+        min_vram_mib=20000,
+        min_ram_gib=40,
+        description="NVIDIA L4 24GB (explicit opt-in only; no fallback)",
+    ),
+    "t4": ColabGpuProfile(
+        name="t4",
+        colab_gpu="T4",
+        high_mem=False,
+        expected_hardware="T4",
+        expected_shape=None,
+        expected_gpu_tokens=("t4",),
+        min_vram_mib=14000,
+        min_ram_gib=10,
+        description="NVIDIA T4 16GB (explicit opt-in for small-model / CLI verification; no fallback)",
+    ),
+}
+
+# Only canonical aliases that cannot silently change the machine shape.
+_GPU_PROFILE_ALIASES: dict[str, str] = {
+    "a100-highmem": "a100-highmem",
+    "a100_highmem": "a100-highmem",
+    "a100-high-mem": "a100-highmem",
+    "a100": "a100-highmem",
+    "h100": "h100",
+    "g4": "g4",
+    "l4": "l4",
+    "t4": "t4",
+}
+
+
+def resolve_gpu_profile(name: str | None) -> ColabGpuProfile:
+    """Resolve ``--gpu`` strictly to one of the supported profiles without fallback."""
+    if name is None or not name.strip():
+        return GPU_PROFILES[DEFAULT_GPU_PROFILE]
+    key = name.strip().lower()
+    canonical = _GPU_PROFILE_ALIASES.get(key)
+    if canonical is None:
+        supported = ", ".join(GPU_PROFILES)
+        raise ValueError(
+            f"unsupported Colab GPU profile {name!r}; allowed profiles are: {supported} "
+            "(default: a100-highmem; no fallback)"
+        )
+    return GPU_PROFILES[canonical]
+
+
+@dataclass(frozen=True)
+class ColabUsage:
+    balance_cu: float | None
+    rate_cu_per_hour: float | None
+    active_assignments: int | None
+    raw_output: str
+
+
+@dataclass(frozen=True)
+class ColabSessionInfo:
+    name: str
+    endpoint: str
+    hardware: str
+    shape: str
+    variant: str
+    status: str | None = None
+
+
+@dataclass(frozen=True)
+class RemoteHardwareInfo:
+    gpu_name: str
+    vram_mib: int
+    driver_version: str
+    ram_bytes: int
+    disk_avail_gib: float
+    python_version: str
+    uv_path: str
+    cuda_available: bool | None = None
+    torch_version: str | None = None
+
+    @property
+    def ram_gib(self) -> float:
+        return self.ram_bytes / (1024**3)
+
+
+def parse_colab_usage(output: str) -> ColabUsage:
+    """Parse ``colab usage`` stdout into structured Compute Unit fields."""
+    bal = _USAGE_BALANCE_RE.search(output)
+    rate = _USAGE_RATE_RE.search(output)
+    active = _USAGE_ACTIVE_RE.search(output)
+    return ColabUsage(
+        balance_cu=float(bal.group(1)) if bal else None,
+        rate_cu_per_hour=float(rate.group(1)) if rate else None,
+        active_assignments=int(active.group(1)) if active else None,
+        raw_output=output.strip(),
+    )
+
+
+def parse_colab_sessions(output: str) -> list[ColabSessionInfo]:
+    """Parse ``colab sessions`` stdout lines."""
+    sessions: list[ColabSessionInfo] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _SESSION_LINE_RE.match(line)
+        if not m:
+            continue
+        sessions.append(
+            ColabSessionInfo(
+                name=m.group("name").strip(),
+                endpoint=m.group("endpoint").strip(),
+                hardware=m.group("hardware").strip(),
+                shape=m.group("shape").strip(),
+                variant=m.group("variant").strip(),
+                status=m.group("status").strip() if m.group("status") else None,
+            )
+        )
+    return sessions
+
+
+def validate_session_metadata(profile: ColabGpuProfile, session_info: ColabSessionInfo | None) -> None:
+    """Verify server-reported assignment metadata matches the requested profile (strict, no fallback)."""
+    if session_info is None:
+        raise RuntimeError(
+            f"requested Colab profile {profile.name!r} was not found in server assignments; refusing to proceed"
+        )
+    if session_info.hardware.upper() != profile.expected_hardware.upper():
+        raise RuntimeError(
+            f"Colab allocated hardware {session_info.hardware!r}, expected {profile.expected_hardware!r} "
+            f"for profile {profile.name!r} (no fallback)"
+        )
+    if profile.expected_shape and session_info.shape.lower() != profile.expected_shape.lower():
+        raise RuntimeError(
+            f"Colab allocated shape {session_info.shape!r}, expected {profile.expected_shape!r} "
+            f"for profile {profile.name!r} (no fallback)"
+        )
+
+
+def validate_remote_hardware(
+    profile: ColabGpuProfile,
+    hw: RemoteHardwareInfo,
+    *,
+    min_vram_mib_override: int | None = None,
+) -> None:
+    """Verify actual remote GPU name, VRAM, and system RAM match the requested profile (strict, no fallback)."""
+    gpu_lower = hw.gpu_name.lower()
+    if not any(tok in gpu_lower for tok in profile.expected_gpu_tokens):
+        raise RuntimeError(
+            f"Colab GPU mismatch: got {hw.gpu_name!r}, expected one of {profile.expected_gpu_tokens} "
+            f"for profile {profile.name!r} (no fallback)"
+        )
+    min_vram = profile.min_vram_mib if min_vram_mib_override is None else int(min_vram_mib_override)
+    if hw.vram_mib < min_vram:
+        raise RuntimeError(
+            f"Colab GPU VRAM too low for profile {profile.name!r}: got {hw.vram_mib} MiB "
+            f"(< {min_vram} MiB required; no fallback)"
+        )
+    if hw.ram_gib < profile.min_ram_gib:
+        raise RuntimeError(
+            f"Colab system RAM too low for profile {profile.name!r}: got {hw.ram_gib:.1f} GiB "
+            f"(< {profile.min_ram_gib} GiB required; no fallback)"
+        )
+
+
+def build_colab_global_args(
+    *,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+) -> list[str]:
+    """Build the leading ``colab [GLOBAL_OPTIONS]`` argv."""
+    cmd = [colab_bin]
+    if auth and auth != "oauth2":
+        cmd.extend(["--auth", auth])
+    if colab_config:
+        cmd.extend(["--config", str(Path(colab_config).expanduser().resolve())])
+    if public_api:
+        cmd.append("--public-api")
+    return cmd
+
+
+def build_new_session_cmd(
+    profile: ColabGpuProfile,
+    session_name: str,
+    *,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+) -> list[str]:
+    """Build ``colab new`` argv for a strict GPU profile."""
+    cmd = build_colab_global_args(
+        colab_bin=colab_bin, auth=auth, colab_config=colab_config, public_api=public_api
+    )
+    cmd.extend(["new", "--gpu", profile.colab_gpu])
+    if profile.high_mem:
+        cmd.append("--high-mem")
+    cmd.extend(["-s", session_name])
+    return cmd
+
+
+def build_proxy_command(
+    session_name: str,
+    *,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+    identity: str | None = None,
+    force: bool = False,
+) -> str:
+    """Build the OpenSSH ``ProxyCommand`` string bridging through ``colab ssh --proxy-mode``."""
+    cmd = build_colab_global_args(
+        colab_bin=colab_bin, auth=auth, colab_config=colab_config, public_api=public_api
+    )
+    cmd.extend(["ssh", "--proxy-mode", "-s", session_name])
+    if identity:
+        cmd.extend(["--identity", str(Path(identity).expanduser())])
+    if force:
+        cmd.append("--force")
+    return shlex.join(cmd)
+
+
+def build_ssh_base_args(
+    session_name: str,
+    *,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+    identity: str | None = None,
+    force: bool = False,
+    connect_timeout: int = DEFAULT_SSH_CONNECT_TIMEOUT,
+) -> list[str]:
+    """Build hardened ``ssh`` argv using ``colab ssh --proxy-mode``."""
+    resolved_colab = shutil.which(colab_bin) or colab_bin
+    proxy = build_proxy_command(
+        session_name,
+        colab_bin=resolved_colab,
+        auth=auth,
+        colab_config=colab_config,
+        public_api=public_api,
+        identity=identity,
+        force=force,
+    )
+    args = [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-T",
+        "-o",
+        f"ProxyCommand={proxy}",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        f"ConnectTimeout={int(connect_timeout)}",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=6",
+    ]
+    if identity:
+        priv = str(Path(identity).expanduser()).removesuffix(".pub")
+        args.extend(["-i", priv])
+    return args
+
+
+def build_rsync_up_cmd(
+    local_repo: Path,
+    session_name: str,
+    *,
+    remote_repo_dir: str = REMOTE_REPO_DIR,
+    excludes: Sequence[str] = SYNC_UP_EXCLUDES,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+    identity: str | None = None,
+) -> list[str]:
+    """Build ``rsync`` command to sync local repository code to the Colab VM."""
+    ssh_cmd = shlex.join(
+        build_ssh_base_args(
+            session_name,
+            colab_bin=colab_bin,
+            auth=auth,
+            colab_config=colab_config,
+            public_api=public_api,
+            identity=identity,
+        )
+    )
+    cmd = ["rsync", "-az", "--delete", "-e", ssh_cmd]
+    for pattern in excludes:
+        cmd.extend(["--exclude", pattern])
+    src = str(local_repo.resolve()).rstrip("/") + "/"
+    dst = f"root@colab-runtime:{remote_repo_dir.rstrip('/')}/"
+    cmd.extend([src, dst])
+    return cmd
+
+
+def build_rsync_pull_cmd(
+    remote_run_dir: str,
+    local_run_dir: Path,
+    session_name: str,
+    *,
+    pull_artifacts: bool = False,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+    identity: str | None = None,
+) -> list[str]:
+    """Build ``rsync`` command to retrieve lightweight run artifacts from the Colab VM."""
+    ssh_cmd = shlex.join(
+        build_ssh_base_args(
+            session_name,
+            colab_bin=colab_bin,
+            auth=auth,
+            colab_config=colab_config,
+            public_api=public_api,
+            identity=identity,
+        )
+    )
+    cmd = ["rsync", "-az", "-e", ssh_cmd]
+    if not pull_artifacts:
+        for pattern in PULL_DOWN_DEFAULT_EXCLUDES:
+            cmd.extend(["--exclude", pattern])
+    src = f"root@colab-runtime:{remote_run_dir.rstrip('/')}/"
+    dst = str(local_run_dir.resolve()).rstrip("/") + "/"
+    cmd.extend([src, dst])
+    return cmd
+
+
+def default_run_rel_dir(model: str, now: datetime | None = None) -> str:
+    """Match ``run.sh`` default run dir naming: ``runs/<model_basename>/<YYYYMMDD-HHMM>-<5-digit>``."""
+    ts = (now or datetime.now()).strftime("%Y%m%d-%H%M")
+    model_name = model.rstrip("/").split("/")[-1]
+    rand5 = f"{secrets.randbelow(100000):05d}"
+    return f"runs/{model_name}/{ts}-{rand5}"
+
+
+def default_session_name(profile: ColabGpuProfile, now: datetime | None = None) -> str:
+    ts = (now or datetime.now()).strftime("%m%d%H%M")
+    suffix = secrets.token_hex(2)
+    return f"ablator-{profile.colab_gpu.lower()}-{ts}-{suffix}"
+
+
+def resolve_ssh_identity(identity: str | None = None) -> Path:
+    """Find a Colab-compatible SSH private key (Ed25519 or ECDSA; RSA is rejected by Colab)."""
+    if identity:
+        p = Path(identity).expanduser()
+        if p.suffix == ".pub":
+            p = p.with_suffix("")
+        if not p.is_file():
+            raise FileNotFoundError(f"SSH identity key not found: {p}")
+        return p
+    ssh_dir = Path.home() / ".ssh"
+    for candidate in ("id_ed25519", "id_ecdsa"):
+        priv = ssh_dir / candidate
+        pub = ssh_dir / f"{candidate}.pub"
+        if priv.is_file() and pub.is_file():
+            return priv
+    raise FileNotFoundError(
+        "No Ed25519/ECDSA SSH key found in ~/.ssh/ (Colab rejects RSA keys). "
+        "Create one with: ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519"
+    )
+
+
+def read_local_hf_token() -> str | None:
+    """Read HF token from environment or standard HF cache file without logging its value."""
+    env_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    token_file = Path.home() / ".cache" / "huggingface" / "token"
+    if token_file.is_file():
+        tok = token_file.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    return None
+
+
+def _split_extra_args(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    return shlex.split(raw)
+
+
+def _strip_range_flags(run_sh_args: Sequence[str]) -> list[str]:
+    """Strip phase-range flags when building the post-capability ``--from report`` command."""
+    out: list[str] = []
+    i = 0
+    while i < len(run_sh_args):
+        tok = run_sh_args[i]
+        if tok in ("--until", "--from", "--only"):
+            i += 2
+            continue
+        if tok.startswith(("--until=", "--from=", "--only=")):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _has_flag(args: Sequence[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(f"{flag}=") for tok in args)
+
+
+def build_remote_driver_script(
+    *,
+    model: str,
+    run_rel_dir: str,
+    run_sh_args: Sequence[str],
+    capability_tasks: str | None = None,
+    capability_limit: int | None = None,
+    capability_purpose: str | None = None,
+    capability_backend: str = "hf",
+    capability_batch_size: str = "auto",
+    capability_args: str | None = None,
+    reasoning_effort: str | None = None,
+    trust_remote_code: bool = True,
+    setup_mode: str = "dev",
+    torch_backend: str = "auto",
+    no_publish: bool = False,
+    publish_repo: str | None = None,
+    publish_public: bool = False,
+    remote_repo_dir: str = REMOTE_REPO_DIR,
+    remote_env_file: str = REMOTE_ENV_FILE,
+    remote_rc_file: str = REMOTE_RC_FILE,
+) -> str:
+    """Build the self-contained bash driver executed on the Colab VM.
+
+    When ``capability_tasks`` is set, enforces the ``publish.card_evidence`` ordering:
+      1. ``./run.sh <model> --until export ...`` ([0] provenance .. [5] export)
+      2. Install pinned ``transformers`` + ``lm-evaluation-harness`` + ``plugin`` into ``.venv``
+      3. ``uv run --no-sync ablator capability --tasks <tasks> ...`` (reads the exported artifact)
+      4. ``./run.sh <model> --from report ...`` ([6] report -> [7] publish)
+    """
+    base_args: list[str] = [
+        "--run-dir",
+        run_rel_dir,
+        "--setup",
+        setup_mode,
+        "--torch-backend",
+        torch_backend,
+    ]
+    if reasoning_effort and not _has_flag(run_sh_args, "--reasoning-effort"):
+        base_args.extend(["--reasoning-effort", reasoning_effort])
+    if not trust_remote_code and not _has_flag(run_sh_args, "--no-trust-remote-code"):
+        base_args.append("--no-trust-remote-code")
+    if no_publish and not _has_flag(run_sh_args, "--no-publish"):
+        base_args.append("--no-publish")
+
+    publish_extra_words: list[str] = []
+    if publish_repo:
+        publish_extra_words.extend(["--repo", publish_repo])
+    if publish_public:
+        publish_extra_words.append("--public")
+    if publish_extra_words:
+        if _has_flag(run_sh_args, "--publish-args"):
+            raise ValueError("cannot combine --publish-repo/--publish-public with --publish-args in pass-through args")
+        base_args.extend(["--publish-args", shlex.join(publish_extra_words)])
+
+    combined_run_args = [*base_args, *list(run_sh_args)]
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -uo pipefail",
+        f"RC_FILE={shlex.quote(remote_rc_file)}",
+        f"ENV_FILE={shlex.quote(remote_env_file)}",
+        "FINAL_RC=1",
+        "cleanup() {",
+        "  rm -f \"$ENV_FILE\" 2>/dev/null || true",
+        "  printf '%s\\n' \"$FINAL_RC\" > \"${RC_FILE}.tmp\" && mv -f \"${RC_FILE}.tmp\" \"$RC_FILE\"",
+        "}",
+        "trap cleanup EXIT",
+        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+        "export PYTHONUNBUFFERED=1",
+        'if [ -f "$ENV_FILE" ]; then',
+        "  set -a",
+        '  # shellcheck disable=SC1090',
+        '  source "$ENV_FILE"',
+        "  set +a",
+        "fi",
+        f"cd {shlex.quote(remote_repo_dir)} || exit 1",
+        'echo "=== [colab-driver] start: $(date -Is) ==="',
+        'nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv || true',
+        'free -h || true',
+        'df -h / /content || true',
+        'if ! command -v uv >/dev/null 2>&1; then',
+        '  echo "=== [colab-driver] installing uv ==="',
+        '  curl -LsSf https://astral.sh/uv/install.sh | sh || exit 1',
+        '  export PATH="$HOME/.local/bin:$PATH"',
+        "fi",
+    ]
+
+    if capability_tasks:
+        if _has_flag(run_sh_args, "--only") or _has_flag(run_sh_args, "--until") or _has_flag(run_sh_args, "--from"):
+            raise ValueError(
+                "--capability-tasks orchestrates --until export -> ablator capability -> --from report "
+                "and cannot be combined with --only/--until/--from"
+            )
+        step1_cmd = ["./run.sh", model, *combined_run_args, "--until", "export"]
+        cap_cmd: list[str] = [
+            "uv",
+            "run",
+            "--no-sync",
+            "ablator",
+            "capability",
+            "--model",
+            model,
+            "--run-dir",
+            run_rel_dir,
+            "--tasks",
+            capability_tasks,
+            "--backend",
+            capability_backend,
+            "--batch-size",
+            capability_batch_size,
+        ]
+        if capability_limit is not None:
+            cap_cmd.extend(["--limit", str(capability_limit)])
+        if capability_purpose:
+            cap_cmd.extend(["--purpose", capability_purpose])
+        elif capability_limit is not None:
+            cap_cmd.extend(["--purpose", "screening"])
+        if reasoning_effort:
+            cap_cmd.extend(["--reasoning-effort", reasoning_effort])
+        if trust_remote_code:
+            cap_cmd.append("--trust-remote-code")
+        cap_cmd.extend(_split_extra_args(capability_args))
+
+        step3_args = _strip_range_flags(combined_run_args)
+        step3_cmd = ["./run.sh", model, *step3_args, "--from", "report"]
+
+        lines.extend(
+            [
+                'echo "=== [colab-driver] stage 1/3: run.sh --until export ==="',
+                shlex.join(step1_cmd) + " || { FINAL_RC=$?; exit $FINAL_RC; }",
+                'df -h /content || true',
+                'echo "=== [colab-driver] stage 2/3: setup lm-eval & run ablator capability ==="',
+                "uv run --no-sync ablator vendor --only transformers,lm-evaluation-harness || { FINAL_RC=$?; exit $FINAL_RC; }",
+                "uv pip install --python .venv -e plugin || { FINAL_RC=$?; exit $FINAL_RC; }",
+                shlex.join(cap_cmd) + " || { FINAL_RC=$?; exit $FINAL_RC; }",
+                'df -h /content || true',
+                'echo "=== [colab-driver] stage 3/3: run.sh --from report (report + publish) ==="',
+                shlex.join(step3_cmd) + " || { FINAL_RC=$?; exit $FINAL_RC; }",
+                'df -h /content || true',
+                "FINAL_RC=0",
+                'echo "=== [colab-driver] done: $(date -Is) ==="',
+            ]
+        )
+    else:
+        run_cmd = ["./run.sh", model, *combined_run_args]
+        lines.extend(
+            [
+                'echo "=== [colab-driver] running run.sh ==="',
+                shlex.join(run_cmd) + " || { FINAL_RC=$?; exit $FINAL_RC; }",
+                'df -h /content || true',
+                "FINAL_RC=0",
+                'echo "=== [colab-driver] done: $(date -Is) ==="',
+            ]
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_remote_hardware_json(stdout: str) -> RemoteHardwareInfo:
+    """Parse JSON emitted by the remote hardware probe snippet."""
+    data = json.loads(stdout.strip().splitlines()[-1])
+    return RemoteHardwareInfo(
+        gpu_name=str(data["gpu_name"]),
+        vram_mib=int(data["vram_mib"]),
+        driver_version=str(data.get("driver_version") or ""),
+        ram_bytes=int(data["ram_bytes"]),
+        disk_avail_gib=float(data["disk_avail_gib"]),
+        python_version=str(data.get("python_version") or ""),
+        uv_path=str(data.get("uv_path") or ""),
+        cuda_available=data.get("cuda_available"),
+        torch_version=data.get("torch_version"),
+    )
+
+
+_REMOTE_PROBE_PY = r"""
+import json, os, shutil, subprocess, sys
+smi = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+    text=True,
+).strip().splitlines()[0]
+parts = [p.strip() for p in smi.split(",")]
+gpu_name, vram_mib, driver = parts[0], int(float(parts[1])), parts[2]
+ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+st = os.statvfs("/content")
+disk_avail_gib = (st.f_bavail * st.f_frsize) / (1024 ** 3)
+torch_ver = None
+cuda_avail = None
+try:
+    import torch
+    torch_ver = torch.__version__
+    cuda_avail = bool(torch.cuda.is_available())
+except Exception:
+    pass
+print(json.dumps({
+    "gpu_name": gpu_name,
+    "vram_mib": vram_mib,
+    "driver_version": driver,
+    "ram_bytes": ram_bytes,
+    "disk_avail_gib": round(disk_avail_gib, 2),
+    "python_version": sys.version.split()[0],
+    "uv_path": shutil.which("uv") or "",
+    "torch_version": torch_ver,
+    "cuda_available": cuda_avail,
+}))
+""".strip()
+
+
+class ColabCliRunner:
+    """Thin subprocess wrapper around ``colab``, ``ssh``, and ``rsync`` for testability."""
+
+    def __init__(
+        self,
+        *,
+        colab_bin: str = "colab",
+        auth: str = "oauth2",
+        colab_config: str | None = None,
+        public_api: bool = False,
+        identity: Path | None = None,
+        assign_retries: int = DEFAULT_ASSIGN_RETRIES,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        run_subprocess: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    ) -> None:
+        self.colab_bin = colab_bin
+        self.auth = auth
+        self.colab_config = colab_config
+        self.public_api = public_api
+        self.identity = identity
+        self.assign_retries = max(0, int(assign_retries))
+        self.request_timeout = float(request_timeout)
+        self._run = run_subprocess
+
+    def _colab_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["COLAB_CLI_ASSIGN_RETRIES"] = str(self.assign_retries)
+        env["COLAB_CLI_REQUEST_TIMEOUT"] = str(self.request_timeout)
+        return env
+
+    def usage(self) -> ColabUsage:
+        cmd = build_colab_global_args(
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+        ) + ["usage"]
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        if proc.returncode != 0:
+            raise RuntimeError(f"colab usage failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        return parse_colab_usage(proc.stdout)
+
+    def sessions(self) -> list[ColabSessionInfo]:
+        cmd = build_colab_global_args(
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+        ) + ["sessions"]
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        if proc.returncode != 0:
+            raise RuntimeError(f"colab sessions failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        return parse_colab_sessions(proc.stdout)
+
+    def new_session(self, profile: ColabGpuProfile, session_name: str) -> None:
+        cmd = build_new_session_cmd(
+            profile,
+            session_name,
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+        )
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to allocate Colab GPU profile {profile.name!r} "
+                f"(--gpu {profile.colab_gpu}{' --high-mem' if profile.high_mem else ''}); "
+                f"no fallback will be attempted.\n{detail}"
+            )
+
+    def stop_session(self, session_name: str) -> bool:
+        cmd = build_colab_global_args(
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+        ) + ["stop", "-s", session_name]
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        return proc.returncode == 0
+
+    def ssh_run(
+        self,
+        session_name: str,
+        remote_cmd: str,
+        *,
+        stdin_text: str | None = None,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess:
+        cmd = build_ssh_base_args(
+            session_name,
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+            identity=str(self.identity) if self.identity else None,
+            force=force,
+        )
+        cmd.extend(["root@colab-runtime", remote_cmd])
+        return self._run(
+            cmd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=self._colab_env(),
+        )
+
+    def ssh_run_bytes(
+        self,
+        session_name: str,
+        remote_cmd: str,
+        *,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess:
+        cmd = build_ssh_base_args(
+            session_name,
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+            identity=str(self.identity) if self.identity else None,
+            force=force,
+        )
+        cmd.extend(["root@colab-runtime", remote_cmd])
+        return self._run(
+            cmd,
+            capture_output=True,
+            text=False,
+            check=False,
+            timeout=timeout,
+            env=self._colab_env(),
+        )
+
+    def probe_hardware(self, session_name: str, *, retries: int = 3) -> RemoteHardwareInfo:
+        last_err = ""
+        for attempt in range(max(1, retries)):
+            proc = self.ssh_run(session_name, "python3 -", stdin_text=_REMOTE_PROBE_PY, timeout=60)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return parse_remote_hardware_json(proc.stdout)
+            last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+            if attempt + 1 < max(1, retries):
+                time.sleep(3.0)
+        raise RuntimeError(f"Remote hardware probe failed on session {session_name!r}: {last_err}")
+
+    def sync_up(self, local_repo: Path, session_name: str, remote_repo_dir: str = REMOTE_REPO_DIR) -> None:
+        prep = self.ssh_run(session_name, f"mkdir -p {shlex.quote(remote_repo_dir)}", timeout=60)
+        if prep.returncode != 0:
+            raise RuntimeError(f"Failed to prepare {remote_repo_dir}: {(prep.stderr or prep.stdout).strip()}")
+        cmd = build_rsync_up_cmd(
+            local_repo,
+            session_name,
+            remote_repo_dir=remote_repo_dir,
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+            identity=str(self.identity) if self.identity else None,
+        )
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        if proc.returncode != 0:
+            raise RuntimeError(f"rsync upload failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+
+    def pull_run_dir(
+        self,
+        remote_run_dir: str,
+        local_run_dir: Path,
+        session_name: str,
+        *,
+        pull_artifacts: bool = False,
+    ) -> None:
+        local_run_dir.mkdir(parents=True, exist_ok=True)
+        cmd = build_rsync_pull_cmd(
+            remote_run_dir,
+            local_run_dir,
+            session_name,
+            pull_artifacts=pull_artifacts,
+            colab_bin=self.colab_bin,
+            auth=self.auth,
+            colab_config=self.colab_config,
+            public_api=self.public_api,
+            identity=str(self.identity) if self.identity else None,
+        )
+        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        if proc.returncode != 0:
+            raise RuntimeError(f"rsync download failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+
+
+def _write_remote_file_via_ssh(
+    runner: ColabCliRunner,
+    session_name: str,
+    remote_path: str,
+    content: str,
+    *,
+    mode: str = "600",
+) -> None:
+    remote_cmd = f"umask 077 && cat > {shlex.quote(remote_path)} && chmod {shlex.quote(mode)} {shlex.quote(remote_path)}"
+    proc = runner.ssh_run(session_name, remote_cmd, stdin_text=content, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to write remote file {remote_path} (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+
+
+def _format_env_file(env_vars: dict[str, str]) -> str:
+    lines = []
+    for k, v in env_vars.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            raise ValueError(f"invalid environment variable name: {k!r}")
+        lines.append(f"export {k}={shlex.quote(v)}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def monitor_remote_job(
+    runner: ColabCliRunner,
+    session_name: str,
+    *,
+    local_log_path: Path,
+    poll_seconds: float = DEFAULT_REMOTE_POLL_SECONDS,
+    usage_poll_seconds: float = DEFAULT_USAGE_POLL_SECONDS,
+    start_balance_cu: float | None = None,
+    cu_budget: float | None = None,
+    stream_to_stdout: bool = True,
+) -> tuple[int, bool]:
+    """Monitor the detached remote driver while keeping the Colab session alive and surviving 1h token expiry.
+
+    Returns ``(exit_code, budget_exceeded)``.
+    """
+    local_log_path.parent.mkdir(parents=True, exist_ok=True)
+    offset = 0
+    last_usage_check = time.monotonic()
+    consecutive_ssh_failures = 0
+    use_force = False
+
+    with local_log_path.open("ab") as log_fp:
+        while True:
+            # Read new log bytes + check rc/pid atomically in one short SSH round-trip.
+            # Using periodic SSH polls also prevents Colab idle pruning and tolerates 1-hour proxy token expiry
+            # by refreshing via `colab sessions` whenever SSH disconnects.
+            poll_script = (
+                f"OFF={offset}; "
+                f"if [ -f {shlex.quote(REMOTE_LOG_FILE)} ]; then "
+                f"  SZ=$(stat -c%s {shlex.quote(REMOTE_LOG_FILE)}); "
+                f"else SZ=0; fi; "
+                f"RC=''; "
+                f"if [ -f {shlex.quote(REMOTE_RC_FILE)} ]; then RC=$(cat {shlex.quote(REMOTE_RC_FILE)}); fi; "
+                f"ALIVE=0; "
+                f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
+                f"  PID=$(cat {shlex.quote(REMOTE_PID_FILE)}); "
+                f"  if [ -n \"$PID\" ] && kill -0 \"$PID\" 2>/dev/null; then ALIVE=1; fi; "
+                f"fi; "
+                f"printf '__ABLATOR_META__:%s:%s:%s\\n' \"$SZ\" \"$ALIVE\" \"$RC\"; "
+                f"if [ \"$SZ\" -gt \"$OFF\" ]; then "
+                f"  tail -c +$((OFF + 1)) {shlex.quote(REMOTE_LOG_FILE)} | head -c 262144; "
+                f"fi"
+            )
+            try:
+                proc = runner.ssh_run_bytes(session_name, poll_script, force=use_force, timeout=90)
+            except subprocess.TimeoutExpired:
+                proc = subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"ssh poll timed out")
+            use_force = False
+
+            if proc.returncode != 0:
+                consecutive_ssh_failures += 1
+                err_raw = proc.stderr or proc.stdout or b""
+                err_text = (
+                    err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, bytes) else str(err_raw)
+                ).strip()
+                print(
+                    f"[ablator-colab] SSH poll failed (#{consecutive_ssh_failures}): {err_text[:200]}",
+                    file=sys.stderr,
+                )
+                # Refresh runtime proxy token via `colab sessions` and verify the VM still exists on the server.
+                try:
+                    active = runner.sessions()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[ablator-colab] colab sessions refresh failed: {exc}", file=sys.stderr)
+                    active = []
+                if not any(s.name == session_name for s in active) and consecutive_ssh_failures >= 2:
+                    raise RuntimeError(
+                        f"Colab session {session_name!r} is no longer active on the server "
+                        "(reclaimed, timed out, or stopped externally)"
+                    )
+                if "429" in err_text or consecutive_ssh_failures >= 3:
+                    use_force = True
+                if consecutive_ssh_failures >= 8:
+                    raise RuntimeError(
+                        f"Lost SSH connectivity to Colab session {session_name!r} after "
+                        f"{consecutive_ssh_failures} consecutive retries: {err_text}"
+                    )
+                time.sleep(min(poll_seconds, 10.0))
+                continue
+
+            consecutive_ssh_failures = 0
+            out_bytes = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode("utf-8")
+            nl = out_bytes.find(b"\n")
+            if nl == -1 or not out_bytes.startswith(b"__ABLATOR_META__:"):
+                time.sleep(poll_seconds)
+                continue
+            header = out_bytes[:nl].decode("utf-8", errors="replace")
+            chunk_bytes = out_bytes[nl + 1 :]
+            _, sz_s, alive_s, rc_s = header.split(":", 3)
+            remote_size = int(sz_s)
+            alive = alive_s == "1"
+            if chunk_bytes:
+                log_fp.write(chunk_bytes)
+                log_fp.flush()
+                if stream_to_stdout:
+                    sys.stdout.write(chunk_bytes.decode("utf-8", errors="replace"))
+                    sys.stdout.flush()
+                offset += len(chunk_bytes)
+                # If remote has more buffered bytes beyond the 256 KiB slice, drain immediately.
+                if remote_size > offset:
+                    continue
+
+            if rc_s.strip():
+                return int(rc_s.strip()), False
+            if not alive and remote_size <= offset:
+                # Re-check rc file once in case it landed right after the process exited.
+                recheck = runner.ssh_run(
+                    session_name,
+                    f"if [ -f {shlex.quote(REMOTE_RC_FILE)} ]; then cat {shlex.quote(REMOTE_RC_FILE)}; fi",
+                    timeout=30,
+                )
+                if recheck.returncode == 0 and recheck.stdout.strip():
+                    return int(recheck.stdout.strip()), False
+                raise RuntimeError(
+                    f"Remote driver process on session {session_name!r} exited without writing an exit code"
+                )
+
+            now = time.monotonic()
+            if cu_budget is not None and start_balance_cu is not None and (now - last_usage_check) >= usage_poll_seconds:
+                last_usage_check = now
+                try:
+                    cur = runner.usage()
+                    if cur.balance_cu is not None:
+                        spent = max(0.0, start_balance_cu - cur.balance_cu)
+                        print(
+                            f"[ablator-colab] CU check: balance={cur.balance_cu:.2f}, "
+                            f"spent={spent:.2f}/{cu_budget:.2f}, rate={cur.rate_cu_per_hour}/hr",
+                            file=sys.stderr,
+                        )
+                        if spent >= cu_budget:
+                            print(
+                                f"[ablator-colab] CU budget reached ({spent:.2f} >= {cu_budget:.2f}); "
+                                "stopping remote job.",
+                                file=sys.stderr,
+                            )
+                            runner.ssh_run(
+                                session_name,
+                                f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
+                                f"  kill -TERM -$(cat {shlex.quote(REMOTE_PID_FILE)}) 2>/dev/null || "
+                                f"  kill -TERM $(cat {shlex.quote(REMOTE_PID_FILE)}) 2>/dev/null || true; "
+                                f"fi",
+                                timeout=30,
+                            )
+                            return 124, True
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[ablator-colab] warning: periodic CU check failed: {exc}", file=sys.stderr)
+
+            time.sleep(poll_seconds)
+
+
+def run_colab_pipeline(
+    *,
+    model: str,
+    gpu: str | None = None,
+    run_dir: str | None = None,
+    session_name: str | None = None,
+    run_sh_args: Sequence[str] = (),
+    capability_tasks: str | None = None,
+    capability_limit: int | None = None,
+    capability_purpose: str | None = None,
+    capability_backend: str = "hf",
+    capability_batch_size: str = "auto",
+    capability_args: str | None = None,
+    reasoning_effort: str | None = None,
+    trust_remote_code: bool = True,
+    setup_mode: str = "dev",
+    torch_backend: str = "auto",
+    no_publish: bool = False,
+    publish_repo: str | None = None,
+    publish_public: bool = False,
+    pull_artifacts: bool = False,
+    keep_session: bool = False,
+    cu_budget: float | None = None,
+    min_vram_mib: int | None = None,
+    assign_retries: int = DEFAULT_ASSIGN_RETRIES,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    poll_seconds: float = DEFAULT_REMOTE_POLL_SECONDS,
+    colab_bin: str = "colab",
+    auth: str = "oauth2",
+    colab_config: str | None = None,
+    public_api: bool = False,
+    identity: str | None = None,
+    dry_run: bool = False,
+    repo_root: Path = REPO_ROOT,
+    runner: ColabCliRunner | None = None,
+) -> int:
+    """Provision a strict Colab GPU runtime, run the remote pipeline end-to-end, and clean up."""
+    profile = resolve_gpu_profile(gpu)
+    run_rel_dir = run_dir.strip() if run_dir else default_run_rel_dir(model)
+    if Path(run_rel_dir).is_absolute():
+        try:
+            run_rel_dir = str(Path(run_rel_dir).resolve().relative_to(repo_root.resolve()))
+        except ValueError as exc:
+            raise ValueError(f"--run-dir must live inside the repository root ({repo_root}): {run_dir}") from exc
+    sess = session_name or default_session_name(profile)
+
+    driver_script = build_remote_driver_script(
+        model=model,
+        run_rel_dir=run_rel_dir,
+        run_sh_args=run_sh_args,
+        capability_tasks=capability_tasks,
+        capability_limit=capability_limit,
+        capability_purpose=capability_purpose,
+        capability_backend=capability_backend,
+        capability_batch_size=capability_batch_size,
+        capability_args=capability_args,
+        reasoning_effort=reasoning_effort,
+        trust_remote_code=trust_remote_code,
+        setup_mode=setup_mode,
+        torch_backend=torch_backend,
+        no_publish=no_publish,
+        publish_repo=publish_repo,
+        publish_public=publish_public,
+    )
+
+    if dry_run:
+        new_cmd = build_new_session_cmd(
+            profile, sess, colab_bin=colab_bin, auth=auth, colab_config=colab_config, public_api=public_api
+        )
+        print(f"[dry-run] GPU profile: {profile.name} ({profile.description})")
+        print(f"[dry-run] Fallback policy: DISABLED (strictly {profile.name} only)")
+        print(f"[dry-run] Session name: {sess}")
+        print(f"[dry-run] Run dir: {run_rel_dir}")
+        print(f"[dry-run] Provision command: {shlex.join(new_cmd)}")
+        print(f"[dry-run] Remote publish (HF push): {'disabled (--no-publish)' if no_publish else 'enabled'}")
+        print(f"[dry-run] Local pull excludes: {'none (--pull-artifacts)' if pull_artifacts else ', '.join(PULL_DOWN_DEFAULT_EXCLUDES)}")
+        if cu_budget is not None:
+            print(f"[dry-run] CU budget cap: {cu_budget:.2f}")
+        print("[dry-run] --- remote driver script ---")
+        print(driver_script, end="")
+        return 0
+
+    if runner is None:
+        for bin_name in (colab_bin, "ssh", "rsync"):
+            if shutil.which(bin_name) is None:
+                raise RuntimeError(f"Required executable not found on PATH: {bin_name}")
+        ssh_key = resolve_ssh_identity(identity)
+        runner = ColabCliRunner(
+            colab_bin=colab_bin,
+            auth=auth,
+            colab_config=colab_config,
+            public_api=public_api,
+            identity=ssh_key,
+            assign_retries=assign_retries,
+            request_timeout=request_timeout,
+        )
+
+    hf_token = read_local_hf_token()
+    if not no_publish and not hf_token:
+        print(
+            "[ablator-colab] WARNING: HF_TOKEN not found locally; remote [7] publish will skip HF upload.",
+            file=sys.stderr,
+        )
+
+    usage_before = runner.usage()
+    print(
+        f"[ablator-colab] Pre-run usage: balance={usage_before.balance_cu} CU, "
+        f"rate={usage_before.rate_cu_per_hour}/hr, active={usage_before.active_assignments}"
+    )
+    if usage_before.balance_cu is not None and usage_before.balance_cu <= 0:
+        raise RuntimeError("Colab Compute Unit balance is 0; refusing to start paid GPU session")
+    if cu_budget is not None and cu_budget <= 0:
+        raise ValueError("--cu-budget must be positive")
+
+    local_run_dir = (repo_root / run_rel_dir).resolve()
+    local_run_dir.mkdir(parents=True, exist_ok=True)
+    local_log_path = local_run_dir / "colab_job.log"
+    session_record_path = local_run_dir / "colab_session.json"
+
+    record: dict[str, Any] = {
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "model": model,
+        "run_dir": run_rel_dir,
+        "session_name": sess,
+        "gpu_profile": asdict(profile),
+        "fallback_allowed": False,
+        "cu_budget": cu_budget,
+        "usage_before": asdict(usage_before),
+        "hf_token_supplied": bool(hf_token),
+        "no_publish": no_publish,
+        "pull_artifacts": pull_artifacts,
+        "capability_tasks": capability_tasks,
+        "capability_limit": capability_limit,
+        "reasoning_effort": reasoning_effort,
+    }
+
+    allocated = False
+    usage_during: ColabUsage | None = None
+    job_rc = 1
+    budget_exceeded = False
+    interrupted = False
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    in_main = True
+    prev_sigterm = None
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+    except ValueError:
+        in_main = False
+
+    try:
+        print(
+            f"[ablator-colab] Allocating {profile.name} "
+            f"(colab new --gpu {profile.colab_gpu}{' --high-mem' if profile.high_mem else ''} -s {sess}; no fallback)..."
+        )
+        runner.new_session(profile, sess)
+        allocated = True
+
+        # Strict server-side & in-VM hardware validation (no silent downgrade / fallback).
+        active_sessions = runner.sessions()
+        matched_session = next((s for s in active_sessions if s.name == sess), None)
+        validate_session_metadata(profile, matched_session)
+        record["session_metadata"] = asdict(matched_session) if matched_session else None
+
+        hw = runner.probe_hardware(sess)
+        validate_remote_hardware(profile, hw, min_vram_mib_override=min_vram_mib)
+        record["hardware"] = asdict(hw)
+
+        usage_during = runner.usage()
+        record["usage_allocated"] = asdict(usage_during)
+        print(
+            f"[ablator-colab] Verified hardware: {hw.gpu_name} ({hw.vram_mib} MiB VRAM), "
+            f"RAM={hw.ram_gib:.1f} GiB, DiskAvail={hw.disk_avail_gib:.1f} GiB, "
+            f"rate={usage_during.rate_cu_per_hour} CU/hr"
+        )
+
+        print(f"[ablator-colab] Syncing repository to {REMOTE_REPO_DIR}...")
+        runner.sync_up(repo_root, sess, remote_repo_dir=REMOTE_REPO_DIR)
+
+        remote_env: dict[str, str] = {}
+        if hf_token:
+            remote_env["HF_TOKEN"] = hf_token
+            remote_env["HUGGING_FACE_HUB_TOKEN"] = hf_token
+        if remote_env:
+            _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+
+        _write_remote_file_via_ssh(runner, sess, REMOTE_DRIVER_SCRIPT, driver_script, mode="700")
+
+        launch_py = (
+            "import os, subprocess\n"
+            f"for p in ({REMOTE_LOG_FILE!r}, {REMOTE_RC_FILE!r}, {REMOTE_PID_FILE!r}):\n"
+            "    try:\n"
+            "        os.remove(p)\n"
+            "    except FileNotFoundError:\n"
+            "        pass\n"
+            f"log_fp = open({REMOTE_LOG_FILE!r}, 'wb')\n"
+            f"proc = subprocess.Popen(['bash', {REMOTE_DRIVER_SCRIPT!r}], "
+            "stdin=subprocess.DEVNULL, stdout=log_fp, stderr=subprocess.STDOUT, "
+            "start_new_session=True, close_fds=True)\n"
+            "log_fp.close()\n"
+            f"with open({REMOTE_PID_FILE!r}, 'w', encoding='utf-8') as pf:\n"
+            "    pf.write(f'{proc.pid}\\n')\n"
+            "print(proc.pid)\n"
+        )
+        launch = runner.ssh_run(sess, "python3 -", stdin_text=launch_py, timeout=60)
+        if launch.returncode != 0:
+            raise RuntimeError(
+                f"Failed to launch remote driver (rc={launch.returncode}): {(launch.stderr or launch.stdout).strip()}"
+            )
+
+        print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
+        job_rc, budget_exceeded = monitor_remote_job(
+            runner,
+            sess,
+            local_log_path=local_log_path,
+            poll_seconds=poll_seconds,
+            start_balance_cu=usage_before.balance_cu,
+            cu_budget=cu_budget,
+        )
+        record["remote_exit_code"] = job_rc
+        record["cu_budget_exceeded"] = budget_exceeded
+
+        print(
+            f"[ablator-colab] Pulling lightweight run artifacts to {local_run_dir} "
+            f"(pull_artifacts={pull_artifacts})..."
+        )
+        try:
+            runner.pull_run_dir(
+                f"{REMOTE_REPO_DIR}/{run_rel_dir}",
+                local_run_dir,
+                sess,
+                pull_artifacts=pull_artifacts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            record["pull_error"] = str(exc)
+            print(f"[ablator-colab] WARNING: failed to pull remote run_dir: {exc}", file=sys.stderr)
+            if job_rc == 0:
+                job_rc = 1
+        return job_rc
+    except KeyboardInterrupt:
+        record["interrupted"] = True
+        return 143 if interrupted else 130
+    except Exception as exc:  # noqa: BLE001 - top-level session boundary must always run finally cleanup
+        record["error"] = str(exc)
+        print(f"[ablator-colab] ERROR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if in_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if allocated:
+            if keep_session:
+                print(
+                    f"[ablator-colab] --keep-session set; session {sess!r} left running. "
+                    f"Remember to stop it with: colab stop -s {sess}",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"[ablator-colab] Stopping Colab session {sess!r}...")
+                stopped = runner.stop_session(sess)
+                record["session_stopped"] = stopped
+                if not stopped:
+                    print(
+                        f"[ablator-colab] WARNING: failed to confirm stop of {sess!r}; "
+                        f"verify with `colab sessions` and run `colab stop -s {sess}`",
+                        file=sys.stderr,
+                    )
+        try:
+            usage_after = runner.usage()
+            record["usage_after"] = asdict(usage_after)
+            if usage_before.balance_cu is not None and usage_after.balance_cu is not None:
+                spent = round(max(0.0, usage_before.balance_cu - usage_after.balance_cu), 4)
+                record["cu_spent"] = spent
+                print(
+                    f"[ablator-colab] Post-run usage: balance={usage_after.balance_cu:.2f} CU "
+                    f"(spent={spent:.2f} CU, active={usage_after.active_assignments})"
+                )
+        except Exception as exc:  # noqa: BLE001
+            record["usage_after_error"] = str(exc)
+        record["finished_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            session_record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ablator colab",
+        description=(
+            "Run the ablator pipeline remotely on a Google Colab GPU VM via google-colab-cli. "
+            "Default GPU is a100-highmem; h100 and g4 are opt-in only; no GPU fallback is ever performed."
+        ),
+    )
+    sub = p.add_subparsers(dest="colab_action", required=True)
+
+    p_profiles = sub.add_parser("profiles", help="list supported Colab GPU profiles (strict, no fallback)")
+    p_profiles.set_defaults(colab_action="profiles")
+
+    p_check = sub.add_parser("check", help="check local colab CLI, SSH key, HF_TOKEN, and CU balance")
+    p_check.add_argument("--auth", choices=["oauth2", "adc"], default="oauth2")
+    p_check.add_argument("--colab-config", default=None)
+    p_check.add_argument("--public-api", action="store_true")
+    p_check.add_argument("--identity", default=None)
+    p_check.add_argument("--colab-bin", default="colab")
+
+    p_run = sub.add_parser("run", help="provision a strict Colab GPU VM, run ablator remotely, publish to HF, and stop")
+    p_run.add_argument("model", help="Hugging Face model id (e.g. meta-models/Muse-Glimmer-1.5-30B)")
+    p_run.add_argument(
+        "--gpu",
+        default=DEFAULT_GPU_PROFILE,
+        help="strict Colab GPU profile: a100-highmem (default), h100, g4, l4, or t4 (no fallback)",
+    )
+    p_run.add_argument("--run-dir", default=None, help="relative run directory (default: runs/<model>/<ts>-<rand5>)")
+    p_run.add_argument("--session", default=None, help="explicit Colab session name")
+    p_run.add_argument("--reasoning-effort", default=None, help="reasoning effort forwarded to run.sh & capability")
+    p_run.add_argument("--setup", default="dev", help="run.sh --setup mode on Colab (default: dev)")
+    p_run.add_argument("--torch-backend", default="auto", help="run.sh --torch-backend on Colab (default: auto)")
+    p_run.add_argument("--no-trust-remote-code", action="store_true", help="disable trust_remote_code on Colab")
+    p_run.add_argument("--no-publish", action="store_true", help="skip [7] publish (HF direct upload)")
+    p_run.add_argument("--publish-repo", default=None, help="explicit HF repo id for [7] publish")
+    p_run.add_argument("--publish-public", action="store_true", help="publish as a public HF repo (default: private)")
+    p_run.add_argument(
+        "--capability-tasks",
+        default=None,
+        help="comma-separated lm-eval tasks run after [5] export and before [6] report/[7] publish "
+             "(e.g. leaderboard_mmlu_pro or mmlu_pro)",
+    )
+    p_run.add_argument("--capability-limit", type=int, default=None, help="--limit for ablator capability")
+    p_run.add_argument(
+        "--capability-purpose",
+        choices=["screening", "final_report"],
+        default=None,
+        help="--purpose for ablator capability",
+    )
+    p_run.add_argument("--capability-backend", choices=["hf", "vllm", "auto"], default="hf")
+    p_run.add_argument("--capability-batch-size", default="auto")
+    p_run.add_argument("--capability-args", default=None, help="extra arguments passed to ablator capability")
+    p_run.add_argument("--pull-artifacts", action="store_true", help="also rsync large BF16 artifacts/ back locally")
+    p_run.add_argument("--keep-session", action="store_true", help="keep Colab VM running after completion (debugging)")
+    p_run.add_argument("--cu-budget", type=float, default=None, help="stop remote job if spent CU reaches this cap")
+    p_run.add_argument("--min-vram-mib", type=int, default=None, help="override minimum GPU VRAM check (MiB)")
+    p_run.add_argument("--assign-retries", type=int, default=DEFAULT_ASSIGN_RETRIES, help="same-GPU assign retries (default: 0)")
+    p_run.add_argument("--request-timeout", type=float, default=DEFAULT_REQUEST_TIMEOUT)
+    p_run.add_argument("--poll-seconds", type=float, default=DEFAULT_REMOTE_POLL_SECONDS)
+    p_run.add_argument("--auth", choices=["oauth2", "adc"], default="oauth2")
+    p_run.add_argument("--colab-config", default=None)
+    p_run.add_argument("--public-api", action="store_true")
+    p_run.add_argument("--identity", default=None)
+    p_run.add_argument("--colab-bin", default="colab")
+    p_run.add_argument("--dry-run", action="store_true", help="print commands and remote driver script without allocating")
+    return p
+
+
+def _split_passthrough(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split CLI argv on the first ``--`` separator into (cli_args, run_sh_passthrough_args)."""
+    items = list(argv)
+    if "--" in items:
+        idx = items.index("--")
+        return items[:idx], items[idx + 1 :]
+    return items, []
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    cli_args, extra = _split_passthrough(raw)
+    args = parser.parse_args(cli_args)
+
+    if args.colab_action == "profiles":
+        if extra:
+            print("INPUT ERROR: `profiles` does not accept pass-through arguments after `--`", file=sys.stderr)
+            return 2
+        for name, prof in GPU_PROFILES.items():
+            default_tag = " [default]" if name == DEFAULT_GPU_PROFILE else ""
+            hm = " --high-mem" if prof.high_mem else ""
+            print(
+                f"{name}{default_tag}: colab new --gpu {prof.colab_gpu}{hm} "
+                f"(min_vram>={prof.min_vram_mib} MiB, min_ram>={prof.min_ram_gib} GiB) - {prof.description}"
+            )
+        return 0
+
+    if args.colab_action == "check":
+        if extra:
+            print("INPUT ERROR: `check` does not accept pass-through arguments after `--`", file=sys.stderr)
+            return 2
+        missing = [b for b in (args.colab_bin, "ssh", "rsync") if shutil.which(b) is None]
+        if missing:
+            print(f"MISSING executables: {', '.join(missing)}", file=sys.stderr)
+            return 1
+        try:
+            key = resolve_ssh_identity(args.identity)
+            print(f"ssh_identity: {key}")
+        except FileNotFoundError as exc:
+            print(f"MISSING SSH key: {exc}", file=sys.stderr)
+            return 1
+        print(f"hf_token: {'set' if read_local_hf_token() else 'not set'}")
+        runner = ColabCliRunner(
+            colab_bin=args.colab_bin,
+            auth=args.auth,
+            colab_config=args.colab_config,
+            public_api=args.public_api,
+            identity=key,
+        )
+        try:
+            usage = runner.usage()
+            sessions = runner.sessions()
+        except Exception as exc:  # noqa: BLE001
+            print(f"Colab check failed: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"colab_usage: balance={usage.balance_cu} CU, rate={usage.rate_cu_per_hour}/hr, "
+            f"active={usage.active_assignments}"
+        )
+        print(f"active_sessions: {len(sessions)}")
+        return 0
+
+    try:
+        return run_colab_pipeline(
+            model=args.model,
+            gpu=args.gpu,
+            run_dir=args.run_dir,
+            session_name=args.session,
+            run_sh_args=extra,
+            capability_tasks=args.capability_tasks,
+            capability_limit=args.capability_limit,
+            capability_purpose=args.capability_purpose,
+            capability_backend=args.capability_backend,
+            capability_batch_size=args.capability_batch_size,
+            capability_args=args.capability_args,
+            reasoning_effort=args.reasoning_effort,
+            trust_remote_code=not args.no_trust_remote_code,
+            setup_mode=args.setup,
+            torch_backend=args.torch_backend,
+            no_publish=args.no_publish,
+            publish_repo=args.publish_repo,
+            publish_public=args.publish_public,
+            pull_artifacts=args.pull_artifacts,
+            keep_session=args.keep_session,
+            cu_budget=args.cu_budget,
+            min_vram_mib=args.min_vram_mib,
+            assign_retries=args.assign_retries,
+            request_timeout=args.request_timeout,
+            poll_seconds=args.poll_seconds,
+            colab_bin=args.colab_bin,
+            auth=args.auth,
+            colab_config=args.colab_config,
+            public_api=args.public_api,
+            identity=args.identity,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

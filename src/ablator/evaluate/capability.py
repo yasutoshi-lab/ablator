@@ -603,6 +603,7 @@ def run_lm_eval(
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
     from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
+    from ..provenance import trust_remote_code_enabled
     from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
     hf_path = (model_backend or "hf") == "hf"
@@ -673,6 +674,8 @@ def run_lm_eval(
     ]
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
+    if provider is None and trust_remote_code_enabled():
+        cmd += ["--trust_remote_code"]
     requested_cap = None
     extra = list(extra_args) if extra_args else []
     if extra:
