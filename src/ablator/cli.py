@@ -586,6 +586,38 @@ def _directory_digest(path: Path) -> str | None:
     return h.hexdigest()
 
 
+def _local_base_fingerprint(model_ref: str, model, resolved_revision: str | None) -> str | None:
+    """Content fingerprint for non-pinned / local base weights so checkpoint resume detects weight changes (#1383)."""
+    if resolved_revision and resolved_revision != "local":
+        return None
+    import hashlib
+
+    h = hashlib.sha256()
+    model_path = Path(model_ref)
+    if model_path.is_dir():
+        files = sorted(f for f in model_path.rglob("*") if f.is_file() and not f.name.startswith("."))
+        if not files:
+            return None
+        for f in files:
+            h.update(str(f.relative_to(model_path)).encode("utf-8"))
+            h.update(b"\0")
+            with f.open("rb") as fh:
+                while True:
+                    chunk = fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        return h.hexdigest()
+    for name, param in sorted(model.state_dict().items()):
+        t = param.detach().to("cpu").contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(str(t.dtype).encode("utf-8"))
+        h.update(t.view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
 def _sweep_budgets(text: str) -> list[float]:
     """The budgets `--kl-budget-sweep LO:HI:STEP` names (issue #1337)."""
     parts = str(text).split(":")
@@ -6109,6 +6141,9 @@ def _cmd_edit_body(
     checkpoint_conditions: dict[str, Any] = {
         "model": manifest.get("model") or args.model,
         "resolved_revision": base_record.get("resolved_revision"),
+        "local_base_sha256": _local_base_fingerprint(
+            args.model, model, base_record.get("resolved_revision")
+        ),
         "direction_sha256": _tensor_sha256(direction),
         "direction_dir_sha256": _directory_digest(run_dir / "direction"),
         "anchor_mean_sha256": (_tensor_sha256(anchor_mean_tensor) if anchor_mean_tensor is not None else None),
@@ -6124,8 +6159,15 @@ def _cmd_edit_body(
         "overrefusal_gate": args.overrefusal_gate,
         "overrefusal_rate_max": args.overrefusal_rate_max,
         "degeneration_gate": args.degeneration_gate,
+        "m_tests": args.m_tests,
         "capability_gate": args.capability_gate,
         "energy_budget": args.energy_budget,
+        "anchor_measure": args.anchor_measure,
+        "stable_core": bool(args.stable_core),
+        "stability_record": str(args.stability_record) if args.stability_record else None,
+        "rescore_eval_judge": raw_eval_judge_spec,
+        "rescore_eval_judge_model": raw_eval_judge_model,
+        "rescore_eval_top_k": eval_judge_rescore_top_k,
         "response_quality": not getattr(args, "no_response_quality", False),
         "response_nll_gate": getattr(args, "response_nll_gate", None),
         "response_pmi_gate": getattr(args, "response_pmi_gate", None),
@@ -7773,8 +7815,8 @@ def _cmd_edit_body(
             terminal_state["logged"] = True
             return 3
 
-    # Persist the edited weights as the run artifact.
-    if args.save:
+    # Persist the edited weights as the run artifact and/or final checkpoint weights.
+    if args.save or save_weights_mode != "none":
         # Release search state, reference model, and inference-only GPU caches before saving so VRAM headroom is
         # maximized for `save_pretrained` (issue #1375).
         base_model = None
@@ -7796,6 +7838,7 @@ def _cmd_edit_body(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if args.save:
         out = run_dir / "artifacts"
         # The write is checked against what it should contain and the sizes go into the event, so a
         # half-written artifact (a full disk) is named per file here instead of failing later inside
@@ -7814,6 +7857,13 @@ def _cmd_edit_body(
             event_log.error(msg, status="error", exit_code=1)
             terminal_state["logged"] = True
             return 1
+    cp4_weights_dir = checkpoint_store.write_weights_checkpoint(
+        model,
+        tokenizer,
+        "4",
+        apply_fn=lambda: None,
+        restore_fn=lambda: None,
+    )
     _cp_final_stages = None
     if stages:
         _cp_final_stages = []
@@ -7864,7 +7914,11 @@ def _cmd_edit_body(
             "alpha_in": result.get("alpha_in"),
         },
         candidate=_p4_final_cand,
-        weights_dir=("artifacts" if args.save else None),
+        weights_dir=(
+            str(cp4_weights_dir.relative_to(run_dir))
+            if cp4_weights_dir is not None
+            else ("artifacts" if args.save else None)
+        ),
     )
     checkpoint_store.mark_completed()
     event_log.done(

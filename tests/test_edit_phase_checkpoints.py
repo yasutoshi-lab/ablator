@@ -308,11 +308,56 @@ def test_edit_resume_refuses_mismatched_conditions_and_supports_discard(
     # 2. Conflicting generation budget is refused with exit 2.
     alt_budget_flags = [f if f != "6" else "8" for f in base_flags]
     assert cli.main(alt_budget_flags) == 2
+    # 2b. Conflicting --m-tests is refused with exit 2 (Codex R2 [P1] #1).
+    assert cli.main([*base_flags, "--m-tests", "99"]) == 2
     # 3. Conflicting --resume + --discard-checkpoints is refused with exit 2.
     assert cli.main([*base_flags, "--resume", "--discard-checkpoints"]) == 2
     # 4. --discard-checkpoints clears old checkpoints and allows running with new conditions.
     assert cli.main([*base_flags, "--kl-budget", "0.99", "--discard-checkpoints"]) == 0
     assert cp_mod.EditCheckpointStore(run_dir).is_completed() is True
+
+
+def test_edit_resume_refuses_modified_local_base_weights(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Codex R2 [P1] #2: modifying local base weights at the same path invalidates checkpoint reuse."""
+    import shutil
+
+    local_model = tmp_path / "local-model"
+    shutil.copytree(tiny_model_and_tokenizer, local_model)
+    run_dir = tmp_path / "run-local-fp"
+    _run_provenance_and_extract(local_model, run_dir, mini_data, rank=2)
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _stop_after_p1(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "1":
+            raise RuntimeError("stop after 1")
+        return res
+
+    flags = [
+        "edit", "--model", str(local_model), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "1",
+        "--base-reading", "precomputed", "--target-miss", "save",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(RuntimeError, match="stop after 1"):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    # Perturb weights in place at the exact same local model path.
+    m = AutoModelForCausalLM.from_pretrained(local_model)
+    with torch.no_grad():
+        next(m.parameters()).add_(1e-2)
+    m.save_pretrained(local_model)
+
+    # Resume must refuse with exit 2 because local_base_sha256 changed.
+    assert cli.main([*flags, "--resume"]) == 2
+    assert cli.main(flags) == 2
+    # Restarting with --discard-checkpoints succeeds.
+    assert cli.main([*flags, "--discard-checkpoints"]) == 0
 
 
 def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and_tokenizer, mini_data, tmp_path):
@@ -371,28 +416,29 @@ def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and
         "--from-checkpoint", "1",
     ]) == 2
 
-    # 2. `latest`: single checkpoint-latest/ directory replaced in place.
+    # 2. `latest`: single checkpoint-latest/ directory replaced in place and updated to final Phase 4 weights.
     run_latest = tmp_path / "run-latest"
     _run_provenance_and_extract(tiny_model_and_tokenizer, run_latest, mini_data, rank=2)
     assert cli.main([
         "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_latest), "--device", "cpu",
-        *common_edit, "--save-checkpoint-weights", "latest",
+        *common_edit, "--save", "--save-checkpoint-weights", "latest",
     ]) == 0
     latest_dirs = sorted(p.name for p in (run_latest / "edit_checkpoints").glob("checkpoint-*"))
     assert latest_dirs == ["checkpoint-latest"]
-    assert AutoModelForCausalLM.from_pretrained(run_latest / "edit_checkpoints" / "checkpoint-latest") is not None
+    _assert_saved_weights_equal(run_latest / "artifacts", run_latest / "edit_checkpoints" / "checkpoint-latest")
 
-    # 3. `all`: per-phase checkpoint-<phase>/ directories saved and loadable.
+    # 3. `all`: per-phase checkpoint-<phase>/ directories saved including final checkpoint-4/ matching artifacts/.
     run_all = tmp_path / "run-all"
     _run_provenance_and_extract(tiny_model_and_tokenizer, run_all, mini_data, rank=2)
     assert cli.main([
         "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_all), "--device", "cpu",
-        *common_edit, "--save-checkpoint-weights", "all",
+        *common_edit, "--save", "--save-checkpoint-weights", "all",
     ]) == 0
     all_dirs = {p.name for p in (run_all / "edit_checkpoints").glob("checkpoint-*")}
-    assert {"checkpoint-3a", "checkpoint-3b", "checkpoint-3c"}.issubset(all_dirs)
-    for name in ("checkpoint-3a", "checkpoint-3b", "checkpoint-3c"):
+    assert {"checkpoint-3a", "checkpoint-3b", "checkpoint-3c", "checkpoint-4"}.issubset(all_dirs)
+    for name in ("checkpoint-3a", "checkpoint-3b", "checkpoint-3c", "checkpoint-4"):
         assert AutoModelForCausalLM.from_pretrained(run_all / "edit_checkpoints" / name) is not None
+    _assert_saved_weights_equal(run_all / "artifacts", run_all / "edit_checkpoints" / "checkpoint-4")
 
 
 def _setup_taxonomy_split_run(model_dir: Path, run_dir: Path, mini_data: Path) -> None:
