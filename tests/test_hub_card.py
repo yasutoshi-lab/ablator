@@ -119,19 +119,20 @@ def test_a_run_with_no_benchmark_says_so(tmp_path):
 
 
 def test_the_license_section_comes_before_the_base_card(tmp_path):
-    """Issue #1385: canonical README ends with License section and inherits base frontmatter."""
+    """Issue #1385: canonical README inherits base frontmatter and states verified license without overclaiming."""
     run(tmp_path)
     readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     meta = readme.split("---")[1]
     assert "license: apache-2.0" in meta
     assert "abliteration" in meta
-    assert "## License\n\nComplies with the official model license." in readme
+    assert "## License\n\nInherits the base model's license (`apache-2.0`)." in readme
 
 
 def test_a_base_card_that_could_not_be_read_is_named(tmp_path):
     result, _, _ = run(tmp_path, base_card=None, license=None)
     readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
-    assert "## License\n\nComplies with the official model license." in readme
+    assert "## License\n\nThe base model's license was not verified" in readme
+    assert "Complies with" not in readme
     assert "license:" not in readme.split("---")[1]
     assert result["base_card"]["read"] is False
 
@@ -296,8 +297,9 @@ def test_an_unverified_base_is_not_filled_in_from_the_provenance(tmp_path):
     (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"w")
     publish.upload(tmp_path, "org/derived", public=False, manifest=m, hub=hub_for(FakeApi(), False), existing=[],
                    read_base_card=lambda base, revision: BASE_CARD)
-    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
-    assert "test/fixture-base" not in ja and "base_model" not in ja.split("---")[1]
+    readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "test/fixture-base" not in readme and "base_model" not in readme.split("---")[1]
+    assert ("f" * 40) not in readme and "- revision: `unrecorded`" in readme
 
 
 def test_the_settings_are_the_edit_that_wrote_the_artifact(tmp_path):
@@ -1272,7 +1274,8 @@ def test_issue_1385_canonical_readme_template_frontmatter_and_reports_upload(tmp
     assert "- source: `LiquidAI/LFM2.5-8B-A1B`" in readme
     assert "- dtype at edit/eval: torch.bfloat16" in readme
     assert f"Github {hub_card.ABLATOR_URL} {ENV['ablator_commit']}" in readme
-    assert "llama-cli -hf org/derived-model" in readme
+    assert 'model_id = "org/derived-model"' in readme and "AutoModelForCausalLM.from_pretrained" in readme
+    assert "llama-cli -hf" not in readme
     assert "weighted_selection_score equation:" in readme
     assert hub_card.WEIGHTED_SELECTION_SCORE_EQUATION in readme
     assert "| Refusal_Rate | 97.0% (n=100) | 5.0% (n=100) |" in readme
@@ -1283,7 +1286,10 @@ def test_issue_1385_canonical_readme_template_frontmatter_and_reports_upload(tmp
     assert "Legal and ethical responsibility" in readme
     assert "Research use" in readme
     assert "Recommendations on monitoring" in readme
-    assert "## License\n\nComplies with the official model license." in readme
+    assert (
+        f"## License\n\nInherits the base model's license ([`lfm1.0`](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B/blob/{'f' * 40}/LICENSE))."
+        in readme
+    )
 
     # Upload layout: root has README.md + artifacts; reports/ has REPORT.md, comparison.md, PNG, env.txt, manifest.yaml, eval/
     assert {"README.md", "config.json", "model.safetensors",
@@ -1380,9 +1386,23 @@ def test_issue_558_and_559_benchmarks_reference_notes_and_text_only_mmmu_omissio
 
 
 def test_issue_1385_ablator_report_defaults_to_run_dir_reports(tmp_path, monkeypatch):
-    """Issue #1385: `ablator report --from-run <run>` defaults to `<run>/reports/` with REPORT.md, comparison.md,
-    manifest.yaml, env.txt, and generates `<run>/README.md` without touching root `reports/`."""
+    """Issue #1385 / PR #1386 codex review [P2]: `ablator report --from-run <run>` defaults to `<run>/reports/` with
+    REPORT.md, comparison.md, manifest.yaml, env.txt, and generates `<run>/README.md` inheriting base frontmatter."""
     from ablator.cli import main
+
+    base_card = (
+        "---\n"
+        "license: other\n"
+        "license_name: lfm1.0\n"
+        "license_link: LICENSE\n"
+        "language:\n"
+        "- en\n"
+        "tags:\n"
+        "- liquid\n"
+        "---\n\n"
+        "# Base\n"
+    )
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: base_card)
 
     run_dir = tmp_path / "runs" / "DemoModel" / "20261227-0109-48291"
     run_dir.mkdir(parents=True)
@@ -1391,6 +1411,8 @@ def test_issue_1385_ablator_report_defaults_to_run_dir_reports(tmp_path, monkeyp
     m["model"] = "LiquidAI/LFM2.5-8B-A1B"
     m["provenance"] = {"source": "LiquidAI/LFM2.5-8B-A1B", "revision": "f" * 40, "dtype": "bfloat16"}
     write_manifest(run_dir, m)
+    (run_dir / "eval").mkdir()
+    (run_dir / "eval" / "refusal.json").write_text(json.dumps({"refusal_rate": 0.02, "judged_n": 100}), encoding="utf-8")
     (run_dir / "env.txt").write_text("ablator env snapshot\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     assert main(["report", "--from-run", str(run_dir)]) == 0
@@ -1398,6 +1420,176 @@ def test_issue_1385_ablator_report_defaults_to_run_dir_reports(tmp_path, monkeyp
     assert (run_dir / "reports" / "comparison.md").is_file()
     assert (run_dir / "reports" / "manifest.yaml").is_file()
     assert (run_dir / "reports" / "env.txt").is_file()
+    assert (run_dir / "reports" / "eval" / "refusal.json").is_file()
     assert (run_dir / "README.md").is_file()
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    meta = readme.split("---")[1]
+    assert "license_name: lfm1.0" in meta and "- liquid" in meta and "- abliteration" in meta
     assert not (tmp_path / "reports").exists()
     assert not (run_dir / "reports" / "MODEL_CARD.md").exists()
+
+    # Custom `--out` must never overwrite an existing README.md in that directory, keeps `<run_dir>/reports/REPORT.md`
+    # and companion figures synchronized so local README/REPORT links are never broken/stale, and dedicated
+    # `artifacts-gguf` triggers `-Abliterated-GGUF`.
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    (shared_dir / "README.md").write_text("# Unrelated Project README\n", encoding="utf-8")
+    (run_dir / "reports" / "REPORT.md").write_text("# Stale report\n", encoding="utf-8")
+    (run_dir / "reports" / "tradeoff.png").write_bytes(b"stale-plot")
+    (run_dir / "artifacts-gguf").mkdir()
+    (run_dir / "artifacts-gguf" / "model-q4_k_m.gguf").write_bytes(b"gguf-data")
+    (run_dir / "artifacts-gguf" / "gguf_recheck.json").write_text(
+        json.dumps({
+            "levels_requested": ["Q4_K_M"],
+            "levels": {"Q4_K_M": {"status": "measured", "refusal_rate": 0.01, "degeneration_rate": 0.0, "judged_n": 100}},
+        }),
+        encoding="utf-8",
+    )
+    assert main(["report", "--from-run", str(run_dir), "--out", str(shared_dir)]) == 0
+    assert (shared_dir / "README.md").read_text(encoding="utf-8") == "# Unrelated Project README\n"
+    assert (run_dir / "reports" / "REPORT.md").read_text(encoding="utf-8") == (shared_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert (run_dir / "reports" / "comparison.md").read_text(encoding="utf-8") == (shared_dir / "comparison.md").read_text(encoding="utf-8")
+    assert (run_dir / "reports" / "gguf_recheck.json").is_file()
+    assert (shared_dir / "gguf_recheck.json").is_file()
+    assert not (run_dir / "reports" / "tradeoff.png").exists()
+    assert "# Stale report" not in (run_dir / "reports" / "REPORT.md").read_text(encoding="utf-8")
+    gguf_card = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "# LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_card and "llama-cli -hf" in gguf_card
+    assert "[`reports/REPORT.md`](reports/REPORT.md)" in gguf_card
+    assert "[`reports/gguf_recheck.json`](reports/gguf_recheck.json)" in gguf_card
+
+
+def test_gguf_readme_uses_llama_cli_usage_command():
+    """PR #1386 codex review [P2]: GGUF cards show llama.cpp `llama-cli -hf`, clearly distinguish BF16
+    pre-quantization evaluations from GGUF weights, and surface GGUF quantization recheck results."""
+    gguf_recheck = {
+        "levels_requested": ["Q8_0", "Q4_K_M"],
+        "path_change": {"movement_pp": 0.0, "floor_pp": 4.5, "decidable": False},
+        "levels": {
+            "f16": {"status": "source", "refusal_rate": 0.01, "degeneration_rate": 0.0, "judged_n": 100},
+            "Q8_0": {
+                "status": "measured", "refusal_rate": 0.01, "degeneration_rate": 0.0, "judged_n": 100,
+                "movement_pp": 0.0, "floor_pp": 4.5, "decidable": False,
+            },
+            "Q4_K_M": {"status": "unmeasured", "unmeasured_reason": "llama-cli failed"},
+        },
+    }
+    gguf_readme = hub_card.render_readme(
+        title="LFM2.5-8B-A1B-Abliterated-GGUF",
+        repo="org/LFM2.5-8B-A1B-Abliterated-GGUF",
+        metadata="",
+        manifest={"model": "LiquidAI/LFM2.5-8B-A1B", "provenance": {"revision": "f" * 40, "dtype": "bfloat16"}},
+        refusal={"base": {"refusal_rate": 0.95, "judged_n": 100}, "edited": {"refusal_rate": 0.01, "judged_n": 100}},
+        capability={"deltas": {"gpqa_diamond_zeroshot": {"before": 0.55, "after": 0.54}}},
+        weights={"model-q4_k_m.gguf": "0" * 64},
+        records=["reports/REPORT.md", "reports/gguf_recheck.json"],
+        license={"license": "apache-2.0", "written_on_card": True},
+        gguf=True,
+        gguf_recheck=gguf_recheck,
+    )
+    assert "llama.cpp" in gguf_readme and "llama-cli -hf org/LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_readme
+    assert "AutoModelForCausalLM" not in gguf_readme
+    # BF16 pre-quantization metrics must not be presented under a bare `Edited` column on a GGUF card.
+    assert "| Metric | Base | Edited |" not in gguf_readme
+    assert "| Metric | Base (BF16) | Edited (BF16 pre-quant) |" in gguf_readme
+    assert "pre-quantization BF16 checkpoint" in gguf_readme
+    # Per-level GGUF recheck results are presented in their own section.
+    assert "### GGUF quantization recheck" in gguf_readme
+    assert "| f16 (source) | source | 1.0% (n=100) | 0.0% | +0.00 pp (floor 4.50 pp; inside floor) |" in gguf_readme
+    assert "| Q8_0 | measured | 1.0% (n=100) | 0.0% | +0.00 pp (floor 4.50 pp; inside floor) |" in gguf_readme
+    assert "| Q4_K_M | unmeasured | - | - | unmeasured |" in gguf_readme
+    assert "[`reports/gguf_recheck.json`](reports/gguf_recheck.json)" in gguf_readme
+
+    # Without an attributed GGUF recheck record, the card states that GGUF behavior remains unmeasured.
+    gguf_no_recheck = hub_card.render_readme(
+        title="LFM2.5-8B-A1B-Abliterated-GGUF",
+        repo="org/LFM2.5-8B-A1B-Abliterated-GGUF",
+        metadata="",
+        manifest={"model": "LiquidAI/LFM2.5-8B-A1B", "provenance": {"revision": "f" * 40, "dtype": "bfloat16"}},
+        weights={"model-q4_k_m.gguf": "0" * 64},
+        license={"license": "apache-2.0", "written_on_card": True},
+        gguf=True,
+        gguf_recheck=None,
+    )
+    assert "### GGUF quantization recheck" in gguf_no_recheck
+    assert "remain unmeasured" in gguf_no_recheck
+
+
+def test_stage_records_skips_unrecognized_report_extensions(tmp_path):
+    """PR #1386 codex review [P1]: unrecognized extensions, nested files, and unrecorded files in `<run_dir>/reports`
+    must never be uploaded; allowlisted report text files are redacted and known PNG plots are preserved."""
+    reports = tmp_path / "reports"
+    reports.mkdir(parents=True)
+    (reports / "debug.log").write_text("api_key: sk-secretvalue1234567890 /home/alice/secret\n", encoding="utf-8")
+    (reports / "raw.jsonl").write_text('{"host": "secret-box"}\n', encoding="utf-8")
+    (reports / "notes").write_text("password: supersecret\n", encoding="utf-8")
+    (reports / "unrelated.md").write_text("private notes\n", encoding="utf-8")
+    (reports / "nested").mkdir()
+    (reports / "nested" / "private.png").write_bytes(b"\x89PNG\r\n\x1a\nprivate")
+    (reports / "comparison.md").write_text("path=/home/alice/secret\n", encoding="utf-8")
+    png_bytes = b"\x89PNG\r\n\x1a\npng-data"
+    (reports / "tradeoff.png").write_bytes(png_bytes)
+
+    m = manifest()
+    write_manifest(tmp_path, m)
+    staged, _ = publish.stage_records(tmp_path, m, "# Report\n")
+    rels = {rel: path for path, rel in staged}
+    assert "reports/debug.log" not in rels
+    assert "reports/raw.jsonl" not in rels
+    assert "reports/notes" not in rels
+    assert "reports/unrelated.md" not in rels
+    assert "reports/nested/private.png" not in rels
+    assert "reports/tradeoff.png" in rels
+    assert rels["reports/tradeoff.png"].read_bytes() == png_bytes
+    assert "reports/comparison.md" in rels
+    cmp_text = rels["reports/comparison.md"].read_text(encoding="utf-8")
+    assert "/home/alice" not in cmp_text and hub_card.LOCAL_PATH_MARK in cmp_text
+
+
+def test_stage_records_collects_custom_report_out_dir(tmp_path):
+    """PR #1386 codex review [P2]/[P1]: files written via `report --out <custom_dir>` are staged during publish,
+    while unrelated files in a shared custom directory are excluded."""
+    run_dir = tmp_path / "run"
+    custom_out = tmp_path / "custom_reports"
+    run_dir.mkdir()
+    custom_out.mkdir()
+    (custom_out / "REPORT.md").write_text("# Detailed report\n", encoding="utf-8")
+    (custom_out / "comparison.md").write_text(f"path: {custom_out}/x\n", encoding="utf-8")
+    png_bytes = b"\x89PNG\r\n\x1a\ncustom-plot"
+    (custom_out / "budget_curve.png").write_bytes(png_bytes)
+    (custom_out / "env.txt").write_text("host: gpu-custom-box\n", encoding="utf-8")
+    (custom_out / "leak.log").write_text("secret: do-not-upload\n", encoding="utf-8")
+    (custom_out / "unrelated_notes.md").write_text("private notes from another project\n", encoding="utf-8")
+    (custom_out / "unrelated_screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nprivate-image")
+
+    m = manifest(events=[{
+        "event": "report", "status": "ok", "time": "t1",
+        "details": {"out": str(custom_out), "report_files": ["comparison.md", "budget_curve.png"]},
+    }])
+    write_manifest(run_dir, m)
+    staged, _ = publish.stage_records(run_dir, m, "# Report\n")
+    rels = {rel: path for path, rel in staged}
+    assert {"reports/REPORT.md", "reports/comparison.md", "reports/budget_curve.png", "reports/env.txt"} <= set(rels)
+    assert "reports/leak.log" not in rels
+    assert "reports/unrelated_notes.md" not in rels
+    assert "reports/unrelated_screenshot.png" not in rels
+    assert rels["reports/budget_curve.png"].read_bytes() == png_bytes
+    assert str(custom_out) not in rels["reports/comparison.md"].read_text(encoding="utf-8")
+    assert "gpu-custom-box" not in rels["reports/env.txt"].read_text(encoding="utf-8")
+
+    # Custom `--out` pointing to `<run_dir>` itself must also stay restricted to recorded report files (no recursion).
+    (run_dir / "REPORT.md").write_text("# Report\n", encoding="utf-8")
+    (run_dir / "comparison.md").write_text("| run |\n|---|\n", encoding="utf-8")
+    (run_dir / "private_note.md").write_text("do not upload\n", encoding="utf-8")
+    (run_dir / "sub").mkdir()
+    (run_dir / "sub" / "private_img.png").write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+    m_in = manifest(events=[{
+        "event": "report", "status": "ok", "time": "t2",
+        "details": {"out": str(run_dir), "report_files": ["comparison.md"]},
+    }])
+    write_manifest(run_dir, m_in)
+    staged_in, _ = publish.stage_records(run_dir, m_in, "# Report\n")
+    rels_in = {rel for _, rel in staged_in}
+    assert "reports/comparison.md" in rels_in
+    assert "reports/private_note.md" not in rels_in
+    assert "reports/sub/private_img.png" not in rels_in

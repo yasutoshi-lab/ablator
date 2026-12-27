@@ -529,7 +529,6 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
     assert (tmp_path / "reports" / "REPORT.md").exists()
-    assert (tmp_path / "reports" / "README.md").exists()
     assert (run_dir / "README.md").exists()
     assert (tmp_path / "reports" / "manifest.yaml").exists()
     card = (tmp_path / "reports" / "REPORT.md").read_text(encoding="utf-8")

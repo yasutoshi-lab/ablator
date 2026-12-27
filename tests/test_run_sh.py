@@ -122,6 +122,9 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
     for phase in ("provenance", "extract", "export", "report"):
         assert "--edited-device" not in got[phase]
     assert "--gguf" in got["export"]
+    assert "--gguf" not in got["publish"]
+    assert "--gguf" in got["publish-gguf"]
+    assert "--auto-private" in got["publish"] and "--auto-private" in got["publish-gguf"]
     assert "--out reports/x" in got["report"]
     assert "ABULATOR_MAX_MEMORY" in proc.stdout
 

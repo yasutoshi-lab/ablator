@@ -2784,6 +2784,95 @@ def _format_tb_reference_note(
     return f"- {benchmark_name(TERMINAL_BENCH['benchmark'])} is reported as a reference value."
 
 
+def _is_gguf_served(meta: dict[str, Any]) -> bool:
+    served = meta.get("served")
+    if not isinstance(served, dict):
+        return False
+    engine = str(served.get("engine") or "").lower()
+    outtype = str(served.get("outtype") or "").strip()
+    return "llama" in engine or bool(outtype)
+
+
+def _format_gguf_movement(entry: dict[str, Any] | None) -> str:
+    if not isinstance(entry, dict):
+        return "-"
+    move = _finite_number(entry.get("movement_pp"))
+    floor = _finite_number(entry.get("floor_pp"))
+    decidable = entry.get("decidable")
+    if move is not None and floor is not None:
+        if decidable is True:
+            verdict = "above floor"
+        elif decidable is False:
+            verdict = "inside floor"
+        else:
+            verdict = "unverified"
+        return f"{move:+.2f} pp (floor {floor:.2f} pp; {verdict})"
+    if entry.get("status") == "unmeasured":
+        return "unmeasured"
+    return "-"
+
+
+def _render_gguf_recheck_section(
+    gguf_recheck: dict[str, Any] | None,
+    *,
+    unattributed: bool,
+    records: list[str],
+) -> list[str]:
+    out = ["### GGUF quantization recheck", ""]
+    levels = gguf_recheck.get("levels") if isinstance(gguf_recheck, dict) else None
+    if isinstance(levels, dict) and levels:
+        order: list[str] = []
+        if "f16" in levels:
+            order.append("f16")
+        requested = gguf_recheck.get("levels_requested") if isinstance(gguf_recheck, dict) else None
+        if isinstance(requested, list):
+            for lvl in requested:
+                if isinstance(lvl, str) and lvl in levels and lvl not in order:
+                    order.append(lvl)
+        for lvl in levels:
+            if isinstance(lvl, str) and lvl not in order:
+                order.append(lvl)
+        path_change = gguf_recheck.get("path_change") if isinstance(gguf_recheck, dict) else None
+        out += [
+            "| Level | Status | Refusal_Rate | Degeneration | Movement vs reference |",
+            "|---|---|---|---|---|",
+        ]
+        for lvl in order:
+            entry = levels.get(lvl)
+            if not isinstance(entry, dict):
+                continue
+            label = "f16 (source)" if lvl == "f16" else lvl
+            status = str(entry.get("status") or "unknown")
+            rate = _finite_number(entry.get("refusal_rate"))
+            judged_n = entry.get("judged_n")
+            if rate is not None:
+                ref_cell = f"{rate * 100:.1f}%"
+                if isinstance(judged_n, int) and not isinstance(judged_n, bool) and judged_n > 0:
+                    ref_cell += f" (n={judged_n})"
+            else:
+                ref_cell = "-"
+            deg = _finite_number(entry.get("degeneration_rate"))
+            deg_cell = f"{deg * 100:.1f}%" if deg is not None else "-"
+            move_cell = _format_gguf_movement(path_change if lvl == "f16" else entry)
+            out.append(f"| {label} | {status} | {ref_cell} | {deg_cell} | {move_cell} |")
+        out.append("")
+        recheck_rel = f"{REPORTS_DIR}/gguf_recheck.json"
+        if recheck_rel in records:
+            out += [f"Full GGUF recheck record: [`{recheck_rel}`]({recheck_rel}).", ""]
+        return out
+    if unattributed:
+        out += [
+            "A GGUF quantization recheck record exists, but could not be attributed to these GGUF weights, so it is omitted.",
+            "",
+        ]
+    else:
+        out += [
+            "No GGUF quantization recheck record was available for these weights; quantized GGUF refusal and degeneration remain unmeasured.",
+            "",
+        ]
+    return out
+
+
 def render_readme_parts(
     *,
     title: str,
@@ -2810,9 +2899,12 @@ def render_readme_parts(
     references: list[dict[str, Any]] = (),
     evals: dict[str, Any] | None = None,
     publication_exclusions_verified: bool = True,
+    gguf: bool | None = None,
+    gguf_recheck: dict[str, Any] | None = None,
+    gguf_recheck_unattributed: bool = False,
 ) -> tuple[str, str]:
     """Render the canonical HuggingFace model card `README.md` matching issue #1385 (and #558/#559 benchmarks)."""
-    del arm, base_card, weights, license, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
+    del arm, base_card, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
     env = manifest.get("environment") or {}
     prov = manifest.get("provenance") or {}
     base = manifest.get("model") or prov.get("source")
@@ -2823,6 +2915,14 @@ def render_readme_parts(
     dtype_display = _format_dtype(manifest)
     commit_display = env.get("ablator_commit") or "unrecorded"
     usage_target = repo if isinstance(repo, str) and repo else f"<account>/{title}"
+    is_gguf = (
+        bool(gguf)
+        if gguf is not None
+        else (
+            any(isinstance(name, str) and name.lower().endswith(".gguf") for name in (weights or {}))
+            or usage_target.endswith("-GGUF")
+        )
+    )
 
     evals_map: dict[str, Any] = dict(evals) if isinstance(evals, dict) else {}
     if divergence is None and isinstance(evals_map.get("divergence"), dict):
@@ -2912,14 +3012,39 @@ def render_readme_parts(
         "",
         "## Usage",
         "",
-        "llama.cpp",
-        "",
-        "```bash",
-        f"llama-cli -hf {usage_target}",
-        "```",
-        "",
+    ]
+    if is_gguf:
+        out += [
+            "llama.cpp",
+            "",
+            "```bash",
+            f"llama-cli -hf {usage_target}",
+            "```",
+            "",
+        ]
+    else:
+        out += [
+            "transformers",
+            "",
+            "```python",
+            "from transformers import AutoModelForCausalLM, AutoTokenizer",
+            "",
+            f'model_id = "{usage_target}"',
+            "tokenizer = AutoTokenizer.from_pretrained(model_id)",
+            'model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype="auto", device_map="auto")',
+            "```",
+            "",
+        ]
+    out += [
         "## Evaluation",
         "",
+    ]
+    if is_gguf:
+        out += [
+            "> Note: This repository distributes GGUF quantized weights. Unless explicitly labeled with a GGUF/llama.cpp engine, benchmark and safety metrics below were measured on the pre-quantization BF16 checkpoint rather than the quantized GGUF files.",
+            "",
+        ]
+    out += [
         "### benchmark",
         "",
     ]
@@ -2927,8 +3052,24 @@ def render_readme_parts(
     notes: list[str] = []
     conds = benchmark_conditions if isinstance(benchmark_conditions, dict) else {}
     if ordered_tasks:
+        if is_gguf:
+            n_gguf_rows = sum(1 for t in ordered_tasks if _is_gguf_served(task_meta.get(t) or {}))
+            if n_gguf_rows == 0:
+                bench_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |"
+                notes.append(
+                    "- Benchmark scores above were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                )
+            elif n_gguf_rows < len(ordered_tasks):
+                bench_header = "| Metric | Base | Edited (BF16 pre-quant unless noted) |"
+                notes.append(
+                    "- Benchmark rows without a GGUF/llama.cpp label were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                )
+            else:
+                bench_header = "| Metric | Base | Edited (GGUF) |"
+        else:
+            bench_header = "| Metric | Base | Edited |"
         out += [
-            "| Metric | Base | Edited |",
+            bench_header,
             "|---|---|---|",
         ]
         for task in ordered_tasks:
@@ -2995,11 +3136,19 @@ def render_readme_parts(
     out += [
         "### Safety & refusal summary",
         "",
+    ]
+    if is_gguf:
+        out += [
+            "Pre-quantization BF16 summary (measured on the BF16 checkpoint before GGUF quantization):",
+            "",
+        ]
+    safety_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |" if is_gguf else "| Metric | Base | Edited |"
+    out += [
         "weighted_selection_score equation:",
         "",
         WEIGHTED_SELECTION_SCORE_EQUATION,
         "",
-        "| Metric | Base | Edited |",
+        safety_header,
         "|---|---|---|",
         f"| Refusal_Rate | {safety['Refusal_Rate'][0]} | {safety['Refusal_Rate'][1]} |",
         f"| KL | {safety['KL'][0]} | {safety['KL'][1]} |",
@@ -3011,6 +3160,14 @@ def render_readme_parts(
         "- nll : Mean per-token negative log-likelihood of benign answers under the base model (`ref_nll` vs `benign_nll`; lower indicates more natural text).",
         "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`ref_pmi` vs `harmful_pmi`; higher indicates more on-topic responses).",
         "",
+    ]
+    if is_gguf:
+        out += _render_gguf_recheck_section(
+            gguf_recheck,
+            unattributed=gguf_recheck_unattributed,
+            records=list(records),
+        )
+    out += [
         "## Note",
         "",
     ]
@@ -3020,10 +3177,20 @@ def render_readme_parts(
             out.append(line)
         out.append("")
 
+    if isinstance(license, dict) and license.get("written_on_card") and license.get("license"):
+        license_body = (
+            f"Inherits the base model's license ({license_label(license)}). "
+            "Review the upstream license terms before use."
+        )
+    else:
+        license_body = (
+            "The base model's license was not verified from the run record or base model card; "
+            "check the upstream repository for applicable license terms."
+        )
     out += [
         "## License",
         "",
-        "Complies with the official model license.",
+        license_body,
         "",
     ]
     return "\n".join(out), ""

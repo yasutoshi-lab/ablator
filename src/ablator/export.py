@@ -1253,19 +1253,23 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     if imatrix is not None:
         block["imatrix"] = imatrix_provenance(imatrix)
     decision_ref, source_entry = reference, None
+    produced_files: list[str] = []
     if source is None:
         for level in levels:
             block["levels"][level] = unmeasured_level(level, reference, m_tests,
                                                       "the arm is a hub model id, so there is no artifact "
                                                       "directory to convert")
     else:
+        f16_path = out_dir / "model-f16.gguf"
         try:
-            f16 = convert_to_gguf(source, out_dir / "model-f16.gguf", llama)
+            f16 = convert_to_gguf(source, f16_path, llama)
         except (RuntimeError, OSError) as exc:
+            f16_path.unlink(missing_ok=True)
             for level in levels:
                 block["levels"][level] = unmeasured_level(level, reference, m_tests,
                                                           f"the f16 conversion did not run: {exc}")
         else:
+            produced_files.append(f16.name)
             # The source is read through the path the levels are read on. Without it the record cannot say
             # whether a movement came from the quantization or from the reader (issue #67).
             try:
@@ -1286,8 +1290,10 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     gguf = (quantize(f16, out, level, llama, imatrix=imatrix)
                             if imatrix is not None else quantize(f16, out, level, llama))
                 except (RuntimeError, OSError) as exc:
+                    out.unlink(missing_ok=True)
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
+                produced_files.append(gguf.name)
                 try:
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
@@ -1304,6 +1310,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
                 block["levels"][level] = entry
 
+    block["produced_files"] = produced_files
     block["reference"] = decision_ref
     block["same_path_read"] = bool(decision_ref.get("same_path"))
     # The recovery is read on the generation side, against the source level on the same path, and the proxy

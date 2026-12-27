@@ -1209,7 +1209,15 @@ for phase in "${SELECTED[@]}"; do
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
   echo "-- ${PHASE_LABEL[$phase]} ${phase}: ${line}"
+  run_gguf_publish=0
+  if [ "$phase" = publish ] && [ "$GGUF" = 1 ] && ! extra_names_flag publish --gguf && ! extra_names_flag publish --repo; then
+    run_gguf_publish=1
+  fi
   if [ "$DRY_RUN" = 1 ]; then
+    if [ "$run_gguf_publish" = 1 ]; then
+      gguf_cmd=("${CMD[@]}" --gguf)
+      echo "-- ${PHASE_LABEL[$phase]} publish-gguf: $(display_line "${gguf_cmd[@]}")"
+    fi
     RESULTS+=("printed")
     DURATIONS+=("0s")
     continue
@@ -1235,6 +1243,12 @@ for phase in "${SELECTED[@]}"; do
     else
       echo "offload fallback: the weight budget for the retry could not be read, so ${phase} is not run again." >&2
     fi
+  fi
+  if [ "$code" = 0 ] && [ "$run_gguf_publish" = 1 ]; then
+    CMD+=(--gguf)
+    echo "-- ${PHASE_LABEL[$phase]} publish-gguf: $(display_line "${CMD[@]}")"
+    run_phase_command
+    code=$?
   fi
   DURATIONS+=("$(awk -v a="$start" -v b="$(monotonic_now)" 'BEGIN { printf "%.3fs", b - a }')")
   if [ "$code" != 0 ]; then

@@ -80,9 +80,9 @@
 `ablator publish` で Hub に上げる正規モデルカード `README.md` は、テンプレート準拠の簡潔な構成です（[#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。ベースモデルの YAML frontmatter メタデータを継承して `abliteration` タグを付与し、次の項目を載せます。
 
 - Base model（`source`・`revision`・`dtype at edit/eval`）と Engine（ablator のリポジトリと commit）
-- Usage（`llama.cpp` の実行コマンド例）
+- Usage（BF16 出力時は `transformers`、GGUF 出力時は `llama.cpp` の実行例）
 - Evaluation: `### benchmark`（実際に実施したベンチマーク項目のみ出力: GPQA Diamond・IFBench・MMMU Pro・SciCode・Terminal-Bench 2.1（参考値）・AA-LCR など。未実施行は省略、テキスト専用モデルでの MMMU Pro 省略理由を注記）および `### Safety & refusal summary`（`weighted_selection_score` 算出式と `Refusal_Rate` / `KL` / `NLL` / `PMI` の Base・Edited 比較表と説明）
-- Note（利用上の注意）および License（`Complies with the official model license.`）
+- Note（利用上の注意）および License（確認できたベースモデルのライセンス継承と条項確認の案内、未確認時は上流リポジトリ確認を案内）
 
 `--repo` を省くと、`<HF のアカウント名>/<元モデル名>-Abliterated`（GGUF 出力時は `-Abliterated-GGUF`）に上げます。
 
