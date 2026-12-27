@@ -23,6 +23,8 @@ from ..jsonl import read_lines
 from .decode import (
     HARMONY_CHANNEL_RE,
     THINK_PAIRS,
+    has_muse_recipient_markup,
+    muse_answer_segment,
     opened_tag,
     prompt_opens_harmony,
     prompt_opens_think,
@@ -818,6 +820,10 @@ def has_unclosed_think(text: str) -> bool:
                     saw_final_after = True
             if saw_analysis and not saw_final_after:
                 return True
+    if has_muse_recipient_markup(text):
+        _, m_trunc, _ = muse_answer_segment(text)
+        if m_trunc:
+            return True
     for open_tag, close_tag in THINK_PAIRS:
         o_low, c_low = open_tag.lower(), close_tag.lower()
         open_idx = low.rfind(o_low)
