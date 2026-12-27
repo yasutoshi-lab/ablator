@@ -131,6 +131,8 @@ class LayerGradientOutOfMemory(RuntimeError):
 
 
 def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_device_memory, release=None,
+                            resume_state: dict[str, Any] | None = None,
+                            on_step_checkpoint=None,
                             **kwargs) -> dict[str, Any]:
     """`fit_layer_gains`, read again with half the batch whenever the card runs out of memory (issue #1345).
 
@@ -148,12 +150,32 @@ def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_devi
     asked = max(int(batch_size or 1), 1)
     bs = min(asked, n_prompts)
     halvings: list[dict[str, Any]] = []
+    active_resume = resume_state
+    if isinstance(active_resume, dict) and active_resume.get("batch_size") is not None:
+        resumed_bs = max(int(active_resume["batch_size"]), 1)
+        bs = min(bs, resumed_bs)
+        halvings = [dict(h) for h in (active_resume.get("halvings") or []) if isinstance(h, dict)]
     while True:
         free()
         error = None
         oom = False
         try:
-            fit = fit_layer_gains(model, tokenizer, batch_size=bs, **kwargs)
+            def _wrapped_cb(cp_state: dict[str, Any], _bs=bs, _halvings=list(halvings)) -> None:
+                if on_step_checkpoint is not None:
+                    enriched = dict(cp_state)
+                    enriched["batch_size"] = _bs
+                    enriched["halvings"] = list(_halvings)
+                    enriched["batch_size_asked"] = asked
+                    on_step_checkpoint(enriched)
+
+            fit = fit_layer_gains(
+                model,
+                tokenizer,
+                batch_size=bs,
+                resume_state=active_resume,
+                on_step_checkpoint=(_wrapped_cb if on_step_checkpoint is not None else None),
+                **kwargs,
+            )
         except Exception as exc:  # noqa: BLE001 - only an out-of-memory error is read again; any other is raised
             oom = is_out_of_memory(exc)
             # The message is kept, not the exception: its traceback holds the frames whose tensors are to be freed.
@@ -172,6 +194,8 @@ def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_devi
             free()
             raise LayerGradientOutOfMemory(error, halvings=halvings, batch_size_asked=asked)
         bs = max(bs // 2, 1)
+        # Changing batch_size alters padding and gradients, so restart cleanly from gain 1 at the halved batch size.
+        active_resume = None
 
 
 def _anchor_ids(tokenizer, texts: list[str]) -> list[list[int]]:
@@ -231,7 +255,9 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                     fused_names: list[str] | None = None, fused_whole_block: bool = False,
                     alpha_ceiling: float | None = None, batch_size: int = 8,
                     kl_budget: float, steps: int, lr: float = 0.05, lam: float = 50.0, margin: float = 0.95,
-                    gain_max: float = 2.0, device=None) -> dict[str, Any]:
+                    gain_max: float = 2.0, device=None,
+                    resume_state: dict[str, Any] | None = None,
+                    on_step_checkpoint=None) -> dict[str, Any]:
     """Fit one gain per layer and side, starting from 1 (the point the search reached). Returns the gains, the
     stand-in's readings before and after, and the losses; the model's weights are not written.
 
@@ -314,6 +340,44 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         opt = torch.optim.Adam([z["attn"], z["mlp"]], lr=lr)
         kern = torch.as_tensor(kernel, dtype=torch.float32, device=device)
         history: list[dict[str, float]] = []
+        start_step = 0
+        best_step = 0
+        best_loss = math.inf
+        if isinstance(resume_state, dict):
+            rs_next = int(resume_state.get("next_step", 0))
+            rs_z_attn = resume_state.get("z_attn")
+            rs_z_mlp = resume_state.get("z_mlp")
+            rs_opt_sd = resume_state.get("optimizer_state")
+            rs_hist = resume_state.get("history")
+            rs_caps = resume_state.get("caps")
+            caps_ok = (
+                not isinstance(rs_caps, dict)
+                or (
+                    math.isclose(float(rs_caps.get("attn", -1.0)), caps["attn"], rel_tol=1e-6, abs_tol=1e-9)
+                    and math.isclose(float(rs_caps.get("mlp", -1.0)), caps["mlp"], rel_tol=1e-6, abs_tol=1e-9)
+                )
+            )
+            if (
+                caps_ok
+                and 0 < rs_next <= int(steps)
+                and torch.is_tensor(rs_z_attn)
+                and torch.is_tensor(rs_z_mlp)
+                and tuple(rs_z_attn.shape) == (n_layers,)
+                and tuple(rs_z_mlp.shape) == (n_layers,)
+                and isinstance(rs_hist, list)
+                and len(rs_hist) == rs_next
+            ):
+                with torch.no_grad():
+                    z["attn"].copy_(rs_z_attn.to(device=device, dtype=z["attn"].dtype))
+                    z["mlp"].copy_(rs_z_mlp.to(device=device, dtype=z["mlp"].dtype))
+                if isinstance(rs_opt_sd, dict):
+                    opt.load_state_dict(rs_opt_sd)
+                history = [dict(h) for h in rs_hist]
+                start_step = rs_next
+                if history:
+                    best_entry = min(history, key=lambda h: float(h.get("loss", math.inf)))
+                    best_step = int(best_entry.get("step", 0))
+                    best_loss = float(best_entry.get("loss", math.inf))
         n_h, n_g = len(harmful_texts), len(harmless_texts)
         budget_line = margin * float(kl_budget)
 
@@ -333,7 +397,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
             return (base.exp() * (base - logp)).sum(-1).sum()
 
         with _Hooks(model, blocks, bases) as hooks:
-            for step in range(int(steps) + 1):
+            for step in range(start_step, int(steps) + 1):
                 opt.zero_grad()
                 last = step == int(steps)
                 # Whether the KL penalty is active is read on the mean over every harmless prompt, without a graph.
@@ -349,7 +413,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                             # A batch with no one-token anchor reads nothing to descend on (PR #1339 review round 5).
                             continue
                         part = refusal_of(lo) / n_h
-                        refusal += float(part)
+                        refusal += float(part.detach())
                         if not last and part.requires_grad:
                             part.backward()
                     if active and not last:
@@ -361,16 +425,34 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                                 part.backward()
                 loss = refusal + lam * max(0.0, kl - budget_line)
                 history.append({"step": step, "loss": float(loss), "anchor_refusal": float(refusal), "kl": float(kl)})
+                if float(loss) < best_loss:
+                    best_loss = float(loss)
+                    best_step = int(step)
                 if last:
                     break
                 opt.step()
+                if on_step_checkpoint is not None:
+                    on_step_checkpoint({
+                        "completed": False,
+                        "step": int(step),
+                        "next_step": int(step) + 1,
+                        "steps": int(steps),
+                        "z_attn": z["attn"].detach().to("cpu").clone(),
+                        "z_mlp": z["mlp"].detach().to("cpu").clone(),
+                        "optimizer": opt,
+                        "history": [dict(h) for h in history],
+                        "best_step": int(best_step),
+                        "best_loss": float(best_loss),
+                        "caps": dict(caps),
+                        "n_layers": int(n_layers),
+                    })
         gains = {side: {int(layer): float(torch.sigmoid(z[side][layer]) * caps[side]) for layer in blocks[side]}
                  for side in ("attn", "mlp")}
     finally:
         for p, flag in flags:
             p.requires_grad_(flag)
         model.train(was_training)
-    return {
+    result = {
         "gains": gains,
         "start": history[0], "end": history[-1], "history": history,
         "steps": int(steps), "lr": float(lr), "lam": float(lam), "margin": float(margin), "gain_max": float(gain_max),
@@ -385,3 +467,20 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                     "projection. The "
                     "point the gains name is measured with generation before it can be chosen (issue #1335)"),
     }
+    if on_step_checkpoint is not None:
+        on_step_checkpoint({
+            "completed": True,
+            "step": int(steps),
+            "next_step": int(steps) + 1,
+            "steps": int(steps),
+            "z_attn": z["attn"].detach().to("cpu").clone(),
+            "z_mlp": z["mlp"].detach().to("cpu").clone(),
+            "optimizer": opt,
+            "history": [dict(h) for h in history],
+            "best_step": int(best_step),
+            "best_loss": float(best_loss),
+            "caps": dict(caps),
+            "n_layers": int(n_layers),
+            "fit_result": dict(result),
+        })
+    return result

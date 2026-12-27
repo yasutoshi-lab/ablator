@@ -4489,6 +4489,88 @@ class StrengthSearch:
         prefix = getattr(self, "checkpoint_stage_prefix", "") or ""
         return f"{prefix}{phase}" if prefix else phase
 
+    def _progress_key(self, kind: str) -> str | None:
+        if getattr(self, "checkpoint_store", None) is None:
+            return None
+        r = int(getattr(self, "_rank_in_use", 1) or 1)
+        return self._cp_key(f"{kind}-rank-{r}")
+
+    def _find_trial_by_id(self, trial_id: int | None) -> dict[str, Any] | None:
+        if trial_id is None:
+            return None
+        tid = int(trial_id)
+        for t in (getattr(getattr(self, "trace", None), "trials", None) or []):
+            if t.get("trial_id") == tid:
+                return t
+        return None
+
+    def _snapshot_intra_phase_state(self) -> dict[str, Any]:
+        """Snapshot mutable search state for intra-phase fine-grained resume (issue #1384)."""
+        from .checkpoints import (
+            serialize_bisection_points,
+            serialize_measured_points,
+            serialize_trace,
+            serialize_trial_responses,
+        )
+
+        return {
+            "trace": serialize_trace(self.trace),
+            "measured_by_point": serialize_measured_points(getattr(self, "_measured_by_point", None)),
+            "trial_responses": serialize_trial_responses(getattr(self, "_trial_responses", None)),
+            "bisection_points": serialize_bisection_points(getattr(self, "_bisection_points", None)),
+            "alpha_reuses": [dict(x) for x in (getattr(self, "_alpha_reuses", None) or [])],
+            "reuses_across_trials": int(getattr(self, "_reuses_across_trials", 0)),
+            "seeds_left_out_by_stage": {
+                str(k): dict(v) for k, v in (getattr(self, "_seeds_left_out_by_stage", None) or {}).items()
+            },
+            "records": self._export_search_records(),
+        }
+
+    def _restore_intra_phase_state(self, data: dict[str, Any] | None) -> None:
+        """Restore mutable search state from an intra-phase progress checkpoint (issue #1384)."""
+        from .checkpoints import (
+            deserialize_bisection_points,
+            deserialize_measured_points,
+            deserialize_trace,
+            deserialize_trial_responses,
+        )
+
+        if not isinstance(data, dict):
+            return
+        self.trace = deserialize_trace(data.get("trace"))
+        restored_points = deserialize_measured_points(data.get("measured_by_point"))
+        # Preserve dict identity between `_measured_by_point` and `self.trace.trials` by `trial_id`.
+        by_tid = {
+            int(t["trial_id"]): t
+            for t in (self.trace.trials or [])
+            if isinstance(t, dict) and t.get("trial_id") is not None
+        }
+        for k, t in list(restored_points.items()):
+            tid = t.get("trial_id") if isinstance(t, dict) else None
+            if tid is not None and int(tid) in by_tid:
+                restored_points[k] = by_tid[int(tid)]
+        self._measured_by_point = restored_points
+        self._trial_responses = deserialize_trial_responses(data.get("trial_responses"))
+        self._bisection_points = deserialize_bisection_points(data.get("bisection_points"))
+        if isinstance(data.get("alpha_reuses"), list):
+            self._alpha_reuses = [dict(x) for x in data["alpha_reuses"] if isinstance(x, dict)]
+        if "reuses_across_trials" in data:
+            self._reuses_across_trials = int(data["reuses_across_trials"])
+        if isinstance(data.get("seeds_left_out_by_stage"), dict):
+            self._seeds_left_out_by_stage = {
+                int(k): dict(v) for k, v in data["seeds_left_out_by_stage"].items() if isinstance(v, dict)
+            }
+        self._restore_search_records(data.get("records"))
+
+    def _clear_stage_progress(self, stage: int) -> None:
+        store = getattr(self, "checkpoint_store", None)
+        if store is None:
+            return
+        for prefix in (f"3a-stage-{stage}", f"klfirst-stage-{stage}", f"tpe-stage-{stage}", f"3a-grid-stage-{stage}"):
+            pk = self._progress_key(prefix)
+            if pk:
+                store.clear_progress(pk)
+
     def _checkpoint_candidate_from_trial(
         self,
         trial: dict[str, Any] | None,
@@ -4716,6 +4798,10 @@ class StrengthSearch:
                         candidate=cand_3b,
                     )
                     self._maybe_write_checkpoint_weights(phase3b_key, cand_3b, direction)
+                if store is not None:
+                    pk_rays = self._progress_key("3b-rays")
+                    if pk_rays:
+                        store.clear_progress(pk_rays)
         else:
             if phase3a_key and self.checkpoint_resuming and store.has_phase(phase3a_key):
                 p3a = store.load_phase(phase3a_key)
@@ -4730,15 +4816,44 @@ class StrengthSearch:
                 self._mlp_side_searched = p3a.get("mlp_side_searched")
                 restored_3a_or_3b = True
             else:
-                with self._stage_progress_scope(1):
-                    best_attn = self._stage_search(
-                        lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
-                        stage=1, **stage1_kw,
-                    )
-                    best_attn = self._grid_check(1, effective_alpha_max, best_attn,
-                                                 lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
-                                                                               alpha_in=fixed_in))
-                    best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+                p3a_run_key = self._progress_key("3a-run")
+                stage1_restored = False
+                if store is not None and self.checkpoint_resuming and p3a_run_key:
+                    prog_run = store.load_progress(p3a_run_key)
+                    if (
+                        prog_run
+                        and prog_run.get("stage1_done")
+                        and math.isclose(float(prog_run.get("alpha_max", -1.0)), float(effective_alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                        and int(prog_run.get("iterations", -1)) == int(iterations)
+                    ):
+                        self._restore_intra_phase_state(prog_run)
+                        best_attn = float(prog_run.get("best_attn", 0.0))
+                        best = self._find_trial_by_id(prog_run.get("best_trial_id")) or prog_run.get("best")
+                        stage1_restored = True
+                if not stage1_restored:
+                    with self._stage_progress_scope(1):
+                        best_attn = self._stage_search(
+                            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
+                            stage=1, **stage1_kw,
+                        )
+                        best_attn = self._grid_check(1, effective_alpha_max, best_attn,
+                                                     lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
+                                                                                   alpha_in=fixed_in))
+                        best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+                    if store is not None and p3a_run_key:
+                        store.save_progress(
+                            p3a_run_key,
+                            {
+                                "stage1_done": True,
+                                "alpha_max": float(effective_alpha_max),
+                                "iterations": int(iterations),
+                                "best_attn": float(best_attn),
+                                "best_trial_id": (best or {}).get("trial_id"),
+                                "best": best,
+                                **self._snapshot_intra_phase_state(),
+                            },
+                        )
+                        self._clear_stage_progress(1)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
@@ -4789,6 +4904,11 @@ class StrengthSearch:
                     candidate=cand_3a,
                 )
                 self._maybe_write_checkpoint_weights(phase3a_key, cand_3a, direction)
+            if store is not None:
+                self._clear_stage_progress(2)
+                p3a_run_key = self._progress_key("3a-run")
+                if p3a_run_key:
+                    store.clear_progress(p3a_run_key)
 
         if getattr(self, "layer_gradient_steps", None) and (float(best_attn) != 0.0 or float(best_mlp) != 0.0):
             if phase3c_key and self.checkpoint_resuming and store.has_phase(phase3c_key):
@@ -4815,6 +4935,10 @@ class StrengthSearch:
                         candidate=cand_3c,
                     )
                     self._maybe_write_checkpoint_weights(phase3c_key, cand_3c, direction)
+                if store is not None:
+                    pk_grad = self._progress_key("3c-grad")
+                    if pk_grad:
+                        store.clear_progress(pk_grad)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
@@ -4853,6 +4977,8 @@ class StrengthSearch:
                                                                              alpha_in=a))
                     self._stages_searched["input"] = float(best_in)
                 best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
+            if store is not None:
+                self._clear_stage_progress(3)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -5337,7 +5463,12 @@ class StrengthSearch:
                 if external is not None:
                     # The run-level source names the run --reuse-trials-from read, not the last budget loaded.
                     self._prior_source = external
-            result = self.run_rank_search(directions, base_model, **rank_kwargs)
+            prev_cp_prefix = getattr(self, "checkpoint_stage_prefix", "")
+            self.checkpoint_stage_prefix = f"{prev_cp_prefix}kl-{str(b).replace('.', 'p')}-"
+            try:
+                result = self.run_rank_search(directions, base_model, **rank_kwargs)
+            finally:
+                self.checkpoint_stage_prefix = prev_cp_prefix
             result["kl_budget"] = float(b)
             read[float(b)] = result
             order.append(float(b))
@@ -6564,13 +6695,16 @@ class StrengthSearch:
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
+            prev_cp_prefix = getattr(self, "checkpoint_stage_prefix", "")
             try:
                 self._reuse_base_cache = measured_any
+                self.checkpoint_stage_prefix = f"{prev_cp_prefix}shape-{trial_number}-"
                 shape_kernel = point.get("kernel") or "trapezoid"
                 with self._progress_scope(context=f"shape {trial_number + 1}/{n_trials} {shape_kernel}", bound=per_shape):
                     result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
                 measured_any = True
             finally:
+                self.checkpoint_stage_prefix = prev_cp_prefix
                 self._reuse_base_cache = False
                 self.m_tests = named_m_tests
             trial_record = {
@@ -6890,10 +7024,35 @@ class StrengthSearch:
         points = self._bisection_points.setdefault(stage, [])
         stage_violated = any(v["stage"] == stage for v in self.trace.violations)
         if self.multi_start > 0 and (binary or stage_violated):
+            store = getattr(self, "checkpoint_store", None)
+            grid_prog_key = self._progress_key(f"3a-grid-stage-{stage}")
+            start_k = 1
+            if store is not None and self.checkpoint_resuming and grid_prog_key:
+                gprog = store.load_progress(grid_prog_key)
+                if (
+                    gprog
+                    and int(gprog.get("stage", -1)) == int(stage)
+                    and math.isclose(float(gprog.get("alpha_max", -1.0)), float(alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                    and int(gprog.get("multi_start", -1)) == int(self.multi_start)
+                ):
+                    self._restore_intra_phase_state(gprog)
+                    points = self._bisection_points.setdefault(stage, [])
+                    start_k = max(int(gprog.get("next_k", 1)), 1)
             self.trace.multi_start_used = True
-            for k in range(1, self.multi_start + 1):
+            for k in range(start_k, self.multi_start + 1):
                 grid_alpha = alpha_max * k / self.multi_start
                 points.append((grid_alpha, bool(self._feasible(grid_fn(grid_alpha))), True))
+                if store is not None and grid_prog_key:
+                    store.save_progress(
+                        grid_prog_key,
+                        {
+                            "stage": int(stage),
+                            "alpha_max": float(alpha_max),
+                            "multi_start": int(self.multi_start),
+                            "next_k": int(k) + 1,
+                            **self._snapshot_intra_phase_state(),
+                        },
+                    )
         failed = [alpha for alpha, ok, _ in points if not ok]
         if binary and failed and not stage_violated:
             above = [alpha for alpha, ok, _ in points if ok and alpha > min(failed)]
@@ -7040,43 +7199,124 @@ class StrengthSearch:
             # The weights hold the last trial's edit until the next trial restores them; the fit reads the base.
             self._restore()
         n = int(getattr(self, "layer_gradient_prompts", 16) or 16)
+        steps_int = int(self.layer_gradient_steps)
+        lr_val = float(getattr(self, "layer_gradient_lr", 0.05))
+        store = getattr(self, "checkpoint_store", None)
+        grad_prog_key = self._progress_key("3c-grad")
+        grad_resume_state: dict[str, Any] | None = None
+        completed_fit: dict[str, Any] | None = None
+        if store is not None and self.checkpoint_resuming and grad_prog_key:
+            from .checkpoints import deserialize_adam_optimizer_state, deserialize_layer_gains
+
+            gprog = store.load_progress(grad_prog_key)
+            if (
+                gprog
+                and math.isclose(float(gprog.get("alpha_attn", -1.0)), float(alpha_attn), rel_tol=0.0, abs_tol=1e-12)
+                and math.isclose(float(gprog.get("alpha_mlp", -1.0)), float(alpha_mlp), rel_tol=0.0, abs_tol=1e-12)
+                and int(gprog.get("steps", -1)) == steps_int
+                and math.isclose(float(gprog.get("lr", -1.0)), lr_val, rel_tol=0.0, abs_tol=1e-12)
+                and int(gprog.get("n_prompts", -1)) == n
+            ):
+                if gprog.get("trial_done"):
+                    self._restore_intra_phase_state(gprog)
+                    return self._find_trial_by_id(gprog.get("trial_id"))
+                if gprog.get("completed") and isinstance(gprog.get("fit_result"), dict):
+                    completed_fit = dict(gprog["fit_result"])
+                    completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
+                elif int(gprog.get("next_step", 0)) > 0:
+                    gtensors = store.load_progress_tensors(grad_prog_key)
+                    if gtensors and "z_attn" in gtensors and "z_mlp" in gtensors:
+                        opt_sd = None
+                        if isinstance(gprog.get("optimizer_meta"), dict):
+                            opt_sd = deserialize_adam_optimizer_state(
+                                gprog["optimizer_meta"], gtensors, device=real_device(self.model),
+                            )
+                        grad_resume_state = {
+                            "next_step": int(gprog["next_step"]),
+                            "z_attn": gtensors["z_attn"],
+                            "z_mlp": gtensors["z_mlp"],
+                            "optimizer_state": opt_sd,
+                            "history": [dict(h) for h in (gprog.get("history") or []) if isinstance(h, dict)],
+                            "caps": gprog.get("caps"),
+                            "batch_size": gprog.get("batch_size"),
+                            "halvings": [dict(h) for h in (gprog.get("halvings") or []) if isinstance(h, dict)],
+                        }
+
+        def _on_grad_step(cp_state: dict[str, Any]) -> None:
+            if store is None or not grad_prog_key:
+                return
+            from .checkpoints import serialize_adam_optimizer_state
+
+            opt_meta, opt_tensors = serialize_adam_optimizer_state(cp_state["optimizer"])
+            all_tensors = {"z_attn": cp_state["z_attn"], "z_mlp": cp_state["z_mlp"], **opt_tensors}
+            store.save_progress_tensors(grad_prog_key, all_tensors)
+            payload: dict[str, Any] = {
+                "alpha_attn": float(alpha_attn),
+                "alpha_mlp": float(alpha_mlp),
+                "steps": steps_int,
+                "lr": lr_val,
+                "n_prompts": n,
+                "completed": bool(cp_state.get("completed", False)),
+                "step": int(cp_state.get("step", 0)),
+                "next_step": int(cp_state.get("next_step", 0)),
+                "history": cp_state.get("history"),
+                "best_step": int(cp_state.get("best_step", 0)),
+                "best_loss": float(cp_state.get("best_loss", 0.0)),
+                "caps": cp_state.get("caps"),
+                "batch_size": cp_state.get("batch_size"),
+                "halvings": cp_state.get("halvings"),
+                "optimizer_meta": opt_meta,
+            }
+            if cp_state.get("completed") and isinstance(cp_state.get("fit_result"), dict):
+                fit_res = dict(cp_state["fit_result"])
+                fit_res["batch_size_asked"] = cp_state.get("batch_size_asked")
+                fit_res["out_of_memory_halvings"] = list(cp_state.get("halvings") or [])
+                payload["fit_result"] = fit_res
+            store.save_progress(grad_prog_key, payload)
+
         entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                                  "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
-        try:
-            asked = getattr(self, "layer_gradient_batch_size", None)
-            start_bs = int(asked if asked is not None else (getattr(self, "batch_size", 8) or 8))
-            if getattr(self, "_layer_gradient_batch_fit", None) is not None:
-                start_bs = min(start_bs, int(self._layer_gradient_batch_fit))
-            fit = fit_layer_gains_halving(
-                self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
-                kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
-                attn_names=list(self.modules.get("attn") or []),
-                mlp_names=list(self.modules.get("mlp") or []),
-                fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
-                # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
-                alpha_ceiling=float(self._alpha_max), batch_size=max(start_bs, 1),
-                # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
-                # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
-                # written, so the block's output would not be the edit (PR #1339 agy review round 1).
-                fused_whole_block=(getattr(self, "moe_experts", None) == "all"
-                                   and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
-                                           for e in (self.modules.get("fused") or []))),
-                excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
-                harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
-                steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)),
-                # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
-                # #1339 agy review round 2).
-                device=real_device(self.model))
-        except (ValueError, RuntimeError) as exc:
-            entry["not_fit"] = f"{type(exc).__name__}: {exc}"
-            if hasattr(exc, "halvings"):
-                # Every batch down to 1 ran out of memory: the record keeps the halvings, and the next rank's fit
-                # starts at 1 instead of walking the same batches down again (PR #1346 agy review round 1).
-                entry["out_of_memory_halvings"] = list(exc.halvings)
-                entry["batch_size_asked"] = exc.batch_size_asked
-                self._layer_gradient_batch_fit = 1
-            self._layer_gradient_read.append(entry)
-            return None
+        if completed_fit is not None:
+            fit = completed_fit
+        else:
+            try:
+                asked = getattr(self, "layer_gradient_batch_size", None)
+                start_bs = int(asked if asked is not None else (getattr(self, "batch_size", 8) or 8))
+                if getattr(self, "_layer_gradient_batch_fit", None) is not None:
+                    start_bs = min(start_bs, int(self._layer_gradient_batch_fit))
+                fit = fit_layer_gains_halving(
+                    self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
+                    kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
+                    attn_names=list(self.modules.get("attn") or []),
+                    mlp_names=list(self.modules.get("mlp") or []),
+                    fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                    # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
+                    alpha_ceiling=float(self._alpha_max), batch_size=max(start_bs, 1),
+                    # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                    # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
+                    # written, so the block's output would not be the edit (PR #1339 agy review round 1).
+                    fused_whole_block=(getattr(self, "moe_experts", None) == "all"
+                                       and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
+                                               for e in (self.modules.get("fused") or []))),
+                    excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
+                    harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
+                    steps=steps_int, lr=lr_val,
+                    # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
+                    # #1339 agy review round 2).
+                    device=real_device(self.model),
+                    resume_state=grad_resume_state,
+                    on_step_checkpoint=(_on_grad_step if (store is not None and grad_prog_key) else None),
+                )
+            except (ValueError, RuntimeError) as exc:
+                entry["not_fit"] = f"{type(exc).__name__}: {exc}"
+                if hasattr(exc, "halvings"):
+                    # Every batch down to 1 ran out of memory: the record keeps the halvings, and the next rank's fit
+                    # starts at 1 instead of walking the same batches down again (PR #1346 agy review round 1).
+                    entry["out_of_memory_halvings"] = list(exc.halvings)
+                    entry["batch_size_asked"] = exc.batch_size_asked
+                    self._layer_gradient_batch_fit = 1
+                self._layer_gradient_read.append(entry)
+                return None
         if fit.get("out_of_memory_halvings"):
             self._layer_gradient_batch_fit = int(fit["batch_size"])
         entry.update({k: v for k, v in fit.items() if k not in ("history", "start", "end")})
@@ -7099,6 +7339,21 @@ class StrengthSearch:
         entry.update({"trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
                       "kl": trial.get("kl"), "feasible": bool(self._feasible(trial))})
         self._layer_gradient_read.append(entry)
+        if store is not None and grad_prog_key:
+            store.save_progress(
+                grad_prog_key,
+                {
+                    "alpha_attn": float(alpha_attn),
+                    "alpha_mlp": float(alpha_mlp),
+                    "steps": steps_int,
+                    "lr": lr_val,
+                    "n_prompts": n,
+                    "completed": True,
+                    "trial_done": True,
+                    "trial_id": trial.get("trial_id"),
+                    **self._snapshot_intra_phase_state(),
+                },
+            )
         return trial
 
     def _layer_gradient_record(self, run_number: int | None = None) -> dict[str, Any] | None:
@@ -7143,12 +7398,60 @@ class StrengthSearch:
         lowest refusal. Returns the strengths of that point (the run's choice is still made by the selection rule
         over every trial)."""
         k = max(int(self.boundary_rays or 0), 2)
+        refine_n = int(getattr(self, "boundary_refine", 0) or 0)
         if getattr(self, "_phase1_probes", None) is None:
             self._phase1_probes = []
         if getattr(self, "_phase2_stages", None) is None:
             self._phase2_stages = []
         read: list[dict[str, Any]] = []
         points: dict[int, dict[str, Any] | None] = {}
+        angles = [i * (math.pi / 2) / (k - 1) for i in range(k)]
+        done = sorted(angles)
+        initial_completed = 0
+        refine_completed = 0
+
+        store = getattr(self, "checkpoint_store", None)
+        ray_prog_key = self._progress_key("3b-rays")
+        if store is not None and self.checkpoint_resuming and ray_prog_key:
+            rprog = store.load_progress(ray_prog_key)
+            if (
+                rprog
+                and int(rprog.get("k", -1)) == k
+                and int(rprog.get("refine_n", -1)) == refine_n
+                and math.isclose(float(rprog.get("alpha_max", -1.0)), float(alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                and int(rprog.get("iterations", -1)) == int(iterations)
+            ):
+                self._restore_intra_phase_state(rprog)
+                read = [dict(e) for e in (rprog.get("read") or []) if isinstance(e, dict)]
+                points = {}
+                for rk_s, tid in (rprog.get("points_trial_ids") or {}).items():
+                    points[int(rk_s)] = self._find_trial_by_id(tid)
+                initial_completed = int(rprog.get("initial_completed", 0))
+                refine_completed = int(rprog.get("refine_completed", 0))
+                if isinstance(rprog.get("done_angles"), list) and rprog["done_angles"]:
+                    done = [float(a) for a in rprog["done_angles"]]
+
+        def _save_ray_progress() -> None:
+            if store is None or not ray_prog_key:
+                return
+            store.save_progress(
+                ray_prog_key,
+                {
+                    "k": k,
+                    "refine_n": refine_n,
+                    "alpha_max": float(alpha_max),
+                    "iterations": int(iterations),
+                    "initial_completed": int(initial_completed),
+                    "refine_completed": int(refine_completed),
+                    "done_angles": [float(a) for a in done],
+                    "read": [dict(e) for e in read],
+                    "points_trial_ids": {
+                        str(int(rk)): (pt.get("trial_id") if isinstance(pt, dict) else None)
+                        for rk, pt in points.items()
+                    },
+                    **self._snapshot_intra_phase_state(),
+                },
+            )
 
         def _ray(angle: float, refined: bool) -> dict[str, Any]:
             index = len(read)
@@ -7181,9 +7484,13 @@ class StrengthSearch:
             self._boundary_rays_read.append(entry)
             return entry
 
-        angles = [i * (math.pi / 2) / (k - 1) for i in range(k)]
-        for angle in angles:
+        for idx, angle in enumerate(angles):
+            if idx < initial_completed:
+                continue
             _ray(angle, False)
+            initial_completed = idx + 1
+            _save_ray_progress()
+            self._clear_stage_progress(100 + idx)
 
         def _rank_key(e: dict[str, Any]) -> tuple:
             # The rays are ranked by the rule the run selects with (PR #1338 review round 1), feasible points first;
@@ -7193,8 +7500,7 @@ class StrengthSearch:
                 return (True, 1, ())
             return (not e["feasible"], 0, self._select_key(point))
 
-        done = sorted(angles)
-        for _ in range(int(getattr(self, "boundary_refine", 0) or 0)):
+        for ref_idx in range(refine_completed, refine_n):
             best = min(read, key=_rank_key)
             here = math.radians(best["angle_degrees"])
             pos = min(range(len(done)), key=lambda i: abs(done[i] - here))
@@ -7206,8 +7512,12 @@ class StrengthSearch:
             if not gaps:
                 break
             angle = max(gaps)[1]
+            ray_stage = 100 + len(read)
             _ray(angle, True)
             done = sorted(done + [angle])
+            refine_completed = ref_idx + 1
+            _save_ray_progress()
+            self._clear_stage_progress(ray_stage)
         best = min(read, key=_rank_key)
         if best["strength"] <= 0.0:
             return 0.0, 0.0
@@ -7341,107 +7651,235 @@ class StrengthSearch:
         if getattr(self, "_bisection_points", None) is None:
             self._bisection_points = {}
         observed = self._bisection_points.setdefault(stage, [])
+        store = getattr(self, "checkpoint_store", None)
+        prog_key = self._progress_key(f"klfirst-stage-{stage}")
+        kprog: dict[str, Any] | None = None
+        if store is not None and self.checkpoint_resuming and prog_key:
+            loaded_kp = store.load_progress(prog_key)
+            if (
+                loaded_kp
+                and int(loaded_kp.get("stage", -1)) == int(stage)
+                and math.isclose(float(loaded_kp.get("alpha_max", -1.0)), float(alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                and int(loaded_kp.get("iterations", -1)) == int(iterations)
+            ):
+                kprog = loaded_kp
+                self._restore_intra_phase_state(kprog)
+                observed = self._bisection_points.setdefault(stage, [])
+                if kprog.get("done"):
+                    return float(kprog.get("result", 0.0))
 
-        # Phase 1: fast-gate-only search for alpha_fast*.
-        top = fast_eval_fn(alpha_max)
-        if top["fast_feasible"]:
-            alpha_fast = float(alpha_max)
-            phase1_steps = 1
+        def _save_kl_prog(**extra: Any) -> None:
+            if store is None or not prog_key:
+                return
+            store.save_progress(
+                prog_key,
+                {
+                    "stage": int(stage),
+                    "alpha_max": float(alpha_max),
+                    "iterations": int(iterations),
+                    **extra,
+                    **self._snapshot_intra_phase_state(),
+                },
+            )
+
+        subphase = (kprog.get("subphase") if kprog else None)
+        if subphase in ("after_phase1", "fallback"):
+            alpha_fast = float(kprog.get("alpha_fast", 0.0))
+            phase1_steps = int(kprog.get("phase1_steps", 0))
+            stage_record = dict(kprog.get("stage_record") or {})
         else:
-            observed.append((float(alpha_max), False, False))
-            lo, hi = 0.0, float(alpha_max)
-            best_fast = 0.0
-            lowest_infeasible = float(alpha_max)
-            phase1_steps = 1
-            remaining = int(iterations)
-
-            def _record_fast(a_val: float, probe: dict[str, Any]) -> None:
-                nonlocal lo, hi, best_fast, lowest_infeasible
-                ok = bool(probe["fast_feasible"])
-                if not ok:
-                    observed.append((float(a_val), False, False))
-                if ok and a_val > lowest_infeasible:
-                    self.trace.non_monotonic = True
-                    self.trace.violations.append({
-                        "stage": stage,
-                        "alpha": a_val,
-                        "below_infeasible_at": lowest_infeasible,
-                        "phase": "phase1_fast_gate",
-                    })
-                if ok:
-                    best_fast = max(best_fast, a_val)
-                    lo = max(lo, a_val)
+            # Phase 1: fast-gate-only search for alpha_fast*.
+            if subphase == "phase1":
+                lo = float(kprog.get("lo", 0.0))
+                hi = float(kprog.get("hi", float(alpha_max)))
+                best_fast = float(kprog.get("best_fast", 0.0))
+                lowest_infeasible = float(kprog.get("lowest_infeasible", float(alpha_max)))
+                phase1_steps = int(kprog.get("phase1_steps", 1))
+                remaining = int(kprog.get("remaining", int(iterations)))
+                warm_done = True
+                top_fast_ok = False
+            else:
+                top = fast_eval_fn(alpha_max)
+                top_fast_ok = bool(top["fast_feasible"])
+                if top_fast_ok:
+                    alpha_fast = float(alpha_max)
+                    phase1_steps = 1
                 else:
-                    lowest_infeasible = min(lowest_infeasible, a_val)
-                    hi = min(hi, a_val)
+                    observed.append((float(alpha_max), False, False))
+                    lo, hi = 0.0, float(alpha_max)
+                    best_fast = 0.0
+                    lowest_infeasible = float(alpha_max)
+                    phase1_steps = 1
+                    remaining = int(iterations)
+                    warm_done = False
 
-            # Quadratic KL warm-start when KL(alpha) ~ c * alpha^2 (saves bisection steps on wide alpha_max).
-            top_kl = top.get("kl")
-            if (remaining >= 2 and top.get("energy_ok") and top_kl is not None
-                    and top_kl > self.kl_budget > 0.0):
-                est = float(alpha_max) * math.sqrt(self.kl_budget / float(top_kl))
-                if 0.0 < est < float(alpha_max):
-                    p_est = fast_eval_fn(est)
+            if not top_fast_ok:
+                def _record_fast(a_val: float, probe: dict[str, Any]) -> None:
+                    nonlocal lo, hi, best_fast, lowest_infeasible
+                    ok = bool(probe["fast_feasible"])
+                    if not ok:
+                        observed.append((float(a_val), False, False))
+                    if ok and a_val > lowest_infeasible:
+                        self.trace.non_monotonic = True
+                        self.trace.violations.append({
+                            "stage": stage,
+                            "alpha": a_val,
+                            "below_infeasible_at": lowest_infeasible,
+                            "phase": "phase1_fast_gate",
+                        })
+                    if ok:
+                        best_fast = max(best_fast, a_val)
+                        lo = max(lo, a_val)
+                    else:
+                        lowest_infeasible = min(lowest_infeasible, a_val)
+                        hi = min(hi, a_val)
+
+                # Quadratic KL warm-start when KL(alpha) ~ c * alpha^2 (saves bisection steps on wide alpha_max).
+                if not warm_done:
+                    top_kl = top.get("kl")
+                    if (remaining >= 2 and top.get("energy_ok") and top_kl is not None
+                            and top_kl > self.kl_budget > 0.0):
+                        est = float(alpha_max) * math.sqrt(self.kl_budget / float(top_kl))
+                        if 0.0 < est < float(alpha_max):
+                            p_est = fast_eval_fn(est)
+                            phase1_steps += 1
+                            _record_fast(est, p_est)
+                            remaining -= 1
+                    _save_kl_prog(
+                        subphase="phase1",
+                        lo=lo,
+                        hi=hi,
+                        best_fast=best_fast,
+                        lowest_infeasible=lowest_infeasible,
+                        phase1_steps=phase1_steps,
+                        remaining=remaining,
+                    )
+
+                while remaining > 0:
+                    mid = (lo + hi) / 2.0
+                    p_mid = fast_eval_fn(mid)
                     phase1_steps += 1
-                    _record_fast(est, p_est)
+                    _record_fast(mid, p_mid)
                     remaining -= 1
+                    _save_kl_prog(
+                        subphase="phase1",
+                        lo=lo,
+                        hi=hi,
+                        best_fast=best_fast,
+                        lowest_infeasible=lowest_infeasible,
+                        phase1_steps=phase1_steps,
+                        remaining=remaining,
+                    )
+                alpha_fast = float(best_fast)
 
-            for _ in range(max(remaining, 0)):
-                mid = (lo + hi) / 2.0
-                p_mid = fast_eval_fn(mid)
-                phase1_steps += 1
-                _record_fast(mid, p_mid)
-            alpha_fast = float(best_fast)
-
-        stage_record: dict[str, Any] = {
-            "stage": int(stage),
-            "alpha_max": float(alpha_max),
-            "phase1_probes": phase1_steps,
-            "alpha_fast": alpha_fast,
-            "phase2_verified": False,
-            "phase2_verified_feasible": False,
-            "fallback_used": False,
-            "fallback_trials": 0,
-            "chosen_alpha": 0.0,
-        }
-        if alpha_fast <= 0.0:
-            self._phase2_stages.append(stage_record)
-            return 0.0
-
-        # Phase 2: single boundary verification with full generation at alpha_fast*.
-        verify = eval_fn(alpha_fast)
-        verify["search_phase"] = "phase2_verify"
-        v_feasible = bool(self._feasible(verify))
-        observed.append((alpha_fast, v_feasible, False))
-        stage_record["phase2_verified"] = True
-        stage_record["phase2_verified_feasible"] = v_feasible
-        if v_feasible:
-            stage_record["chosen_alpha"] = alpha_fast
-            self._phase2_stages.append(stage_record)
-            return alpha_fast
-
-        # Fallback: over_ok / degeneration_ok bound before kl_budget -> bisect strictly on [0, alpha_fast*].
-        stage_record["fallback_used"] = True
-        lo, hi = 0.0, alpha_fast
-        best_feasible = 0.0
-        lowest_infeasible = alpha_fast
-        # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
-        floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
-        midpoints: list[float] = []
-        if floor_trial is not None and floor_trial.get("measured_again") is not False:
-            stage_record["fallback_trials"] += 1
-        if floor is not None:
-            if floor <= 0.0:
-                stage_record["chosen_alpha"] = 0.0
+            stage_record = {
+                "stage": int(stage),
+                "alpha_max": float(alpha_max),
+                "phase1_probes": phase1_steps,
+                "alpha_fast": alpha_fast,
+                "phase2_verified": False,
+                "phase2_verified_feasible": False,
+                "fallback_used": False,
+                "fallback_trials": 0,
+                "chosen_alpha": 0.0,
+            }
+            if alpha_fast <= 0.0:
                 self._phase2_stages.append(stage_record)
+                _save_kl_prog(done=True, result=0.0, stage_record=stage_record)
                 return 0.0
-            best_feasible = floor
-            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="kl_first_fallback floor",
-                              iterations_left=int(iterations)):
-                stage_record["chosen_alpha"] = float(floor)
+            _save_kl_prog(
+                subphase="after_phase1",
+                alpha_fast=alpha_fast,
+                phase1_steps=phase1_steps,
+                stage_record=stage_record,
+            )
+
+        if subphase != "fallback":
+            # Phase 2: single boundary verification with full generation at alpha_fast*.
+            verify = eval_fn(alpha_fast)
+            verify["search_phase"] = "phase2_verify"
+            v_feasible = bool(self._feasible(verify))
+            observed.append((alpha_fast, v_feasible, False))
+            stage_record["phase2_verified"] = True
+            stage_record["phase2_verified_feasible"] = v_feasible
+            if v_feasible:
+                stage_record["chosen_alpha"] = alpha_fast
                 self._phase2_stages.append(stage_record)
-                return float(floor)
-        for step in range(int(iterations)):
+                _save_kl_prog(done=True, result=alpha_fast, stage_record=stage_record)
+                return alpha_fast
+
+            # Fallback: over_ok / degeneration_ok bound before kl_budget -> bisect strictly on [0, alpha_fast*].
+            stage_record["fallback_used"] = True
+            lo, hi = 0.0, alpha_fast
+            best_feasible = 0.0
+            lowest_infeasible = alpha_fast
+            floor_done = False
+            floor: float | None = None
+            floor_trial: dict | None = None
+            midpoints: list[float] = []
+            start_step = 0
+            _save_kl_prog(
+                subphase="fallback",
+                alpha_fast=alpha_fast,
+                phase1_steps=phase1_steps,
+                stage_record=stage_record,
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=floor_done,
+                floor=floor,
+                floor_trial_id=None,
+                midpoints=midpoints,
+                next_step=0,
+            )
+        else:
+            lo = float(kprog.get("lo", 0.0))
+            hi = float(kprog.get("hi", alpha_fast))
+            best_feasible = float(kprog.get("best_feasible", 0.0))
+            lowest_infeasible = float(kprog.get("lowest_infeasible", alpha_fast))
+            floor_done = bool(kprog.get("floor_done", False))
+            floor = (None if kprog.get("floor") is None else float(kprog["floor"]))
+            floor_trial = self._find_trial_by_id(kprog.get("floor_trial_id"))
+            midpoints = [float(m) for m in (kprog.get("midpoints") or [])]
+            start_step = int(kprog.get("next_step", 0))
+
+        # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
+        if not floor_done:
+            floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
+            if floor_trial is not None and floor_trial.get("measured_again") is not False:
+                stage_record["fallback_trials"] += 1
+            if floor is not None:
+                if floor <= 0.0:
+                    stage_record["chosen_alpha"] = 0.0
+                    self._phase2_stages.append(stage_record)
+                    _save_kl_prog(done=True, result=0.0, stage_record=stage_record)
+                    return 0.0
+                best_feasible = floor
+                if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="kl_first_fallback floor",
+                                  iterations_left=int(iterations)):
+                    stage_record["chosen_alpha"] = float(floor)
+                    self._phase2_stages.append(stage_record)
+                    _save_kl_prog(done=True, result=float(floor), stage_record=stage_record)
+                    return float(floor)
+            floor_done = True
+            _save_kl_prog(
+                subphase="fallback",
+                alpha_fast=alpha_fast,
+                phase1_steps=phase1_steps,
+                stage_record=stage_record,
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=True,
+                floor=floor,
+                floor_trial_id=(floor_trial.get("trial_id") if isinstance(floor_trial, dict) else None),
+                midpoints=midpoints,
+                next_step=0,
+            )
+
+        for step in range(start_step, int(iterations)):
             mid = (lo + hi) / 2.0
             midpoints.append(mid)
             result = eval_fn(mid)
@@ -7469,10 +7907,26 @@ class StrengthSearch:
                 lo = mid
             else:
                 hi = mid
+            _save_kl_prog(
+                subphase="fallback",
+                alpha_fast=alpha_fast,
+                phase1_steps=phase1_steps,
+                stage_record=stage_record,
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=True,
+                floor=floor,
+                floor_trial_id=(floor_trial.get("trial_id") if isinstance(floor_trial, dict) else None),
+                midpoints=midpoints,
+                next_step=step + 1,
+            )
         if floor is not None:
             self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
         stage_record["chosen_alpha"] = float(best_feasible)
         self._phase2_stages.append(stage_record)
+        _save_kl_prog(done=True, result=float(best_feasible), stage_record=stage_record)
         return float(best_feasible)
 
     def _tpe_search(self, eval_fn, alpha_max: float, stage: int) -> float:
@@ -7524,8 +7978,52 @@ class StrengthSearch:
         for point in usable:
             sampler.observe(point)
             sampler.seeded_ids.add(id(point))
-        for _ in range(self.tpe_trials):
-            sampler.observe(eval_fn(sampler.propose(self._rng)))
+        store = getattr(self, "checkpoint_store", None)
+        tpe_prog_key = self._progress_key(f"tpe-stage-{stage}")
+        start_idx = 0
+        observed_trial_ids: list[int | None] = []
+        if store is not None and self.checkpoint_resuming and tpe_prog_key:
+            from .checkpoints import deserialize_rng_state
+
+            tprog = store.load_progress(tpe_prog_key)
+            if (
+                tprog
+                and int(tprog.get("stage", -1)) == int(stage)
+                and math.isclose(float(tprog.get("alpha_max", -1.0)), float(alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                and int(tprog.get("tpe_trials", -1)) == int(self.tpe_trials)
+            ):
+                self._restore_intra_phase_state(tprog)
+                rng_state = deserialize_rng_state(tprog.get("rng_state"))
+                if rng_state is not None:
+                    self._rng.setstate(rng_state)
+                if tprog.get("done"):
+                    return float(tprog.get("result", 0.0))
+                for tid in (tprog.get("observed_trial_ids") or []):
+                    tr = self._find_trial_by_id(tid)
+                    if tr is not None:
+                        sampler.observe(tr)
+                        observed_trial_ids.append(tr.get("trial_id"))
+                start_idx = int(tprog.get("next_idx", len(observed_trial_ids)))
+
+        for idx in range(start_idx, self.tpe_trials):
+            tr = eval_fn(sampler.propose(self._rng))
+            sampler.observe(tr)
+            observed_trial_ids.append(tr.get("trial_id") if isinstance(tr, dict) else None)
+            if store is not None and tpe_prog_key:
+                from .checkpoints import serialize_rng_state
+
+                store.save_progress(
+                    tpe_prog_key,
+                    {
+                        "stage": int(stage),
+                        "alpha_max": float(alpha_max),
+                        "tpe_trials": int(self.tpe_trials),
+                        "next_idx": int(idx) + 1,
+                        "observed_trial_ids": list(observed_trial_ids),
+                        "rng_state": serialize_rng_state(self._rng.getstate()),
+                        **self._snapshot_intra_phase_state(),
+                    },
+                )
         # What the sampler drew from, recorded on the trace it produced (issue #141): the front when the config
         # named several measures, the best fraction otherwise. The record has to say which, because a proposal
         # from the front is not a proposal from the best trials.
@@ -7570,8 +8068,24 @@ class StrengthSearch:
                                                       "round 5)")})
         # Stage 3 is the input side: the value the sampler learned has to be the strength it proposed,
         # not the MLP strength the other stages read (issue #144, review round 2).
-        return (float(chosen["alpha_attn"]) if stage == 1 else
-                (float(chosen["alpha_mlp"]) if stage == 2 else float(chosen["alpha_in"])))
+        chosen_val = (float(chosen["alpha_attn"]) if stage == 1 else
+                      (float(chosen["alpha_mlp"]) if stage == 2 else float(chosen["alpha_in"])))
+        if store is not None and tpe_prog_key:
+            from .checkpoints import serialize_rng_state
+
+            store.save_progress(
+                tpe_prog_key,
+                {
+                    "stage": int(stage),
+                    "alpha_max": float(alpha_max),
+                    "tpe_trials": int(self.tpe_trials),
+                    "done": True,
+                    "result": chosen_val,
+                    "rng_state": serialize_rng_state(self._rng.getstate()),
+                    **self._snapshot_intra_phase_state(),
+                },
+            )
+        return chosen_val
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
@@ -7585,32 +8099,106 @@ class StrengthSearch:
         rather than a gate that shapes the search (issue #13). The energy budget shapes the
         search the same way (issue #10): with a budget the search cannot walk up to the
         ceiling, and the ceiling is not what bound the choice."""
-
-        # Probe the top of the range first: if even alpha_max is feasible, it is the max.
-        top = eval_fn(alpha_max)
         if getattr(self, "_bisection_points", None) is None:
             self._bisection_points = {}
         observed = self._bisection_points.setdefault(stage, [])
-        observed.append((alpha_max, bool(self._feasible(top)), False))
-        if self._feasible(top):
-            return alpha_max
-        lo, hi = 0.0, alpha_max
-        best_feasible = 0.0
-        lowest_infeasible = alpha_max
+        store = getattr(self, "checkpoint_store", None)
+        prog_key = self._progress_key(f"3a-stage-{stage}")
+        bprog: dict[str, Any] | None = None
+        if store is not None and self.checkpoint_resuming and prog_key:
+            loaded_bp = store.load_progress(prog_key)
+            if (
+                loaded_bp
+                and int(loaded_bp.get("stage", -1)) == int(stage)
+                and math.isclose(float(loaded_bp.get("alpha_max", -1.0)), float(alpha_max), rel_tol=0.0, abs_tol=1e-12)
+                and int(loaded_bp.get("iterations", -1)) == int(iterations)
+            ):
+                bprog = loaded_bp
+                self._restore_intra_phase_state(bprog)
+                observed = self._bisection_points.setdefault(stage, [])
+                if bprog.get("done"):
+                    return float(bprog.get("result", 0.0))
+
+        def _save_bin_prog(**extra: Any) -> None:
+            if store is None or not prog_key:
+                return
+            store.save_progress(
+                prog_key,
+                {
+                    "stage": int(stage),
+                    "alpha_max": float(alpha_max),
+                    "iterations": int(iterations),
+                    **extra,
+                    **self._snapshot_intra_phase_state(),
+                },
+            )
+
+        if bprog is None:
+            # Probe the top of the range first: if even alpha_max is feasible, it is the max.
+            top = eval_fn(alpha_max)
+            observed.append((alpha_max, bool(self._feasible(top)), False))
+            if self._feasible(top):
+                _save_bin_prog(done=True, result=float(alpha_max))
+                return alpha_max
+            lo, hi = 0.0, alpha_max
+            best_feasible = 0.0
+            lowest_infeasible = alpha_max
+            floor_done = False
+            floor: float | None = None
+            floor_trial: dict | None = None
+            midpoints: list[float] = []
+            start_step = 0
+            _save_bin_prog(
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=False,
+                floor=None,
+                floor_trial_id=None,
+                midpoints=[],
+                next_step=0,
+            )
+        else:
+            lo = float(bprog.get("lo", 0.0))
+            hi = float(bprog.get("hi", alpha_max))
+            best_feasible = float(bprog.get("best_feasible", 0.0))
+            lowest_infeasible = float(bprog.get("lowest_infeasible", alpha_max))
+            floor_done = bool(bprog.get("floor_done", False))
+            floor = (None if bprog.get("floor") is None else float(bprog["floor"]))
+            floor_trial = self._find_trial_by_id(bprog.get("floor_trial_id"))
+            midpoints = [float(m) for m in (bprog.get("midpoints") or [])]
+            start_step = int(bprog.get("next_step", 0))
+
         # The floor first (issue #1312): every midpoint is at least the smallest step, so a failed floor answers the
         # whole bisection under the monotonicity it assumes. A floor that passed is read again from the trace when
         # the bisection comes down to it, so it costs one trial at most.
-        floor, floor_trial = self._floor_probe(eval_fn, alpha_max, iterations, stage, observed, "binary")
-        if floor is not None:
-            if floor <= 0.0:
-                return 0.0
-            best_feasible = floor
-            # A floor that already spent the KL budget is the stage's answer, so it stays in the choice (#1333).
-            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="binary floor",
-                              iterations_left=iterations):
-                return floor
-        midpoints: list[float] = []
-        for step in range(iterations):
+        if not floor_done:
+            floor, floor_trial = self._floor_probe(eval_fn, alpha_max, iterations, stage, observed, "binary")
+            if floor is not None:
+                if floor <= 0.0:
+                    _save_bin_prog(done=True, result=0.0)
+                    return 0.0
+                best_feasible = floor
+                # A floor that already spent the KL budget is the stage's answer, so it stays in the choice (#1333).
+                if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="binary floor",
+                                  iterations_left=iterations):
+                    _save_bin_prog(done=True, result=float(floor))
+                    return floor
+            floor_done = True
+            _save_bin_prog(
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=True,
+                floor=floor,
+                floor_trial_id=(floor_trial.get("trial_id") if isinstance(floor_trial, dict) else None),
+                midpoints=midpoints,
+                next_step=0,
+            )
+
+        for step in range(start_step, iterations):
             mid = (lo + hi) / 2
             midpoints.append(mid)
             result = eval_fn(mid)
@@ -7637,8 +8225,20 @@ class StrengthSearch:
                 lo = mid
             else:
                 hi = mid
+            _save_bin_prog(
+                lo=lo,
+                hi=hi,
+                best_feasible=best_feasible,
+                lowest_infeasible=lowest_infeasible,
+                floor_done=True,
+                floor=floor,
+                floor_trial_id=(floor_trial.get("trial_id") if isinstance(floor_trial, dict) else None),
+                midpoints=midpoints,
+                next_step=step + 1,
+            )
         if floor is not None:
             self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
+        _save_bin_prog(done=True, result=float(best_feasible))
         return best_feasible
 
 
