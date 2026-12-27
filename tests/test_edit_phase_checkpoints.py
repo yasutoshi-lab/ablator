@@ -843,3 +843,65 @@ def test_direction_acquired_persisted_on_4_ready_resume_and_checkpoint_export(
             "--from-checkpoint", cp_name, "--out", str(out_dir),
         ]) == 0
         _assert_saved_weights_equal(base_dir / "artifacts", out_dir)
+
+
+def test_checkpoint_export_replays_or_refuses_unreplayable_post_edit_interventions(
+    tiny_model_and_tokenizer, mini_data, tmp_path
+):
+    """Codex R7 [P1]: phase-4 checkpoint export replays router_arm/transplant_arm or refuses if unreplayable."""
+    import json
+
+    run_dir = tmp_path / "run-post-edit"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--base-reading", "precomputed",
+        "--target-miss", "save", "--save", "--seed", "0",
+    ]) == 0
+
+    # Inject an unreplayable router_arm entry into phase-4 candidate and verify fail-closed refusal (exit 2).
+    p4_path = run_dir / "edit_checkpoints" / "phase-4.json"
+    p4 = json.loads(p4_path.read_text(encoding="utf-8"))
+    state_path = run_dir / "edit_checkpoints" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    fake_router = {
+        "layers": {
+            "0": {
+                "applied": True,
+                "parameter_written": "model.layers.0.nonexistent_router.weight",
+                "rows_written": [0],
+                "delta": [[0.1]],
+            }
+        }
+    }
+    p4["candidate"]["router_arm"] = fake_router
+    state["phases"]["4"]["candidate"]["router_arm"] = fake_router
+    p4_path.write_text(json.dumps(p4, indent=2), encoding="utf-8")
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "4", "--out", str(tmp_path / "out-router-fail"),
+    ]) == 2
+
+    # Inject an unreplayable transplant_arm entry (missing tensor file) and verify fail-closed refusal (exit 2).
+    fake_transplant = {
+        "layers": {
+            "0": {
+                "blended": True,
+                "tensors_written": {"0": {"key": "missing.tensor", "file": "edit/missing.safetensors"}},
+            }
+        }
+    }
+    p4["candidate"]["router_arm"] = None
+    p4["candidate"]["transplant_arm"] = fake_transplant
+    state["phases"]["4"]["candidate"]["router_arm"] = None
+    state["phases"]["4"]["candidate"]["transplant_arm"] = fake_transplant
+    p4_path.write_text(json.dumps(p4, indent=2), encoding="utf-8")
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "4", "--out", str(tmp_path / "out-transplant-fail"),
+    ]) == 2

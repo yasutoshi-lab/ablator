@@ -7933,6 +7933,8 @@ def _cmd_edit_body(
         direction_file=(cp_direction_file if stages else (cp_acquired_file or cp_direction_file)),
         anchor_file=cp_anchor_file,
         direction_already_orthogonalized=(projection_mode == "orthogonalized"),
+        router_arm=(router_record if router_wrote else None),
+        transplant_arm=(transplant_record if transplant_ran else None),
         metrics={
             "refusal_rate": (result.get("chosen") or {}).get("refusal_rate"),
             "kl": (result.get("chosen") or {}).get("kl"),
@@ -17066,6 +17068,30 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
             anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
             layer_gains=layer_gains,
         )
+    if isinstance(cand.get("router_arm"), dict):
+        replayed_arm = router_arm.replay_recorded_arm(model, {"router_arm": cand["router_arm"]})
+        if replayed_arm.get("not_replayed"):
+            print(
+                f"REFUSED: --from-checkpoint {phase_id!r} could not replay router_arm: "
+                f"{replayed_arm.get('not_replayed')} (issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
+    if isinstance(cand.get("transplant_arm"), dict):
+        replayed_tr = transplant_arm.replay_recorded_transplant(
+            model, {"transplant_arm": cand["transplant_arm"]}, run_dir=run_dir
+        )
+        blended = any(
+            entry.get("blended")
+            for entry in ((cand["transplant_arm"].get("layers") or {}).values())
+        )
+        if blended and (replayed_tr.get("not_replayed") or not replayed_tr.get("replayed")):
+            print(
+                f"REFUSED: --from-checkpoint {phase_id!r} could not replay transplant_arm: "
+                f"{replayed_tr.get('not_replayed') or replayed_tr.get('read_as')} (issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
     info = save_and_verify(model, tokenizer, out)
     if not info.get("ok"):
         print(f"INCOMPLETE: checkpoint export to {out} failed verification: {info} (issue #1383)", file=sys.stderr)

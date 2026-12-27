@@ -327,6 +327,8 @@ def build_candidate_snapshot(
     direction_file: str | None = None,
     anchor_file: str | None = None,
     direction_already_orthogonalized: bool = False,
+    router_arm: dict[str, Any] | None = None,
+    transplant_arm: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Build a lightweight candidate description sufficient to materialize transformers weights on demand."""
@@ -368,6 +370,8 @@ def build_candidate_snapshot(
         "direction_file": direction_file,
         "anchor_file": anchor_file,
         "direction_already_orthogonalized": bool(direction_already_orthogonalized),
+        "router_arm": router_arm,
+        "transplant_arm": transplant_arm,
         "metrics": dict(metrics) if isinstance(metrics, dict) else None,
     })
 
