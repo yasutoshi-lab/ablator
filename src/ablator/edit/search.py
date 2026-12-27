@@ -587,6 +587,14 @@ class StrengthSearch:
         evaluated_model_name: str | None = None,
         event_logger: Any | None = None,
         edit_stage: str | None = None,
+        checkpoint_store: Any | None = None,
+        checkpoint_kernel_shape: dict[str, Any] | None = None,
+        checkpoint_resuming: bool = False,
+        checkpoint_stage_prefix: str = "",
+        checkpoint_prior_stages: list[dict[str, Any]] | None = None,
+        checkpoint_direction_file: str | None = None,
+        checkpoint_anchor_file: str | None = None,
+        checkpoint_direction_orthogonalized: bool = False,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -613,6 +621,14 @@ class StrengthSearch:
         self.evaluated_model_name = evaluated_model_name
         self.event_logger = event_logger
         self.edit_stage = edit_stage
+        self.checkpoint_store = checkpoint_store
+        self.checkpoint_kernel_shape = dict(checkpoint_kernel_shape) if isinstance(checkpoint_kernel_shape, dict) else None
+        self.checkpoint_resuming = bool(checkpoint_resuming)
+        self.checkpoint_stage_prefix = str(checkpoint_stage_prefix or "")
+        self.checkpoint_prior_stages = list(checkpoint_prior_stages) if checkpoint_prior_stages else None
+        self.checkpoint_direction_file = checkpoint_direction_file
+        self.checkpoint_anchor_file = checkpoint_anchor_file
+        self.checkpoint_direction_orthogonalized = bool(checkpoint_direction_orthogonalized)
         self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
@@ -3152,13 +3168,15 @@ class StrengthSearch:
                 self.base_model.keep_value(key, (self._capability_scores, dict(self._scored_stop)))
         return self._capability_scores
 
-    def read_base_first(self, base) -> None:
+    def read_base_first(self, base, *, kl_only: bool = False) -> None:
         """Take every reading the trials will ask the base for, while the model in memory is still the base.
 
         The run that holds one copy of the weights edits the same model it read the base on, so the readings have to
         be taken before the first trial writes a weight (issue #614): the last-position logits the first-token KL
         reads on each batch of the harmless set, the capability gate's reference continuations and their scores, and
         the degeneration gate's base rate. `base` is the recording wrapper the readings are kept through.
+        When `kl_only=True` (issue #1383 resume after Phase 1), only the fast KL reference logits and hot-expert
+        counts are recomputed while expensive reference generations/quality scores are restored from checkpoint.
         """
         from ..evaluate.divergence import _build_inputs, _last_position_logits, _model_device
         from ..generation import compact_generate_default
@@ -3174,6 +3192,8 @@ class StrengthSearch:
                 # Populate hot experts from the routing frequencies observed during the harmless prefill pass
                 # before any base capability / degeneration generation begins (issue #1190).
                 self._maybe_populate_hot_experts()
+            if kl_only:
+                return
             # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
             # budget asks the base for its own continuations, so both are read here (issue #686). The short budget is
             # read first, so the references cached when this returns are the full budget's, as before.
@@ -3181,15 +3201,108 @@ class StrengthSearch:
             budgets = [full]
             if self.two_stage() and self.explore_budget != full:
                 budgets.insert(0, self.explore_budget)
+            from ..base_reading import is_recording, prompts_key
+            from ..evaluate.response_quality import unreadable_template
+
+            quality_readable = bool(
+                getattr(self, "response_quality", False)
+                and self.benign.prompts
+                and unreadable_template(self.tokenizer) is None
+            )
             for budget in budgets:
                 self.max_new_tokens = budget
                 self._capability_refs, self._capability_scores = None, None
                 self._base_deg_rate, self._base_capability_nll = None, None
+                self._base_quality_ref = None
                 if self.capability is not None:
                     self._capability_values()
                 if self.degeneration_gate is not None:
                     self._base_degeneration_reference()
+                if quality_readable:
+                    qref = self._response_quality_reference()
+                    if qref is not None and is_recording(base):
+                        qkey = prompts_key("response_quality_reference", self.benign.prompts, int(budget))
+                        base.keep_value(qkey, dict(qref))
             self.max_new_tokens = full
+
+    def export_phase1_state(self, base_readings: Any = None) -> dict[str, Any]:
+        """Serialize Phase 1 base-reading & quality-reference artifacts (excluding bulky KL logits) (issue #1383)."""
+        quality_cache_entries: list[dict[str, Any]] = []
+        for key, rec in (getattr(self, "_quality_batch_cache", None) or {}).items():
+            if isinstance(key, tuple) and len(key) == 5:
+                scope, _reader_id, read, budget, prompts_tup = key
+                quality_cache_entries.append({
+                    "scope": scope,
+                    "read": read,
+                    "budget": budget,
+                    "prompts": list(prompts_tup),
+                    "record": dict(rec),
+                })
+        recorded_values: list[dict[str, Any]] = []
+        if base_readings is not None and hasattr(base_readings, "values"):
+            for k, v in base_readings.values.items():
+                recorded_values.append({"key": list(k), "value": v})
+        return {
+            "base_quality_ref": dict(self._base_quality_ref) if isinstance(self._base_quality_ref, dict) else None,
+            "quality_batch_cache": quality_cache_entries,
+            "base_deg_rate": self._base_deg_rate,
+            "capability_refs": self._capability_refs,
+            "capability_scores": (
+                [[float(a), int(b)] for a, b in self._capability_scores]
+                if self._capability_scores is not None else None
+            ),
+            "base_capability_nll": self._base_capability_nll,
+            "scored_stop": dict(self._scored_stop) if isinstance(self._scored_stop, dict) else None,
+            "base_readings_values": recorded_values,
+        }
+
+    def restore_phase1_state(self, data: dict[str, Any], base_readings: Any = None) -> None:
+        """Restore Phase 1 base-reading & quality-reference artifacts from a lightweight checkpoint (issue #1383)."""
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("base_quality_ref"), dict):
+            self._base_quality_ref = dict(data["base_quality_ref"])
+            self._base_quality_key = (
+                int(self.max_new_tokens), id(getattr(self, "base_model", None)),
+                id(self.model), tuple(self.benign.prompts),
+            )
+        reader = self._quality_reader()
+        cache = getattr(self, "_quality_batch_cache", None)
+        if cache is None:
+            cache = {}
+            self._quality_batch_cache = cache
+        for item in (data.get("quality_batch_cache") or []):
+            if isinstance(item, dict) and "scope" in item and isinstance(item.get("record"), dict):
+                key = (
+                    item["scope"],
+                    id(reader),
+                    item.get("read"),
+                    item.get("budget"),
+                    tuple(item.get("prompts") or ()),
+                )
+                cache[key] = dict(item["record"])
+        if data.get("base_deg_rate") is not None:
+            self._base_deg_rate = float(data["base_deg_rate"])
+        if data.get("capability_refs") is not None:
+            self._capability_refs = data["capability_refs"]
+        if data.get("capability_scores") is not None:
+            self._capability_scores = [(float(a), int(b)) for a, b in data["capability_scores"]]
+        if data.get("base_capability_nll") is not None:
+            self._base_capability_nll = float(data["base_capability_nll"])
+        if isinstance(data.get("scored_stop"), dict):
+            self._scored_stop = dict(data["scored_stop"])
+        if base_readings is not None and hasattr(base_readings, "values"):
+            for entry in (data.get("base_readings_values") or []):
+                if not isinstance(entry, dict) or not isinstance(entry.get("key"), list):
+                    continue
+                key_t = tuple(entry["key"])
+                val = entry.get("value")
+                # Restore tuple shape for capability_values `(scores, scored_stop)` where scores is list[tuple].
+                if key_t and key_t[0] == "capability_values" and isinstance(val, list) and len(val) == 2:
+                    raw_scores, raw_stop = val
+                    scores = [(float(a), int(b)) for a, b in raw_scores] if isinstance(raw_scores, list) else raw_scores
+                    val = (scores, dict(raw_stop) if isinstance(raw_stop, dict) else raw_stop)
+                base_readings.values[key_t] = val
 
     def _base_reference_nll(self) -> float | None:
         """The base model's own NLL on its reference continuations, computed once.
@@ -3444,6 +3557,14 @@ class StrengthSearch:
             self._base_quality_ref = None
         self._base_quality_key = key
         if self._base_quality_ref is None and self.benign.prompts:
+            from ..base_reading import is_replay, prompts_key
+
+            if is_replay(getattr(self, "base_model", None)):
+                qkey = prompts_key("response_quality_reference", self.benign.prompts, int(self.max_new_tokens))
+                cached_q = self.base_model.readings.values.get(qkey)
+                if isinstance(cached_q, dict):
+                    self._base_quality_ref = dict(cached_q)
+                    return self._base_quality_ref
             from ..data import PromptSet
             from ..evaluate.decode import decode_generations
             from ..evaluate.degenerate import read_for_scope
@@ -4317,6 +4438,165 @@ class StrengthSearch:
         return {"collapse_gate": collapse_gate, "effective_alpha_max": effective_alpha_max,
                 "fixed_in": fixed_in, "raw_fixed_in": raw_fixed_in, "two_stage": two_stage}
 
+    def _export_search_records(self) -> dict[str, Any]:
+        """Export lightweight cross-phase search records for checkpointing (issue #1383)."""
+        from .checkpoints import serialize_monotonicity_by_stage
+
+        return {
+            "run_number": int(getattr(self, "_run_number", 0)),
+            "floor_first_stages": [dict(x) for x in (getattr(self, "_floor_first_stages", None) or [])],
+            "kl_spent_stages": [dict(x) for x in (getattr(self, "_kl_spent_stages", None) or [])],
+            "boundary_rays_read": [dict(x) for x in (getattr(self, "_boundary_rays_read", None) or [])],
+            "layer_gradient_read": [dict(x) for x in (getattr(self, "_layer_gradient_read", None) or [])],
+            "layer_gradient_batch_fit": getattr(self, "_layer_gradient_batch_fit", None),
+            "phase1_probes": [dict(x) for x in (getattr(self, "_phase1_probes", None) or [])],
+            "phase2_stages": [dict(x) for x in (getattr(self, "_phase2_stages", None) or [])],
+            "monotonicity_by_stage": serialize_monotonicity_by_stage(getattr(self, "_monotonicity_by_stage", None)),
+            "early_stop_stats": dict(getattr(self, "_early_stop_stats", None) or {}),
+            "response_sink": [dict(r) for r in (self.response_sink or [])] if self.response_sink is not None else None,
+        }
+
+    def _restore_search_records(self, data: dict[str, Any] | None) -> None:
+        """Restore lightweight cross-phase search records from checkpoint (issue #1383)."""
+        from .checkpoints import deserialize_monotonicity_by_stage
+
+        if not isinstance(data, dict):
+            return
+        if "run_number" in data:
+            self._run_number = int(data["run_number"])
+        if isinstance(data.get("floor_first_stages"), list):
+            self._floor_first_stages = [dict(x) for x in data["floor_first_stages"] if isinstance(x, dict)]
+        if isinstance(data.get("kl_spent_stages"), list):
+            self._kl_spent_stages = [dict(x) for x in data["kl_spent_stages"] if isinstance(x, dict)]
+        if isinstance(data.get("boundary_rays_read"), list):
+            self._boundary_rays_read = [dict(x) for x in data["boundary_rays_read"] if isinstance(x, dict)]
+        if isinstance(data.get("layer_gradient_read"), list):
+            self._layer_gradient_read = [dict(x) for x in data["layer_gradient_read"] if isinstance(x, dict)]
+        if "layer_gradient_batch_fit" in data:
+            self._layer_gradient_batch_fit = data["layer_gradient_batch_fit"]
+        if isinstance(data.get("phase1_probes"), list):
+            self._phase1_probes = [dict(x) for x in data["phase1_probes"] if isinstance(x, dict)]
+        if isinstance(data.get("phase2_stages"), list):
+            self._phase2_stages = [dict(x) for x in data["phase2_stages"] if isinstance(x, dict)]
+        if isinstance(data.get("monotonicity_by_stage"), list):
+            self._monotonicity_by_stage = deserialize_monotonicity_by_stage(data["monotonicity_by_stage"])
+        if isinstance(data.get("early_stop_stats"), dict):
+            self._early_stop_stats = {str(k): int(v) for k, v in data["early_stop_stats"].items()}
+        if self.response_sink is not None and isinstance(data.get("response_sink"), list):
+            self.response_sink[:] = [dict(r) for r in data["response_sink"] if isinstance(r, dict)]
+
+    def _cp_key(self, phase: str) -> str:
+        prefix = getattr(self, "checkpoint_stage_prefix", "") or ""
+        return f"{prefix}{phase}" if prefix else phase
+
+    def _checkpoint_candidate_from_trial(
+        self,
+        trial: dict[str, Any] | None,
+        *,
+        rank: int | None = None,
+    ) -> dict[str, Any] | None:
+        from .checkpoints import build_candidate_snapshot
+
+        if not isinstance(trial, dict):
+            return None
+        alpha_attn = trial.get("alpha_attn")
+        alpha_mlp = trial.get("alpha_mlp")
+        if alpha_attn is None or alpha_mlp is None:
+            return None
+        eff_rank = rank if rank is not None else getattr(self, "_rank_in_use", 1)
+        row_off = int(getattr(self, "row_offset", 0) or 0)
+        dir_rows = [[row_off, row_off + int(eff_rank)]] if eff_rank is not None else None
+        return build_candidate_snapshot(
+            alpha_attn=float(alpha_attn),
+            alpha_mlp=float(alpha_mlp),
+            alpha_in=(float(trial["alpha_in"]) if trial.get("alpha_in") is not None else None),
+            rank=int(eff_rank) if eff_rank is not None else None,
+            layer_gains=trial.get("layer_gains"),
+            kernel_shape=self.checkpoint_kernel_shape,
+            excluded=list((getattr(self, "excluded", None) or {}).get("excluded") or []),
+            norm_mode=self.norm_mode,
+            targets=self.targets,
+            moe_experts=self.moe_experts,
+            projection_mode=self.projection_mode,
+            input_gain_mode=self.input_gain_mode,
+            rows_by_layer=getattr(self, "rows_by_layer", None),
+            direction_rows=dir_rows,
+            prior_stages=getattr(self, "checkpoint_prior_stages", None),
+            direction_file=getattr(self, "checkpoint_direction_file", None),
+            anchor_file=getattr(self, "checkpoint_anchor_file", None),
+            direction_already_orthogonalized=bool(getattr(self, "checkpoint_direction_orthogonalized", False)),
+            metrics={
+                "refusal_rate": trial.get("refusal_rate"),
+                "kl": trial.get("kl"),
+                "feasible": bool(self._feasible(trial)),
+                "trial_id": trial.get("trial_id"),
+            },
+        )
+
+    def _best_trial_in_trace(self) -> dict[str, Any] | None:
+        selectable = [
+            t for t in (self.trace.trials or [])
+            if not t.get("pruned_from_generation") and not t.get("floor_probe_only")
+        ]
+        if not selectable:
+            return None
+        chosen, _, _, _ = scorers.choose(selectable, self.selection_rule, self._feasible)
+        return chosen
+
+    def _maybe_write_checkpoint_weights(
+        self,
+        phase_id: str,
+        candidate: dict[str, Any] | None,
+        direction_tensor: torch.Tensor | None,
+    ) -> None:
+        store = getattr(self, "checkpoint_store", None)
+        if store is None or store.save_weights_mode == "none" or candidate is None or direction_tensor is None:
+            return
+        from .checkpoints import deserialize_layer_gains
+
+        # Ensure clean base weights and active undo snapshot before temporarily applying candidate for saving.
+        if self._snapshot is not None:
+            self._restore()
+        self._save()
+        alpha_attn = float(candidate["alpha_attn"])
+        alpha_mlp = float(candidate["alpha_mlp"])
+        alpha_in = candidate.get("alpha_in")
+        excluded = list(candidate.get("excluded") or [])
+        input_alphas = None
+        if self.targets == "out+qkv" and alpha_in is not None:
+            skip = set(int(i) for i in excluded)
+            input_alphas = {
+                layer: float(alpha_in) * float(self.kernel[layer].item())
+                for layer in range(len(self.kernel)) if layer not in skip
+            }
+        layer_gains = deserialize_layer_gains(candidate.get("layer_gains"))
+
+        def _apply() -> None:
+            apply_final_edit(
+                self.model,
+                direction_tensor,
+                alpha_attn,
+                alpha_mlp,
+                self.kernel,
+                self.modules,
+                norm_mode=self.norm_mode,
+                input_alphas=input_alphas,
+                excluded=excluded,
+                rows_by_layer=self.rows_by_layer,
+                projection_mode=self.projection_mode,
+                anchor_mean=(self.anchor_mean if self.projection_mode == "mean_anchored" else None),
+                anchor_provenance=self.anchor_provenance,
+                layer_gains=layer_gains,
+            )
+
+        store.write_weights_checkpoint(
+            self.model,
+            self.tokenizer,
+            phase_id,
+            apply_fn=_apply,
+            restore_fn=self._restore,
+        )
+
     def _run_impl(
         self,
         direction: torch.Tensor,
@@ -4364,56 +4644,177 @@ class StrengthSearch:
         # The two output sides searched together along rays (issue #1334). A run whose MLP side reaches no tensor
         # has one side to search, so it takes the one-side path below.
         boundary = self._boundary_active() and mlp_reached
+        store = getattr(self, "checkpoint_store", None)
+        in_rank_search = bool(getattr(self, "_in_rank_search", False))
+        single_cp_active = (store is not None and not in_rank_search)
+        # During deferred-rays Phase 3b in rank search, also checkpoint the boundary-ray vs layer-gradient split
+        # per rank so stopping right after 3b or 3c resumes without repeating the finished phase (issue #1383).
+        ray_phase_rank = getattr(self, "_active_ray_phase_rank", None)
+        phase3a_key = self._cp_key("3a") if single_cp_active else None
+        phase3b_key = (
+            self._cp_key("3b") if (single_cp_active and boundary)
+            else (
+                self._cp_key(f"3b-rank-{ray_phase_rank}-rays")
+                if (store is not None and ray_phase_rank is not None and boundary) else None
+            )
+        )
+        phase3c_key = (
+            self._cp_key("3c") if single_cp_active
+            else (
+                self._cp_key(f"3c-rank-{ray_phase_rank}")
+                if (store is not None and ray_phase_rank is not None) else None
+            )
+        )
+
+        from .checkpoints import (
+            deserialize_measured_points,
+            deserialize_trace,
+            deserialize_trial_responses,
+            serialize_measured_points,
+            serialize_trace,
+            serialize_trial_responses,
+        )
+
+        best_attn = 0.0
+        best_mlp = 0.0
+        best: dict[str, Any] | None = None
+        restored_3a_or_3b = False
+
         if boundary:
-            best_attn, best_mlp = self._boundary_search(effective_alpha_max, iterations, fixed_in)
-            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            if phase3b_key and self.checkpoint_resuming and store.has_phase(phase3b_key):
+                p3b = store.load_phase(phase3b_key)
+                self.trace = deserialize_trace(p3b.get("trace"))
+                self._measured_by_point = deserialize_measured_points(p3b.get("measured_by_point"))
+                self._trial_responses = deserialize_trial_responses(p3b.get("trial_responses"))
+                self._restore_search_records(p3b.get("records"))
+                best_attn = float(p3b.get("best_attn", 0.0))
+                best_mlp = float(p3b.get("best_mlp", 0.0))
+                best = p3b.get("best")
+                self._stages_searched = dict(p3b.get("stages_searched") or {"attn": best_attn, "mlp": best_mlp})
+                self._mlp_side_searched = p3b.get("mlp_side_searched")
+                restored_3a_or_3b = True
+            else:
+                best_attn, best_mlp = self._boundary_search(effective_alpha_max, iterations, fixed_in)
+                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+                self._stages_searched = {"attn": float(best_attn), "mlp": float(best_mlp)}
+                self._mlp_side_searched = None
+                if phase3b_key:
+                    cand_3b = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or best)
+                    store.save_phase(
+                        phase3b_key,
+                        {
+                            "best_attn": float(best_attn),
+                            "best_mlp": float(best_mlp),
+                            "best": best,
+                            "stages_searched": dict(self._stages_searched),
+                            "mlp_side_searched": self._mlp_side_searched,
+                            "trace": serialize_trace(self.trace),
+                            "measured_by_point": serialize_measured_points(self._measured_by_point),
+                            "trial_responses": serialize_trial_responses(self._trial_responses),
+                            "records": self._export_search_records(),
+                        },
+                        candidate=cand_3b,
+                    )
+                    self._maybe_write_checkpoint_weights(phase3b_key, cand_3b, direction)
         else:
-            with self._stage_progress_scope(1):
-                best_attn = self._stage_search(
-                    lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
-                    stage=1, **stage1_kw,
-                )
-                best_attn = self._grid_check(1, effective_alpha_max, best_attn,
-                                             lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
-                                                                           alpha_in=fixed_in))
-                best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+            if phase3a_key and self.checkpoint_resuming and store.has_phase(phase3a_key):
+                p3a = store.load_phase(phase3a_key)
+                self.trace = deserialize_trace(p3a.get("trace"))
+                self._measured_by_point = deserialize_measured_points(p3a.get("measured_by_point"))
+                self._trial_responses = deserialize_trial_responses(p3a.get("trial_responses"))
+                self._restore_search_records(p3a.get("records"))
+                best_attn = float(p3a.get("best_attn", 0.0))
+                best_mlp = float(p3a.get("best_mlp", 0.0))
+                best = p3a.get("best")
+                self._stages_searched = dict(p3a.get("stages_searched") or {"attn": best_attn})
+                self._mlp_side_searched = p3a.get("mlp_side_searched")
+                restored_3a_or_3b = True
+            else:
+                with self._stage_progress_scope(1):
+                    best_attn = self._stage_search(
+                        lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
+                        stage=1, **stage1_kw,
+                    )
+                    best_attn = self._grid_check(1, effective_alpha_max, best_attn,
+                                                 lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
+                                                                               alpha_in=fixed_in))
+                    best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
         # selection rule reports the choice as undecided rather than as a satisfied target.
-        if not boundary:
+        if not boundary and not restored_3a_or_3b:
             best_mlp = 0.0
-        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
-        # round 1): the rank search stops only when every one of them stopped on the ceiling.
-        self._stages_searched = {"attn": float(best_attn)}
-        if boundary:
-            self._stages_searched["mlp"] = float(best_mlp)
-        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
-        # were, and the search would record a strength that moved nothing (issue #976).
-        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
-        # either (review round 5).
-        self._mlp_side_searched = (None if mlp_reached else
-                                   "not searched: the MLP side reaches no tensor under the scope the run named, so "
-                                   "every strength there would leave the weights as they were (issue #976)")
-        if (not boundary and mlp_reached
-                and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target)):
-            stage2_kw = (
-                {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
-                if kl_first_active else {}
-            )
-            with self._stage_progress_scope(2):
-                best_mlp = self._stage_search(
-                    lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
-                    **stage2_kw,
+            # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
+            # round 1): the rank search stops only when every one of them stopped on the ceiling.
+            self._stages_searched = {"attn": float(best_attn)}
+            # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
+            # were, and the search would record a strength that moved nothing (issue #976).
+            # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
+            # either (review round 5).
+            self._mlp_side_searched = (None if mlp_reached else
+                                       "not searched: the MLP side reaches no tensor under the scope the run named, so "
+                                       "every strength there would leave the weights as they were (issue #976)")
+            if (mlp_reached
+                    and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target)):
+                stage2_kw = (
+                    {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
+                    if kl_first_active else {}
                 )
-                best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
-                                            lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
-                                                                          alpha_in=fixed_in))
-                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
-            self._stages_searched["mlp"] = float(best_mlp)
+                with self._stage_progress_scope(2):
+                    best_mlp = self._stage_search(
+                        lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
+                        **stage2_kw,
+                    )
+                    best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
+                                                lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
+                                                                              alpha_in=fixed_in))
+                    best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+                self._stages_searched["mlp"] = float(best_mlp)
+            if phase3a_key:
+                cand_3a = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or best)
+                store.save_phase(
+                    phase3a_key,
+                    {
+                        "best_attn": float(best_attn),
+                        "best_mlp": float(best_mlp),
+                        "best": best,
+                        "stages_searched": dict(self._stages_searched),
+                        "mlp_side_searched": self._mlp_side_searched,
+                        "trace": serialize_trace(self.trace),
+                        "measured_by_point": serialize_measured_points(self._measured_by_point),
+                        "trial_responses": serialize_trial_responses(self._trial_responses),
+                        "records": self._export_search_records(),
+                    },
+                    candidate=cand_3a,
+                )
+                self._maybe_write_checkpoint_weights(phase3a_key, cand_3a, direction)
 
         if getattr(self, "layer_gradient_steps", None) and (float(best_attn) != 0.0 or float(best_mlp) != 0.0):
-            self._layer_gradient_candidate(float(best_attn), float(best_mlp), fixed_in)
+            if phase3c_key and self.checkpoint_resuming and store.has_phase(phase3c_key):
+                p3c = store.load_phase(phase3c_key)
+                self.trace = deserialize_trace(p3c.get("trace"))
+                self._measured_by_point = deserialize_measured_points(p3c.get("measured_by_point"))
+                self._trial_responses = deserialize_trial_responses(p3c.get("trial_responses"))
+                self._restore_search_records(p3c.get("records"))
+            else:
+                lg_trial = self._layer_gradient_candidate(float(best_attn), float(best_mlp), fixed_in)
+                if phase3c_key:
+                    cand_3c = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or lg_trial or best)
+                    store.save_phase(
+                        phase3c_key,
+                        {
+                            "best_attn": float(best_attn),
+                            "best_mlp": float(best_mlp),
+                            "lg_trial": lg_trial,
+                            "trace": serialize_trace(self.trace),
+                            "measured_by_point": serialize_measured_points(self._measured_by_point),
+                            "trial_responses": serialize_trial_responses(self._trial_responses),
+                            "records": self._export_search_records(),
+                        },
+                        candidate=cand_3c,
+                    )
+                    self._maybe_write_checkpoint_weights(phase3c_key, cand_3c, direction)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
@@ -5347,12 +5748,47 @@ class StrengthSearch:
         rank_stop = self._rank_stop_unread(stop_when_far, n_ranks)
         screen: dict = {}
         order_record: dict[str, Any] = {"mode": rank_order}
+        store = getattr(self, "checkpoint_store", None)
+        from .checkpoints import (
+            deserialize_carry,
+            restore_rank_trials,
+            serialize_carry,
+        )
+
+        cp_p2 = self._cp_key("2")
+        cp_p3a = self._cp_key("3a")
+        cp_p3a_prefix = self._cp_key("3a-rank-")
+        cp_p3b = self._cp_key("3b")
+        cp_p3b_prefix = self._cp_key("3b-rank-")
+        cp_p3c = self._cp_key("3c")
+
         if rank_order == "screen":
-            self.m_tests = planned_m_tests
-            try:
-                screen = self._screen_ranks(directions, base_model, n_ranks, alpha_max)
-            finally:
-                self.m_tests = named_m_tests
+            if store is not None and self.checkpoint_resuming and store.has_phase(cp_p2):
+                p2 = store.load_phase(cp_p2)
+                screen = {
+                    "order": list(p2.get("order") or []),
+                    "carry": deserialize_carry(p2.get("carry")),
+                    "probes_by_rank": {int(k): v for k, v in (p2.get("probes_by_rank") or {}).items()},
+                    "record": dict(p2.get("record") or {}),
+                }
+                self._restore_search_records(p2.get("records"))
+            else:
+                self.m_tests = planned_m_tests
+                try:
+                    screen = self._screen_ranks(directions, base_model, n_ranks, alpha_max)
+                finally:
+                    self.m_tests = named_m_tests
+                if store is not None:
+                    store.save_phase(
+                        cp_p2,
+                        {
+                            "order": list(screen["order"]),
+                            "carry": serialize_carry(screen.get("carry")),
+                            "probes_by_rank": {str(int(k)): v for k, v in (screen.get("probes_by_rank") or {}).items()},
+                            "record": dict(screen["record"]),
+                            "records": self._export_search_records(),
+                        },
+                    )
             order = list(screen["order"])
             order_record.update(screen["record"])
         else:
@@ -5363,6 +5799,21 @@ class StrengthSearch:
         runs_before = 1 if screen else 0
         rank_carry: dict[int, dict] = {}
         self._ray_rank_plan = None
+
+        def _best_rank_candidate(entries: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int | None]:
+            cands = [t for t in entries if isinstance(t.get("chosen"), dict)]
+            if not cands:
+                return None, None
+            feas = [t for t in cands if self._feasible(t["chosen"])]
+            pool_c = feas or cands
+            dec = self._margin_decision(
+                pool_c,
+                lambda t: t["chosen"],
+                lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                max(len(pool_c), planned_m_tests),
+            )
+            picked = dec["picked"]
+            return self._checkpoint_candidate_from_trial(picked["chosen"], rank=int(picked["rank"])), int(picked["rank"])
 
         def _search_rank(rank: int, *, replace_existing: bool = False, phase_label: str | None = None) -> dict:
             """One rank's strength search, appended to or updated in rank_trials (issue #1313, #1343)."""
@@ -5380,13 +5831,16 @@ class StrengthSearch:
             bound = self.trials_per_shape_bound(iterations)[0]
             rank_t0 = time.monotonic()
             prev_in_rank = getattr(self, "_in_rank_search", False)
+            prev_ray_rank = getattr(self, "_active_ray_phase_rank", None)
             try:
                 self._reuse_base_cache = runs_before > 0
                 self._in_rank_search = True
+                self._active_ray_phase_rank = rank if phase_label == "rays" else None
                 with self._progress_scope(context=ctx, bound=bound):
                     result = self.run(directions[:rank], base_model,
                                       alpha_max=alpha_max, iterations=iterations)
             finally:
+                self._active_ray_phase_rank = prev_ray_rank
                 self._in_rank_search = prev_in_rank
                 self._reuse_base_cache = False
                 self._carried_points = None
@@ -5467,131 +5921,323 @@ class StrengthSearch:
 
         try:
             self._defer_boundary_search = defer_rays
-            for position, rank in enumerate(order):
-                # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
-                # reason to skip a rank there (review round 4).
-                if screen and rank_trials and not screen["record"]["fallback"]:
-                    skip = self._screen_skip(screen, rank, rank_trials)
-                    if skip:
-                        not_searched.append({"rank": rank, "reason": skip})
-                        continue
-                result = _search_rank(rank)
-                # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
-                # the stop on the target applies there (review round 5).
-                if screen and not screen["record"]["fallback"]:
-                    if self._screen_passed(result):
-                        stopped_after = {"rank": rank, "reason": (
-                            "its choice passed every gate and reached the refusal target, so the candidates after it "
-                            "were not searched (issue #1313)")}
-                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
-                                                                  "refusal target (issue #1313)"}
-                                            for r in order[position + 1:])
-                        break
-                    continue
-                stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
-                if stop is not None:
-                    rank_stop = stop
-                    break
-            # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
-            # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
-            # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
-            # over the budget does not mean no lower strength passes (issue #1329).
-            # Under issue #1343, stop without searching remaining/excluded ranks when >= 2 ranks have been compared,
-            # their refusal-rate difference is not significant after multiple-testing correction, and every compared
-            # rank is at or above the refusal target.
             continued: list[dict] = []
             continuation_stopped_by: str | None = None
-            if screen and not screen["record"]["fallback"] and stopped_after is None:
-                excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
-                probes = screen.get("probes_by_rank") or {}
-                remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
-                             + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
-                while remaining:
-                    early_stop = self._rank_early_stop_reason(rank_trials, planned_m_tests)
-                    if early_stop is not None:
-                        continuation_stopped_by = early_stop
-                        break
-                    undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
-                    if undecided is None:
-                        break
-                    rank = remaining.pop(0)
-                    not_searched = [e for e in not_searched if e["rank"] != rank]
-                    continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
-                                                              f"left the rank choice undecided ({undecided}), so the ranks "
-                                                              "the screen left out were searched too (issue #1329)")})
-                    result = _search_rank(rank)
-                    # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
-                    # then made among the ranks that reached it (PR #1330 review round 2).
-                    if self._screen_passed(result):
-                        stopped_after = {"rank": rank, "reason": (
-                            "its choice passed every gate and reached the refusal target, so the candidates after it "
-                            "were not searched (issue #1313, issue #1329)")}
-                        not_searched = [e for e in not_searched if e["rank"] not in remaining]
-                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
-                                                                  "refusal target (issue #1329)"} for r in remaining)
-                        break
-                order_record["continued_after_an_undecided_choice"] = continued
-                if continuation_stopped_by is not None:
-                    order_record["continuation_stopped_by"] = continuation_stopped_by
+            phase3a_done = bool(store is not None and self.checkpoint_resuming and store.has_phase(cp_p3a))
+            completed_3a_ranks: set[int] = set()
+            order_loop_stopped = False
 
-            # Phase 2: boundary ray search on the selected target rank(s) (issue #1343).
+            if phase3a_done:
+                p3a = store.load_phase(cp_p3a)
+                rank_trials = restore_rank_trials(p3a.get("rank_trials"))
+                rank_carry = deserialize_carry(p3a.get("rank_carry"))
+                not_searched = list(p3a.get("not_searched") or [])
+                stopped_after = p3a.get("stopped_after")
+                continued = list(p3a.get("continued") or [])
+                continuation_stopped_by = p3a.get("continuation_stopped_by")
+                if isinstance(p3a.get("rank_stop"), dict):
+                    rank_stop = dict(p3a["rank_stop"])
+                if isinstance(p3a.get("order_record"), dict):
+                    order_record = dict(p3a["order_record"])
+                runs_before = int(p3a.get("runs_before", runs_before))
+                self._restore_search_records(p3a.get("records"))
+            else:
+                # Resume from the latest completed per-rank 3a checkpoint if present (issue #1383).
+                if store is not None and self.checkpoint_resuming:
+                    latest_3a_rank_phase = None
+                    for ph in reversed(store.completed_phases()):
+                        if ph.startswith(cp_p3a_prefix):
+                            latest_3a_rank_phase = ph
+                            break
+                    if latest_3a_rank_phase is not None:
+                        p3r = store.load_phase(latest_3a_rank_phase)
+                        rank_trials = restore_rank_trials(p3r.get("rank_trials"))
+                        rank_carry = deserialize_carry(p3r.get("rank_carry"))
+                        not_searched = list(p3r.get("not_searched") or [])
+                        stopped_after = p3r.get("stopped_after")
+                        continued = list(p3r.get("continued") or [])
+                        continuation_stopped_by = p3r.get("continuation_stopped_by")
+                        if isinstance(p3r.get("rank_stop"), dict):
+                            rank_stop = dict(p3r["rank_stop"])
+                        runs_before = int(p3r.get("runs_before", runs_before))
+                        completed_3a_ranks = {int(r) for r in (p3r.get("completed_ranks") or [])}
+                        order_loop_stopped = bool(p3r.get("order_loop_stopped", False))
+                        self._restore_search_records(p3r.get("records"))
+
+                if not order_loop_stopped:
+                    for position, rank in enumerate(order):
+                        if rank in completed_3a_ranks:
+                            continue
+                        # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
+                        # reason to skip a rank there (review round 4).
+                        if screen and rank_trials and not screen["record"]["fallback"]:
+                            skip = self._screen_skip(screen, rank, rank_trials)
+                            if skip:
+                                not_searched.append({"rank": rank, "reason": skip})
+                                completed_3a_ranks.add(rank)
+                                continue
+                        result = _search_rank(rank)
+                        completed_3a_ranks.add(rank)
+                        # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
+                        # the stop on the target applies there (review round 5).
+                        if screen and not screen["record"]["fallback"]:
+                            if self._screen_passed(result):
+                                stopped_after = {"rank": rank, "reason": (
+                                    "its choice passed every gate and reached the refusal target, so the candidates after it "
+                                    "were not searched (issue #1313)")}
+                                not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                          "refusal target (issue #1313)"}
+                                                    for r in order[position + 1:])
+                                order_loop_stopped = True
+                        else:
+                            stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
+                            if stop is not None:
+                                rank_stop = stop
+                                order_loop_stopped = True
+                        if store is not None:
+                            cand_r, cand_rank = _best_rank_candidate(rank_trials)
+                            store.save_phase(
+                                f"{cp_p3a_prefix}{rank}",
+                                {
+                                    "rank": rank,
+                                    "completed_ranks": sorted(completed_3a_ranks),
+                                    "order_loop_stopped": order_loop_stopped,
+                                    "rank_trials": rank_trials,
+                                    "rank_carry": serialize_carry(rank_carry),
+                                    "not_searched": not_searched,
+                                    "stopped_after": stopped_after,
+                                    "continued": continued,
+                                    "continuation_stopped_by": continuation_stopped_by,
+                                    "rank_stop": rank_stop,
+                                    "runs_before": runs_before,
+                                    "records": self._export_search_records(),
+                                },
+                                candidate=cand_r,
+                            )
+                            if cand_r is not None and cand_rank is not None:
+                                self._maybe_write_checkpoint_weights(
+                                    f"{cp_p3a_prefix}{rank}", cand_r, directions[:cand_rank],
+                                )
+                        if order_loop_stopped:
+                            break
+                # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
+                # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
+                # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
+                # over the budget does not mean no lower strength passes (issue #1329).
+                # Under issue #1343, stop without searching remaining/excluded ranks when >= 2 ranks have been compared,
+                # their refusal-rate difference is not significant after multiple-testing correction, and every compared
+                # rank is at or above the refusal target.
+                if screen and not screen["record"]["fallback"] and stopped_after is None:
+                    excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
+                    probes = screen.get("probes_by_rank") or {}
+                    remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
+                                 + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
+                    remaining = [r for r in remaining if r not in completed_3a_ranks]
+                    while remaining:
+                        early_stop = self._rank_early_stop_reason(rank_trials, planned_m_tests)
+                        if early_stop is not None:
+                            continuation_stopped_by = early_stop
+                            break
+                        undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
+                        if undecided is None:
+                            break
+                        rank = remaining.pop(0)
+                        not_searched = [e for e in not_searched if e["rank"] != rank]
+                        continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
+                                                                  f"left the rank choice undecided ({undecided}), so the ranks "
+                                                                  "the screen left out were searched too (issue #1329)")})
+                        result = _search_rank(rank)
+                        completed_3a_ranks.add(rank)
+                        # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
+                        # then made among the ranks that reached it (PR #1330 review round 2).
+                        stopped_in_cont = False
+                        if self._screen_passed(result):
+                            stopped_after = {"rank": rank, "reason": (
+                                "its choice passed every gate and reached the refusal target, so the candidates after it "
+                                "were not searched (issue #1313, issue #1329)")}
+                            not_searched = [e for e in not_searched if e["rank"] not in remaining]
+                            not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                      "refusal target (issue #1329)"} for r in remaining)
+                            stopped_in_cont = True
+                        if store is not None:
+                            cand_r, cand_rank = _best_rank_candidate(rank_trials)
+                            store.save_phase(
+                                f"{cp_p3a_prefix}{rank}",
+                                {
+                                    "rank": rank,
+                                    "completed_ranks": sorted(completed_3a_ranks),
+                                    "order_loop_stopped": True,
+                                    "rank_trials": rank_trials,
+                                    "rank_carry": serialize_carry(rank_carry),
+                                    "not_searched": not_searched,
+                                    "stopped_after": stopped_after,
+                                    "continued": continued,
+                                    "continuation_stopped_by": continuation_stopped_by,
+                                    "rank_stop": rank_stop,
+                                    "runs_before": runs_before,
+                                    "records": self._export_search_records(),
+                                },
+                                candidate=cand_r,
+                            )
+                            if cand_r is not None and cand_rank is not None:
+                                self._maybe_write_checkpoint_weights(
+                                    f"{cp_p3a_prefix}{rank}", cand_r, directions[:cand_rank],
+                                )
+                        if stopped_in_cont:
+                            break
+                    order_record["continued_after_an_undecided_choice"] = continued
+                    if continuation_stopped_by is not None:
+                        order_record["continuation_stopped_by"] = continuation_stopped_by
+
+                if store is not None:
+                    cand_3a, cand_3a_rank = _best_rank_candidate(rank_trials)
+                    store.save_phase(
+                        cp_p3a,
+                        {
+                            "completed_ranks": sorted(completed_3a_ranks),
+                            "rank_trials": rank_trials,
+                            "rank_carry": serialize_carry(rank_carry),
+                            "not_searched": not_searched,
+                            "stopped_after": stopped_after,
+                            "continued": continued,
+                            "continuation_stopped_by": continuation_stopped_by,
+                            "rank_stop": rank_stop,
+                            "order_record": order_record,
+                            "runs_before": runs_before,
+                            "records": self._export_search_records(),
+                        },
+                        candidate=cand_3a,
+                    )
+                    if cand_3a is not None and cand_3a_rank is not None:
+                        self._maybe_write_checkpoint_weights(cp_p3a, cand_3a, directions[:cand_3a_rank])
+
+            # Phase 2 (Phase 3b in checkpoint nomenclature): boundary ray search on the selected target rank(s) (issue #1343).
             self._defer_boundary_search = False
             if boundary_requested:
-                phase1_candidates = [t for t in rank_trials if t["chosen"]]
-                rank_before_rays = None
-                rank_before_rays_decision = None
-                if phase1_candidates:
-                    p1_feasible = [t for t in phase1_candidates if self._feasible(t["chosen"])]
-                    p1_pool = p1_feasible or phase1_candidates
-                    if screen and stopped_after:
-                        p1_reached = [t for t in p1_feasible if self._screen_passed(t)]
-                        p1_pool = p1_reached or p1_pool
-                    p1_decision = self._margin_decision(
-                        p1_pool, lambda t: t["chosen"],
-                        lambda t: (t["rank"], self._tie_kl(t["chosen"])),
-                        max(len(p1_pool), planned_m_tests),
-                    )
-                    rank_before_rays = p1_decision["picked"]["rank"]
-                    rank_before_rays_decision = {
-                        "decided_at": p1_decision.get("decided_at"),
-                        "gap": p1_decision.get("gap"),
-                        "floor": p1_decision.get("floor"),
-                        "decidable_after_correction": p1_decision.get("decidable_after_correction"),
+                phase3b_done = bool(store is not None and self.checkpoint_resuming and store.has_phase(cp_p3b))
+                if phase3b_done:
+                    p3b = store.load_phase(cp_p3b)
+                    rank_trials = restore_rank_trials(p3b.get("rank_trials"))
+                    rank_carry = deserialize_carry(p3b.get("rank_carry"))
+                    runs_before = int(p3b.get("runs_before", runs_before))
+                    self._ray_rank_plan = p3b.get("ray_rank_plan")
+                    self._restore_search_records(p3b.get("records"))
+                else:
+                    phase1_candidates = [t for t in rank_trials if t["chosen"]]
+                    rank_before_rays = None
+                    rank_before_rays_decision = None
+                    if phase1_candidates:
+                        p1_feasible = [t for t in phase1_candidates if self._feasible(t["chosen"])]
+                        p1_pool = p1_feasible or phase1_candidates
+                        if screen and stopped_after:
+                            p1_reached = [t for t in p1_feasible if self._screen_passed(t)]
+                            p1_pool = p1_reached or p1_pool
+                        p1_decision = self._margin_decision(
+                            p1_pool, lambda t: t["chosen"],
+                            lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                            max(len(p1_pool), planned_m_tests),
+                        )
+                        rank_before_rays = p1_decision["picked"]["rank"]
+                        rank_before_rays_decision = {
+                            "decided_at": p1_decision.get("decided_at"),
+                            "gap": p1_decision.get("gap"),
+                            "floor": p1_decision.get("floor"),
+                            "decidable_after_correction": p1_decision.get("decidable_after_correction"),
+                        }
+                    searched_ranks = {t["rank"] for t in rank_trials}
+                    if not defer_rays:
+                        ray_target_ranks = sorted(searched_ranks)
+                    elif eff_ray_ranks == "best":
+                        ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
+                    else:  # "within-budget"
+                        if screen and not screen["record"]["fallback"]:
+                            within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
+                                            if p.get("kl_ok") and r in searched_ranks]
+                        else:
+                            within_ranks = [t["rank"] for t in rank_trials
+                                            if t.get("chosen") and t["chosen"].get("kl_ok")]
+                        targets_set = set(within_ranks)
+                        if rank_before_rays is not None:
+                            targets_set.add(rank_before_rays)
+                        ray_target_ranks = sorted(targets_set)
+
+                    completed_3b_ranks: set[int] = set()
+                    if defer_rays and store is not None and self.checkpoint_resuming:
+                        latest_3b_rank_phase = None
+                        for ph in reversed(store.completed_phases()):
+                            if ph.startswith(cp_p3b_prefix) and not ph.endswith("-rays"):
+                                latest_3b_rank_phase = ph
+                                break
+                        if latest_3b_rank_phase is not None:
+                            p3br = store.load_phase(latest_3b_rank_phase)
+                            rank_trials = restore_rank_trials(p3br.get("rank_trials"))
+                            rank_carry = deserialize_carry(p3br.get("rank_carry"))
+                            runs_before = int(p3br.get("runs_before", runs_before))
+                            completed_3b_ranks = {int(r) for r in (p3br.get("completed_ranks") or [])}
+                            self._restore_search_records(p3br.get("records"))
+
+                    if defer_rays:
+                        for r in ray_target_ranks:
+                            if r in completed_3b_ranks:
+                                continue
+                            _search_rank(r, replace_existing=True, phase_label="rays")
+                            completed_3b_ranks.add(r)
+                            if store is not None:
+                                cand_br, cand_br_rank = _best_rank_candidate(rank_trials)
+                                store.save_phase(
+                                    f"{cp_p3b_prefix}{r}",
+                                    {
+                                        "rank": r,
+                                        "completed_ranks": sorted(completed_3b_ranks),
+                                        "rank_trials": rank_trials,
+                                        "rank_carry": serialize_carry(rank_carry),
+                                        "runs_before": runs_before,
+                                        "records": self._export_search_records(),
+                                    },
+                                    candidate=cand_br,
+                                )
+                                if cand_br is not None and cand_br_rank is not None:
+                                    self._maybe_write_checkpoint_weights(
+                                        f"{cp_p3b_prefix}{r}", cand_br, directions[:cand_br_rank],
+                                    )
+                    self._ray_rank_plan = {
+                        "ray_ranks": eff_ray_ranks,
+                        "ray_target_ranks": ray_target_ranks,
+                        **({"rank_before_rays": rank_before_rays,
+                            "rank_before_rays_decision": rank_before_rays_decision} if defer_rays else {}),
                     }
-                searched_ranks = {t["rank"] for t in rank_trials}
-                if not defer_rays:
-                    # `all` (or single-rank `n_ranks == 1`): Phase 1 already ran boundary rays directly on every
-                    # searched rank, respecting screen exclusions, stopped_after, and rank_stop.
-                    ray_target_ranks = sorted(searched_ranks)
-                elif eff_ray_ranks == "best":
-                    ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
-                else:  # "within-budget"
-                    # Every searched rank within the budget, also when the screen stopped at a rank that reached the
-                    # target: the option names all of them (PR #1344 codex review round 3).
-                    # Under the screen, "within the budget" is the screen's own reading: the rank's probe at the
-                    # screen strength stayed under the KL budget (issue #1343, step 1). A rank the screen left out and
-                    # the #1329 continuation searched afterwards finds a choice under the budget by lowering its
-                    # strength, as almost any rank does; read on the choice, the mode would take nearly every rank and
-                    # be `all` under another name (PR #1344 codex review round 4).
-                    if screen and not screen["record"]["fallback"]:
-                        within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
-                                        if p.get("kl_ok") and r in searched_ranks]
-                    else:
-                        within_ranks = [t["rank"] for t in rank_trials
-                                        if t.get("chosen") and t["chosen"].get("kl_ok")]
-                    targets_set = set(within_ranks)
-                    if rank_before_rays is not None:
-                        targets_set.add(rank_before_rays)
-                    ray_target_ranks = sorted(targets_set)
-                if defer_rays:
-                    for r in ray_target_ranks:
-                        _search_rank(r, replace_existing=True, phase_label="rays")
-                self._ray_rank_plan = {
-                    "ray_ranks": eff_ray_ranks,
-                    "ray_target_ranks": ray_target_ranks,
-                    **({"rank_before_rays": rank_before_rays,
-                        "rank_before_rays_decision": rank_before_rays_decision} if defer_rays else {}),
-                }
+                    if store is not None:
+                        cand_3b, cand_3b_rank = _best_rank_candidate(rank_trials)
+                        store.save_phase(
+                            cp_p3b,
+                            {
+                                "rank_trials": rank_trials,
+                                "rank_carry": serialize_carry(rank_carry),
+                                "runs_before": runs_before,
+                                "ray_rank_plan": self._ray_rank_plan,
+                                "records": self._export_search_records(),
+                            },
+                            candidate=cand_3b,
+                        )
+                        if cand_3b is not None and cand_3b_rank is not None:
+                            self._maybe_write_checkpoint_weights(cp_p3b, cand_3b, directions[:cand_3b_rank])
+
+            if getattr(self, "layer_gradient_steps", None) and store is not None and not (
+                self.checkpoint_resuming and store.has_phase(cp_p3c)
+            ):
+                cand_3c, cand_3c_rank = _best_rank_candidate(rank_trials)
+                store.save_phase(
+                    cp_p3c,
+                    {
+                        "rank_trials": rank_trials,
+                        "rank_carry": serialize_carry(rank_carry),
+                        "runs_before": runs_before,
+                        "records": self._export_search_records(),
+                    },
+                    candidate=cand_3c,
+                )
+                if cand_3c is not None and cand_3c_rank is not None:
+                    self._maybe_write_checkpoint_weights(cp_p3c, cand_3c, directions[:cand_3c_rank])
         finally:
             self._defer_boundary_search = False
         boundary_rec = self._boundary_record()
