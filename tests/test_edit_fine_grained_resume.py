@@ -65,11 +65,11 @@ def test_progress_store_tensors_rng_adam_and_fingerprint_guard(tmp_path):
         opt.step()
 
     opt_meta, opt_tensors = cp_mod.serialize_adam_optimizer_state(opt)
-    store.save_progress_tensors("3c-grad-rank-1", {"z_attn": z_a, "z_mlp": z_b, **opt_tensors})
-    store.save_progress("3c-grad-rank-1", {"next_step": 2, "optimizer_meta": opt_meta})
+    tfile = store.save_progress_tensors("3c-grad-rank-1", {"z_attn": z_a, "z_mlp": z_b, **opt_tensors}, version=2)
+    store.save_progress("3c-grad-rank-1", {"next_step": 2, "optimizer_meta": opt_meta, "tensors_file": tfile})
 
     loaded_meta = store.load_progress("3c-grad-rank-1")
-    loaded_tensors = store.load_progress_tensors("3c-grad-rank-1")
+    loaded_tensors = store.load_progress_tensors("3c-grad-rank-1", filename=loaded_meta["tensors_file"])
     assert loaded_meta is not None and loaded_meta["next_step"] == 2
     assert loaded_tensors is not None and torch.equal(loaded_tensors["z_attn"], z_a.detach())
 
@@ -98,10 +98,10 @@ def test_progress_store_tensors_rng_adam_and_fingerprint_guard(tmp_path):
     with pytest.raises(ValueError, match="fingerprint"):
         store.load_progress("3c-grad-rank-1")
 
-    # clear_progress removes both JSON and safetensors cleanly.
+    # clear_progress removes both JSON and versioned safetensors cleanly.
     store.clear_progress("3c-grad-rank-1")
     assert not (store.root / "progress-3c-grad-rank-1.json").exists()
-    assert not (store.root / "progress-3c-grad-rank-1.safetensors").exists()
+    assert not list(store.root.glob("progress-3c-grad-rank-1*.safetensors"))
     assert store.load_progress("3c-grad-rank-1") is None
 
 
@@ -149,7 +149,11 @@ def test_fit_layer_gains_mid_step_interrupt_and_resume_exact_equivalence(tiny_mo
 
     def _cb_crash(cp_state):
         opt_meta, opt_tensors = cp_mod.serialize_adam_optimizer_state(cp_state["optimizer"])
-        store.save_progress_tensors("3c-unit", {"z_attn": cp_state["z_attn"], "z_mlp": cp_state["z_mlp"], **opt_tensors})
+        tfile = store.save_progress_tensors(
+            "3c-unit",
+            {"z_attn": cp_state["z_attn"], "z_mlp": cp_state["z_mlp"], **opt_tensors},
+            version=cp_state["next_step"],
+        )
         store.save_progress(
             "3c-unit",
             {
@@ -157,8 +161,10 @@ def test_fit_layer_gains_mid_step_interrupt_and_resume_exact_equivalence(tiny_mo
                 "history": cp_state["history"],
                 "caps": cp_state["caps"],
                 "optimizer_meta": opt_meta,
+                "tensors_file": tfile,
             },
         )
+        store.prune_progress_tensors("3c-unit", keep=tfile)
         saved_steps_first.append(int(cp_state["step"]))
         if int(cp_state["step"]) == 1:
             raise _StopMidGrad("crash after step 1")
@@ -168,7 +174,7 @@ def test_fit_layer_gains_mid_step_interrupt_and_resume_exact_equivalence(tiny_mo
     assert saved_steps_first == [0, 1]
 
     meta = store.load_progress("3c-unit")
-    tensors = store.load_progress_tensors("3c-unit")
+    tensors = store.load_progress_tensors("3c-unit", filename=meta["tensors_file"])
     opt_sd = cp_mod.deserialize_adam_optimizer_state(meta["optimizer_meta"], tensors, device=torch.device("cpu"))
     resume_state = {
         "next_step": meta["next_step"],
@@ -381,11 +387,11 @@ def test_phase3b_mid_ray_and_mid_probe_interrupt_and_resume_matches_uninterrupte
     _assert_saved_weights_equal(base_dir / "artifacts", resumed_dir / "artifacts")
 
 
-@pytest.mark.parametrize("crash_at", ["step_1", "after_fit_before_trial"])
+@pytest.mark.parametrize("crash_at", ["step_1", "between_tensors_and_json", "after_fit_before_trial"])
 def test_phase3c_mid_gradient_step_interrupt_and_resume_matches_uninterrupted(
     tiny_model_and_tokenizer, mini_data, _extract_rank1_template, tmp_path, monkeypatch, crash_at
 ):
-    """Phase 3c: interrupt mid-gradient-step (or after fit before trial eval) and resume with exact gain equivalence."""
+    """Phase 3c: interrupt mid-gradient-step, between tensor/JSON writes (Codex R1), or after fit before trial eval."""
     base_dir = tmp_path / f"p3c-base-{crash_at}"
     resumed_dir = tmp_path / f"p3c-resumed-{crash_at}"
     shutil.copytree(_extract_rank1_template, base_dir)
@@ -415,8 +421,17 @@ def test_phase3c_mid_gradient_step_interrupt_and_resume_matches_uninterrupted(
         pass
 
     def _crash_mid_3c(self, progress_key, payload):
-        res = orig_save_prog(self, progress_key, payload)
         norm = cp_mod.normalize_phase_name(progress_key)
+        if (
+            crash_at == "between_tensors_and_json"
+            and "3c-grad" in norm
+            and not payload.get("completed")
+            and int(payload.get("step", -1)) == 2
+        ):
+            # Tensor file for step 2 was already written, but JSON metadata for step 2 is NOT published yet;
+            # resume must cleanly recover step 1's matching tensor file & metadata without corruption.
+            raise _StopMid3c("crash between save_progress_tensors and save_progress at step 2")
+        res = orig_save_prog(self, progress_key, payload)
         if "3c-grad" in norm:
             if crash_at == "step_1" and not payload.get("completed") and int(payload.get("step", -1)) == 1:
                 raise _StopMid3c("stop after grad step 1")
@@ -448,7 +463,7 @@ def test_phase3c_mid_gradient_step_interrupt_and_resume_matches_uninterrupted(
         "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu", *flags,
     ]) == 0
 
-    if crash_at == "step_1":
+    if crash_at in ("step_1", "between_tensors_and_json"):
         assert 0 not in resumed_grad_steps
         assert 1 not in resumed_grad_steps
         assert resumed_grad_steps == [2, 3, 4]

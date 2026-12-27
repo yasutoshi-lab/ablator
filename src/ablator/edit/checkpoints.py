@@ -710,17 +710,40 @@ class EditCheckpointStore:
         payload = envelope["payload"]
         return payload if isinstance(payload, dict) else None
 
-    def save_progress_tensors(self, progress_key: str, tensors: dict[str, Any]) -> str:
-        """Atomically persist intra-phase tensors (e.g. Phase 3c layer gains & Adam state) under `edit_checkpoints/`."""
+    def save_progress_tensors(
+        self,
+        progress_key: str,
+        tensors: dict[str, Any],
+        *,
+        version: str | int | None = None,
+    ) -> str:
+        """Atomically persist versioned intra-phase tensors under `edit_checkpoints/` without clobbering prior versions."""
         norm = normalize_phase_name(progress_key)
-        filename = f"progress-{norm}.safetensors"
+        suffix = f"-v-{version}-{uuid.uuid4().hex[:8]}" if version is not None else f"-{uuid.uuid4().hex[:8]}"
+        filename = f"progress-{norm}{suffix}.safetensors"
         atomic_write_safetensors(self.root / filename, tensors)
         return filename
 
-    def load_progress_tensors(self, progress_key: str) -> dict[str, Any] | None:
-        """Load intra-phase tensors for `progress_key`, or None if absent."""
+    def prune_progress_tensors(self, progress_key: str, *, keep: str | None = None) -> None:
+        """Remove superseded versioned tensor files for `progress_key`, keeping `keep`."""
         norm = normalize_phase_name(progress_key)
-        path = self.root / f"progress-{norm}.safetensors"
+        for p in self.root.glob(f"progress-{norm}-*.safetensors"):
+            if keep and p.name == keep:
+                continue
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    def load_progress_tensors(
+        self,
+        progress_key: str,
+        *,
+        filename: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Load intra-phase tensors for `progress_key` (preferring the exact versioned `filename`), or None."""
+        norm = normalize_phase_name(progress_key)
+        path = (self.root / str(filename)) if filename else (self.root / f"progress-{norm}.safetensors")
         if not path.is_file():
             return None
         from safetensors.torch import load_file
@@ -742,6 +765,7 @@ class EditCheckpointStore:
                     p.unlink()
             except OSError:
                 pass
+        self.prune_progress_tensors(progress_key, keep=None)
 
     def mark_completed(self) -> None:
         state = self._ensure_state()

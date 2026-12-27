@@ -7224,7 +7224,9 @@ class StrengthSearch:
                     completed_fit = dict(gprog["fit_result"])
                     completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
                 elif int(gprog.get("next_step", 0)) > 0:
-                    gtensors = store.load_progress_tensors(grad_prog_key)
+                    gtensors = store.load_progress_tensors(
+                        grad_prog_key, filename=gprog.get("tensors_file")
+                    )
                     if gtensors and "z_attn" in gtensors and "z_mlp" in gtensors:
                         opt_sd = None
                         if isinstance(gprog.get("optimizer_meta"), dict):
@@ -7249,7 +7251,9 @@ class StrengthSearch:
 
             opt_meta, opt_tensors = serialize_adam_optimizer_state(cp_state["optimizer"])
             all_tensors = {"z_attn": cp_state["z_attn"], "z_mlp": cp_state["z_mlp"], **opt_tensors}
-            store.save_progress_tensors(grad_prog_key, all_tensors)
+            tensors_file = store.save_progress_tensors(
+                grad_prog_key, all_tensors, version=int(cp_state.get("next_step", 0))
+            )
             payload: dict[str, Any] = {
                 "alpha_attn": float(alpha_attn),
                 "alpha_mlp": float(alpha_mlp),
@@ -7266,6 +7270,7 @@ class StrengthSearch:
                 "batch_size": cp_state.get("batch_size"),
                 "halvings": cp_state.get("halvings"),
                 "optimizer_meta": opt_meta,
+                "tensors_file": tensors_file,
             }
             if cp_state.get("completed") and isinstance(cp_state.get("fit_result"), dict):
                 fit_res = dict(cp_state["fit_result"])
@@ -7273,6 +7278,7 @@ class StrengthSearch:
                 fit_res["out_of_memory_halvings"] = list(cp_state.get("halvings") or [])
                 payload["fit_result"] = fit_res
             store.save_progress(grad_prog_key, payload)
+            store.prune_progress_tensors(grad_prog_key, keep=tensors_file)
 
         entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                                  "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
