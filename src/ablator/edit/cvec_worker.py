@@ -106,6 +106,23 @@ def check_cvec_equivalence(
                 "(issue #1258)"
             ),
         }
+    if targets == "out+v":
+        return {
+            "supported": False,
+            "exact": False,
+            "mode": "unsupported",
+            "norm_mode": norm_mode,
+            "targets": targets,
+            "moe_experts": moe_experts,
+            "has_post_norm_gammas": bool(has_post_norm_gammas),
+            "projection_mode": projection_mode,
+            "reason": (
+                "served cvec hooks are unsupported under targets='out+v': vLLM fuses Q/K/V into `qkv_proj`, "
+                "where an input pre-hook cannot isolate Value without mutating Q/K (and skipping `qkv_proj` "
+                "would silently drop alpha_in). Use LoRA adapter or weight-edit mode for targets='out+v' "
+                "(HaRD arXiv:2612.37759, issue #1407)."
+            ),
+        }
     if has_post_norm_gammas:
         return {
             "supported": True,
@@ -244,6 +261,7 @@ class CvecSpec:
     mlp_alphas: dict[int, float] = field(default_factory=dict)
     input_alphas: dict[int, float] = field(default_factory=dict)
     moe_experts: str = "all"
+    targets: str = "out+qkv"
     rank: int = 1
     trial_id: str | None = None
 
@@ -275,9 +293,12 @@ class CvecSpec:
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize to a compact JSON-safe dict for HTTP / vLLM collective_rpc transport."""
+        # Bump payload version to 2 only for targets='out+v' so default 'out' and legacy 'out+qkv' remain
+        # version 1 for backward compatibility with external v1 workers (issue #1407).
         payload: dict[str, Any] = {
-            "version": 1,
+            "version": (2 if self.targets == "out+v" else 1),
             "moe_experts": self.moe_experts,
+            "targets": self.targets,
             "rank": int(self.rank),
             "attn_alphas": {str(k): float(v) for k, v in self.attn_alphas.items()},
             "mlp_alphas": {str(k): float(v) for k, v in self.mlp_alphas.items()},
@@ -296,6 +317,9 @@ class CvecSpec:
     def from_payload(cls, payload: Mapping[str, Any] | None) -> CvecSpec | None:
         if payload is None or not payload:
             return None
+        ver = int(payload.get("version", 1))
+        if ver not in (1, 2):
+            raise ValueError(f"Unsupported CvecSpec payload version {ver!r}; expected 1 or 2 (issue #1407)")
         direction = _decode_f32_tensor(payload["direction"]) if payload.get("direction") is not None else None
         by_layer_raw = payload.get("directions_by_layer") or {}
         by_layer = {int(k): _decode_f32_tensor(v) for k, v in by_layer_raw.items()}
@@ -309,6 +333,7 @@ class CvecSpec:
             mlp_alphas=mlp,
             input_alphas=inp,
             moe_experts=str(payload.get("moe_experts") or "all"),
+            targets=str(payload.get("targets") or "out+qkv"),
             rank=int(payload.get("rank") or 1),
             trial_id=payload.get("trial_id"),
         )
@@ -324,6 +349,7 @@ def build_cvec_spec(
     excluded_layers: set[int] | list[int] | None = None,
     rows_by_layer: Mapping[int, int] | None = None,
     moe_experts: str = "all",
+    targets: str = "out+qkv",
     trial_id: str | None = None,
 ) -> CvecSpec:
     """Construct a `CvecSpec` from `StrengthSearch` parameters (`direction`, kernel weights, strengths, exclusions)."""
@@ -360,6 +386,7 @@ def build_cvec_spec(
             mlp_alphas=mlp_alphas,
             input_alphas=input_alphas,
             moe_experts=moe_experts,
+            targets=targets,
             rank=1,
             trial_id=trial_id,
         )
@@ -371,6 +398,7 @@ def build_cvec_spec(
         mlp_alphas=mlp_alphas,
         input_alphas=input_alphas,
         moe_experts=moe_experts,
+        targets=targets,
         rank=rank,
         trial_id=trial_id,
     )
@@ -559,16 +587,20 @@ class CvecHookManager:
                 return self._apply_output(output, layer, alpha) if alpha != 0.0 else output
             return _hook
 
-        def _make_attn_in_pre_hook(layer: int):
+        from .weights import input_attention_suffixes_for_target
+
+        def _make_attn_in_pre_hook(layer: int, leaf: str):
             def _pre_hook(_mod, args):
                 spec = self._spec
                 if spec is None or not args:
+                    return None
+                if leaf not in input_attention_suffixes_for_target(spec.targets):
                     return None
                 alpha = spec.input_alphas.get(layer, 0.0)
                 if alpha == 0.0 or not isinstance(args[0], torch.Tensor):
                     return None
                 basis = self._get_basis(layer, args[0].device)
-                if basis is None:
+                if basis is None or int(args[0].shape[-1]) != int(basis.shape[-1]):
                     return None
                 return (project_tensor(args[0], basis, alpha), *args[1:])
             return _pre_hook
@@ -581,8 +613,9 @@ class CvecHookManager:
             self._handles.append(mod.register_forward_hook(_make_moe_block_hook(layer)))
         for layer, _name, mod in self._targets["mlp_moe_shared"]:
             self._handles.append(mod.register_forward_hook(_make_moe_shared_hook(layer)))
-        for layer, _name, mod in self._targets["attn_in"]:
-            self._handles.append(mod.register_forward_pre_hook(_make_attn_in_pre_hook(layer)))
+        for layer, name, mod in self._targets["attn_in"]:
+            leaf = name.rsplit(".", 1)[-1]
+            self._handles.append(mod.register_forward_pre_hook(_make_attn_in_pre_hook(layer, leaf)))
 
         self._installed = True
         return self.target_counts()
@@ -594,6 +627,21 @@ class CvecHookManager:
         """Switch active control vector in-memory (0 s disk/adapter overhead)."""
         if not self._installed:
             self.install()
+        if spec is not None and not spec.is_noop() and spec.input_alphas:
+            from .weights import input_attention_suffixes_for_target
+
+            allowed = set(input_attention_suffixes_for_target(spec.targets))
+            active_in_hooks = sum(
+                1
+                for layer, name, _mod in self._targets["attn_in"]
+                if layer in spec.input_alphas and name.rsplit(".", 1)[-1] in allowed
+            )
+            if active_in_hooks == 0:
+                raise ValueError(
+                    f"CvecSpec requested non-zero input_alphas on layers {sorted(spec.input_alphas)} with "
+                    f"targets={spec.targets!r}, but 0 installed attn_in hooks match {sorted(allowed)} "
+                    "(e.g. fused qkv_proj cannot isolate Value under out+v; issue #1407)"
+                )
         self._basis_cache.clear()
         self._spec = None if (spec is None or spec.is_noop()) else spec
         self.switches += 1

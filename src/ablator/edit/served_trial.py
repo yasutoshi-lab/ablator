@@ -838,7 +838,7 @@ def verify_cvec_against_apply_edit(
     from ..provenance import real_device
     from .cvec_worker import CvecHookManager, build_cvec_spec, check_cvec_equivalence
     from .undo import WeightUndo
-    from .weights import apply_edit, find_edit_modules, resolve_gammas
+    from .weights import apply_edit, find_edit_modules, resolve_gammas, target_has_input_side
 
     mods = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False)
     equiv = check_cvec_equivalence(
@@ -862,6 +862,7 @@ def verify_cvec_against_apply_edit(
         excluded_layers=excluded_layers,
         rows_by_layer=rows_by_layer,
         moe_experts=moe_experts,
+        targets=targets,
     )
     mgr = CvecHookManager(model)
     mgr.install()
@@ -895,9 +896,9 @@ def verify_cvec_against_apply_edit(
             norm_mode=norm_mode,
             gammas=resolve_gammas(model, mods),
             rows_by_layer=rows_by_layer,
-            input_modules=(mods.get("attn_in") or []) if targets == "out+qkv" else None,
+            input_modules=(mods.get("attn_in") or []) if target_has_input_side(targets) else None,
             input_alphas=({i: float(w * alpha_in) for i, w in layer_w.items() if i not in skip}
-                          if targets == "out+qkv" else None),
+                          if target_has_input_side(targets) else None),
             undo=undo,
             post_norm_mode=post_norm_mode,
             post_norm_ridge_factor=post_norm_ridge_factor,

@@ -45,13 +45,15 @@ from .edit.weights import (
     DEFAULT_POSTNORM_MAX_CONDITION,
     DEFAULT_POSTNORM_MODE,
     DEFAULT_POSTNORM_RIDGE_FACTOR,
-    INPUT_ATTENTION_SUFFIXES,
+    FUSED_QKV_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
     POSTNORM_MARKERS,
     POSTNORM_NORMS,
     POSTNORM_SUM_MARKERS,
     TEXT_DECODER_PATHS,
+    input_attention_suffixes_for_target,
+    target_has_input_side,
     norm_gain,
     _layer_index,
     classify_expert,
@@ -335,11 +337,11 @@ def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "
     leaf = leaf_of(tensor_name)
     if leaf.endswith("_bias") and leaf[:-len("_bias")] in MLP_SUFFIXES:
         leaf = leaf[:-len("_bias")]
-    if edit_targets == "out+qkv" and leaf in INPUT_ATTENTION_SUFFIXES and not is_bias(tensor_name):
-        # The side the record named: on `out+qkv` these are the projections the module reads, so the path writes the
-        # column projection, not the row one (issue #144, issue #508). A bias the projection holds is not read as
-        # part of that side: the input-side projection acts on the columns of the weight, and the bias term passes
-        # unchanged, so the path copies it as it is stored (issue #262, issue #508, review round 1).
+    if target_has_input_side(edit_targets) and leaf in input_attention_suffixes_for_target(edit_targets) and not is_bias(tensor_name):
+        # The side the record named: on `out+v` (Value/OV only, #1407) or `out+qkv` (#144) these are the
+        # projections the module reads, so the path writes the column projection, not the row one (issue #144, #508).
+        # A bias the projection holds is not read as part of that side: the input-side projection acts on the columns
+        # of the weight, and the bias term passes unchanged, so the path copies it as it is stored (#262, #508).
         return "attn_in"
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
@@ -663,7 +665,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # does not put a shorter axis through the column multiplication (issue #508, review round 3).
 
     input_not_reached: dict[str, str] = {}
-    if edit_targets == "out+qkv":
+    active_in_suffixes = input_attention_suffixes_for_target(edit_targets)
+    if target_has_input_side(edit_targets):
         for name in sorted(targets):
             if targets[name] != "attn_in":
                 continue
@@ -674,6 +677,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                            f"{int(rows.shape[-1])} the direction carries (issue #485, issue #508, "
                                            "review round 3)")
         targets = {k: v for k, v in targets.items() if k not in input_not_reached}
+        if edit_targets == "out+v":
+            for name in sorted(mapping):
+                if in_decoder(name) and not is_bias(name) and leaf_of(name) in FUSED_QKV_SUFFIXES:
+                    input_not_reached[name] = (
+                        f"fused QKV tensor `{leaf_of(name)}` is skipped under edit_targets='out+v' to keep "
+                        "Key/Query rows bit-invariant (HaRD arXiv:2612.37759, issue #1407); use explicit opt-in "
+                        "edit_targets='out+qkv' for full fused QKV export"
+                    )
 
     # A record that puts a strength on the input side is written by this path on the side the record named: the
     # classification reads the path from the names the checkpoint holds, so a family the tables do not name is not
@@ -682,9 +693,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     from .edit.input_gain import (ATTENTION_INPUT_NORMS, ATTENTION_INPUT_NORM_FORMS, INPUT_GAIN_RULE,
                                   classify_input_path_from_names, input_norm_name)
 
-    if edit_targets == "out+qkv" and any(v for _, _, _, i in passes for v in i.values()):
-        from .edit.weights import INPUT_ATTENTION_SUFFIXES
-        reached = sorted(name for name in mapping if leaf_of(name) in INPUT_ATTENTION_SUFFIXES and in_decoder(name))
+    if target_has_input_side(edit_targets) and any(v for _, _, _, i in passes for v in i.values()):
+        reached = sorted(name for name in mapping if leaf_of(name) in active_in_suffixes and in_decoder(name))
         if reached and (model_type or "").lower() not in ATTENTION_INPUT_NORMS:
             return {"path": str(out), "streamed": False,
                     "reason": (f"the record puts a strength on the input side ({reached[0]} and others), and the "
@@ -734,7 +744,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # The input-side biases this path copied, named apart from the weights it wrote (issue #262, issue #508, review
     # round 1). A name the run read as the input side but that carries no strength is not read as edited.
     for name in sorted(mapping):
-        if (edit_targets == "out+qkv" and is_bias(name) and leaf_of(name) in INPUT_ATTENTION_SUFFIXES
+        if (target_has_input_side(edit_targets) and is_bias(name) and leaf_of(name) in active_in_suffixes
                 and in_decoder(name) and any(v for _, _, _, i in passes for v in i.values())):
             input_bias_kept[name] = ("the input-side projection reads the columns of the weight, not the bias term "
                                      "the linear adds after them, so this path copied the bias as it is stored "

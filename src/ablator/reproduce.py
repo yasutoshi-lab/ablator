@@ -418,7 +418,9 @@ def _edited_the_input_side(manifest: dict[str, Any], details: dict[str, Any], fl
     else:
         block = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
         targets = block.get("targets") if last_event_status(manifest, "edit") == "ok" else None
-    return (targets or "out") == "out+qkv"
+    from .edit.weights import target_has_input_side
+
+    return target_has_input_side(targets)
 
 
 def _eval_adapter_path(details: dict[str, Any], value: Any, kind: str) -> tuple[Any, str, str]:

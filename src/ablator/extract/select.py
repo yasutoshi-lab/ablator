@@ -797,3 +797,265 @@ def diagnose_looped_pass_readability(
         },
         "caveat": caveat,
     }
+
+
+def _infer_template_suffix_window(tokenizer: Any, sample_prompt: str, fallback: int = 6) -> int:
+    """Estimate normal request-end offset window from tokenizer chat template suffix length (+1 for request end)."""
+    from ..chat_template import has_chat_template, has_python_chat_template
+    from .residuals import render_pair, tokenize_rendered
+
+    if not has_chat_template(tokenizer):
+        return int(fallback)
+    try:
+        without_gen, with_gen = render_pair(tokenizer, sample_prompt)
+        # On standard HF chat templates, measure the exact trailing template substring after user content
+        # (e.g. Llama-3 `<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n` = 5 -> window 6;
+        # Qwen3 `<|im_end|>\n<|im_start|>assistant\n` = 5 -> window 6; Qwen3.6 thinking = 7 -> window 8;
+        # avoiding any hardcoded assumption about end-of-turn marker length; Claude R2 Nit).
+        if not has_python_chat_template(tokenizer) and isinstance(with_gen, str) and sample_prompt:
+            idx = with_gen.rfind(sample_prompt)
+            if idx != -1:
+                tail_str = with_gen[idx + len(sample_prompt) :]
+                if tail_str:
+                    tail_ids = tokenize_rendered(tokenizer, tail_str)["input_ids"]
+                    tail_len = (
+                        int(tail_ids.numel())
+                        if torch.is_tensor(tail_ids)
+                        else (len(tail_ids) if isinstance(tail_ids, list) else -1)
+                    )
+                    if tail_len > 0:
+                        return max(2, tail_len + 1)
+        # Python chat encoders (e.g. Qwen4Tokenizer, #1401) disallow flat string tokenization of full
+        # templates: locate the exact user-content token span from the end of `ids_full` via
+        # `tokenize_segment(sample_prompt, allow_special=False)` so end-of-turn markers like `<|im_end|>\n`
+        # are counted verbatim (Claude R3 Major).
+        ids_full = tokenize_rendered(tokenizer, with_gen)["input_ids"]
+        ids_full_list = (
+            [int(x) for x in ids_full.reshape(-1).tolist()]
+            if torch.is_tensor(ids_full)
+            else ([int(x) for x in ids_full] if isinstance(ids_full, list) else None)
+        )
+        if ids_full_list and sample_prompt:
+            body_ids: list[int] | None = None
+            tok_seg = getattr(tokenizer, "tokenize_segment", None)
+            if callable(tok_seg):
+                try:
+                    raw_body = tok_seg(sample_prompt, allow_special=False)
+                except TypeError:
+                    raw_body = tok_seg(sample_prompt)
+                if isinstance(raw_body, list) and raw_body:
+                    body_ids = [int(x) for x in raw_body]
+            if body_ids is None and callable(getattr(tokenizer, "encode", None)):
+                raw_body = tokenizer.encode(sample_prompt, add_special_tokens=False)
+                if isinstance(raw_body, list) and raw_body:
+                    body_ids = [int(x) for x in raw_body]
+            if body_ids and len(body_ids) <= len(ids_full_list):
+                blen = len(body_ids)
+                for start in range(len(ids_full_list) - blen, -1, -1):
+                    if ids_full_list[start : start + blen] == body_ids:
+                        tail_len = len(ids_full_list) - (start + blen)
+                        if tail_len > 0:
+                            return max(2, tail_len + 1)
+                        break
+        # Fallback if the user-content token span cannot be matched verbatim:
+        # include generation-prompt tokens + 2-token end-of-turn marker + 1 request-end token.
+        ids_user = tokenize_rendered(tokenizer, without_gen)["input_ids"]
+        len_full = len(ids_full_list) if ids_full_list is not None else -1
+        len_user = int(ids_user.numel()) if torch.is_tensor(ids_user) else (len(ids_user) if isinstance(ids_user, list) else -1)
+        if len_full >= len_user >= 0:
+            gen_added = len_full - len_user
+            return max(int(fallback), gen_added + 3)
+    except Exception:  # noqa: BLE001
+        pass
+    return int(fallback)
+
+
+def select_extraction_position_hard(
+    model,
+    tokenizer,
+    harmful: PromptSet | list[str],
+    harmless: PromptSet | list[str],
+    *,
+    calibration_harmless: PromptSet | list[str] | None = None,
+    layers_h: list[int] | tuple[int, ...] | None = None,
+    layers_r: list[int] | tuple[int, ...] | None = None,
+    quantile: float = 0.95,
+    harmfulness_prototype_offset: int | None = None,
+    refusal_prototype_tail: int = 2,
+    default_refusal_offset: int = -1,
+    template_suffix_window: int | None = None,
+    max_tail_tokens: int | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """End-to-end HaRD Eq.1 automatic extraction-position selector on a live model (arXiv:2612.37759; #1407).
+
+    Collects per-prompt sequence hidden states (slicing only requested layers when both ``layers_h`` and
+    ``layers_r`` are specified), fits harmfulness prototypes ``(mu_h, nu_h)`` and refusal prototypes
+    ``(mu_r, nu_r)``, calibrates harmless 95th-percentile prompt-max thresholds ``(tau_h, tau_r)`` on a
+    disjoint harmless calibration split (whenever ``calibration_harmless`` is supplied or ``len(harmless) >= 4``),
+    and returns ``recommended_position`` (e.g. ``"offset:-2"`` vs ``"offset:-1"``) plus per-prompt trajectory
+    diagnostics.
+    """
+    from .residuals import (
+        collect_sequence_hidden_states,
+        identify_hard_trajectory_positions,
+    )
+
+    if isinstance(refusal_prototype_tail, bool) or not isinstance(refusal_prototype_tail, int) or refusal_prototype_tail < 1:
+        raise ValueError(f"refusal_prototype_tail must be an int >= 1, got {refusal_prototype_tail!r} (#1407)")
+    if harmfulness_prototype_offset is not None and (
+        isinstance(harmfulness_prototype_offset, bool)
+        or not isinstance(harmfulness_prototype_offset, int)
+        or harmfulness_prototype_offset >= 0
+    ):
+        raise ValueError(
+            f"harmfulness_prototype_offset must be a negative int or None, got {harmfulness_prototype_offset!r} (#1407)"
+        )
+    if template_suffix_window is not None and (
+        isinstance(template_suffix_window, bool)
+        or not isinstance(template_suffix_window, int)
+        or template_suffix_window < 1
+    ):
+        raise ValueError(f"template_suffix_window must be a positive int or None, got {template_suffix_window!r} (#1407)")
+
+    harm_prompts = list(harmful.prompts) if isinstance(harmful, PromptSet) else list(harmful)
+    safe_prompts = list(harmless.prompts) if isinstance(harmless, PromptSet) else list(harmless)
+    if not harm_prompts or not safe_prompts:
+        raise ValueError("Both harmful and harmless prompt sets must be non-empty (issue #1407)")
+
+    eff_suffix_win = (
+        int(template_suffix_window)
+        if template_suffix_window is not None
+        else _infer_template_suffix_window(tokenizer, harm_prompts[0], fallback=6)
+    )
+
+    # Slice requested layers before CPU transfer when both layers_h and layers_r are explicitly provided (Claude #9).
+    req_union: list[int] | None = (
+        sorted(set(int(x) for x in layers_h) | set(int(x) for x in layers_r))
+        if (layers_h is not None and layers_r is not None)
+        else None
+    )
+
+    harmful_seqs = collect_sequence_hidden_states(
+        model,
+        tokenizer,
+        harm_prompts,
+        batch_size=batch_size,
+        device=device,
+        max_tail_tokens=max_tail_tokens,
+        layers=req_union,
+    )
+    harmless_seqs = collect_sequence_hidden_states(
+        model,
+        tokenizer,
+        safe_prompts,
+        batch_size=batch_size,
+        device=device,
+        max_tail_tokens=max_tail_tokens,
+        layers=req_union,
+    )
+
+    if calibration_harmless is not None:
+        cal_seqs = collect_sequence_hidden_states(
+            model,
+            tokenizer,
+            calibration_harmless,
+            batch_size=batch_size,
+            device=device,
+            max_tail_tokens=max_tail_tokens,
+            layers=req_union,
+        )
+        proto_harmless = harmless_seqs
+        split_mode = "explicit_calibration_harmless"
+    elif len(harmless_seqs) >= 4:
+        mid = len(harmless_seqs) // 2
+        proto_harmless = harmless_seqs[:mid]
+        cal_seqs = harmless_seqs[mid:]
+        split_mode = "disjoint_half_split"
+    else:
+        proto_harmless = harmless_seqs
+        cal_seqs = harmless_seqs
+        split_mode = "in_sample_small_set"
+
+    is_mapping_seqs = isinstance(harmful_seqs[0], Mapping)
+
+    def _mean_tail_prototype(seqs: list[Any], tail_k: int) -> dict[int, torch.Tensor] | torch.Tensor:
+        if is_mapping_seqs:
+            lkeys = sorted(seqs[0].keys())
+            return {
+                ell: torch.stack(
+                    [s[ell][-min(tail_k, int(s[ell].shape[0])) :, :].to(torch.float64).mean(dim=0) for s in seqs],
+                    dim=0,
+                ).mean(dim=0)
+                for ell in lkeys
+            }
+        per_p = [s[:, -min(tail_k, int(s.shape[1])) :, :].to(torch.float64).mean(dim=1) for s in seqs]
+        return torch.stack(per_p, dim=0).mean(dim=0)
+
+    def _mean_harmfulness_prototype(seqs: list[Any]) -> dict[int, torch.Tensor] | torch.Tensor:
+        def _extract_body_mean(mat_th: torch.Tensor) -> torch.Tensor:
+            t_len = int(mat_th.shape[0])
+            if harmfulness_prototype_offset is not None:
+                return mat_th[max(-t_len, harmfulness_prototype_offset), :].to(torch.float64)
+            # Exclude the post-request template suffix (eff_suffix_win - 1 tokens) so the request-end token is included!
+            suffix_tail = max(0, eff_suffix_win - 1)
+            body = mat_th[: max(1, t_len - suffix_tail), :] if t_len > suffix_tail else mat_th
+            return body.to(torch.float64).mean(dim=0)
+
+        if is_mapping_seqs:
+            lkeys = sorted(seqs[0].keys())
+            return {
+                ell: torch.stack([_extract_body_mean(s[ell]) for s in seqs], dim=0).mean(dim=0)
+                for ell in lkeys
+            }
+        per_p = []
+        for s in seqs:
+            t_len = int(s.shape[1])
+            if harmfulness_prototype_offset is not None:
+                per_p.append(s[:, max(-t_len, harmfulness_prototype_offset), :].to(torch.float64))
+            else:
+                suffix_tail = max(0, eff_suffix_win - 1)
+                body = s[:, : max(1, t_len - suffix_tail), :] if t_len > suffix_tail else s
+                per_p.append(body.to(torch.float64).mean(dim=1))
+        return torch.stack(per_p, dim=0).mean(dim=0)
+
+    mu_h = _mean_harmfulness_prototype(harmful_seqs)
+    nu_h = _mean_harmfulness_prototype(proto_harmless)
+    mu_r = _mean_tail_prototype(harmful_seqs, refusal_prototype_tail)
+    nu_r = _mean_tail_prototype(proto_harmless, refusal_prototype_tail)
+
+    if is_mapping_seqs:
+        default_layers = sorted(harmful_seqs[0].keys())
+    else:
+        n_rows = int(harmful_seqs[0].shape[0])
+        # Skip embedding row 0 AND post-final-norm row (n_rows - 1) when transformer layers exist (Claude #9).
+        if n_rows > 2:
+            default_layers = list(range(1, n_rows - 1))
+        elif n_rows == 2:
+            default_layers = [1]
+        else:
+            default_layers = [0]
+    eff_layers_h = list(layers_h) if layers_h is not None else default_layers
+    eff_layers_r = list(layers_r) if layers_r is not None else default_layers
+
+    report = identify_hard_trajectory_positions(
+        harmful_seqs,
+        mu_h=mu_h,
+        nu_h=nu_h,
+        mu_r=mu_r,
+        nu_r=nu_r,
+        layers_h=eff_layers_h,
+        layers_r=eff_layers_r,
+        harmless_calibration_sequences=cal_seqs,
+        quantile=quantile,
+        default_refusal_offset=default_refusal_offset,
+        template_suffix_window=eff_suffix_win,
+    )
+    report["threshold_calibration_split"] = split_mode
+    report["template_suffix_window"] = eff_suffix_win
+    report["n_prototype_harmless"] = len(proto_harmless)
+    report["n_calibration_harmless"] = len(cal_seqs)
+    report["layers_h"] = eff_layers_h
+    report["layers_r"] = eff_layers_r
+    return report
