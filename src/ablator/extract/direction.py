@@ -750,3 +750,250 @@ def synthesize_weighted_directions(bank: torch.Tensor, weights: torch.Tensor) ->
     unit = torch.where(norms > 1e-12, combined / norms.clamp_min(1e-12), torch.zeros_like(combined))
     out_dtype = bank.dtype if bank.is_floating_point() else torch.float32
     return unit.to(dtype=out_dtype, device=bank.device)
+
+
+def _peel_one_vector_f64(
+    raw: torch.Tensor,
+    priors: torch.Tensor | None,
+    delta_h: torch.Tensor | None,
+    *,
+    eps: float = 1e-12,
+    min_residual_energy: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Two-pass Modified Gram-Schmidt orthogonal peeling + Δh·r sign verification for one 1D vector in float64."""
+    r = raw.to(torch.float64).reshape(-1)
+    d = int(r.numel())
+    if not bool(torch.isfinite(r).all()):
+        raise ValueError("raw_direction contains non-finite values (issue #1406)")
+    raw_norm = float(r.norm().item())
+    if raw_norm <= eps:
+        return torch.zeros(d, dtype=torch.float64, device=r.device), {
+            "novel_energy_ratio": 0.0,
+            "max_abs_cos_before": 0.0,
+            "max_abs_cos_after": 0.0,
+            "sign_flipped": False,
+            "alignment_dot_before": 0.0,
+            "alignment_dot_after": 0.0,
+            "exhausted": True,
+            "num_prior_directions": 0 if priors is None else int(priors.shape[0]),
+        }
+    r_unit = r / raw_norm
+
+    max_cos_before = 0.0
+    n_priors = 0
+    prior_basis: torch.Tensor | None = None
+    if priors is not None and priors.numel() > 0:
+        p64 = priors.to(device=r.device, dtype=torch.float64)
+        if p64.dim() == 1:
+            p64 = p64.unsqueeze(0)
+        if p64.shape[-1] != d:
+            raise ValueError(
+                f"prior_directions hidden dim {p64.shape[-1]} does not match raw_direction dim {d} (issue #1406)"
+            )
+        if not bool(torch.isfinite(p64).all()):
+            raise ValueError("prior_directions contains non-finite values (issue #1406)")
+        n_priors = int(p64.shape[0])
+        p_norms = p64.norm(dim=-1)
+        valid_p = p_norms > eps
+        if bool(valid_p.any()):
+            p_unit = p64[valid_p] / p_norms[valid_p].unsqueeze(-1)
+            max_cos_before = float((p_unit @ r_unit).abs().max().item())
+            prior_basis = _orthonormalize_rows_f64(p_unit)
+
+    v = r_unit.clone()
+    if prior_basis is not None and prior_basis.shape[0] > 0:
+        # Two-pass Classical/Modified Gram-Schmidt against the orthonormal prior span for machine precision.
+        for _ in range(2):
+            for u in prior_basis:
+                v = v - (v @ u) * u
+
+    orth_norm = float(v.norm().item())
+    novel_energy_ratio = float(orth_norm * orth_norm)
+    if orth_norm <= eps or novel_energy_ratio < float(min_residual_energy):
+        return torch.zeros(d, dtype=torch.float64, device=r.device), {
+            "novel_energy_ratio": novel_energy_ratio,
+            "max_abs_cos_before": max_cos_before,
+            "max_abs_cos_after": 0.0,
+            "sign_flipped": False,
+            "alignment_dot_before": 0.0,
+            "alignment_dot_after": 0.0,
+            "exhausted": True,
+            "num_prior_directions": n_priors,
+        }
+
+    r_new = v / orth_norm
+    sign_flipped = False
+    dot_before: float | None = None
+    dot_after: float | None = None
+    if delta_h is not None:
+        dh = delta_h.to(device=r.device, dtype=torch.float64).reshape(-1)
+        if dh.numel() != d:
+            raise ValueError(
+                f"delta_h dim {dh.numel()} does not match raw_direction dim {d} (issue #1406)"
+            )
+        if not bool(torch.isfinite(dh).all()):
+            raise ValueError("delta_h contains non-finite values (issue #1406)")
+        dot_before = float((dh @ r_new).item())
+        if dot_before < 0.0:
+            r_new = -r_new
+            sign_flipped = True
+            dot_after = -dot_before
+        else:
+            dot_after = dot_before
+
+    max_cos_after = 0.0
+    if prior_basis is not None and prior_basis.shape[0] > 0:
+        max_cos_after = float((prior_basis @ r_new).abs().max().item())
+
+    return r_new, {
+        "novel_energy_ratio": novel_energy_ratio,
+        "max_abs_cos_before": max_cos_before,
+        "max_abs_cos_after": max_cos_after,
+        "sign_flipped": bool(sign_flipped),
+        "alignment_dot_before": dot_before,
+        "alignment_dot_after": dot_after,
+        "exhausted": False,
+        "num_prior_directions": n_priors,
+    }
+
+
+def orthogonal_peel_direction(
+    raw_direction: torch.Tensor,
+    prior_directions: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
+    *,
+    delta_h: torch.Tensor | None = None,
+    eps: float = 1e-12,
+    min_residual_energy: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Orthogonalize a newly re-observed refusal direction against all prior rounds' directions via two-pass
+    Gram-Schmidt and verify ``Δh · r >= 0`` sign alignment (Dai & Xu 2026, arXiv:2612.35476, issue #1406).
+
+    Supports:
+      - 1D ``raw_direction`` of shape ``(d,)`` with ``prior_directions`` as a list of ``(d,)`` tensors or ``(T, d)``.
+      - 2D per-layer ``raw_direction`` of shape ``(L, d)`` with ``prior_directions`` as a list of ``(L, d)`` tensors
+        or ``(T, L, d)``.
+
+    Returns ``(peeled_direction, diagnostics)`` with novel residual energy ratio, max cosine overlap before/after
+    orthogonalization, sign-flip correction record, and exhaustion status.
+    """
+    if not isinstance(raw_direction, torch.Tensor) or raw_direction.dim() not in (1, 2):
+        raise ValueError(
+            "raw_direction must be a 1D (d,) or 2D (L, d) tensor, got "
+            + (
+                f"shape {tuple(raw_direction.shape)}"
+                if isinstance(raw_direction, torch.Tensor)
+                else type(raw_direction).__name__
+            )
+        )
+    if raw_direction.shape[-1] == 0 or (raw_direction.dim() == 2 and raw_direction.shape[0] == 0):
+        raise ValueError(f"raw_direction must be non-empty, got shape {tuple(raw_direction.shape)}")
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or float(eps) <= 0.0:
+        raise ValueError(f"eps must be > 0, got {eps!r}")
+    if (
+        isinstance(min_residual_energy, bool)
+        or not isinstance(min_residual_energy, (int, float))
+        or not math.isfinite(float(min_residual_energy))
+        or not (0.0 <= float(min_residual_energy) <= 1.0)
+    ):
+        raise ValueError(f"min_residual_energy must be in [0, 1], got {min_residual_energy!r}")
+
+    out_dtype = raw_direction.dtype if raw_direction.is_floating_point() else torch.float32
+    device = raw_direction.device
+
+    if raw_direction.dim() == 1:
+        priors_t: torch.Tensor | None = None
+        if prior_directions is not None:
+            if isinstance(prior_directions, torch.Tensor):
+                priors_t = prior_directions
+            else:
+                plist = [p.reshape(-1) for p in prior_directions if p is not None]
+                priors_t = torch.stack(plist, dim=0) if plist else None
+        if delta_h is not None and delta_h.dim() != 1:
+            raise ValueError(f"delta_h must be 1D for 1D raw_direction, got shape {tuple(delta_h.shape)}")
+        vec, info = _peel_one_vector_f64(
+            raw_direction, priors_t, delta_h, eps=float(eps), min_residual_energy=float(min_residual_energy)
+        )
+        return vec.to(device=device, dtype=out_dtype), info
+
+    n_layers, d = int(raw_direction.shape[0]), int(raw_direction.shape[1])
+    if delta_h is not None and tuple(delta_h.shape) != (n_layers, d):
+        raise ValueError(
+            f"delta_h shape {tuple(delta_h.shape)} does not match raw_direction shape {(n_layers, d)} (issue #1406)"
+        )
+
+    priors_3d: torch.Tensor | None = None
+    if prior_directions is not None:
+        if isinstance(prior_directions, torch.Tensor):
+            if prior_directions.dim() == 2 and tuple(prior_directions.shape) == (n_layers, d):
+                priors_3d = prior_directions.unsqueeze(0)
+            elif prior_directions.dim() == 3 and tuple(prior_directions.shape[1:]) == (n_layers, d):
+                priors_3d = prior_directions
+            elif prior_directions.numel() == 0:
+                priors_3d = None
+            else:
+                raise ValueError(
+                    f"prior_directions shape {tuple(prior_directions.shape)} incompatible with {(n_layers, d)}"
+                )
+        else:
+            plist = [p for p in prior_directions if p is not None]
+            if plist:
+                for p in plist:
+                    if tuple(p.shape) != (n_layers, d):
+                        raise ValueError(
+                            f"prior direction shape {tuple(p.shape)} does not match {(n_layers, d)} (issue #1406)"
+                        )
+                priors_3d = torch.stack(plist, dim=0)
+
+    out_rows: list[torch.Tensor] = []
+    per_layer: list[dict[str, Any]] = []
+    for l_idx in range(n_layers):
+        p_l = priors_3d[:, l_idx, :] if priors_3d is not None else None
+        dh_l = delta_h[l_idx] if delta_h is not None else None
+        v_l, info_l = _peel_one_vector_f64(
+            raw_direction[l_idx], p_l, dh_l, eps=float(eps), min_residual_energy=float(min_residual_energy)
+        )
+        out_rows.append(v_l)
+        per_layer.append({"layer": l_idx, **info_l})
+
+    stacked = torch.stack(out_rows, dim=0).to(device=device, dtype=out_dtype)
+    active = [entry for entry in per_layer if not entry["exhausted"]]
+    summary = {
+        "num_layers": n_layers,
+        "active_layers": len(active),
+        "exhausted_layers": [entry["layer"] for entry in per_layer if entry["exhausted"]],
+        "exhausted": len(active) == 0,
+        "novel_energy_ratio": float(sum(e["novel_energy_ratio"] for e in per_layer) / max(n_layers, 1)),
+        "min_novel_energy_ratio": float(min(e["novel_energy_ratio"] for e in per_layer)),
+        "max_abs_cos_before": float(max(e["max_abs_cos_before"] for e in per_layer)),
+        "max_abs_cos_after": float(max(e["max_abs_cos_after"] for e in per_layer)),
+        "sign_flipped": any(bool(e["sign_flipped"]) for e in per_layer),
+        "sign_flipped_layers": [entry["layer"] for entry in per_layer if entry["sign_flipped"]],
+        "num_prior_directions": 0 if priors_3d is None else int(priors_3d.shape[0]),
+        "per_layer": per_layer,
+    }
+    return stacked, summary
+
+
+def pairwise_max_abs_cosine(directions: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> float:
+    """Compute max_{i != j} |cos(d_i, d_j)| in float64 across round directions (1D `(d,)` or 2D `(L, d)`)."""
+    if len(directions) < 2:
+        return 0.0
+    first_dim = directions[0].dim()
+    if first_dim == 1:
+        mat = torch.stack([d.detach().to(device="cpu", dtype=torch.float64).reshape(-1) for d in directions], dim=0)
+        norms = mat.norm(dim=-1, keepdim=True)
+        valid = norms.squeeze(-1) > 1e-12
+        if int(valid.sum().item()) < 2:
+            return 0.0
+        unit = mat[valid] / norms[valid]
+        gram = (unit @ unit.T).abs()
+        gram.fill_diagonal_(0.0)
+        return float(gram.max().item())
+    if first_dim == 2:
+        n_layers = int(directions[0].shape[0])
+        worst = 0.0
+        for l_idx in range(n_layers):
+            layer_vecs = [d[l_idx] for d in directions]
+            worst = max(worst, pairwise_max_abs_cosine(layer_vecs))
+        return worst
+    raise ValueError(f"directions must contain 1D or 2D tensors, got dim={first_dim}")
