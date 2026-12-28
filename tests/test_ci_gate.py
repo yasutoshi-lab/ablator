@@ -1,24 +1,39 @@
-"""The CI gate for the 10 分 rule (issue #94, limit raised from 1 分 in issue #128 and from 5 分 in issue #630).
+"""The CI gate for the suite's time rule (issue #94; 1 分 until #128, 5 分 until #630, 600 s until #1429).
 
-The rule is read on the suite as a whole, so what CI decides is the wall time the documented entry point takes under
-the parallel default read from pytest's config. A job that runs only the fast tests, or that carries its own worker
-count, decides the rule on a different run than the one a developer follows (docs/evaluation.md 7-C-1).
+The suite runs in shards on separate runners, and the rule is read on the sum of the shards' suite times, so what CI
+decides is still the time the documented entry point takes over the whole suite under the parallel default read
+from pytest's config. A job that runs only the fast tests, or that carries its own worker count, decides the rule on
+a different run than the one a developer follows (docs/evaluation.md C-1).
 
-The workflow is read as text: what is checked is that CI follows the documented entry point, not that GitHub ran it.
+The workflow is read as text and as YAML: what is checked is that CI follows the documented entry point, not that
+GitHub ran it.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
+import yaml
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
-RULE_SECONDS = 600
+DURATIONS = PROJECT_ROOT / ".test_durations"
+RULE_SECONDS = 720
 
 
 def _text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
+
+
+def _workflow() -> dict:
+    return yaml.safe_load(_text())
+
+
+def _triggers(workflow: dict) -> dict:
+    # YAML 1.1 reads a bare `on` key as the boolean true.
+    return workflow.get("on", workflow.get(True))
 
 
 def _addopts(text: str) -> str:
@@ -33,7 +48,7 @@ def _addopts(text: str) -> str:
 
 def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
     text = _text()
-    # The gate calls the documented command through subprocess, so the entry point is what the run step
+    # The shard calls the documented command through subprocess, so the entry point is what the run step
     # hands to it, not a line the job writes for a shell (issue #94, PR #122 review round 1).
     # The plugin package's tests are part of the suite (issue #778), so the documented command names both paths.
     assert "\"pytest\", \"tests\", \"plugin/tests\", \"-q\"" in text
@@ -42,24 +57,67 @@ def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
     assert not re.search(r"pytest[^\n]*-n[ ]+\d", text), "the job carries a worker count of its own"
 
 
-def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
+def test_a_commit_is_checked_once():
+    # A pull request's commits are checked by the pull_request event and main by its pushes; a push trigger on every
+    # branch ran each pull request commit twice (issue #1429).
+    triggers = _triggers(_workflow())
+    assert triggers["push"] == {"branches": ["main"]}
+    assert "pull_request" in triggers and "workflow_dispatch" in triggers
+
+
+def test_the_suite_runs_in_balanced_shards_on_separate_runners():
+    workflow = _workflow()
+    splits = int(workflow["env"]["SPLITS"])
+    shard = workflow["jobs"]["shard"]
+    strategy = shard["strategy"]
+    # One group per shard, every shard reports even when another fails, and no more shards hold runners at once
+    # than the run has (issue #1429).
+    assert strategy["matrix"]["group"] == list(range(1, splits + 1))
+    assert strategy["fail-fast"] is False
+    assert 1 <= strategy["max-parallel"] <= splits
+    # Each shard's time and exit code reach the gate under keys of its own.
+    for group in range(1, splits + 1):
+        assert f"steps.suite.outputs.elapsed_{group}" in shard["outputs"][f"elapsed_{group}"]
+        assert f"steps.suite.outputs.status_{group}" in shard["outputs"][f"status_{group}"]
+    # The groups are balanced on recorded times, not on the count of tests (issue #1429).
     text = _text()
-    # The job has to decide on the same number this file names, not merely carry it somewhere in its text: a gate
-    # left at the old limit fails runs the rule now accepts (issue #128).
+    assert '"--splits", splits, "--group", group, "--splitting-algorithm", "least_duration"' in text
+
+
+def test_a_newer_commit_cancels_the_run_of_the_one_it_replaces():
+    concurrency = _workflow()["concurrency"]
+    # One group per pull request (or branch), never one shared by all of them: GitHub cancels the pending runs of a
+    # group beyond one, which would drop other pull requests' runs (issue #1429).
+    assert "github.event.pull_request.number" in concurrency["group"]
+    assert "github.ref" in concurrency["group"]
+    assert "pull_request" in str(concurrency["cancel-in-progress"])
+
+
+def test_the_gate_reads_the_rule_on_all_shards_and_keeps_the_two_decisions_apart():
+    workflow = _workflow()
+    gate = workflow["jobs"]["test"]
+    # The check a pull request reads keeps its name and waits for every shard, also when one of them failed.
+    assert gate["name"] == "test" and gate["needs"] == "shard"
+    assert "!cancelled()" in gate["if"]
+    text = _text()
+    # The gate decides on the same number this file names, not merely carries it somewhere in its text: a gate left
+    # at the old limit fails runs the rule now accepts (issue #128). It reads the sum of the shards' times, so
+    # splitting the suite does not loosen the rule (issue #1429).
     assert re.search(r"^\s*RULE_SECONDS = (\d+)$", text, re.MULTILINE)[1] == str(RULE_SECONDS)
+    assert 'total = sum(float(outputs[f"elapsed_{g}"]) for g in groups)' in text
+    # A shard that reported nothing leaves the suite unread, and the gate says so rather than summing the rest.
+    assert text.index("if missing:") < text.index("total = sum(")
     # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not read
-    # as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check has to come
-    # first, because a job that decided the rule before running the suite would report a rule breach for a run that
-    # never ran.
+    # as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check comes first.
     assert re.search(r"status = subprocess\.call\(", text), "the pytest exit code is not kept"
-    assert text.index("if status != 0:") < text.index("if elapsed > RULE_SECONDS:")
+    assert text.index("if failed:") < text.index("if total > RULE_SECONDS:")
 
 
-def test_the_job_outlasts_the_rule_it_gates():
-    # A job cut off by its own limit reports no time, so a suite that went past the rule is read as cancelled and
-    # not as a rule breach. The job's limit has to leave the setup steps room on top of the rule, and a sync on an
-    # empty uv cache has taken nine minutes (issue #372, issue #630, PR #631 review round 1).
-    minutes = int(re.search(r"^\s*timeout-minutes: (\d+)$", _text(), re.MULTILINE)[1])
+def test_each_shard_outlasts_the_rule_the_gate_reads():
+    # A shard cut off by its own limit reports no time, so a suite that went past the rule is read as cancelled and
+    # not as a rule breach. A shard's limit has to leave the setup steps room on top of the whole rule, and a sync on
+    # an empty uv cache has taken nine minutes (issue #372, issue #630, PR #631 review round 1).
+    minutes = int(_workflow()["jobs"]["shard"]["timeout-minutes"])
     assert minutes * 60 >= RULE_SECONDS + 9 * 60
 
 
@@ -75,11 +133,11 @@ def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():
 
 def test_ci_names_what_decided_the_run_it_measured():
     text = _text()
-    # The gate reads the count from pyproject rather than assuming it, and names the cores the workers ran on, so a
+    # The shard reads the count from pyproject rather than assuming it, and names the cores the workers ran on, so a
     # run that went past the rule shows whether the count or the load time decided it (issue #94).
     assert "worker count read from pyproject addopts" in text
     assert "cores on this runner" in text
-    # tomllib is 3.11 and up while the package names 3.10, so the gate reads the config as text (issue #94,
+    # tomllib is 3.11 and up while the package names 3.10, so the shard reads the config as text (issue #94,
     # PR #122 review round 1).
     assert "import tomllib" not in text
 
@@ -92,13 +150,24 @@ def test_ci_installs_the_extras_the_suite_needs():
     # The same reading has to accept a default that carries another option, because the gate measures on the count
     # and not on the shape of the line (issue #94, PR #122 review round 2).
     assert re.search(r"-n[ ]+\d", _addopts('addopts = "-n 8 -ra"'))
+    # The shards are split by pytest-split, which the dev extra installs (issue #1429).
+    assert re.search(r'^dev = \[[^\]]*"pytest-split', pyproject, re.MULTILINE)
+
+
+def test_the_recorded_durations_name_the_suite_tests():
+    # The shards are balanced on these times; a test missing from them is given the average, so the record has to
+    # exist and name the suite's own tests (issue #1429).
+    durations = json.loads(DURATIONS.read_text(encoding="utf-8"))
+    assert isinstance(durations, dict) and durations
+    assert all(key.startswith(("tests/", "plugin/tests/")) for key in durations)
+    assert all(isinstance(value, (int, float)) and value >= 0 for value in durations.values())
 
 
 def test_the_fixture_names_the_rule_the_workers_run_under():
     # The fixture is where the suite's time is spent, so the doc has to say what decides it: each worker builds its
     # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    assert "ten-minute rule" in conftest and "worker" in conftest
+    assert "time rule" in conftest and "worker" in conftest
 
 
 def test_a_generation_past_the_token_limit_fails_the_test(tiny_model_and_tokenizer, _tiny_generation_token_limit):

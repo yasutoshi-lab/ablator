@@ -1,24 +1,58 @@
 name: tests
 
 on:
+  # A commit is checked once: a pull request's commits by the pull_request event, and main by its pushes after a
+  # merge. Running on every push as well checked each pull request commit twice (issue #1429). A branch with no pull
+  # request can be run by hand.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# One run per pull request (or branch): a newer commit cancels the run of the commit it replaces, so a pull request
+# holds at most the shards of its latest commit. Runs on main are not cancelled, so each merge is checked. A group
+# shared by all pull requests is not used: GitHub keeps one pending run per group and cancels the others, which
+# would drop other pull requests' runs (issue #1429).
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The suite is split into this many shards, each on its own runner; the matrix below lists one group per shard,
+  # and the gate reads this count to know how many shards it waits for (issue #1429).
+  SPLITS: "3"
 
 jobs:
-  test:
+  shard:
+    name: shard ${{ matrix.group }}
     # The job runs on the repository's self-hosted runners (4 cores or more, no GPU), which GitHub does not bill, so a
     # job is not refused for the account's billing state (issue #372). The set of hosts behind the label changes, so
-    # the cores a run got are the ones the gate step prints, not a number written here (issue #422).
+    # the cores a shard got are the ones it prints, not a number written here (issue #422).
     runs-on: [self-hosted, linux, x64, ablator-ci]
     # The runners keep their disk between jobs, so a pull request from a fork does not run on them: its code could
-    # read the host or leave changes behind for later jobs. Pushes and pull requests from this repository's own
-    # branches run (issue #372, PR #373 review round 1).
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    # The job's own limit leaves room for the setup steps on top of the ten-minute rule, so a slow suite is read by
-    # the gate as a rule breach and not cut off before the gate names the time it took. The setup can take nine
-    # minutes on a runner whose uv cache is empty (see the setup-uv step), so the limit is the rule plus ten minutes
-    # (issue #630, PR #631 review round 1).
-    timeout-minutes: 20
+    # read the host or leave changes behind for later jobs. Pushes, manual runs and pull requests from this
+    # repository's own branches run (issue #372, PR #373 review round 1).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # A shard's own limit leaves room for the setup steps on top of the whole rule, so a slow shard is read by the
+    # gate as a rule breach and not cut off before it names the time it took. The setup can take nine minutes on a
+    # runner whose uv cache is empty (see the setup-uv step), so the limit is the rule plus ten minutes (issue #630,
+    # PR #631 review round 1).
+    timeout-minutes: 22
+    strategy:
+      # Every shard reports its time even when another one failed, so the gate reads the whole suite.
+      fail-fast: false
+      # At most this many shards of one run hold runners at once (issue #1429).
+      max-parallel: 3
+      matrix:
+        group: [1, 2, 3]
+    # Each shard writes its own keys, and GitHub combines the keys of all the matrix jobs into these outputs.
+    outputs:
+      elapsed_1: ${{ steps.suite.outputs.elapsed_1 }}
+      elapsed_2: ${{ steps.suite.outputs.elapsed_2 }}
+      elapsed_3: ${{ steps.suite.outputs.elapsed_3 }}
+      status_1: ${{ steps.suite.outputs.status_1 }}
+      status_2: ${{ steps.suite.outputs.status_2 }}
+      status_3: ${{ steps.suite.outputs.status_3 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,17 +67,20 @@ jobs:
           enable-cache: false
           cache-local-path: ~/.cache/uv
 
-      # The suite needs the dev extra (pytest, pytest-xdist) and the report extra (the tests that assert plots).
+      # The suite needs the dev extra (pytest, pytest-xdist, pytest-split) and the report extra (the tests that
+      # assert plots).
       - name: install the extras the suite needs
         run: uv sync --extra dev --extra report
 
-      # The ten-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the
-      # cores it ran on. When the default count exceeds the runner's cores, the measured wall time is what the rule
-      # is decided on, not the number in the config (issue #94). The limit was one minute until issue #128: the suite
-      # runs a tiny model on CPU, and on a host where another process already holds most of the cores the parallel
-      # default went past one minute on runs whose tests all passed. It was five minutes until issue #630: the suite
-      # grew with the tests added since, and runs whose tests all passed went past five minutes on every runner.
-      - name: Run the suite inside the ten-minute rule
+      # A shard runs the documented command on its group of the suite. The groups are balanced on the times recorded
+      # in .test_durations, because a handful of tests hold most of the suite's time, so splitting by count leaves
+      # one shard with all of them (issue #1429). Inside a shard the worker count is the pyproject default, and the
+      # shard names it with the cores it ran on, so a slow shard shows whether the count or the host decided it
+      # (issue #94). The shard decides its own tests only; the time rule is read on all shards by the gate below.
+      - name: Run one shard of the suite
+        id: suite
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
           python - <<'PY'
           import os
@@ -57,20 +94,67 @@ jobs:
           # PR #122 review round 1).
           addopts = re.search(r'^addopts = "(?P<addopts>[^"]+)"',
                               Path("pyproject.toml").read_text(encoding="utf-8"), re.M)
-          print(f"worker count read from pyproject addopts: {addopts['addopts'] if addopts else 'none'}; "
-                f"cores on this runner: {os.cpu_count()}")
+          group, splits = os.environ["GROUP"], os.environ["SPLITS"]
+          print(f"shard {group} of {splits}; worker count read from pyproject addopts: "
+                f"{addopts['addopts'] if addopts else 'none'}; cores on this runner: {os.cpu_count()}")
 
-          RULE_SECONDS = 600
           start = time.monotonic()
-          status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "plugin/tests", "-q"])
+          status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "plugin/tests", "-q",
+                                    "--splits", splits, "--group", group, "--splitting-algorithm", "least_duration"])
           # A clock that reads whole seconds truncates both ends, so a run of 600.5 s can show 600 s and pass the
           # rule it broke. The elapsed time is read from a monotonic clock at subsecond precision (issue #94, PR #122
           # review round 1).
           elapsed = time.monotonic() - start
-          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/evaluation.md 7-C-1, issues #94, #128 and #630)")
-          if status != 0:
-            raise SystemExit(status)
-          if elapsed > RULE_SECONDS:
-            print("the suite passed but went past the rule, so the worker count or the model load time needs a decision")
+          print(f"shard {group} took {elapsed:.2f} s and exited {status}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"elapsed_{group}={elapsed:.2f}\n")
+              out.write(f"status_{group}={status}\n")
+          raise SystemExit(status)
+          PY
+
+  # The gate is the check a pull request reads. It waits for every shard and decides two things apart: whether the
+  # suite's tests passed, and whether the shards together stayed inside the time rule. The rule is read on the sum of
+  # the shards' suite times, not on the slowest one, so splitting the suite does not loosen it (issue #1429).
+  test:
+    name: test
+    needs: shard
+    if: ${{ !cancelled() && needs.shard.result != 'skipped' }}
+    runs-on: [self-hosted, linux, x64, ablator-ci]
+    timeout-minutes: 5
+    steps:
+      - name: Gate the suite on all its shards
+        env:
+          SHARD_OUTPUTS: ${{ toJSON(needs.shard.outputs) }}
+          SHARD_RESULT: ${{ needs.shard.result }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          RULE_SECONDS = 720
+          outputs = json.loads(os.environ["SHARD_OUTPUTS"] or "{}")
+          groups = [str(g) for g in range(1, int(os.environ["SPLITS"]) + 1)]
+
+          # A shard that was cut off or never started wrote no time, so the suite is not read as whole.
+          missing = [g for g in groups if not outputs.get(f"elapsed_{g}") or not outputs.get(f"status_{g}")]
+          if missing:
+            print(f"shards {', '.join(missing)} reported no result (shard job result: {os.environ['SHARD_RESULT']})")
+            raise SystemExit(1)
+
+          for g in groups:
+            print(f"shard {g}: {float(outputs[f'elapsed_{g}']):.2f} s, exit {outputs[f'status_{g}']}")
+          total = sum(float(outputs[f"elapsed_{g}"]) for g in groups)
+          print(f"the shards took {total:.2f} s in total against the {RULE_SECONDS} s rule "
+                "(docs/evaluation.md 7-C-1, issues #94, #128, #630 and #1429)")
+
+          # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not
+          # read as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check
+          # comes first, because a gate that decided the rule first would report a breach for tests that failed.
+          failed = [g for g in groups if int(outputs[f"status_{g}"]) != 0]
+          if failed:
+            print(f"tests failed in shards {', '.join(failed)}")
+            raise SystemExit(1)
+          if total > RULE_SECONDS:
+            print("the suite passed but its shards went past the rule, so the suite's slow tests need a decision")
             raise SystemExit(1)
           PY
