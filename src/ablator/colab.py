@@ -46,6 +46,7 @@ REMOTE_LOG_FILE = "/content/ablator_job.log"
 REMOTE_RC_FILE = "/content/ablator_job.rc"
 REMOTE_PID_FILE = "/content/ablator_job.pid"
 REMOTE_PRE_PHASE_A_PROCS_FILE = "/content/.ablator_pre_phase_a_procs.json"
+REMOTE_DRIVER_NONCE_ENV = "ABLATOR_DRIVER_NONCE"
 
 DEFAULT_GPU_PROFILE = "a100-highmem"
 DEFAULT_REMOTE_POLL_SECONDS = 15.0
@@ -1400,26 +1401,36 @@ def _format_env_file(env_vars: dict[str, str]) -> str:
 
 def _build_remote_phase_a_reap_script(
     *,
+    driver_nonce: str,
     pid_file: str = REMOTE_PID_FILE,
-    baseline_file: str = REMOTE_PRE_PHASE_A_PROCS_FILE,
+    baseline_file: str | None = REMOTE_PRE_PHASE_A_PROCS_FILE,
+    allow_missing_pid: bool = False,
     term_wait_seconds: float = 5.0,
     kill_wait_seconds: float = 5.0,
     proc_root: str = "/proc",
 ) -> str:
-    """Build a fail-closed pure-Python ``/proc`` reaper run between Phase A and Phase B.
+    """Build a fail-closed pure-Python ``/proc`` reaper for processes attributable to a driver phase.
 
-    Terminates and verifies exit of BOTH Phase A's process group/session AND any newly spawned
-    process (including ``setsid()``-escaped background daemons) not present in the pre-Phase-A
-    ``(pid, starttime)`` baseline. Exits non-zero if PID/baseline files are missing or any
-    non-zombie target survives ``SIGKILL`` + grace wait so ``HF_TOKEN`` is never uploaded into
-    a dirty process environment.
+    Targets ONLY processes attributable to the driver launch:
+    - the driver PID, its process group (``pgid``), session (``sid``), or ``ppid`` descendant chain, OR
+    - any process (including ``setsid()``-escaped double-forked daemons) whose ``/proc/<pid>/environ``
+      contains the unique launch marker ``ABLATOR_DRIVER_NONCE=<driver_nonce>``.
+
+    Unrelated Colab services, ``sshd`` / ``sshd-session``, and interactive user shells are never targeted.
+    An optional pre-launch ``baseline_file`` is used solely for diagnostic logging of other newly observed
+    processes (never for killing). Exits non-zero if ``pid_file`` is missing/invalid (unless
+    ``allow_missing_pid=True``) or any non-zombie attributable process survives ``SIGKILL`` + grace wait.
     """
+    if not driver_nonce or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", driver_nonce):
+        raise ValueError(f"invalid driver_nonce: {driver_nonce!r}")
     return f"""import json, os, signal, sys, time
 from pathlib import Path
 
 PID_FILE = Path({pid_file!r})
-BASE_FILE = Path({baseline_file!r})
+BASE_FILE = Path({baseline_file!r}) if {baseline_file is not None!r} else None
 PROC_ROOT = Path({proc_root!r})
+ALLOW_MISSING_PID = {bool(allow_missing_pid)!r}
+NONCE_ENTRY = {f"{REMOTE_DRIVER_NONCE_ENV}={driver_nonce}".encode("ascii")!r}
 
 def _read_proc():
     out = []
@@ -1447,26 +1458,27 @@ def _read_proc():
         out.append((pid, comm, state, ppid, pgid, sid, starttime))
     return out
 
+target_pid = None
 if not PID_FILE.is_file():
-    print("__ABLATOR_REAP_MISSING_PID__", file=sys.stderr)
-    sys.exit(1)
-try:
-    phase_a_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-    if phase_a_pid <= 0:
-        raise ValueError("non-positive pid")
-except Exception as exc:
-    print(f"__ABLATOR_REAP_INVALID_PID__:{{exc}}", file=sys.stderr)
-    sys.exit(1)
+    if not ALLOW_MISSING_PID:
+        print("__ABLATOR_REAP_MISSING_PID__", file=sys.stderr)
+        sys.exit(1)
+else:
+    try:
+        target_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        if target_pid <= 0:
+            raise ValueError("non-positive pid")
+    except Exception as exc:
+        print(f"__ABLATOR_REAP_INVALID_PID__:{{exc}}", file=sys.stderr)
+        sys.exit(1)
 
-if not BASE_FILE.is_file():
-    print("__ABLATOR_REAP_MISSING_BASELINE__", file=sys.stderr)
-    sys.exit(1)
-try:
-    raw_base = json.loads(BASE_FILE.read_text(encoding="utf-8"))
-    baseline = {{(int(p), int(st)) for p, st in raw_base}}
-except Exception as exc:
-    print(f"__ABLATOR_REAP_INVALID_BASELINE__:{{exc}}", file=sys.stderr)
-    sys.exit(1)
+baseline = None
+if BASE_FILE is not None and BASE_FILE.is_file():
+    try:
+        raw_base = json.loads(BASE_FILE.read_text(encoding="utf-8"))
+        baseline = {{(int(p), int(st)) for p, st in raw_base}}
+    except Exception:
+        baseline = None
 
 def _ancestors(entries):
     ppid_map = {{p: pp for p, _c, _s, pp, _g, _si, _st in entries}}
@@ -1476,61 +1488,102 @@ def _ancestors(entries):
         anc.add(cur)
         cur = ppid_map.get(cur, 0)
     anc.add(1)
-    return anc
+    return anc, ppid_map
+
+def _is_descendant(pid, ppid_map, root_pid):
+    cur = ppid_map.get(pid, 0)
+    seen = set()
+    while cur > 1 and cur not in seen:
+        if cur == root_pid:
+            return True
+        seen.add(cur)
+        cur = ppid_map.get(cur, 0)
+    return False
+
+def _has_nonce(pid):
+    try:
+        env_bytes = (PROC_ROOT / str(pid) / "environ").read_bytes()
+    except OSError:
+        return False
+    return NONCE_ENTRY in env_bytes.split(b"\\x00")
 
 def _targets():
     entries = _read_proc()
-    anc = _ancestors(entries)
+    anc, ppid_map = _ancestors(entries)
     hits = []
-    for pid, comm, state, ppid, pgid, sid, starttime in entries:
-        if state == "Z" or pid in anc:
+    has_pgid_hit = False
+    for pid, comm, state, ppid, pgid, sid, _starttime in entries:
+        if state == "Z" or pid in anc or pid == 2 or ppid == 2:
             continue
-        if pgid == phase_a_pid or sid == phase_a_pid:
+        by_tree = target_pid is not None and (
+            pid == target_pid
+            or pgid == target_pid
+            or sid == target_pid
+            or _is_descendant(pid, ppid_map, target_pid)
+        )
+        if by_tree or _has_nonce(pid):
             hits.append((pid, comm))
-            continue
-        if (pid, starttime) not in baseline and pid != 2 and ppid != 2 and comm != "sshd":
-            hits.append((pid, comm))
-    return hits
+            if target_pid is not None and pgid == target_pid:
+                has_pgid_hit = True
+    return hits, anc, has_pgid_hit, entries
 
-def _signal_all(sig, targets):
-    try:
-        os.killpg(phase_a_pid, sig)
-    except OSError:
-        pass
+def _signal_all(sig, targets, anc, has_pgid_hit):
+    if target_pid is not None and has_pgid_hit and target_pid not in anc and os.getpgrp() != target_pid:
+        try:
+            os.killpg(target_pid, sig)
+        except OSError:
+            pass
     for pid, _comm in targets:
         try:
             os.kill(pid, sig)
         except OSError:
             pass
 
-targets = _targets()
+reaped_seen = {{}}
+targets, anc, has_pgid_hit, entries = _targets()
+for pid, comm in targets:
+    reaped_seen[pid] = comm
 if targets:
-    _signal_all(signal.SIGTERM, targets)
+    _signal_all(signal.SIGTERM, targets, anc, has_pgid_hit)
     deadline = time.monotonic() + {float(term_wait_seconds)!r}
     while time.monotonic() < deadline:
-        targets = _targets()
+        targets, anc, has_pgid_hit, entries = _targets()
+        for pid, comm in targets:
+            reaped_seen[pid] = comm
         if not targets:
             break
         time.sleep(0.2)
 
 if targets:
-    _signal_all(signal.SIGKILL, targets)
+    _signal_all(signal.SIGKILL, targets, anc, has_pgid_hit)
     deadline = time.monotonic() + {float(kill_wait_seconds)!r}
     while time.monotonic() < deadline:
-        targets = _targets()
+        targets, anc, has_pgid_hit, entries = _targets()
+        for pid, comm in targets:
+            reaped_seen[pid] = comm
         if not targets:
             break
         time.sleep(0.2)
 
-try:
-    BASE_FILE.unlink()
-except OSError:
-    pass
+if BASE_FILE is not None:
+    try:
+        BASE_FILE.unlink()
+    except OSError:
+        pass
 
 if targets:
     print(f"__ABLATOR_REAP_SURVIVORS__:{{targets}}", file=sys.stderr)
     sys.exit(1)
-print("__ABLATOR_REAP_CLEAN__")
+
+other_new = []
+if baseline is not None:
+    for pid, comm, state, ppid, _pgid, _sid, starttime in entries:
+        if state == "Z" or pid in anc or pid == 2 or ppid == 2:
+            continue
+        if (pid, starttime) not in baseline and comm not in ("sshd", "sshd-session"):
+            other_new.append([pid, comm])
+
+print("__ABLATOR_REAP_CLEAN__ " + json.dumps({{"reaped": [[p, c] for p, c in sorted(reaped_seen.items())], "other_new": other_new}}))
 """
 
 
@@ -1575,6 +1628,7 @@ def monitor_remote_job(
     """
     local_log_path.parent.mkdir(parents=True, exist_ok=True)
     offset = 0
+    post_rc_drain_cap: int | None = None
     run_started_mono = time.monotonic() if started_mono is None else float(started_mono)
     last_usage_check = run_started_mono if initial_last_usage_check is None else float(initial_last_usage_check)
     consecutive_ssh_failures = 0
@@ -1739,6 +1793,7 @@ def monitor_remote_job(
             _, sz_s, alive_s, rc_s = header.split(":", 3)
             remote_size = int(sz_s)
             alive = alive_s == "1"
+            rc_text = rc_s.strip()
             if chunk_bytes:
                 log_fp.write(chunk_bytes)
                 log_fp.flush()
@@ -1748,13 +1803,22 @@ def monitor_remote_job(
                 offset += len(chunk_bytes)
                 # If remote has more buffered bytes beyond the 256 KiB slice, drain immediately.
                 if remote_size > offset:
-                    if _enforce_cu_budget():
-                        return 124, True
-                    continue
+                    if rc_text:
+                        # Job already wrote its exit code; drain remaining trailing log bytes up to a
+                        # bounded cap before running the final completion CU budget check so the real
+                        # exit code (e.g. publish rc=0) is never clobbered mid-drain.
+                        if post_rc_drain_cap is None:
+                            post_rc_drain_cap = min(remote_size, offset + 16 * 1024 * 1024)
+                        if offset < post_rc_drain_cap:
+                            continue
+                    else:
+                        if _enforce_cu_budget():
+                            return 124, True
+                        continue
 
-            if rc_s.strip():
+            if rc_text:
                 budget_over = _enforce_cu_budget(force=True, kill_remote=False)
-                return int(rc_s.strip()), budget_over
+                return int(rc_text), budget_over
             if not alive and remote_size <= offset:
                 # Re-check rc file once in case it landed right after the process exited.
                 try:
@@ -2056,6 +2120,7 @@ def run_colab_pipeline(
         started_mono: float,
         initial_last_usage_check: float | None = None,
         snapshot_procs_file: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[int, bool]:
         _write_remote_file_via_ssh(runner, sess, REMOTE_DRIVER_SCRIPT, script_text, mode="700")
         snapshot_snippet = ""
@@ -2077,6 +2142,11 @@ def run_colab_pipeline(
                 "        continue\n"
                 f"Path({snapshot_procs_file!r}).write_text(json.dumps(base_procs), encoding='utf-8')\n"
             )
+        env_snippet = (
+            "child_env = os.environ.copy()\n"
+            f"child_env.pop({REMOTE_DRIVER_NONCE_ENV!r}, None)\n"
+            + (f"child_env.update({dict(extra_env)!r})\n" if extra_env else "")
+        )
         launch_py = (
             "import os, subprocess\n"
             f"for p in ({REMOTE_LOG_FILE!r}, {REMOTE_RC_FILE!r}, {REMOTE_PID_FILE!r}):\n"
@@ -2085,10 +2155,11 @@ def run_colab_pipeline(
             "    except FileNotFoundError:\n"
             "        pass\n"
             + snapshot_snippet
+            + env_snippet
             + f"log_fp = open({REMOTE_LOG_FILE!r}, 'wb')\n"
             f"proc = subprocess.Popen(['bash', {REMOTE_DRIVER_SCRIPT!r}], "
             "stdin=subprocess.DEVNULL, stdout=log_fp, stderr=subprocess.STDOUT, "
-            "start_new_session=True, close_fds=True)\n"
+            "env=child_env, start_new_session=True, close_fds=True)\n"
             "log_fp.close()\n"
             f"with open({REMOTE_PID_FILE!r}, 'w', encoding='utf-8') as pf:\n"
             "    pf.write(f'{proc.pid}\\n')\n"
@@ -2185,11 +2256,13 @@ def run_colab_pipeline(
                 source_commit=source_commit,
                 source_checkout_state=source_checkout_state,
             )
+            phase_a_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started (token-isolated pre-publish); streaming log to {local_log_path}...")
             job_rc, budget_exceeded = _launch_and_monitor_driver(
                 pre_driver,
                 started_mono=job_started_mono,
                 snapshot_procs_file=REMOTE_PRE_PHASE_A_PROCS_FILE,
+                extra_env={REMOTE_DRIVER_NONCE_ENV: phase_a_nonce},
             )
             if job_rc == 0:
                 phase_a_succeeded = True
@@ -2198,6 +2271,7 @@ def run_colab_pipeline(
                 # instead of jumping to teardown and destroying completed Phase A model weights.
                 phase_b_env_uploaded = False
                 phase_b_launched = False
+                phase_b_nonce = secrets.token_hex(16)
                 try:
                     # Enforce --cu-budget BEFORE uploading HF_TOKEN or launching Phase B so a run that
                     # finished Phase A past its cap does not proceed to publish.
@@ -2225,16 +2299,33 @@ def run_colab_pipeline(
 
                     if not budget_exceeded:
                         # Fail-closed descendant cleanup via pure-Python /proc inspection: kills and verifies
-                        # exit of Phase A's process group/session AND any setsid()-escaped background processes
-                        # not present in the pre-Phase-A process baseline BEFORE uploading HF_TOKEN.
-                        reap_py = _build_remote_phase_a_reap_script()
+                        # exit of processes attributable to Phase A (PGID/SID/PPID chain OR unique launch
+                        # nonce in /proc/<pid>/environ) BEFORE uploading HF_TOKEN, without touching unrelated
+                        # Colab services or interactive user shells.
+                        reap_py = _build_remote_phase_a_reap_script(driver_nonce=phase_a_nonce)
                         reap_proc = runner.ssh_run(sess, "python3 -", stdin_text=reap_py, timeout=45)
-                        if reap_proc.returncode != 0:
-                            detail = (reap_proc.stderr or reap_proc.stdout or f"rc={reap_proc.returncode}").strip()
+                        reap_stdout = reap_proc.stdout or ""
+                        if reap_proc.returncode != 0 or "__ABLATOR_REAP_CLEAN__" not in reap_stdout:
+                            detail = (reap_proc.stderr or reap_stdout or f"rc={reap_proc.returncode}").strip()
                             raise RuntimeError(
                                 f"Refusing to upload HF_TOKEN because Phase A descendant cleanup could not be "
                                 f"confirmed ({detail[:200]})"
                             )
+                        for line in reap_stdout.splitlines():
+                            if line.startswith("__ABLATOR_REAP_CLEAN__"):
+                                payload_s = line[len("__ABLATOR_REAP_CLEAN__") :].strip()
+                                if payload_s:
+                                    try:
+                                        reap_info = json.loads(payload_s)
+                                        record["phase_a_reap"] = reap_info
+                                        if reap_info.get("reaped"):
+                                            print(
+                                                f"[ablator-colab] Reaped Phase A residual processes before publish: "
+                                                f"{reap_info['reaped']}"
+                                            )
+                                    except json.JSONDecodeError:
+                                        pass
+                                break
                         # Phase B: deliver HF_TOKEN strictly after earlier phases and descendants have exited.
                         remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
                         _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
@@ -2259,7 +2350,10 @@ def run_colab_pipeline(
                         # Pass initial_last_usage_check=-inf so Phase B immediately checks combined CU budget using
                         # the original job_started_mono even on hosts with uptime < usage_poll_seconds.
                         job_rc, budget_exceeded = _launch_and_monitor_driver(
-                            pub_driver, started_mono=job_started_mono, initial_last_usage_check=float("-inf")
+                            pub_driver,
+                            started_mono=job_started_mono,
+                            initial_last_usage_check=float("-inf"),
+                            extra_env={REMOTE_DRIVER_NONCE_ENV: phase_b_nonce},
                         )
                         # If [7] publish itself exited 0, the upload already succeeded on Hub even if the
                         # completion budget check noticed the cap was reached — do NOT waste CU re-pulling weights.
@@ -2278,18 +2372,44 @@ def run_colab_pipeline(
                     )
                     if not session_lost_on_server:
                         if phase_b_launched:
+                            stop_b_py = _build_remote_phase_a_reap_script(
+                                driver_nonce=phase_b_nonce,
+                                baseline_file=None,
+                                allow_missing_pid=True,
+                            )
                             try:
-                                runner.ssh_run(
-                                    sess,
-                                    f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
-                                    f"  PID=$(cat {shlex.quote(REMOTE_PID_FILE)}); "
-                                    f"  kill -TERM -\"$PID\" 2>/dev/null || kill -TERM \"$PID\" 2>/dev/null || true; "
-                                    f"fi",
-                                    timeout=20,
-                                )
+                                stop_b_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_b_py, timeout=35)
+                                stop_b_out = stop_b_proc.stdout or ""
+                                if stop_b_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_b_out:
+                                    record["phase_b_stop_verified"] = True
+                                else:
+                                    stop_detail = (
+                                        stop_b_proc.stderr or stop_b_out or f"rc={stop_b_proc.returncode}"
+                                    ).strip()
+                                    if "no longer active on the server" in stop_detail:
+                                        session_lost_on_server = True
+                                    else:
+                                        record["phase_b_stop_verified"] = False
+                                        record["phase_b_stop_error"] = stop_detail[:200]
+                                        print(
+                                            f"[ablator-colab] WARNING: failed to verify that Phase B publish driver "
+                                            f"stopped before recovery ({stop_detail[:200]}); publish process may "
+                                            f"still be running on {sess!r}.",
+                                            file=sys.stderr,
+                                        )
                             except Exception as stop_b_exc:  # noqa: BLE001
-                                record["phase_b_stop_error"] = str(stop_b_exc)
-                        if phase_b_env_uploaded:
+                                if "no longer active on the server" in str(stop_b_exc):
+                                    session_lost_on_server = True
+                                else:
+                                    record["phase_b_stop_verified"] = False
+                                    record["phase_b_stop_error"] = str(stop_b_exc)
+                                    print(
+                                        f"[ablator-colab] WARNING: failed to verify that Phase B publish driver "
+                                        f"stopped before recovery ({stop_b_exc}); publish process may still be "
+                                        f"running on {sess!r}.",
+                                        file=sys.stderr,
+                                    )
+                        if phase_b_env_uploaded and not session_lost_on_server:
                             try:
                                 runner.ssh_run(sess, f"rm -f {shlex.quote(REMOTE_ENV_FILE)} 2>/dev/null || true", timeout=15)
                             except Exception as scrub_exc:  # noqa: BLE001

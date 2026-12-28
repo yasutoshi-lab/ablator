@@ -258,6 +258,10 @@ class _FakeRunner:
         self.calls.append(("ssh_run", session_name, remote_cmd[:60]))
         if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
             self.written_env = stdin_text
+        if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout='__ABLATOR_REAP_CLEAN__ {"reaped": [], "other_new": []}\n', stderr=""
+            )
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
     def ssh_run_bytes(self, session_name: str, remote_cmd: str, *, force=False, timeout=None):
@@ -1300,20 +1304,43 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         ["--eval-args", "--from=x", "--with-vendor", "--until=y"],
     )
 
-    # 7. _build_remote_phase_a_reap_script fails closed when PID or baseline file is missing, and kills
-    # a real setsid()-escaped background grandchild process (using a symlinked proc view so parallel
-    # pytest-xdist workers are never touched!).
+    # 7. _build_remote_phase_a_reap_script fails closed when PID is missing, kills a real setsid()-escaped
+    # Phase A grandchild carrying ABLATOR_DRIVER_NONCE (even if it ignores SIGTERM!), and NEVER kills an
+    # unrelated new process that does not carry the nonce or belong to Phase A's tree!
     import os
     import sys
+    import time
+
+    def _wait_pid_dead_or_zombie(pid: int, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            try:
+                raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                rp = raw.rfind(")")
+                if rp != -1 and raw[rp + 2 :].split()[0] == "Z":
+                    return True
+            except OSError:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     pid_f = tmp_path / "reap.pid"
     base_f = tmp_path / "reap_base.json"
     fake_proc = tmp_path / "proc_view"
     fake_proc.mkdir()
+    test_nonce = "testphaseanonce1234567890"
     reap_script = colab._build_remote_phase_a_reap_script(
+        driver_nonce=test_nonce,
         pid_file=str(pid_f),
         baseline_file=str(base_f),
-        term_wait_seconds=1.0,
+        term_wait_seconds=0.6,
         kill_wait_seconds=1.0,
         proc_root=str(fake_proc),
     )
@@ -1322,44 +1349,147 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert p_miss.returncode == 1
     assert "__ABLATOR_REAP_MISSING_PID__" in p_miss.stderr
 
-    # Missing baseline file -> fails closed (exit 1).
-    pid_f.write_text("999999\n", encoding="utf-8")
-    p_miss_base = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
-    assert p_miss_base.returncode == 1
-    assert "__ABLATOR_REAP_MISSING_BASELINE__" in p_miss_base.stderr
-
-    # Spawn a Phase-A-like child that creates a setsid()-escaped sleeping grandchild and then exits!
+    # Spawn a Phase-A-like child WITH ABLATOR_DRIVER_NONCE that creates a setsid()-escaped grandchild
+    # ignoring SIGTERM (proving SIGTERM -> SIGKILL escalation too!), AND an unrelated process WITHOUT the nonce.
     escaped_pid_file = tmp_path / "escaped.pid"
+    phase_a_env = os.environ.copy()
+    phase_a_env[colab.REMOTE_DRIVER_NONCE_ENV] = test_nonce
     launcher = subprocess.Popen(
         [
             sys.executable,
             "-c",
             (
                 "import subprocess, sys; "
-                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True); "
+                "g = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'], "
+                "start_new_session=True); "
                 f"open({str(escaped_pid_file)!r}, 'w').write(str(g.pid))"
             ),
         ],
+        env=phase_a_env,
         start_new_session=True,
     )
     pid_f.write_text(f"{launcher.pid}\n", encoding="utf-8")
     launcher.wait(timeout=5)
     escaped_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
+
+    unrelated_env = os.environ.copy()
+    unrelated_env.pop(colab.REMOTE_DRIVER_NONCE_ENV, None)
+    unrelated_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env=unrelated_env,
+        start_new_session=True,
+    )
     try:
-        # Symlink ONLY PID 1 and the real escaped grandchild into fake_proc (empty baseline -> escaped is new).
+        # Symlink PID 1, escaped Phase A grandchild, and unrelated new process into fake_proc.
         (fake_proc / "1").symlink_to("/proc/1")
         (fake_proc / str(escaped_pid)).symlink_to(f"/proc/{escaped_pid}")
+        (fake_proc / str(unrelated_proc.pid)).symlink_to(f"/proc/{unrelated_proc.pid}")
         base_f.write_text("[[1, 0]]", encoding="utf-8")
-        # Escaped grandchild is alive in a completely different session/PGID.
+        # Both processes are alive before reap.
         os.kill(escaped_pid, 0)
+        os.kill(unrelated_proc.pid, 0)
         p_reap = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, timeout=15, check=False)
         assert p_reap.returncode == 0, p_reap.stderr
         assert "__ABLATOR_REAP_CLEAN__" in p_reap.stdout
-        # Escaped grandchild MUST be dead now!
-        with pytest.raises(ProcessLookupError):
-            os.kill(escaped_pid, 0)
+        reap_payload = json.loads(p_reap.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert any(p == escaped_pid for p, _c in reap_payload["reaped"])
+        assert any(p == unrelated_proc.pid for p, _c in reap_payload["other_new"])
+        # Escaped Phase A grandchild MUST be dead (or zombie awaiting init reap)!
+        assert _wait_pid_dead_or_zombie(escaped_pid)
+        # Unrelated process WITHOUT nonce MUST STILL BE ALIVE!
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
     finally:
+        for proc_pid in (escaped_pid, unrelated_proc.pid):
+            try:
+                os.kill(proc_pid, 9)
+            except OSError:
+                pass
         try:
-            os.kill(escaped_pid, 9)
-        except OSError:
-            pass
+            unrelated_proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            unrelated_proc.kill()
+
+    # 8. monitor_remote_job preserves real exit code (0, True) when draining a large (>256 KiB) completed log
+    # even if CU budget is exceeded mid-drain!
+    class _LargeLogCompletedOverBudgetRunner:
+        def __init__(self):
+            self.chunk_calls = 0
+            self.term_sent = False
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.chunk_calls += 1
+            if self.chunk_calls == 1:
+                # 600 bytes total, returning first 300 bytes with rc=0 ALREADY present!
+                return subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"A" * 300), stderr=b""
+                )
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"B" * 300), stderr=b""
+            )
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "kill -TERM" in remote_cmd:
+                self.term_sent = True
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    large_log_runner = _LargeLogCompletedOverBudgetRunner()
+    large_log_path = tmp_path / "large.log"
+    rc_lg, exc_lg = colab.monitor_remote_job(
+        large_log_runner,
+        "sess-lg",
+        local_log_path=large_log_path,
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg, exc_lg) == (0, True)
+    assert large_log_runner.term_sent is False
+    assert large_log_path.read_bytes() == (b"A" * 300) + (b"B" * 300)
+
+    # 9. Phase B monitoring error verifies stop via the TERM->KILL reap script and records warning if unverified.
+    class _PhaseBMonitorFailStopUnverifiedRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+                if self.reap_calls == 1:
+                    return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+                # 2nd reap call is Phase B verified stop -> simulate stubborn survivor!
+                return subprocess.CompletedProcess(
+                    args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__:[(4242, 'python3')]"
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            if self.poll_calls >= 1:
+                raise RuntimeError("transient Phase B monitor crash")
+            return super().ssh_run_bytes(session_name, remote_cmd, force=force, timeout=timeout)
+
+    r_pb_stop = _PhaseBMonitorFailStopUnverifiedRunner(session_info=good_sess, hw=good_hw)
+    capsys.readouterr()
+    rc_pb_stop = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-stop-unverified",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb_stop,
+    )
+    assert rc_pb_stop == 1
+    assert r_pb_stop.reap_calls == 2
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb_stop.calls)
+    rec_pb_stop = json.loads((tmp_path / "runs/test/pb-stop-unverified/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_stop["phase_b_stop_verified"] is False
+    assert "__ABLATOR_REAP_SURVIVORS__" in rec_pb_stop["phase_b_stop_error"]
+    assert "failed to verify that Phase B publish driver stopped" in capsys.readouterr().err

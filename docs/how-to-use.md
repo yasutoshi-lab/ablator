@@ -365,13 +365,14 @@ colab usage                                        # 初回 OAuth2 認証と CU 
 ./run_colab.sh check                               # colab CLI・SSH 鍵・HF_TOKEN・CU 残高を一括確認
 ```
 
-> **セキュリティ推奨**: 通常の対話実行では `[0]〜[6]` および `capability` が完了し `/proc` スナップショット照合で残存プロセスを終了した後にのみ `HF_TOKEN` を Colab VM へ転送し、`[7] publish` の読み込み直後に削除します。書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。なお Colab VM は単一 `root` コンテナのため、信頼できない `trust_remote_code` モデルを扱う場合は `--no-trust-remote-code` または `--no-publish` でローカル回収後に手元から publish してください。リポジトリ同期は `git ls-files --cached --others --exclude-standard` を使うため、`.gitignore` 対象外の未追跡ファイル（秘密鍵等）を作業ツリー直下に置かないようご注意ください。
+> **セキュリティ推奨**: 通常の対話実行では `[0]〜[6]` および `capability` が完了し、Phase A に属するプロセス（PGID/SID/親子関係および Phase A 専用環境変数ノンス）の終了を確認した後にのみ `HF_TOKEN` を Colab VM へ転送し、`[7] publish` の読み込み直後に削除します。書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。なお Colab VM は単一 `root` コンテナのため、信頼できない `trust_remote_code` モデルを扱う場合は `--no-trust-remote-code` または `--no-publish` でローカル回収後に手元から publish してください。リポジトリ同期は `git ls-files --cached --others --exclude-standard` を使うため、`.gitignore` 対象外の未追跡ファイル（秘密鍵等）を作業ツリー直下に置かないようご注意ください。
 
 ### GPU 指定とフォールバック方針
 
 - **既定**: `a100-highmem`（`colab new --gpu A100 --high-mem`）
 - **明示指定のみ**: `--gpu h100`（`H100`）、`--gpu g4`（`G4` / RTX PRO 6000 96GB）、`--gpu l4`（`L4` 24GB）、`--gpu t4`（`T4` 16GB・軽量検証用）
 - **フォールバックなし**: 割り当て失敗（混雑時の HTTP 503 等）や起動後のハードウェア検証不一致時は、別 GPU や Standard メモリへフォールバックせず即座にセッションを停止してエラー終了します。
+- **`--cu-budget` と終了コード `124`**: 消費 CU が上限へ達すると VM を停止し、終了コード `124` で終了します。ジョブや `[7] publish` の完了と同時期に上限へ達した場合も、予算到達を通知するため `124` を返します（すでに公開済みの重みは再回収しません）。自動化ラッパー等で再試行する場合は、CU の二重消費や重複アップロードを防ぐため `colab_session.json` の `publish_succeeded` と `cu_budget_exceeded` を確認してください。
 
 ### 実行例
 
