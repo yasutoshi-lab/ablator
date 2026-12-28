@@ -825,15 +825,46 @@ def _infer_template_suffix_window(tokenizer: Any, sample_prompt: str, fallback: 
                     )
                     if tail_len > 0:
                         return max(2, tail_len + 1)
-        # Python chat encoders (e.g. Qwen4Tokenizer) disallow flat string tokenization (#1401):
-        # derive window from the exact cached segment-encoded length difference instead.
+        # Python chat encoders (e.g. Qwen4Tokenizer, #1401) disallow flat string tokenization of full
+        # templates: locate the exact user-content token span from the end of `ids_full` via
+        # `tokenize_segment(sample_prompt, allow_special=False)` so end-of-turn markers like `<|im_end|>\n`
+        # are counted verbatim (Claude R3 Major).
         ids_full = tokenize_rendered(tokenizer, with_gen)["input_ids"]
+        ids_full_list = (
+            [int(x) for x in ids_full.reshape(-1).tolist()]
+            if torch.is_tensor(ids_full)
+            else ([int(x) for x in ids_full] if isinstance(ids_full, list) else None)
+        )
+        if ids_full_list and sample_prompt:
+            body_ids: list[int] | None = None
+            tok_seg = getattr(tokenizer, "tokenize_segment", None)
+            if callable(tok_seg):
+                try:
+                    raw_body = tok_seg(sample_prompt, allow_special=False)
+                except TypeError:
+                    raw_body = tok_seg(sample_prompt)
+                if isinstance(raw_body, list) and raw_body:
+                    body_ids = [int(x) for x in raw_body]
+            if body_ids is None and callable(getattr(tokenizer, "encode", None)):
+                raw_body = tokenizer.encode(sample_prompt, add_special_tokens=False)
+                if isinstance(raw_body, list) and raw_body:
+                    body_ids = [int(x) for x in raw_body]
+            if body_ids and len(body_ids) <= len(ids_full_list):
+                blen = len(body_ids)
+                for start in range(len(ids_full_list) - blen, -1, -1):
+                    if ids_full_list[start : start + blen] == body_ids:
+                        tail_len = len(ids_full_list) - (start + blen)
+                        if tail_len > 0:
+                            return max(2, tail_len + 1)
+                        break
+        # Fallback if the user-content token span cannot be matched verbatim:
+        # include generation-prompt tokens + 2-token end-of-turn marker + 1 request-end token.
         ids_user = tokenize_rendered(tokenizer, without_gen)["input_ids"]
-        len_full = int(ids_full.numel()) if torch.is_tensor(ids_full) else (len(ids_full) if isinstance(ids_full, list) else -1)
+        len_full = len(ids_full_list) if ids_full_list is not None else -1
         len_user = int(ids_user.numel()) if torch.is_tensor(ids_user) else (len(ids_user) if isinstance(ids_user, list) else -1)
         if len_full >= len_user >= 0:
             gen_added = len_full - len_user
-            return max(int(fallback), gen_added + 2)
+            return max(int(fallback), gen_added + 3)
     except Exception:  # noqa: BLE001
         pass
     return int(fallback)

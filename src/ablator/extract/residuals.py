@@ -973,6 +973,7 @@ def identify_hard_trajectory_positions(
     h_above_frac = len(h_above_offsets) / n_prompts
     r_above_frac = len(r_above_offsets) / n_prompts
     null_exceedance_prob: float | None = None
+    binomial_alpha_achievable: bool | None = None
     if min_above_tau_fraction is not None:
         min_above_count = max(1, math.ceil(float(min_above_tau_fraction) * n_prompts - 1e-12))
     elif cal_info is not None:
@@ -988,6 +989,7 @@ def identify_hard_trajectory_positions(
             null_exceedance_prob = min(0.95, 1.0 - ((1.0 - p_cal_ucb) ** cal_len_ratio))
         else:
             null_exceedance_prob = min(0.95, 1.0 - (cal_quantile_eff ** med_probe_len))
+        binomial_alpha_achievable = bool((null_exceedance_prob ** n_prompts) <= 0.01)
         min_above_count = _binomial_min_successes(n_prompts, null_exceedance_prob, alpha=0.01)
     else:
         min_above_count = 1
@@ -1027,6 +1029,7 @@ def identify_hard_trajectory_positions(
         "calibration": cal_info,
         "min_above_tau_count": min_above_count,
         "null_exceedance_prob": (round(null_exceedance_prob, 6) if null_exceedance_prob is not None else None),
+        "binomial_alpha_achievable": binomial_alpha_achievable,
         "recommended_harmfulness_offset": rec_h_offset,
         "recommended_refusal_offset": rec_r_offset,
         "recommended_position": f"offset:{rec_r_offset}",

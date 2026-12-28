@@ -48,7 +48,7 @@ from ablator.extract.residuals import (
     hard_trajectory_scores,
     identify_hard_trajectory_positions,
 )
-from ablator.extract.select import select_extraction_position_hard
+from ablator.extract.select import _infer_template_suffix_window, select_extraction_position_hard
 from ablator.hooks import AblationHook, single_layer_input_side
 from ablator.reproduce import _edited_the_input_side
 from ablator.shard_export import export_by_shard, kind_of
@@ -712,6 +712,25 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
     assert sel_llama3["recommended_harmfulness_offset"] == -6
     assert sel_llama3["jailbreak_mid_prompt_indices"] == []
 
+    # Python chat encoder (Qwen4Tokenizer, #1401): exact user-content span lookup via tokenize_segment
+    # counts `<|im_end|>\n` + generation prompt verbatim (15 on char-level fake, 7 on 1-token-role variant; Claude R3 Major)!
+    from tests.test_qwen4_moe import _FakeQwen4Tokenizer
+
+    qwen4_char_tok = _FakeQwen4Tokenizer()
+    assert _infer_template_suffix_window(qwen4_char_tok, "HARM prompt 0") == 15
+
+    class _RealisticRoleQwen4Tok(_FakeQwen4Tokenizer):
+        SPECIALS = {
+            **_FakeQwen4Tokenizer.SPECIALS,
+            "assistant": 104,
+            "system": 105,
+            "user": 106,
+        }
+        ID_TO_SPECIAL = {v: k for k, v in SPECIALS.items()}
+
+    qwen4_role_tok = _RealisticRoleQwen4Tok()
+    assert _infer_template_suffix_window(qwen4_role_tok, "HARM prompt 0") == 7
+
     # collect_hidden_states(..., token_offset=-2) reads the refusal peak vector at offset -2!
     states_m2 = collect_hidden_states(live_model, live_tok, harm_ps, token_offset=-2, device="cpu")
     assert states_m2.shape == (4, 4, 6)
@@ -1068,9 +1087,8 @@ def test_negative_mlp_joint_synergy_and_pruned_label_consistency():
     # Stage-1 pruned M2/M3 (0.25); collective add-back restores full set (0.04 <= 0.15)!
     assert run_ceil["sufficient"] is True and run_ceil["final_refusal_rate"] == pytest.approx(0.04)
 
-    # Now make Stage-1 non-empty with refusal 0.25, no history to recover (t1=1.0 only drops neg MLPs? No, make
-    # Stage-1 keep all except nothing -> even simpler: make subset refusal non-monotonic so Stage 2 cannot reach <= 0.15)
-    run_ceil_fail = run_single_backward_elimination(
+    # Stage-1 recovery restores a pruned positive component when needed to meet the behavioral ceiling
+    run_stage1_recovery = run_single_backward_elimination(
         ["layer_0.attn", "layer_1.mlp", "layer_2.mlp"],
         proxy_fn=lambda sub: 1.0 - sum({"layer_0.attn": 0.6, "layer_1.mlp": 0.4, "layer_2.mlp": 0.01}[c] for c in sub),
         refusal_fn=lambda sub: 0.90 if not sub else (0.04 if len(sub) == 3 else 0.25),
@@ -1080,10 +1098,10 @@ def test_negative_mlp_joint_synergy_and_pruned_label_consistency():
         seed=0,
         verify_negative_contribution_mlps=False,
     )
-    # Here Stage-1 recovery restores layer_2.mlp -> 0.04! To force genuine excess refusal, verify directly when
-    # full set is 0.04 but Stage 1 drops nothing? Wait: if Stage 1 drops nothing, start is 0.04. Instead test
-    # refusal_fn where Stage 2 start is stuck at 0.25 (via verify=False, max_suff=0.15, stage1_history empty cannot occur
-    # unless full_set itself <= 0.15; with a noisy/stateful refusal_fn returning 0.25 after full_refusal=0.04):
+    assert run_stage1_recovery["sufficient"] is True
+
+    # Non-stationary refusal_fn whose full-set check passes (0.04) while Stage 2 stays stuck at 0.25 (> max_suff=0.15)
+    # must be marked insufficient rather than reporting an over-ceiling subset as sufficient.
     calls_ceil = {"n": 0}
 
     def _refusal_stuck(sub: tuple[str, ...]) -> float:
@@ -1107,7 +1125,6 @@ def test_negative_mlp_joint_synergy_and_pruned_label_consistency():
     assert run_stuck["sufficient"] is False
     assert run_stuck["sufficiency_status"] == "final_set_exceeded_behavioral_ceiling"
     assert run_stuck["sufficient_set"] == []
-    assert run_ceil_fail["sufficient"] is True
 
     # Case 5: Stage-2 eval overhead stays low when all negative MLPs are neutral (Claude R2 Minor #4)
     cands_neu = ["layer_0.attn", "layer_1.mlp"] + [f"layer_{i}.mlp" for i in range(2, 9)]
