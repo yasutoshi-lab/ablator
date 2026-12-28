@@ -1630,12 +1630,34 @@ def invalidate_hot_experts(model, module: Any = None) -> dict[str, int]:
     return clear_hot_experts(model, module=module)
 
 
+def _runner_shares_anchor_buffers(runner: Any, anchor: _LayerAnchorSlot | None) -> bool:
+    """True only when ``runner``'s Slot 0 pointers actually alias ``anchor.buffers`` at the same GPU addresses."""
+    if runner is None or anchor is None or not anchor.buffers:
+        return False
+    if not getattr(runner, "_shares_anchor_slot", False):
+        return False
+    if not getattr(runner, "static_slot_gate_up", None) or not getattr(runner, "static_slot_down", None):
+        return False
+    gu_buf = anchor.buffers.get("gate_up_proj")
+    dn_buf = anchor.buffers.get("down_proj")
+    if gu_buf is None or dn_buf is None:
+        return False
+    return (
+        int(runner.static_slot_gate_up[0].data_ptr()) == int(gu_buf[0].data_ptr())
+        and int(runner.static_slot_down[0].data_ptr()) == int(dn_buf[0].data_ptr())
+    )
+
+
 def clear_anchor_slots(model, module: Any = None) -> dict[str, int]:
     """Release per-layer fixed-address GPU anchor slots for ``module`` (or all pinned modules) (issue #1415)."""
     cleared = 0
     released_bytes = 0
     for _, mod in _select_target_modules(model, module):
         pool = getattr(mod, "_ablator_staging", None)
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None and getattr(runner, "_shares_anchor_slot", False):
+            # Runner now owns its Slot 0 tensors independently; future repopulate/sync must write into them.
+            runner._shares_anchor_slot = False
         anchor: _LayerAnchorSlot | None = getattr(mod, "_ablator_anchor", None)
         if anchor is not None:
             copy_stream = pool.copy_stream if pool is not None else None
@@ -1723,7 +1745,9 @@ def populate_anchor_slots(
         runner = getattr(mod, "_ablator_graph_runner", None)
         if runner is not None and getattr(runner, "_anchor_pinned", False):
             runner.anchor_expert_id = int(anchor.anchor_expert_id)
-            runner.sync_after_weight_edit(anchor_already_synced=bool(getattr(runner, "_shares_anchor_slot", False)))
+            runner.sync_after_weight_edit(
+                anchor_already_synced=_runner_shares_anchor_buffers(runner, anchor)
+            )
 
     return {
         "modules": len(by_module),
@@ -1812,7 +1836,7 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
         if runner is not None and hasattr(runner, "sync_after_weight_edit"):
             shared_synced = bool(
                 anchor_refreshed
-                and getattr(runner, "_shares_anchor_slot", False)
+                and _runner_shares_anchor_buffers(runner, anchor)
                 and anchor is not None
                 and runner.anchor_expert_id == anchor.anchor_expert_id
             )
@@ -2775,7 +2799,9 @@ class TwoSplitLayerGraphRunner:
       - Segment B (``expert_graph``): static-shape BF16/FP32 lossless SwiGLU computation reading fixed-address 2D GPU
         slot views with ZERO weight copies, zero dynamic allocations, and zero host-device syncs, accumulating in
         strict ascending expert-ID order with ``torch.where`` out-of-range guards for exact bitwise equivalence with
-        the module's own eager forward.
+        the module's own eager forward. Note: Segment B evaluates all ``num_gpu_slots`` fixed slots unconditionally
+        to keep weight reads zero-copy and graph-capturable, so ``num_gpu_slots`` defaults to the compact working set
+        ``min(num_experts, 1 + top_k)`` and should be kept small (compute scales linearly with ``num_gpu_slots``).
     """
 
     def __init__(
@@ -3099,7 +3125,9 @@ class TwoSplitLayerGraphRunner:
         acc = torch.zeros_like(self.static_output)
         for k in range(self.top_k):
             raw_k = self.static_slot_raw_outputs.index_select(0, self.static_sorted_slot_ids[0, k : k + 1])
-            weighted_k = (raw_k * self.static_sorted_weights[0, k]).to(self.dtype)
+            # Keep 2-D `(1, 1)` weight slice (NOT 0-D scalar `[0, k]`) so PyTorch CUDA type promotion matches eager
+            # `out_e * weights[tok, pos, None]` when `weights_dtype` is FP32 and expert weights are BF16 (issue #1415).
+            weighted_k = (raw_k * self.static_sorted_weights[:, k : k + 1]).to(self.dtype)
             contrib_k = torch.where(self.static_sorted_valid[0, k], weighted_k, self.static_zero_hidden)
             acc = acc + contrib_k
         self.static_output.copy_(acc)

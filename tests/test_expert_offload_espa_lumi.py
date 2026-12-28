@@ -758,6 +758,41 @@ def test_review_regressions_power_of_two_fp32_weights_audit_oom_nan_and_policies
     assert rel["hot_bytes"] == 0
     assert expert_offload.get_two_split_cuda_graph_record(hooked) is not None
 
+    # 9) Clearing and repopulating anchor slots while a shared-slot graph runner is active must NOT leave stale
+    #    Slot 0 weights in the runner (Codex P1 / Claude round-2 #2 regression).
+    hooked2 = _tiny_moe(num_experts=6, num_experts_per_tok=2, num_hidden_layers=1, dtype=torch.bfloat16)
+    plain2 = _tiny_moe(num_experts=6, num_experts_per_tok=2, num_hidden_layers=1, dtype=torch.bfloat16)
+    cpu_offload(hooked2, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked2, pin=False)
+    m0 = hooked2.model.layers[0].mlp.experts
+    pm0 = plain2.model.layers[0].mlp.experts
+    expert_offload.populate_anchor_slots(hooked2, anchor_expert_ids={m0: 1})
+    rec_shared = expert_offload.enable_two_split_cuda_graph(hooked2, batch_tokens=1, top_k=2, benchmark_iters=1)
+    assert rec_shared["enabled"] is True
+    assert m0._ablator_graph_runner._shares_anchor_slot is True
+
+    # Clear anchor slots -> runner must drop sharing flag and own Slot 0 independently.
+    expert_offload.clear_anchor_slots(hooked2)
+    assert m0._ablator_graph_runner._shares_anchor_slot is False
+
+    # Repopulate anchor slots with a DIFFERENT expert ID (4 != 1) -> runner Slot 0 MUST be updated with expert 4!
+    expert_offload.populate_anchor_slots(hooked2, anchor_expert_ids={m0: 4})
+    assert m0._ablator_graph_runner.anchor_expert_id == 4
+    assert torch.equal(m0._ablator_graph_runner.static_slot_down[0], m0.down_proj.data[4])
+    idx_e4 = torch.tensor([[4, 2]], dtype=torch.long)
+    w_e4 = torch.tensor([[0.65, 0.35]], dtype=torch.bfloat16)
+    with torch.no_grad():
+        assert torch.equal(m0(h1, idx_e4, w_e4), pm0(h1, idx_e4, w_e4))
+
+    # Subsequent in-place edit + sync_hot_experts must ALSO refresh runner Slot 0 (no stale copy!).
+    with torch.no_grad():
+        m0.down_proj.data[4].mul_(0.25)
+        pm0.down_proj.data[4].mul_(0.25)
+    expert_offload.sync_hot_experts(hooked2)
+    assert torch.equal(m0._ablator_graph_runner.static_slot_down[0], m0.down_proj.data[4])
+    with torch.no_grad():
+        assert torch.equal(m0(h1, idx_e4, w_e4), pm0(h1, idx_e4, w_e4))
+
 
 def test_espa_lumi_table6_offload_policy_guards(monkeypatch):
     """Enforce arXiv:2612.29160 Table 6 empirical guards: forbid LFU (+78% slower) and oversubscribed
@@ -886,6 +921,24 @@ def test_real_cuda_bf16_anchor_wave_two_split_graph_and_dirty_sync():
     assert vrec2["segments"] == 2
     assert vrec2["bitwise_equal"] is True
     assert vrec2["max_abs_diff"] == 0.0
+
+    # Real CUDA BF16 expert weights + FP32 routing weights MUST match eager bit-for-bit (2-D slice type promotion!).
+    runner_fp32w = expert_offload.TwoSplitLayerGraphRunner(
+        mod0,
+        batch_tokens=1,
+        top_k=2,
+        dtype=torch.bfloat16,
+        weights_dtype=torch.float32,
+    )
+    ids_fp32w = torch.tensor([[7, 2]], dtype=torch.long, device=dev)
+    wts_fp32w = torch.tensor([[0.61234567, 0.38765433]], dtype=torch.float32, device=dev)
+    vrec_fp32w = runner_fp32w.verify_and_benchmark(
+        h_sample, ids_fp32w, wts_fp32w, benchmark_iters=3, require_bitwise_exact=True
+    )
+    assert vrec_fp32w["uses_cuda_graph"] is True
+    assert vrec_fp32w["bitwise_equal"] is True
+    assert vrec_fp32w["max_abs_diff"] == 0.0
+    runner_fp32w.release()
 
     # 4) Phase 3 apply_edit -> WeightUndo.restore() dirty sync on real CUDA BF16!
     torch.manual_seed(99)
