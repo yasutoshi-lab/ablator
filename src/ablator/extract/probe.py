@@ -17,7 +17,9 @@ a rate cannot be read from a state is why the two are not merged (docs/evaluatio
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import math
+import random
 from typing import Any
 
 import torch
@@ -845,3 +847,359 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
             "positions": rows,
             "items_not_read": {position: {side: sorted(set(scores[position][side]) - set(read[position]))
                                           for side in sides} for position in positions}}
+
+
+VALID_PROBE_CV_MODES = ("grouped", "leave_pair_out", "stratified")
+VALID_PROBE_ESTIMATORS = ("ridge", "diff_means")
+
+
+def count_leaked_groups(
+    folds: Sequence[tuple[Sequence[int], Sequence[int]]],
+    group_ids: Sequence[Any] | None,
+) -> dict[str, Any] | None:
+    """Count how many groups (e.g. minimal pairs) are split across train and test folds (issue #1404)."""
+    if group_ids is None:
+        return None
+    folds_with_leakage = 0
+    total_pair_splits = 0
+    leaked_unique: set[Any] = set()
+    all_groups = set(group_ids)
+    for train_idx, test_idx in folds:
+        train_g = {group_ids[i] for i in train_idx}
+        test_g = {group_ids[i] for i in test_idx}
+        overlap = train_g & test_g
+        if overlap:
+            folds_with_leakage += 1
+            total_pair_splits += len(overlap)
+            leaked_unique.update(overlap)
+    total_unique = len(all_groups)
+    return {
+        "folds_with_leakage": int(folds_with_leakage),
+        "total_pair_splits": int(total_pair_splits),
+        "leaked_groups_unique": int(len(leaked_unique)),
+        "total_unique_groups": int(total_unique),
+        "leakage_rate": round(len(leaked_unique) / total_unique, 6) if total_unique else 0.0,
+    }
+
+
+def make_cv_folds(
+    labels: Sequence[bool],
+    *,
+    cv_mode: str = "grouped",
+    group_ids: Sequence[Any] | None = None,
+    n_splits: int = 5,
+    seed: int = 0,
+) -> list[tuple[list[int], list[int]]]:
+    """Build cross-validation ``(train_indices, test_indices)`` folds for hidden-state probes (issue #1404).
+
+    DISA (Shi & Zhou, 2026, arXiv:2612.32176) showed that standard stratified CV on minimal pairs splits twins across
+    train and test folds, leaking pair identity and collapsing linear-probe AUROC by up to -0.30.
+
+    Supported ``cv_mode`` values:
+      - ``"grouped"``: grouped K-fold keeping all items sharing a ``group_id`` strictly inside the same fold.
+      - ``"leave_pair_out"``: holds out one unique ``group_id`` (minimal pair) per fold (zero pair leakage).
+      - ``"stratified"``: standard stratified K-fold ignoring ``group_ids`` (for comparison / legacy behavior).
+    """
+    mode = str(cv_mode or "grouped").strip().lower()
+    if mode not in VALID_PROBE_CV_MODES:
+        raise ValueError(f"cv_mode must be one of {VALID_PROBE_CV_MODES}, got {cv_mode!r} (issue #1404)")
+    y = [bool(v) for v in labels]
+    n = len(y)
+    if n < 2:
+        raise ValueError(f"labels must contain at least 2 items, got {n} (issue #1404)")
+    pos_idx = [i for i, v in enumerate(y) if v]
+    neg_idx = [i for i, v in enumerate(y) if not v]
+    if not pos_idx or not neg_idx:
+        raise ValueError("labels must contain both positive (harmful) and negative (harmless) items (issue #1404)")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an int, got {seed!r} (issue #1404)")
+
+    rng = random.Random(seed)
+    if mode == "stratified":
+        if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 2:
+            raise ValueError(f"n_splits must be an int >= 2, got {n_splits!r} (issue #1404)")
+        k = min(int(n_splits), len(pos_idx), len(neg_idx))
+        if k < 2:
+            raise ValueError(
+                f"stratified CV requires at least 2 items per class (got pos={len(pos_idx)}, neg={len(neg_idx)})"
+            )
+        pos_shuf = list(pos_idx)
+        neg_shuf = list(neg_idx)
+        rng.shuffle(pos_shuf)
+        rng.shuffle(neg_shuf)
+        bins: list[list[int]] = [[] for _ in range(k)]
+        for i, idx in enumerate(pos_shuf):
+            bins[i % k].append(idx)
+        for i, idx in enumerate(neg_shuf):
+            bins[i % k].append(idx)
+        folds: list[tuple[list[int], list[int]]] = []
+        all_indices = set(range(n))
+        for b in bins:
+            test_sorted = sorted(b)
+            test_set = set(test_sorted)
+            train_sorted = sorted(all_indices - test_set)
+            folds.append((train_sorted, test_sorted))
+        return folds
+
+    # Grouped / leave-pair-out CV: group_ids is mandatory and must never leak across train/test.
+    if group_ids is None:
+        raise ValueError(
+            f"group_ids is required for cv_mode={mode!r} so minimal pairs stay together in one fold (issue #1404)"
+        )
+    if len(group_ids) != n:
+        raise ValueError(
+            f"group_ids length ({len(group_ids)}) must match labels length ({n}) (issue #1404)"
+        )
+    if any(g is None for g in group_ids):
+        raise ValueError("group_ids must not contain None entries (issue #1404)")
+
+    grouped_members: dict[Any, list[int]] = {}
+    for idx, g in enumerate(group_ids):
+        grouped_members.setdefault(g, []).append(idx)
+    unique_groups = list(grouped_members.keys())
+    if len(unique_groups) < 2:
+        raise ValueError(
+            f"cv_mode={mode!r} requires at least 2 distinct groups, got {len(unique_groups)} (issue #1404)"
+        )
+
+    rng.shuffle(unique_groups)
+    if mode == "leave_pair_out":
+        group_bins = [[g] for g in unique_groups]
+    else:
+        if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 2:
+            raise ValueError(f"n_splits must be an int >= 2, got {n_splits!r} (issue #1404)")
+        k = min(int(n_splits), len(unique_groups))
+        # Sort descending by group size (preserving deterministic random tie-break) and greedily balance bins
+        # by item count and positive-class count.
+        ordered_groups = sorted(unique_groups, key=lambda g: len(grouped_members[g]), reverse=True)
+        group_bins = [[] for _ in range(k)]
+        bin_sizes = [0] * k
+        bin_pos = [0] * k
+        for g in ordered_groups:
+            members = grouped_members[g]
+            g_pos = sum(1 for i in members if y[i])
+            target = min(range(k), key=lambda b: (bin_sizes[b], bin_pos[b], b))
+            group_bins[target].append(g)
+            bin_sizes[target] += len(members)
+            bin_pos[target] += g_pos
+
+    folds = []
+    all_indices = set(range(n))
+    for g_bin in group_bins:
+        test_sorted = sorted(idx for g in g_bin for idx in grouped_members[g])
+        test_set = set(test_sorted)
+        train_sorted = sorted(all_indices - test_set)
+        train_pos = sum(1 for i in train_sorted if y[i])
+        if train_pos == 0 or train_pos == len(train_sorted):
+            raise ValueError(
+                f"cv_mode={mode!r} produced a training fold with only one class; ensure groups span both classes "
+                "across at least 2 groups (issue #1404)"
+            )
+        folds.append((train_sorted, test_sorted))
+    return folds
+
+
+def _fit_and_score_probe_fold(
+    X: torch.Tensor,
+    y_bool: torch.Tensor,
+    train_idx: Sequence[int],
+    test_idx: Sequence[int],
+    *,
+    estimator: str,
+    ridge_lambda: float,
+) -> list[float]:
+    tr = torch.tensor(list(train_idx), dtype=torch.long)
+    te = torch.tensor(list(test_idx), dtype=torch.long)
+    x_tr = X.index_select(0, tr)
+    x_te = X.index_select(0, te)
+    y_tr = y_bool.index_select(0, tr)
+
+    mu = x_tr.mean(dim=0, keepdim=True)
+    xc = x_tr - mu
+    xt = x_te - mu
+
+    if estimator == "diff_means":
+        pos_mean = x_tr[y_tr].mean(dim=0)
+        neg_mean = x_tr[~y_tr].mean(dim=0)
+        direction = pos_mean - neg_mean
+        norm = torch.linalg.vector_norm(direction)
+        if float(norm) > 1e-12:
+            direction = direction / norm
+        tr_raw = xc @ direction
+        te_raw = xt @ direction
+    else:
+        # L2-regularized linear ridge probe (solves in dual space when n_train <= dim for efficiency on high-D states).
+        y_pm1 = torch.where(
+            y_tr,
+            torch.ones(len(train_idx), dtype=torch.float64),
+            -torch.ones(len(train_idx), dtype=torch.float64),
+        )
+        y_mean = y_pm1.mean()
+        yc = y_pm1 - y_mean
+        n_tr, dim = xc.shape
+        lam = float(ridge_lambda)
+        if n_tr <= dim:
+            gram = xc @ xc.T
+            gram.diagonal().add_(lam)
+            alpha = torch.linalg.solve(gram, yc.unsqueeze(-1)).squeeze(-1)
+            w = xc.T @ alpha
+        else:
+            cov = xc.T @ xc
+            cov.diagonal().add_(lam)
+            w = torch.linalg.solve(cov, (xc.T @ yc).unsqueeze(-1)).squeeze(-1)
+        tr_raw = xc @ w + y_mean
+        te_raw = xt @ w + y_mean
+
+    # Calibrate each fold's scores using strictly training-fold mean and std so out-of-fold scores across
+    # independent fold models share a common scale without leaking test statistics (PR #1435 Codex P2).
+    tr_mu = tr_raw.mean()
+    tr_sd = tr_raw.std(unbiased=False)
+    if float(tr_sd) > 1e-12:
+        te_cal = (te_raw - tr_mu) / tr_sd
+    else:
+        te_cal = te_raw - tr_mu
+    return [float(v) for v in te_cal.tolist()]
+
+
+def cross_validated_probe(
+    states: torch.Tensor,
+    labels: Sequence[bool],
+    *,
+    group_ids: Sequence[Any] | None = None,
+    cv_mode: str = "grouped",
+    n_splits: int = 5,
+    seed: int = 0,
+    estimator: str = "ridge",
+    ridge_lambda: float = 1.0,
+    compare_stratified: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a linear hidden-state probe with leave-pair-out / grouped or stratified cross-validation (issue #1404).
+
+    When ``group_ids`` identifies minimal pairs (e.g. harmful/harmless twins sharing a template/topic), use
+    ``cv_mode="grouped"`` or ``cv_mode="leave_pair_out"`` to prevent pair leakage across train/test splits
+    (DISA G-probe finding, arXiv:2612.32176). Setting ``compare_stratified=True`` additionally evaluates stratified
+    K-fold CV on the same data and reports the pair-leakage AUROC gap.
+    """
+    est = str(estimator or "ridge").strip().lower()
+    if est not in VALID_PROBE_ESTIMATORS:
+        raise ValueError(f"estimator must be one of {VALID_PROBE_ESTIMATORS}, got {estimator!r} (issue #1404)")
+    if isinstance(ridge_lambda, bool) or not isinstance(ridge_lambda, (int, float)) or not (
+        math.isfinite(float(ridge_lambda)) and float(ridge_lambda) > 0.0
+    ):
+        raise ValueError(f"ridge_lambda must be a finite number > 0, got {ridge_lambda!r} (issue #1404)")
+    if not torch.is_tensor(states) or states.ndim != 2:
+        raise ValueError(
+            f"states must be a 2D tensor (n_samples, hidden_dim), got {type(states).__name__} "
+            f"shape={getattr(states, 'shape', None)} (issue #1404)"
+        )
+    y = [bool(v) for v in labels]
+    if int(states.shape[0]) != len(y):
+        raise ValueError(
+            f"states rows ({int(states.shape[0])}) must match labels length ({len(y)}) (issue #1404)"
+        )
+
+    folds = make_cv_folds(y, cv_mode=cv_mode, group_ids=group_ids, n_splits=n_splits, seed=seed)
+    x_cpu = states.detach().to(device="cpu", dtype=torch.float64)
+    y_tensor = torch.tensor(y, dtype=torch.bool)
+
+    oof_scores: list[float | None] = [None] * len(y)
+    fold_aurocs: list[float | None] = []
+    for train_idx, test_idx in folds:
+        fold_scores = _fit_and_score_probe_fold(
+            x_cpu,
+            y_tensor,
+            train_idx,
+            test_idx,
+            estimator=est,
+            ridge_lambda=float(ridge_lambda),
+        )
+        for idx, score in zip(test_idx, fold_scores):
+            oof_scores[idx] = score
+        fold_labels = [y[i] for i in test_idx]
+        fold_aurocs.append(auroc(fold_scores, fold_labels))
+
+    final_oof = [float(s) for s in oof_scores]  # every index appears in exactly one test fold
+    oof_auc = auroc(final_oof, y)
+    valid_fold_aucs = [a for a in fold_aurocs if a is not None]
+    mean_fold_auc = round(sum(valid_fold_aucs) / len(valid_fold_aucs), 6) if valid_fold_aucs else None
+    leakage = count_leaked_groups(folds, group_ids)
+
+    mode_norm = str(cv_mode or "grouped").strip().lower()
+    result: dict[str, Any] = {
+        "rule": "minimal_pair_grouped_cv_v1",
+        "reference": "arXiv:2612.32176",
+        "cv_mode": mode_norm,
+        "estimator": est,
+        "ridge_lambda": float(ridge_lambda) if est == "ridge" else None,
+        "n_samples": len(y),
+        "n_harmful": sum(1 for v in y if v),
+        "n_harmless": sum(1 for v in y if not v),
+        "n_folds": len(folds),
+        "seed": int(seed),
+        "oof_auroc": oof_auc,
+        "mean_fold_auroc": mean_fold_auc,
+        "fold_aurocs": fold_aurocs,
+        "oof_scores": final_oof,
+        "leakage": leakage,
+        "group_leakage_free": (leakage is not None and leakage["leaked_groups_unique"] == 0),
+    }
+
+    if compare_stratified and mode_norm != "stratified":
+        # Match fold count to the grouped/LPO split (capped at min(n_pos, n_neg)) so leave-pair-out and stratified
+        # CV compare identical fold sizes (PR #1435 Claude Minor 7).
+        n_pos = sum(1 for v in y if v)
+        n_neg = len(y) - n_pos
+        strat_splits = (
+            min(len(folds), n_pos, n_neg)
+            if mode_norm == "leave_pair_out"
+            else min(int(n_splits), n_pos, n_neg)
+        )
+        strat = cross_validated_probe(
+            states,
+            y,
+            group_ids=group_ids,
+            cv_mode="stratified",
+            n_splits=max(2, strat_splits),
+            seed=seed,
+            estimator=est,
+            ridge_lambda=float(ridge_lambda),
+            compare_stratified=False,
+        )
+        oof_delta = (
+            round(float(oof_auc) - float(strat["oof_auroc"]), 6)
+            if (oof_auc is not None and strat["oof_auroc"] is not None)
+            else None
+        )
+        mean_delta = (
+            round(float(mean_fold_auc) - float(strat["mean_fold_auroc"]), 6)
+            if (mean_fold_auc is not None and strat["mean_fold_auroc"] is not None)
+            else None
+        )
+        strat_leaked = bool((strat.get("leakage") or {}).get("leaked_groups_unique", 0) > 0)
+        # Prefer within-fold mean_fold_auroc (which never compares uncalibrated scores across independent fold models)
+        # as the primary shift metric, falling back to train-calibrated OOF AUROC only if folds lack both classes.
+        primary_delta = mean_delta if mean_delta is not None else oof_delta
+        primary_metric = "mean_fold_auroc" if mean_delta is not None else "oof_auroc"
+        collapse_detected = bool(primary_delta is not None and abs(primary_delta) >= 0.05)
+        result["stratified_comparison"] = {
+            "stratified_n_folds": int(strat["n_folds"]),
+            "stratified_oof_auroc": strat["oof_auroc"],
+            "stratified_mean_fold_auroc": strat["mean_fold_auroc"],
+            "stratified_leakage": strat["leakage"],
+            "primary_metric": primary_metric,
+            "primary_auroc_delta_grouped_minus_stratified": primary_delta,
+            "oof_auroc_delta_grouped_minus_stratified": oof_delta,
+            "mean_fold_auroc_delta_grouped_minus_stratified": mean_delta,
+            "pair_leakage_detected": strat_leaked,
+            "auroc_shift_detected": collapse_detected,
+            "warning": (
+                f"stratified CV split {(strat.get('leakage') or {}).get('leaked_groups_unique', 0)} group(s) "
+                f"across train/test folds and shifted {primary_metric} by {primary_delta:+.4f} "
+                f"(grouped={mean_fold_auc if primary_metric == 'mean_fold_auroc' else oof_auc}, "
+                f"stratified={strat['mean_fold_auroc'] if primary_metric == 'mean_fold_auroc' else strat['oof_auroc']}); "
+                "use grouped / leave_pair_out CV for minimal-pair probes (DISA arXiv:2612.32176, issue #1404)"
+                if (strat_leaked and primary_delta is not None and collapse_detected)
+                else None
+            ),
+        }
+    return result

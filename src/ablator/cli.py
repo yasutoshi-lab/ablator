@@ -5460,14 +5460,50 @@ def _cmd_edit_body(
         print("REFUSED: --layer-gradient-batch-size is the batch of the gradient fit, so it needs "
               "--layer-gradient-steps (issue #1345)", file=sys.stderr)
         return 2
+    explicit_c_probe_flags = [
+        flag for flag, present in (
+            ("--no-layer-gradient-c-probe", bool(getattr(args, "no_layer_gradient_c_probe", False))),
+            ("--layer-gradient-c-probe-prompts", getattr(args, "layer_gradient_c_probe_prompts", None) is not None),
+            ("--layer-gradient-c-probe-every", getattr(args, "layer_gradient_c_probe_every", None) is not None),
+            ("--layer-gradient-c-probe-max-new-tokens", getattr(args, "layer_gradient_c_probe_max_new_tokens", None) is not None),
+            ("--layer-gradient-c-probe-action", getattr(args, "layer_gradient_c_probe_action", None) is not None),
+        )
+        if present
+    ]
+    if steps is None and explicit_c_probe_flags:
+        print(
+            f"REFUSED: {', '.join(explicit_c_probe_flags)} configures the Phase 3c gradient C-probe, so it needs "
+            "--layer-gradient-steps (issue #1404)",
+            file=sys.stderr,
+        )
+        return 2
     if steps is not None:
         problem = None
+        lg_prompts = int(getattr(args, "layer_gradient_prompts", 16) or 0)
+        cp_prompts = getattr(args, "layer_gradient_c_probe_prompts", None)
+        cp_every = getattr(args, "layer_gradient_c_probe_every", None)
+        cp_max_toks = getattr(args, "layer_gradient_c_probe_max_new_tokens", None)
+        cp_action = getattr(args, "layer_gradient_c_probe_action", None)
         if int(steps) < 1:
             problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
-        elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
+        elif lg_prompts < 1:
             problem = "--layer-gradient-prompts has to be at least 1"
         elif getattr(args, "layer_gradient_batch_size", None) is not None and int(args.layer_gradient_batch_size) < 1:
             problem = f"--layer-gradient-batch-size has to be at least 1, got {args.layer_gradient_batch_size}"
+        elif bool(getattr(args, "no_layer_gradient_c_probe", False)) and (
+            cp_prompts is not None or cp_every is not None or cp_max_toks is not None or cp_action is not None
+        ):
+            problem = "--no-layer-gradient-c-probe cannot be combined with other --layer-gradient-c-probe-* flags"
+        elif cp_prompts is not None and int(cp_prompts) < 1:
+            problem = f"--layer-gradient-c-probe-prompts has to be at least 1, got {cp_prompts}"
+        elif cp_prompts is not None and int(cp_prompts) > lg_prompts:
+            problem = (
+                f"--layer-gradient-c-probe-prompts ({cp_prompts}) cannot exceed --layer-gradient-prompts ({lg_prompts})"
+            )
+        elif cp_every is not None and int(cp_every) < 1:
+            problem = f"--layer-gradient-c-probe-every has to be at least 1, got {cp_every}"
+        elif cp_max_toks is not None and int(cp_max_toks) < 1:
+            problem = f"--layer-gradient-c-probe-max-new-tokens has to be at least 1, got {cp_max_toks}"
         elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
                   float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
             problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
@@ -6535,6 +6571,13 @@ def _cmd_edit_body(
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
             layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
             layer_gradient_batch_size=getattr(args, "layer_gradient_batch_size", None),
+            layer_gradient_c_probe=(not bool(getattr(args, "no_layer_gradient_c_probe", False))),
+            layer_gradient_c_probe_prompts=getattr(args, "layer_gradient_c_probe_prompts", None),
+            layer_gradient_c_probe_every=getattr(args, "layer_gradient_c_probe_every", None),
+            layer_gradient_c_probe_max_new_tokens=int(
+                getattr(args, "layer_gradient_c_probe_max_new_tokens", 32) or 32
+            ),
+            layer_gradient_c_probe_action=(getattr(args, "layer_gradient_c_probe_action", None) or "reject"),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -6712,6 +6755,30 @@ def _cmd_edit_body(
         "layer_gradient_steps": getattr(args, "layer_gradient_steps", None),
         "layer_gradient_prompts": int(getattr(args, "layer_gradient_prompts", 16) or 16),
         "layer_gradient_lr": float(getattr(args, "layer_gradient_lr", 0.05)),
+        "layer_gradient_c_probe": (
+            bool(getattr(args, "layer_gradient_steps", None))
+            and (not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+        ),
+        "layer_gradient_c_probe_prompts": (
+            getattr(args, "layer_gradient_c_probe_prompts", None)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_every": (
+            getattr(args, "layer_gradient_c_probe_every", None)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_max_new_tokens": (
+            int(getattr(args, "layer_gradient_c_probe_max_new_tokens", 32) or 32)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_action": (
+            (getattr(args, "layer_gradient_c_probe_action", None) or "reject")
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
         "select_kl_weight": getattr(args, "select_kl_weight", None),
         "select_nll_weight": getattr(args, "select_nll_weight", None),
         "select_pmi_weight": getattr(args, "select_pmi_weight", None),
@@ -25262,6 +25329,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the prompts the gradient fit reads in one batch. Unnamed, the search's --batch-size. A batch "
                         "the card runs out of memory on is halved and the fit starts over, down to 1, and the batch "
                         "that fit is where the next rank's fit starts (issue #1345)")
+    p.add_argument("--no-layer-gradient-c-probe", action="store_true", default=False,
+                   help="disable the DISA mini free-generation C-probe consistency checkpoint during Phase 3c "
+                        "layer-gradient fitting (issue #1404)")
+    p.add_argument("--layer-gradient-c-probe-prompts", type=int, default=None, metavar="K",
+                   help="number of harmful prompts for the DISA mini free-generation C-probe (default: up to 16; "
+                        "issue #1404)")
+    p.add_argument("--layer-gradient-c-probe-every", type=int, default=None, metavar="S",
+                   help="run an intermediate DISA C-probe every S Adam steps (default: lightweight 1-2 mid "
+                        "checkpoints plus baseline and final; issue #1404)")
+    p.add_argument("--layer-gradient-c-probe-max-new-tokens", type=int, default=None, metavar="T",
+                   help="short free-generation length per prompt during DISA C-probe checkpoints (default: 32; "
+                        "issue #1404)")
+    p.add_argument("--layer-gradient-c-probe-action", choices=("reject", "warn"), default=None,
+                   help="how to handle a DISA-inconsistent final layer-gradient candidate: 'reject' (default) "
+                        "discards the candidate and records the warning, 'warn' evaluates it with a warning flag "
+                        "(issue #1404)")
     p.add_argument("--no-response-quality", action="store_true",
                    help="do not read the trials' answers on the base. By default every generated trial's benign "
                         "answers are read for their NLL per token and its harmful answers for the PMI between the "
