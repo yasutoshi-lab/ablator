@@ -2836,25 +2836,75 @@ def test_round18_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_
     )
     assert rc_slow_pull == 124, "Slow successful download crossing --cu-budget must return 124, not 0"
     assert ("stop_session", "sess-r18") in r_slow_pull.calls
+    pull_flags_sp = [c[3] for c in r_slow_pull.calls if c[0] == "pull_run_dir"]
+    assert pull_flags_sp == [False, True], (
+        "When --keep-session lightweight pull crosses --cu-budget with unpublished weights, "
+        "must upgrade to a bounded weight recovery pull (pull_artifacts=True) before stopping VM"
+    )
     rec_sp = json.loads((tmp_path / "runs/test/r18-slow-pull-bud/colab_session.json").read_text(encoding="utf-8"))
     assert rec_sp["cu_budget_exceeded"] is True
     assert rec_sp["cu_budget_exceeded_stage"] == "pull_run_dir"
+    assert rec_sp["pull_upgraded_after_budget_override"] is True
+    assert rec_sp["bounded_weight_recovery_attempted"] is True
     assert "pull_error" not in rec_sp, "Completed pull should not be recorded as a pull failure"
 
-    # 3d. Recovery pull aborted by ColabBudgetExceededError stops retrying immediately, does not preserve VM, returns 124.
-    class _RecoveryPullBudgetAbortRunner(_FakeRunner):
-        def __init__(self, **kw):
+    # 3d. Under-budget weight pull aborted by tight remaining budget transitions ONCE to bounded weight recovery pull!
+    #     - If bounded recovery succeeds, weights are recovered without pull_error and VM stops (rc=124).
+    #     - If bounded recovery ALSO aborts on budget, stops immediately (no retries), records loss, stops VM.
+    #     - If remote pipeline failed (rc=2) and recovery pull aborts on budget, preserves real exit code 2 (not 124).
+    class _UnderBudgetThenBoundedRecoveryRunner(_FakeRunner):
+        def __init__(self, *, fail_recovery: bool = False, **kw):
             super().__init__(**kw)
             self.pull_attempts = 0
+            self.pull_timeouts: list[float | None] = []
+            self.fail_recovery = fail_recovery
 
         def pull_run_dir(
             self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
         ):
             self.pull_attempts += 1
+            self.pull_timeouts.append(kwargs.get("timeout"))
             self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
-            raise colab.ColabBudgetExceededError("rsync download aborted: --cu-budget exceeded during transfer")
+            if self.pull_attempts == 1 or self.fail_recovery:
+                raise colab.ColabBudgetExceededError("rsync download aborted: --cu-budget exceeded during transfer")
 
-    r_rec_ab = _RecoveryPullBudgetAbortRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_HAS_ARTIFACTS__\n", stderr="")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def usage(self):
+            # 1=pre-run(1000), 2=post-alloc(999), 3=post-sync_up(999), 4=job completion(950.1 -> rem=0.1 CU -> ~36s),
+            # 5+=pre_pull/recovery(950.1 -> bounded recovery has full 300s cap!).
+            self.usage_calls += 1
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 3 else 950.1)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_rec_ok = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=0, fail_recovery=False)
+    rc_rec_ok = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-succeed",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_ok,
+    )
+    assert rc_rec_ok == 124
+    assert r_rec_ok.pull_attempts == 2, "Must transition ONCE from tight under-budget pull to bounded recovery pull"
+    assert r_rec_ok.pull_timeouts[0] is not None and r_rec_ok.pull_timeouts[1] is not None
+    assert r_rec_ok.pull_timeouts[1] > r_rec_ok.pull_timeouts[0], (
+        "Bounded recovery pull must receive recovery window (> tight 36s remaining normal budget)"
+    )
+    assert ("stop_session", "sess-r18") in r_rec_ok.calls
+    rec_rok = json.loads((tmp_path / "runs/test/r18-rec-pull-succeed/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_rok["cu_budget_exceeded"] is True
+    assert rec_rok["bounded_weight_recovery_attempted"] is True
+    assert "pull_error" not in rec_rok
+    assert "unpublished_weights_lost_on_budget_stop" not in rec_rok
+
+    r_rec_ab = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=0, fail_recovery=True)
     rc_rec_ab = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/r18-rec-pull-abort",
@@ -2866,12 +2916,31 @@ def test_round18_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_
         runner=r_rec_ab,
     )
     assert rc_rec_ab == 124
-    assert r_rec_ab.pull_attempts == 1, "Must not retry recovery pull after budget abort"
+    assert r_rec_ab.pull_attempts == 2, "1 under-budget abort + 1 bounded recovery abort (no retries after budget abort)"
     assert ("stop_session", "sess-r18") in r_rec_ab.calls
     rec_ra = json.loads((tmp_path / "runs/test/r18-rec-pull-abort/colab_session.json").read_text(encoding="utf-8"))
     assert rec_ra["cu_budget_exceeded"] is True
+    assert rec_ra["bounded_weight_recovery_attempted"] is True
     assert rec_ra["unpublished_weights_lost_on_budget_stop"] is True
     assert rec_ra.get("session_preserved_for_pull_recovery") is not True
+
+    # Non-zero remote job exit code (e.g. rc=2) MUST be preserved even if recovery pull aborts on budget (not masked as 124).
+    r_rec_rc2 = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=2, fail_recovery=True)
+    rc_rec_rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-rc2",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_rc2,
+    )
+    assert rc_rec_rc2 == 2, "Non-zero remote job_rc must be preserved instead of masked as 124 on pull budget abort"
+    rec_rc2 = json.loads((tmp_path / "runs/test/r18-rec-pull-rc2/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_rc2["remote_exit_code"] == 2
+    assert rec_rc2["cu_budget_exceeded"] is True
+    assert rec_rc2["unpublished_weights_lost_on_budget_stop"] is True
 
     # 4. Interrupt (KeyboardInterrupt) during tokenless Phase A AND tokenless single-phase with --keep-session
     #    MUST still reap the launched driver before leaving the session running!

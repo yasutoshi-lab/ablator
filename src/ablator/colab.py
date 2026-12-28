@@ -3692,85 +3692,121 @@ def run_colab_pipeline(
             f"[ablator-colab] Pulling run artifacts to {local_run_dir} "
             f"(pull_artifacts={effective_pull_artifacts})..."
         )
-        pull_ok = False
-        pull_budget_aborted = False
-        last_pull_exc: Exception | None = None
-        max_pull_attempts = 3 if effective_pull_artifacts else 1
-        pull_recovery_mode = bool(budget_exceeded)
-        pull_check, pull_timeout, pull_poll = _make_transfer_budget_guard(
-            stage="pull_run_dir",
-            recovery_mode=pull_recovery_mode,
-            pull_artifacts_mode=effective_pull_artifacts,
-        )
-        pull_deadline = (time.monotonic() + float(pull_timeout)) if pull_timeout is not None else None
-        for attempt in range(max_pull_attempts):
-            attempt_timeout = (
-                max(0.0, pull_deadline - time.monotonic()) if pull_deadline is not None else None
+
+        def _run_pull_attempts(
+            *,
+            pull_artifacts_flag: bool,
+            recovery_mode: bool,
+            stage: str,
+        ) -> tuple[bool, Exception | None]:
+            nonlocal budget_exceeded
+            attempts = 3 if pull_artifacts_flag else 1
+            p_check, p_timeout, p_poll = _make_transfer_budget_guard(
+                stage=stage,
+                recovery_mode=recovery_mode,
+                pull_artifacts_mode=pull_artifacts_flag,
             )
-            try:
-                _call_runner_transfer(
-                    runner.pull_run_dir,
-                    remote_run_dir,
-                    local_run_dir,
-                    sess,
-                    pull_artifacts=effective_pull_artifacts,
-                    timeout=attempt_timeout,
-                    budget_check=pull_check,
-                    poll_interval=pull_poll,
-                )
-                pull_ok = True
-                break
-            except ColabBudgetExceededError as bud_exc:
-                last_pull_exc = bud_exc
-                pull_budget_aborted = True
-                budget_exceeded = True
-                record["cu_budget_exceeded"] = True
-                record["cu_budget_exceeded_stage"] = "pull_run_dir"
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_pull_exc = exc
-                if attempt + 1 < max_pull_attempts:
-                    if pull_deadline is not None and time.monotonic() >= pull_deadline:
-                        pull_budget_aborted = True
-                        budget_exceeded = True
-                        record["cu_budget_exceeded"] = True
-                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
-                        break
-                    if (
-                        cu_budget is not None
-                        and not pull_recovery_mode
-                        and _check_pipeline_cu_budget(stage="pull_run_dir")
-                    ):
-                        pull_budget_aborted = True
-                        budget_exceeded = True
-                        record["cu_budget_exceeded"] = True
-                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
-                        break
-                    if pull_recovery_mode and pull_check is not None and pull_check():
-                        pull_budget_aborted = True
-                        budget_exceeded = True
-                        record["cu_budget_exceeded"] = True
-                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
-                        break
-                    print(
-                        f"[ablator-colab] Pull attempt {attempt + 1}/{max_pull_attempts} failed ({exc}); "
-                        "refreshing Colab proxy token and retrying...",
-                        file=sys.stderr,
+            p_deadline = (time.monotonic() + float(p_timeout)) if p_timeout is not None else None
+            last_exc: Exception | None = None
+            for attempt in range(attempts):
+                attempt_timeout = max(0.0, p_deadline - time.monotonic()) if p_deadline is not None else None
+                try:
+                    _call_runner_transfer(
+                        runner.pull_run_dir,
+                        remote_run_dir,
+                        local_run_dir,
+                        sess,
+                        pull_artifacts=pull_artifacts_flag,
+                        timeout=attempt_timeout,
+                        budget_check=p_check,
+                        poll_interval=p_poll,
                     )
-                    try:
-                        runner.sessions()
-                    except Exception as refresh_exc:  # noqa: BLE001
-                        print(f"[ablator-colab] Note: session refresh before pull retry failed: {refresh_exc}", file=sys.stderr)
-                    if poll_seconds > 0:
-                        sleep_s = min(3.0, poll_seconds)
-                        if pull_deadline is not None:
-                            sleep_s = min(sleep_s, max(0.0, pull_deadline - time.monotonic()))
-                        if sleep_s > 0:
-                            time.sleep(sleep_s)
+                    return True, None
+                except ColabBudgetExceededError as bud_exc:
+                    last_exc = bud_exc
+                    budget_exceeded = True
+                    record["cu_budget_exceeded"] = True
+                    record["cu_budget_exceeded_stage"] = stage
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt + 1 < attempts:
+                        if p_deadline is not None and time.monotonic() >= p_deadline:
+                            budget_exceeded = True
+                            record["cu_budget_exceeded"] = True
+                            record["cu_budget_exceeded_stage"] = stage
+                            break
+                        if cu_budget is not None and not recovery_mode and _check_pipeline_cu_budget(stage=stage):
+                            budget_exceeded = True
+                            record["cu_budget_exceeded"] = True
+                            record["cu_budget_exceeded_stage"] = stage
+                            break
+                        if recovery_mode and p_check is not None and p_check():
+                            budget_exceeded = True
+                            record["cu_budget_exceeded"] = True
+                            record["cu_budget_exceeded_stage"] = stage
+                            break
+                        print(
+                            f"[ablator-colab] Pull attempt {attempt + 1}/{attempts} failed ({exc}); "
+                            "refreshing Colab proxy token and retrying...",
+                            file=sys.stderr,
+                        )
+                        try:
+                            runner.sessions()
+                        except Exception as refresh_exc:  # noqa: BLE001
+                            print(
+                                f"[ablator-colab] Note: session refresh before pull retry failed: {refresh_exc}",
+                                file=sys.stderr,
+                            )
+                        if poll_seconds > 0:
+                            sleep_s = min(3.0, poll_seconds)
+                            if p_deadline is not None:
+                                sleep_s = min(sleep_s, max(0.0, p_deadline - time.monotonic()))
+                            if sleep_s > 0:
+                                time.sleep(sleep_s)
+            return False, last_exc
+
+        pull_recovery_mode = bool(budget_exceeded)
+        max_pull_attempts = 3 if effective_pull_artifacts else 1
+        pull_ok, last_pull_exc = _run_pull_attempts(
+            pull_artifacts_flag=effective_pull_artifacts,
+            recovery_mode=pull_recovery_mode,
+            stage="pull_run_dir",
+        )
         if pull_ok and cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pull_run_dir"):
             budget_exceeded = True
             record["cu_budget_exceeded"] = True
             record["cu_budget_exceeded_stage"] = "pull_run_dir"
+
+        # If --cu-budget was crossed during/after an initial under-budget pull while unpublished exported
+        # weights still need to be pulled (either because --keep-session skipped weights on the initial pull
+        # or because the tight remaining normal budget cut the weight pull short), transition ONCE to a
+        # bounded weight recovery pull before stopping the VM so completed GPU compute is not lost.
+        if (
+            not pull_recovery_mode
+            and budget_exceeded
+            and has_unpublished_weights
+            and not discard_artifacts
+            and (not pull_ok or not effective_pull_artifacts)
+        ):
+            upgraded_from_lightweight = not effective_pull_artifacts
+            effective_pull_artifacts = True
+            max_pull_attempts = 3
+            record["pull_artifacts"] = True
+            if upgraded_from_lightweight:
+                record["pull_upgraded_after_budget_override"] = True
+            record["bounded_weight_recovery_attempted"] = True
+            print(
+                f"[ablator-colab] WARNING: --cu-budget was reached during pull while unpublished exported weights "
+                f"remain on {sess!r}; attempting a bounded recovery pull of exported weights before stopping the VM.",
+                file=sys.stderr,
+            )
+            pull_ok, last_pull_exc = _run_pull_attempts(
+                pull_artifacts_flag=True,
+                recovery_mode=True,
+                stage="pull_run_dir_recovery",
+            )
+
         if not pull_ok and last_pull_exc is not None:
             record["pull_error"] = str(last_pull_exc)
             print(f"[ablator-colab] WARNING: failed to pull remote run_dir: {last_pull_exc}", file=sys.stderr)
@@ -3795,7 +3831,7 @@ def run_colab_pipeline(
             if job_rc == 0:
                 job_rc = 124 if budget_exceeded else 1
         record["cu_budget_exceeded"] = budget_exceeded
-        return 124 if (pull_budget_aborted or (budget_exceeded and job_rc == 0)) else job_rc
+        return 124 if (budget_exceeded and job_rc == 0) else job_rc
     except KeyboardInterrupt:
         record["interrupted"] = True
         if received_signal is not None:
