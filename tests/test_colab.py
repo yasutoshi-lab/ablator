@@ -1129,3 +1129,144 @@ def test_phase_range_validation_parity_dry_run_and_runner_timeouts(tmp_path, cap
     assert ("stop_session", "sess-inf") in fake_inf.calls
     rec_inf = json.loads((tmp_path / "runs/test/inflight-to/colab_session.json").read_text(encoding="utf-8"))
     assert rec_inf["orphan_inflight_stop_attempted"] is True
+
+
+def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_orphan_warning(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HF_TOKEN", "hf_round4_secret")
+    good_sess = colab.ColabSessionInfo(
+        name="sess-r4", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    # 1. Reap failure MUST abort HF_TOKEN upload (fail-closed) AND recover Phase A weights via pull_artifacts=True!
+    class _ReapFailRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_REAP_SURVIVORS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_reap = _ReapFailRunner(session_info=good_sess, hw=good_hw)
+    rc_reap = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/reap-fail",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_reap,
+    )
+    assert rc_reap == 1
+    assert r_reap.written_env is None, "HF_TOKEN MUST NOT be uploaded when descendant cleanup fails"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_reap.calls)
+
+    # 2. Exception during Phase B token upload/launch still routes into pull recovery instead of destroying weights!
+    class _PhaseBExceptionRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
+                raise RuntimeError("transient ssh error uploading token")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_pb = _PhaseBExceptionRunner(session_info=good_sess, hw=good_hw)
+    rc_pb = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-exc",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb,
+    )
+    assert rc_pb == 1
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb.calls)
+    rec_pb = json.loads((tmp_path / "runs/test/pb-exc/colab_session.json").read_text(encoding="utf-8"))
+    assert "transient ssh error" in rec_pb["phase_b_error"]
+
+    # 3. CU budget exceeded right after Phase A finishes -> skips HF_TOKEN upload/publish, STILL upgrades pull to
+    # recover Phase A's exported weights, and stops the VM to honor --cu-budget!
+    class _BudgetHitAfterPhaseARunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.usage_calls = 0
+
+        def usage(self):
+            self.usage_calls += 1
+            # 1st (pre-run): 1000 CU; 2nd (post-alloc): 999 CU; 3rd (pre-Phase-B): 940 CU (spent=60 >= budget=50).
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls == 2 else 940.0)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_bud = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw)
+    rc_bud = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/bud-after-a",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_bud,
+    )
+    assert rc_bud == 124
+    assert r_bud.written_env is None
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_bud.calls)
+    assert ("stop_session", "sess-r4") in r_bud.calls
+
+    # 4. monitor_remote_job enforces CU budget BEFORE accepting a completed rc when initial_last_usage_check=-inf.
+    class _InstantCompleteOverBudgetRunner:
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:0\n", stderr=b"")
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    rc_inst, exc_inst = colab.monitor_remote_job(
+        _InstantCompleteOverBudgetRunner(),
+        "sess-inst",
+        local_log_path=tmp_path / "inst.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=300.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_inst, exc_inst) == (124, True)
+
+    # 5. Unconfirmed stop on timed-out indeterminate allocation emits explicit user warning.
+    class _UnconfirmedInflightRunner(_FakeRunner):
+        def new_session(self, profile, session_name):
+            raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+        def sessions(self):
+            return []
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            return False
+
+    capsys.readouterr()
+    rc_unc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/unc-inf",
+        session_name="sess-unc",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=_UnconfirmedInflightRunner(),
+    )
+    assert rc_unc == 1
+    assert "idempotent stop was not confirmed" in capsys.readouterr().err
+
+    # 6. _extract_flag_value ignores values of preceding value-taking run.sh flags like --eval-args.
+    assert colab._classify_custom_phase_range(["--eval-args", "--from=x"]) == (
+        False,
+        True,
+        True,
+        ["--eval-args", "--from=x"],
+    )

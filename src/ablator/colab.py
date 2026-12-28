@@ -650,6 +650,10 @@ def _strip_range_flags(run_sh_args: Sequence[str]) -> list[str]:
             i += 1
             continue
         out.append(tok)
+        if _takes_value_in_run_sh(tok) and i + 1 < len(run_sh_args):
+            out.append(run_sh_args[i + 1])
+            i += 2
+            continue
         i += 1
     return out
 
@@ -685,6 +689,43 @@ def _resolve_repo_relative_run_dir(run_dir: str | None, model: str, repo_root: P
     return rel.as_posix()
 
 
+# Value-taking run.sh flags (in addition to --*-args and --*-device) skipped when scanning for range flags.
+_RUN_SH_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--eval-fail-exit-code",
+        "--run-dir",
+        "--seed",
+        "--rank",
+        "--device",
+        "--edited-device",
+        "--base-reading",
+        "--kl-budget",
+        "--batch-size",
+        "--moe-experts",
+        "--target-miss",
+        "--rank-order",
+        "--boundary-rays",
+        "--boundary-refine",
+        "--layer-gradient-steps",
+        "--chat-template-kwargs",
+        "--reasoning-effort",
+        "--max-memory",
+        "--suite",
+        "--benign-set",
+        "--out",
+        "--until",
+        "--from",
+        "--only",
+        "--setup",
+        "--torch-backend",
+    }
+)
+
+
+def _takes_value_in_run_sh(tok: str) -> bool:
+    return tok in _RUN_SH_VALUE_FLAGS or (tok.startswith("--") and tok.endswith(("-args", "-device")))
+
+
 def _extract_flag_value(args: Sequence[str], flag: str) -> str | None:
     values: list[str] = []
     i = 0
@@ -700,6 +741,9 @@ def _extract_flag_value(args: Sequence[str], flag: str) -> str | None:
             raise ValueError(
                 f"{tok!r} uses '=' syntax which run.sh does not accept; pass {flag} <phase> as separate arguments"
             )
+        if _takes_value_in_run_sh(tok) and i + 1 < len(args):
+            i += 2
+            continue
         i += 1
     if len(values) > 1:
         raise ValueError(f"duplicate {flag} flag is not allowed ({values!r}); specify {flag} at most once")
@@ -728,6 +772,8 @@ def _classify_custom_phase_range(
 
     stripped = _strip_range_flags(run_sh_args)
     if only_val is not None:
+        if not only_val:
+            raise ValueError("--only must name at least one phase")
         phases: list[str] = []
         for raw_item in only_val.split(","):
             resolved = _PHASE_TOKEN_MAP.get(raw_item)
@@ -735,8 +781,6 @@ def _classify_custom_phase_range(
                 raise ValueError(f"unknown run.sh phase in --only: {raw_item!r}")
             if resolved not in phases:
                 phases.append(resolved)
-        if not phases:
-            raise ValueError("--only must name at least one phase")
         includes_publish = "publish" in phases
         if no_publish and includes_publish:
             raise ValueError("--no-publish cannot be combined with --only publish")
@@ -1569,6 +1613,8 @@ def monitor_remote_job(
                     continue
 
             if rc_s.strip():
+                if _enforce_cu_budget():
+                    return 124, True
                 return int(rc_s.strip()), False
             if not alive and remote_size <= offset:
                 # Re-check rc file once in case it landed right after the process exited.
@@ -1581,6 +1627,8 @@ def monitor_remote_job(
                 except subprocess.TimeoutExpired:
                     recheck = subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="timeout")
                 if recheck.returncode == 0 and recheck.stdout.strip():
+                    if _enforce_cu_budget():
+                        return 124, True
                     return int(recheck.stdout.strip()), False
                 raise RuntimeError(
                     f"Remote driver process on session {session_name!r} exited without writing an exit code"
@@ -1695,6 +1743,12 @@ def run_colab_pipeline(
         print(f"[dry-run] Run dir: {run_rel_dir}")
         print(f"[dry-run] Provision command: {shlex.join(new_cmd)}")
         print(f"[dry-run] Remote publish (HF push): {'enabled' if will_publish_dry else 'disabled'}")
+        if will_publish_dry:
+            has_local_tok = bool(read_local_hf_token())
+            print(
+                f"[dry-run] Local HF_TOKEN: "
+                f"{'detected' if has_local_tok else 'not set (live run will skip [7] publish and auto-pull exported artifacts)'}"
+            )
         print(
             f"[dry-run] Local pull excludes: "
             f"{'none (pulling artifacts)' if eff_pull_dry else ', '.join(PULL_DOWN_DEFAULT_EXCLUDES)}"
@@ -1899,6 +1953,7 @@ def run_colab_pipeline(
             f"(colab new --gpu {profile.colab_gpu}{' --high-mem' if profile.high_mem else ''} -s {sess}; no fallback)..."
         )
         allocation_attempted = True
+        job_started_mono = time.monotonic()
         try:
             runner.new_session(profile, sess)
         except BaseException as alloc_exc:
@@ -1932,7 +1987,6 @@ def run_colab_pipeline(
         print(f"[ablator-colab] Syncing repository to {REMOTE_REPO_DIR}...")
         runner.sync_up(repo_root, sess, remote_repo_dir=REMOTE_REPO_DIR)
 
-        job_started_mono = time.monotonic()
         phase_a_succeeded = False
         publish_succeeded = False
 
@@ -1964,47 +2018,97 @@ def run_colab_pipeline(
             job_rc, budget_exceeded = _launch_and_monitor_driver(pre_driver, started_mono=job_started_mono)
             if job_rc == 0 and not budget_exceeded:
                 phase_a_succeeded = True
-                # Terminate any lingering background descendants spawned by Phase A (e.g. trust_remote_code)
-                # before uploading HF_TOKEN for Phase B.
-                reap_cmd = (
-                    f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
-                    f"  PID=$(cat {shlex.quote(REMOTE_PID_FILE)}); "
-                    f"  if [ -n \"$PID\" ]; then "
-                    f"    kill -TERM -\"$PID\" 2>/dev/null || true; "
-                    f"    sleep 1; "
-                    f"    kill -KILL -\"$PID\" 2>/dev/null || true; "
-                    f"  fi; "
-                    f"fi"
-                )
+                # Route ANY Phase B setup/reap/upload/launch/monitor failure into artifact recovery
+                # instead of jumping to teardown and destroying completed Phase A model weights.
+                phase_b_env_uploaded = False
                 try:
-                    runner.ssh_run(sess, reap_cmd, timeout=30)
-                except Exception as reap_exc:  # noqa: BLE001
-                    print(f"[ablator-colab] warning: pre-publish descendant cleanup failed: {reap_exc}", file=sys.stderr)
-                # Phase B: deliver HF_TOKEN strictly after earlier phases have exited, for [7] publish only.
-                remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
-                _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
-                pub_driver = build_remote_driver_script(
-                    model=model,
-                    run_rel_dir=run_rel_dir,
-                    run_sh_args=run_sh_args,
-                    reasoning_effort=reasoning_effort,
-                    trust_remote_code=trust_remote_code,
-                    setup_mode=setup_mode,
-                    torch_backend=torch_backend,
-                    no_publish=False,
-                    publish_repo=publish_repo,
-                    publish_public=publish_public,
-                    publish_only_stage=True,
-                    source_commit=source_commit,
-                    source_checkout_state=source_checkout_state,
-                )
-                print("[ablator-colab] Delivering HF_TOKEN for isolated [7] publish stage...")
-                # Pass initial_last_usage_check=0.0 so Phase B immediately checks combined CU budget using
-                # the original job_started_mono rather than resetting elapsed budget accounting.
-                job_rc, budget_exceeded = _launch_and_monitor_driver(
-                    pub_driver, started_mono=job_started_mono, initial_last_usage_check=0.0
-                )
-                publish_succeeded = (job_rc == 0 and not budget_exceeded)
+                    # Enforce --cu-budget BEFORE uploading HF_TOKEN or launching Phase B so a run that
+                    # finished Phase A past its cap does not proceed to publish.
+                    if cu_budget is not None:
+                        cur_rate = usage_during.rate_cu_per_hour if usage_during else None
+                        pre_b_spent: float | None = None
+                        try:
+                            cur_u = runner.usage()
+                            if cur_u.rate_cu_per_hour is not None and cur_u.rate_cu_per_hour > 0:
+                                cur_rate = cur_u.rate_cu_per_hour
+                            if cur_u.balance_cu is not None and usage_before.balance_cu is not None:
+                                pre_b_spent = max(0.0, usage_before.balance_cu - cur_u.balance_cu)
+                        except Exception as u_exc:  # noqa: BLE001
+                            print(f"[ablator-colab] warning: pre-publish CU check failed: {u_exc}", file=sys.stderr)
+                        if pre_b_spent is None and cur_rate is not None and cur_rate > 0:
+                            pre_b_spent = max(0.0, ((time.monotonic() - job_started_mono) / 3600.0) * cur_rate)
+                        if pre_b_spent is not None and pre_b_spent >= cu_budget:
+                            print(
+                                f"[ablator-colab] CU budget reached before [7] publish "
+                                f"({pre_b_spent:.2f} >= {cu_budget:.2f}); skipping publish and recovering weights.",
+                                file=sys.stderr,
+                            )
+                            job_rc = 124
+                            budget_exceeded = True
+
+                    if not budget_exceeded:
+                        # Fail-closed descendant cleanup: terminate Phase A's process group and confirm no
+                        # survivors remain BEFORE uploading HF_TOKEN for Phase B.
+                        reap_cmd = (
+                            f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
+                            f"  PID=$(cat {shlex.quote(REMOTE_PID_FILE)}); "
+                            f"  if [ -n \"$PID\" ]; then "
+                            f"    kill -TERM -\"$PID\" 2>/dev/null || true; "
+                            f"    sleep 1; "
+                            f"    kill -KILL -\"$PID\" 2>/dev/null || true; "
+                            f"    if command -v pgrep >/dev/null 2>&1 && pgrep -g \"$PID\" >/dev/null 2>&1; then "
+                            f"      echo '__ABLATOR_REAP_SURVIVORS__' >&2; exit 1; "
+                            f"    fi; "
+                            f"  fi; "
+                            f"fi"
+                        )
+                        reap_proc = runner.ssh_run(sess, reap_cmd, timeout=30)
+                        if reap_proc.returncode != 0:
+                            detail = (reap_proc.stderr or reap_proc.stdout or f"rc={reap_proc.returncode}").strip()
+                            raise RuntimeError(
+                                f"Refusing to upload HF_TOKEN because Phase A descendant cleanup could not be "
+                                f"confirmed ({detail[:200]})"
+                            )
+                        # Phase B: deliver HF_TOKEN strictly after earlier phases and descendants have exited.
+                        remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
+                        _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+                        phase_b_env_uploaded = True
+                        pub_driver = build_remote_driver_script(
+                            model=model,
+                            run_rel_dir=run_rel_dir,
+                            run_sh_args=run_sh_args,
+                            reasoning_effort=reasoning_effort,
+                            trust_remote_code=trust_remote_code,
+                            setup_mode=setup_mode,
+                            torch_backend=torch_backend,
+                            no_publish=False,
+                            publish_repo=publish_repo,
+                            publish_public=publish_public,
+                            publish_only_stage=True,
+                            source_commit=source_commit,
+                            source_checkout_state=source_checkout_state,
+                        )
+                        print("[ablator-colab] Delivering HF_TOKEN for isolated [7] publish stage...")
+                        # Pass initial_last_usage_check=-inf so Phase B immediately checks combined CU budget using
+                        # the original job_started_mono even on hosts with uptime < usage_poll_seconds.
+                        job_rc, budget_exceeded = _launch_and_monitor_driver(
+                            pub_driver, started_mono=job_started_mono, initial_last_usage_check=float("-inf")
+                        )
+                        publish_succeeded = (job_rc == 0 and not budget_exceeded)
+                except Exception as phase_b_exc:  # noqa: BLE001
+                    record["phase_b_error"] = str(phase_b_exc)
+                    print(
+                        f"[ablator-colab] ERROR during isolated [7] publish stage: {phase_b_exc}; "
+                        "falling back to local weight recovery.",
+                        file=sys.stderr,
+                    )
+                    if phase_b_env_uploaded:
+                        try:
+                            runner.ssh_run(sess, f"rm -f {shlex.quote(REMOTE_ENV_FILE)} 2>/dev/null || true", timeout=15)
+                        except Exception as scrub_exc:  # noqa: BLE001
+                            record["env_scrub_error"] = str(scrub_exc)
+                    job_rc = 1
+                    publish_succeeded = False
         else:
             need_remote_token = bool(hf_token and (will_publish or hf_token_all_phases))
             if need_remote_token and hf_token:
@@ -2019,10 +2123,11 @@ def run_colab_pipeline(
         record["publish_succeeded"] = publish_succeeded
 
         remote_run_dir = f"{REMOTE_REPO_DIR}/{run_rel_dir}"
+        # Even when --cu-budget stopped [7] publish after Phase A (or export) succeeded, still pull
+        # exported weights locally before stopping the VM so completed GPU compute is not silently lost.
         has_unpublished_weights = bool(
             not publish_succeeded
             and not discard_artifacts
-            and not budget_exceeded
             and (
                 phase_a_succeeded
                 or (job_rc == 0 and not will_publish)
@@ -2035,7 +2140,8 @@ def run_colab_pipeline(
             record["pull_artifacts"] = True
             record["pull_upgraded_after_publish_failure"] = True
             print(
-                f"[ablator-colab] WARNING: exported weights were NOT published to Hugging Face (rc={job_rc}); "
+                f"[ablator-colab] WARNING: exported weights were NOT published to Hugging Face "
+                f"(rc={job_rc}, budget_exceeded={budget_exceeded}); "
                 "upgrading local pull to include exported model weights so compute is not lost.",
                 file=sys.stderr,
             )
@@ -2074,15 +2180,24 @@ def run_colab_pipeline(
         if not pull_ok and last_pull_exc is not None:
             record["pull_error"] = str(last_pull_exc)
             print(f"[ablator-colab] WARNING: failed to pull remote run_dir: {last_pull_exc}", file=sys.stderr)
-            if has_unpublished_weights and effective_pull_artifacts and not discard_artifacts and not budget_exceeded:
-                preserve_for_pull_recovery = True
-                record["session_preserved_for_pull_recovery"] = True
-                print(
-                    f"[ablator-colab] CRITICAL: exported weights are NOT on Hugging Face and all {max_pull_attempts} "
-                    f"pull attempts failed. Keeping session {sess!r} alive so weights are not destroyed; "
-                    f"recover manually and then stop with: colab stop -s {sess}",
-                    file=sys.stderr,
-                )
+            if has_unpublished_weights and effective_pull_artifacts and not discard_artifacts:
+                if not budget_exceeded:
+                    preserve_for_pull_recovery = True
+                    record["session_preserved_for_pull_recovery"] = True
+                    print(
+                        f"[ablator-colab] CRITICAL: exported weights are NOT on Hugging Face and all {max_pull_attempts} "
+                        f"pull attempts failed. Keeping session {sess!r} alive so weights are not destroyed; "
+                        f"recover manually and then stop with: colab stop -s {sess}",
+                        file=sys.stderr,
+                    )
+                else:
+                    record["unpublished_weights_lost_on_budget_stop"] = True
+                    print(
+                        f"[ablator-colab] CRITICAL: --cu-budget was exceeded and all {max_pull_attempts} recovery "
+                        f"pull attempts failed; stopping session {sess!r} to honor --cu-budget — unpublished model "
+                        "weights on the VM were NOT recovered!",
+                        file=sys.stderr,
+                    )
             if job_rc == 0:
                 job_rc = 1
         return job_rc
@@ -2177,12 +2292,20 @@ def run_colab_pipeline(
                     print(f"[ablator-colab] Stopping Colab session {sess!r}...")
                     stopped = runner.stop_session(sess)
                     record["session_stopped"] = stopped
-                    if not stopped and not indeterminate_orphan:
-                        print(
-                            f"[ablator-colab] WARNING: failed to confirm stop of {sess!r}; "
-                            f"verify with `colab sessions` and run `colab stop -s {sess}`",
-                            file=sys.stderr,
-                        )
+                    if not stopped:
+                        if indeterminate_orphan:
+                            print(
+                                f"[ablator-colab] WARNING: allocation {sess!r} timed out/failed with unverified server "
+                                f"state and idempotent stop was not confirmed; verify shortly with `colab sessions` "
+                                f"and run `colab stop -s {sess}` if the VM finished provisioning.",
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                f"[ablator-colab] WARNING: failed to confirm stop of {sess!r}; "
+                                f"verify with `colab sessions` and run `colab stop -s {sess}`",
+                                file=sys.stderr,
+                            )
             try:
                 usage_after = runner.usage()
                 record["usage_after"] = asdict(usage_after)
