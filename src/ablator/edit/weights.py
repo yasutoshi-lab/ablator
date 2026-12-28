@@ -3201,6 +3201,14 @@ def apply_edit(
         by_layer_mhc: dict[int, dict[str, Any]] = {}
         unprotected_active: list[int] = []
         layers_without_gw: list[int] = []
+        missing_gw_active: list[int] = []
+        require_gw = bool(
+            mhc_ballast_constraints.get(
+                "require_gate_write",
+                mhc_ballast_constraints.get("target", "writer") != "block_input",
+            )
+        )
+        final_layers = {int(l) for l in (mhc_ballast_constraints.get("final_layers") or ())}
         for lyr in active_layers:
             l_const = consts_map.get(lyr, consts_map.get(str(lyr), global_consts))
             l_gw = _normalize_matrix_sequence(gw_map.get(lyr, gw_map.get(str(lyr), global_gw)))
@@ -3212,6 +3220,9 @@ def apply_edit(
                 continue
             if not l_gw and l_basis is None:
                 layers_without_gw.append(lyr)
+                if require_gw and lyr not in final_layers:
+                    missing_gw_active.append(lyr)
+                    continue
             base_rows = rows if rows_by_layer is None else rows[int(rows_by_layer[lyr]): int(rows_by_layer[lyr]) + 1]
             proj_rows, rep = project_direction_to_protected_nullspace(
                 base_rows,
@@ -3229,6 +3240,13 @@ def apply_edit(
                 f"mhc_ballast_constraints missing protection data (constants / gate_write / protected_basis) for "
                 f"active layer(s) {unprotected_active}; exclude those layers, supply full diagnostics, or pass "
                 "allow_unprotected_layers=True (issue #1405)"
+            )
+        if missing_gw_active and not allow_unprotected:
+            raise ValueError(
+                f"mhc_ballast_constraints missing downstream gate/write matrices for non-final active layer(s) "
+                f"{missing_gw_active}; supply downstream (W_d, W_w) diagnostics, mark true terminal layers via "
+                "final_layers, or opt out explicitly with require_gate_write=False / allow_unprotected_layers=True "
+                "(issue #1405)"
             )
 
         mhc_ballast_stats = {

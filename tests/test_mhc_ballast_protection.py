@@ -400,6 +400,32 @@ def test_live_mhc_centered_stream_hook_preserves_constant_norm_and_downstream_ga
     assert float((unguarded.mean(dim=0).norm(dim=-1) - true_m.norm(dim=-1)).abs().max().item()) > 1.0
     _out, meta = project_streams_centered_protected(streams, r_t, stream_constants=true_m, mode="centered")
     assert meta["max_constant_norm_delta"] < 1e-6
+    assert meta["center_source"] == "calibration"
+
+    # Shifted OOD live input: center_source='live' preserves exact live batch mean even when != true_m (Codex P2).
+    shifted_streams = streams + 3.0 * r_t.view(1, 1, H)
+    _out_live, meta_live = project_streams_centered_protected(
+        shifted_streams, r_t, stream_constants=true_m, mode="centered", center_source="live"
+    )
+    assert meta_live["center_source"] == "live"
+    assert meta_live["max_constant_norm_delta"] < 1e-6
+    assert meta_live["max_constant_vector_delta"] < 1e-6
+
+    # Live hook center_source='live' preserves OOD prompt batch stream mean identically.
+    ood_prompts = PromptSet("ood", ["xylophone zebra quantum mechanics", "orthogonal subspace projection test"])
+    ood_base = collect_mhc_ballast_diagnostics(model, tok, ood_prompts, batch_size=2)
+    with mhc_centered_stream_hook(
+        model,
+        r_bad,
+        alphas={1: 1.0},
+        diagnostics=base_diag,
+        mode="centered",
+        center_source="live",
+    ):
+        ood_after = collect_mhc_ballast_diagnostics(model, tok, ood_prompts, batch_size=2)
+    m_ood_before = ood_base["input_constants_by_layer"][2].double()
+    m_ood_after = ood_after["input_constants_by_layer"][2].double()
+    assert float((m_ood_after - m_ood_before).norm(dim=-1).max().item()) < 1e-5
 
 
 def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_collapse():
@@ -434,6 +460,30 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
             mlp_modules=modules["mlp"],
             mhc_ballast_constraints={"constants_by_layer": {}},
         )
+
+    # Active layer with constants-only (missing downstream gate/write) on non-final layer raises ValueError (Codex P1).
+    with pytest.raises(ValueError, match="missing downstream gate/write matrices"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints={"constants_by_layer": {1: torch.randn(4, 64)}},
+        )
+    # Explicit terminal layer OR require_gate_write=False permits constants-only protection.
+    stats_final = apply_edit(
+        model,
+        r,
+        attn_alphas={3: 1.0},
+        mlp_alphas={},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        mhc_ballast_constraints={"constants_by_layer": {3: torch.randn(4, 64)}, "final_layers": [3]},
+        undo=WeightUndo(model=model),
+    )
+    assert stats_final["mhc_ballast_protection"]["active"] is True
 
     # Combining mHC ballast constraints with non-exact post_norm_mode on post-norm gammas raises (M8).
     gammas = {"attn": {1: torch.linspace(0.5, 2.0, 64)}, "mlp": {}}
@@ -486,11 +536,13 @@ def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matchin
     stamp, unverified missing-file state, and Qwen3-8B non-false-positive."""
     # Single-stream dense Qwen3-8B must NOT be flagged as multi-stream!
     assert strata_cvec.is_multi_stream_cvec_arch("Qwen3-8B") is False
+    assert strata_cvec.is_multi_stream_cvec_arch("Qwen/Qwen3-8B") is False
     assert strata_cvec.is_multi_stream_cvec_arch("Qwen3-8B-Instruct") is False
     assert strata_cvec.is_multi_stream_cvec_arch("qwen35moe") is False
     assert strata_cvec.is_multi_stream_cvec_arch("qwen4_moe") is True
     assert strata_cvec.is_multi_stream_cvec_arch("qwen3.8_flash_next") is True
-    assert strata_cvec.is_multi_stream_cvec_arch("Qwen3.8-27B-BF16") is True
+    assert strata_cvec.is_multi_stream_cvec_arch("Qwen/Qwen3.8-27B-BF16") is True
+    assert strata_cvec.is_multi_stream_cvec_arch("qwen38moe") is True
 
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
@@ -540,6 +592,52 @@ def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matchin
         )
     assert rep_partial["safe"] is False
     assert rep_partial["verified"] is False
+
+    # Partial / sparse diagnose_stream_constants subsets MUST NOT be misclassified as final layers (Claude Major).
+    torch.manual_seed(41)
+    sparse_diag = diagnose_stream_constants(
+        {0: torch.randn(4, 4, 8), 2: torch.randn(4, 4, 8)},
+        gate_write_matrices_by_layer={0: [torch.randn(2, 32)], 2: [torch.randn(2, 32)]},
+    )
+    assert sparse_diag["manifest_summary"]["by_layer"]["0"]["is_final_layer"] is False
+    assert sparse_diag["manifest_summary"]["by_layer"]["2"]["is_final_layer"] is False
+    r8, _ = project_direction_to_protected_nullspace(
+        torch.randn(8), constants=sparse_diag["output_constants_by_layer"][2]
+    )
+    with pytest.warns(RuntimeWarning, match="missing downstream gate/write diagnostics"):
+        rep_sparse = strata_cvec.check_cvec_ballast_safety(
+            {2: r8.tolist()},
+            arch="qwen4_moe",
+            ballast_diagnostics=sparse_diag,
+        )
+    assert rep_sparse["verified"] is False
+    assert rep_sparse["safe"] is False
+    with pytest.warns(RuntimeWarning, match="missing downstream gate/write diagnostics"):
+        with pytest.raises(ValueError, match="refusing to stamp controlvector.ballast_protected=True"):
+            strata_cvec.write_control_vector_gguf(
+                tmp_path / "sparse_dishonest.gguf",
+                {2: r8.tolist()},
+                model_hint="qwen4_moe",
+                ballast_diagnostics=sparse_diag,
+                ballast_protected=True,
+            )
+    # Explicitly supplying num_layers=3 marks layer 2 as the genuine final layer.
+    final_diag = diagnose_stream_constants(
+        {0: torch.randn(4, 4, 8), 1: torch.randn(4, 4, 8), 2: torch.randn(4, 4, 8)},
+        gate_write_matrices_by_layer={0: [torch.randn(2, 32)], 1: [torch.randn(2, 32)], 2: [torch.randn(2, 32)]},
+        num_layers=3,
+    )
+    assert final_diag["manifest_summary"]["by_layer"]["2"]["is_final_layer"] is True
+    r8_final, _ = project_direction_to_protected_nullspace(
+        torch.randn(8), constants=final_diag["output_constants_by_layer"][2]
+    )
+    rep_final = strata_cvec.check_cvec_ballast_safety(
+        {2: r8_final.tolist()},
+        arch="qwen4_moe",
+        ballast_diagnostics=final_diag,
+    )
+    assert rep_final["verified"] is True
+    assert rep_final["safe"] is True
 
     # Missing/remote cvec file with diagnostics reports safe=None (unverified), NOT True (M5).
     with pytest.warns(RuntimeWarning, match="unverified"):

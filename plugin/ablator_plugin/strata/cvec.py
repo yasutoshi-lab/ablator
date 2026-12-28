@@ -47,7 +47,7 @@ SUPPORTED_CVEC_ARCH_TOKENS = ("qwen", "coder", "flash_next", "flashnext")
 # (arXiv:2612.18878, issue #1405). Boundary-aware pattern matches `qwen3.8` / `qwen3_8_*` / `qwen4*` /
 # `mhc` / `hyper_connection` / `gated_residual` while NOT matching single-stream dense `Qwen3-8B` (`qwen3_8b`).
 _MULTI_STREAM_ARCH_RE = re.compile(
-    r"(?:^|_)(?:mhc|hyper_connection(?:s)?|gated_residual|qwen4(?:[a-z0-9_]*)|qwen3_8(?:$|_)|qwen38(?:$|_))"
+    r"(?:^|_)(?:mhc|hyper_connection(?:s)?|gated_residual|qwen4(?:[a-z0-9_]*)|qwen3_8(?:$|_)|qwen38(?:$|_|moe))"
 )
 VALID_CVEC_MODES = ("project", "add")
 
@@ -58,7 +58,7 @@ def is_multi_stream_cvec_arch(arch: str, *, num_streams: int | None = None) -> b
     """
     if num_streams is not None and not isinstance(num_streams, bool) and int(num_streams) > 1:
         return True
-    normalized = str(arch or "").strip().lower().replace("-", "_").replace(".", "_")
+    normalized = str(arch or "").strip().lower().replace("/", "_").replace("-", "_").replace(".", "_")
     if not normalized:
         return False
     return bool(_MULTI_STREAM_ARCH_RE.search(normalized))
@@ -198,13 +198,13 @@ def check_cvec_ballast_safety(
                             if dot > max_gw_cos:
                                 max_gw_cos = dot
 
-            # Distinguish a genuinely final layer (downstream_gate_write_layer is explicitly None in manifest_summary)
-            # from missing or incompatible gate/write diagnostics (PR #1425 Codex P1b).
+            # Exempt missing downstream gate/write ONLY when diagnostics explicitly established this layer as
+            # the model's final decoder block (`is_final_layer is True`), never for sparse/truncated subsets
+            # (PR #1425 Codex P1b + Claude Major).
             layer_summary = summary_by_layer.get(str(hf_layer)) or summary_by_layer.get(hf_layer)
             no_downstream_expected = (
                 isinstance(layer_summary, Mapping)
-                and "downstream_gate_write_layer" in layer_summary
-                and layer_summary["downstream_gate_write_layer"] is None
+                and layer_summary.get("is_final_layer") is True
             )
             gw_covered = has_gw or no_downstream_expected
             covered = has_consts and gw_covered

@@ -75,7 +75,10 @@ WRITE_WEIGHT_NAMES = (
 _SUBLAYER_CONTAINER_PREFIXES = ("self_attn", "attn", "attention", "mlp", "feed_forward", "ffn", "experts", "moe")
 # Markers identifying an intra-block second HC wrapper (e.g. Qwen4Exp `mlp_hyper_connection`) that reads
 # the same block's attention output (o_proj/out_proj) before the MLP sublayer (PR #1425 Major 2).
-_INTRA_BLOCK_MLP_HC_TOKENS = ("mlp_hyper_connection", "ffn_hyper_connection", "post_attn_hc", "mlp_hc")
+_INTRA_BLOCK_MLP_HC_TOKENS = (
+    "mlp_hyper_connection", "ffn_hyper_connection", "post_attn_hc",
+    "mlp_hc", "hc_mlp", "ffn_hc", "hc_ffn",
+)
 DEFAULT_BALLAST_CONSTANT_RATIO = 0.5
 DEFAULT_PROTECT_EARLY_LAYERS = 1
 
@@ -3079,6 +3082,7 @@ def _finalize_stream_diagnostics_from_moments(
     negligible_write_threshold: float,
     protect_early_layers: int,
     stream_capture_position: dict[int, str],
+    num_layers: int | None = None,
 ) -> dict[str, Any]:
     """Assemble full diagnostic dicts + JSON-serializable manifest_summary from streaming float64 moments (#1405)."""
     input_constants_by_layer: dict[int, torch.Tensor] = {}
@@ -3226,6 +3230,9 @@ def _finalize_stream_diagnostics_from_moments(
         next_mats = list(gw_by_layer.get(next_layer, ())) if next_layer is not None else []
         downstream_mats = intra_mats + next_mats
         downstream_gw_by_layer[layer] = downstream_mats
+        # Explicit finality flag: only True when the total decoder depth `num_layers` is known and this layer is
+        # `num_layers - 1`. Sparse/truncated subsets must NEVER be misclassified as final layers (PR #1425).
+        is_final_layer = bool(num_layers is not None and int(num_layers) > 0 and layer == int(num_layers) - 1)
 
         _, sub_meta = build_protected_subspace_basis(
             constants=output_constants_by_layer[layer],
@@ -3246,6 +3253,7 @@ def _finalize_stream_diagnostics_from_moments(
             ),
             "early_protected": layer in early_protected_layers,
             "negligible_write_layer": all_negligible,
+            "is_final_layer": is_final_layer,
             "downstream_gate_write_layer": next_layer,
             "protected_subspace_dim": sub_meta["protected_dim"],
             "protected_subspace_fraction": round(sub_meta["protected_fraction"], 6),
@@ -3269,6 +3277,7 @@ def _finalize_stream_diagnostics_from_moments(
             "across all streams and can be safely excluded from editing (issue #1405)"
         )
 
+    final_layer_index = (int(num_layers) - 1) if (num_layers is not None and int(num_layers) > 0) else None
     manifest_summary = {
         "rule": "mhc_ballast_constant_and_write_energy_v1",
         "paper": "arXiv:2612.18878",
@@ -3276,6 +3285,8 @@ def _finalize_stream_diagnostics_from_moments(
             "constant energy ratio ||m_{l,i}||^2 / E[||R_{l,i}||^2] combined with Eq.2 relative write energy "
             "e_{l,i} = E[(s_{i,t}^l)^2 ||y_t^l||^2] / E[||R_{i,t}^l||^2] (not minimum read gate alone)"
         ),
+        "num_layers": (int(num_layers) if num_layers is not None else None),
+        "final_layer_index": final_layer_index,
         "constant_ratio_threshold": float(constant_ratio_threshold),
         "negligible_write_threshold": float(negligible_write_threshold),
         "protect_early_layers": int(protect_early_layers),
@@ -3289,6 +3300,8 @@ def _finalize_stream_diagnostics_from_moments(
     }
     return {
         "manifest_summary": manifest_summary,
+        "num_layers": (int(num_layers) if num_layers is not None else None),
+        "final_layer_index": final_layer_index,
         "constants_by_layer": input_constants_by_layer,
         "input_constants_by_layer": input_constants_by_layer,
         "output_constants_by_layer": output_constants_by_layer,
@@ -3314,6 +3327,7 @@ def diagnose_stream_constants(
     sublayer_outputs_by_layer: Mapping[int | str, torch.Tensor] | None = None,
     read_gates_by_layer: Mapping[int | str, torch.Tensor] | None = None,
     gate_write_matrices_by_layer: Mapping[int | str, Sequence[torch.Tensor | nn.Module]] | None = None,
+    num_layers: int | None = None,
     constant_ratio_threshold: float = DEFAULT_BALLAST_CONSTANT_RATIO,
     negligible_write_threshold: float = DEFAULT_MHC_NEGLIGIBLE_WRITE_THRESHOLD,
     protect_early_layers: int = DEFAULT_PROTECT_EARLY_LAYERS,
@@ -3323,10 +3337,15 @@ def diagnose_stream_constants(
     issue #1405).
 
     `streams_by_layer[l]` represents the stream tensor entering block `l` (matching Eq.2 denominator and
-    block `l`'s gate/write inputs). Optionally pass `output_streams_by_layer[l]` for post-block stream means.
+    block `l`'s gate/write inputs). Optionally pass `output_streams_by_layer[l]` for post-block stream means and
+    `num_layers` to explicitly mark layer `num_layers - 1` as the final decoder block (otherwise no layer is
+    assumed final).
     """
     if not streams_by_layer:
         raise ValueError("streams_by_layer must contain at least one layer (issue #1405)")
+    if num_layers is not None:
+        if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers <= 0:
+            raise ValueError(f"num_layers must be a positive int or None, got {num_layers!r} (issue #1405)")
     if not (0.0 <= float(constant_ratio_threshold) <= 1.0):
         raise ValueError(f"constant_ratio_threshold must be in [0, 1], got {constant_ratio_threshold!r}")
     if float(negligible_write_threshold) < 0.0:
@@ -3424,6 +3443,7 @@ def diagnose_stream_constants(
         negligible_write_threshold=negligible_write_threshold,
         protect_early_layers=protect_early_layers,
         stream_capture_position=capture_pos,
+        num_layers=num_layers,
     )
 
 
@@ -3485,11 +3505,18 @@ def build_mhc_ballast_constraints(
         consts_src = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
         gw_map = dict(diagnostics.get("gate_write_matrices_by_layer") or {}) if use_gw else {}
 
+    summary_by_layer = summary.get("by_layer") or {}
+    final_layers = sorted(
+        int(k) for k, entry in summary_by_layer.items()
+        if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
+    )
     return {
         "target": target,
         "downstream_scope": downstream_scope if target == "writer" else None,
         "constants_by_layer": (dict(consts_src) if protect_constants else {}),
         "gate_write_by_layer": gw_map,
+        "require_gate_write": bool(use_gw),
+        "final_layers": final_layers,
         "protect_early_layers": early,
         "negligible_write_layers": (
             list(diagnostics.get("negligible_write_layers") or ()) if exclude_negligible_write else []
@@ -3549,6 +3576,7 @@ def project_streams_centered_protected(
     stream_constants: torch.Tensor | None = None,
     gate_write_matrices: Sequence[torch.Tensor | Any] | None = None,
     mode: str = "nullspace",
+    center_source: str = "auto",
     min_retention: float = DEFAULT_MHC_MIN_RETENTION,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Apply constant-preserving and gate/write-nullspace-protected projection to multi-stream residuals
@@ -3556,29 +3584,45 @@ def project_streams_centered_protected(
 
     Modes:
       - `'nullspace'`: projects `r` onto `ker([W_d; W_w]) ∩ {m_i}^perp` and applies
-        `R' = R - alpha * (R . r_perp) * r_perp`. Both constant norms `||m_i||` and gate/write outputs are invariant.
+        `R' = R - alpha * (R . r_perp) * r_perp`. Both the constant vectors `m_i` and gate/write outputs are invariant.
       - `'centered'`: projects `r` onto `ker([W_d; W_w])` and applies per-stream Centered Ablation
-        `R'_i = R_i - alpha * ((R_i - m_i) . r_perp) * r_perp`, preserving exact stream mean `E[R'_i] = m_i`
-        and gate/write invariance.
+        `R'_i = R_i - alpha * ((R_i - c_i) . r_perp) * r_perp`.
+        - When `center_source='live'` (or `'auto'` with `stream_constants=None`), `c_i` is the empirical mean of
+          the live input tensor `streams`, preserving the live input's stream mean identically (`m_after == m_before`).
+        - When `center_source='calibration'` (or `'auto'` with `stream_constants` supplied), `c_i = stream_constants`
+          preserves the calibration-distribution constant `E_cal[R'_i] = m_i` (note: live batches whose empirical mean
+          differs from `stream_constants` will shift proportionally to `((m_live - m_cal) . r_perp) * r_perp`).
     """
     if mode not in ("nullspace", "centered"):
         raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
+    if center_source not in ("auto", "live", "calibration"):
+        raise ValueError(f"center_source must be 'auto', 'live', or 'calibration', got {center_source!r} (issue #1405)")
     if not isinstance(streams, torch.Tensor) or streams.dim() < 3:
         raise ValueError("streams must have shape (..., num_streams, hidden_size) (issue #1405)")
     r64 = streams.detach().to(torch.float64)
     n_streams, hidden = int(r64.shape[-2]), int(r64.shape[-1])
-    if stream_constants is None:
-        m = r64.reshape(-1, n_streams, hidden).mean(dim=0)
-    else:
-        m = stream_constants.detach().to(device=r64.device, dtype=torch.float64)
-        if m.shape != (n_streams, hidden):
+    live_mean = r64.reshape(-1, n_streams, hidden).mean(dim=0)
+    cal_m: torch.Tensor | None = None
+    if stream_constants is not None:
+        cal_m = stream_constants.detach().to(device=r64.device, dtype=torch.float64)
+        if cal_m.shape != (n_streams, hidden):
             raise ValueError(
-                f"stream_constants shape {tuple(m.shape)} does not match ({n_streams}, {hidden}) (issue #1405)"
+                f"stream_constants shape {tuple(cal_m.shape)} does not match ({n_streams}, {hidden}) (issue #1405)"
             )
 
+    if center_source == "live" or (center_source == "auto" and cal_m is None):
+        resolved_center_source = "live"
+        center_m = live_mean
+    else:
+        if cal_m is None:
+            raise ValueError("center_source='calibration' requires stream_constants (issue #1405)")
+        resolved_center_source = "calibration"
+        center_m = cal_m
+
+    m_for_nullspace = cal_m if cal_m is not None else live_mean
     r_perp, proj_report = project_direction_to_protected_nullspace(
         direction,
-        constants=(m if mode == "nullspace" else None),
+        constants=(m_for_nullspace if mode == "nullspace" else None),
         gate_write_matrices=gate_write_matrices,
         min_retention=min_retention,
         normalize=True,
@@ -3590,13 +3634,12 @@ def project_streams_centered_protected(
         proj_term = (r64 @ rp2d.T) @ rp2d
         out64 = r64 - float(alpha) * proj_term
     else:
-        # Per-stream centered ablation around m_i: E_t[R'_i,t] == E_t[R_i,t] == m_i identically.
-        m_bcast = m.reshape((1,) * (r64.dim() - 2) + (n_streams, hidden))
+        m_bcast = center_m.reshape((1,) * (r64.dim() - 2) + (n_streams, hidden))
         centered = r64 - m_bcast
         proj_term = (centered @ rp2d.T) @ rp2d
         out64 = r64 - float(alpha) * proj_term
 
-    m_before = r64.reshape(-1, n_streams, hidden).mean(dim=0)
+    m_before = live_mean
     m_after = out64.reshape(-1, n_streams, hidden).mean(dim=0)
     const_norm_delta = (m_after.norm(dim=-1) - m_before.norm(dim=-1)).abs()
     const_vec_delta = (m_after - m_before).norm(dim=-1)
@@ -3610,6 +3653,7 @@ def project_streams_centered_protected(
 
     return out64.to(dtype=streams.dtype), {
         "mode": mode,
+        "center_source": resolved_center_source,
         "alpha": float(alpha),
         "projection": proj_report,
         "max_constant_norm_delta": float(const_norm_delta.max().item()),
@@ -3625,6 +3669,7 @@ def mhc_centered_stream_hook(
     *,
     diagnostics: dict[str, Any],
     mode: str = "nullspace",
+    center_source: str = "calibration",
     protect_gate_write: bool = True,
     protect_early_layers: int | None = None,
     exclude_negligible_write: bool = True,
@@ -3633,15 +3678,21 @@ def mhc_centered_stream_hook(
     """Register constant-preserving, downstream gate/write-invariant forward hooks on multi-stream decoder
     block outputs (arXiv:2612.18878, issue #1405).
 
-    Acts directly on each active decoder block's output stream tensor `(B, T, S, H)` (or stacked `(B, T, S*H)`)
-    so that:
-      - In `'nullspace'` mode: `R'_i = R_i - alpha * (R_i . r_perp) * r_perp` with `r_perp in ker([W_d^{l+1}; W_w^{l+1}]) ∩ {m_out(l)}^perp`.
-      - In `'centered'` mode: `R'_i = R_i - alpha * ((R_i - m_out(l, i)) . r_perp) * r_perp` with `r_perp in ker([W_d^{l+1}; W_w^{l+1}])`.
-    In both modes, exact stream constant norm delta `| ||m'_i|| - ||m_i|| | == 0` and downstream block `l+1`
-    gate/write pre-activation delta `== 0` hold identically on live model forwards.
+    Acts directly on each active decoder block's output stream tensor `(B, T, S, H)` (or stacked `(B, T, S*H)`):
+      - In `'nullspace'` mode: `R'_i = R_i - alpha * (R_i . r_perp) * r_perp` with
+        `r_perp in ker([W_d^{l+1}; W_w^{l+1}]) ∩ {m_out(l)}^perp`. Preserves the calibration stream constant vectors
+        `m_out(l)` and downstream gate/write pre-activations on every forward pass (including `T=1` decode).
+      - In `'centered'` mode: `R'_i = R_i - alpha * ((R_i - c_i) . r_perp) * r_perp` with
+        `r_perp in ker([W_d^{l+1}; W_w^{l+1}])`:
+        - `center_source='calibration'` (default, safe for `T=1` decode): uses `c_i = m_out(l, i)` from calibration
+          diagnostics, preserving calibration-distribution stream means `E_cal[R'_i] = m_out(l, i)`.
+        - `center_source='live'`: computes `c_i = mean_{b,t}(R_{b,t,i})` over the live batch positions (requires
+          `B * T > 1`), preserving exact live batch stream means for arbitrary out-of-distribution inputs.
     """
     if mode not in ("nullspace", "centered"):
         raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
+    if center_source not in ("calibration", "live"):
+        raise ValueError(f"center_source must be 'calibration' or 'live', got {center_source!r} (issue #1405)")
     _decoder_path, layers = text_decoder_layers(model)
     if not layers:
         raise ValueError("model exposes no decoder layers for mhc_centered_stream_hook (issue #1405)")
@@ -3661,6 +3712,7 @@ def mhc_centered_stream_hook(
     excluded = set(constraints["negligible_write_layers"]) | {
         i for i in range(len(layers)) if i < constraints["protect_early_layers"]
     }
+    final_layers = set(constraints.get("final_layers") or ())
     out_consts = constraints["constants_by_layer"]
     ds_gw = constraints["gate_write_by_layer"]
 
@@ -3675,6 +3727,10 @@ def mhc_centered_stream_hook(
         gw_l = _normalize_gw_seq(_lookup_layer_key(ds_gw, lyr))
         if m_l is None:
             raise ValueError(f"diagnostics missing output constants for active layer {lyr} (issue #1405)")
+        if protect_gate_write and not gw_l and lyr not in final_layers:
+            raise ValueError(
+                f"diagnostics missing downstream gate/write matrices for non-final active layer {lyr} (issue #1405)"
+            )
         base_d = direction[lyr] if (direction.dim() == 2 and direction.shape[0] == len(layers)) else direction
         rp, rep = project_direction_to_protected_nullspace(
             base_d,
@@ -3720,6 +3776,16 @@ def mhc_centered_stream_hook(
             x32 = s4.to(torch.float32)
             if mode == "nullspace":
                 x32 = x32 - alpha_val * ((x32 @ rp_d.T) @ rp_d)
+            elif center_source == "live":
+                n_pos = int(x32.shape[0]) * int(x32.shape[1])
+                if n_pos <= 1:
+                    raise ValueError(
+                        "mhc_centered_stream_hook(mode='centered', center_source='live') requires B*T > 1 "
+                        "positions; use center_source='calibration' or mode='nullspace' for single-token decode "
+                        "(issue #1405)"
+                    )
+                m_b = x32.mean(dim=(0, 1), keepdim=True)
+                x32 = x32 - alpha_val * (((x32 - m_b) @ rp_d.T) @ rp_d)
             else:
                 m_b = m_d.view(1, 1, m_d.shape[0], m_d.shape[1])
                 x32 = x32 - alpha_val * (((x32 - m_b) @ rp_d.T) @ rp_d)
@@ -3925,17 +3991,18 @@ def collect_mhc_ballast_diagnostics(
     try:
         prompts = list(prompt_set.prompts)
         step = max(int(batch_size or 1), 1)
-        for start in range(0, len(prompts), step):
-            batch = prompts[start: start + step]
-            enc = _build_inputs(tokenizer, batch, device)
-            am = enc.get("attention_mask") if hasattr(enc, "get") else None
-            current_valid_mask[0] = (
-                am.detach().to(device="cpu").reshape(-1).bool() if isinstance(am, torch.Tensor) else None
-            )
-            if pass_use_cache:
-                model(**enc, use_cache=False)
-            else:
-                model(**enc)
+        with torch.no_grad():
+            for start in range(0, len(prompts), step):
+                batch = prompts[start: start + step]
+                enc = _build_inputs(tokenizer, batch, device)
+                am = enc.get("attention_mask") if hasattr(enc, "get") else None
+                current_valid_mask[0] = (
+                    am.detach().to(device="cpu").reshape(-1).bool() if isinstance(am, torch.Tensor) else None
+                )
+                if pass_use_cache:
+                    model(**enc, use_cache=False)
+                else:
+                    model(**enc)
     finally:
         current_valid_mask[0] = None
         for h in handles:
@@ -3968,6 +4035,7 @@ def collect_mhc_ballast_diagnostics(
         negligible_write_threshold=negligible_write_threshold,
         protect_early_layers=protect_early_layers,
         stream_capture_position=capture_pos,
+        num_layers=len(layers),
     )
     diag["constraints"] = build_mhc_ballast_constraints(diag, target="writer")
     return diag
