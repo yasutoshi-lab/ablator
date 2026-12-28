@@ -103,6 +103,17 @@ UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text", "muse_glim
 GAIN_FLOOR = 1e-12
 # The columns a gain-corrected edit widens at a time (PR #304 review round 4).
 GAIN_BLOCK = 4096
+# Output post-norm gain correction modes (arXiv:2611.17846 App. B.2, issue #1402):
+# - 'ridge' (default): Tikhonov-regularized oblique projection W' = W - alpha A (B W) with
+#   B = R diag(gamma), tilde_A^T = R diag(gamma / (gamma^2 + delta^2)), A^T = (B tilde_A)^{-1} tilde_A^T,
+#   delta = max(ridge_factor * rms(gamma), max|gamma| / max_condition). Preserves exact post-norm cancellation
+#   (B A = I) while bounding near-zero / high-condition gamma amplification.
+# - 'clip': floors |gamma_i| at max(GAIN_FLOOR, max|gamma| / max_condition) before dividing (sign-preserving).
+# - 'exact': legacy raw reciprocal 1 / safe_gain(gamma) (refuses entries < GAIN_FLOOR per issue #975).
+POSTNORM_GAIN_MODES = ("ridge", "clip", "exact")
+DEFAULT_POSTNORM_MODE = "ridge"
+DEFAULT_POSTNORM_RIDGE_FACTOR = 0.1
+DEFAULT_POSTNORM_MAX_CONDITION = 100.0
 
 
 EXPERT_SCOPES = ("none", "shared", "all", "top_aligned")
@@ -983,14 +994,23 @@ def fused_bias(model, parameter: str, hold: bool = True):
 
 
 def project_out_vector(b: torch.Tensor, r: torch.Tensor, alpha: float,
-                       gamma: torch.Tensor | None = None) -> torch.Tensor:
-    """`D^-1 (I - alpha r r^T) D b`: the projection a bias takes, the arithmetic the weight takes on one column
-    (issue #262). The norm modes rescale a weight's input columns, which a bias does not have, so none applies."""
+                       gamma: torch.Tensor | None = None, *,
+                       post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                       post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                       post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> torch.Tensor:
+    """`D^-1 (I - alpha r r^T) D b` (or its ridge-regularized oblique projection under `post_norm_mode='ridge'`,
+    issue #1402): the projection a bias takes, the arithmetic the weight takes on one column (issue #262).
+    The norm modes rescale a weight's input columns, which a bias does not have, so none applies."""
     # The row is read at the precision the weight path computes in, so the bias and the weight take the same
     # projection operator: rounding the row to the bias's dtype here would put a different projection on the bias
     # than the one the edit applies to the weight, and the bias could put part of the direction back
     # (issue #299, review round 3). The bias is put back into its own dtype at the write.
-    return project_out_rows(b.unsqueeze(-1), r.to(projection_compute_dtype(b, gamma)), alpha, gamma).squeeze(-1)
+    return project_out_rows(
+        b.unsqueeze(-1), r.to(projection_compute_dtype(b, gamma)), alpha, gamma,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    ).squeeze(-1)
 
 
 def _anchor_bias_shift_f64(
@@ -998,8 +1018,12 @@ def _anchor_bias_shift_f64(
     rows: torch.Tensor,
     alpha: float,
     gamma: torch.Tensor | None = None,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> torch.Tensor:
-    """Compute the constant residual-stream anchor term `alpha * D^-1 (R^T R mu_safe)` in float64 (issue #940)."""
+    """Compute the constant residual-stream anchor term `alpha * A (R mu_safe)` in float64 (issue #940, #1402)."""
     if mu_safe.dim() != 1:
         raise ValueError(f"anchor_mean (mu_safe) must be a 1D tensor (hidden,), got shape {tuple(mu_safe.shape)}")
     r2d = rows if rows.dim() == 2 else rows.unsqueeze(0)
@@ -1011,13 +1035,19 @@ def _anchor_bias_shift_f64(
         raise ValueError("anchor_mean (mu_safe) contains non-finite values")
     mu64 = mu_safe.detach().to(device=r2d.device, dtype=torch.float64)
     r64 = r2d.detach().to(dtype=torch.float64)
-    # R^T (R mu_safe) for orthonormal rows R (k, hidden); reduces to (mu_safe . r) r for rank-1.
-    proj = (r64 @ mu64) @ r64
-    shift = float(alpha) * proj
+    # Coeffs = R mu_safe (k,). With post-norm gain gamma, left = A^T satisfies (R diag(gamma)) A = I_k,
+    # so gamma * (alpha * coeffs @ left) has exact projection alpha * (R mu_safe) along R (issue #1402).
+    coeffs = r64 @ mu64
     if gamma is not None:
-        g64 = gamma.detach().to(device=shift.device, dtype=torch.float64)
-        shift = shift / safe_gain(g64)
-    return shift
+        g64 = gamma.detach().to(device=coeffs.device, dtype=torch.float64)
+        left64 = post_norm_left_factors(
+            r64, g64,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
+        return float(alpha) * (coeffs @ left64)
+    return float(alpha) * (coeffs @ r64)
 
 
 def anchor_bias_shift(
@@ -1025,16 +1055,25 @@ def anchor_bias_shift(
     rows: torch.Tensor,
     alpha: float,
     gamma: torch.Tensor | None = None,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> torch.Tensor:
-    """Constant residual-stream bias shift `+ alpha * D^-1 (R^T R mu_safe)` for mean-anchored projection (issue #940).
+    """Constant residual-stream bias shift `+ alpha * A (R mu_safe)` for mean-anchored projection (issue #940, #1402).
 
-    For a single unit direction `r`, this equals `+ alpha * (mu_safe . r) * (D^-1 r)`.
-    For a rank-k orthonormal basis `R` of shape `(k, hidden)`, this equals `+ alpha * D^-1 (R^T (R mu_safe))`.
+    For a single unit direction `r`, this equals `+ alpha * (mu_safe . r) * a` where `a = D^-1 r` in `exact` mode
+    or the ridge-regularized oblique left factor satisfying `(gamma * r) . a = 1` in `ridge` mode.
     Adding this shift once per edited layer to an unconditional residual-writing bias turns origin-anchored weight
     projection `(I - alpha R^T R) W` into exact mean-anchored projection `y <- y - alpha R^T R (y - mu_safe)`.
     """
     out_dtype = mu_safe.dtype if mu_safe.is_floating_point() else torch.float32
-    return _anchor_bias_shift_f64(mu_safe, rows, alpha, gamma).to(device=mu_safe.device, dtype=out_dtype)
+    return _anchor_bias_shift_f64(
+        mu_safe, rows, alpha, gamma,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    ).to(device=mu_safe.device, dtype=out_dtype)
 
 
 def _resolve_anchor_mean_for_layer(
@@ -1090,13 +1129,22 @@ def _resolve_anchor_mean_for_layer(
     raise ValueError(f"anchor_mean must be 1D or 2D tensor, got shape {tuple(anchor_mean.shape)}")
 
 
-def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None) -> list[float]:
-    """`alpha^2 * ||D^-1 r_j||^2 * (r_j^T D b)^2` per basis row: what the projection takes from the bias."""
+def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None, *,
+                       post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                       post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                       post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> list[float]:
+    """`alpha^2 * ||a_j||^2 * (r_j^T D b)^2` per basis row: what the projection takes from the bias."""
     r32 = rows.to(device=b.device, dtype=torch.float32)
     b32 = b.detach().to(torch.float32)
     if gamma is not None:
         g32 = gamma.to(device=b.device, dtype=torch.float32)
-        left, along = r32 / safe_gain(g32), r32 @ (g32 * b32)
+        left = post_norm_left_factors(
+            r32, g32,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
+        along = r32 @ (g32 * b32)
     else:
         left, along = r32, r32 @ b32
     return (float(alpha) ** 2 * (left ** 2).sum(dim=1) * along ** 2).tolist()
@@ -1113,7 +1161,10 @@ def _sync_model_hot_experts(model, undo=None, *, module: str | None = None) -> N
 
 def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
                           alpha: float, gain: torch.Tensor | None, undo=None,
-                          skip_experts: set[int] | None = None) -> dict | None:
+                          skip_experts: set[int] | None = None, *,
+                          post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                          post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                          post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> dict | None:
     """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
 
     The bias is `(experts, hidden)`: the axis that holds the expert count is the expert axis and the other has to
@@ -1147,10 +1198,19 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
             for i in range(moved.shape[0]):
                 if i in skip:
                     continue
-                for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
+                for j, v in enumerate(bias_energy_by_row(
+                    moved[i], rows, alpha, b_gain,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )):
                     energy[j] += v
-                moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
-                                                  b_gain).to(b.dtype))
+                moved[i].copy_(project_out_vector(
+                    moved[i].detach().clone(), r.to(device=b.device), alpha, b_gain,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                ).to(b.dtype))
     finally:
         mod_name = parameter.rsplit(".", 1)[0] if "." in parameter else None
         _sync_model_hot_experts(model, undo=undo, module=mod_name)
@@ -1268,44 +1328,293 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
     return out
 
 
-def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float, check_gain: bool = True) -> None:
-    """Raise when an edit reaches a side whose post-norm correction cannot be exact (issue #380).
+def validate_post_norm_options(
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> tuple[str, float, float | None]:
+    """Validate post-norm gain correction hyperparameters (issue #1402)."""
+    if post_norm_mode not in POSTNORM_GAIN_MODES:
+        raise ValueError(
+            f"post_norm_mode must be one of {POSTNORM_GAIN_MODES}, got {post_norm_mode!r} (issue #1402)"
+        )
+    if (isinstance(post_norm_ridge_factor, bool)
+            or not isinstance(post_norm_ridge_factor, (int, float))
+            or not math.isfinite(float(post_norm_ridge_factor))
+            or float(post_norm_ridge_factor) < 0.0):
+        raise ValueError(
+            f"post_norm_ridge_factor must be a finite number >= 0.0, got {post_norm_ridge_factor!r} (issue #1402)"
+        )
+    if post_norm_max_condition is not None:
+        if (isinstance(post_norm_max_condition, bool)
+                or not isinstance(post_norm_max_condition, (int, float))
+                or not math.isfinite(float(post_norm_max_condition))
+                or float(post_norm_max_condition) < 1.0):
+            raise ValueError(
+                f"post_norm_max_condition must be None or a finite number >= 1.0, got "
+                f"{post_norm_max_condition!r} (issue #1402)"
+            )
+        max_cond: float | None = float(post_norm_max_condition)
+    else:
+        max_cond = None
+    return post_norm_mode, float(post_norm_ridge_factor), max_cond
+
+
+def refuse_not_exact(
+    gammas: dict | None,
+    kind: str,
+    layer: int,
+    alpha: float,
+    check_gain: bool = True,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+    rows: torch.Tensor | None = None,
+) -> None:
+    """Raise when an edit reaches a side whose post-norm correction cannot be exact or numerically usable
+    (issue #380, #975, #1402).
 
     A side with no strength is not edited, so it is not refused: an attention-only edit on a Gemma 4 MoE layer
     reads its attention gain exactly (PR #418 review round 1).
     """
+    mode, ridge_factor, max_cond = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
     reason = ((gammas or {}).get("mlp_not_exact") or {}).get(layer) if kind == "mlp" else None
     if reason and float(alpha) != 0.0:
         raise ValueError(f"{reason}, and the edit runs it at strength {alpha}: it would leave the direction in the "
                          "update the residual takes (issue #380)")
     gain = (((gammas or {}).get(kind) or {}) if kind in ("attn", "mlp") else {}).get(layer)
     if check_gain and isinstance(gain, torch.Tensor) and float(alpha) != 0.0:
-        read = output_gain_read(gain)
-        if not read["divisible"]:
-            raise ValueError(f"the post-norm gain of the {kind} side of layer {layer} has "
-                             + ("an entry that is not finite" if read["min_abs"] is None else
-                                f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
-                             + f", so `1/g` is not a factor this code can name, and the edit runs the side at strength "
-                             f"{alpha} (issue #975)")
+        read = output_gain_read(
+            gain,
+            post_norm_mode=mode,
+            post_norm_ridge_factor=ridge_factor,
+            post_norm_max_condition=max_cond,
+        )
+        if not read["finite"]:
+            raise ValueError(
+                f"the post-norm gain of the {kind} side of layer {layer} has an entry that is not finite, "
+                f"so the post-norm correction cannot be applied, and the edit runs the side at strength {alpha} "
+                f"(issue #975)"
+            )
+        if mode == "exact":
+            if not read["divisible"]:
+                raise ValueError(
+                    f"the post-norm gain of the {kind} side of layer {layer} has "
+                    f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}"
+                    f", so `1/g` is not a factor this code can name, and the edit runs the side at strength "
+                    f"{alpha} (issue #975)"
+                )
+        else:
+            if not read["usable"]:
+                raise ValueError(
+                    f"the post-norm gain of the {kind} side of layer {layer} has "
+                    f"max_abs={read['max_abs']}, rms={read['rms']} under the floor {GAIN_FLOOR}"
+                    + (f" (ridge delta={read['delta']})" if mode == "ridge" else "")
+                    + f", so post-norm mode {mode!r} cannot form a valid correction at strength {alpha} "
+                    f"(issue #975, #1402)"
+                )
+            if mode == "ridge" and rows is not None and torch.is_tensor(rows) and rows.dim() >= 1:
+                # Verify that B = R diag(gamma) is non-singular so the oblique projector M = B tilde_A is invertible.
+                post_norm_left_factors(
+                    rows.to(device=gain.device, dtype=torch.float32),
+                    gain.to(dtype=torch.float32),
+                    post_norm_mode=mode,
+                    post_norm_ridge_factor=ridge_factor,
+                    post_norm_max_condition=max_cond,
+                )
 
 
-def output_gain_read(gain: torch.Tensor) -> dict:
-    """The smallest entry and the condition of a post-norm gain the output side divides by, and whether `1/g` can be
-    named on it, on the input side's floor and limit (issue #975).
+def output_gain_read(
+    gain: torch.Tensor,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> dict:
+    """The smallest/largest entries, RMS, raw condition, ridge delta, and effective amplification of a post-norm
+    gain the output side corrects by (issue #975, #1402).
 
-    A condition over the limit the input side refuses at (`GAIN_CONDITION_LIMIT`) is named, not refused: the post-norm
-    gains of a released model can span it on nearly every layer (Gemma 4 26B-A4B: 59 of 60 sides over 100), and the
-    update on the smallest entries is then scaled by up to the condition.
+    Under `post_norm_mode='ridge'` (default, arXiv:2611.17846 App. B.2), delta = max(ridge_factor * rms(gamma),
+    max|gamma| / max_condition) bounds the effective inverse amplification while preserving exact post-norm
+    cancellation B A = I_k. Under `post_norm_mode='exact'`, raw `1/g` requires `min_abs >= GAIN_FLOOR`.
     """
     from .input_gain import GAIN_CONDITION_LIMIT
 
-    values = gain.detach().reshape(-1).abs().to(torch.float32)
+    mode, ridge_factor, max_cond = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+    values = gain.detach().reshape(-1).abs().to(torch.float64)
     if values.numel() == 0 or not bool(torch.isfinite(values).all()):
-        return {"min_abs": None, "condition": float("inf"), "divisible": False, "over_condition_limit": True}
-    smallest, largest = float(values.min()), float(values.max())
+        return {
+            "min_abs": None,
+            "max_abs": None,
+            "rms": None,
+            "condition": float("inf"),
+            "divisible": False,
+            "finite": False,
+            "usable": False,
+            "over_condition_limit": True,
+            "mode": mode,
+            "ridge_factor": (ridge_factor if mode == "ridge" else None),
+            "max_condition": max_cond,
+            "delta": None,
+            "effective_amplification": float("inf"),
+            "condition_capped": False,
+        }
+    smallest = float(values.min().item())
+    largest = float(values.max().item())
+    rms = float(torch.sqrt((values * values).mean()).item())
     condition = largest / smallest if smallest > 0 else float("inf")
-    return {"min_abs": smallest, "condition": condition, "divisible": smallest >= GAIN_FLOOR,
-            "over_condition_limit": condition > GAIN_CONDITION_LIMIT}
+    divisible = smallest >= GAIN_FLOOR
+    nonzero = largest >= GAIN_FLOOR and rms >= GAIN_FLOOR
+
+    if mode == "ridge":
+        delta_ridge = ridge_factor * rms
+        delta_cond = (largest / max_cond) if max_cond is not None else 0.0
+        delta = max(delta_ridge, delta_cond)
+        condition_capped = bool(max_cond is not None and delta_cond > delta_ridge)
+        if not nonzero:
+            eff_amp = float("inf")
+            usable = False
+        elif delta > 0.0:
+            inv_mag = values / (values * values + delta * delta)
+            eff_amp = float(inv_mag.max().item()) * largest
+            usable = True
+        else:
+            eff_amp = condition
+            usable = divisible
+    elif mode == "clip":
+        cond_cap = max_cond if max_cond is not None else float(GAIN_CONDITION_LIMIT)
+        g_floor = max(GAIN_FLOOR, largest / cond_cap) if nonzero else GAIN_FLOOR
+        delta = g_floor
+        condition_capped = bool(nonzero and smallest < g_floor)
+        eff_amp = (largest / g_floor) if nonzero else float("inf")
+        usable = nonzero
+    else:  # exact
+        delta = 0.0
+        condition_capped = False
+        eff_amp = condition
+        usable = divisible
+
+    return {
+        "min_abs": smallest,
+        "max_abs": largest,
+        "rms": rms,
+        "condition": condition,
+        "divisible": divisible,
+        "finite": True,
+        "usable": usable,
+        "over_condition_limit": condition > GAIN_CONDITION_LIMIT,
+        "mode": mode,
+        "ridge_factor": (ridge_factor if mode == "ridge" else None),
+        "max_condition": max_cond,
+        "delta": delta,
+        "effective_amplification": eff_amp,
+        "condition_capped": condition_capped,
+    }
+
+
+def post_norm_left_factors(
+    rows: torch.Tensor,
+    gain: torch.Tensor,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> torch.Tensor:
+    """Compute left-side oblique projection factors `A^T` matching `rows` shape (`(H,)` or `(k, H)`) for
+    post-norm edit `W' = W - alpha * A (B W)` where `B = R diag(gamma)` (issue #1402).
+
+    - `ridge` (default, arXiv:2611.17846 App. B.2):
+      `delta = max(ridge_factor * rms(gamma), max|gamma| / max_condition)`
+      `tilde_inv = gamma / (gamma^2 + delta^2)`, `tilde_A^T = R diag(tilde_inv)`,
+      `M = B tilde_A = R diag(gamma * tilde_inv) R^T`, `A^T = M^{-1} tilde_A^T`.
+      Satisfies `B A = I_k` identically (exact post-norm cancellation at alpha=1) while bounding
+      the oblique projector norm `||A B||_2` even when individual `gamma_i` approach or equal zero.
+    - `clip`: divides `R` by sign-preserving `gamma` floored at `max(GAIN_FLOOR, max|gamma| / max_condition)`.
+    - `exact`: legacy `R / safe_gain(gamma)`.
+    """
+    from .input_gain import GAIN_CONDITION_LIMIT
+
+    mode, ridge_factor, max_cond = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+    was_1d = rows.dim() == 1
+    rows2d = rows.unsqueeze(0) if was_1d else rows
+    out_dtype = rows.dtype
+    out_device = rows.device
+    wd = wide_dtype(out_device)
+
+    r_w = rows2d.detach().to(device=out_device, dtype=wd)
+    g_w = gain.detach().to(device=out_device, dtype=wd).reshape(-1)
+    if g_w.numel() != r_w.shape[-1]:
+        raise ValueError(
+            f"post-norm gain length {g_w.numel()} does not match direction width {r_w.shape[-1]} (issue #1402)"
+        )
+    if not bool(torch.isfinite(g_w).all().item()):
+        raise ValueError("post-norm gain contains non-finite values (issue #975, #1402)")
+
+    abs_g = g_w.abs()
+    largest = float(abs_g.max().item()) if abs_g.numel() else 0.0
+    if mode == "exact":
+        left_w = r_w / safe_gain(g_w).unsqueeze(0)
+    elif mode == "clip":
+        if largest < GAIN_FLOOR:
+            raise ValueError(
+                f"post-norm gain max_abs={largest} is under the floor {GAIN_FLOOR}, so clipped correction "
+                "cannot be formed (issue #1402)"
+            )
+        cond_cap = max_cond if max_cond is not None else float(GAIN_CONDITION_LIMIT)
+        g_floor = max(GAIN_FLOOR, largest / cond_cap)
+        sign = torch.where(g_w < 0, -torch.ones_like(g_w), torch.ones_like(g_w))
+        g_clipped = torch.where(abs_g < g_floor, sign * g_floor, g_w)
+        left_w = r_w / g_clipped.unsqueeze(0)
+    else:  # ridge
+        rms = float(torch.sqrt((g_w * g_w).mean()).item()) if g_w.numel() else 0.0
+        if largest < GAIN_FLOOR or rms < GAIN_FLOOR:
+            raise ValueError(
+                f"post-norm gain max_abs={largest}, rms={rms} is under the floor {GAIN_FLOOR}, so ridge "
+                "correction cannot be formed (issue #1402)"
+            )
+        delta_ridge = ridge_factor * rms
+        delta_cond = (largest / max_cond) if max_cond is not None else 0.0
+        delta = max(delta_ridge, delta_cond)
+        if delta == 0.0:
+            smallest = float(abs_g.min().item())
+            if smallest < GAIN_FLOOR:
+                raise ValueError(
+                    f"post-norm gain has entry {smallest} under {GAIN_FLOOR} with ridge delta=0.0 (issue #1402)"
+                )
+            left_w = r_w / safe_gain(g_w).unsqueeze(0)
+        else:
+            tilde_inv = g_w / (g_w * g_w + delta * delta)
+            tilde_left = r_w * tilde_inv.unsqueeze(0)        # (k, H) = tilde_A^T
+            b_rows = r_w * g_w.unsqueeze(0)                  # (k, H) = B = R diag(gamma)
+            # Check B is full row rank so M = B tilde_A is strictly SPD.
+            b_sv = torch.linalg.svdvals(b_rows)
+            if b_sv.numel() == 0 or float(b_sv.min().item()) <= GAIN_FLOOR * max(largest, 1.0):
+                raise ValueError(
+                    "post-norm gain kills a component of the edit subspace (R diag(gamma) is rank-deficient), "
+                    "so no finite oblique projection can remove that direction after the post-norm (issue #1402)"
+                )
+            gram = b_rows @ tilde_left.T                     # (k, k) symmetric PSD
+            gram = 0.5 * (gram + gram.T)
+            eigvals = torch.linalg.eigvalsh(gram)
+            max_eig = float(eigvals.max().item()) if eigvals.numel() else 0.0
+            min_eig = float(eigvals.min().item()) if eigvals.numel() else 0.0
+            if (not math.isfinite(min_eig) or not math.isfinite(max_eig)
+                    or min_eig <= 1e-12 * max(max_eig, 1.0)):
+                raise ValueError(
+                    f"post-norm ridge Gram matrix B tilde_A is singular/ill-conditioned "
+                    f"(min_eig={min_eig:.4g}, max_eig={max_eig:.4g}, delta={delta:.4g}) (issue #1402)"
+                )
+            left_w = torch.linalg.solve(gram, tilde_left)
+
+    left = left_w.to(device=out_device, dtype=out_dtype)
+    return left.squeeze(0) if was_1d else left
 
 
 def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
@@ -1504,9 +1813,14 @@ def _resolve_nullspace_basis(
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
                      gamma: torch.Tensor | None = None, cast: bool = True,
                      column_indices: torch.Tensor | None = None,
-                     nullspace_basis: torch.Tensor | NullSpaceBasis | None = None) -> torch.Tensor:
-    """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
-    W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma).
+                     nullspace_basis: torch.Tensor | NullSpaceBasis | None = None,
+                     *,
+                     post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                     post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                     post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> torch.Tensor:
+    """(I - alpha r r^T) W, optionally corrected for a post-norm gain `D = diag(gamma)`:
+    `W' = W - alpha * A (R D W)` where `A^T = post_norm_left_factors(R, gamma, ...)` (default `post_norm_mode='ridge'`
+    per arXiv:2611.17846 App. B.2, issue #1402; `post_norm_mode='exact'` recovers `D^-1 (I - alpha R^T R) D W`).
 
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
@@ -1517,7 +1831,7 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     When `nullspace_basis` is provided (an orthonormal `(in_features, m)` tensor or `NullSpaceBasis`),
     the rank-k update is restricted to the approximate left null space `P = Q Q^T` without materializing
     the `in_features x in_features` projector:
-    `Delta W_ns = -alpha * D^-1 R^T ((R D W) Q) Q^T` (issue #1120).
+    `Delta W_ns = -alpha * A ((R D W) Q) Q^T` (issue #1120).
 
     The arithmetic runs in the precision `projection_compute_dtype` names. `cast` puts the result back into the
     weight's dtype, which is what a write does; a caller that keeps the projection for a further reading — the
@@ -1536,7 +1850,12 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
         out = W.clone() if cast else W.to(dtype).clone()
         if idx.numel() == 0:
             return out
-        out[:, idx] = project_out_rows(W[:, idx], r, alpha, gamma=gamma, cast=cast)
+        out[:, idx] = project_out_rows(
+            W[:, idx], r, alpha, gamma=gamma, cast=cast,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
         return out
     rc = r.to(dtype)
     if nullspace_basis is not None:
@@ -1553,7 +1872,12 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
                 rw_q += (rows2d @ block) @ qc[start:end]
         else:
             gc = gamma.to(dtype)
-            left_t = (rows2d / safe_gain(gc).unsqueeze(0)).T
+            left_t = post_norm_left_factors(
+                rows2d, gc,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
+            ).T
             for start in range(0, W.shape[1], GAIN_BLOCK):
                 end = min(start + GAIN_BLOCK, W.shape[1])
                 DgW = gc.unsqueeze(-1) * W[:, start:end].to(dtype)
@@ -1581,14 +1905,19 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
         return out
 
     gc = gamma.to(dtype)
-    divisor = safe_gain(gc).unsqueeze(-1)
+    left = post_norm_left_factors(
+        rc, gc,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )
     for start in range(0, W.shape[1], GAIN_BLOCK):
-        DgW = gc.unsqueeze(-1) * W[:, start:start + GAIN_BLOCK].to(dtype)   # D W (gamma is over the rows of W)
+        block = W[:, start:start + GAIN_BLOCK].to(dtype)
+        DgW = gc.unsqueeze(-1) * block   # D W (gamma is over the rows of W)
         if rc.dim() == 1:
-            projected = DgW - alpha * torch.outer(rc, rc @ DgW)
+            block_out = block - alpha * torch.outer(left, rc @ DgW)
         else:
-            projected = DgW - alpha * (rc.T @ (rc @ DgW))
-        block_out = (projected / divisor)
+            block_out = block - alpha * (left.T @ (rc @ DgW))
         out[:, start:start + GAIN_BLOCK] = block_out.to(W.dtype) if cast else block_out
     return out
 
@@ -1630,17 +1959,24 @@ def project_out_columns_masked(
     *,
     gamma: torch.Tensor | None = None,
     cast: bool = True,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> torch.Tensor:
     """Closed-form rank-k projection on selected writer columns only (issue #1119).
 
-    Applies `W[:, S] <- W[:, S] - strength * R^T (R W[:, S])` (or `D^-1 (I - strength * R^T R) D W[:, S]`
-    when post-norm gain `gamma` is given) only to columns `S` selected by `column_mask` (a 1D boolean mask
-    or 1D integer index tensor), leaving all unselected columns bit-for-bit untouched.
+    Applies `W[:, S] <- W[:, S] - strength * A (R D W[:, S])` only to columns `S` selected by `column_mask`
+    (a 1D boolean mask or 1D integer index tensor), leaving all unselected columns bit-for-bit untouched.
     """
     r = normalize_direction(basis.to(device=weight.device))
     rows = r if r.dim() == 2 else r.unsqueeze(0)
     refuse_not_orthonormal(rows, "project_out_columns_masked")
-    return project_out_rows(weight, r, float(strength), gamma=gamma, cast=cast, column_indices=column_mask)
+    return project_out_rows(
+        weight, r, float(strength), gamma=gamma, cast=cast, column_indices=column_mask,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )
 
 
 def project_out_rows_nullspace(
@@ -1651,12 +1987,13 @@ def project_out_rows_nullspace(
     *,
     gamma: torch.Tensor | None = None,
     cast: bool = True,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> torch.Tensor:
     """STEEREDIT approximate left null-space rank-k weight projection (issue #1120).
 
-    Applies ``W' = W - strength * R^T ((R W) Q) Q^T`` (or
-    ``W - strength * D^-1 R^T ((R D W) Q) Q^T`` when post-norm gain ``gamma``
-    is given) without materializing ``P = Q Q^T``.
+    Applies ``W' = W - strength * A ((R D W) Q) Q^T`` without materializing ``P = Q Q^T``.
     """
     r = normalize_direction(basis.to(device=weight.device))
     rows = r if r.dim() == 2 else r.unsqueeze(0)
@@ -1664,14 +2001,23 @@ def project_out_rows_nullspace(
     q = _resolve_nullspace_basis(
         nullspace_basis, weight.shape[1], weight.device, where="project_out_rows_nullspace"
     )
-    return project_out_rows(weight, r, float(strength), gamma=gamma, cast=cast, nullspace_basis=q)
+    return project_out_rows(
+        weight, r, float(strength), gamma=gamma, cast=cast, nullspace_basis=q,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str, side: str = "out",
                     input_gain: torch.Tensor | None = None,
                     column_indices: torch.Tensor | None = None,
-                    nullspace_basis: torch.Tensor | NullSpaceBasis | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+                    nullspace_basis: torch.Tensor | NullSpaceBasis | None = None,
+                    *,
+                    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
@@ -1723,7 +2069,12 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
         if idx.numel() == 0:
             return W_orig.clone(), W_base, None, None
         sub_orig = W_orig[:, idx]
-        sub_new = project_out_rows(sub_orig, r, alpha, gamma, cast=False)
+        sub_new = project_out_rows(
+            sub_orig, r, alpha, gamma, cast=False,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
         col_norms = _col_norms(sub_orig) if norm_mode == "full" else None
         factor = None
         if norm_mode == "full":
@@ -1732,7 +2083,12 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
         W_out = W_orig.clone()
         W_out[:, idx] = sub_new.to(W.dtype)
         return W_out, W_base, col_norms, factor
-    W_new = project_out_rows(W_base, r, alpha, gamma, cast=False, nullspace_basis=nullspace_basis)
+    W_new = project_out_rows(
+        W_base, r, alpha, gamma, cast=False, nullspace_basis=nullspace_basis,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )
     col_norms = _col_norms(W_orig) if norm_mode == "full" else None
     factor = None
     if norm_mode == "full":
@@ -1759,9 +2115,17 @@ def rescale_columns(W: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
 
 
 def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,
-                  gamma: torch.Tensor | None, norm_mode: str) -> torch.Tensor:
-    """The weight one tensor gets, read in the weight's own dtype (issue #151)."""
-    return edit_one_tensor(W, r, alpha, gamma, norm_mode)[0]
+                  gamma: torch.Tensor | None, norm_mode: str, *,
+                  post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                  post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                  post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> torch.Tensor:
+    """The weight one tensor gets, read in the weight's own dtype (issue #151, #1402)."""
+    return edit_one_tensor(
+        W, r, alpha, gamma, norm_mode,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )[0]
 
 
 def normalize_direction(direction: torch.Tensor) -> torch.Tensor:
@@ -2245,6 +2609,10 @@ def apply_edit(
     projection_mode: str = "origin",
     anchor_mean: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
     anchor_provenance: dict[str, Any] | None = None,
+    # Post-norm gain regularization controls (arXiv:2611.17846 App. B.2, issue #1402).
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -2287,6 +2655,9 @@ def apply_edit(
         raise ValueError(f"projection_mode must be one of {PROJECTION_MODES}, got {projection_mode!r} (issue #940)")
     if projection_mode == "mean_anchored" and anchor_mean is None:
         raise ValueError("projection_mode='mean_anchored' requires anchor_mean (mu_safe) (issue #940)")
+    post_norm_mode, post_norm_ridge_factor, post_norm_max_condition = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
 
     if moe_experts is not None and moe_experts not in EXPERT_SCOPES:
         raise ValueError(f"moe_experts must be one of {EXPERT_SCOPES}, got {moe_experts!r}")
@@ -2534,17 +2905,37 @@ def apply_edit(
         return param is not None and (param.device.type != "meta" or offload_holds(model, param_name))
 
     for name in attn_modules:
-        refuse_not_exact(gammas, "attn", _layer_index(name), attn_alphas.get(_layer_index(name), 0.0),
-                         check_gain=writes(f"{name}.weight"))
+        lyr = _layer_index(name)
+        refuse_not_exact(
+            gammas, "attn", lyr, attn_alphas.get(lyr, 0.0),
+            check_gain=writes(f"{name}.weight"),
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+            rows=(rows_for(lyr)[0] if rows_by_layer is None or lyr in rows_by_layer else None),
+        )
     for name in mlp_modules:
-        refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0),
-                         check_gain=writes(f"{name}.weight"))
+        lyr = _layer_index(name)
+        refuse_not_exact(
+            gammas, "mlp", lyr, mlp_alphas.get(lyr, 0.0),
+            check_gain=writes(f"{name}.weight"),
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+            rows=(rows_for(lyr)[0] if rows_by_layer is None or lyr in rows_by_layer else None),
+        )
     for entry in (fused_modules or []):
         layer = _layer_index(entry["parameter"])
-        refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0),
-                         check_gain=fused_entry_edits(model, entry, int(rows.shape[-1])) and writes(entry["parameter"]))
-    # The post-norm gains the correction divides by on the sides this call edits, with their condition against the
-    # limit the input side refuses at: a condition over it is kept and named rather than refused (issue #975).
+        refuse_not_exact(
+            gammas, "mlp", layer, mlp_alphas.get(layer, 0.0),
+            check_gain=fused_entry_edits(model, entry, int(rows.shape[-1])) and writes(entry["parameter"]),
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+            rows=(rows_for(layer)[0] if rows_by_layer is None or layer in rows_by_layer else None),
+        )
+    # The post-norm gains the correction uses on the sides this call edits, with their raw condition, ridge delta,
+    # and effective amplification against GAIN_CONDITION_LIMIT (issue #975, #1402).
     reached: dict[str, dict[int, dict]] = {}
     for kind, layers_reached, alphas in (
             ("attn", [_layer_index(name) for name in attn_modules if writes(f"{name}.weight")], attn_alphas),
@@ -2554,19 +2945,59 @@ def apply_edit(
         for layer in layers_reached:
             gain = (gammas.get(kind) or {}).get(layer)
             if isinstance(gain, torch.Tensor) and float(alphas.get(layer, 0.0)) != 0.0:
-                read = output_gain_read(gain)
-                reached.setdefault(kind, {})[layer] = {key: read[key] for key in
-                                                       ("min_abs", "condition", "over_condition_limit")}
+                read = output_gain_read(
+                    gain,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )
+                reached.setdefault(kind, {})[layer] = {
+                    key: read[key]
+                    for key in ("min_abs", "max_abs", "rms", "condition", "over_condition_limit",
+                                "delta", "effective_amplification", "condition_capped", "mode")
+                }
     if reached:
         from .input_gain import GAIN_CONDITION_LIMIT
 
         over = sorted(f"{kind} {layer}" for kind, by_layer in reached.items()
                       for layer, read in by_layer.items() if read["over_condition_limit"])
+        all_reads = [read for by_layer in reached.values() for read in by_layer.values()]
+        max_raw_cond = max((r["condition"] for r in all_reads if r["condition"] is not None), default=0.0)
+        max_delta = max((r["delta"] for r in all_reads if r["delta"] is not None), default=0.0)
+        max_eff_amp = max((r["effective_amplification"] for r in all_reads
+                           if r["effective_amplification"] is not None), default=0.0)
+        post_norm_warnings: list[str] = []
+        if over:
+            if post_norm_mode == "exact":
+                post_norm_warnings.append(
+                    f"post-norm raw condition exceeds {GAIN_CONDITION_LIMIT} on {len(over)} side(s) "
+                    f"(max={max_raw_cond:.2f}) under raw 'exact' 1/g mode; prefer post_norm_mode='ridge' "
+                    f"(issue #1402)"
+                )
+            else:
+                post_norm_warnings.append(
+                    f"post-norm raw condition exceeds {GAIN_CONDITION_LIMIT} on {len(over)} side(s) "
+                    f"(max_raw_condition={max_raw_cond:.2f}); regularized with mode={post_norm_mode!r} "
+                    f"(max_delta={max_delta:.4g}, max_effective_amplification={max_eff_amp:.2f}) (issue #1402)"
+                )
         stats["post_norm_gain"] = {
-            "by_side": reached, "condition_limit": GAIN_CONDITION_LIMIT, "over_condition_limit": over,
-            "read_as": ("`1/g` was applied on every side named; the sides over the condition limit the input side "
-                        "refuses at are named, as the update on their smallest entries is scaled by up to the "
-                        "condition (issue #975)")}
+            "mode": post_norm_mode,
+            "ridge_factor": (post_norm_ridge_factor if post_norm_mode == "ridge" else None),
+            "max_condition": post_norm_max_condition,
+            "by_side": reached,
+            "condition_limit": GAIN_CONDITION_LIMIT,
+            "over_condition_limit": over,
+            "max_raw_condition": max_raw_cond,
+            "max_delta": max_delta,
+            "max_effective_amplification": max_eff_amp,
+            "warnings": post_norm_warnings,
+            "read_as": (
+                f"post-norm gain correction applied in mode={post_norm_mode!r} "
+                f"(ridge_factor={post_norm_ridge_factor}, max_condition={post_norm_max_condition}); "
+                "sides over GAIN_CONDITION_LIMIT are recorded alongside their ridge delta and effective "
+                "amplification (issue #975, #1402)"
+            ),
+        }
     # A module the record names as read through a gain the rebuild could not read again is refused before any
     # weight is written, and only where the loop below would write it: at a nonzero strength, with the input width
     # the row carries (issue #568, PR #610 review rounds 1 and 2). The width is read off the module's own parameter,
@@ -2739,7 +3170,15 @@ def apply_edit(
         compute = projection_compute_dtype(param, gain)
         r_read = read_rows.to(device=param.device, dtype=compute)
         gain_read = gain.to(compute) if gain is not None else None
-        left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+        left_all = (
+            post_norm_left_factors(
+                r_read, gain_read,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
+            )
+            if gain_read is not None else r_read
+        )
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * len(row_numbers)
         # Added on the device over the experts and read back once after the loop (review round 2).
@@ -2775,7 +3214,10 @@ def apply_edit(
                     # not edited by a different reading than the dense path (issue #151, #132).
                     W_new, W_base, _, factor = edit_one_tensor(
                         W_orig, r_read, alpha, gain, norm_mode,
-                        column_indices=col_idx, nullspace_basis=ns_q)
+                        column_indices=col_idx, nullspace_basis=ns_q,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition)
                     # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
                     # still read the unedited weight without needing a full clone (issue #1068).
                     if col_idx is not None:
@@ -2820,9 +3262,14 @@ def apply_edit(
         # own row, not every row of a stack that is not orthonormal (issue #713). For sparse column or null-space
         # edits, leave only the masked/null-space experts' biases untouched while projecting unmasked experts as usual
         # (issue #1119, issue #1120).
-        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
-                                          r if rows_by_layer is None else read_rows, alpha, gain, undo=undo,
-                                          skip_experts=skip_bias_experts)
+        bias_read = fused_bias_projection(
+            model, name, int(moved.shape[0]), read_rows,
+            r if rows_by_layer is None else read_rows, alpha, gain, undo=undo,
+            skip_experts=skip_bias_experts,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
         if bias_read is not None and bias_read.get("projected"):
             bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):
@@ -3027,7 +3474,10 @@ def apply_edit(
             # the record names the path the classification read (issue #508, review round 1).
             W_new, W_base, col_norms, factor = edit_one_tensor(
                 W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
-                input_gain=(gain if side == "in" else None), column_indices=col_idx, nullspace_basis=ns_q)
+                input_gain=(gain if side == "in" else None), column_indices=col_idx, nullspace_basis=ns_q,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition)
             # Compute `proj_all` before `W.copy_(written)` so float32 weights (where `W_base` aliases `W`)
             # still read the unedited base without needing `W.detach().clone()` (issue #1068).
             if side == "in":
@@ -3038,7 +3488,15 @@ def apply_edit(
                     left_all = r_read
                     proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
-                left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                left_all = (
+                    post_norm_left_factors(
+                        r_read, gain_read,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
+                    )
+                    if gain_read is not None else r_read
+                )
                 if col_idx is not None:
                     if col_idx.numel() == 0:
                         proj_all = torch.zeros((r_read.shape[0], 0), dtype=compute, device=W_base.device)
@@ -3055,13 +3513,13 @@ def apply_edit(
                                 else r_read @ W_base.to(compute))
             written = W_new.to(W.dtype)
             if undo is not None:
-                # The edit's own basis, on the side it acts on: `D⁻¹ Rᵀ` over the output side, `R` (or `R diag(1/g)`
-                # under a gain) over the input side (issue #1046).
+                # The edit's own basis, on the side it acts on: `A` over the output side, `R` (or `R diag(1/g)`
+                # under a gain) over the input side (issue #1046, #1402).
                 rows2d = r_read.reshape(-1, r_read.shape[-1])
                 if side == "in":
                     basis = {"right": rows2d / safe_gain(gain_read) if gain_read is not None else rows2d}
                 else:
-                    basis = {"left": (rows2d / safe_gain(gain_read) if gain_read is not None else rows2d).T}
+                    basis = {"left": left_all.reshape(-1, left_all.shape[-1]).T}
                 written = undo.record(W, written, **basis, name=name)
             with torch.no_grad():
                 W.copy_(written)
@@ -3163,8 +3621,18 @@ def apply_edit(
                 # The bias is read against the rows its weight is read against: under a per-layer stack that is the
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).
                 bias_rows = r if rows_by_layer is None else read_rows
-                taken_b = bias_energy_by_row(b, read_rows, alpha, b_gain)
-                b_projected = project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain)
+                taken_b = bias_energy_by_row(
+                    b, read_rows, alpha, b_gain,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )
+                b_projected = project_out_vector(
+                    b.detach(), bias_rows.to(device=b.device), alpha, b_gain,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )
                 anchor_target = anchor_target_by_layer.get(layer) if projection_mode == "mean_anchored" else None
                 if anchor_target is not None and anchor_target[0] == kind and anchor_target[1] == name:
                     mu_vec = anchor_target[2]
@@ -3173,6 +3641,9 @@ def apply_edit(
                         bias_rows.to(device=b.device),
                         alpha,
                         b_gain,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
                     )
                     b_written = (b_projected.to(torch.float64) + shift_f64).to(b.dtype)
                     if undo is not None:

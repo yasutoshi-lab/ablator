@@ -57,13 +57,20 @@ def test_ablation_hook_inject_adds_constant_vector_regardless_of_projection_sign
     assert op_rec["intervention_formula"] == "y + alpha * c * r"
     assert op_rec["injection_scale"] == pytest.approx(2.0)
 
-    # 2) Post-norm gain D^-1 correction: g * (y + delta) == g * y + alpha * c * r
+    # 2) Post-norm gain D^-1 correction: under post_norm_mode='exact', g * (y + delta) == g * y + alpha * c * r
     g = torch.linspace(0.5, 2.0, hidden)
     fn_post = AblationHook(
-        model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5
+        model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5,
+        post_norm_mode="exact",
     )._make_hook(0, g)
     out_post = fn_post(None, None, y)
     assert torch.allclose(g * out_post, g * y + 2.5 * r, atol=1e-5)
+    # Default ridge mode preserves exact projection shift along r while bounding near-zero gamma amplification (#1402).
+    fn_post_ridge = AblationHook(
+        model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5,
+    )._make_hook(0, g)
+    out_post_ridge = fn_post_ridge(None, None, y)
+    assert torch.allclose((g * out_post_ridge) @ r, (g * y) @ r + 2.5, atol=1e-5)
 
     # 3) Legacy operation='addition' remains backward-compatible projection amplification y + alpha*(y.r)*r
     add_hook = AblationHook(model, [0], r, {0: 1.0}, normalize=False, operation="addition")

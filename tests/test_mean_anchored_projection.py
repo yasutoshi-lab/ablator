@@ -220,6 +220,7 @@ def test_mean_anchored_projection_fixed_point_single_module_and_postnorm_gamma()
         gammas={"attn": {0: gamma}, "mlp": {}},
         projection_mode="mean_anchored",
         anchor_mean=mu_safe,
+        post_norm_mode="exact",
     )
 
     y_edited = o_proj(x) * gamma
@@ -227,9 +228,12 @@ def test_mean_anchored_projection_fixed_point_single_module_and_postnorm_gamma()
     assert torch.allclose(y_edited, expected, atol=1e-5, rtol=1e-5)
     assert stats["anchor_bias_records"][0]["gamma_corrected"] is True
 
-    # Standalone helper check: D * anchor_bias_shift(mu_safe, R, alpha, gamma) == alpha * R^T R mu_safe
-    shift = anchor_bias_shift(mu_safe, R, alpha, gamma)
+    # Standalone helper check: under post_norm_mode='exact', D * anchor_bias_shift == alpha * R^T R mu_safe.
+    shift = anchor_bias_shift(mu_safe, R, alpha, gamma, post_norm_mode="exact")
     assert torch.allclose(shift * gamma, alpha * ((R @ mu_safe) @ R), atol=1e-6)
+    # Under default ridge mode (#1402), the post-norm projection along R matches alpha * R mu_safe identically.
+    shift_ridge = anchor_bias_shift(mu_safe, R, alpha, gamma)
+    assert torch.allclose(R @ (shift_ridge * gamma), alpha * (R @ mu_safe), atol=1e-6)
 
 
 def test_mean_anchored_projection_per_layer_anchor_shapes():

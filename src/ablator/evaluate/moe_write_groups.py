@@ -274,8 +274,14 @@ def _make_projection_hook(
     rows: torch.Tensor,
     alpha: float,
     gamma: torch.Tensor | None = None,
+    *,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> Callable[[torch.nn.Module, tuple[Any, ...], Any], Any]:
-    """Create a forward hook projecting ``y -> y - alpha * D^-1 (R^T (R (D y)))``."""
+    """Create a forward hook projecting ``y -> y - alpha * A (R (D y))`` matching ``edit/weights.py`` (#1402)."""
+    from ..edit.weights import post_norm_left_factors
+
     alpha_f = float(alpha)
 
     def _hook(module: torch.nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
@@ -296,9 +302,13 @@ def _make_projection_hook(
 
         if gamma is not None:
             g = gamma.to(device=y.device, dtype=compute_dtype)
-            inv_g = _safe_inv_gain(g)
-            proj = ((y_f * g) @ r.T) @ r
-            y_new = y_f - alpha_f * (proj * inv_g)
+            left = post_norm_left_factors(
+                r, g,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
+            )
+            y_new = y_f - alpha_f * (((y_f * g) @ r.T) @ left)
         else:
             proj = (y_f @ r.T) @ r
             y_new = y_f - alpha_f * proj

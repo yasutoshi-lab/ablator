@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import torch
 
-from .edit.weights import (ATTENTION_SUFFIXES, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
-                           classify_expert, find_edit_modules, refuse_not_exact, safe_gain)
+from .edit.weights import (ATTENTION_SUFFIXES, DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE,
+                           DEFAULT_POSTNORM_RIDGE_FACTOR, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
+                           classify_expert, find_edit_modules, post_norm_left_factors, refuse_not_exact,
+                           safe_gain, validate_post_norm_options)
 from .provenance import real_device
 from .evaluate.clamp import ClampReading
 
@@ -215,7 +217,11 @@ class AblationHook:
                  # fixed point. When None, preserves the zero-overhead standard projection fast path.
                  reference_point: torch.Tensor | None = None,
                  # Optional constant-vector scale c for operation='inject' (y + alpha * c * r, issue #387).
-                 injection_scale: float | int | torch.Tensor | list[float] | tuple[float, ...] | None = None):
+                 injection_scale: float | int | torch.Tensor | list[float] | tuple[float, ...] | None = None,
+                 # Post-norm gain regularization controls matching edit/weights.py (issue #1402).
+                 post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                 post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                 post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -261,6 +267,11 @@ class AblationHook:
         self.clamp = clamp
         self.reference_point = _validate_reference_point(reference_point, direction)
         self.injection_scale = _validate_injection_scale(injection_scale, direction)
+        (
+            self.post_norm_mode,
+            self.post_norm_ridge_factor,
+            self.post_norm_max_condition,
+        ) = validate_post_norm_options(post_norm_mode, post_norm_ridge_factor, post_norm_max_condition)
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -478,11 +489,20 @@ class AblationHook:
                 d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
+        left_r = (
+            post_norm_left_factors(
+                r, g,
+                post_norm_mode=self.post_norm_mode,
+                post_norm_ridge_factor=self.post_norm_ridge_factor,
+                post_norm_max_condition=self.post_norm_max_condition,
+            )
+            if (g is not None and r.dim() != 0) else r
+        )
         ref = self.reference_point.to(device, torch.float32) if self.reference_point is not None else None
-        # Per-device caches inside the hook closure avoid repeated `.to()` and `safe_gain()` per token (#1081, #1122).
+        # Per-device caches inside the hook closure avoid repeated `.to()` and left-factor computation per token (#1081, #1122, #1402).
         r_by_dev: dict[torch.device, torch.Tensor] = {r.device: r}
+        left_r_by_dev: dict[torch.device, torch.Tensor] = {left_r.device: left_r}
         g_by_dev: dict[torch.device, torch.Tensor] = {g.device: g} if g is not None else {}
-        inv_g_by_dev: dict[torch.device, torch.Tensor] = ({g.device: safe_gain(g)} if g is not None else {})
         ref_by_dev: dict[torch.device, torch.Tensor] = {ref.device: ref} if ref is not None else {}
         scale = self.injection_scale.to(device, torch.float32) if self.injection_scale is not None else None
         scale_by_dev: dict[torch.device, torch.Tensor] = {scale.device: scale} if scale is not None else {}
@@ -504,16 +524,17 @@ class AblationHook:
             if r_local is None:
                 r_local = r.to(dev)
                 r_by_dev[dev] = r_local
+            left_r_local = left_r_by_dev.get(dev)
+            if left_r_local is None:
+                left_r_local = left_r.to(dev)
+                left_r_by_dev[dev] = left_r_local
             if g is not None:
                 g_local = g_by_dev.get(dev)
                 if g_local is None:
                     g_local = g.to(dev)
                     g_by_dev[dev] = g_local
-                    inv_g_by_dev[dev] = safe_gain(g_local)
-                safe_g_local = inv_g_by_dev[dev]
             else:
                 g_local = None
-                safe_g_local = None
             if ref is not None:
                 ref_local = ref_by_dev.get(dev)
                 if ref_local is None:
@@ -530,16 +551,15 @@ class AblationHook:
                 scale_local = None
 
             if self.operation == "inject" and r_local.dim() != 0:
-                # Constant-vector activation addition: y + alpha * c * r (independent of y . r, issue #387).
-                delta = _constant_injection_delta(r_local, alpha, scale_local)
-                if safe_g_local is not None:
-                    delta = delta / safe_g_local
+                # Constant-vector activation addition: y + alpha * c * a (using post-norm left factor when gamma is set,
+                # issue #387, #1402).
+                delta = _constant_injection_delta(left_r_local, alpha, scale_local)
                 if isinstance(output, tuple):
                     y = output[0].float()
                     return (y + delta).to(output[0].dtype), *output[1:]
                 return (output.float() + delta).to(output.dtype)
 
-            def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+            def project_out(y_raw: torch.Tensor, y_eff: torch.Tensor) -> torch.Tensor:
                 # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
                 # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
                 # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
@@ -558,11 +578,14 @@ class AblationHook:
                             "read_as": "a routed expert reads only the tokens its router picked, so its rows cannot "
                                        "be read as items and positions; neither the clamp level nor the firing "
                                        "level is read on it, and it is left as it answered (issue #470)"})
-                    return torch.zeros_like(y_eff)
+                    return torch.zeros_like(y_raw)
                 flat = flattened_items(y_eff, self.clamp)
                 if flat is not None:
-                    return project_out(y_eff.reshape(flat, -1, y_eff.shape[-1])).reshape(y_eff.shape)
-                # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
+                    return project_out(
+                        y_raw.reshape(flat, -1, y_raw.shape[-1]),
+                        y_eff.reshape(flat, -1, y_eff.shape[-1]),
+                    ).reshape(y_raw.shape)
+                # rank-1: alpha ((g * y) . r) a ; subspace: alpha ((g * y) . R^T) A^T
                 if r_local.dim() == 0:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
                     # the squared scale applied to the whole output. Reading it as a scalar keeps the run from
@@ -580,7 +603,7 @@ class AblationHook:
                                 "read_as": "the scalar control is a scale, not a direction, so neither the clamp "
                                            "level nor the firing level can be read on it. The control keeps the "
                                            "scaled-identity reading (issue #152)"})
-                    return alpha * (r_local * r_local) * y_eff
+                    return alpha * (r_local * r_local) * y_raw
                 y_proj = (y_eff - ref_local) if ref_local is not None else y_eff
                 if self.clamp is None:
                     component = (y_proj @ r_local.T) if r_local.dim() == 2 else (y_proj @ r_local)
@@ -601,22 +624,18 @@ class AblationHook:
                     changed = self.clamp.mask(sizes, is_prefill=(int(sizes.shape[1]) > 1) or None,
                                               module_key=self._module_key(module_name, layer))
                     taken = apply_change(taken, changed)
-                if r_local.dim() == 1:
-                    return alpha * taken.unsqueeze(-1) * r_local
-                return alpha * taken @ r_local
+                if left_r_local.dim() == 1:
+                    return alpha * taken.unsqueeze(-1) * left_r_local
+                return alpha * taken @ left_r_local
 
             if isinstance(output, tuple):
                 y = output[0].float()
                 y_eff = g_local * y if g_local is not None else y
-                delta = project_out(y_eff)
-                if safe_g_local is not None:
-                    delta = delta / safe_g_local
+                delta = project_out(y, y_eff)
                 return (y - delta if self.operation == "removal" else y + delta).to(output[0].dtype), *output[1:]
             y = output.float()
             y_eff = g_local * y if g_local is not None else y
-            delta = project_out(y_eff)
-            if safe_g_local is not None:
-                delta = delta / safe_g_local
+            delta = project_out(y, y_eff)
             return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook
@@ -750,11 +769,27 @@ class AblationHook:
         strength 0 and put the strengths on it afterwards (the clamp reading) calls it again once they are put
         (issue #472).
         """
+        dir_rows = None
+        if torch.is_tensor(self.direction) and self.direction.dim() >= 1:
+            d = self.direction
+            if self.normalize:
+                d = (
+                    d / d.norm().clamp_min(1e-12)
+                    if d.dim() == 1
+                    else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                )
+            dir_rows = d
         for name in self._modules:
             layer, kind = self._side(name)
             if kind != "input":
                 alpha = self.strength_for(name, layer) if self.strengths_active else self.alphas.get(layer, 0.0)
-                refuse_not_exact(self.gammas, kind, layer, alpha)
+                refuse_not_exact(
+                    self.gammas, kind, layer, alpha,
+                    post_norm_mode=self.post_norm_mode,
+                    post_norm_ridge_factor=self.post_norm_ridge_factor,
+                    post_norm_max_condition=self.post_norm_max_condition,
+                    rows=dir_rows,
+                )
 
     def attach(self) -> "AblationHook":
         self._modules = self._resolve_submodules()

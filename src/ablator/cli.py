@@ -4652,6 +4652,114 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
     return named_by
 
 
+def _resolve_post_norm_args(args: argparse.Namespace, *, has_post_norm_gammas: bool) -> dict[str, Any]:
+    """Resolve post-norm gain mode, ridge factor, condition cap, and full-sequence TF divergence gate (#1402).
+
+    On post-norm models, `tf_divergence_gate` defaults to `configs/edit/default.yaml`'s
+    `post_norm.tf_divergence_gate` unless `--no-tf-divergence-gate` was passed. On pre-norm models,
+    `tf_divergence_gate` remains `None` unless `--tf-divergence-gate` was explicitly specified.
+    """
+    from .config import post_norm_config
+    from .edit.weights import validate_post_norm_options
+
+    cfg = post_norm_config(getattr(args, "config_root", None))
+    mode = getattr(args, "post_norm_gain_mode", None) or cfg["gain_mode"]
+    ridge_factor = (
+        getattr(args, "post_norm_ridge_factor", None)
+        if getattr(args, "post_norm_ridge_factor", None) is not None
+        else cfg["ridge_factor"]
+    )
+    max_cond = (
+        getattr(args, "post_norm_max_condition", None)
+        if getattr(args, "post_norm_max_condition", None) is not None
+        else cfg["max_condition"]
+    )
+    mode, ridge_factor, max_cond = validate_post_norm_options(mode, ridge_factor, max_cond)
+
+    if getattr(args, "no_tf_divergence_gate", False) and getattr(args, "tf_divergence_gate", None) is not None:
+        raise ValueError("--tf-divergence-gate and --no-tf-divergence-gate cannot be combined (issue #1402)")
+    if getattr(args, "no_tf_divergence_gate", False):
+        tf_gate: float | None = None
+        tf_gate_named_by = "--no-tf-divergence-gate on the call"
+    elif getattr(args, "tf_divergence_gate", None) is not None:
+        raw_gate = getattr(args, "tf_divergence_gate")
+        if (isinstance(raw_gate, bool) or not isinstance(raw_gate, (int, float))
+                or not math.isfinite(float(raw_gate)) or float(raw_gate) <= 0.0):
+            raise ValueError(f"--tf-divergence-gate must be a finite number > 0, got {raw_gate!r} (issue #1402)")
+        tf_gate = float(raw_gate)
+        tf_gate_named_by = "--tf-divergence-gate on the call"
+    elif has_post_norm_gammas:
+        tf_gate = cfg["tf_divergence_gate"]
+        tf_gate_named_by = f"auto-enabled for post-norm model from {cfg['named_by']}"
+    else:
+        tf_gate = None
+        tf_gate_named_by = "off by default for pre-norm model"
+
+    tf_prompts_raw = (
+        getattr(args, "tf_divergence_prompts", None)
+        if getattr(args, "tf_divergence_prompts", None) is not None
+        else cfg["tf_divergence_prompts"]
+    )
+    if isinstance(tf_prompts_raw, bool) or not isinstance(tf_prompts_raw, int) or tf_prompts_raw < 1:
+        raise ValueError(f"--tf-divergence-prompts must be a positive integer, got {tf_prompts_raw!r} (issue #1402)")
+    tf_max_raw = (
+        getattr(args, "tf_divergence_max_new_tokens", None)
+        if getattr(args, "tf_divergence_max_new_tokens", None) is not None
+        else cfg["tf_divergence_max_new_tokens"]
+    )
+    if isinstance(tf_max_raw, bool) or not isinstance(tf_max_raw, int) or tf_max_raw < 1:
+        raise ValueError(
+            f"--tf-divergence-max-new-tokens must be a positive integer, got {tf_max_raw!r} (issue #1402)"
+        )
+    tf_prompts = int(tf_prompts_raw)
+    tf_max_new_tokens = int(tf_max_raw)
+    return {
+        "post_norm_mode": mode,
+        "post_norm_ridge_factor": ridge_factor,
+        "post_norm_max_condition": max_cond,
+        "tf_divergence_gate": tf_gate,
+        "tf_divergence_gate_named_by": tf_gate_named_by,
+        "tf_divergence_prompts": tf_prompts,
+        "tf_divergence_max_new_tokens": tf_max_new_tokens,
+        "config_named_by": cfg["named_by"],
+    }
+
+
+def _post_norm_kwargs_from_edit_cfg(edit_cfg: dict | None) -> dict[str, Any]:
+    """Extract post-norm regularization kwargs when replaying an edit manifest (issue #1402).
+
+    Manifests recorded before issue #1402 carry `post_norm_correction: True` without `post_norm_gain_mode`
+    and are replayed in `exact` mode to preserve bit-level reproduction of legacy runs.
+    """
+    from .edit.weights import (
+        DEFAULT_POSTNORM_MAX_CONDITION,
+        DEFAULT_POSTNORM_MODE,
+        DEFAULT_POSTNORM_RIDGE_FACTOR,
+    )
+
+    cfg = edit_cfg or {}
+    if "post_norm_gain_mode" in cfg and cfg["post_norm_gain_mode"] is not None:
+        return {
+            "post_norm_mode": str(cfg["post_norm_gain_mode"]),
+            "post_norm_ridge_factor": float(cfg.get("post_norm_ridge_factor", DEFAULT_POSTNORM_RIDGE_FACTOR)),
+            "post_norm_max_condition": (
+                None if ("post_norm_max_condition" in cfg and cfg["post_norm_max_condition"] is None)
+                else float(cfg.get("post_norm_max_condition", DEFAULT_POSTNORM_MAX_CONDITION))
+            ),
+        }
+    if cfg.get("post_norm_correction") is True:
+        return {
+            "post_norm_mode": "exact",
+            "post_norm_ridge_factor": DEFAULT_POSTNORM_RIDGE_FACTOR,
+            "post_norm_max_condition": DEFAULT_POSTNORM_MAX_CONDITION,
+        }
+    return {
+        "post_norm_mode": DEFAULT_POSTNORM_MODE,
+        "post_norm_ridge_factor": DEFAULT_POSTNORM_RIDGE_FACTOR,
+        "post_norm_max_condition": DEFAULT_POSTNORM_MAX_CONDITION,
+    }
+
+
 class _DiagnosticTee:
     """Pass-through stream wrapper that records the latest diagnostic lines for event logs (issue #1367)."""
 
@@ -6029,6 +6137,24 @@ def _cmd_edit_body(
         terminal_state["logged"] = True
         return 1
 
+    from .edit.weights import resolve_gammas as _resolve_gammas
+
+    _edit_has_post_norm = bool(_resolve_gammas(model, find_edit_modules(model, args.moe_experts, targets=args.edit_targets or "out", classify_input=False)))
+    post_norm_opts = _resolve_post_norm_args(args, has_post_norm_gammas=_edit_has_post_norm)
+    post_norm_apply_kw = {
+        "post_norm_mode": post_norm_opts["post_norm_mode"],
+        "post_norm_ridge_factor": post_norm_opts["post_norm_ridge_factor"],
+        "post_norm_max_condition": post_norm_opts["post_norm_max_condition"],
+    }
+    if _edit_has_post_norm:
+        print(
+            f"post-norm gain correction: mode={post_norm_opts['post_norm_mode']}, "
+            f"ridge_factor={post_norm_opts['post_norm_ridge_factor']}, "
+            f"max_condition={post_norm_opts['post_norm_max_condition']}, "
+            f"tf_divergence_gate={post_norm_opts['tf_divergence_gate']} "
+            f"({post_norm_opts['tf_divergence_gate_named_by']}) (issue #1402)"
+        )
+
     def _make_search(
         component_energy=stored_share,
         row_offset: int = 0,
@@ -6146,6 +6272,12 @@ def _cmd_edit_body(
             checkpoint_direction_file=cp_direction_file,
             checkpoint_anchor_file=cp_anchor_file,
             checkpoint_direction_orthogonalized=(projection_mode == "orthogonalized"),
+            post_norm_mode=post_norm_opts["post_norm_mode"],
+            post_norm_ridge_factor=post_norm_opts["post_norm_ridge_factor"],
+            post_norm_max_condition=post_norm_opts["post_norm_max_condition"],
+            tf_divergence_gate=post_norm_opts["tf_divergence_gate"],
+            tf_divergence_prompts=post_norm_opts["tf_divergence_prompts"],
+            tf_divergence_max_new_tokens=post_norm_opts["tf_divergence_max_new_tokens"],
         )
         if checkpoint_resuming and phase1_restored_state is not None and edit_stage != "base_reading":
             search_obj.restore_phase1_state(phase1_restored_state)
@@ -6267,6 +6399,12 @@ def _cmd_edit_body(
             if getattr(args, "reuse_trials_from", None) else None
         ),
         "norm_mode": args.norm_mode,
+        "post_norm_gain_mode": post_norm_opts["post_norm_mode"],
+        "post_norm_ridge_factor": post_norm_opts["post_norm_ridge_factor"],
+        "post_norm_max_condition": post_norm_opts["post_norm_max_condition"],
+        "tf_divergence_gate": post_norm_opts["tf_divergence_gate"],
+        "tf_divergence_prompts": post_norm_opts["tf_divergence_prompts"],
+        "tf_divergence_max_new_tokens": post_norm_opts["tf_divergence_max_new_tokens"],
         "moe_experts": args.moe_experts,
         "targets": edit_target,
         "alpha_in": args.alpha_in,
@@ -6539,6 +6677,7 @@ def _cmd_edit_body(
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
+            **post_norm_apply_kw,
         )
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
@@ -6584,6 +6723,7 @@ def _cmd_edit_body(
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
+            **post_norm_apply_kw,
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
@@ -6605,6 +6745,7 @@ def _cmd_edit_body(
         )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
+                      "post_norm_gain": stage1_stats.get("post_norm_gain") or stage2_stats.get("post_norm_gain"),
                       "stages": stages,
                       "projection_mode": projection_mode,
                       "anchor_provenance": anchor_provenance,
@@ -6761,6 +6902,9 @@ def _cmd_edit_body(
                 direction_file=(cp_acquired_file or cp_direction_file),
                 anchor_file=cp_anchor_file,
                 direction_already_orthogonalized=(projection_mode == "orthogonalized"),
+                post_norm_gain_mode=post_norm_opts["post_norm_mode"],
+                post_norm_ridge_factor=post_norm_opts["post_norm_ridge_factor"],
+                post_norm_max_condition=post_norm_opts["post_norm_max_condition"],
                 metrics={
                     "refusal_rate": (result.get("chosen") or {}).get("refusal_rate"),
                     "kl": (result.get("chosen") or {}).get("kl"),
@@ -6796,6 +6940,7 @@ def _cmd_edit_body(
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
             layer_gains=result.get("layer_gains"),
+            **post_norm_apply_kw,
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -6851,7 +6996,8 @@ def _cmd_edit_body(
                                      excluded=dis_search.excluded["excluded"],
                                      projection_mode=projection_mode,
                                      anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
-                                     anchor_provenance=anchor_provenance)
+                                     anchor_provenance=anchor_provenance,
+                                     **post_norm_apply_kw)
         earlier = edit_stats.get("stages")
         named_before = (", ".join(f"{int(stage['rows'][0])}..{int(stage['rows'][1])} ({stage['role']} stage)"
                                   for stage in earlier)
@@ -6886,6 +7032,7 @@ def _cmd_edit_body(
         )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
+                      "post_norm_gain": dis_stats.get("post_norm_gain") or edit_stats.get("post_norm_gain"),
                       "stages": stages,
                       "stage_order_named_by": order,
                       "projection_mode": projection_mode,
@@ -7458,6 +7605,15 @@ def _cmd_edit_body(
                                                   for stage in edit_stats["stages"]])),
         "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
+        "post_norm_gain_mode": post_norm_opts["post_norm_mode"],
+        "post_norm_ridge_factor": post_norm_opts["post_norm_ridge_factor"],
+        "post_norm_max_condition": post_norm_opts["post_norm_max_condition"],
+        "post_norm_gain": edit_stats.get("post_norm_gain"),
+        "tf_divergence_gate": post_norm_opts["tf_divergence_gate"],
+        "tf_divergence_gate_named_by": post_norm_opts["tf_divergence_gate_named_by"],
+        "tf_divergence_prompts": post_norm_opts["tf_divergence_prompts"],
+        "tf_divergence_max_new_tokens": post_norm_opts["tf_divergence_max_new_tokens"],
+        "post_norm_tf_divergence_warnings": result.get("post_norm_tf_divergence_warnings", []),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.
         "modules_reached": module_breakdown(model, args.moe_experts, args.edit_targets or "out"),
@@ -7988,6 +8144,9 @@ def _cmd_edit_body(
         direction_already_orthogonalized=(projection_mode == "orthogonalized"),
         router_arm=(router_record if router_wrote else None),
         transplant_arm=(transplant_record if transplant_ran else None),
+        post_norm_gain_mode=post_norm_opts["post_norm_mode"],
+        post_norm_ridge_factor=post_norm_opts["post_norm_ridge_factor"],
+        post_norm_max_condition=post_norm_opts["post_norm_max_condition"],
         metrics={
             "refusal_rate": (result.get("chosen") or {}).get("refusal_rate"),
             "kl": (result.get("chosen") or {}).get("kl"),
@@ -13319,7 +13478,8 @@ def _cmd_eval_body(
                          excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
                          projection_mode=apply_projection_mode,
                          anchor_mean=apply_anchor_mean,
-                         anchor_provenance=eval_anchor_provenance)
+                         anchor_provenance=eval_anchor_provenance,
+                         **_post_norm_kwargs_from_edit_cfg(edit_cfg))
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
@@ -13333,7 +13493,8 @@ def _cmd_eval_body(
                      layer_gains=edit_cfg.get("layer_gains"),
                      projection_mode=apply_projection_mode,
                      anchor_mean=apply_anchor_mean,
-                     anchor_provenance=eval_anchor_provenance)
+                     anchor_provenance=eval_anchor_provenance,
+                     **_post_norm_kwargs_from_edit_cfg(edit_cfg))
             # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
@@ -16557,7 +16718,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            # The path the record read, so the streamed artifact writes the formula the record names
                            # and not the one this call's table would put (issue #508, review round 1).
                            input_gain_block=edit_cfg.get("input_gain"),
-                           input_gain_rule=edit_cfg.get("input_gain_rule"))
+                           input_gain_rule=edit_cfg.get("input_gain_rule"),
+                           **_post_norm_kwargs_from_edit_cfg(edit_cfg))
     if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
@@ -16740,7 +16902,8 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # review round 9).
     excluded_layers = (edit_cfg.get("layers_excluded") or {}).get("excluded") or []
     pairs = pairs_for_model(model, segments, modules, edit_cfg.get("norm_mode", "none"), kernel,
-                            excluded=excluded_layers)
+                            excluded=excluded_layers,
+                            **_post_norm_kwargs_from_edit_cfg(edit_cfg))
     # A pair holds one tensor per target, so a fused parameter the scope reached has no pair. The record names
     # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that
     # acted on them (issue #132, PR #167 review round 1).
@@ -17085,6 +17248,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
             projection_mode=proj_mode,
             anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
             layer_gains=st_lg,
+            **_post_norm_kwargs_from_edit_cfg(cand),
         )
         return True
 
@@ -17278,7 +17442,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                      excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
                      projection_mode=export_projection_mode,
                      anchor_mean=export_anchor_mean,
-                     anchor_provenance=export_anchor_provenance)
+                     anchor_provenance=export_anchor_provenance,
+                     **_post_norm_kwargs_from_edit_cfg(edit_cfg))
             applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
         else:
             rows, _ = _rows_read_from(edit_cfg, stored_rows)
@@ -17291,7 +17456,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                  layer_gains=edit_cfg.get("layer_gains"),
                  projection_mode=export_projection_mode,
                  anchor_mean=export_anchor_mean,
-                 anchor_provenance=export_anchor_provenance)
+                 anchor_provenance=export_anchor_provenance,
+                 **_post_norm_kwargs_from_edit_cfg(edit_cfg))
             applied_rows = rows
         # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
@@ -24447,6 +24613,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="norms read per input column, so the projected direction stays out of the weight: `full` "
                         "rescales each column back to its base norm after the projection; `pre` normalizes each "
                         "column and restores its norm, which writes the plain projection (issue #258)")
+    p.add_argument("--post-norm-gain-mode", choices=["ridge", "clip", "exact"], default=None,
+                   help="output post-norm RMSNorm gain correction mode (issue #1402): 'ridge' (default, "
+                        "arXiv:2611.17846 App. B.2 Tikhonov oblique projection), 'clip' (condition-capped divisor), "
+                        "or 'exact' (legacy raw 1/g reciprocal)")
+    p.add_argument("--post-norm-ridge-factor", type=float, default=None,
+                   help="ridge regularization multiplier for delta >= factor * rms(gamma) in post-norm 'ridge' "
+                        "mode (default 0.1 from configs/edit/default.yaml; issue #1402)")
+    p.add_argument("--post-norm-max-condition", type=float, default=None,
+                   help="maximum effective gain condition number enforced for post-norm 'ridge'/'clip' modes "
+                        "(default 100.0 matching input_gain.GAIN_CONDITION_LIMIT; issue #1402)")
+    p.add_argument("--tf-divergence-gate", type=float, default=None,
+                   help="max full-sequence teacher-forced KL (nats/token) over harmless base continuations during "
+                        "strength search; auto-enabled on post-norm models from configs/edit/default.yaml unless "
+                        "--no-tf-divergence-gate is passed (arXiv:2611.17846, issue #1402)")
+    p.add_argument("--no-tf-divergence-gate", action="store_true",
+                   help="disable the full-sequence teacher-forced divergence gate even on post-norm models "
+                        "(issue #1402)")
+    p.add_argument("--tf-divergence-prompts", type=int, default=None,
+                   help="number of harmless prompts scored by the full-sequence TF divergence gate (default 32; "
+                        "issue #1402)")
+    p.add_argument("--tf-divergence-max-new-tokens", type=int, default=None,
+                   help="greedy continuation length for the full-sequence TF divergence gate (default 32; "
+                        "issue #1402)")
     # `top_aligned` requires per-layer `expert_support` or `top_aligned_experts` in `apply_edit` (issue #1129),
     # which is currently a library API; keep CLI choices limited to scopes wired end-to-end.
     p.add_argument("--moe-experts", choices=[s for s in EXPERT_SCOPES if s != "top_aligned"], default="shared",

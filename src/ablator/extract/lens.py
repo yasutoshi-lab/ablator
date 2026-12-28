@@ -23,7 +23,8 @@ from typing import Any
 
 import torch
 
-from ablator.edit.weights import project_out_rows, safe_gain
+from ablator.edit.weights import (DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE,
+                                  DEFAULT_POSTNORM_RIDGE_FACTOR, project_out_rows, project_out_vector)
 
 TOP_K = 10
 # The block a randomized SVD reads: k directions plus the columns the iteration oversamples, so the top k are
@@ -173,7 +174,10 @@ def normalized_rows(basis: torch.Tensor) -> torch.Tensor:
 
 def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden: int,
                   edit_gains: torch.Tensor | None = None, norm_mode: str = "none",
-                  name: str | None = None) -> torch.Tensor | None:
+                  name: str | None = None, *,
+                  post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                  post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                  post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> torch.Tensor | None:
     """The delta the edit writes on a matrix read with the residual axis as dim 0 (issue #99, #66).
 
     This is the math `apply_edit` applies: the rows are normalized on their own, the projection is sandwiched by
@@ -200,15 +204,22 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
         # A residual-sized vector is one column of the matrix path, so `full` rescales it as a column, to its own
         # norm (issue #258).
         base_rows = a
-        gain_read = gain * base_rows if gain is not None else base_rows
-        projected = gain_read - alpha * sum((row @ gain_read) * row for row in rows)
-        if gain is not None:
-            projected = projected / safe_gain(gain)
+        projected = project_out_vector(
+            base_rows, rows, alpha, gain,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
         if norm_mode == "full":
             projected = projected * (float(base_rows.norm()) / max(float(projected.norm()), 1e-12))
         return projected - a
     base_rows = a
-    projected = project_out_rows(base_rows, rows, alpha, gain)
+    projected = project_out_rows(
+        base_rows, rows, alpha, gain,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    )
     if norm_mode == "full":
         factor = (base_rows.norm(dim=0) / projected.norm(dim=0).clamp_min(1e-12)).reshape(1, -1)
         projected = projected * factor

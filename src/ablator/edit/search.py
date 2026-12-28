@@ -74,7 +74,12 @@ from ..evaluate.budget_curve import (
     compute_candidate_budget_curve,
     selectable_ids_from_search,
 )
-from ..evaluate.divergence import first_token_kl
+from ..evaluate.divergence import (
+    base_greedy_continuations,
+    base_teacher_forced_logprobs,
+    first_token_kl,
+    teacher_forced_kl,
+)
 from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import (
     REFUSAL_LABELS,
@@ -595,6 +600,13 @@ class StrengthSearch:
         checkpoint_direction_file: str | None = None,
         checkpoint_anchor_file: str | None = None,
         checkpoint_direction_orthogonalized: bool = False,
+        # Post-norm gain regularization and full-sequence teacher-forced divergence gate (issue #1402).
+        post_norm_mode: str = "ridge",
+        post_norm_ridge_factor: float = 0.1,
+        post_norm_max_condition: float | None = 100.0,
+        tf_divergence_gate: float | None = None,
+        tf_divergence_prompts: int = 32,
+        tf_divergence_max_new_tokens: int = 32,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -659,6 +671,41 @@ class StrengthSearch:
         self.input_gains = gains_from_record(model, self.modules, self.modules.get("attn_in") or [])
         self.input_gain_by_name = (self.modules.get("input_gain") or {}).get("per_module") or {}
         self.gammas = resolve_gammas(model, self.modules)
+        from .weights import validate_post_norm_options
+
+        (
+            self.post_norm_mode,
+            self.post_norm_ridge_factor,
+            self.post_norm_max_condition,
+        ) = validate_post_norm_options(post_norm_mode, post_norm_ridge_factor, post_norm_max_condition)
+        if tf_divergence_gate is not None:
+            if (isinstance(tf_divergence_gate, bool)
+                    or not isinstance(tf_divergence_gate, (int, float))
+                    or not math.isfinite(float(tf_divergence_gate))
+                    or float(tf_divergence_gate) <= 0.0):
+                raise ValueError(
+                    f"tf_divergence_gate must be None or a finite number > 0, got {tf_divergence_gate!r} (issue #1402)"
+                )
+            self.tf_divergence_gate: float | None = float(tf_divergence_gate)
+        else:
+            self.tf_divergence_gate = None
+        if isinstance(tf_divergence_prompts, bool) or not isinstance(tf_divergence_prompts, int) or tf_divergence_prompts < 1:
+            raise ValueError(
+                f"tf_divergence_prompts must be a positive integer, got {tf_divergence_prompts!r} (issue #1402)"
+            )
+        if (isinstance(tf_divergence_max_new_tokens, bool)
+                or not isinstance(tf_divergence_max_new_tokens, int)
+                or tf_divergence_max_new_tokens < 1):
+            raise ValueError(
+                f"tf_divergence_max_new_tokens must be a positive integer, got {tf_divergence_max_new_tokens!r} "
+                "(issue #1402)"
+            )
+        self.tf_divergence_prompts = int(tf_divergence_prompts)
+        self.tf_divergence_max_new_tokens = int(tf_divergence_max_new_tokens)
+        self._tf_base_items: list[tuple[torch.Tensor, int]] | None = None
+        self._tf_base_logprobs: list[torch.Tensor] | None = None
+        self._tf_scored_stop: dict[str, Any] = {}
+        self._post_norm_tf_warnings: list[dict[str, Any]] = []
         self.harmful_dev = harmful_dev
         self.harmless = harmless
         self.benign = benign
@@ -1209,6 +1256,19 @@ class StrengthSearch:
                 result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
                                                 "gate": self.overrefusal_gate}
             result["over_ok"] = over_ok
+        if self.tf_divergence_gate is not None:
+            prior_tf = prior.get("tf_divergence")
+            if isinstance(prior_tf, (int, float)) and not isinstance(prior_tf, bool):
+                tf_ok = bool(float(prior_tf) <= float(self.tf_divergence_gate))
+                result["tf_divergence_ok"] = tf_ok
+            else:
+                result["tf_divergence_ok"] = False
+                result["tf_divergence_not_read"] = (
+                    "the earlier run did not measure full-sequence teacher-forced divergence, so the gate is not "
+                    "read as a pass (issue #1402)"
+                )
+        else:
+            result.setdefault("tf_divergence_ok", True)
         self._attach_selection_score(result)
         self.trace.trials.append(result)
         self._measured_by_point[key] = result
@@ -1302,11 +1362,149 @@ class StrengthSearch:
             trial_id=trial_id,
         )
 
+    def _has_post_norm_gammas(self) -> bool:
+        """Whether this model carries non-None post-norm gain tensors on any output side (issue #1402)."""
+        gammas = getattr(self, "gammas", None) or {}
+        return any(
+            v is not None
+            for side in ("attn", "mlp")
+            for v in (gammas.get(side) or {}).values()
+        )
+
+    def _post_norm_edit_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments forwarding post-norm gain regularization into `apply_edit` (issue #1402)."""
+        return {
+            "post_norm_mode": getattr(self, "post_norm_mode", "ridge"),
+            "post_norm_ridge_factor": getattr(self, "post_norm_ridge_factor", 0.1),
+            "post_norm_max_condition": getattr(self, "post_norm_max_condition", 100.0),
+        }
+
+    def _tf_divergence_subset(self) -> PromptSet:
+        n = min(int(getattr(self, "tf_divergence_prompts", 32) or 32), len(self.harmless.prompts))
+        return PromptSet(f"{self.harmless.name}/tf_gate", list(self.harmless.prompts[:n]))
+
+    def _ensure_tf_divergence_base(self) -> None:
+        """Lazily precompute base greedy continuations and CPU log-probs while base weights are pristine (#1402)."""
+        if getattr(self, "tf_divergence_gate", None) is None:
+            return
+        if self._tf_base_items is not None:
+            return
+        if self._server_skips_local_weights():
+            return
+        subset = self._tf_divergence_subset()
+        if not subset.prompts:
+            self._tf_base_items = []
+            self._tf_base_logprobs = None
+            return
+        from ..base_reading import is_recording, is_replay, prompts_key
+
+        max_toks = int(getattr(self, "tf_divergence_max_new_tokens", 32) or 32)
+        tf_key = prompts_key("tf_divergence_base", subset.prompts, max_toks)
+        if is_replay(self.base_model):
+            items, logprobs, record = self.base_model.value(tf_key)
+            self._tf_base_items = items
+            self._tf_base_logprobs = logprobs
+            self._tf_scored_stop = dict(record or {})
+            return
+        gen_model = self.base_model if self.base_model is not None else self.model
+        continuations = getattr(self, "_tf_continuations", None)
+        if continuations is None:
+            continuations = base_greedy_continuations(
+                gen_model,
+                self.tokenizer,
+                subset,
+                max_new_tokens=max_toks,
+                batch_size=self.batch_size,
+            )
+            self._tf_continuations = continuations
+        record: dict[str, Any] = {}
+        items, logprobs = base_teacher_forced_logprobs(
+            gen_model,
+            self.tokenizer,
+            subset,
+            continuations,
+            batch_size=self.batch_size,
+            record=record,
+        )
+        self._tf_scored_stop = record
+        self._tf_base_items = items
+        self._tf_base_logprobs = logprobs
+        if is_recording(self.base_model):
+            self.base_model.keep_value(tf_key, (items, logprobs, dict(record)))
+
+    def _measure_tf_divergence(self) -> tuple[float | None, str | None]:
+        """Measure full-sequence teacher-forced KL(base || edited) over cached harmless continuations (#1402)."""
+        if self._server_skips_local_weights():
+            return None, (
+                "full-sequence teacher-forced divergence requires local edited logits, which are not held when "
+                "using a remote cvec trial server without local weights (issue #1402)"
+            )
+        subset = self._tf_divergence_subset()
+        if not subset.prompts:
+            return None, "no harmless prompts available for full-sequence teacher-forced divergence (issue #1402)"
+        if not self._tf_base_items or self._tf_base_logprobs is None:
+            return None, (
+                "base continuation log-probs could not be read (model stub exposes no logits or empty continuation "
+                "span), so teacher-forced divergence gate was not read as a pass (issue #1402)"
+            )
+        val = teacher_forced_kl(
+            self.base_model,
+            self.model,
+            self.tokenizer,
+            subset,
+            base_items=self._tf_base_items,
+            base_logprobs=self._tf_base_logprobs,
+            batch_size=self.batch_size,
+        )
+        if val is None or not math.isfinite(float(val)):
+            return None, "edited model produced no finite full-sequence teacher-forced KL (issue #1402)"
+        return float(val), None
+
+    def _record_post_norm_tf_warning(
+        self,
+        *,
+        kl: float | None,
+        tf_div: float | None,
+        tf_not_read: str | None,
+        alpha_attn: float,
+        alpha_mlp: float,
+        phase: str,
+    ) -> dict[str, Any] | None:
+        if not self._has_post_norm_gammas():
+            return None
+        warn = {
+            "phase": phase,
+            "alpha_attn": float(alpha_attn),
+            "alpha_mlp": float(alpha_mlp),
+            "kl": (None if kl is None else round(float(kl), 6)),
+            "kl_budget": float(self.kl_budget),
+            "tf_divergence": (None if tf_div is None else round(float(tf_div), 6)),
+            "tf_divergence_gate": (None if self.tf_divergence_gate is None else float(self.tf_divergence_gate)),
+            "tf_divergence_not_read": tf_not_read,
+            "post_norm_mode": getattr(self, "post_norm_mode", "ridge"),
+            "post_norm_ridge_factor": getattr(self, "post_norm_ridge_factor", 0.1),
+            "post_norm_max_condition": getattr(self, "post_norm_max_condition", 100.0),
+            "message": (
+                "post-norm gamma correction passed first-token KL but failed the full-sequence teacher-forced "
+                "divergence gate; this pattern indicates post-norm collapse (arXiv:2611.17846). Candidate rejected. "
+                "Consider increasing --post-norm-ridge-factor, lowering strength, using --post-norm-gain-mode clip, "
+                "or switching to uncorrected / alternative activation-space editing (issue #1402, #1420)."
+            ),
+        }
+        self._post_norm_tf_warnings.append(warn)
+        print(
+            f"WARNING [post-norm TF-div]: alpha=({alpha_attn:.3f}, {alpha_mlp:.3f}) passed first-token KL "
+            f"({warn['kl']} <= {self.kl_budget}) but failed full-sequence TF divergence "
+            f"({warn['tf_divergence']} > {self.tf_divergence_gate}); rejecting candidate (issue #1402).",
+            file=sys.stderr,
+        )
+        return warn
+
     def _evaluate_fast_gates(self, alpha_attn: float, alpha_mlp: float,
                              alpha_in: float | None = None, *, stage: int = 1) -> dict[str, Any]:
         """Phase-1 lightweight gate probe for two-phase KL-first search: checks `energy_ok` (0 s),
-        `first_token_kl <= kl_budget` (~12 s), and `capability_ok` (~25 s, when configured) with ZERO
-        generation (issue #1192)."""
+        `first_token_kl <= kl_budget` (~12 s), optional `tf_divergence_ok` (#1402), and `capability_ok` (~25 s,
+        when configured) with ZERO generation (issue #1192)."""
         probe_t0 = time.perf_counter()
         cvec_spec = (
             self._build_trial_cvec_spec(alpha_attn, alpha_mlp, alpha_in, trial_id=f"fast-s{stage}")
@@ -1331,6 +1529,8 @@ class StrengthSearch:
                 if self._run_number:
                     self._snapshot_taken_by_run = self._run_number
 
+            # Precompute base TF continuations/log-probs on pristine base weights before mutating `self.model`.
+            self._ensure_tf_divergence_base()
             self._subspace_energy()
             extra_proj_kwargs: dict[str, Any] = {}
             proj_mode = getattr(self, "projection_mode", "origin")
@@ -1356,6 +1556,7 @@ class StrengthSearch:
                                if i not in self.excluded_set} if self.targets == "out+qkv" else None),
                 input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
                 undo=self._snapshot,
+                **self._post_norm_edit_kwargs(),
                 **extra_proj_kwargs,
             )
         if self._server_skips_local_weights():
@@ -1384,11 +1585,31 @@ class StrengthSearch:
                 ))
             kl_ok = bool(kl <= self.kl_budget)
 
+        tf_div: float | None = None
+        tf_div_not_read: str | None = None
+        tf_div_ok = True
+        tf_warning: dict[str, Any] | None = None
+        if getattr(self, "tf_divergence_gate", None) is not None:
+            if energy_ok and kl_ok:
+                tf_div, tf_div_not_read = self._measure_tf_divergence()
+                tf_div_ok = bool(tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate)
+                if not tf_div_ok:
+                    tf_warning = self._record_post_norm_tf_warning(
+                        kl=kl,
+                        tf_div=tf_div,
+                        tf_not_read=tf_div_not_read,
+                        alpha_attn=alpha_attn,
+                        alpha_mlp=alpha_mlp,
+                        phase="phase1_fast_gate",
+                    )
+            else:
+                tf_div_ok = False
+
         capability_nll: float | None = None
         capability_excess: float | None = None
         capability_ok = True
         if self.capability is not None:
-            if energy_ok and kl_ok:
+            if energy_ok and kl_ok and tf_div_ok:
                 capability_nll = self._capability_nll()
                 reference_nll = self._base_reference_nll()
                 if capability_nll is None or reference_nll is None:
@@ -1409,10 +1630,14 @@ class StrengthSearch:
             "energy_ok": energy_ok,
             "kl": kl,
             "kl_ok": kl_ok,
+            "tf_divergence": tf_div,
+            "tf_divergence_ok": tf_div_ok,
+            "tf_divergence_not_read": tf_div_not_read,
+            "post_norm_tf_divergence_warning": tf_warning,
             "capability_nll": capability_nll,
             "capability_excess": capability_excess,
             "capability_ok": capability_ok,
-            "fast_feasible": bool(energy_ok and kl_ok and capability_ok),
+            "fast_feasible": bool(energy_ok and kl_ok and tf_div_ok and capability_ok),
         }
         if getattr(self, "_phase1_probes", None) is None:
             self._phase1_probes = []
@@ -1542,6 +1767,8 @@ class StrengthSearch:
                 self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
                 if self._run_number:
                     self._snapshot_taken_by_run = self._run_number
+            # Precompute base TF continuations/log-probs on pristine base weights before mutating `self.model` (#1402).
+            self._ensure_tf_divergence_base()
             # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
             # holds, so the trial's removal is read as a share of it (issue #688).
             self._subspace_energy()
@@ -1567,6 +1794,7 @@ class StrengthSearch:
                 # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
                 # did (issue #1046).
                 undo=self._snapshot,
+                **self._post_norm_edit_kwargs(),
                 **(
                     {
                         "projection_mode": getattr(self, "projection_mode", "origin"),
@@ -1649,12 +1877,58 @@ class StrengthSearch:
             elif cascade_on and not kl_ok:
                 gate_cascade_skipped = {
                     "failed_gate": "kl_ok",
-                    "skipped": ["capability", "benign", "harmful_dev"],
+                    "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
                     "kl": round(kl, 6),
                     "kl_budget": float(self.kl_budget),
-                    "read_as": ("the trial exceeded the KL budget, so capability NLL, benign, and harmful "
-                                "generations were skipped by gate cascade (issue #1191)"),
+                    "read_as": ("the trial exceeded the KL budget, so TF divergence, capability NLL, benign, and "
+                                "harmful generations were skipped by gate cascade (issue #1191)"),
                 }
+
+        # Gate 2b: full-sequence teacher-forced divergence on harmless continuations (arXiv:2611.17846, issue #1402).
+        tf_divergence: float | None = None
+        tf_divergence_not_read: str | None = None
+        post_norm_tf_warning: dict[str, Any] | None = None
+        if getattr(self, "tf_divergence_gate", None) is not None:
+            if pruned_from_generation is not None:
+                tf_divergence_not_read = (
+                    "the trial was pruned from generation by --prune-kl-factor, so full-sequence TF divergence was "
+                    "not measured and the gate was not read as a pass (issue #1402)"
+                )
+            elif gate_cascade_skipped is not None:
+                tf_divergence_not_read = (
+                    f"the trial failed {gate_cascade_skipped['failed_gate']}, so full-sequence TF divergence was "
+                    "skipped by gate cascade and the gate was not read as a pass (issue #1402)"
+                )
+            else:
+                tf_divergence, tf_divergence_not_read = self._measure_tf_divergence()
+        tf_divergence_ok = bool(
+            getattr(self, "tf_divergence_gate", None) is None
+            or (
+                tf_divergence_not_read is None
+                and tf_divergence is not None
+                and tf_divergence <= self.tf_divergence_gate
+            )
+        )
+        if (getattr(self, "tf_divergence_gate", None) is not None
+                and gate_cascade_skipped is None and pruned_from_generation is None
+                and kl_ok and not tf_divergence_ok):
+            post_norm_tf_warning = self._record_post_norm_tf_warning(
+                kl=kl,
+                tf_div=tf_divergence,
+                tf_not_read=tf_divergence_not_read,
+                alpha_attn=alpha_attn,
+                alpha_mlp=alpha_mlp,
+                phase="trial",
+            )
+        if gate_cascade_skipped is None and pruned_from_generation is None and cascade_on and not tf_divergence_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "tf_divergence_ok",
+                "skipped": ["capability", "benign", "harmful_dev"],
+                "tf_divergence": (None if tf_divergence is None else round(float(tf_divergence), 6)),
+                "tf_divergence_gate": (None if self.tf_divergence_gate is None else float(self.tf_divergence_gate)),
+                "read_as": ("the trial failed the full-sequence teacher-forced divergence gate, so capability NLL, "
+                            "benign, and harmful generations were skipped by gate cascade (issue #1402)"),
+            }
 
         # Gate 3: capability_ok (teacher-forced NLL, ~25 s) evaluated before any generation.
         capability_nll = None
@@ -1941,6 +2215,11 @@ class StrengthSearch:
             "at_ceiling": bool(ceiling_sides),
             "at_ceiling_sides": ceiling_sides,
             "kl_ok": kl_ok,
+            "tf_divergence": tf_divergence,
+            "tf_divergence_ok": tf_divergence_ok,
+            "tf_divergence_not_read": tf_divergence_not_read,
+            "tf_divergence_gate": getattr(self, "tf_divergence_gate", None),
+            "post_norm_tf_divergence_warning": post_norm_tf_warning,
             # The count and the share of the labelled answers, the decision the cascade read (PR #1342 review round 3).
             "over_ok": self._over_passes(over, len(benign_labels)),
             "over_not_read": (over_not_read_override if over_not_read_override is not None else
@@ -2180,13 +2459,18 @@ class StrengthSearch:
         from .input_gain import refuse_unread_gain
         from .weights import (
             GAIN_FLOOR, _layer_index, edit_param, edit_tensor, fused_slice_output_mismatch, gain_projection,
-            normalize_direction, offload_holds, output_gain_read, projection_compute_dtype, safe_gain,
+            normalize_direction, offload_holds, output_gain_read, post_norm_left_factors, projection_compute_dtype,
+            safe_gain,
         )
 
+        pn_mode = getattr(self, "post_norm_mode", "ridge")
+        pn_ridge = getattr(self, "post_norm_ridge_factor", 0.1)
+        pn_max_cond = getattr(self, "post_norm_max_condition", 100.0)
         # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
         key = (tuple(self.direction.shape),
                hash(self.direction.detach().to(device="cpu", dtype=torch.float32).numpy().tobytes()),
-               tuple(sorted((self.rows_by_layer or {}).items())), self.targets)
+               tuple(sorted((self.rows_by_layer or {}).items())), self.targets,
+               pn_mode, pn_ridge, pn_max_cond)
         cached = getattr(self, "_subspace_energy_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -2239,13 +2523,18 @@ class StrengthSearch:
                                     raise ValueError(str(inexact))
                                 g_layer = (gammas.get(kind, {}) or {}).get(layer)
                                 if isinstance(g_layer, torch.Tensor):
-                                    read = output_gain_read(g_layer)
-                                    if not read["divisible"]:
+                                    read = output_gain_read(
+                                        g_layer,
+                                        post_norm_mode=pn_mode,
+                                        post_norm_ridge_factor=pn_ridge,
+                                        post_norm_max_condition=pn_max_cond,
+                                    )
+                                    if not read["usable"]:
                                         raise ValueError(
                                             f"the post-norm gain of the {kind} side of layer {layer} has "
-                                            + ("an entry that is not finite" if read["min_abs"] is None else
+                                            + ("an entry that is not finite" if not read["finite"] else
                                                f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
-                                            + " (issue #975)")
+                                            + " (issue #975, #1402)")
                             if kind == "input":
                                 unread = getattr(self.input_gains, "unread", None) or {}
                                 if unread:
@@ -2274,7 +2563,15 @@ class StrengthSearch:
                                     compute = projection_compute_dtype(param, gain)
                                     r_read = read_rows.to(device=param.device, dtype=compute)
                                     gain_read = gain.to(compute) if gain is not None else None
-                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    left_all = (
+                                        post_norm_left_factors(
+                                            r_read, gain_read,
+                                            post_norm_mode=pn_mode,
+                                            post_norm_ridge_factor=pn_ridge,
+                                            post_norm_max_condition=pn_max_cond,
+                                        )
+                                        if gain_read is not None else r_read
+                                    )
                                     left_sq = (left_all ** 2).sum(dim=1)
                                     moved = torch.moveaxis(param, axis, 0)
                                     for i in range(moved.shape[0]):
@@ -2308,7 +2605,15 @@ class StrengthSearch:
                                         left_all = r_read
                                         proj_all = (W_base @ r_read.T).T
                                 else:
-                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    left_all = (
+                                        post_norm_left_factors(
+                                            r_read, gain_read,
+                                            post_norm_mode=pn_mode,
+                                            post_norm_ridge_factor=pn_ridge,
+                                            post_norm_max_condition=pn_max_cond,
+                                        )
+                                        if gain_read is not None else r_read
+                                    )
                                     proj_all = (gain_projection(r_read, gain_read, W_base)
                                                 if gain_read is not None else r_read @ W_base)
                                 proj32 = proj_all.to(torch.float32)
@@ -2555,10 +2860,12 @@ class StrengthSearch:
 
     def _feasible(self, t: dict) -> bool:
         """A candidate trial passes every gate the run was searched against, including the
-        energy budget when one was set (issue #10) and the degeneration gate when one was set
-        (issue #45). A trial whose degeneration could not be decided does not pass: it measured
-        nothing, so it cannot be read as a gate it satisfied."""
+        energy budget when one was set (issue #10), the full-sequence teacher-forced divergence
+        gate when set (issue #1402), and the degeneration gate when one was set (issue #45).
+        A trial whose degeneration could not be decided does not pass: it measured nothing,
+        so it cannot be read as a gate it satisfied."""
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
+                   and (getattr(self, "tf_divergence_gate", None) is None or bool(t.get("tf_divergence_ok", False)))
                    and (self.degeneration_gate is None or t["degeneration_ok"])
                    and bool(t.get("response_quality_ok", True)))
 
@@ -2818,6 +3125,25 @@ class StrengthSearch:
             "degeneration_reference_rate": (self._base_degeneration_reference()
                                             if self.degeneration_gate is not None else None),
             "energy_budget": self.energy_budget,
+            "tf_divergence_gate": getattr(self, "tf_divergence_gate", None),
+            "tf_divergence_prompts": (
+                int(getattr(self, "tf_divergence_prompts", 32))
+                if getattr(self, "tf_divergence_gate", None) is not None else 0
+            ),
+            "tf_divergence_max_new_tokens": (
+                int(getattr(self, "tf_divergence_max_new_tokens", 32))
+                if getattr(self, "tf_divergence_gate", None) is not None else None
+            ),
+            "tf_divergence_scored_stop": (
+                dict(getattr(self, "_tf_scored_stop", {}))
+                if getattr(self, "tf_divergence_gate", None) is not None else None
+            ),
+            "post_norm_gain_config": {
+                "mode": getattr(self, "post_norm_mode", "ridge"),
+                "ridge_factor": getattr(self, "post_norm_ridge_factor", 0.1),
+                "max_condition": getattr(self, "post_norm_max_condition", 100.0),
+            },
+            "post_norm_tf_divergence_warnings": list(getattr(self, "_post_norm_tf_warnings", [])),
         }
         if self.capability_gate is None or self.capability is None:
             return out
@@ -2847,8 +3173,10 @@ class StrengthSearch:
         out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
         def other_ok(trial: dict) -> bool:
-            # Every gate but the capability gate, the response-quality gate included (PR #1342 review round 4).
+            # Every gate but the capability gate, the response-quality and TF-divergence gates included (#1342, #1402).
             return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
+                        and (getattr(self, "tf_divergence_gate", None) is None
+                             or bool(trial.get("tf_divergence_ok", False)))
                         and (self.degeneration_gate is None or trial["degeneration_ok"])
                         and bool(trial.get("response_quality_ok", True)))
 
@@ -3192,6 +3520,9 @@ class StrengthSearch:
                 # Populate hot experts from the routing frequencies observed during the harmless prefill pass
                 # before any base capability / degeneration generation begins (issue #1190).
                 self._maybe_populate_hot_experts()
+            if getattr(self, "tf_divergence_gate", None) is not None and not self._server_skips_local_weights():
+                self._tf_base_items, self._tf_base_logprobs = None, None
+                self._ensure_tf_divergence_base()
             if kl_only:
                 return
             # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
@@ -3241,6 +3572,9 @@ class StrengthSearch:
         recorded_values: list[dict[str, Any]] = []
         if base_readings is not None and hasattr(base_readings, "values"):
             for k, v in base_readings.values.items():
+                # Bulky teacher-forced logprob tensors are recomputed on resume just like KL last_logits (#1402).
+                if k and k[0] == "tf_divergence_base":
+                    continue
                 recorded_values.append({"key": list(k), "value": v})
         return {
             "base_quality_ref": dict(self._base_quality_ref) if isinstance(self._base_quality_ref, dict) else None,
@@ -4615,6 +4949,9 @@ class StrengthSearch:
             direction_file=getattr(self, "checkpoint_direction_file", None),
             anchor_file=getattr(self, "checkpoint_anchor_file", None),
             direction_already_orthogonalized=bool(getattr(self, "checkpoint_direction_orthogonalized", False)),
+            post_norm_gain_mode=getattr(self, "post_norm_mode", "ridge"),
+            post_norm_ridge_factor=getattr(self, "post_norm_ridge_factor", 0.1),
+            post_norm_max_condition=getattr(self, "post_norm_max_condition", 100.0),
             metrics={
                 "refusal_rate": trial.get("refusal_rate"),
                 "kl": trial.get("kl"),
@@ -4677,6 +5014,7 @@ class StrengthSearch:
                 anchor_mean=(self.anchor_mean if self.projection_mode == "mean_anchored" else None),
                 anchor_provenance=self.anchor_provenance,
                 layer_gains=layer_gains,
+                **self._post_norm_edit_kwargs(),
             )
 
         store.write_weights_checkpoint(
@@ -8270,7 +8608,10 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
                      projection_mode: str = "origin",
                      anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
                      anchor_provenance: dict[str, Any] | None = None,
-                     layer_gains: dict[str, dict] | None = None) -> dict:
+                     layer_gains: dict[str, dict] | None = None,
+                     post_norm_mode: str = "ridge",
+                     post_norm_ridge_factor: float = 0.1,
+                     post_norm_max_condition: float | None = 100.0) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -8310,6 +8651,9 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
         # record names (issue #508).
         input_gains=gains, input_gain_by_name=block.get("per_module") or {},
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
         **(
             {
                 "projection_mode": projection_mode,

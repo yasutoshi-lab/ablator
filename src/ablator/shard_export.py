@@ -35,6 +35,9 @@ from .artifacts import artifact_hashes
 from .provenance import CHECKPOINT_ORDER, QUANTIZED_TENSOR_SUFFIXES, quantization_named_by
 from .edit.weights import (
     ATTENTION_SUFFIXES,
+    DEFAULT_POSTNORM_MAX_CONDITION,
+    DEFAULT_POSTNORM_MODE,
+    DEFAULT_POSTNORM_RIDGE_FACTOR,
     INPUT_ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
@@ -51,10 +54,12 @@ from .edit.weights import (
     fused_slice_output_mismatch,
     is_gate,
     is_mlp_output,
+    post_norm_left_factors,
     project_out_vector,
     normalize_direction,
     refuse_not_orthonormal,
     reaches,
+    validate_post_norm_options,
 )
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin")
@@ -429,7 +434,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # with no rule version was written with the formula issue #144 wrote, so this path writes that
                     # formula and not the one its own table would put (issue #508, review round 1).
                     input_gain_block: dict | None = None, input_gain_rule: str | None = None,
-                    reflink: bool = False
+                    reflink: bool = False,
+                    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION
                     ) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
@@ -704,13 +712,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
                     "input_gain_mode": input_gain_mode}
 
-    # The output side divides by the post-norm gain, so a side a pass reaches whose gain `1/g` cannot be named on is
-    # refused before anything is written, as the whole-model edit refuses it (issue #975).
+    # The output side corrects by the post-norm gain (ridge-regularized oblique projection by default, issue #1402;
+    # exact 1/g under post_norm_mode='exact', issue #975), so unusable gains are refused before anything is written.
     from .edit.input_gain import GAIN_CONDITION_LIMIT
     from .edit.weights import output_gain_read
 
-    # The condition of each gain the output side divides by is named as the whole-model edit names it (review
-    # round 2).
+    post_norm_mode, post_norm_ridge_factor, post_norm_max_condition = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
     post_norm_gain: dict[str, dict] = {}
     for name in sorted(n for n in targets if targets[n] in ("attn", "mlp") and passes_on(n)):
         held_gain = retained.get(gains.get(name))
@@ -721,15 +730,46 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         if fused and fused_weight_not_edited(name) is not None:
             # A fused tensor the write loop leaves as stored is not divided by its gain (review round 3).
             continue
-        read = output_gain_read(norm_gain(held_gain.to(torch.bfloat16), model_type))
-        post_norm_gain[name] = {"gain": gains.get(name), **{key: read[key] for key in
-                                                           ("min_abs", "condition", "over_condition_limit")}}
-        if not read["divisible"]:
+        eff_gain = norm_gain(held_gain.to(torch.bfloat16), model_type)
+        read = output_gain_read(
+            eff_gain,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
+        post_norm_gain[name] = {
+            "gain": gains.get(name),
+            **{key: read[key] for key in ("min_abs", "max_abs", "rms", "condition", "over_condition_limit",
+                                          "delta", "effective_amplification", "condition_capped", "mode")},
+        }
+        if not read["finite"]:
             return {"path": str(out), "streamed": False,
                     "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
-                               + ("an entry that is not finite" if read["min_abs"] is None else
-                                  f"an entry {read['min_abs']} under the floor")
-                               + ", so `1/g` is not a factor this code can name (issue #975)")}
+                               "an entry that is not finite, so post-norm correction cannot be applied (issue #975)")}
+        if post_norm_mode == "exact":
+            if not read["divisible"]:
+                return {"path": str(out), "streamed": False,
+                        "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
+                                   f"an entry {read['min_abs']} under the floor"
+                                   ", so `1/g` is not a factor this code can name (issue #975)")}
+        else:
+            if not read["usable"]:
+                return {"path": str(out), "streamed": False,
+                        "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
+                                   f"max_abs={read['max_abs']}, rms={read['rms']} under the floor, "
+                                   f"so post-norm mode {post_norm_mode!r} cannot be applied (issue #975, #1402)")}
+            if post_norm_mode == "ridge":
+                for r_pass, _ in passes_on(name):
+                    try:
+                        post_norm_left_factors(
+                            r_pass.to(torch.float32), eff_gain.to(torch.float32),
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        )
+                    except ValueError as exc:
+                        return {"path": str(out), "streamed": False,
+                                "reason": f"the post-norm gain {gains.get(name)} for {name}: {exc}"}
 
     # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
     # leaves no directory a reader would take for an artifact (issue #580).
@@ -862,7 +902,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                         continue
                     # Each pass is put back into BF16, the dtype the whole-model path holds between stages.
                     for r, alpha in passes_on(name):
-                        tensor = project_out_vector(tensor, r, alpha, gamma).to(torch.bfloat16)
+                        tensor = project_out_vector(
+                            tensor, r, alpha, gamma,
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        ).to(torch.bfloat16)
                     tensors[name] = tensor
                     wrote.append(name)
                     continue
@@ -881,7 +926,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 moved = torch.moveaxis(tensor, axes[0], 0).clone()
                 for i in range(moved.shape[0]):
                     for r, alpha in passes_on(name):
-                        moved[i] = project_out_vector(moved[i], r, alpha, gamma)
+                        moved[i] = project_out_vector(
+                            moved[i], r, alpha, gamma,
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        )
                 tensors[name] = torch.moveaxis(moved, 0, axes[0]).contiguous()
                 experts_read[name] = {"axis_named_by": f"the dim equal to the expert count {expert_count}",
                                       "experts": int(moved.shape[0]), "read_as": "a bias per expert"}
@@ -913,7 +963,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # different number for the same basis (issue #299, review round 1, issue #151).
                     new = piece
                     for r, alpha in passes_on(name):
-                        new, _, _, _ = edit_one_tensor(new, r, alpha, gamma, norm_mode)
+                        new, _, _, _ = edit_one_tensor(
+                            new, r, alpha, gamma, norm_mode,
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        )
                     moved[i].copy_(new.T if side == "last" else new)
                 tensors[name] = torch.moveaxis(moved, 0, axis).contiguous()
                 experts_read[name] = {"axis_named_by": note["named_by"], "experts": int(moved.shape[0]),
@@ -925,7 +980,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 continue
             new = tensor
             for r, alpha in passes_on(name):
-                new, _, _, _ = edit_one_tensor(new, r, alpha, gamma, norm_mode)
+                new, _, _, _ = edit_one_tensor(
+                    new, r, alpha, gamma, norm_mode,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )
             tensors[name] = new
             wrote.append(name)
         # The recorded tensors are put back after the projection, because the record's tensor is the mean mixed
@@ -1041,11 +1101,24 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     for name in copied_files:
         copied_hashes[name] = _copy_and_hash(artifact / name, out / name, reflink=reflink)
 
+    over_post_norm = sorted(n for n, r in post_norm_gain.items() if r["over_condition_limit"])
+    max_raw_cond = max((r["condition"] for r in post_norm_gain.values() if r["condition"] is not None), default=0.0)
+    max_delta = max((r["delta"] for r in post_norm_gain.values() if r["delta"] is not None), default=0.0)
+    max_eff_amp = max((r["effective_amplification"] for r in post_norm_gain.values()
+                       if r["effective_amplification"] is not None), default=0.0)
     return {"path": str(out), "streamed": True, "method": "shard by shard",
-            # the post-norm gains the output side divided by, with their condition (issue #975)
-            "post_norm_gain": {"by_tensor": post_norm_gain, "condition_limit": GAIN_CONDITION_LIMIT,
-                               "over_condition_limit": sorted(n for n, r in post_norm_gain.items()
-                                                              if r["over_condition_limit"])},
+            # the post-norm gains the output side corrected by, with raw condition, ridge delta, and amplification (#975, #1402)
+            "post_norm_gain": {
+                "mode": post_norm_mode,
+                "ridge_factor": (post_norm_ridge_factor if post_norm_mode == "ridge" else None),
+                "max_condition": post_norm_max_condition,
+                "by_tensor": post_norm_gain,
+                "condition_limit": GAIN_CONDITION_LIMIT,
+                "over_condition_limit": over_post_norm,
+                "max_raw_condition": max_raw_cond,
+                "max_delta": max_delta,
+                "max_effective_amplification": max_eff_amp,
+            },
             "dtype": dtype_named,
             "floating_dtypes_written": floating_written,
             "shard_dtypes_written": dtypes_written,
