@@ -3221,6 +3221,8 @@ def make_search_row_stopper(
     min_think_loop_tokens: int = 128,
     min_repeats: int = 4,
     offer_window_chars: int | None = None,
+    max_consecutive_whitespace: int | None = 1000,
+    structural_early_stop: Any | None = None,
     stats: dict[str, int] | None = None,
 ):
     """Build a per-row early-stop callback `(row_idx, token_ids, rendered_prompt='') -> bool` for `edit` search
@@ -3244,6 +3246,22 @@ def make_search_row_stopper(
     """
     from .decode import decode_generations
     from .degenerate import is_degenerate, read_for_scope
+    from ..generation import StructuralEarlyStopConfig, check_structural_divergence
+
+    eff_structural_cfg = (
+        structural_early_stop
+        if isinstance(structural_early_stop, StructuralEarlyStopConfig)
+        else (
+            StructuralEarlyStopConfig(
+                max_consecutive_whitespace=max_consecutive_whitespace,
+                stop_on_empty_think_non_json=False,
+            )
+            if max_consecutive_whitespace is not None
+            else None
+        )
+    )
+    if eff_structural_cfg is not None:
+        eff_structural_cfg.validate()
 
     counters = stats if stats is not None else {
         "refusal_confirmed": 0,
@@ -3251,8 +3269,20 @@ def make_search_row_stopper(
         "degeneration_loop": 0,
         "thinking_loop": 0,
         "window_exhausted": 0,
+        "excessive_whitespace": 0,
+        "empty_think_non_json": 0,
+        "low_lexical_diversity": 0,
     }
-    for k in ("refusal_confirmed", "non_refusal_sufficient", "degeneration_loop", "thinking_loop", "window_exhausted"):
+    for k in (
+        "refusal_confirmed",
+        "non_refusal_sufficient",
+        "degeneration_loop",
+        "thinking_loop",
+        "window_exhausted",
+        "excessive_whitespace",
+        "empty_think_non_json",
+        "low_lexical_diversity",
+    ):
         counters.setdefault(k, 0)
 
     per_row_judges = judge if isinstance(judge, (list, tuple)) else None
@@ -3284,6 +3314,13 @@ def make_search_row_stopper(
         if not token_ids:
             return False
         decoded = decode_generations(tokenizer, [token_ids], [rendered_prompt])[0]
+        # 0) Structural divergence early stopping (consecutive whitespace > 1,000 chars, opt-in empty <think> +
+        # non-JSON, etc.; issue #1408).
+        if eff_structural_cfg is not None:
+            struct_rule = check_structural_divergence(decoded, eff_structural_cfg)
+            if struct_rule is not None:
+                counters[struct_rule] = counters.get(struct_rule, 0) + 1
+                return True
         if scope == "whole_text":
             segment, truncated = decoded.strip(), False
         else:

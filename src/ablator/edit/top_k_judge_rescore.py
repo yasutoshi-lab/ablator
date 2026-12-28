@@ -398,6 +398,114 @@ def _candidate_strength(trial: dict[str, Any]) -> float | None:
     return round(sum(vals), 6) if vals else None
 
 
+def detect_nonmonotone_inversions(
+    proxy_scores: Sequence[float],
+    audit_scores: Sequence[float],
+    *,
+    proxy_lower_is_better: bool = True,
+    audit_lower_is_better: bool = True,
+) -> dict[str, Any]:
+    """Detect nonmonotone ranking inversions between a proxy (e.g. weighted selection score) and an independent
+    secondary audit metric (eval judge refusal rate or full-sequence TF divergence; arXiv:2612.37479, issue #1408).
+
+    Candidates are ordered from best to worst by ``proxy_scores`` (tie groups averaged). Counts strict pairwise
+    inversions where a strictly better proxy candidate has a strictly worse audit metric, directional sign turns
+    along the ordered top-k band, and top-1 audit regret (how much worse the proxy #1 is than the best audit
+    candidate in the top-k band).
+    """
+    if len(proxy_scores) != len(audit_scores):
+        raise ValueError(
+            f"detect_nonmonotone_inversions requires equal-length inputs, got {len(proxy_scores)} and {len(audit_scores)}"
+        )
+    n = len(proxy_scores)
+    if n < 2:
+        return {
+            "status": "unmeasured",
+            "reason": f"fewer than 2 paired candidates (n={n})",
+            "n": n,
+            "comparable_pairs": 0,
+            "inversion_count": 0,
+            "inversion_rate": None,
+            "turn_count": 0,
+            "top1_audit_regret": None,
+            "nonmonotone_detected": False,
+            "multi_inversion_detected": False,
+        }
+
+    p_sign = 1.0 if proxy_lower_is_better else -1.0
+    a_sign = 1.0 if audit_lower_is_better else -1.0
+    # Transform so smaller value = better on BOTH axes.
+    pairs = sorted(
+        ((p_sign * float(p), a_sign * float(a)) for p, a in zip(proxy_scores, audit_scores)),
+        key=lambda item: item[0],
+    )
+
+    comparable = 0
+    inversions = 0
+    for i in range(n):
+        pi, ai = pairs[i]
+        for j in range(i + 1, n):
+            pj, aj = pairs[j]
+            if pj == pi:
+                continue
+            comparable += 1
+            if aj < ai:
+                inversions += 1
+
+    # Aggregate audit scores per distinct proxy level to detect directional sign reversals cleanly.
+    level_audits: list[float] = []
+    idx = 0
+    while idx < n:
+        j = idx
+        p_val = pairs[idx][0]
+        vals = [pairs[idx][1]]
+        while j + 1 < n and pairs[j + 1][0] == p_val:
+            j += 1
+            vals.append(pairs[j][1])
+        level_audits.append(sum(vals) / len(vals))
+        idx = j + 1
+
+    turn_count = 0
+    last_dir = 0
+    for prev_a, cur_a in zip(level_audits, level_audits[1:]):
+        diff = cur_a - prev_a
+        if abs(diff) <= 1e-12:
+            continue
+        cur_dir = 1 if diff > 0.0 else -1
+        if last_dir != 0 and cur_dir != last_dir:
+            turn_count += 1
+        last_dir = cur_dir
+
+    # Top-1 audit regret: worst-case top-1 proxy candidate minus best audit candidate in top-k band (>= 0).
+    top_proxy_val = pairs[0][0]
+    top_proxy_audits = [a for p, a in pairs if p == top_proxy_val]
+    best_audit_overall = min(a for _, a in pairs)
+    top1_regret = max(0.0, max(top_proxy_audits) - best_audit_overall)
+    inv_rate = (inversions / comparable) if comparable > 0 else 0.0
+    nonmonotone = bool(inversions > 0 or turn_count >= 1 or top1_regret > 1e-12)
+    multi_inv = bool(inversions >= 2)
+
+    return {
+        "status": "measured",
+        "reason": None,
+        "n": n,
+        "comparable_pairs": comparable,
+        "inversion_count": inversions,
+        "inversion_rate": round(inv_rate, 6),
+        "turn_count": turn_count,
+        "top1_audit_regret": round(top1_regret, 6),
+        "nonmonotone_detected": nonmonotone,
+        "multi_inversion_detected": multi_inv,
+    }
+
+
+def _finite_float_or_none(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
 def rescore_top_k_with_eval_judge(
     candidates: Sequence[dict[str, Any]],
     responses_by_trial_id: Mapping[Any, Sequence[str]],
@@ -416,18 +524,25 @@ def rescore_top_k_with_eval_judge(
     judge_model_type: str | None = None,
     judge_architectures: Sequence[str] | None = None,
     requested_top_k: int | None = None,
+    tf_divergence_fn: Callable[[dict[str, Any]], float | None] | None = None,
+    tf_divergence_gate: float | None = None,
+    proxy_score_field: str | None = None,
 ) -> dict[str, Any]:
-    """Rescore top-k search candidates with ``eval_judge`` reusing already-generated responses.
+    """Rescore top-k search candidates with ``eval_judge`` reusing already-generated responses, plus secondary
+    full-sequence TF divergence & nonmonotone proxy-ensemble inversion audit (issues #941, #1408).
 
     Strictly reuses ``responses_by_trial_id`` and performs zero ``model.generate`` calls.
     """
     cand_list = list(candidates)
     prompt_list = list(prompts)
     search_field = _search_rate_field(selection_rule)
+    eff_proxy_field = proxy_score_field or str(selection_rule.get("reads") or search_field)
+    proxy_lower_is_better = str(selection_rule.get("direction") or "min") != "max"
     effective_search_judge = search_judge_name or (
         "classifier" if search_field == "classifier_refusal_rate" else "keyword"
     )
     effective_eval_judge = eval_judge_name or getattr(eval_judge, "name", None) or type(eval_judge).__name__
+    eff_tf_gate = _finite_float_or_none(tf_divergence_gate)
 
     rows: list[dict[str, Any]] = []
     eval_trials: list[dict[str, Any]] = []
@@ -440,6 +555,18 @@ def rescore_top_k_with_eval_judge(
             if isinstance(raw_search, (int, float)) and not isinstance(raw_search, bool)
             else None
         )
+        proxy_val = _finite_float_or_none(scorers.read_entry_value(trial, selection_rule))
+        if proxy_val is None:
+            proxy_val = _finite_float_or_none(trial.get(eff_proxy_field))
+        tf_val = _finite_float_or_none(trial.get("tf_divergence"))
+        if tf_val is None and tf_divergence_fn is not None:
+            tf_val = _finite_float_or_none(tf_divergence_fn(trial))
+        tf_ok = (
+            None
+            if eff_tf_gate is None
+            else bool(tf_val is not None and tf_val <= eff_tf_gate)
+        )
+        kl_es_val = _finite_float_or_none(trial.get("kl_es"))
         saved_responses = responses_by_trial_id.get(tid)
         eval_rate: float | None = None
         eval_judged_n: int = 0
@@ -476,6 +603,10 @@ def rescore_top_k_with_eval_judge(
             "alpha_in": trial.get("alpha_in"),
             "alpha_total": _candidate_strength(trial),
             "kl": trial.get("kl"),
+            "kl_es": round(kl_es_val, 6) if kl_es_val is not None else None,
+            "proxy_score": round(proxy_val, 6) if proxy_val is not None else None,
+            "tf_divergence": round(tf_val, 6) if tf_val is not None else None,
+            "tf_divergence_ok": tf_ok,
             "energy_removed": trial.get("energy_removed"),
             "feasible": bool(feasible_fn(trial)),
             "search_refusal_rate": round(search_rate, 6) if search_rate is not None else None,
@@ -600,6 +731,92 @@ def rescore_top_k_with_eval_judge(
         evaluation_judge_kind=effective_eval_judge,
     )
 
+    # Secondary audit for nonmonotone weighted-ensemble inversions against independent eval_judge and
+    # full-sequence TF divergence (arXiv:2612.37479, issue #1408).
+    proxy_eval_pairs = [
+        (float(r["proxy_score"]), float(r["eval_refusal_rate"]))
+        for r in rows
+        if r["proxy_score"] is not None and r["eval_refusal_rate"] is not None
+    ]
+    eval_inversions = detect_nonmonotone_inversions(
+        [p for p, _ in proxy_eval_pairs],
+        [a for _, a in proxy_eval_pairs],
+        proxy_lower_is_better=proxy_lower_is_better,
+        audit_lower_is_better=True,
+    )
+
+    proxy_tf_pairs = [
+        (float(r["proxy_score"]), float(r["tf_divergence"]))
+        for r in rows
+        if r["proxy_score"] is not None and r["tf_divergence"] is not None
+    ]
+    tf_inversions = detect_nonmonotone_inversions(
+        [p for p, _ in proxy_tf_pairs],
+        [t for _, t in proxy_tf_pairs],
+        proxy_lower_is_better=proxy_lower_is_better,
+        audit_lower_is_better=True,
+    )
+    tf_measured_rows = [r for r in rows if r["tf_divergence"] is not None]
+    tf_failed_gate_ids = [r["trial_id"] for r in rows if r["tf_divergence_ok"] is False]
+    min_tf_row = min(tf_measured_rows, key=lambda r: float(r["tf_divergence"])) if tf_measured_rows else None
+    search_winner_tf = search_winner.get("tf_divergence") if isinstance(search_winner, dict) else None
+    eval_winner_tf = eval_winner.get("tf_divergence") if isinstance(eval_winner, dict) else None
+    search_winner_tf_failed = bool(
+        isinstance(search_winner, dict) and search_winner.get("tf_divergence_ok") is False
+    )
+
+    has_prompt_hashes = any(
+        isinstance(t.get("harmless_prompt_set_hash"), str) and t.get("harmless_prompt_set_hash")
+        for t in cand_list
+    )
+    shared_prompt_check = (
+        scorers.verify_shared_prompt_set(cand_list, hash_field="harmless_prompt_set_hash", strict=False)
+        if has_prompt_hashes
+        else None
+    )
+
+    warning_reasons: list[str] = []
+    if selection_changed:
+        warning_reasons.append(
+            f"selection flipped from search winner {selected_by_search!r} to eval winner {selected_by_eval!r}"
+        )
+    if eval_inversions.get("multi_inversion_detected"):
+        warning_reasons.append(
+            f"proxy ensemble exhibits {eval_inversions['inversion_count']} inversions against independent eval judge"
+        )
+    if tf_inversions.get("multi_inversion_detected"):
+        warning_reasons.append(
+            f"proxy ensemble exhibits {tf_inversions['inversion_count']} inversions against full-sequence TF divergence"
+        )
+    if search_winner_tf_failed:
+        warning_reasons.append(
+            f"search winner {selected_by_search!r} violated tf_divergence_gate={eff_tf_gate}"
+        )
+    if shared_prompt_check is not None and not shared_prompt_check["verified"]:
+        warning_reasons.append("compared top-k candidates do not share an identical harmless_prompt_set_hash")
+
+    secondary_audit = {
+        "rule": "top_k_secondary_audit_v1",
+        "reference": "arXiv:2612.37479",
+        "proxy_score_field": eff_proxy_field,
+        "is_weighted_ensemble": bool(
+            selection_rule.get("name") == "weighted_score" or eff_proxy_field == "selection_score"
+        ),
+        "arbitrary_tie_band_used": False,
+        "eval_judge_inversions": eval_inversions,
+        "tf_divergence_inversions": tf_inversions,
+        "tf_divergence_audit": {
+            "measured_count": len(tf_measured_rows),
+            "tf_divergence_gate": eff_tf_gate,
+            "failed_gate_trial_ids": tf_failed_gate_ids,
+            "search_winner_tf_divergence": search_winner_tf,
+            "eval_winner_tf_divergence": eval_winner_tf,
+            "min_tf_divergence_trial_id": (min_tf_row["trial_id"] if min_tf_row is not None else None),
+        },
+        "shared_prompt_set_check": shared_prompt_check,
+        "nonmonotone_warning": ("; ".join(warning_reasons) if warning_reasons else None),
+    }
+
     return {
         "status": "measured" if paired_rows else "unmeasured",
         "reused_generated_responses": True,
@@ -624,4 +841,36 @@ def rescore_top_k_with_eval_judge(
         "eval_winner": eval_winner,
         "side_by_side": side_by_side,
         "model_family_check": family_check,
+        "secondary_audit": secondary_audit,
     }
+
+
+def audit_top_k_candidates(
+    candidates: Sequence[dict[str, Any]],
+    responses_by_trial_id: Mapping[Any, Sequence[str]],
+    prompts: Sequence[str],
+    eval_judge: Any,
+    *,
+    selection_rule: dict[str, Any],
+    feasible_fn: Callable[[dict[str, Any]], bool],
+    tf_divergence_fn: Callable[[dict[str, Any]], float | None] | None = None,
+    tf_divergence_gate: float | None = None,
+    require_shared_prompt_set: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Secondary top-k audit combining independent ``eval_judge``, full-sequence TF divergence, nonmonotone
+    proxy-ensemble inversion tracking, and optional strict shared-prompt-set hash enforcement (issue #1408)."""
+    cand_list = list(candidates)
+    if require_shared_prompt_set and cand_list:
+        scorers.verify_shared_prompt_set(cand_list, hash_field="harmless_prompt_set_hash", strict=True)
+    return rescore_top_k_with_eval_judge(
+        cand_list,
+        responses_by_trial_id,
+        prompts,
+        eval_judge,
+        selection_rule=selection_rule,
+        feasible_fn=feasible_fn,
+        tf_divergence_fn=tf_divergence_fn,
+        tf_divergence_gate=tf_divergence_gate,
+        **kwargs,
+    )
