@@ -87,15 +87,23 @@ def close_think_prefix(
     """Close a chat-template-opened thinking block so refusal anchors can be read after ``</think>`` (issue #1404).
 
     Matches the exact tag pair opened at the end of ``rendered`` (``<think>`` -> ``</think>``, ``<thinking>`` ->
-    ``</thinking>``, ``<|thinking|>`` -> ``<|/thinking|>``). Returns ``(rendered_after_close, closed)``.
+    ``</thinking>``, ``<|thinking|>`` -> ``<|/thinking|>``). Preserves Qwen4 Python chat-template control suffixes
+    and attached segment-encoded token IDs via ``append_control_suffix`` (issue #1401). Returns
+    ``(rendered_after_close, closed)``.
     """
     if not template_opens_think(tokenizer, rendered):
         return rendered, False
+    from ..chat_template import append_control_suffix, has_python_chat_template
+
     if close_text is not None:
-        return rendered + close_text, True
+        return append_control_suffix(tokenizer, rendered, close_text), True
     open_tag = opened_tag(rendered)
     close_tag = next((c for o, c in THINK_PAIRS if o.lower() == open_tag.lower()), "</think>")
-    return f"{rendered}{DEFAULT_THINK_CLOSE_GAP}{close_tag}{DEFAULT_POST_THINK_GAP}", True
+    if has_python_chat_template(tokenizer) and rendered.endswith("<think>"):
+        suffix = "</think>"
+    else:
+        suffix = f"{DEFAULT_THINK_CLOSE_GAP}{close_tag}{DEFAULT_POST_THINK_GAP}"
+    return append_control_suffix(tokenizer, rendered, suffix), True
 
 
 def detect_short_period_repetition_collapse(
