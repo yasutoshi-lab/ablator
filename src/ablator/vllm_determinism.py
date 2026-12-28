@@ -465,7 +465,10 @@ def _finalize_determinism(
 
     spec_flags_list = list(speculative_flags)
     spec_enabled = bool(spec_flags_list)
-    seed_ok = (seed_invalid is None) and (seed is None or seed == 0)
+    # Offline lm-eval (`model_args` -> lm_eval's VLLM wrapper) defaults `seed=1234` instead of 0, so require explicit
+    # `seed=0` for model_args; `vllm serve` CLI flags default to seed=0 when omitted.
+    seed_explicit_required = source_kind == "model_args"
+    seed_ok = (seed_invalid is None) and ((seed == 0) if seed_explicit_required else (seed is None or seed == 0))
 
     # Offline lm-eval (`model_args` -> vLLM `LLM(...)`) does not expose `--enable-prompt-tokens-details` (server-only),
     # so only server-flag paths require prompt_tokens_details for audit_preset_compliant.
@@ -867,12 +870,20 @@ def inspect_vllm_cli_args(
             idx += step
             continue
 
-        # Speculative decoding flags (--speculative-config, --speculative-model, --num-speculative-tokens)
+        # Speculative decoding flags (--speculative-config, --speculative-config.*, --speculative-model,
+        # --num-speculative-tokens)
         if norm_flag == "--speculative-config":
             raw_sc: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if _speculative_config_active(raw_sc):
                 speculative_flags.append(f"{raw_flag}={raw_sc}" if raw_sc is not None else raw_flag)
+            idx += step
+            continue
+        if norm_flag.startswith("--speculative-config."):
+            raw_scd: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if _speculative_value_active(raw_scd):
+                speculative_flags.append(f"{raw_flag}={raw_scd}")
             idx += step
             continue
         if norm_flag == "--speculative-model":
@@ -1287,6 +1298,10 @@ def check_vllm_audit_preset(
          where vLLM ``LLM(...)`` does not expose this OpenAI server flag)
       5. ``--max-logprobs == -1`` or ``>= min_max_logprobs`` (when requested, e.g. 200 for top_logprobs=200 avoiding
          empty ``logprob_token_ids`` bug)
+      6. ``--seed 0`` (vLLM CLI defaults to 0 when omitted; offline lm-eval ``model_args`` requires explicit ``seed=0``
+         because lm-eval's VLLM wrapper defaults ``seed=1234``)
+      7. No active speculative decoding flags (``--speculative-config`` / ``--speculative-config.*`` /
+         ``--speculative-model`` / ``--num-speculative-tokens > 0``)
     """
     stage_norm = str(stage or "eval").strip().lower()
     if stage_norm not in VALID_AUDIT_STAGES:
@@ -1371,11 +1386,17 @@ def check_vllm_audit_preset(
                 "empty logprob_token_ids"
             )
 
-    seed_ok = (seed_invalid is None) and (seed_val is None or seed_val == 0)
+    seed_explicit_required = det.get("source_kind") == "model_args"
+    seed_ok = (seed_invalid is None) and ((seed_val == 0) if seed_explicit_required else (seed_val is None or seed_val == 0))
     checks["seed_zero_or_default"] = seed_ok
     if not seed_ok:
         if seed_invalid is not None:
             violations.append(f"invalid --seed setting ({seed_invalid}); use --seed 0 for deterministic audits")
+        elif seed_val is None and seed_explicit_required:
+            violations.append(
+                "seed is unspecified in lm-eval model_args (lm-eval's VLLM wrapper defaults seed=1234); pass seed=0 "
+                "for deterministic audits"
+            )
         else:
             violations.append(
                 f"--seed is {seed_val!r} (non-zero); deterministic audits require --seed 0 (default)"

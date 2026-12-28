@@ -1200,6 +1200,11 @@ class ServedGeneration:
                 chunk_size=((det.get("chunked_prefill") or {}).get("max_num_batched_tokens") if det is not None else None),
                 chunked_prefill_enabled=((det.get("chunked_prefill") or {}).get("enabled") if det is not None else None),
             )
+            prompts_sampled = self.prompt_length_count > len(self.prompt_lengths_seen)
+            hybrid_apc["sampled"] = prompts_sampled
+            hybrid_apc["total_prompts_seen"] = int(self.prompt_length_count)
+            chunk_align["sampled"] = prompts_sampled
+            chunk_align["total_prompts_seen"] = int(self.prompt_length_count)
             refreshed = dict(existing_audit)
             refreshed["qsa_length_guard"] = qsa_guard
             refreshed["hybrid_apc_diagnostics"] = hybrid_apc

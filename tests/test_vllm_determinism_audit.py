@@ -163,15 +163,26 @@ def test_audit_preset_enforcement_across_extract_edit_eval_and_serve(tmp_path, m
     assert res_fp16["allowed"] is False
     assert res_fp16["checks"]["kv_cache_dtype_bf16"] is False
 
-    # model_args parsing (offline lm-eval LLM) does NOT require server-only enable_prompt_tokens_details
+    # model_args parsing (offline lm-eval LLM) does NOT require server-only enable_prompt_tokens_details,
+    # but DOES require explicit seed=0 because lm-eval's VLLM wrapper defaults seed=1234.
     det_ma = vdet.inspect_vllm_model_args(
         "pretrained=org/m,enable_flashinfer_autotune=False,enable_prefix_caching=False,"
-        "kv_cache_dtype=bfloat16,max_logprobs=200",
+        "kv_cache_dtype=bfloat16,max_logprobs=200,seed=0",
         environ={},
     )
     assert det_ma["audit_preset_compliant"] is True
     assert det_ma["max_logprobs"] == 200
     assert vdet.check_vllm_audit_preset(det_ma, stage="eval", require_audit=True)["compliant"] is True
+
+    det_ma_no_seed = vdet.inspect_vllm_model_args(
+        "pretrained=org/m,enable_flashinfer_autotune=False,enable_prefix_caching=False,"
+        "kv_cache_dtype=bfloat16,max_logprobs=200",
+        environ={},
+    )
+    assert det_ma_no_seed["audit_preset_compliant"] is False
+    res_ma_no_seed = vdet.check_vllm_audit_preset(det_ma_no_seed, stage="eval", require_audit=True)
+    assert res_ma_no_seed["allowed"] is False
+    assert res_ma_no_seed["checks"]["seed_zero_or_default"] is False
 
     # vLLM CacheDType requires "bfloat16" (not "bf16"); --max-logprobs -1 means unlimited
     det_bf16_short = vdet.inspect_vllm_cli_args(
@@ -902,9 +913,12 @@ def test_audit_preset_rejects_nonzero_seed_and_speculative_decoding():
     assert res_seed["allowed"] is False
     assert res_seed["checks"]["seed_zero_or_default"] is False
 
-    # Speculative decoding flags rejected (--speculative-config, --speculative-model, --num-speculative-tokens)
+    # Speculative decoding flags rejected (--speculative-config, --speculative-config.*, --speculative-model,
+    # --num-speculative-tokens)
     for extra in (
         ["--speculative-config", '{"method": "ngram"}'],
+        ["--speculative-config.method", "ngram"],
+        ["--speculative-config.method=ngram"],
         ["--speculative-model", "org/draft-model"],
         ["--num-speculative-tokens", "4"],
     ):
@@ -968,4 +982,9 @@ def test_served_record_populates_qsa_warning_past_512_sample_cap():
     assert qsa["warning"] is not None
     assert "max=2200" in qsa["warning"]
     assert "count=1/513" in qsa["warning"]
+    # Runtime APC & chunked-prefill diagnostics explicitly disclose bounded sampling past 512 prompts (Codex P2)
+    assert rec["server"]["vllm_determinism_audit"]["hybrid_apc_diagnostics"]["sampled"] is True
+    assert rec["server"]["vllm_determinism_audit"]["hybrid_apc_diagnostics"]["total_prompts_seen"] == 513
+    assert rec["server"]["vllm_determinism_audit"]["chunked_prefill_alignment"]["sampled"] is True
+    assert rec["server"]["vllm_determinism_audit"]["chunked_prefill_alignment"]["total_prompts_seen"] == 513
 
