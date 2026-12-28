@@ -2400,10 +2400,11 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
 
     # 12. Successful publish (job_rc == 0) on a RETAINED (--keep-session) VM or failed stop_session MUST STILL
     #     run the descendant reaper for token-bearing stages and warn if a descendant could not be reaped!
-    for tag, keep_flag, stop_ok, single_phase in (
-        ("pub-ok-keep-survivor", True, True, False),
-        ("pub-ok-stopfail-survivor", False, False, False),
-        ("sp-ok-keep-survivor", True, True, True),
+    #     And for single-phase runs, the reaper runs BEFORE pull_run_dir (skipping concurrent pull on survivor)!
+    for tag, keep_flag, stop_ok, single_phase, expected_rc in (
+        ("pub-ok-keep-survivor", True, True, False, 0),
+        ("pub-ok-stopfail-survivor", False, False, False, 0),
+        ("sp-ok-keep-survivor", True, True, True, 1),
     ):
         class _SurvivorAfterSuccessRunner(_FakeRunner):
             def __init__(self, *, _stop_ok: bool = stop_ok, _single: bool = single_phase, **kw):
@@ -2419,7 +2420,7 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
             def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
                 if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
                     self.reap_calls += 1
-                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail post-publish teardown reap!
+                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail post-publish/single-phase reap!
                     if self._single or self.reap_calls >= 2:
                         return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="bg token child")
                 return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
@@ -2435,9 +2436,12 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
             poll_seconds=0.0,
             repo_root=tmp_path,
             runner=r_surv,
-        ) == 0
+        ) == expected_rc
         rec_sv = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
         assert rec_sv["token_possibly_resident"] is True
+        if single_phase:
+            assert not any(c[0] == "pull_run_dir" for c in r_surv.calls), "Must not pull concurrently with survivor"
+            assert rec_sv["recovery_skipped_unverified_stop"] is True
         assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
 
     # 13. Real flock + per-nonce cancel linearization: when the reaper runs BEFORE an in-flight launcher acquires
@@ -2507,3 +2511,92 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
             assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(nested_run)) is None
         finally:
             unreadable_parent.chmod(0o755)
+
+    # 15. Real flock + cancel linearization for credential upload vs scrub: if scrub runs BEFORE a stalled
+    #     in-flight upload acquires the lock, the late upload MUST abort without recreating the credential file!
+    env_f = tmp_path / "test_colab_env"
+    env_lock = tmp_path / "env.lock"
+    env_cancel = tmp_path / "env_cancel.d"
+    env_nonce = "envuploadnonce123456"
+
+    scrub_bash = colab._build_remote_env_scrub_cmd(
+        remote_path=str(env_f),
+        upload_nonce=env_nonce,
+        env_lock_file=str(env_lock),
+        env_cancel_dir=str(env_cancel),
+    )
+    p_sc = subprocess.run(["bash", "-c", scrub_bash], capture_output=True, text=True, check=False)
+    assert p_sc.returncode == 0, p_sc.stderr
+    assert (env_cancel / env_nonce).is_file()
+
+    upload_bash = colab._build_remote_env_upload_cmd(
+        remote_path=str(env_f),
+        upload_nonce=env_nonce,
+        env_lock_file=str(env_lock),
+        env_cancel_dir=str(env_cancel),
+    )
+    p_up_cancelled = subprocess.run(
+        ["bash", "-c", upload_bash], input="export HF_TOKEN=secret\n", capture_output=True, text=True, check=False
+    )
+    assert p_up_cancelled.returncode == 1 and "__ABLATOR_ENV_UPLOAD_CANCELLED__" in p_up_cancelled.stderr
+    assert not env_f.exists(), "Late cancelled credential upload MUST NOT recreate REMOTE_ENV_FILE"
+
+    # And a fresh non-cancelled upload writes mode 600 cleanly, then scrub removes it cleanly!
+    fresh_nonce = "envfreshnonce123456"
+    p_up_ok = subprocess.run(
+        [
+            "bash",
+            "-c",
+            colab._build_remote_env_upload_cmd(
+                remote_path=str(env_f),
+                upload_nonce=fresh_nonce,
+                env_lock_file=str(env_lock),
+                env_cancel_dir=str(env_cancel),
+            ),
+        ],
+        input="export HF_TOKEN=secret\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_up_ok.returncode == 0, p_up_ok.stderr
+    assert env_f.read_text(encoding="utf-8") == "export HF_TOKEN=secret\n"
+    assert (env_f.stat().st_mode & 0o777) == 0o600
+
+    p_sc2 = subprocess.run(
+        [
+            "bash",
+            "-c",
+            colab._build_remote_env_scrub_cmd(
+                remote_path=str(env_f),
+                upload_nonce=fresh_nonce,
+                env_lock_file=str(env_lock),
+                env_cancel_dir=str(env_cancel),
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sc2.returncode == 0 and not env_f.exists()
+
+    # 16. Successful single-phase run (rc=0) runs verified descendant reap STRICTLY BEFORE pull_run_dir!
+    class _SinglePhaseSuccessOrderRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_sp_ord = _SinglePhaseSuccessOrderRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-ok-reap-order",
+        session_name="sess-r12",
+        no_publish=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_ord,
+    ) == 0
+    sp_reap_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "reap_stop")
+    sp_pull_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "pull_run_dir")
+    assert sp_reap_idx < sp_pull_idx, "Single-phase success MUST reap descendants BEFORE pull_run_dir"

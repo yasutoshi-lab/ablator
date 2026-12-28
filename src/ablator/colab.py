@@ -50,6 +50,8 @@ REMOTE_PRE_PHASE_A_PROCS_FILE = "/content/.ablator_pre_phase_a_procs.json"
 REMOTE_DRIVER_NONCE_ENV = "ABLATOR_DRIVER_NONCE"
 REMOTE_LAUNCH_LOCK_FILE = "/content/.ablator_colab_launch.lock"
 REMOTE_LAUNCH_CANCEL_DIR = "/content/.ablator_colab_launch_cancel.d"
+REMOTE_ENV_LOCK_FILE = "/content/.ablator_colab_env.lock"
+REMOTE_ENV_CANCEL_DIR = "/content/.ablator_colab_env_cancel.d"
 
 DEFAULT_GPU_PROFILE = "a100-highmem"
 DEFAULT_REMOTE_POLL_SECONDS = 15.0
@@ -1393,6 +1395,99 @@ def _write_remote_file_via_ssh(
         )
 
 
+def _build_remote_env_upload_cmd(
+    *,
+    remote_path: str = REMOTE_ENV_FILE,
+    upload_nonce: str,
+    env_lock_file: str = REMOTE_ENV_LOCK_FILE,
+    env_cancel_dir: str = REMOTE_ENV_CANCEL_DIR,
+) -> str:
+    """Build SSH command writing secret env stdin under flock + per-upload cancel guard."""
+    if not upload_nonce or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", upload_nonce):
+        raise ValueError(f"invalid upload_nonce: {upload_nonce!r}")
+    upload_py = (
+        "import fcntl, os, sys\n"
+        "from pathlib import Path\n"
+        f"env_p = Path({remote_path!r})\n"
+        f"lock_p = Path({env_lock_file!r})\n"
+        f"cancel_p = Path({env_cancel_dir!r}) / {upload_nonce!r}\n"
+        "data = sys.stdin.buffer.read()\n"
+        "lock_p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "os.umask(0o077)\n"
+        "with open(lock_p, 'a+', encoding='utf-8') as lf:\n"
+        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "    try:\n"
+        "        if cancel_p.exists():\n"
+        "            print('__ABLATOR_ENV_UPLOAD_CANCELLED__', file=sys.stderr)\n"
+        "            sys.exit(1)\n"
+        "        fd = os.open(str(env_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "        with os.fdopen(fd, 'wb') as ef:\n"
+        "            os.chmod(str(env_p), 0o600)\n"
+        "            ef.write(data)\n"
+        "            ef.flush()\n"
+        "    finally:\n"
+        "        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)\n"
+    )
+    return f"python3 -c {shlex.quote(upload_py)}"
+
+
+def _build_remote_env_scrub_cmd(
+    *,
+    remote_path: str = REMOTE_ENV_FILE,
+    upload_nonce: str | None = None,
+    env_lock_file: str = REMOTE_ENV_LOCK_FILE,
+    env_cancel_dir: str = REMOTE_ENV_CANCEL_DIR,
+) -> str:
+    """Build SSH command that linearizes credential scrub & cancel marker under flock."""
+    q_env = shlex.quote(remote_path)
+    cancel_line = ""
+    if upload_nonce:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", upload_nonce):
+            raise ValueError(f"invalid upload_nonce: {upload_nonce!r}")
+        cancel_line = (
+            f"        cancel_d = Path({env_cancel_dir!r})\n"
+            "        cancel_d.mkdir(parents=True, exist_ok=True)\n"
+            f"        (cancel_d / {upload_nonce!r}).write_text('1', encoding='utf-8')\n"
+        )
+    scrub_py = (
+        "import fcntl, os, sys\n"
+        "from pathlib import Path\n"
+        f"env_p = Path({remote_path!r})\n"
+        f"lock_p = Path({env_lock_file!r})\n"
+        "lock_p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "with open(lock_p, 'a+', encoding='utf-8') as lf:\n"
+        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "    try:\n"
+        + cancel_line
+        + "        try:\n"
+        "            os.unlink(str(env_p))\n"
+        "        except FileNotFoundError:\n"
+        "            pass\n"
+        "        if os.path.lexists(str(env_p)):\n"
+        "            sys.exit(1)\n"
+        "    finally:\n"
+        "        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)\n"
+    )
+    return f"python3 -c {shlex.quote(scrub_py)} && rm -f {q_env} && [ ! -e {q_env} ]"
+
+
+def _write_remote_env_file_via_ssh(
+    runner: ColabCliRunner,
+    session_name: str,
+    content: str,
+    *,
+    upload_nonce: str,
+    remote_path: str = REMOTE_ENV_FILE,
+) -> None:
+    remote_cmd = _build_remote_env_upload_cmd(remote_path=remote_path, upload_nonce=upload_nonce)
+    proc = runner.ssh_run(session_name, remote_cmd, stdin_text=content, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to write remote credential file {remote_path} (rc={proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+
+
 def _format_env_file(env_vars: dict[str, str]) -> str:
     lines = []
     for k, v in env_vars.items():
@@ -2511,6 +2606,7 @@ def run_colab_pipeline(
     allocated = False
     preserve_for_pull_recovery = False
     remote_env_upload_attempted = False
+    env_upload_nonce = secrets.token_hex(16)
     session_lost_on_server = False
     driver_stop_unverified = False
     phase_b_stop_unverified = False
@@ -2584,8 +2680,10 @@ def run_colab_pipeline(
             record["env_scrub_skipped_session_lost"] = True
             record.pop("env_scrub_error", None)
             return True
-        q_env = shlex.quote(REMOTE_ENV_FILE)
-        scrub_cmd = f"rm -f {q_env} && [ ! -e {q_env} ]"
+        scrub_cmd = _build_remote_env_scrub_cmd(
+            remote_path=REMOTE_ENV_FILE,
+            upload_nonce=env_upload_nonce,
+        )
         attempts = 2 if retry_on_failure else 1
         last_detail = ""
         for attempt in range(attempts):
@@ -2897,7 +2995,12 @@ def run_colab_pipeline(
                         remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
                         remote_env_upload_attempted = True
                         phase_b_env_uploaded = True
-                        _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+                        _write_remote_env_file_via_ssh(
+                            runner,
+                            sess,
+                            _format_env_file(remote_env),
+                            upload_nonce=env_upload_nonce,
+                        )
                         pub_driver = build_remote_driver_script(
                             model=model,
                             run_rel_dir=run_rel_dir,
@@ -2971,7 +3074,12 @@ def run_colab_pipeline(
                 remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
                 remote_env_upload_attempted = True
                 try:
-                    _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+                    _write_remote_env_file_via_ssh(
+                        runner,
+                        sess,
+                        _format_env_file(remote_env),
+                        upload_nonce=env_upload_nonce,
+                    )
                 except Exception:
                     _scrub_remote_env_file(retry_on_failure=True)
                     raise
@@ -3003,12 +3111,12 @@ def run_colab_pipeline(
                 job_rc = 1
                 budget_exceeded = False
             publish_succeeded = bool(will_publish and job_rc == 0)
-            if job_rc != 0 or budget_exceeded:
-                # Verify single-phase driver has fully exited (TERM -> KILL) before pulling artifacts
-                # (critical after budget cutoff or monitor failure) and scrub REMOTE_ENV_FILE.
-                _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
-                if need_remote_token:
-                    _scrub_remote_env_file(retry_on_failure=True)
+            # Always verify single-phase driver and descendants have fully exited (TERM -> KILL)
+            # before pulling artifacts so no surviving background writer races pull_run_dir (and
+            # any token-bearing descendants are reaped even after rc=0).
+            _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
+            if need_remote_token and (job_rc != 0 or budget_exceeded):
+                _scrub_remote_env_file(retry_on_failure=True)
 
         record["remote_exit_code"] = job_rc
         record["cu_budget_exceeded"] = budget_exceeded
