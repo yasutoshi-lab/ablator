@@ -3693,13 +3693,20 @@ def run_colab_pipeline(
             f"(pull_artifacts={effective_pull_artifacts})..."
         )
 
+        def _mark_pull_budget_exceeded(stage_name: str) -> None:
+            nonlocal budget_exceeded
+            budget_exceeded = True
+            record["cu_budget_exceeded"] = True
+            record.setdefault("cu_budget_exceeded_stage", stage_name)
+            if stage_name == "pull_run_dir_recovery":
+                record["bounded_weight_recovery_budget_exceeded"] = True
+
         def _run_pull_attempts(
             *,
             pull_artifacts_flag: bool,
             recovery_mode: bool,
             stage: str,
         ) -> tuple[bool, Exception | None]:
-            nonlocal budget_exceeded
             attempts = 3 if pull_artifacts_flag else 1
             p_check, p_timeout, p_poll = _make_transfer_budget_guard(
                 stage=stage,
@@ -3724,28 +3731,20 @@ def run_colab_pipeline(
                     return True, None
                 except ColabBudgetExceededError as bud_exc:
                     last_exc = bud_exc
-                    budget_exceeded = True
-                    record["cu_budget_exceeded"] = True
-                    record["cu_budget_exceeded_stage"] = stage
+                    _mark_pull_budget_exceeded(stage)
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
+                    if p_deadline is not None and time.monotonic() >= p_deadline:
+                        _mark_pull_budget_exceeded(stage)
+                        break
+                    if cu_budget is not None and not recovery_mode and _check_pipeline_cu_budget(stage=stage):
+                        _mark_pull_budget_exceeded(stage)
+                        break
+                    if recovery_mode and p_check is not None and p_check():
+                        _mark_pull_budget_exceeded(stage)
+                        break
                     if attempt + 1 < attempts:
-                        if p_deadline is not None and time.monotonic() >= p_deadline:
-                            budget_exceeded = True
-                            record["cu_budget_exceeded"] = True
-                            record["cu_budget_exceeded_stage"] = stage
-                            break
-                        if cu_budget is not None and not recovery_mode and _check_pipeline_cu_budget(stage=stage):
-                            budget_exceeded = True
-                            record["cu_budget_exceeded"] = True
-                            record["cu_budget_exceeded_stage"] = stage
-                            break
-                        if recovery_mode and p_check is not None and p_check():
-                            budget_exceeded = True
-                            record["cu_budget_exceeded"] = True
-                            record["cu_budget_exceeded_stage"] = stage
-                            break
                         print(
                             f"[ablator-colab] Pull attempt {attempt + 1}/{attempts} failed ({exc}); "
                             "refreshing Colab proxy token and retrying...",
@@ -3773,10 +3772,8 @@ def run_colab_pipeline(
             recovery_mode=pull_recovery_mode,
             stage="pull_run_dir",
         )
-        if pull_ok and cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pull_run_dir"):
-            budget_exceeded = True
-            record["cu_budget_exceeded"] = True
-            record["cu_budget_exceeded_stage"] = "pull_run_dir"
+        if cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pull_run_dir"):
+            _mark_pull_budget_exceeded("pull_run_dir")
 
         # If --cu-budget was crossed during/after an initial under-budget pull while unpublished exported
         # weights still need to be pulled (either because --keep-session skipped weights on the initial pull

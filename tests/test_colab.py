@@ -2920,9 +2920,54 @@ def test_round18_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_
     assert ("stop_session", "sess-r18") in r_rec_ab.calls
     rec_ra = json.loads((tmp_path / "runs/test/r18-rec-pull-abort/colab_session.json").read_text(encoding="utf-8"))
     assert rec_ra["cu_budget_exceeded"] is True
+    assert rec_ra["cu_budget_exceeded_stage"] == "pull_run_dir", "First exceeded stage must not be overwritten"
     assert rec_ra["bounded_weight_recovery_attempted"] is True
+    assert rec_ra["bounded_weight_recovery_budget_exceeded"] is True
     assert rec_ra["unpublished_weights_lost_on_budget_stop"] is True
     assert rec_ra.get("session_preserved_for_pull_recovery") is not True
+
+    # 3e. Final pull attempt failing with an ordinary error right after crossing --cu-budget MUST still detect
+    #     budget exhaustion (not preserve an over-budget VM!), attempt bounded weight recovery, and stop the VM!
+    class _FinalPullErrorOverBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_attempts = 0
+            self.over_budget = False
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.pull_attempts += 1
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            if self.pull_attempts == 3:
+                # Cross budget right on the 3rd (final) normal attempt and raise ordinary rsync RuntimeError!
+                self.over_budget = True
+            raise RuntimeError("transient ssh disconnect")
+
+        def usage(self):
+            bal = 940.0 if self.over_budget else (1000.0 if self.usage_calls == 0 else 999.0)
+            self.usage_calls += 1
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_fin_err = _FinalPullErrorOverBudgetRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_fin_err = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-final-pull-err-bud",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_fin_err,
+    )
+    assert rc_fin_err == 124
+    assert ("stop_session", "sess-r18") in r_fin_err.calls, "Final pull failure over budget must stop VM, not preserve"
+    rec_fe = json.loads((tmp_path / "runs/test/r18-final-pull-err-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_fe["cu_budget_exceeded"] is True
+    assert rec_fe["cu_budget_exceeded_stage"] == "pull_run_dir"
+    assert rec_fe["bounded_weight_recovery_attempted"] is True
+    assert rec_fe["unpublished_weights_lost_on_budget_stop"] is True
+    assert rec_fe.get("session_preserved_for_pull_recovery") is not True
 
     # Non-zero remote job exit code (e.g. rc=2) MUST be preserved even if recovery pull aborts on budget (not masked as 124).
     r_rec_rc2 = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=2, fail_recovery=True)
