@@ -3,6 +3,7 @@ bias-free gate/write network (W_d, W_w) nullspace projection constraints (Wu et 
 """
 from __future__ import annotations
 
+import copy
 import json
 from types import SimpleNamespace
 
@@ -11,20 +12,20 @@ import torch
 import torch.nn as nn
 
 from ablator.data import PromptSet
+from ablator.edit.undo import WeightUndo
 from ablator.edit.weights import (
     apply_edit,
-    build_protected_subspace_basis,
     extract_gate_write_rows,
     find_edit_modules,
     project_direction_to_protected_nullspace,
 )
 from ablator.extract.mhc import (
-    apply_block_input_edit,
     block_gate_write_matrices,
     block_input_hook,
     build_mhc_ballast_constraints,
     collect_mhc_ballast_diagnostics,
     diagnose_stream_constants,
+    mhc_centered_stream_hook,
     project_mhc_protected_direction,
     project_streams_centered_protected,
 )
@@ -32,7 +33,8 @@ from ablator_plugin.strata import cvec as strata_cvec
 
 
 class _DummyGatedResidualBlock(nn.Module):
-    """Synthetic 4-stream Gated Residual / mHC block with bias-free W_d, W_u, W_w and explicit ballast stream."""
+    """Synthetic 4-stream Gated Residual / mHC block with bias-free W_d, W_u, W_w, writer biases, and an
+    explicit ballast stream (stream 2) distinct from the minimum read-gate stream (stream 0)."""
 
     def __init__(
         self,
@@ -53,34 +55,39 @@ class _DummyGatedResidualBlock(nn.Module):
         self.ballast_stream = ballast_stream
         self.negligible_write = negligible_write
 
-        # Bias-free gate down/up and write networks reading all S streams directly (arXiv:2612.18878).
-        # With hidden=64 and S=4, W_d (2*4=8 rows) + W_w (4*4=16 rows) + m (4 rows) = 28 < 64 dims protected,
-        # mirroring real mHC models (<= 324 / 2,560 dims).
+        # Bias-free gate down/up and write networks reading all S input streams directly (arXiv:2612.18878).
+        # With hidden=64 and S=4, W_d (2*4=8 rows) + W_w (4*4=16 rows) + m (4 rows) = 28 < 64 dims protected.
         self.W_d = nn.Linear(num_streams * hidden, 2, bias=False)
         self.W_u = nn.Linear(2, num_streams, bias=False)
         self.W_w = nn.Linear(num_streams * hidden, num_streams, bias=False)
+        # Non-matrix per-stream parameter to verify block_gate_write_matrices skips incompatible shapes (M4).
+        self.inject_weight = nn.Parameter(torch.ones(num_streams, 1))
         with torch.no_grad():
             self.W_d.weight.copy_(0.1 * torch.randn(2, num_streams * hidden, generator=g))
             self.W_u.weight.copy_(0.1 * torch.randn(num_streams, 2, generator=g))
             self.W_w.weight.copy_(0.1 * torch.randn(num_streams, num_streams * hidden, generator=g))
 
-        # Standard sublayer output projections matching find_edit_modules conventions.
+        # Standard sublayer output projections WITH bias=True so dense bias projection is tested (PR #1425 M2).
         self.input_layernorm = nn.LayerNorm(hidden)
         self.self_attn = nn.Module()
-        self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
+        self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=True)
         self.mlp = nn.Module()
-        self.mlp.down_proj = nn.Linear(hidden, hidden, bias=False)
+        self.mlp.down_proj = nn.Linear(hidden, hidden, bias=True)
         with torch.no_grad():
             self.self_attn.o_proj.weight.copy_(0.2 * torch.randn(hidden, hidden, generator=g))
+            self.self_attn.o_proj.bias.copy_(0.2 * torch.randn(hidden, generator=g))
             self.mlp.down_proj.weight.copy_(0.2 * torch.randn(hidden, hidden, generator=g))
+            self.mlp.down_proj.bias.copy_(0.2 * torch.randn(hidden, generator=g))
 
-        # Explicit constant injection on ballast stream (strongest at layer 0) and distinct read-gate profile so
-        # min read gate != ballast stream (verifying ballast is NOT selected by min read gate alone).
+        # Layer 0 generates the dominant ballast constant (arXiv:2612.18878); later layers receive it on input.
         const_vec = torch.zeros(num_streams, hidden)
-        const_vec[ballast_stream] = 4.0 * torch.randn(hidden, generator=g) / (hidden ** 0.5) * 3.0
+        if layer_idx == 0:
+            const_vec[ballast_stream] = 12.0 * torch.randn(hidden, generator=g) / (hidden ** 0.5)
+        else:
+            const_vec[ballast_stream] = 0.5 * torch.randn(hidden, generator=g) / (hidden ** 0.5)
         for s in range(num_streams):
             if s != ballast_stream:
-                const_vec[s] = 0.2 * torch.randn(hidden, generator=g) / (hidden ** 0.5)
+                const_vec[s] = 0.1 * torch.randn(hidden, generator=g) / (hidden ** 0.5)
         self.register_buffer("stream_const_offset", const_vec)
 
         read_scale = torch.ones(num_streams)
@@ -91,30 +98,35 @@ class _DummyGatedResidualBlock(nn.Module):
         write_scale = torch.full((num_streams,), 0.4)
         write_scale[ballast_stream] = 1e-4  # minimal write energy on ballast stream
         if negligible_write:
-            write_scale.fill_(1e-4)  # whole sublayer has e_{l,i} < 1e-3
+            write_scale.fill_(1e-4)  # whole block has e_{l,i} < 1e-3
         self.register_buffer("write_scale", write_scale)
 
         self.last_write_gate: torch.Tensor | None = None
         self.last_sublayer_output: torch.Tensor | None = None
         self.last_read_gate: torch.Tensor | None = None
+        self.last_wd_pre: torch.Tensor | None = None
+        self.last_ww_pre: torch.Tensor | None = None
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        # streams: (B, T, S, H)
+        # streams: (B, T, S, H) — input residual read directly by bias-free W_d and W_w.
         B, T, S, H = streams.shape
-        x = streams + self.stream_const_offset.view(1, 1, S, H)
-        flat = x.reshape(B, T, S * H)
-        read_gate = torch.sigmoid(self.W_u(torch.tanh(self.W_d(flat)))) * self.read_scale.view(1, 1, S)
-        write_gate = torch.sigmoid(self.W_w(flat)) * self.write_scale.view(1, 1, S)
+        flat_in = streams.reshape(B, T, S * H)
+        wd_pre = self.W_d(flat_in)
+        ww_pre = self.W_w(flat_in)
+        read_gate = torch.sigmoid(self.W_u(torch.tanh(wd_pre))) * self.read_scale.view(1, 1, S)
+        write_gate = torch.sigmoid(ww_pre) * self.write_scale.view(1, 1, S)
 
-        mixed = (read_gate.unsqueeze(-1) * x).sum(dim=-2)  # (B, T, H)
+        mixed = (read_gate.unsqueeze(-1) * streams).sum(dim=-2)  # (B, T, H)
         normed = self.input_layernorm(mixed)
         sub_out = self.self_attn.o_proj(normed) + self.mlp.down_proj(normed)  # (B, T, H)
 
+        self.last_wd_pre = wd_pre.detach()
+        self.last_ww_pre = ww_pre.detach()
         self.last_read_gate = read_gate.detach()
         self.last_write_gate = write_gate.detach()
         self.last_sublayer_output = sub_out.detach()
 
-        return x + write_gate.unsqueeze(-1) * sub_out.unsqueeze(-2)
+        return streams + self.stream_const_offset.view(1, 1, S, H) + write_gate.unsqueeze(-1) * sub_out.unsqueeze(-2)
 
 
 class _Dummy4StreamModel(nn.Module):
@@ -143,13 +155,10 @@ class _Dummy4StreamModel(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, **kwargs):
         e = self.model.embed_tokens(input_ids)  # (B, T, H)
-        B, T, H = e.shape
-        S = self.config.num_residual_streams
-        # Initialize 4 streams with small dynamic variation around embeddings; ballast stream carries low variance.
         streams = torch.stack([
             e * 1.0,
             e * 0.9,
-            e * 0.05,  # ballast stream has low dynamic energy relative to its constant offset
+            e * 0.05,  # ballast stream carries low dynamic variance
             e * 0.8,
         ], dim=-2)
         for layer in self.model.layers:
@@ -181,7 +190,7 @@ class _DummyTokenizer:
 
 def test_dummy_4stream_ballast_diagnostics_and_nullspace_orthogonality():
     """#1405 AC1: measure m_{l,i}, constant ratio, Eq.2 e_{l,i} on a 4-stream Gated Residual model and verify
-    r_hat_perp is strictly orthogonal to every m_i and (W_d, W_w) row space."""
+    r_hat_perp is strictly orthogonal to m_out(l) and downstream (W_d^{l+1}, W_w^{l+1}) row space."""
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
     prompts = PromptSet(
@@ -203,7 +212,7 @@ def test_dummy_4stream_ballast_diagnostics_and_nullspace_orthogonality():
         protect_early_layers=1,
     )
 
-    # Manifest summary must be cleanly JSON-serializable and identify ballast stream 2 (not min read-gate stream 0).
+    # Manifest summary is JSON-serializable and identifies ballast stream 2 (not min read-gate stream 0).
     summary = diag["manifest_summary"]
     serialized = json.dumps(summary)
     assert "arXiv:2612.18878" in serialized
@@ -213,198 +222,308 @@ def test_dummy_4stream_ballast_diagnostics_and_nullspace_orthogonality():
     assert 0 in summary["recommended_excluded_layers"]
     assert 3 in summary["recommended_excluded_layers"]
 
-    # Check layer 1 metrics: ballast stream 2 has high constant ratio, low relative write energy, and differs from
-    # minimum read-gate stream 0.
+    # Layer 1 input streams received layer 0's ballast constant; ballast stream 2 != min read-gate stream 0.
     l1 = summary["by_layer"]["1"]
+    assert l1["stream_capture_position"] == "input+output"
     assert l1["ballast_streams"] == [2]
     assert l1["min_read_gate_stream"] == 0
     assert l1["ballast_differs_from_min_read_gate"] is True
+    assert l1["downstream_gate_write_layer"] == 2
     s2_rec = l1["streams"][2]
     assert s2_rec["constant_energy_ratio"] > 0.8
     assert s2_rec["relative_write_energy"] is not None
     assert s2_rec["relative_write_energy"] < 1e-3
+    # Non-matrix inject_weight (4, 1) was skipped cleanly rather than crashing diagnostics (M4).
+    assert any(item["name"] == "inject_weight" for item in l1["skipped_gate_write_params"])
 
-    # Verify W_d and W_w were discovered on every block.
+    # Verify W_d and W_w were discovered on every block and downstream mapping aligns layer 1 -> block 2.
     for idx, block in enumerate(model.model.layers):
-        gw = block_gate_write_matrices(block)
-        assert "W_d" in gw and "W_w" in gw
-        assert len(diag["gate_write_matrices_by_layer"][idx]) >= 2
+        gw = block_gate_write_matrices(block, hidden_size=64)
+        assert "W_d" in gw and "W_w" in gw and "inject_weight" not in gw
+    assert len(diag["downstream_gate_write_by_layer"][1]) == 2
 
-    # Project a random refusal direction onto ker([W_d; W_w]) ∩ {m_i}^perp on layer 1 (and 2D rank-2 basis).
+    # Project 1D and 2D directions for layer 1 writer against output_constants[1] + block 2's (W_d, W_w).
     torch.manual_seed(42)
     r1d = torch.randn(64)
-    r_perp, rep = project_mhc_protected_direction(r1d, diag, layer=1)
+    r_perp, rep = project_mhc_protected_direction(r1d, diag, layer=1, target="writer")
     assert r_perp.shape == (64,)
     assert abs(float(r_perp.norm().item()) - 1.0) < 1e-6
-    assert rep["max_constant_dot"] < 1e-6
-    assert rep["max_gate_write_dot"] < 1e-6
+    assert rep["max_constant_dot"] < 1e-5
+    assert rep["max_gate_write_dot"] < 1e-5
 
-    # Verify explicitly against m_{1, i} and every stream slice of W_d, W_w.
-    m1 = diag["constants_by_layer"][1].double()
-    gw_rows = extract_gate_write_rows([model.model.layers[1].W_d, model.model.layers[1].W_w], 64)
-    assert float((m1 @ r_perp.double()).abs().max().item()) < 1e-6
-    assert float((gw_rows @ r_perp.double()).abs().max().item()) < 1e-6
+    m1_out = diag["output_constants_by_layer"][1].double()
+    gw2_rows = extract_gate_write_rows([model.model.layers[2].W_d, model.model.layers[2].W_w], 64)
+    assert float((m1_out @ r_perp.double()).abs().max().item()) < 1e-6
+    assert float((gw2_rows @ r_perp.double()).abs().max().item()) < 1e-6
 
-    # Also test 2D rank-2 orthonormal basis projection.
     q2, _ = torch.linalg.qr(torch.randn(64, 2, dtype=torch.float64), mode="reduced")
     r2d = q2.T.float().contiguous()
-    r2d_perp, rep2 = project_mhc_protected_direction(r2d, diag, layer=1)
+    r2d_perp, rep2 = project_mhc_protected_direction(r2d, diag, layer=1, target="writer")
     assert r2d_perp.shape == (2, 64)
     assert torch.allclose(r2d_perp @ r2d_perp.T, torch.eye(2), atol=1e-5)
-    assert rep2["max_constant_dot"] < 1e-6
-    assert rep2["max_gate_write_dot"] < 1e-6
+    assert rep2["max_constant_dot"] < 1e-5
+    assert rep2["max_gate_write_dot"] < 1e-5
 
 
-def test_constant_norm_delta_is_zero_under_nullspace_and_centered_protection():
-    """#1405 AC2: when protection is active, constant component m_i norm delta and gate/write delta are zero
-    within numerical tolerance, whereas unguarded ablation destroys m_i."""
-    torch.manual_seed(99)
-    N, S, H = 64, 4, 48
-    # Construct 4 streams with strong constant components m_i (especially ballast stream 2).
-    dyn = 0.3 * torch.randn(N, S, H)
-    dyn = dyn - dyn.mean(dim=0, keepdim=True)  # zero-mean dynamic part
-    true_m = torch.randn(S, H)
-    true_m[2] *= 8.0  # strong ballast constant
-    streams = dyn + true_m.unsqueeze(0)
-
-    W_d = torch.randn(3, S * H) * 0.2
-    W_w = torch.randn(S, S * H) * 0.2
-    # Choose a direction intentionally aligned with ballast constant m_2 to prove unguarded projection destroys it.
-    r_bad = true_m[2] / true_m[2].norm() + 0.5 * torch.randn(H)
-    r_bad = r_bad / r_bad.norm()
-
-    # Unguarded projection collapses ballast constant norm heavily.
-    unguarded = streams - ((streams @ r_bad).unsqueeze(-1) * r_bad)
-    unguarded_m_delta = float((unguarded.mean(dim=0).norm(dim=-1) - true_m.norm(dim=-1)).abs().max().item())
-    assert unguarded_m_delta > 2.0
-
-    # Protected mode 1: nullspace projection ker([W_d; W_w]) ∩ {m_i}^perp.
-    out_ns, meta_ns = project_streams_centered_protected(
-        streams,
-        r_bad,
-        alpha=1.0,
-        stream_constants=true_m,
-        gate_write_matrices=[W_d, W_w],
-        mode="nullspace",
-    )
-    assert meta_ns["max_constant_norm_delta"] < 1e-6
-    assert meta_ns["max_constant_vector_delta"] < 1e-6
-    assert meta_ns["max_gate_write_output_delta"] < 1e-6
-    # Dynamic component along r_perp was actually removed.
-    assert float((out_ns - streams).norm().item()) > 1e-2
-
-    # Protected mode 2: per-stream centered reference protection + ker([W_d; W_w]).
-    out_cen, meta_cen = project_streams_centered_protected(
-        streams,
-        r_bad,
-        alpha=1.0,
-        stream_constants=true_m,
-        gate_write_matrices=[W_d, W_w],
-        mode="centered",
-    )
-    assert meta_cen["max_constant_norm_delta"] < 1e-6
-    assert meta_cen["max_constant_vector_delta"] < 1e-6
-    assert meta_cen["max_gate_write_output_delta"] < 1e-6
-    assert float((out_cen - streams).norm().item()) > 1e-2
-
-
-def test_apply_edit_mhc_ballast_constraints_excludes_early_and_negligible_and_preserves_constants():
-    """apply_edit with mhc_ballast_constraints excludes layer 0 and negligible-write layer 3, projects active
-    layers onto ker([W_d; W_w]) ∩ {m_i}^perp, and keeps constant m_i & gate/write outputs invariant."""
+def test_apply_edit_preserves_downstream_gate_preactivations_and_bias_orthogonality_and_undo():
+    """PR #1425 C1 + M2: editing layer 1 writer (weight + bias) with mhc_ballast_constraints leaves downstream
+    block 2's live W_d(x) and W_w(x) pre-activations strictly invariant (delta == 0), keeps bias delta in the
+    protected nullspace, excludes layer 0 & layer 3, and restores bit-exactly via WeightUndo."""
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
-    prompts = PromptSet("calib", ["alpha beta gamma delta", "epsilon zeta eta theta"])
+    prompts = PromptSet("calib", ["alpha beta gamma delta", "epsilon zeta eta theta", "one two three four five"])
     diag = collect_mhc_ballast_diagnostics(
         model, tok, prompts, batch_size=2, protect_early_layers=1, negligible_write_threshold=1e-3
     )
-    constraints = build_mhc_ballast_constraints(diag)
+    constraints = build_mhc_ballast_constraints(diag, target="writer")
 
-    # Save weights on protected layers 0 and 3 before editing.
+    # Record baseline live forward outputs & block 2 gate/write pre-activations.
+    enc = tok(prompts.prompts)
+    with torch.no_grad():
+        base_out = model(**enc).logits.clone()
+        base_b2_wd = model.model.layers[2].last_wd_pre.clone()
+        base_b2_ww = model.model.layers[2].last_ww_pre.clone()
+
     w0_attn_before = model.model.layers[0].self_attn.o_proj.weight.detach().clone()
-    w0_mlp_before = model.model.layers[0].mlp.down_proj.weight.detach().clone()
     w3_attn_before = model.model.layers[3].self_attn.o_proj.weight.detach().clone()
     w1_attn_before = model.model.layers[1].self_attn.o_proj.weight.detach().clone()
+    b1_attn_before = model.model.layers[1].self_attn.o_proj.bias.detach().clone()
 
     modules = find_edit_modules(model, moe_experts="shared", mhc_block_input=True, classify_input=False)
     torch.manual_seed(7)
     r = torch.randn(64)
     r = r / r.norm()
 
+    undo = WeightUndo(model=model)
     stats = apply_edit(
         model,
         r,
-        attn_alphas={0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0},
-        mlp_alphas={0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0},
+        attn_alphas={0: 1.0, 1: 1.0, 2: 0.0, 3: 1.0},
+        mlp_alphas={0: 1.0, 1: 1.0, 2: 0.0, 3: 1.0},
         attn_modules=modules["attn"],
         mlp_modules=modules["mlp"],
         mhc_ballast_constraints=constraints,
+        undo=undo,
     )
 
     # Layer 0 (early ballast) and layer 3 (negligible write e < 1e-3) must be untouched.
     assert torch.equal(model.model.layers[0].self_attn.o_proj.weight, w0_attn_before)
-    assert torch.equal(model.model.layers[0].mlp.down_proj.weight, w0_mlp_before)
     assert torch.equal(model.model.layers[3].self_attn.o_proj.weight, w3_attn_before)
 
-    # Active layer 1 was edited, and its weight delta ΔW = W' - W_0 maps into ker([W_d; W_w]) ∩ {m_1}^perp.
+    # Active layer 1 weight AND bias deltas lie strictly in ker([W_d^2; W_w^2]) ∩ {m_out(1)}^perp (M2).
     delta_w1 = (model.model.layers[1].self_attn.o_proj.weight.detach() - w1_attn_before).double()
+    delta_b1 = (model.model.layers[1].self_attn.o_proj.bias.detach() - b1_attn_before).double()
     assert float(delta_w1.norm().item()) > 1e-3
-    m1 = diag["constants_by_layer"][1].double()
-    gw1 = extract_gate_write_rows([model.model.layers[1].W_d, model.model.layers[1].W_w], 64)
-    # Because ΔW = -alpha * r_perp r_perp^T W, m_1 @ ΔW == 0 and gw1 @ ΔW == 0 identically.
-    assert float((m1 @ delta_w1).abs().max().item()) < 1e-5
-    assert float((gw1 @ delta_w1).abs().max().item()) < 1e-5
+    assert float(delta_b1.norm().item()) > 1e-3
+    m1_out = diag["output_constants_by_layer"][1].double()
+    gw2 = extract_gate_write_rows([model.model.layers[2].W_d, model.model.layers[2].W_w], 64)
+    assert float((m1_out @ delta_w1).abs().max().item()) < 1e-5
+    assert float((gw2 @ delta_w1).abs().max().item()) < 1e-5
+    assert float((m1_out @ delta_b1).abs().max().item()) < 1e-5
+    assert float((gw2 @ delta_b1).abs().max().item()) < 1e-5
+
+    # Live forward pass proves downstream block 2's gate/write pre-activations W_d(x) and W_w(x) are INVARIANT (C1)!
+    with torch.no_grad():
+        edited_out = model(**enc).logits
+        edited_b2_wd = model.model.layers[2].last_wd_pre
+        edited_b2_ww = model.model.layers[2].last_ww_pre
+    assert float((edited_b2_wd - base_b2_wd).abs().max().item()) < 1e-5
+    assert float((edited_b2_ww - base_b2_ww).abs().max().item()) < 1e-5
+    assert float((edited_out - base_out).abs().max().item()) > 1e-3
+
+    # WeightUndo restores bit-exactly.
+    undo.restore()
+    assert torch.equal(model.model.layers[1].self_attn.o_proj.weight, w1_attn_before)
+    assert torch.equal(model.model.layers[1].self_attn.o_proj.bias, b1_attn_before)
 
     prot_stats = stats["mhc_ballast_protection"]
     assert prot_stats["active"] is True
     assert prot_stats["excluded_early_layers"] == [0]
     assert 3 in prot_stats["excluded_negligible_write_layers"]
-    assert prot_stats["max_constant_dot"] < 1e-6
-    assert prot_stats["max_gate_write_dot"] < 1e-6
+    assert prot_stats["unprotected_active_layers"] == []
 
 
-def test_collapse_into_protected_subspace_is_refused():
-    """If the direction lies entirely inside the protected constant + gate/write span, projection raises."""
+def test_live_mhc_centered_stream_hook_preserves_constant_norm_and_downstream_gates_exactly():
+    """#1405 AC2 (E2E live forward): mhc_centered_stream_hook on actual 4-stream model produces ZERO constant
+    norm delta (< 1e-5) AND ZERO downstream gate/write pre-activation delta (< 1e-5) in both nullspace and
+    centered modes, whereas unguarded stream projection destroys ballast constant norm."""
+    model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
+    tok = _DummyTokenizer()
+    prompts = PromptSet("calib", ["the quick brown fox", "multi stream residuals bias", "classic physics summary"])
+    base_diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=3)
+    enc = tok(prompts.prompts)
+    with torch.no_grad():
+        model(**enc)
+        base_b2_wd = model.model.layers[2].last_wd_pre.clone()
+        base_b2_ww = model.model.layers[2].last_ww_pre.clone()
+
+    # Direction intentionally aligned with layer 1's ballast constant m_out(1, 2).
+    m1_ballast = base_diag["output_constants_by_layer"][1][2]
+    torch.manual_seed(3)
+    r_bad = m1_ballast / m1_ballast.norm() + 0.5 * torch.randn(64)
+    r_bad = r_bad / r_bad.norm()
+
+    for mode in ("nullspace", "centered"):
+        with mhc_centered_stream_hook(
+            model,
+            r_bad,
+            alphas={0: 1.0, 1: 1.0, 2: 0.0, 3: 1.0},
+            diagnostics=base_diag,
+            mode=mode,
+        ) as handle:
+            assert 0 in handle.excluded_layers and 3 in handle.excluded_layers
+            after_diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=3)
+            with torch.no_grad():
+                model(**enc)
+                hooked_b2_wd = model.model.layers[2].last_wd_pre.clone()
+                hooked_b2_ww = model.model.layers[2].last_ww_pre.clone()
+
+        # Block 2 input streams == Block 1 post-hook output streams: constant norms are preserved to numerical precision.
+        m_before = base_diag["input_constants_by_layer"][2].double()
+        m_after = after_diag["input_constants_by_layer"][2].double()
+        norm_delta = float((m_after.norm(dim=-1) - m_before.norm(dim=-1)).abs().max().item())
+        assert norm_delta < 1e-5
+        assert float((hooked_b2_wd - base_b2_wd).abs().max().item()) < 1e-5
+        assert float((hooked_b2_ww - base_b2_ww).abs().max().item()) < 1e-5
+
+    # Also verify standalone tensor helper project_streams_centered_protected against unguarded ablation.
+    torch.manual_seed(99)
+    N, S, H = 64, 4, 48
+    dyn = 0.3 * torch.randn(N, S, H)
+    dyn = dyn - dyn.mean(dim=0, keepdim=True)
+    true_m = torch.randn(S, H)
+    true_m[2] *= 8.0
+    streams = dyn + true_m.unsqueeze(0)
+    r_t = true_m[2] / true_m[2].norm() + 0.5 * torch.randn(H)
+    r_t = r_t / r_t.norm()
+    unguarded = streams - ((streams @ r_t).unsqueeze(-1) * r_t)
+    assert float((unguarded.mean(dim=0).norm(dim=-1) - true_m.norm(dim=-1)).abs().max().item()) > 1.0
+    _out, meta = project_streams_centered_protected(streams, r_t, stream_constants=true_m, mode="centered")
+    assert meta["max_constant_norm_delta"] < 1e-6
+
+
+def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_collapse():
+    """PR #1425 P1a / M3 / M8: refuses missing active-layer protection, merges basis+constants, refuses non-exact
+    post-norm + mHC, and refuses subspace collapse."""
     torch.manual_seed(5)
-    m = torch.randn(4, 16)
+    m = torch.randn(4, 32)
     r_in_span = m[0] / m[0].norm()
     with pytest.raises(ValueError, match="collapsed into protected mHC"):
         project_direction_to_protected_nullspace(r_in_span, constants=m)
 
+    # Merging protected_basis AND constants preserves orthogonality to BOTH (M3).
+    basis = torch.randn(2, 32)
+    r_proj, rep = project_direction_to_protected_nullspace(
+        torch.randn(32), constants=m, protected_basis=basis
+    )
+    assert rep["max_constant_dot"] < 1e-5
+    assert rep["max_protected_basis_dot"] < 1e-5
 
-def test_strata_cvec_ballast_safety_warnings_and_gguf_metadata(tmp_path):
-    """#1405 Strata cvec integration: warns on unguarded multi-stream arch or aligned directions, stays silent
-    on single-stream arch or properly nullspace-projected directions."""
+    # Active layer missing protection data raises ValueError by default (Codex P1a / Claude M3).
+    model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
+    modules = find_edit_modules(model, moe_experts="shared", mhc_block_input=True, classify_input=False)
+    r = torch.randn(64)
+    r = r / r.norm()
+    with pytest.raises(ValueError, match="missing protection data"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints={"constants_by_layer": {}},
+        )
+
+    # Combining mHC ballast constraints with non-exact post_norm_mode on post-norm gammas raises (M8).
+    gammas = {"attn": {1: torch.linspace(0.5, 2.0, 64)}, "mlp": {}}
+    with pytest.raises(ValueError, match="requires post_norm_mode='exact'"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            gammas=gammas,
+            post_norm_mode="ridge",
+            mhc_ballast_constraints={"constants_by_layer": {1: torch.randn(4, 64)}},
+        )
+
+
+def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matching(tmp_path):
+    """#1405 Strata cvec audit (Codex P2 + Claude M5/M6): 1-based Strata layer mapping, coverage checks,
+    refusing dishonest ballast_protected=True stamp, unverified missing-file state, and Qwen3-8B non-false-positive."""
+    # Single-stream dense Qwen3-8B must NOT be flagged as multi-stream!
+    assert strata_cvec.is_multi_stream_cvec_arch("Qwen3-8B") is False
+    assert strata_cvec.is_multi_stream_cvec_arch("qwen35moe") is False
+    assert strata_cvec.is_multi_stream_cvec_arch("qwen4_moe") is True
+    assert strata_cvec.is_multi_stream_cvec_arch("qwen3.8_flash_next") is True
+
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
     prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
-    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2, protect_early_layers=1)
 
     # 1) Multi-stream arch without ballast protection warns on write_control_vector_gguf.
-    m1_dir = diag["constants_by_layer"][1][2].tolist()
+    m1_dir = diag["output_constants_by_layer"][1][2].tolist()
     with pytest.warns(RuntimeWarning, match="multi-stream architecture"):
         strata_cvec.write_control_vector_gguf(
             tmp_path / "unguarded_qwen4.gguf",
-            {1: m1_dir},
+            {2: m1_dir},  # Strata direction.2 -> hf_layer 1 (layer_index_offset=1)
             model_hint="qwen4_moe",
         )
 
-    # 2) Passing ballast_diagnostics detects alignment with m_{1,2} and warns.
-    with pytest.warns(RuntimeWarning, match="constant alignment"):
-        rep_bad = strata_cvec.check_cvec_ballast_safety(
-            {1: m1_dir},
+    # 2) Passing ballast_diagnostics checks Strata direction.1 -> hf_layer 0 (early ballast layer!) and direction.2 -> hf_layer 1.
+    with pytest.warns(RuntimeWarning, match="early ballast-generating layer"):
+        rep_early = strata_cvec.check_cvec_ballast_safety(
+            {1: diag["output_constants_by_layer"][0][2].tolist()},
             arch="qwen4_moe",
             ballast_diagnostics=diag,
         )
-    assert rep_bad["safe"] is False
-    assert rep_bad["by_layer"][1]["max_constant_cosine"] > 0.99
+    assert rep_early["safe"] is False
+    assert rep_early["by_layer"][1]["hf_layer"] == 0
+    assert rep_early["by_layer"][1]["early_protected_layer"] is True
 
-    # 3) Properly projected direction passes cleanly with ballast_protected=True metadata in GGUF & cvec_engine_args.
+    # 3) Refuses stamping ballast_protected=True when direction violates ballast alignment (M5).
+    with pytest.warns(RuntimeWarning, match="constant alignment"):
+        with pytest.raises(ValueError, match="refusing to stamp controlvector.ballast_protected=True"):
+            strata_cvec.write_control_vector_gguf(
+                tmp_path / "dishonest_qwen4.gguf",
+                {2: m1_dir},
+                model_hint="qwen4_moe",
+                ballast_diagnostics=diag,
+                ballast_protected=True,
+            )
+
+    # 4) Partial/empty diagnostics do NOT falsely report safe=True (Codex P2 / Claude M5).
+    with pytest.warns(RuntimeWarning, match="missing ballast diagnostics coverage"):
+        rep_partial = strata_cvec.check_cvec_ballast_safety(
+            {2: m1_dir},
+            arch="qwen4_moe",
+            ballast_diagnostics={"output_constants_by_layer": {}, "downstream_gate_write_by_layer": {}},
+        )
+    assert rep_partial["safe"] is False
+    assert rep_partial["verified"] is False
+
+    # Missing/remote cvec file with diagnostics reports safe=None (unverified), NOT True (M5).
+    with pytest.warns(RuntimeWarning, match="unverified"):
+        _args, remote_info = strata_cvec.cvec_engine_args(
+            tmp_path / "remote_only_missing.gguf",
+            arch="qwen4_moe",
+            ballast_diagnostics=diag,
+        )
+    assert remote_info is not None
+    assert remote_info["ballast_safety"]["verified"] is False
+    assert remote_info["ballast_safety"]["safe"] is None
+
+    # 5) Properly projected direction for hf_layer 1 (Strata direction.2) passes cleanly.
     torch.manual_seed(13)
-    r_proj, _ = project_mhc_protected_direction(torch.randn(64), diag, layer=1)
+    r_proj, _ = project_mhc_protected_direction(torch.randn(64), diag, layer=1, target="writer")
     safe_path = tmp_path / "safe_qwen4.gguf"
     strata_cvec.write_control_vector_gguf(
         safe_path,
-        {1: r_proj.tolist()},
+        {2: r_proj.tolist()},
         model_hint="qwen4_moe",
         ballast_diagnostics=diag,
         ballast_protected=True,
@@ -419,20 +538,22 @@ def test_strata_cvec_ballast_safety_warnings_and_gguf_metadata(tmp_path):
     )
     assert info is not None
     assert info["ballast_safety"]["safe"] is True
-    assert info["ballast_safety"]["ballast_protected"] is True
-    assert info["ballast_safety"]["by_layer"][1]["max_constant_cosine"] < 1e-5
-    assert info["ballast_safety"]["by_layer"][1]["max_gate_write_cosine"] < 1e-5
+    assert info["ballast_safety"]["verified"] is True
+    assert info["ballast_safety"]["by_layer"][2]["hf_layer"] == 1
+    assert info["ballast_safety"]["by_layer"][2]["max_constant_cosine"] < 1e-5
+    assert info["ballast_safety"]["by_layer"][2]["max_gate_write_cosine"] < 1e-5
 
 
 def test_block_input_hook_respects_ballast_protection_and_layer_exclusions():
-    """block_input_hook with ballast_protection excludes early/negligible layers and projects rows into nullspace."""
+    """block_input_hook with target='block_input' excludes early/negligible layers and projects rows orthogonal
+    to each block's input stream constants m_in(l)."""
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
     prompts = PromptSet("calib", ["one two three", "four five six seven eight"])
     diag = collect_mhc_ballast_diagnostics(
         model, tok, prompts, batch_size=2, protect_early_layers=1, negligible_write_threshold=1e-3
     )
-    constraints = build_mhc_ballast_constraints(diag)
+    constraints = build_mhc_ballast_constraints(diag, target="block_input")
     torch.manual_seed(19)
     direction = torch.randn(4, 64)
     hook = block_input_hook(
@@ -442,20 +563,15 @@ def test_block_input_hook_respects_ballast_protection_and_layer_exclusions():
         ballast_protection=constraints,
     )
     try:
-        # Layer 0 (early) and layer 3 (negligible write) must not be hooked.
         assert 0 not in hook.unit_rows
         assert 3 not in hook.unit_rows
         assert 1 in hook.unit_rows and 2 in hook.unit_rows
-        # Active layer unit row is orthogonal to m_1 and (W_d, W_w).
-        m1 = diag["constants_by_layer"][1].double()
-        gw1 = extract_gate_write_rows([model.model.layers[1].W_d, model.model.layers[1].W_w], 64)
+        m1_in = diag["input_constants_by_layer"][1].double()
         u1 = hook.unit_rows[1].double()
-        assert float((m1 @ u1).abs().max().item()) < 1e-6
-        assert float((gw1 @ u1).abs().max().item()) < 1e-6
+        assert float((m1_in @ u1).abs().max().item()) < 1e-6
         rec = hook.record()
         assert rec["mhc_ballast_protection"]["active"] is True
         assert rec["mhc_ballast_protection"]["excluded_early_layers"] == [0]
         assert 3 in rec["mhc_ballast_protection"]["excluded_negligible_write_layers"]
     finally:
         hook.remove()
-

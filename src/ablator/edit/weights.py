@@ -1733,23 +1733,33 @@ def post_norm_operator_metrics(
 
 
 DEFAULT_MHC_NEGLIGIBLE_WRITE_THRESHOLD = 1e-3
-DEFAULT_MHC_MIN_RETENTION = 1e-4
+DEFAULT_MHC_MIN_RETENTION = 1e-2
+
+
+def _normalize_matrix_sequence(raw: Any) -> list[Any]:
+    """Normalize a None / single Tensor / single Module / Sequence into a list without triggering Tensor truthiness."""
+    if raw is None:
+        return []
+    if isinstance(raw, torch.Tensor) or isinstance(raw, torch.nn.Module):
+        return [raw]
+    return list(raw)
 
 
 def extract_gate_write_rows(
-    matrices: Sequence[torch.Tensor | Any],
+    matrices: Sequence[torch.Tensor | Any] | torch.Tensor | Any,
     hidden_size: int,
 ) -> torch.Tensor:
     """Extract row vectors in R^{hidden_size} from gate/write weight matrices (W_d, W_w) (issue #1405).
 
     Supports both single-stream matrices ``(..., hidden_size)`` and concatenated multi-stream matrices
-    ``(..., S * hidden_size)`` (splitting each stream's slice into rows of width ``hidden_size``) as well as
-    ``nn.Module`` objects carrying a ``.weight`` tensor.
+    ``(..., S * hidden_size)`` (splitting each stream's slice into rows of width ``hidden_size``, assuming
+    stream-major concatenation ``[R_0, ..., R_{S-1}]``) as well as ``nn.Module`` objects carrying a ``.weight``
+    tensor.
     """
     if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size < 1:
         raise ValueError(f"hidden_size must be a positive int, got {hidden_size!r} (issue #1405)")
     chunks: list[torch.Tensor] = []
-    for item in matrices:
+    for item in _normalize_matrix_sequence(matrices):
         if item is None:
             continue
         tensor = getattr(item, "weight", item)
@@ -1784,7 +1794,7 @@ def extract_gate_write_rows(
 
 def build_protected_subspace_basis(
     constants: torch.Tensor | Sequence[torch.Tensor] | None = None,
-    gate_write_matrices: Sequence[torch.Tensor | Any] | None = None,
+    gate_write_matrices: Sequence[torch.Tensor | Any] | torch.Tensor | None = None,
     *,
     hidden_size: int | None = None,
     rtol: float = 1e-6,
@@ -1816,15 +1826,13 @@ def build_protected_subspace_basis(
                 )
             const_rows_list.append(tc)
 
+    gw_seq = _normalize_matrix_sequence(gate_write_matrices)
     if hidden_size is None:
-        for item in gate_write_matrices or ():
-            if item is None:
-                continue
-            t = getattr(item, "weight", item)
-            if isinstance(t, torch.Tensor) and t.numel() > 0:
-                hidden_size = int(t.shape[-1])
-                break
-    if hidden_size is None:
+        if gw_seq:
+            raise ValueError(
+                "hidden_size must be specified when constants is None so concatenated multi-stream gate/write "
+                "matrices (S * H) are not misread as single-stream width (issue #1405)"
+            )
         raise ValueError("cannot determine hidden_size from empty constants and gate_write_matrices (issue #1405)")
 
     const_rows = (
@@ -1833,8 +1841,8 @@ def build_protected_subspace_basis(
         else torch.empty((0, int(hidden_size)), dtype=torch.float64)
     )
     gw_rows = (
-        extract_gate_write_rows(gate_write_matrices, int(hidden_size))
-        if gate_write_matrices
+        extract_gate_write_rows(gw_seq, int(hidden_size))
+        if gw_seq
         else torch.empty((0, int(hidden_size)), dtype=torch.float64)
     )
 
@@ -1880,7 +1888,7 @@ def project_direction_to_protected_nullspace(
     direction: torch.Tensor,
     *,
     constants: torch.Tensor | Sequence[torch.Tensor] | None = None,
-    gate_write_matrices: Sequence[torch.Tensor | Any] | None = None,
+    gate_write_matrices: Sequence[torch.Tensor | Any] | torch.Tensor | None = None,
     protected_basis: torch.Tensor | None = None,
     min_retention: float = DEFAULT_MHC_MIN_RETENTION,
     normalize: bool = True,
@@ -1888,9 +1896,8 @@ def project_direction_to_protected_nullspace(
     """Project direction `r` (1D `(H,)` or 2D `(k, H)`) onto `ker([W_d; W_w]) ∩ {m_i}^perp` (arXiv:2612.18878,
     issue #1405).
 
-    Ensures the resulting direction(s) are strictly orthogonal to every stream constant `m_i` and every row of
-    the bias-free gate/write networks `(W_d, W_w)`, preventing implicit-bias collapse on mHC / Gated Residual
-    models. Raises ValueError if projection collapses below `min_retention`.
+    If both `protected_basis` and `constants`/`gate_write_matrices` are supplied, their spans are merged so no
+    constraint is silently ignored. Raises ValueError if projection collapses below `min_retention`.
     """
     if not isinstance(direction, torch.Tensor) or direction.dim() not in (1, 2):
         raise ValueError("direction must be a 1D or 2D torch.Tensor (issue #1405)")
@@ -1906,40 +1913,56 @@ def project_direction_to_protected_nullspace(
     if not bool(torch.isfinite(rows).all().item()):
         raise ValueError("direction contains non-finite values (issue #1405)")
 
+    gw_seq = _normalize_matrix_sequence(gate_write_matrices)
+    extra_basis, extra_meta = build_protected_subspace_basis(
+        constants=constants,
+        gate_write_matrices=gw_seq,
+        hidden_size=hidden,
+    )
+    basis_parts: list[torch.Tensor] = []
+    if extra_basis.shape[0] > 0:
+        basis_parts.append(extra_basis)
     if protected_basis is not None:
-        u = protected_basis.detach().to(device="cpu", dtype=torch.float64)
-        if u.dim() == 1:
-            u = u.unsqueeze(0)
-        if u.shape[-1] != hidden:
+        u_in = protected_basis.detach().to(device="cpu", dtype=torch.float64)
+        if u_in.dim() == 1:
+            u_in = u_in.unsqueeze(0)
+        if u_in.shape[-1] != hidden:
             raise ValueError(
-                f"protected_basis width {int(u.shape[-1])} does not match direction width {hidden} (issue #1405)"
+                f"protected_basis width {int(u_in.shape[-1])} does not match direction width {hidden} (issue #1405)"
             )
-        if u.shape[0] > 0:
-            # Re-orthonormalize caller-supplied basis via SVD so projection is idempotent.
-            _uu, sv, vh = torch.linalg.svd(u, full_matrices=False)
+        if not bool(torch.isfinite(u_in).all().item()):
+            raise ValueError("protected_basis contains non-finite values (issue #1405)")
+        if u_in.shape[0] > 0:
+            basis_parts.append(u_in)
+
+    if basis_parts:
+        merged = torch.cat(basis_parts, dim=0)
+        mn = merged.norm(dim=-1, keepdim=True)
+        keep_m = (mn.squeeze(-1) > 1e-12)
+        if bool(keep_m.any().item()):
+            _uu, sv, vh = torch.linalg.svd(merged[keep_m] / mn[keep_m], full_matrices=False)
             s_max = float(sv.max().item()) if sv.numel() else 0.0
             rk = int((sv > max(1e-6 * s_max, 1e-12)).sum().item())
             u = vh[:rk].contiguous()
-        basis_meta: dict[str, Any] = {
-            "hidden_size": hidden,
-            "constant_vectors": None,
-            "gate_write_rows": None,
-            "protected_dim": int(u.shape[0]),
-            "protected_fraction": float(u.shape[0]) / float(hidden) if hidden else 0.0,
-        }
+        else:
+            u = torch.empty((0, hidden), dtype=torch.float64)
     else:
-        u, basis_meta = build_protected_subspace_basis(
-            constants=constants,
-            gate_write_matrices=gate_write_matrices,
-            hidden_size=hidden,
-        )
+        u = torch.empty((0, hidden), dtype=torch.float64)
+
+    basis_meta: dict[str, Any] = {
+        "hidden_size": hidden,
+        "constant_vectors": extra_meta["constant_vectors"],
+        "gate_write_rows": extra_meta["gate_write_rows"],
+        "protected_dim": int(u.shape[0]),
+        "protected_fraction": float(u.shape[0]) / float(hidden) if hidden else 0.0,
+    }
 
     orig_norms = rows.norm(dim=-1)
     if bool((orig_norms <= 1e-12).any().item()):
         raise ValueError("direction has a zero-norm row and cannot be projected (issue #1405)")
 
     if u.shape[0] > 0:
-        # Two-pass Modified Gram-Schmidt projection onto U^perp for float64 orthogonality precision.
+        # Two-pass Classical Gram-Schmidt (CGS2) projection onto U^perp for float64 orthogonality precision.
         proj = rows - (rows @ u.T) @ u
         proj = proj - (proj @ u.T) @ u
     else:
@@ -1948,10 +1971,11 @@ def project_direction_to_protected_nullspace(
     proj_norms = proj.norm(dim=-1)
     retentions = [float((proj_norms[i] / orig_norms[i]).item()) for i in range(rows.shape[0])]
     min_ret = min(retentions) if retentions else 0.0
-    if min_ret < float(min_retention):
+    eff_floor = max(float(min_retention), 1e-12)
+    if min_ret < eff_floor:
         raise ValueError(
             f"direction collapsed into protected mHC constant + gate/write subspace "
-            f"(min_retention={min_ret:.6g} < {min_retention}, protected_dim={u.shape[0]}/{hidden}) (issue #1405)"
+            f"(min_retention={min_ret:.6g} < {eff_floor}, protected_dim={u.shape[0]}/{hidden}) (issue #1405)"
         )
 
     if normalize:
@@ -1960,7 +1984,7 @@ def project_direction_to_protected_nullspace(
         else:
             q, r_tri = torch.linalg.qr(proj.T, mode="reduced")
             diag_min = float(r_tri.diagonal().abs().min().item()) if r_tri.numel() else 0.0
-            if diag_min <= float(min_retention) * float(orig_norms.min().item()):
+            if diag_min <= eff_floor * float(orig_norms.min().item()):
                 raise ValueError(
                     f"multi-row direction became rank-deficient after mHC nullspace projection "
                     f"(min_diag={diag_min:.6g}, protected_dim={u.shape[0]}/{hidden}) (issue #1405)"
@@ -1974,7 +1998,14 @@ def project_direction_to_protected_nullspace(
     else:
         out_rows = proj
 
+    result = out_rows.to(device=direction.device, dtype=direction.dtype)
+    # Measure reported orthogonality residuals on the actual cast output so bf16/fp16 rounding is honestly reported.
+    eval_rows = result.detach().to(device="cpu", dtype=torch.float64)
+    eval_norms = eval_rows.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    eval_unit = eval_rows / eval_norms
+
     max_const_dot = 0.0
+    max_const_cos = 0.0
     if constants is not None:
         raw_consts = [constants] if isinstance(constants, torch.Tensor) else list(constants)
         for c in raw_consts:
@@ -1982,15 +2013,25 @@ def project_direction_to_protected_nullspace(
                 continue
             tc = c.detach().to(device="cpu", dtype=torch.float64)
             tc = tc.unsqueeze(0) if tc.dim() == 1 else tc.reshape(-1, hidden)
-            max_const_dot = max(max_const_dot, float((out_rows @ tc.T).abs().max().item()))
+            max_const_dot = max(max_const_dot, float((eval_rows @ tc.T).abs().max().item()))
+            cn = tc.norm(dim=-1, keepdim=True)
+            nz = (cn.squeeze(-1) > 1e-12)
+            if bool(nz.any().item()):
+                tc_u = tc[nz] / cn[nz]
+                max_const_cos = max(max_const_cos, float((eval_unit @ tc_u.T).abs().max().item()))
     max_gw_dot = 0.0
-    if gate_write_matrices:
-        gw_rows = extract_gate_write_rows(gate_write_matrices, hidden)
+    max_gw_cos = 0.0
+    if gw_seq:
+        gw_rows = extract_gate_write_rows(gw_seq, hidden)
         if gw_rows.shape[0] > 0:
-            max_gw_dot = float((out_rows @ gw_rows.T).abs().max().item())
-    max_basis_dot = float((out_rows @ u.T).abs().max().item()) if u.shape[0] > 0 else 0.0
+            max_gw_dot = float((eval_rows @ gw_rows.T).abs().max().item())
+            gn = gw_rows.norm(dim=-1, keepdim=True)
+            nz = (gn.squeeze(-1) > 1e-12)
+            if bool(nz.any().item()):
+                gw_u = gw_rows[nz] / gn[nz]
+                max_gw_cos = float((eval_unit @ gw_u.T).abs().max().item())
+    max_basis_dot = float((eval_rows @ u.T).abs().max().item()) if u.shape[0] > 0 else 0.0
 
-    result = out_rows.to(device=direction.device, dtype=direction.dtype)
     if was_1d:
         result = result.squeeze(0)
     report = {
@@ -1998,7 +2039,9 @@ def project_direction_to_protected_nullspace(
         "retention_by_row": retentions,
         "retention_min": min_ret,
         "max_constant_dot": max_const_dot,
+        "max_constant_cosine": max_const_cos,
         "max_gate_write_dot": max_gw_dot,
+        "max_gate_write_cosine": max_gw_cos,
         "max_protected_basis_dot": max_basis_dot,
     }
     return result, report
@@ -3093,10 +3136,14 @@ def apply_edit(
     if mhc_ballast_constraints is not None:
         if not isinstance(mhc_ballast_constraints, dict):
             raise ValueError("mhc_ballast_constraints must be a dict or None (issue #1405)")
-        protect_early = int(mhc_ballast_constraints.get("protect_early_layers") or 0)
-        if protect_early < 0:
-            raise ValueError(f"protect_early_layers must be >= 0, got {protect_early} (issue #1405)")
+        raw_early = mhc_ballast_constraints.get("protect_early_layers", 0)
+        if raw_early is None:
+            raw_early = 0
+        if isinstance(raw_early, bool) or not isinstance(raw_early, int) or raw_early < 0:
+            raise ValueError(f"protect_early_layers must be a non-negative int, got {raw_early!r} (issue #1405)")
+        protect_early = int(raw_early)
         min_ret = float(mhc_ballast_constraints.get("min_retention", DEFAULT_MHC_MIN_RETENTION))
+        allow_unprotected = bool(mhc_ballast_constraints.get("allow_unprotected_layers", False))
         raw_excl = {int(l) for l in (mhc_ballast_constraints.get("exclude_layers") or ())}
         negligible_excl = {int(l) for l in (mhc_ballast_constraints.get("negligible_write_layers") or ())}
         all_seen_layers = (
@@ -3130,15 +3177,35 @@ def apply_edit(
             or float(mlp_alphas.get(l, 0.0)) != 0.0
             or float((input_alphas or {}).get(l, 0.0)) != 0.0
         )
+        # Refuse combining mHC ballast orthogonality with non-exact post-norm regularization (ridge/clip), where
+        # the actual residual write direction diag(gamma) A deviates from r_perp (PR #1425 M8).
+        if gammas and post_norm_mode != "exact":
+            g_active = [
+                l for l in active_layers
+                if ((gammas.get("attn") or {}).get(l) is not None and float(attn_alphas.get(l, 0.0)) != 0.0)
+                or ((gammas.get("mlp") or {}).get(l) is not None and float(mlp_alphas.get(l, 0.0)) != 0.0)
+            ]
+            if g_active:
+                raise ValueError(
+                    f"mhc_ballast_constraints on post-norm layers {g_active} requires post_norm_mode='exact' "
+                    f"(got {post_norm_mode!r}): under ridge/clip, diag(gamma) A deviates from r_perp and leaks "
+                    "into protected constants/gates (issue #1405)"
+                )
+
         by_layer_mhc: dict[int, dict[str, Any]] = {}
+        unprotected_active: list[int] = []
+        layers_without_gw: list[int] = []
         for lyr in active_layers:
             l_const = consts_map.get(lyr, consts_map.get(str(lyr), global_consts))
-            l_gw = gw_map.get(lyr, gw_map.get(str(lyr), global_gw))
+            l_gw = _normalize_matrix_sequence(gw_map.get(lyr, gw_map.get(str(lyr), global_gw)))
             l_basis = basis_map.get(lyr, basis_map.get(str(lyr), global_basis))
             if l_const is None and not l_gw and l_basis is None:
+                unprotected_active.append(lyr)
                 continue
             if rows_by_layer is not None and lyr not in rows_by_layer:
                 continue
+            if not l_gw and l_basis is None:
+                layers_without_gw.append(lyr)
             base_rows = rows if rows_by_layer is None else rows[int(rows_by_layer[lyr]): int(rows_by_layer[lyr]) + 1]
             proj_rows, rep = project_direction_to_protected_nullspace(
                 base_rows,
@@ -3151,12 +3218,21 @@ def apply_edit(
             mhc_projected_rows[lyr] = proj_rows
             by_layer_mhc[lyr] = rep
 
+        if unprotected_active and not allow_unprotected:
+            raise ValueError(
+                f"mhc_ballast_constraints missing protection data (constants / gate_write / protected_basis) for "
+                f"active layer(s) {unprotected_active}; exclude those layers, supply full diagnostics, or pass "
+                "allow_unprotected_layers=True (issue #1405)"
+            )
+
         mhc_ballast_stats = {
             "active": True,
             "protect_early_layers": protect_early,
             "excluded_early_layers": sorted(early_excl),
             "excluded_negligible_write_layers": sorted(negligible_excl),
             "excluded_layers": combined_excl,
+            "unprotected_active_layers": unprotected_active,
+            "layers_without_gate_write": layers_without_gw,
             "by_layer": by_layer_mhc,
             "min_retention": (
                 min((r["retention_min"] for r in by_layer_mhc.values()), default=1.0)
@@ -3164,8 +3240,14 @@ def apply_edit(
             "max_constant_dot": (
                 max((r["max_constant_dot"] for r in by_layer_mhc.values()), default=0.0)
             ),
+            "max_constant_cosine": (
+                max((r["max_constant_cosine"] for r in by_layer_mhc.values()), default=0.0)
+            ),
             "max_gate_write_dot": (
                 max((r["max_gate_write_dot"] for r in by_layer_mhc.values()), default=0.0)
+            ),
+            "max_gate_write_cosine": (
+                max((r["max_gate_write_cosine"] for r in by_layer_mhc.values()), default=0.0)
             ),
         }
 
@@ -3766,7 +3848,7 @@ def apply_edit(
         # (issue #1119, issue #1120).
         bias_read = fused_bias_projection(
             model, name, int(moved.shape[0]), read_rows,
-            r if rows_by_layer is None else read_rows, alpha, gain, undo=undo,
+            read_rows, alpha, gain, undo=undo,
             skip_experts=skip_bias_experts,
             post_norm_mode=post_norm_mode,
             post_norm_ridge_factor=post_norm_ridge_factor,
@@ -4120,9 +4202,9 @@ def apply_edit(
             b = edit_bias(model, name)
             if col_idx is None and ns_q is None and b is not None and b.device.type != "meta":
                 b_gain = gain.to(device=b.device) if gain is not None else None
-                # The bias is read against the rows its weight is read against: under a per-layer stack that is the
-                # layer's own row, not every row of a stack that is not orthonormal (issue #713).
-                bias_rows = r if rows_by_layer is None else read_rows
+                # The bias is read against the exact rows its weight is read against (including per-layer stacks
+                # and mHC nullspace-projected rows, issue #713, #1405).
+                bias_rows = read_rows
                 taken_b = bias_energy_by_row(
                     b, read_rows, alpha, b_gain,
                     post_norm_mode=post_norm_mode,
