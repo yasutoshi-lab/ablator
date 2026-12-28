@@ -910,3 +910,222 @@ def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_fa
     for bad_name in ("../escape", "/abs", "a/b", "has space", ""):
         with pytest.raises(ValueError, match="invalid Colab session name"):
             colab.validate_session_name(bad_name)
+
+
+def test_publish_failure_upgrades_pull_and_preserves_vm_if_pull_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_pub_fail_secret")
+    good_sess = colab.ColabSessionInfo(
+        name="sess-pubfail", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    class _PublishFailRunner(_FakeRunner):
+        def __init__(self, *, fail_pull: bool = False, **kw):
+            super().__init__(**kw)
+            self.fail_pull = fail_pull
+            self.events: list[str] = []
+            self._monitor_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "kill -TERM -" in remote_cmd and "kill -KILL -" in remote_cmd:
+                self.events.append("reap_phase_a")
+            elif colab.REMOTE_ENV_FILE in remote_cmd:
+                self.events.append("write_env")
+            elif colab.REMOTE_DRIVER_SCRIPT in remote_cmd and stdin_text is not None:
+                self.events.append("driver_publish" if "--only publish" in stdin_text else "driver_pre")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self._monitor_calls += 1
+            rc = 0 if self._monitor_calls == 1 else 2
+            payload = f"__ABLATOR_META__:0:0:{rc}\n".encode()
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=payload, stderr=b"")
+
+        def pull_run_dir(self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False):
+            self.calls.append(("pull_run_dir", pull_artifacts))
+            if self.fail_pull:
+                raise RuntimeError("rsync failed")
+
+    # 1. Phase A succeeds, Phase B publish fails -> descendants reaped before env write,
+    # pull is upgraded to pull_artifacts=True, and once pull succeeds VM is stopped.
+    r1 = _PublishFailRunner(fail_pull=False, session_info=good_sess, hw=good_hw)
+    rc1 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pubfail-pullok",
+        session_name="sess-pubfail",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r1,
+    )
+    assert rc1 == 2
+    assert r1.events.index("reap_phase_a") < r1.events.index("write_env") < r1.events.index("driver_publish")
+    assert ("pull_run_dir", True) in r1.calls
+    assert ("stop_session", "sess-pubfail") in r1.calls
+    rec1 = json.loads((tmp_path / "runs/test/pubfail-pullok/colab_session.json").read_text(encoding="utf-8"))
+    assert rec1["publish_succeeded"] is False
+    assert rec1["pull_upgraded_after_publish_failure"] is True
+
+    # 2. If pull ALSO fails after publish failure, VM must be preserved so weights are not destroyed.
+    r2 = _PublishFailRunner(fail_pull=True, session_info=good_sess, hw=good_hw)
+    rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pubfail-pullfail",
+        session_name="sess-pubfail",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r2,
+    )
+    assert rc2 == 2
+    assert ("pull_run_dir", True) in r2.calls
+    assert not any(c[0] == "stop_session" for c in r2.calls)
+    rec2 = json.loads((tmp_path / "runs/test/pubfail-pullfail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec2["session_preserved_for_pull_recovery"] is True
+
+
+def test_cu_budget_enforced_during_ssh_failures_and_carried_across_two_phases(tmp_path):
+    # 1. During SSH polling failures, --cu-budget must STILL be enforced instead of skipped by `continue`.
+    class _SshFailBudgetRunner:
+        def __init__(self):
+            self.ssh_polls = 0
+            self.usage_calls = 0
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.ssh_polls += 1
+            return subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"ssh timeout")
+
+        def sessions(self):
+            return [
+                colab.ColabSessionInfo(
+                    name="sess-sshfail", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+                )
+            ]
+
+        def usage(self):
+            self.usage_calls += 1
+            return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="ssh down")
+
+    r = _SshFailBudgetRunner()
+    rc, exceeded = colab.monitor_remote_job(
+        r,
+        "sess-sshfail",
+        local_log_path=tmp_path / "sshfail.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        stream_to_stdout=False,
+    )
+    assert (rc, exceeded) == (124, True)
+    assert r.ssh_polls == 1
+    assert r.usage_calls == 1
+
+    # 2. Rate-estimated budget carries original started_mono across stages (e.g. Phase B starts with elapsed time).
+    class _RateOnlyRunner:
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:1:\n", stderr=b"")
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=None, rate_cu_per_hour=20.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    rc2, exceeded2 = colab.monitor_remote_job(
+        _RateOnlyRunner(),
+        "sess-carry",
+        local_log_path=tmp_path / "carry.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=300.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        rate_cu_per_hour=20.0,
+        started_mono=colab.time.monotonic() - 3.0 * 3600.0,  # 3h * 20 CU/hr = 60 >= 50
+        initial_last_usage_check=0.0,
+        stream_to_stdout=False,
+    )
+    assert (rc2, exceeded2) == (124, True)
+
+
+def test_phase_range_validation_parity_dry_run_and_runner_timeouts(tmp_path, capsys):
+    # Duplicate range flags, '=' syntax, uppercase phase names, and --no-publish + --only publish are rejected.
+    with pytest.raises(ValueError, match="duplicate --until"):
+        colab._classify_custom_phase_range(["--until", "publish", "--until", "eval"])
+    with pytest.raises(ValueError, match="'=' syntax"):
+        colab._classify_custom_phase_range(["--until=eval"])
+    with pytest.raises(ValueError, match="unknown run.sh phase"):
+        colab._classify_custom_phase_range(["--until", "EVAL"])
+    with pytest.raises(ValueError, match="--no-publish cannot be combined with --only publish"):
+        colab._classify_custom_phase_range(["--only", "publish"], no_publish=True)
+    # run.sh accepts `1-2` for extract.
+    has_custom, has_non_pub, inc_pub, non_pub_args = colab._classify_custom_phase_range(["--only", "1-2"])
+    assert (has_custom, has_non_pub, inc_pub) == (True, True, False)
+    assert non_pub_args == ["--only", "extract"]
+
+    # --dry-run renders both Phase A and Phase B when two-phase token isolation applies.
+    rc = colab.run_colab_pipeline(
+        model="org/m", run_dir="runs/test/dry2p", session_name="sess-dry2p", dry_run=True, repo_root=tmp_path
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Phase A: pre-publish, no HF_TOKEN on VM" in out
+    assert "Phase B: isolated [7] publish" in out
+
+    # ColabCliRunner enforces timeouts on usage/sessions/stop_session and handles TimeoutExpired cleanly.
+    seen_timeouts: list[tuple[str, float | None]] = []
+
+    def _timeout_run(cmd, **kwargs):
+        seen_timeouts.append((cmd[-1] if "stop" not in cmd else "stop", kwargs.get("timeout")))
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout") or 1)
+
+    r_to = colab.ColabCliRunner(request_timeout=30.0, run_subprocess=_timeout_run)
+    with pytest.raises(RuntimeError, match="colab usage timed out"):
+        r_to.usage()
+    with pytest.raises(RuntimeError, match="colab sessions timed out"):
+        r_to.sessions()
+    assert r_to.stop_session("sess-x") is False
+    assert all(t is not None and t >= 30.0 for _, t in seen_timeouts)
+
+    # Empty git repo (0 syncable files) must NOT silently fall back to rsync --delete.
+    empty_repo = tmp_path / "empty_git"
+    empty_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(empty_repo), check=True)
+
+    def _ok_ssh_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    r_sync = colab.ColabCliRunner(run_subprocess=_ok_ssh_run)
+    with pytest.raises(RuntimeError, match="returned 0 syncable files"):
+        r_sync.sync_up(empty_repo, "sess-empty")
+
+    # Timed-out allocation where sessions() returns empty still attempts idempotent stop_session.
+    class _InflightTimeoutRunner(_FakeRunner):
+        def new_session(self, profile, session_name):
+            raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+        def sessions(self):
+            return []
+
+    fake_inf = _InflightTimeoutRunner()
+    rc_inf = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/inflight-to",
+        session_name="sess-inf",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=fake_inf,
+    )
+    assert rc_inf == 1
+    assert ("stop_session", "sess-inf") in fake_inf.calls
+    rec_inf = json.loads((tmp_path / "runs/test/inflight-to/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_inf["orphan_inflight_stop_attempted"] is True
