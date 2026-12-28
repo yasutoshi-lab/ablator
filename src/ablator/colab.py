@@ -1415,10 +1415,15 @@ def _build_remote_phase_a_reap_script(
 
     Targets ONLY processes attributable to the driver launch:
     - any process (including ``setsid()``-escaped double-forked daemons) whose ``/proc/<pid>/environ``
-      contains the unique launch marker ``ABLATOR_DRIVER_NONCE=<driver_nonce>``, AND
-    - ONLY while the saved driver PID is verified still alive with its original ``/proc/<pid>/stat``
-      ``starttime`` and matching ``driver_nonce`` in ``pid_meta_file`` (preventing PID-reuse mis-kills),
-      the driver PID, its process group (``pgid``), session (``sid``), or ``ppid`` descendant chain.
+      contains the unique launch marker ``ABLATOR_DRIVER_NONCE=<driver_nonce>``,
+    - while the saved driver PID is verified still alive with its original ``/proc/<pid>/stat``
+      ``starttime`` and matching ``driver_nonce`` in ``pid_meta_file``, the driver PID and its
+      ``ppid`` descendant chain, AND
+    - as long as the saved driver PID has not been reused by a newer process with a different
+      ``starttime``, any process in its process group (``pgid``) or session (``sid``) with
+      ``starttime >= expected_starttime`` (Linux keeps a ``struct pid`` refcount for active
+      ``pgid``/``sid`` members, preventing PID reuse while any member survives, so sanitized-env
+      ``env -i`` children in the driver's PGID/SID are still reaped even after the driver exits).
 
     Unrelated Colab services, ``sshd`` / ``sshd-session``, reused PIDs, and interactive user shells are
     never targeted. An optional pre-launch ``baseline_file`` is used solely for diagnostic logging of
@@ -1493,13 +1498,12 @@ else:
             and target_pid is not None
             and int(meta.get("pid", -1)) == target_pid
             and meta.get("driver_nonce") == DRIVER_NONCE
+            and meta.get("starttime") is not None
         ):
             meta_valid = True
-            raw_st = meta.get("starttime")
-            if raw_st is not None:
-                expected_starttime = int(raw_st)
+            expected_starttime = int(meta["starttime"])
         elif not ALLOW_MISSING_PID:
-            raise ValueError("pid/nonce mismatch in pid_meta_file")
+            raise ValueError("pid/starttime/nonce mismatch in pid_meta_file")
     except Exception as exc:
         if not ALLOW_MISSING_PID:
             print(f"__ABLATOR_REAP_INVALID_PID_META__:{{exc}}", file=sys.stderr)
@@ -1543,36 +1547,47 @@ def _has_nonce(pid):
 def _targets():
     entries = _read_proc()
     anc, ppid_map = _ancestors(entries)
-    # Only enable PID/PGID/SID/descendant tree matching while target_pid is verified alive with the
-    # exact recorded starttime and nonce; if the driver already exited or the PID was reused, rely
-    # strictly on exact ABLATOR_DRIVER_NONCE matching in /proc/<pid>/environ.
+    # On Linux, active pgid/sid members keep a kernel struct-pid refcount so target_pid cannot be reused
+    # while any member survives. Disable tree/group matching ONLY when target_pid is observed alive with
+    # a mismatched starttime (proving PID reuse) or when identity metadata is invalid.
     target_entry = next((e for e in entries if e[0] == target_pid), None) if target_pid is not None else None
-    allow_tree_match = bool(
+    reused = bool(
+        expected_starttime is not None
+        and target_entry is not None
+        and target_entry[6] != expected_starttime
+    )
+    leader_alive = bool(
         meta_valid
         and expected_starttime is not None
         and target_entry is not None
         and target_entry[6] == expected_starttime
     )
+    allow_group_match = bool(
+        meta_valid
+        and expected_starttime is not None
+        and not reused
+    )
     hits = []
     has_pgid_hit = False
-    for pid, comm, state, ppid, pgid, sid, _starttime in entries:
+    for pid, comm, state, ppid, pgid, sid, starttime in entries:
         if state == "Z" or pid in anc or pid == 2 or ppid == 2:
             continue
-        by_tree = allow_tree_match and (
-            pid == target_pid
-            or pgid == target_pid
-            or sid == target_pid
-            or _is_descendant(pid, ppid_map, target_pid)
+        by_tree = (
+            leader_alive and (pid == target_pid or _is_descendant(pid, ppid_map, target_pid))
+        ) or (
+            allow_group_match
+            and (pgid == target_pid or sid == target_pid)
+            and starttime >= expected_starttime
         )
         if by_tree or _has_nonce(pid):
             hits.append((pid, comm))
-            if allow_tree_match and pgid == target_pid:
+            if allow_group_match and pgid == target_pid:
                 has_pgid_hit = True
-    return hits, anc, has_pgid_hit, allow_tree_match, entries
+    return hits, anc, has_pgid_hit, allow_group_match, entries
 
-def _signal_all(sig, targets, anc, has_pgid_hit, allow_tree_match):
+def _signal_all(sig, targets, anc, has_pgid_hit, allow_group_match):
     if (
-        allow_tree_match
+        allow_group_match
         and target_pid is not None
         and has_pgid_hit
         and target_pid not in anc
@@ -1589,14 +1604,14 @@ def _signal_all(sig, targets, anc, has_pgid_hit, allow_tree_match):
             pass
 
 reaped_seen = {{}}
-targets, anc, has_pgid_hit, allow_tree_match, entries = _targets()
+targets, anc, has_pgid_hit, allow_group_match, entries = _targets()
 for pid, comm in targets:
     reaped_seen[pid] = comm
 if targets:
-    _signal_all(signal.SIGTERM, targets, anc, has_pgid_hit, allow_tree_match)
+    _signal_all(signal.SIGTERM, targets, anc, has_pgid_hit, allow_group_match)
     deadline = time.monotonic() + {float(term_wait_seconds)!r}
     while time.monotonic() < deadline:
-        targets, anc, has_pgid_hit, allow_tree_match, entries = _targets()
+        targets, anc, has_pgid_hit, allow_group_match, entries = _targets()
         for pid, comm in targets:
             reaped_seen[pid] = comm
         if not targets:
@@ -1604,10 +1619,10 @@ if targets:
         time.sleep(0.2)
 
 if targets:
-    _signal_all(signal.SIGKILL, targets, anc, has_pgid_hit, allow_tree_match)
+    _signal_all(signal.SIGKILL, targets, anc, has_pgid_hit, allow_group_match)
     deadline = time.monotonic() + {float(kill_wait_seconds)!r}
     while time.monotonic() < deadline:
-        targets, anc, has_pgid_hit, allow_tree_match, entries = _targets()
+        targets, anc, has_pgid_hit, allow_group_match, entries = _targets()
         for pid, comm in targets:
             reaped_seen[pid] = comm
         if not targets:
@@ -1638,6 +1653,137 @@ if baseline is not None:
             other_new.append([pid, comm])
 
 print("__ABLATOR_REAP_CLEAN__ " + json.dumps({{"reaped": [[p, c] for p, c in sorted(reaped_seen.items())], "other_new": other_new}}))
+"""
+
+
+def _build_remote_validated_term_script(
+    *,
+    driver_nonce: str | None = None,
+    pid_file: str = REMOTE_PID_FILE,
+    pid_meta_file: str = REMOTE_PID_META_FILE,
+    proc_root: str = "/proc",
+) -> str:
+    """Build a pure-Python remote script that sends ``SIGTERM`` only after validating process identity.
+
+    Verifies ``pid_file`` against ``pid_meta_file`` (``pid``, ``starttime``, and optional ``driver_nonce``)
+    and ``/proc/<pid>/stat`` before signaling so a reused PID is never killed. Never falls back to an
+    unvalidated single-PID ``kill -TERM <pid>``.
+    """
+    if driver_nonce is not None and (not driver_nonce or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", driver_nonce)):
+        raise ValueError(f"invalid driver_nonce: {driver_nonce!r}")
+    nonce_entry = (
+        f"{REMOTE_DRIVER_NONCE_ENV}={driver_nonce}".encode("ascii") if driver_nonce is not None else None
+    )
+    return f"""import json, os, signal, sys
+from pathlib import Path
+
+PID_FILE = Path({pid_file!r})
+PID_META_FILE = Path({pid_meta_file!r})
+PROC_ROOT = Path({proc_root!r})
+EXPECTED_NONCE = {driver_nonce!r}
+NONCE_ENTRY = {nonce_entry!r}
+
+def _read_proc():
+    out = []
+    for entry in os.listdir(PROC_ROOT):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            raw = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lp = raw.find("(")
+        rp = raw.rfind(")")
+        if lp == -1 or rp == -1 or rp <= lp:
+            continue
+        rest = raw[rp + 2 :].split()
+        if len(rest) < 20:
+            continue
+        out.append((pid, rest[0], int(rest[1]), int(rest[2]), int(rest[3]), int(rest[19])))
+    return out
+
+target_pid = None
+if PID_FILE.is_file():
+    try:
+        val = int(PID_FILE.read_text(encoding="utf-8").strip())
+        if val > 0:
+            target_pid = val
+    except Exception:
+        target_pid = None
+
+expected_starttime = None
+meta_valid = False
+if target_pid is not None and PID_META_FILE.is_file():
+    try:
+        meta = json.loads(PID_META_FILE.read_text(encoding="utf-8"))
+        if (
+            isinstance(meta, dict)
+            and int(meta.get("pid", -1)) == target_pid
+            and meta.get("starttime") is not None
+            and (EXPECTED_NONCE is None or meta.get("driver_nonce") == EXPECTED_NONCE)
+        ):
+            meta_valid = True
+            expected_starttime = int(meta["starttime"])
+    except Exception:
+        meta_valid = False
+
+entries = _read_proc()
+ppid_map = {{p: pp for p, _s, pp, _g, _si, _st in entries}}
+anc = {{1}}
+cur = os.getpid()
+while cur > 1 and cur not in anc:
+    anc.add(cur)
+    cur = ppid_map.get(cur, 0)
+
+def _is_desc(pid):
+    c = ppid_map.get(pid, 0)
+    seen = set()
+    while c > 1 and c not in seen:
+        if c == target_pid:
+            return True
+        seen.add(c)
+        c = ppid_map.get(c, 0)
+    return False
+
+def _has_nonce(pid):
+    if NONCE_ENTRY is None:
+        return False
+    try:
+        return NONCE_ENTRY in (PROC_ROOT / str(pid) / "environ").read_bytes().split(b"\\x00")
+    except OSError:
+        return False
+
+target_entry = next((e for e in entries if e[0] == target_pid), None) if target_pid is not None else None
+reused = bool(expected_starttime is not None and target_entry is not None and target_entry[5] != expected_starttime)
+leader_alive = bool(meta_valid and expected_starttime is not None and target_entry is not None and target_entry[5] == expected_starttime)
+allow_group = bool(meta_valid and expected_starttime is not None and not reused)
+
+hits = []
+has_pgid_hit = False
+for pid, state, ppid, pgid, sid, starttime in entries:
+    if state == "Z" or pid in anc or pid == 2 or ppid == 2:
+        continue
+    by_tree = (
+        leader_alive and (pid == target_pid or _is_desc(pid))
+    ) or (
+        allow_group and (pgid == target_pid or sid == target_pid) and starttime >= expected_starttime
+    )
+    if by_tree or _has_nonce(pid):
+        hits.append(pid)
+        if allow_group and pgid == target_pid:
+            has_pgid_hit = True
+
+if allow_group and target_pid is not None and has_pgid_hit and target_pid not in anc and os.getpgrp() != target_pid:
+    try:
+        os.killpg(target_pid, signal.SIGTERM)
+    except OSError:
+        pass
+for pid in hits:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
 """
 
 
@@ -1675,6 +1821,7 @@ def monitor_remote_job(
     stream_to_stdout: bool = True,
     started_mono: float | None = None,
     initial_last_usage_check: float | None = None,
+    driver_nonce: str | None = None,
 ) -> tuple[int, bool]:
     """Monitor the detached remote driver while keeping the Colab session alive and surviving 1h token expiry.
 
@@ -1693,12 +1840,11 @@ def monitor_remote_job(
 
     def _send_remote_term() -> None:
         try:
+            term_py = _build_remote_validated_term_script(driver_nonce=driver_nonce)
             runner.ssh_run(
                 session_name,
-                f"if [ -f {shlex.quote(REMOTE_PID_FILE)} ]; then "
-                f"  kill -TERM -$(cat {shlex.quote(REMOTE_PID_FILE)}) 2>/dev/null || "
-                f"  kill -TERM $(cat {shlex.quote(REMOTE_PID_FILE)}) 2>/dev/null || true; "
-                f"fi",
+                "python3 -",
+                stdin_text=term_py,
                 timeout=30,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1860,12 +2006,24 @@ def monitor_remote_job(
                 continue
             header = out_bytes[:nl].decode("utf-8", errors="replace")
             chunk_bytes = out_bytes[nl + 1 :]
-            _, sz_s, alive_s, rc_s = header.split(":", 3)
-            remote_size = int(sz_s)
-            alive = alive_s == "1"
-            rc_text = rc_s.strip()
-            if rc_text and observed_rc is None:
-                observed_rc = int(rc_text)
+            try:
+                parts = header.split(":", 3)
+                if len(parts) != 4:
+                    raise ValueError("missing header fields")
+                _, sz_s, alive_s, rc_s = parts
+                remote_size = int(sz_s)
+                alive = alive_s == "1"
+                rc_text = rc_s.strip()
+                parsed_rc = int(rc_text) if rc_text else None
+            except ValueError:
+                if observed_rc is not None:
+                    return _finish_with_observed_rc(f"malformed trailing poll header: {header[:80]!r}")
+                if _enforce_cu_budget():
+                    return 124, True
+                time.sleep(poll_seconds)
+                continue
+            if parsed_rc is not None and observed_rc is None:
+                observed_rc = parsed_rc
             if chunk_bytes:
                 log_fp.write(chunk_bytes)
                 log_fp.flush()
@@ -2266,6 +2424,7 @@ def run_colab_pipeline(
             rate_cu_per_hour=usage_during.rate_cu_per_hour if usage_during else None,
             started_mono=started_mono,
             initial_last_usage_check=initial_last_usage_check,
+            driver_nonce=driver_nonce_val,
         )
 
     try:
@@ -2521,8 +2680,13 @@ def run_colab_pipeline(
             if need_remote_token and hf_token:
                 remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
                 _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+            single_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
-            job_rc, budget_exceeded = _launch_and_monitor_driver(driver_script, started_mono=job_started_mono)
+            job_rc, budget_exceeded = _launch_and_monitor_driver(
+                driver_script,
+                started_mono=job_started_mono,
+                extra_env={REMOTE_DRIVER_NONCE_ENV: single_nonce},
+            )
             publish_succeeded = bool(will_publish and job_rc == 0)
 
         record["remote_exit_code"] = job_rc

@@ -692,7 +692,7 @@ def test_monitor_remote_job_transient_errors_drain_and_budget_enforcement(tmp_pa
             return colab.ColabUsage(balance_cu=940.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if "kill -TERM" in remote_cmd:
+            if "signal.SIGTERM" in (stdin_text or "") or "kill -TERM" in remote_cmd:
                 self.killed = True
             return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
@@ -871,7 +871,7 @@ def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_fa
             raise RuntimeError("usage endpoint 500")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if "kill -TERM" in remote_cmd:
+            if "signal.SIGTERM" in (stdin_text or "") or "kill -TERM" in remote_cmd:
                 self.killed = True
             return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
@@ -1414,7 +1414,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         os.kill(unrelated_proc.pid, 0)
 
         # 7b. PID reuse safety: even if PID_FILE points directly at unrelated_proc.pid, a mismatched starttime
-        #     in PID_META_FILE disables tree matching so unrelated_proc is NOT killed!
+        #     in PID_META_FILE disables tree/group matching so unrelated_proc is NOT killed!
         pid_f.write_text(f"{unrelated_proc.pid}\n", encoding="utf-8")
         pid_meta_f.write_text(
             json.dumps({"pid": unrelated_proc.pid, "starttime": 1, "driver_nonce": test_nonce}),
@@ -1427,6 +1427,20 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         assert reuse_payload["reaped"] == []
         assert unrelated_proc.poll() is None
         os.kill(unrelated_proc.pid, 0)
+
+        # 7c. _build_remote_validated_term_script ALSO refuses to signal a reused PID (mismatched starttime)!
+        term_script_reuse = colab._build_remote_validated_term_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            proc_root=str(fake_proc),
+        )
+        p_term_reuse = subprocess.run(
+            [sys.executable, "-c", term_script_reuse], capture_output=True, text=True, timeout=15, check=False
+        )
+        assert p_term_reuse.returncode == 0
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
     finally:
         for proc_pid in (escaped_pid, unrelated_proc.pid):
             try:
@@ -1437,6 +1451,118 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
             unrelated_proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             unrelated_proc.kill()
+
+    # 7d. Positive identity-validated paths with REAL /proc/<pid>/stat starttime:
+    #     (i) EXITED driver leaving a sanitized-env (`env -i`, NO nonce!) child in its PGID/SID IS still reaped!
+    #     (ii) LIVE driver + sanitized-env child IS killed by both _build_remote_validated_term_script and reaper!
+    def _read_real_starttime(pid: int) -> int:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        return int(raw[rp + 2 :].split()[19])
+
+    # (i) Exited driver + sanitized-env child in same PGID/SID (no nonce in environ!)
+    sanitized_child_pid_file = tmp_path / "sanitized_child.pid"
+    driver_exiting = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+                f"open({str(sanitized_child_pid_file)!r}, 'w').write(str(c.pid))"
+            ),
+        ],
+        env=phase_a_env,
+        start_new_session=True,
+    )
+    exiting_st = _read_real_starttime(driver_exiting.pid)
+    driver_exiting.wait(timeout=5)
+    sanitized_pid = int(sanitized_child_pid_file.read_text(encoding="utf-8").strip())
+    fake_proc_pos = tmp_path / "proc_view_pos"
+    fake_proc_pos.mkdir()
+    try:
+        (fake_proc_pos / "1").symlink_to("/proc/1")
+        (fake_proc_pos / str(sanitized_pid)).symlink_to(f"/proc/{sanitized_pid}")
+        pid_f.write_text(f"{driver_exiting.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": driver_exiting.pid, "starttime": exiting_st, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        reap_pos_script = colab._build_remote_phase_a_reap_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            baseline_file=None,
+            term_wait_seconds=0.6,
+            kill_wait_seconds=1.0,
+            proc_root=str(fake_proc_pos),
+        )
+        p_pos = subprocess.run([sys.executable, "-c", reap_pos_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_pos.returncode == 0, p_pos.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_pos.stdout
+        pos_payload = json.loads(p_pos.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert any(p == sanitized_pid for p, _c in pos_payload["reaped"])
+        assert _wait_pid_dead_or_zombie(sanitized_pid)
+    finally:
+        try:
+            os.kill(sanitized_pid, 9)
+        except OSError:
+            pass
+
+    # (ii) Live driver + sanitized-env child killed via validated TERM script (real starttime match!)
+    live_child_pid_file = tmp_path / "live_child.pid"
+    live_driver = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+                f"open({str(live_child_pid_file)!r}, 'w').write(str(c.pid)); "
+                "time.sleep(60)"
+            ),
+        ],
+        env=phase_a_env,
+        start_new_session=True,
+    )
+    live_st = _read_real_starttime(live_driver.pid)
+    live_child_pid: int | None = None
+    try:
+        dl_lc = time.monotonic() + 5.0
+        while not live_child_pid_file.is_file() and time.monotonic() < dl_lc:
+            time.sleep(0.05)
+        live_child_pid = int(live_child_pid_file.read_text(encoding="utf-8").strip())
+        fake_proc_live = tmp_path / "proc_view_live"
+        fake_proc_live.mkdir()
+        (fake_proc_live / "1").symlink_to("/proc/1")
+        (fake_proc_live / str(live_driver.pid)).symlink_to(f"/proc/{live_driver.pid}")
+        (fake_proc_live / str(live_child_pid)).symlink_to(f"/proc/{live_child_pid}")
+        pid_f.write_text(f"{live_driver.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": live_driver.pid, "starttime": live_st, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        term_live = colab._build_remote_validated_term_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            proc_root=str(fake_proc_live),
+        )
+        p_tl = subprocess.run([sys.executable, "-c", term_live], capture_output=True, text=True, timeout=15, check=False)
+        assert p_tl.returncode == 0
+        live_driver.wait(timeout=5)
+        assert _wait_pid_dead_or_zombie(live_child_pid)
+    finally:
+        for pid_to_kill in (live_driver.pid, live_child_pid):
+            if pid_to_kill is not None:
+                try:
+                    os.kill(pid_to_kill, 9)
+                except OSError:
+                    pass
+        try:
+            live_driver.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            live_driver.kill()
 
     # 8. monitor_remote_job preserves real exit code (0, True) when draining a large (>256 KiB) completed log
     # even if CU budget is exceeded mid-drain OR if a subsequent drain poll fails with SSH rc=255!
@@ -1463,7 +1589,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
             return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if "kill -TERM" in remote_cmd:
+            if "signal.SIGTERM" in (stdin_text or "") or "kill -TERM" in remote_cmd:
                 self.term_sent = True
             return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
@@ -1484,7 +1610,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert large_log_runner.term_sent is False
     assert large_log_path.read_bytes() == (b"A" * 300) + (b"B" * 300)
 
-    # 8b. SSH failure during post-rc trailing drain MUST STILL preserve observed rc=0 without sending SIGTERM!
+    # 8b. SSH failure OR malformed header during post-rc trailing drain MUST STILL preserve observed rc=0 without SIGTERM!
     large_log_ssh_fail = _LargeLogCompletedOverBudgetRunner(fail_second_poll=True)
     rc_lg_f, exc_lg_f = colab.monitor_remote_job(
         large_log_ssh_fail,
@@ -1499,6 +1625,32 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     )
     assert (rc_lg_f, exc_lg_f) == (0, True)
     assert large_log_ssh_fail.term_sent is False
+
+    class _MalformedSecondHeaderRunner(_LargeLogCompletedOverBudgetRunner):
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.chunk_calls += 1
+            if self.chunk_calls == 1:
+                return subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"A" * 300), stderr=b""
+                )
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"__ABLATOR_META__:notanint\n", stderr=b""
+            )
+
+    malformed_hdr_runner = _MalformedSecondHeaderRunner()
+    rc_lg_m, exc_lg_m = colab.monitor_remote_job(
+        malformed_hdr_runner,
+        "sess-lg-m",
+        local_log_path=tmp_path / "large_malformed.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg_m, exc_lg_m) == (0, True)
+    assert malformed_hdr_runner.term_sent is False
 
     # 9a. Phase B monitoring error where stop verification FAILS must NOT pull concurrently and MUST preserve
     #     the session for manual intervention!
