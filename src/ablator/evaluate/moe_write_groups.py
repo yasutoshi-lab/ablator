@@ -263,20 +263,37 @@ def make_orthogonal_random_direction(
     return out, meta
 
 
-def _safe_inv_gain(gain: torch.Tensor) -> torch.Tensor:
-    """Sign-preserving reciprocal of post-norm gain matching ``edit/weights.py``."""
-    sign = torch.where(gain < 0, -torch.ones_like(gain), torch.ones_like(gain))
-    safe = torch.where(gain.abs() < GAIN_FLOOR, sign * GAIN_FLOOR, gain)
-    return 1.0 / safe
-
-
 def _make_projection_hook(
     rows: torch.Tensor,
     alpha: float,
     gamma: torch.Tensor | None = None,
+    *,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> Callable[[torch.nn.Module, tuple[Any, ...], Any], Any]:
-    """Create a forward hook projecting ``y -> y - alpha * D^-1 (R^T (R (D y)))``."""
+    """Create a forward hook projecting ``y -> y - alpha * A (R (D y))`` matching ``edit/weights.py`` (#1402).
+
+    Precomputes the oblique left factor ``A^T`` once at hook construction and caches per-(device, dtype)
+    copies to avoid per-forward SVD/eigh/solve overhead (PR #1424 review m6).
+    """
+    from ..edit.weights import post_norm_left_factors
+
     alpha_f = float(alpha)
+    rows_cpu = rows.detach().to(device="cpu", dtype=torch.float32)
+    if gamma is not None:
+        gamma_cpu = gamma.detach().to(device="cpu", dtype=torch.float32)
+        left_cpu = post_norm_left_factors(
+            rows_cpu,
+            gamma_cpu,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
+        )
+    else:
+        gamma_cpu = None
+        left_cpu = None
+    cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
 
     def _hook(module: torch.nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
         if alpha_f == 0.0:
@@ -291,14 +308,19 @@ def _make_projection_hook(
             return output
 
         compute_dtype = projection_compute_dtype(y, None)
+        key = (y.device, compute_dtype)
+        cached = cache.get(key)
+        if cached is None:
+            r_loc = rows_cpu.to(device=y.device, dtype=compute_dtype)
+            g_loc = gamma_cpu.to(device=y.device, dtype=compute_dtype) if gamma_cpu is not None else None
+            left_loc = left_cpu.to(device=y.device, dtype=compute_dtype) if left_cpu is not None else None
+            cached = (r_loc, g_loc, left_loc)
+            cache[key] = cached
+        r, g, left = cached
         y_f = y.to(dtype=compute_dtype)
-        r = rows.to(device=y.device, dtype=compute_dtype)
 
-        if gamma is not None:
-            g = gamma.to(device=y.device, dtype=compute_dtype)
-            inv_g = _safe_inv_gain(g)
-            proj = ((y_f * g) @ r.T) @ r
-            y_new = y_f - alpha_f * (proj * inv_g)
+        if g is not None and left is not None:
+            y_new = y_f - alpha_f * (((y_f * g) @ r.T) @ left)
         else:
             proj = (y_f @ r.T) @ r
             y_new = y_f - alpha_f * proj
@@ -324,6 +346,9 @@ def apply_write_group_subset(
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
     rows_by_layer: Mapping[int, int] | None = None,
     apply_mode: str = "auto",
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ):
     """Temporarily apply a write-group subset's projection and restore the model cleanly on exit.
 
@@ -395,23 +420,35 @@ def apply_write_group_subset(
 
     try:
         if use_hooks_for_linear:
-            # Validate post-norm exactness & gain divisibility before registering any hook
-            for name in active_attn:
-                layer = _layer_index(name)
-                refuse_not_exact(gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)))
-            for name in active_mlp:
-                layer = _layer_index(name)
-                refuse_not_exact(gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)))
-
-            modules_map = dict(model.named_modules())
-            attn_gammas = (gammas or {}).get("attn") or {}
-            mlp_gammas = (gammas or {}).get("mlp") or {}
-
             def _rows_for_layer(layer: int) -> torch.Tensor:
                 if rows_by_layer is None:
                     return rows
                 row_idx = int(rows_by_layer[layer])
                 return rows[row_idx : row_idx + 1]
+
+            # Validate post-norm exactness & gain divisibility before registering any hook
+            for name in active_attn:
+                layer = _layer_index(name)
+                refuse_not_exact(
+                    gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)),
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                    rows=_rows_for_layer(layer),
+                )
+            for name in active_mlp:
+                layer = _layer_index(name)
+                refuse_not_exact(
+                    gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)),
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                    rows=_rows_for_layer(layer),
+                )
+
+            modules_map = dict(model.named_modules())
+            attn_gammas = (gammas or {}).get("attn") or {}
+            mlp_gammas = (gammas or {}).get("mlp") or {}
 
             for name in active_attn:
                 layer = _layer_index(name)
@@ -420,7 +457,12 @@ def apply_write_group_subset(
                     continue
                 mod = modules_map[name]
                 h = mod.register_forward_hook(
-                    _make_projection_hook(_rows_for_layer(layer), alpha, attn_gammas.get(layer))
+                    _make_projection_hook(
+                        _rows_for_layer(layer), alpha, attn_gammas.get(layer),
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
+                    )
                 )
                 handles.append(h)
 
@@ -431,7 +473,12 @@ def apply_write_group_subset(
                     continue
                 mod = modules_map[name]
                 h = mod.register_forward_hook(
-                    _make_projection_hook(_rows_for_layer(layer), alpha, mlp_gammas.get(layer))
+                    _make_projection_hook(
+                        _rows_for_layer(layer), alpha, mlp_gammas.get(layer),
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
+                    )
                 )
                 handles.append(h)
 
@@ -450,6 +497,9 @@ def apply_write_group_subset(
                     fused_modules=active_fused,
                     rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
                     undo=undo,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
                 )
                 fused_edited = len(active_fused)
                 mode_used = "hybrid"
@@ -476,6 +526,9 @@ def apply_write_group_subset(
                 fused_modules=active_fused,
                 rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
                 undo=undo,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
             )
             yield {
                 "mode": "weight_undo",
@@ -778,6 +831,9 @@ def decompose_write_groups(
     unavailable_judges: dict[str, dict[str, Any]] | None = None,
     judge_batch_fn: Any = None,
     include_responses: bool = False,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> dict[str, Any]:
     """Run the full ``2^3 = 8`` MoE write-group decomposition plus orthogonal random-direction control.
 
@@ -872,6 +928,9 @@ def decompose_write_groups(
             gammas=gammas,
             rows_by_layer=rows_by_layer,
             apply_mode=apply_mode,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
         ) as apply_info:
             responses = list(generate_fn(model, prompt_list))
             if len(responses) != len(prompt_list):

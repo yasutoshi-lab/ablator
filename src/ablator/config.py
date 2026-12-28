@@ -572,6 +572,74 @@ def search_objective(config_root: Path | None = None) -> dict[str, Any]:
 # The KL budget an edit reads when neither the call nor the configs dir names one (issue #1348).
 DEFAULT_KL_BUDGET = 0.3
 
+# Default post-norm regularization & full-sequence teacher-forced divergence gate settings (issue #1402).
+DEFAULT_POSTNORM_TF_DIVERGENCE_GATE = 0.06
+DEFAULT_POSTNORM_TF_DIVERGENCE_PROMPTS = 32
+DEFAULT_POSTNORM_TF_DIVERGENCE_MAX_NEW_TOKENS = 32
+
+
+def post_norm_config(config_root: Path | str | None = None) -> dict[str, Any]:
+    """Read the `post_norm` block of `configs/edit/default.yaml` with defaults and provenance (issue #1402)."""
+    from .edit.weights import (
+        DEFAULT_POSTNORM_MAX_CONDITION,
+        DEFAULT_POSTNORM_MODE,
+        DEFAULT_POSTNORM_RIDGE_FACTOR,
+        validate_post_norm_options,
+    )
+
+    path = config_dir(config_root) / "edit" / "default.yaml"
+    block: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(f"{path} cannot be read for post_norm config: {exc}") from exc
+        if loaded is not None and not isinstance(loaded, dict):
+            raise ValueError(f"{path} is not a mapping, so post_norm config cannot be read from it")
+        raw_block = (loaded or {}).get("post_norm")
+        if raw_block is not None:
+            if not isinstance(raw_block, dict):
+                raise ValueError(f"{path} names post_norm as {raw_block!r}, which is not a mapping")
+            block = raw_block
+
+    mode_raw = block.get("gain_mode", DEFAULT_POSTNORM_MODE)
+    ridge_raw = block.get("ridge_factor", DEFAULT_POSTNORM_RIDGE_FACTOR)
+    max_cond_raw = block.get("max_condition", DEFAULT_POSTNORM_MAX_CONDITION)
+    mode, ridge_factor, max_condition = validate_post_norm_options(mode_raw, ridge_raw, max_cond_raw)
+
+    tf_gate_raw = block.get("tf_divergence_gate", DEFAULT_POSTNORM_TF_DIVERGENCE_GATE)
+    if tf_gate_raw is None:
+        tf_gate: float | None = None
+    else:
+        if isinstance(tf_gate_raw, bool) or not isinstance(tf_gate_raw, (int, float)) \
+                or not math.isfinite(float(tf_gate_raw)) or float(tf_gate_raw) <= 0.0:
+            raise ValueError(
+                f"{path} names post_norm.tf_divergence_gate {tf_gate_raw!r}, which is not a finite number above 0"
+            )
+        tf_gate = float(tf_gate_raw)
+
+    tf_prompts_raw = block.get("tf_divergence_prompts", DEFAULT_POSTNORM_TF_DIVERGENCE_PROMPTS)
+    if isinstance(tf_prompts_raw, bool) or not isinstance(tf_prompts_raw, int) or tf_prompts_raw < 1:
+        raise ValueError(
+            f"{path} names post_norm.tf_divergence_prompts {tf_prompts_raw!r}, which is not a positive integer"
+        )
+    tf_max_tok_raw = block.get("tf_divergence_max_new_tokens", DEFAULT_POSTNORM_TF_DIVERGENCE_MAX_NEW_TOKENS)
+    if isinstance(tf_max_tok_raw, bool) or not isinstance(tf_max_tok_raw, int) or tf_max_tok_raw < 1:
+        raise ValueError(
+            f"{path} names post_norm.tf_divergence_max_new_tokens {tf_max_tok_raw!r}, which is not a positive integer"
+        )
+
+    source = f"{path} (post_norm)" if block else "the code's default (the configs dir names no post_norm block)"
+    return {
+        "gain_mode": mode,
+        "ridge_factor": ridge_factor,
+        "max_condition": max_condition,
+        "tf_divergence_gate": tf_gate,
+        "tf_divergence_prompts": int(tf_prompts_raw),
+        "tf_divergence_max_new_tokens": int(tf_max_tok_raw),
+        "named_by": source,
+    }
+
 
 def search_kl_budget(config_root: Path | str | None = None) -> tuple[float, str]:
     """The KL budget the configs dir's `edit/default.yaml` names under `search.kl_budget`, and where it came from.

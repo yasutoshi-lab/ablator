@@ -47,3 +47,14 @@ search:
   items_per_trial_for_objective: null
 norm_mode: none         # none | pre | full
 orthogonalize: true
+# Output post-norm gain correction & full-sequence teacher-forced divergence gate (arXiv:2611.17846, issue #1402).
+# Post-norm models (Gemma-2/3/4, OLMo-2/3, EXAONE-4, GLM-4, MuseGlimmer) use ridge-regularized oblique projection
+# by default and automatically enable `tf_divergence_gate` during strength search unless `--no-tf-divergence-gate`
+# is passed. Pre-norm models (Llama, Qwen, etc.) leave `tf_divergence_gate` off unless explicitly requested.
+post_norm:
+  gain_mode: ridge                # ridge | clip | exact
+  ridge_factor: 0.1               # delta >= ridge_factor * rms(gamma) (App. B.2)
+  max_condition: 100.0            # cap matched to input_gain.GAIN_CONDITION_LIMIT
+  tf_divergence_gate: 0.06        # max full-sequence teacher-forced KL (nats/token) on post-norm models
+  tf_divergence_prompts: 32       # harmless prompts used for full-sequence TF divergence gate
+  tf_divergence_max_new_tokens: 32

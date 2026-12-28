@@ -1083,6 +1083,9 @@ def make_model_null_evaluator(
     batch_size: int = 8,
     judge_scope: str = "answer_segment",
     judge_language: str | None = None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> Callable[[torch.Tensor, dict[int, list[int]] | None], dict[str, Any]]:
     """Build an evaluator callback that applies a weight edit, measures refusal rate + KL, and restores weights."""
     from ..data import PromptSet
@@ -1140,6 +1143,9 @@ def make_model_null_evaluator(
                 undo=undo,
                 moe_experts=effective_moe,
                 expert_support=expert_support,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
             )
             gen = generate_responses(
                 model,

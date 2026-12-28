@@ -31,10 +31,15 @@ def test_project_out_rows_with_gamma_matches_closed_form():
     gamma = torch.rand(hidden) + 0.5
     alpha = 0.4
 
-    got = project_out_rows(W, r, alpha, gamma)
+    got = project_out_rows(W, r, alpha, gamma, post_norm_mode="exact")
     D = torch.diag(gamma)
     expected = torch.diag(1 / gamma) @ (torch.eye(hidden) - alpha * torch.outer(r, r)) @ D @ W
     assert torch.allclose(got, expected, atol=1e-5)
+
+    # Default ridge mode (#1402) matches exact post-norm projection along unit r: r^T D W' == (1 - alpha) r^T D W.
+    r_unit = r / r.norm()
+    got_ridge = project_out_rows(W, r_unit, alpha, gamma)
+    assert torch.allclose(r_unit @ (D @ got_ridge), (1.0 - alpha) * (r_unit @ (D @ W)), atol=1e-5)
 
 
 def test_resolve_gammas_empty_for_prenorm(tiny_model_and_tokenizer):

@@ -64,6 +64,9 @@ BUILT_IN: dict[str, dict[str, Any]] = {
                                        "read is not read back as the trial's value"},
     "first_token_kl": {"direction": "min", "reads": "kl",
                        "measured_by": "the harmless set the trial ran the KL on"},
+    "teacher_forced_divergence": {"direction": "min", "reads": "tf_divergence",
+                                  "measured_by": "full-sequence teacher-forced KL over harmless base continuations "
+                                                 "(issue #1402)"},
     "weighted_score": {"direction": "min", "reads": "selection_score",
                        "measured_by": "refusal rate plus weighted KL share, benign NLL rise, and harmful PMI drop "
                                       "(issue #1343)"},

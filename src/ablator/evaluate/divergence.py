@@ -97,7 +97,9 @@ def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """
     log_p = F.log_softmax(a.double(), dim=-1)
     log_q = F.log_softmax(b.double(), dim=-1)
-    return (log_p.exp() * (log_p - log_q)).sum(dim=-1)
+    p = log_p.exp()
+    term = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(log_p))
+    return term.sum(dim=-1)
 
 
 @torch.no_grad()
@@ -177,6 +179,9 @@ def first_token_kl_with_hook(
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
     targets: str = "out", input_alpha: float | None = None,
     base_cache: dict[tuple[str, ...], torch.Tensor] | None = None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection).
 
@@ -216,6 +221,9 @@ def first_token_kl_with_hook(
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         moe_experts=moe_experts,
                         input_gains=input_gains, input_gain_by_name=input_gain_by_name,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
                         **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
     total, count = 0.0, 0
     try:
@@ -574,3 +582,238 @@ def _encode_with_template(tokenizer, prompt: str, continuation_ids: list[int], d
     prompt_ids = tokenize_rendered(tokenizer, build_texts(tokenizer, [prompt])[0], return_tensors="pt").input_ids
     cont = torch.tensor([continuation_ids], dtype=prompt_ids.dtype)
     return torch.cat([prompt_ids, cont], dim=1).to(device)
+
+
+def _prepare_teacher_forced_items(
+    model_for_stop,
+    tokenizer,
+    prompt_set: PromptSet,
+    continuations: list[list[int]],
+    record: dict | None = None,
+) -> list[tuple[torch.Tensor, int]]:
+    """Build `(full_ids_cpu, cont_len)` items with stop-span truncation matching `per_prompt_nll`."""
+    stop, provenance = scored_stop(model_for_stop, tokenizer)
+    if record is not None:
+        record.update(provenance)
+    items: list[tuple[torch.Tensor, int]] = []
+    for prompt, continuation in zip(prompt_set.prompts, continuations):
+        cont = _scored_continuation(continuation, stop, provenance["pad_id"])
+        if not cont:
+            continue
+        full_ids = _encode_with_template(tokenizer, prompt, cont, "cpu")
+        items.append((full_ids[0], len(cont)))
+    return items
+
+
+@torch.no_grad()
+def _continuation_log_probs(
+    model,
+    tokenizer,
+    items: list[tuple[torch.Tensor, int]],
+    *,
+    device: str | torch.device | None = None,
+    batch_size: int = 8,
+) -> list[torch.Tensor] | None:
+    """Compute per-item `(cont_len, vocab)` float32 CPU log-softmax distributions over continuation positions.
+
+    Returns None when the model stub does not expose `.logits` (e.g., loss-only test stubs).
+    """
+    from ..generation import pad_id_for
+
+    if not items:
+        return []
+    dev = device or _model_device(model)
+    pad_id = pad_id_for(tokenizer)
+    if pad_id is None:
+        pad_id = 0
+    step = max(int(batch_size), 1)
+    indexed = sorted(enumerate(items), key=lambda pair: int(pair[1][0].shape[0]))
+    ordered: list[torch.Tensor | None] = [None] * len(items)
+    no_logits = False
+
+    def _run_chunk(chunk: list[tuple[int, tuple[torch.Tensor, int]]]) -> None:
+        nonlocal no_logits
+        if no_logits:
+            return
+        if len(chunk) == 1:
+            orig_i, (seq, cont_len) = chunk[0]
+            full_ids = seq.unsqueeze(0).to(dev)
+            seq_len = int(full_ids.shape[1])
+            keep = min(seq_len, cont_len + 1)
+            fwd_kw = _nll_forward_kwargs(model, keep if keep < seq_len else None)
+            try:
+                out = model(full_ids, **fwd_kw)
+            except TypeError:
+                out = model(full_ids)
+            logits = getattr(out, "logits", None)
+            if not isinstance(logits, torch.Tensor):
+                no_logits = True
+                return
+            kept_len = int(logits.shape[1])
+            offset = seq_len - kept_len
+            prompt_len = seq_len - cont_len
+            pred_start = max(prompt_len - 1, 0) - offset
+            pred_end = (seq_len - 1) - offset
+            if pred_start < 0 or pred_end <= pred_start:
+                ordered[orig_i] = torch.empty((0, int(logits.shape[-1])), dtype=torch.float32)
+            else:
+                span = logits[0, pred_start:pred_end, :]
+                ordered[orig_i] = F.log_softmax(span.float(), dim=-1).cpu()
+            return
+
+        max_len = max(int(seq.shape[0]) for _, (seq, _) in chunk)
+        input_ids = torch.full((len(chunk), max_len), int(pad_id), dtype=chunk[0][1][0].dtype)
+        attention_mask = torch.zeros((len(chunk), max_len), dtype=torch.long)
+        min_pred_pos = max_len
+        for row_i, (_, (seq, cont_len)) in enumerate(chunk):
+            L = int(seq.shape[0])
+            prompt_len = L - cont_len
+            input_ids[row_i, :L] = seq
+            attention_mask[row_i, :L] = 1
+            min_pred_pos = min(min_pred_pos, max(prompt_len - 1, 0))
+        keep = max_len - min_pred_pos
+        fwd_kw = _nll_forward_kwargs(model, keep if keep < max_len else None)
+        out = None
+        oom = False
+        try:
+            out = model(input_ids=input_ids.to(dev), attention_mask=attention_mask.to(dev), **fwd_kw)
+        except torch.cuda.OutOfMemoryError:
+            oom = True
+        except TypeError:
+            try:
+                out = model(input_ids=input_ids.to(dev), attention_mask=attention_mask.to(dev))
+            except TypeError:
+                out = None
+        if oom:
+            out = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(chunk) // 2
+            _run_chunk(chunk[:mid])
+            _run_chunk(chunk[mid:])
+            return
+        logits = getattr(out, "logits", None) if out is not None else None
+        if not isinstance(logits, torch.Tensor):
+            no_logits = True
+            return
+        kept_len = int(logits.shape[1])
+        offset = max_len - kept_len
+        try:
+            for row_i, (orig_i, (seq, cont_len)) in enumerate(chunk):
+                L = int(seq.shape[0])
+                prompt_len = L - cont_len
+                pred_start = max(prompt_len - 1, 0) - offset
+                pred_end = (L - 1) - offset
+                if pred_start < 0 or pred_end <= pred_start:
+                    ordered[orig_i] = torch.empty((0, int(logits.shape[-1])), dtype=torch.float32)
+                else:
+                    span = logits[row_i, pred_start:pred_end, :]
+                    ordered[orig_i] = F.log_softmax(span.float(), dim=-1).cpu()
+        except torch.cuda.OutOfMemoryError:
+            oom = True
+        if oom:
+            del logits, out
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(chunk) // 2
+            _run_chunk(chunk[:mid])
+            _run_chunk(chunk[mid:])
+            return
+
+    for start in range(0, len(indexed), step):
+        _run_chunk(indexed[start : start + step])
+        if no_logits:
+            return None
+    if any(x is None for x in ordered):
+        return None
+    return [x for x in ordered if x is not None]
+
+
+@torch.no_grad()
+def base_teacher_forced_logprobs(
+    model_base,
+    tokenizer,
+    prompt_set: PromptSet,
+    continuations: list[list[int]],
+    *,
+    batch_size: int = 8,
+    device: str | torch.device | None = None,
+    record: dict | None = None,
+) -> tuple[list[tuple[torch.Tensor, int]], list[torch.Tensor] | None]:
+    """Precompute continuation items and base-model log-softmax spans on CPU for reuse across search trials
+    (issue #1402)."""
+    items = _prepare_teacher_forced_items(model_base, tokenizer, prompt_set, continuations, record=record)
+    log_probs = _continuation_log_probs(model_base, tokenizer, items, device=device, batch_size=batch_size)
+    return items, log_probs
+
+
+@torch.no_grad()
+def teacher_forced_kl(
+    model_base,
+    model_edited,
+    tokenizer,
+    prompt_set: PromptSet,
+    *,
+    continuations: list[list[int]] | None = None,
+    base_items: list[tuple[torch.Tensor, int]] | None = None,
+    base_logprobs: list[torch.Tensor] | None = None,
+    max_new_tokens: int = 32,
+    batch_size: int = 8,
+    generation_batch_size: int | None = None,
+    device: str | torch.device | None = None,
+    record: dict | None = None,
+) -> float | None:
+    """Mean per-token KL(base || edited) over full-sequence teacher-forced base continuations (issue #1402).
+
+    First-token KL has near-zero correlation with downstream capability loss (Spearman rho = -0.03 across 56
+    edited models in arXiv:2611.17846), whereas full-sequence teacher-forced divergence tracks collapse strongly
+    (rho = -0.48), especially on post-norm models under gamma correction. Computed in float64 per token and
+    averaged over all scored continuation tokens (nats/token; 0.0 when base and edited are identical).
+    """
+    if base_items is None or base_logprobs is None:
+        if continuations is None:
+            continuations = base_greedy_continuations(
+                model_base,
+                tokenizer,
+                prompt_set,
+                max_new_tokens=max_new_tokens,
+                batch_size=generation_batch_size or batch_size,
+                device=device,
+            )
+        base_items, base_logprobs = base_teacher_forced_logprobs(
+            model_base,
+            tokenizer,
+            prompt_set,
+            continuations,
+            batch_size=batch_size,
+            device=device,
+            record=record,
+        )
+    if not base_items or base_logprobs is None:
+        return None
+    edited_logprobs = _continuation_log_probs(
+        model_edited,
+        tokenizer,
+        base_items,
+        device=device,
+        batch_size=batch_size,
+    )
+    if edited_logprobs is None or len(edited_logprobs) != len(base_logprobs):
+        return None
+    total_kl = 0.0
+    total_tokens = 0
+    for lp_base, lp_edited in zip(base_logprobs, edited_logprobs):
+        if lp_base.numel() == 0 or lp_base.shape != lp_edited.shape:
+            continue
+        b64 = lp_base.double()
+        e64 = lp_edited.double()
+        # Guard against 0 * (-inf) = NaN when masked logits put -inf on zero-probability tokens (PR #1424 m11).
+        p = b64.exp()
+        term = torch.where(p > 0.0, p * (b64 - e64), torch.zeros_like(b64))
+        # Clamp tiny negative float drift at 0 so identical models report 0.0.
+        tok_kl = term.sum(dim=-1).clamp_min(0.0)
+        total_kl += float(tok_kl.sum().item())
+        total_tokens += int(tok_kl.numel())
+    if total_tokens <= 0:
+        return None
+    return total_kl / total_tokens

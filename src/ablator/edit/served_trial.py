@@ -791,6 +791,9 @@ def verify_cvec_against_apply_edit(
     rows_by_layer: dict[int, int] | None = None,
     max_new_tokens: int = 24,
     judge=None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> dict[str, Any]:
     """Compare inference-time `cvec` hook projection against real weight editing (`apply_edit`) on `model`,
     reporting logit parity, `first_token_kl` parity, generation parity, and refusal-rate parity (issue #1195).
@@ -865,6 +868,9 @@ def verify_cvec_against_apply_edit(
             input_alphas=({i: float(w * alpha_in) for i, w in layer_w.items() if i not in skip}
                           if targets == "out+qkv" else None),
             undo=undo,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
         )
         with torch.no_grad():
             edit_logits = _raw_last_logits(model, inputs).double().cpu()

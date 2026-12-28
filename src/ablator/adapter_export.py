@@ -38,8 +38,10 @@ from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _col_norms, rescale_columns
 from .edit.weights import fused_entry_edits
-from .edit.weights import (edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction, refuse_not_exact,
-                           resolve_gammas, safe_gain)
+from .edit.weights import (DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE, DEFAULT_POSTNORM_RIDGE_FACTOR,
+                           edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction,
+                           post_norm_left_factors, refuse_not_exact, resolve_gammas, safe_gain,
+                           validate_post_norm_options)
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
 # reader that does not import peft can still resolve the pair to the module it belongs to.
@@ -55,7 +57,11 @@ PRECISION = {"bfloat16": 1e-2, "float32": 1e-6, "float16": 1e-3}
 def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
              norm_mode: str, side: str = "out",
              input_gain: torch.Tensor | None = None,
-             input_gain_entry: dict | None = None) -> dict[str, Any]:
+             input_gain_entry: dict | None = None,
+             *,
+             post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+             post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+             post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> dict[str, Any]:
     """The pair for one tensor, and whether it represents the edit the merged path writes (issue #149).
 
     The side names which axis the projection acts on, so a pair for an input-side edit is not read as the
@@ -83,6 +89,9 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     # precision the storage keeps.
     from .edit.weights import projection_compute_dtype
 
+    post_norm_mode, post_norm_ridge_factor, post_norm_max_condition = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
     compute = projection_compute_dtype(W, gamma)
     gamma_cast = gamma.to(compute) if gamma is not None else None
     a_rows, b_cols, per_row, factors = [], [], [], []
@@ -135,13 +144,22 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                 b_cols.extend(b_seg.T.unbind(0))
         else:
             a_seg = rows @ read_on                       # (r, cols)
-            b_seg = -alpha * rows                        # (r, rows_w)
-            projected = read_on + (b_seg.T @ a_seg)
+            left_rows = (
+                post_norm_left_factors(
+                    rows, gamma_cast,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                )
+                if gamma_cast is not None else rows
+            )
+            b_seg = -alpha * left_rows                   # (r, rows_w)
+            projected = W_base.to(compute) + (b_seg.T @ a_seg)
             a_rows.extend(a_seg.unbind(0))
             b_cols.extend(b_seg.unbind(0))
         if gamma_cast is not None:
             # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
-            projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
+            projected = projected.to(W.dtype)
         if norm_mode == "full" and side == "in":
             # The merged path writes no rescale on the input side, so the pair cannot hold one either: a pair that
             # rescaled the output columns would hold a different tensor than the edit the record describes (issue
@@ -178,8 +196,6 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
 
     a_side = torch.stack(a_rows)                                 # (rank, cols)
     b_side = torch.stack(b_cols, dim=0).T.contiguous()           # (rows of the weight, rank)
-    if gamma_cast is not None:
-        b_side = b_side / safe_gain(gamma_cast).reshape(-1, 1)
     a_side, b_side = a_side.to(W.dtype), b_side.to(W.dtype)
     delta = b_side @ a_side
 
@@ -214,7 +230,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
 
 
 def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], norm_mode: str, kernel,
-                    excluded: list[int] | None = None) -> dict[str, dict[str, Any]]:
+                    excluded: list[int] | None = None, *,
+                    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+                    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+                    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION) -> dict[str, dict[str, Any]]:
     """The pair for each module the edit reaches, on the rows and strengths this run chose (issue #149).
 
     A module the edit does not reach is not written. Routed experts stay out, as the shard path leaves them
@@ -262,16 +281,27 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
                 # finds for it (issue #149, PR #165 review round 2).
                 continue
             for seg in segs:
-                # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
-                refuse_not_exact(gammas, kind, layer, seg["alpha"])
+                # A side whose post-norm correction cannot be exact is not written as a pair (issue #380, #1402).
+                refuse_not_exact(
+                    gammas, kind, layer, seg["alpha"],
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                    rows=seg["rows"],
+                )
             if side == "in":
                 # Refused where the module is written at a nonzero strength, not for a module the edit left alone
                 # (issue #568, PR #610 review round 1).
                 refuse_unread_gain(gains, name)
             entry = entries.get(name) if side == "in" else None
-            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side,
-                                    input_gain=gains.get(name) if side == "in" else None,
-                                    input_gain_entry=(record_view(entry) if entry is not None else None))
+            pairs[name] = lora_pair(
+                W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side,
+                input_gain=gains.get(name) if side == "in" else None,
+                input_gain_entry=(record_view(entry) if entry is not None else None),
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
+            )
     return pairs
 
 

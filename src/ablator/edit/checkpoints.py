@@ -456,6 +456,9 @@ def build_candidate_snapshot(
     router_arm: dict[str, Any] | None = None,
     transplant_arm: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    post_norm_gain_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> dict[str, Any] | None:
     """Build a lightweight candidate description sufficient to materialize transformers weights on demand."""
     def _norm_stage(st: dict[str, Any]) -> dict[str, Any]:
@@ -498,6 +501,11 @@ def build_candidate_snapshot(
         "direction_already_orthogonalized": bool(direction_already_orthogonalized),
         "router_arm": router_arm,
         "transplant_arm": transplant_arm,
+        "post_norm_gain_mode": str(post_norm_gain_mode or "ridge"),
+        "post_norm_ridge_factor": float(post_norm_ridge_factor),
+        "post_norm_max_condition": (
+            None if post_norm_max_condition is None else float(post_norm_max_condition)
+        ),
         "metrics": dict(metrics) if isinstance(metrics, dict) else None,
     })
 

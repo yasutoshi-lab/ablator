@@ -179,8 +179,8 @@ def _olmo3_with_gain(entry: float):
 
 
 def test_an_output_side_gain_under_the_floor_is_refused_where_the_edit_reaches_it():
-    """Issue #975: `1/g` cannot be named on an entry under the floor, so an edit of that side is refused before any
-    weight is written; a side the edit does not reach is not."""
+    """Issue #975: under raw `post_norm_mode='exact'`, `1/g` cannot be named on an entry under the floor, so an edit
+    of that side is refused before any weight is written; a side the edit does not reach is not."""
     from ablator.edit.weights import refuse_not_exact
 
     model, modules, gammas = _olmo3_with_gain(0.0)
@@ -188,12 +188,13 @@ def test_an_output_side_gain_under_the_floor_is_refused_where_the_edit_reaches_i
     r = torch.randn(32)
     with pytest.raises(ValueError, match="issue #975"):
         apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
-                   attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+                   attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas,
+                   post_norm_mode="exact")
     assert torch.equal(model.model.layers[0].self_attn.o_proj.weight, before)
-    refuse_not_exact(gammas, "attn", 0, 0.0)
-    refuse_not_exact(gammas, "mlp", 0, 1.0)
+    refuse_not_exact(gammas, "attn", 0, 0.0, post_norm_mode="exact")
+    refuse_not_exact(gammas, "mlp", 0, 1.0, post_norm_mode="exact")
     with pytest.raises(ValueError, match="an entry 0.0 under the floor"):
-        refuse_not_exact(gammas, "attn", 0, 0.5)  # the engine hook reads the same check (hooks.AblationHook)
+        refuse_not_exact(gammas, "attn", 0, 0.5, post_norm_mode="exact")  # the engine hook reads the same check (hooks.AblationHook)
 
 
 def test_an_output_side_gain_over_the_condition_limit_is_named_in_the_record():
@@ -210,7 +211,8 @@ def test_an_output_side_gain_over_the_condition_limit_is_named_in_the_record():
 
 
 def test_the_shard_path_refuses_an_output_side_gain_under_the_floor(tmp_path):
-    """Issue #975 (review round 1): the streamed export refuses what the whole-model edit refuses, before writing."""
+    """Issue #975 (review round 1): under raw `post_norm_mode='exact'`, the streamed export refuses what the
+    whole-model edit refuses, before writing."""
     from safetensors.torch import save_file
 
     from ablator.shard_export import export_by_shard
@@ -223,11 +225,13 @@ def test_the_shard_path_refuses_an_output_side_gain_under_the_floor(tmp_path):
                "model.layers.0.mlp.down_proj.weight": torch.ones(4, 4),
                "model.layers.0.post_attention_layernorm.weight": gain,
                "model.layers.0.post_feedforward_layernorm.weight": torch.ones(4)}, src / "model.safetensors")
-    info = export_by_shard(src, tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "olmo3")
+    info = export_by_shard(src, tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "olmo3",
+                           post_norm_mode="exact")
     assert info["streamed"] is False and "issue #975" in info["reason"]
     assert not (tmp_path / "out").exists()
     # the attention side at strength 0 is not reached, so the export goes on
-    info = export_by_shard(src, tmp_path / "out-mlp", torch.ones(4), {0: 0.0}, {0: 1.0}, "none", "olmo3")
+    info = export_by_shard(src, tmp_path / "out-mlp", torch.ones(4), {0: 0.0}, {0: 1.0}, "none", "olmo3",
+                           post_norm_mode="exact")
     assert info["streamed"] is True, info.get("reason")
     assert list(info["post_norm_gain"]["by_tensor"]) == ["model.layers.0.mlp.down_proj.weight"]
     assert info["post_norm_gain"]["over_condition_limit"] == []
@@ -274,7 +278,8 @@ def test_a_module_whose_weight_nothing_holds_does_not_refuse_the_edit():
     o_proj.weight = torch.nn.Parameter(torch.empty(o_proj.weight.shape, device="meta"))
     r = torch.randn(32)
     apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
-               attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas,
+               post_norm_mode="exact")
 
 
 def test_a_gain_that_is_not_finite_is_named_as_such():
