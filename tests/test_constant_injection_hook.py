@@ -57,7 +57,8 @@ def test_ablation_hook_inject_adds_constant_vector_regardless_of_projection_sign
     assert op_rec["intervention_formula"] == "y + alpha * c * r"
     assert op_rec["injection_scale"] == pytest.approx(2.0)
 
-    # 2) Post-norm gain D^-1 correction: under post_norm_mode='exact', g * (y + delta) == g * y + alpha * c * r
+    # 2) Post-norm gain correction: under both 'exact' and default 'ridge' on well-conditioned gains,
+    # g * (y + delta) == g * y + alpha * c * r (preserving direction, magnitude, and non-unit ||r||, PR #1424).
     g = torch.linspace(0.5, 2.0, hidden)
     fn_post = AblationHook(
         model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5,
@@ -65,12 +66,24 @@ def test_ablation_hook_inject_adds_constant_vector_regardless_of_projection_sign
     )._make_hook(0, g)
     out_post = fn_post(None, None, y)
     assert torch.allclose(g * out_post, g * y + 2.5 * r, atol=1e-5)
-    # Default ridge mode preserves exact projection shift along r while bounding near-zero gamma amplification (#1402).
     fn_post_ridge = AblationHook(
         model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5,
     )._make_hook(0, g)
     out_post_ridge = fn_post_ridge(None, None, y)
-    assert torch.allclose((g * out_post_ridge) @ r, (g * y) @ r + 2.5, atol=1e-5)
+    assert torch.allclose(g * out_post_ridge, g * y + 2.5 * r, atol=1e-5)
+    # Non-unit vector with normalize=False scales linearly (no 1/||r||^2 inversion) and near-zero gamma is capped.
+    r_scaled = 5.0 * r
+    out_scaled = AblationHook(
+        model, [0], r_scaled, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.0,
+    )._make_hook(0, g)(None, None, y)
+    assert torch.allclose(g * out_scaled, g * y + 2.0 * r_scaled, atol=1e-5)
+    g_extreme = torch.ones(hidden)
+    g_extreme[0] = 1e-6
+    out_capped = AblationHook(
+        model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=1.0,
+        post_norm_max_condition=100.0,
+    )._make_hook(0, g_extreme)(None, None, y)
+    assert float((out_capped - y).abs().max().item()) <= 100.0 + 1e-3
 
     # 3) Legacy operation='addition' remains backward-compatible projection amplification y + alpha*(y.r)*r
     add_hook = AblationHook(model, [0], r, {0: 1.0}, normalize=False, operation="addition")

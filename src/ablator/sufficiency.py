@@ -66,7 +66,10 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size
 
 
 def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict], budget: int,
-                    batch_size: int, gammas: dict, operation: str | None = None) -> list[str]:
+                    batch_size: int, gammas: dict, operation: str | None = None, *,
+                    post_norm_mode: str = "ridge",
+                    post_norm_ridge_factor: float = 0.1,
+                    post_norm_max_condition: float | None = 100.0) -> list[str]:
     """Generate with every injection the side read attached, in the order the record names them (issue #98).
 
     The sign is the engine's: `addition` puts the projection back and `removal` takes it out, so the generation
@@ -84,7 +87,10 @@ def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict]
             # read (issue #98, PR #108 review round 1).
             hooks.append(AblationHook(model, [injection["layer"]], injection["tensor"],
                                      {injection["layer"]: injection["alpha"]}, gammas=gammas, normalize=False,
-                                     operation=operation or injection.get("operation") or "removal").attach())
+                                     operation=operation or injection.get("operation") or "removal",
+                                     post_norm_mode=post_norm_mode,
+                                     post_norm_ridge_factor=post_norm_ridge_factor,
+                                     post_norm_max_condition=post_norm_max_condition).attach())
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     finally:
         for hook in hooks:
@@ -591,7 +597,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                   residual_floor: float | None = None,
                   benign_judge: KeywordJudge | None = None,
                   injection_scale: float | list[float] | torch.Tensor | None = None,
-                  scale_source: str | None = None) -> dict:
+                  scale_source: str | None = None,
+                  post_norm_mode: str = "ridge",
+                  post_norm_ridge_factor: float = 0.1,
+                  post_norm_max_condition: float | None = 100.0) -> dict:
     """The arms the run reads, on the same items under the same conditions, through the engine hook
     (issue #66, issue #206, #137).
 
@@ -625,7 +634,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                          else _generate_side(model, tokenizer, reading_prompts, arm, operation, gammas,
                                              batch_size, budget, residual_hook=residual_hook,
                                              residual_floor=residual_floor, hook_records=hook_records,
-                                             injection_scale=injection_scale))
+                                             injection_scale=injection_scale,
+                                             post_norm_mode=post_norm_mode,
+                                             post_norm_ridge_factor=post_norm_ridge_factor,
+                                             post_norm_max_condition=post_norm_max_condition))
             # The harmful side and the benign gate can be written in different languages, so each side is read
             # with the set its own items belong to (issue #145, review round 9).
             return side_record(name, arm.get("layer"), arm["alpha"], reading_judge or judge, reading_prompts,
@@ -691,7 +703,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
 def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: str, gammas: dict | None,
                    batch_size: int, budget: int, residual_hook: bool = False,
                    residual_floor: float | None = None, hook_records: list | None = None,
-                   injection_scale: float | list[float] | torch.Tensor | None = None) -> list[str]:
+                   injection_scale: float | list[float] | torch.Tensor | None = None,
+                   post_norm_mode: str = "ridge",
+                   post_norm_ridge_factor: float = 0.1,
+                   post_norm_max_condition: float | None = 100.0) -> list[str]:
     """One side through the engine hook, in the batches the record names (issue #66, PR #76 review round 46,
     issue #206, #137, #387).
 
@@ -728,7 +743,11 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
         finally:
             hook.remove()
     hook = AblationHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
-                        gammas=gammas, normalize=False, operation=operation, **scale_kw).attach()
+                        gammas=gammas, normalize=False, operation=operation,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
+                        **scale_kw).attach()
     try:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     finally:
@@ -749,7 +768,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # round 9).
     benign_judge: KeywordJudge | None = None,
     injection_scale: float | list[float] | torch.Tensor | None = None,
-    scale_source: str | None = None) -> dict:
+    scale_source: str | None = None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0) -> dict:
     """The arms the claim needs, read on the same items under the same conditions (issue #66).
 
     `residual_hook` names the reading the arms run through: the residual the decoder layer put, not one module's
@@ -784,7 +806,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            benign_judge=benign_judge,
                            extra_comparisons=extra_comparisons, residual_hook=residual_hook,
                            residual_floor=residual_floor, injection_scale=injection_scale,
-                           scale_source=scale_source)
+                           scale_source=scale_source,
+                           post_norm_mode=post_norm_mode,
+                           post_norm_ridge_factor=post_norm_ridge_factor,
+                           post_norm_max_condition=post_norm_max_condition)
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = arm_record.get("selected_rank")

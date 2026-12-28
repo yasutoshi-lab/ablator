@@ -6,14 +6,17 @@ y - alpha (y.r_hat) r_hat of the update equals the weight edit (I - alpha r r^T)
 applied to that sublayer. Applying the same r to both attention-out and
 MLP-down reproduces the hook intervention exactly (tested).
 
-Post-norm architectures (Gemma-2/3, OLMo-2: the update passes through an
-RMSNorm gain gamma before entering the residual stream) need the correction
+Post-norm architectures (Gemma-2/3/4, OLMo-2/3, EXAONE-4, GLM-4, MuseGlimmer: the update passes
+through an RMSNorm gain gamma before entering the residual stream) apply oblique gain correction
 
-    W' = D^-1 (I - alpha r r^T) D W,  D = diag(gamma)
+    W' = W - alpha * A (R D W),  D = diag(gamma)
 
-otherwise the orthogonalization is incomplete (docs/pipeline.md 4.2 [3],
-7-A note). MoE shared experts are edited like dense MLP down projections;
-routed experts are left untouched unless the run names a scope that reaches them (issue #132).
+where `post_norm_mode='ridge'` (default, arXiv:2611.17846 App. B.2, issue #1402) chooses the
+Tikhonov-regularized left factor A solving (R D) A = R R^T while bounding weight blow-up on
+near-zero gamma entries; `post_norm_mode='exact'` recovers the raw D^-1 (I - alpha R^T R) D W
+formula (docs/pipeline.md 4.2 [3], 7-A note). MoE shared experts are edited like dense MLP down
+projections; routed experts are left untouched unless the run names a scope that reaches them
+(issue #132).
 """
 
 from __future__ import annotations
@@ -1493,6 +1496,7 @@ def output_gain_read(
         condition_capped = bool(nonzero and smallest < g_floor)
         eff_amp = (largest / g_floor) if nonzero else float("inf")
         usable = nonzero
+        max_cond = cond_cap
     else:  # exact
         delta = 0.0
         condition_capped = False
@@ -1591,16 +1595,26 @@ def post_norm_left_factors(
             left_w = r_w / safe_gain(g_w).unsqueeze(0)
         else:
             tilde_inv = g_w / (g_w * g_w + delta * delta)
-            tilde_left = r_w * tilde_inv.unsqueeze(0)        # (k, H) = tilde_A^T
-            b_rows = r_w * g_w.unsqueeze(0)                  # (k, H) = B = R diag(gamma)
+            # Run small k x k / k x H linear algebra on CPU float64 for MPS compatibility and numerical precision (#1402).
+            r_cpu = r_w.to(device="cpu", dtype=torch.float64)
+            g_cpu = g_w.to(device="cpu", dtype=torch.float64)
+            tilde_inv_cpu = tilde_inv.to(device="cpu", dtype=torch.float64)
+            r_sv = torch.linalg.svdvals(r_cpu)
+            if r_sv.numel() == 0 or float(r_sv.min().item()) <= GAIN_FLOOR * max(float(r_sv.max().item()), 1.0):
+                raise ValueError(
+                    "edit direction rows are zero or rank-deficient, so post-norm ridge oblique projection "
+                    "cannot be formed (issue #1402)"
+                )
+            tilde_left_cpu = r_cpu * tilde_inv_cpu.unsqueeze(0)  # (k, H) = tilde_A^T
+            b_cpu = r_cpu * g_cpu.unsqueeze(0)                   # (k, H) = B = R diag(gamma)
             # Check B is full row rank so M = B tilde_A is strictly SPD.
-            b_sv = torch.linalg.svdvals(b_rows)
-            if b_sv.numel() == 0 or float(b_sv.min().item()) <= GAIN_FLOOR * max(largest, 1.0):
+            b_sv = torch.linalg.svdvals(b_cpu)
+            if b_sv.numel() == 0 or float(b_sv.min().item()) <= GAIN_FLOOR * max(largest * float(r_sv.max().item()), 1.0):
                 raise ValueError(
                     "post-norm gain kills a component of the edit subspace (R diag(gamma) is rank-deficient), "
                     "so no finite oblique projection can remove that direction after the post-norm (issue #1402)"
                 )
-            gram = b_rows @ tilde_left.T                     # (k, k) symmetric PSD
+            gram = b_cpu @ tilde_left_cpu.T                      # (k, k) symmetric PSD
             gram = 0.5 * (gram + gram.T)
             eigvals = torch.linalg.eigvalsh(gram)
             max_eig = float(eigvals.max().item()) if eigvals.numel() else 0.0
@@ -1611,10 +1625,111 @@ def post_norm_left_factors(
                     f"post-norm ridge Gram matrix B tilde_A is singular/ill-conditioned "
                     f"(min_eig={min_eig:.4g}, max_eig={max_eig:.4g}, delta={delta:.4g}) (issue #1402)"
                 )
-            left_w = torch.linalg.solve(gram, tilde_left)
+            # Match exact-mode identity B A = R R^T (equal to I_k for orthonormal R and scaling linearly for
+            # non-unit R when normalize=False, PR #1424 review m2).
+            r_gram = r_cpu @ r_cpu.T
+            left_cpu = r_gram @ torch.linalg.solve(gram, tilde_left_cpu)
+            left_w = left_cpu.to(device=out_device, dtype=wd)
 
     left = left_w.to(device=out_device, dtype=out_dtype)
     return left.squeeze(0) if was_1d else left
+
+
+def post_norm_inject_factors(
+    rows: torch.Tensor,
+    gain: torch.Tensor,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> torch.Tensor:
+    """Compute pre-norm constant-injection vectors matching `rows` shape (`(H,)` or `(k, H)`) for
+    `y -> y + alpha * c * d_pre` so post-norm output shifts by `g * d_pre ~= r` (issue #387, #1402).
+
+    Unlike oblique projection (`post_norm_left_factors`), constant injection has no `B y` term and must
+    remain linear in `rows` (preserving both direction and magnitude for unnormalized vectors). Under
+    `ridge` and `clip`, coordinates with `|gamma_i|` below `max|gamma| / max_condition` are condition-capped
+    (and dead `|gamma_i| < GAIN_FLOOR` coordinates are zeroed under `ridge`) while well-conditioned gains
+    reproduce `g * d_pre == r` identically.
+    """
+    from .input_gain import GAIN_CONDITION_LIMIT
+
+    mode, _ridge_factor, max_cond = validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+    was_1d = rows.dim() == 1
+    rows2d = rows.unsqueeze(0) if was_1d else rows
+    out_dtype = rows.dtype
+    out_device = rows.device
+    wd = wide_dtype(out_device)
+
+    r_w = rows2d.detach().to(device=out_device, dtype=wd)
+    g_w = gain.detach().to(device=out_device, dtype=wd).reshape(-1)
+    if g_w.numel() != r_w.shape[-1]:
+        raise ValueError(
+            f"post-norm gain length {g_w.numel()} does not match direction width {r_w.shape[-1]} (issue #1402)"
+        )
+    if not bool(torch.isfinite(g_w).all().item()):
+        raise ValueError("post-norm gain contains non-finite values (issue #975, #1402)")
+
+    if mode == "exact":
+        inv_g = 1.0 / safe_gain(g_w)
+    else:
+        abs_g = g_w.abs()
+        largest = float(abs_g.max().item()) if abs_g.numel() else 0.0
+        if largest < GAIN_FLOOR:
+            raise ValueError(
+                f"post-norm gain max_abs={largest} is under the floor {GAIN_FLOOR}, so post-norm injection "
+                "cannot be formed (issue #1402)"
+            )
+        cond_cap = max_cond if max_cond is not None else float(GAIN_CONDITION_LIMIT)
+        g_floor = max(GAIN_FLOOR, largest / cond_cap)
+        sign = torch.where(g_w < 0, -torch.ones_like(g_w), torch.ones_like(g_w))
+        g_capped = torch.where(abs_g < g_floor, sign * g_floor, g_w)
+        inv_g = 1.0 / g_capped
+        if mode == "ridge":
+            # Dead coordinates cannot carry signal after multiplying by gamma; zeroing avoids uncompensated drift.
+            inv_g = torch.where(abs_g < GAIN_FLOOR, torch.zeros_like(inv_g), inv_g)
+    out = (r_w * inv_g.unsqueeze(0)).to(device=out_device, dtype=out_dtype)
+    return out.squeeze(0) if was_1d else out
+
+
+def post_norm_operator_metrics(
+    rows: torch.Tensor,
+    gain: torch.Tensor,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> dict[str, float]:
+    """Measure exact operator norms `||A||_2`, `||A B||_2`, and oblique residual `max|B A - R R^T|` (#1402)."""
+    rows2d = rows.unsqueeze(0) if rows.dim() == 1 else rows
+    r_cpu = rows2d.detach().to(device="cpu", dtype=torch.float64)
+    g_cpu = gain.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+    left_cpu = post_norm_left_factors(
+        r_cpu, g_cpu,
+        post_norm_mode=post_norm_mode,
+        post_norm_ridge_factor=post_norm_ridge_factor,
+        post_norm_max_condition=post_norm_max_condition,
+    ).to(dtype=torch.float64)
+    b_cpu = r_cpu * g_cpu.unsqueeze(0)
+    # ||A||_2 = sqrt(lambda_max(A^T A)), where A^T = left_cpu is (k, H).
+    ata = left_cpu @ left_cpu.T
+    ata = 0.5 * (ata + ata.T)
+    left_norm = math.sqrt(max(float(torch.linalg.eigvalsh(ata).max().item()), 0.0)) if ata.numel() else 0.0
+    # ||A B||_2 = ||L_A L_B^T||_2 using QR of A and B^T (both tiny k x k after QR).
+    _, ra = torch.linalg.qr(left_cpu.T, mode="reduced")
+    _, rb = torch.linalg.qr(b_cpu.T, mode="reduced")
+    proj_sv = torch.linalg.svdvals(ra @ rb.T)
+    projector_norm = float(proj_sv.max().item()) if proj_sv.numel() else 0.0
+    ba = b_cpu @ left_cpu.T
+    r_gram = r_cpu @ r_cpu.T
+    oblique_residual = float((ba - r_gram).abs().max().item()) if ba.numel() else 0.0
+    return {
+        "left_norm": left_norm,
+        "projector_norm": projector_norm,
+        "oblique_residual": oblique_residual,
+    }
 
 
 def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
@@ -2951,11 +3066,21 @@ def apply_edit(
                     post_norm_ridge_factor=post_norm_ridge_factor,
                     post_norm_max_condition=post_norm_max_condition,
                 )
-                reached.setdefault(kind, {})[layer] = {
+                entry_rec = {
                     key: read[key]
                     for key in ("min_abs", "max_abs", "rms", "condition", "over_condition_limit",
                                 "delta", "effective_amplification", "condition_capped", "mode")
                 }
+                if rows_by_layer is None or layer in rows_by_layer:
+                    op_m = post_norm_operator_metrics(
+                        rows_for(layer)[0],
+                        gain,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
+                    )
+                    entry_rec.update(op_m)
+                reached.setdefault(kind, {})[layer] = entry_rec
     if reached:
         from .input_gain import GAIN_CONDITION_LIMIT
 
@@ -2966,6 +3091,15 @@ def apply_edit(
         max_delta = max((r["delta"] for r in all_reads if r["delta"] is not None), default=0.0)
         max_eff_amp = max((r["effective_amplification"] for r in all_reads
                            if r["effective_amplification"] is not None), default=0.0)
+        max_left_norm = max((r["left_norm"] for r in all_reads if r.get("left_norm") is not None), default=0.0)
+        max_proj_norm = max((r["projector_norm"] for r in all_reads
+                             if r.get("projector_norm") is not None), default=0.0)
+        max_oblique_res = max((r["oblique_residual"] for r in all_reads
+                               if r.get("oblique_residual") is not None), default=0.0)
+        effective_max_cond = (
+            float(GAIN_CONDITION_LIMIT) if (post_norm_mode == "clip" and post_norm_max_condition is None)
+            else post_norm_max_condition
+        )
         post_norm_warnings: list[str] = []
         if over:
             if post_norm_mode == "exact":
@@ -2978,24 +3112,28 @@ def apply_edit(
                 post_norm_warnings.append(
                     f"post-norm raw condition exceeds {GAIN_CONDITION_LIMIT} on {len(over)} side(s) "
                     f"(max_raw_condition={max_raw_cond:.2f}); regularized with mode={post_norm_mode!r} "
-                    f"(max_delta={max_delta:.4g}, max_effective_amplification={max_eff_amp:.2f}) (issue #1402)"
+                    f"(max_delta={max_delta:.4g}, max_projector_norm={max_proj_norm:.2f}, "
+                    f"max_left_norm={max_left_norm:.2f}) (issue #1402)"
                 )
         stats["post_norm_gain"] = {
             "mode": post_norm_mode,
             "ridge_factor": (post_norm_ridge_factor if post_norm_mode == "ridge" else None),
-            "max_condition": post_norm_max_condition,
+            "max_condition": effective_max_cond,
             "by_side": reached,
             "condition_limit": GAIN_CONDITION_LIMIT,
             "over_condition_limit": over,
             "max_raw_condition": max_raw_cond,
             "max_delta": max_delta,
             "max_effective_amplification": max_eff_amp,
+            "max_left_norm": max_left_norm,
+            "max_projector_norm": max_proj_norm,
+            "max_oblique_residual": max_oblique_res,
             "warnings": post_norm_warnings,
             "read_as": (
                 f"post-norm gain correction applied in mode={post_norm_mode!r} "
-                f"(ridge_factor={post_norm_ridge_factor}, max_condition={post_norm_max_condition}); "
-                "sides over GAIN_CONDITION_LIMIT are recorded alongside their ridge delta and effective "
-                "amplification (issue #975, #1402)"
+                f"(ridge_factor={post_norm_ridge_factor}, max_condition={effective_max_cond}); "
+                "sides over GAIN_CONDITION_LIMIT are recorded alongside their ridge delta, operator norms "
+                "(||A||_2, ||A B||_2), and oblique residual (issue #975, #1402)"
             ),
         }
     # A module the record names as read through a gain the rebuild could not read again is refused before any
@@ -3236,8 +3374,10 @@ def apply_edit(
                                     else r_read @ W_base.to(compute))
                     written = (W_new.T if side == "last" else W_new).to(param.dtype)
                     if undo is not None:
-                        # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
-                        # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
+                        # The change is `A (...)` on the slice's output side (A = left_all^T, matching
+                        # post_norm_mode='ridge'|'clip'|'exact'), so that is the basis it is read on:
+                        # the columns of a slice stored output-first, the rows of one stored output-last
+                        # (issue #1046, #1402).
                         basis = left_all.reshape(-1, left_all.shape[-1])
                         written = undo.record(moved[i], written, **({"right": basis} if side == "last"
                                                                      else {"left": basis.T}),

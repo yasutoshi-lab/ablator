@@ -173,6 +173,9 @@ def apply_component_subset(
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
     rows_by_layer: Mapping[int, int] | None = None,
     apply_mode: str = "auto",
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ):
     """Temporarily ablate an arbitrary subset of upstream components and restore the model on exit."""
     if apply_mode not in ("auto", "hook", "weight_undo"):
@@ -238,22 +241,34 @@ def apply_component_subset(
 
     try:
         if use_hooks_for_linear:
-            for name in active_attn:
-                layer = _layer_index(name)
-                refuse_not_exact(gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)))
-            for name in active_mlp:
-                layer = _layer_index(name)
-                refuse_not_exact(gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)))
-
-            modules_map = dict(model.named_modules())
-            attn_gammas = (gammas or {}).get("attn") or {}
-            mlp_gammas = (gammas or {}).get("mlp") or {}
-
             def _rows_for_layer(layer: int) -> torch.Tensor:
                 if rows_by_layer is None:
                     return rows
                 row_idx = int(rows_by_layer[layer])
                 return rows[row_idx : row_idx + 1]
+
+            for name in active_attn:
+                layer = _layer_index(name)
+                refuse_not_exact(
+                    gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)),
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                    rows=_rows_for_layer(layer),
+                )
+            for name in active_mlp:
+                layer = _layer_index(name)
+                refuse_not_exact(
+                    gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)),
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
+                    rows=_rows_for_layer(layer),
+                )
+
+            modules_map = dict(model.named_modules())
+            attn_gammas = (gammas or {}).get("attn") or {}
+            mlp_gammas = (gammas or {}).get("mlp") or {}
 
             for name in active_attn:
                 layer = _layer_index(name)
@@ -263,7 +278,12 @@ def apply_component_subset(
                 mod = modules_map[name]
                 handles.append(
                     mod.register_forward_hook(
-                        _make_projection_hook(_rows_for_layer(layer), alpha, attn_gammas.get(layer))
+                        _make_projection_hook(
+                            _rows_for_layer(layer), alpha, attn_gammas.get(layer),
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        )
                     )
                 )
 
@@ -275,7 +295,12 @@ def apply_component_subset(
                 mod = modules_map[name]
                 handles.append(
                     mod.register_forward_hook(
-                        _make_projection_hook(_rows_for_layer(layer), alpha, mlp_gammas.get(layer))
+                        _make_projection_hook(
+                            _rows_for_layer(layer), alpha, mlp_gammas.get(layer),
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition,
+                        )
                     )
                 )
 
@@ -294,6 +319,9 @@ def apply_component_subset(
                     fused_modules=active_fused,
                     rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
                     undo=undo,
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=post_norm_max_condition,
                 )
                 fused_edited = len(active_fused)
                 mode_used = "hybrid"
@@ -320,6 +348,9 @@ def apply_component_subset(
                 fused_modules=active_fused,
                 rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
                 undo=undo,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
             )
             yield {
                 "mode": "weight_undo",
@@ -1052,6 +1083,9 @@ def run_model_component_core(
     disagreement_threshold: float = 0.10,
     cache_evaluations: bool = True,
     device: str | None = None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> dict[str, Any]:
     """End-to-end model runner for Issue #948 upstream component backward elimination & core discovery."""
     from ..generation import generate_responses, pad_id_for
@@ -1150,6 +1184,9 @@ def run_model_component_core(
             gammas=resolved_gammas,
             rows_by_layer=rows_by_layer,
             apply_mode=apply_mode,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
         ):
             return measure_direction_proxy(
                 model,
@@ -1175,6 +1212,9 @@ def run_model_component_core(
             gammas=resolved_gammas,
             rows_by_layer=rows_by_layer,
             apply_mode=apply_mode,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
         ):
             gen = generate_responses(
                 model,

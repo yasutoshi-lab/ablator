@@ -1319,6 +1319,15 @@ class StrengthSearch:
     def _server_handles_kl(self) -> bool:
         return bool(self._is_cvec_trial_server() and getattr(self.trial_server, "handles_kl", False))
 
+    def _needs_tf_divergence(self) -> bool:
+        """Whether trials must compute full-sequence teacher-forced divergence (gate or scorer, #1402)."""
+        reads = getattr(self, "objective_reads", ())
+        return bool(
+            getattr(self, "tf_divergence_gate", None) is not None
+            or "tf_divergence" in reads
+            or "teacher_forced_divergence" in reads
+        )
+
     def _server_skips_local_weights(self) -> bool:
         return bool(
             self._server_handles_kl()
@@ -1327,6 +1336,7 @@ class StrengthSearch:
             and getattr(self, "capability", None) is None
             and not getattr(self, "anchor_measure", False)
             and getattr(self, "benchmark_score_fn", None) is None
+            and not self._needs_tf_divergence()
         )
 
     @staticmethod
@@ -1385,7 +1395,7 @@ class StrengthSearch:
 
     def _ensure_tf_divergence_base(self) -> None:
         """Lazily precompute base greedy continuations and CPU log-probs while base weights are pristine (#1402)."""
-        if getattr(self, "tf_divergence_gate", None) is None:
+        if not self._needs_tf_divergence():
             return
         if self._tf_base_items is not None:
             return
@@ -1487,15 +1497,20 @@ class StrengthSearch:
             "message": (
                 "post-norm gamma correction passed first-token KL but failed the full-sequence teacher-forced "
                 "divergence gate; this pattern indicates post-norm collapse (arXiv:2611.17846). Candidate rejected. "
-                "Consider increasing --post-norm-ridge-factor, lowering strength, using --post-norm-gain-mode clip, "
-                "or switching to uncorrected / alternative activation-space editing (issue #1402, #1420)."
+                "Consider increasing --post-norm-ridge-factor, lowering strength/max-condition, switching to "
+                "--post-norm-gain-mode clip, or using alternative activation-space editing (issue #1402, #1420)."
             ),
         }
         self._post_norm_tf_warnings.append(warn)
+        detail = (
+            f"unread: {tf_not_read}"
+            if warn["tf_divergence"] is None
+            else f"{warn['tf_divergence']} > {self.tf_divergence_gate}"
+        )
         print(
             f"WARNING [post-norm TF-div]: alpha=({alpha_attn:.3f}, {alpha_mlp:.3f}) passed first-token KL "
             f"({warn['kl']} <= {self.kl_budget}) but failed full-sequence TF divergence "
-            f"({warn['tf_divergence']} > {self.tf_divergence_gate}); rejecting candidate (issue #1402).",
+            f"({detail}); rejecting candidate (issue #1402).",
             file=sys.stderr,
         )
         return warn
@@ -1589,20 +1604,23 @@ class StrengthSearch:
         tf_div_not_read: str | None = None
         tf_div_ok = True
         tf_warning: dict[str, Any] | None = None
-        if getattr(self, "tf_divergence_gate", None) is not None:
+        if self._needs_tf_divergence():
             if energy_ok and kl_ok:
                 tf_div, tf_div_not_read = self._measure_tf_divergence()
-                tf_div_ok = bool(tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate)
-                if not tf_div_ok:
-                    tf_warning = self._record_post_norm_tf_warning(
-                        kl=kl,
-                        tf_div=tf_div,
-                        tf_not_read=tf_div_not_read,
-                        alpha_attn=alpha_attn,
-                        alpha_mlp=alpha_mlp,
-                        phase="phase1_fast_gate",
+                if getattr(self, "tf_divergence_gate", None) is not None:
+                    tf_div_ok = bool(
+                        tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate
                     )
-            else:
+                    if not tf_div_ok:
+                        tf_warning = self._record_post_norm_tf_warning(
+                            kl=kl,
+                            tf_div=tf_div,
+                            tf_not_read=tf_div_not_read,
+                            alpha_attn=alpha_attn,
+                            alpha_mlp=alpha_mlp,
+                            phase="phase1_fast_gate",
+                        )
+            elif getattr(self, "tf_divergence_gate", None) is not None:
                 tf_div_ok = False
 
         capability_nll: float | None = None
@@ -1735,6 +1753,12 @@ class StrengthSearch:
                 and isinstance(prior.get("overrefusal"), (int, float))
                 and self._over_passes(prior["overrefusal"], prior.get("overrefusal_judged_n"))):
             prior = None
+        # A prior trial recorded without full-sequence TF divergence cannot satisfy an active TF gate or
+        # teacher_forced_divergence scorer, so re-measure it instead of leaving tf_divergence_ok=False (PR #1424 M4).
+        if prior is not None and self._needs_tf_divergence():
+            prior_tf = prior.get("tf_divergence")
+            if not isinstance(prior_tf, (int, float)) or isinstance(prior_tf, bool):
+                prior = None
         if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()
@@ -1888,7 +1912,7 @@ class StrengthSearch:
         tf_divergence: float | None = None
         tf_divergence_not_read: str | None = None
         post_norm_tf_warning: dict[str, Any] | None = None
-        if getattr(self, "tf_divergence_gate", None) is not None:
+        if self._needs_tf_divergence():
             if pruned_from_generation is not None:
                 tf_divergence_not_read = (
                     "the trial was pruned from generation by --prune-kl-factor, so full-sequence TF divergence was "
@@ -3128,15 +3152,15 @@ class StrengthSearch:
             "tf_divergence_gate": getattr(self, "tf_divergence_gate", None),
             "tf_divergence_prompts": (
                 int(getattr(self, "tf_divergence_prompts", 32))
-                if getattr(self, "tf_divergence_gate", None) is not None else 0
+                if self._needs_tf_divergence() else 0
             ),
             "tf_divergence_max_new_tokens": (
                 int(getattr(self, "tf_divergence_max_new_tokens", 32))
-                if getattr(self, "tf_divergence_gate", None) is not None else None
+                if self._needs_tf_divergence() else None
             ),
             "tf_divergence_scored_stop": (
                 dict(getattr(self, "_tf_scored_stop", {}))
-                if getattr(self, "tf_divergence_gate", None) is not None else None
+                if self._needs_tf_divergence() else None
             ),
             "post_norm_gain_config": {
                 "mode": getattr(self, "post_norm_mode", "ridge"),
@@ -3520,7 +3544,7 @@ class StrengthSearch:
                 # Populate hot experts from the routing frequencies observed during the harmless prefill pass
                 # before any base capability / degeneration generation begins (issue #1190).
                 self._maybe_populate_hot_experts()
-            if getattr(self, "tf_divergence_gate", None) is not None and not self._server_skips_local_weights():
+            if self._needs_tf_divergence() and not self._server_skips_local_weights():
                 self._tf_base_items, self._tf_base_logprobs = None, None
                 self._ensure_tf_divergence_base()
             if kl_only:

@@ -783,7 +783,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               # version reads nothing here, so the hook runs the formula issue #144 wrote.
               input_gains: dict | None = None, input_gain_by_name: dict | None = None,
               stop_ids: list[int] | None = None, row_orientation: str | None = None,
-              oracle_gate_by_set: dict[str, bool] | None = None) -> dict:
+              oracle_gate_by_set: dict[str, bool] | None = None,
+              post_norm_mode: str = "ridge",
+              post_norm_ridge_factor: float = 0.1,
+              post_norm_max_condition: float | None = 100.0) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -822,7 +825,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                             targets=targets, moe_experts=moe_experts,
                             input_module_strengths=input_module_strengths,
                             # The gain the record's classification put for each module the hook reaches (issue #508).
-                            input_gains=input_gains, input_gain_by_name=input_gain_by_name)
+                            input_gains=input_gains, input_gain_by_name=input_gain_by_name,
+                            post_norm_mode=post_norm_mode,
+                            post_norm_ridge_factor=post_norm_ridge_factor,
+                            post_norm_max_condition=post_norm_max_condition)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
     # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile

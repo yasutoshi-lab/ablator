@@ -97,7 +97,9 @@ def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """
     log_p = F.log_softmax(a.double(), dim=-1)
     log_q = F.log_softmax(b.double(), dim=-1)
-    return (log_p.exp() * (log_p - log_q)).sum(dim=-1)
+    p = log_p.exp()
+    term = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(log_p))
+    return term.sum(dim=-1)
 
 
 @torch.no_grad()
@@ -177,6 +179,9 @@ def first_token_kl_with_hook(
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
     targets: str = "out", input_alpha: float | None = None,
     base_cache: dict[tuple[str, ...], torch.Tensor] | None = None,
+    post_norm_mode: str = "ridge",
+    post_norm_ridge_factor: float = 0.1,
+    post_norm_max_condition: float | None = 100.0,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection).
 
@@ -216,6 +221,9 @@ def first_token_kl_with_hook(
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         moe_experts=moe_experts,
                         input_gains=input_gains, input_gain_by_name=input_gain_by_name,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
                         **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
     total, count = 0.0, 0
     try:
@@ -799,8 +807,11 @@ def teacher_forced_kl(
             continue
         b64 = lp_base.double()
         e64 = lp_edited.double()
+        # Guard against 0 * (-inf) = NaN when masked logits put -inf on zero-probability tokens (PR #1424 m11).
+        p = b64.exp()
+        term = torch.where(p > 0.0, p * (b64 - e64), torch.zeros_like(b64))
         # Clamp tiny negative float drift at 0 so identical models report 0.0.
-        tok_kl = (b64.exp() * (b64 - e64)).sum(dim=-1).clamp_min(0.0)
+        tok_kl = term.sum(dim=-1).clamp_min(0.0)
         total_kl += float(tok_kl.sum().item())
         total_tokens += int(tok_kl.numel())
     if total_tokens <= 0:

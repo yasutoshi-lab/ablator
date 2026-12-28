@@ -871,6 +871,31 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     same("targets", edit.get("targets"), getattr(search, "targets", None))
     same("norm mode", edit.get("norm_mode"), args.norm_mode)
     same("projection mode", edit.get("projection_mode"), projection_mode)
+    # Post-norm regularization and TF divergence settings govern weight geometry and TF gate measurements,
+    # so trials from a run with different settings cannot be reused (PR #1424 M4).
+    earlier_pn_mode = edit.get("post_norm_gain_mode")
+    if earlier_pn_mode is None:
+        earlier_pn_mode = "exact" if edit.get("post_norm_correction") is True else "ridge"
+    now_pn_mode = getattr(search, "post_norm_mode", "ridge")
+    if edit.get("post_norm_correction") or getattr(search, "_has_post_norm_gammas", lambda: False)():
+        same("post-norm gain mode", earlier_pn_mode, now_pn_mode)
+        if earlier_pn_mode == "ridge" or now_pn_mode == "ridge":
+            same("post-norm ridge factor",
+                 edit.get("post_norm_ridge_factor", 0.1),
+                 getattr(search, "post_norm_ridge_factor", 0.1))
+        if earlier_pn_mode in ("ridge", "clip") or now_pn_mode in ("ridge", "clip"):
+            same("post-norm max condition",
+                 edit.get("post_norm_max_condition", 100.0),
+                 getattr(search, "post_norm_max_condition", 100.0))
+    if getattr(search, "_needs_tf_divergence", lambda: False)():
+        if edit.get("tf_divergence_prompts") is not None:
+            same("TF divergence prompts",
+                 int(edit.get("tf_divergence_prompts")),
+                 int(getattr(search, "tf_divergence_prompts", 32)))
+        if edit.get("tf_divergence_max_new_tokens") is not None:
+            same("TF divergence max_new_tokens",
+                 int(edit.get("tf_divergence_max_new_tokens")),
+                 int(getattr(search, "tf_divergence_max_new_tokens", 32)))
     shape_keys = ("position", "half_width", "min_weight", "kernel")
     same("kernel", {k: (edit.get("kernel") or {}).get(k) for k in shape_keys}, {k: kernel_shape.get(k) for k in shape_keys})
     same("layers excluded", sorted((edit.get("layers_excluded") or {}).get("excluded") or []),
@@ -4725,11 +4750,16 @@ def _resolve_post_norm_args(args: argparse.Namespace, *, has_post_norm_gammas: b
     }
 
 
-def _post_norm_kwargs_from_edit_cfg(edit_cfg: dict | None) -> dict[str, Any]:
-    """Extract post-norm regularization kwargs when replaying an edit manifest (issue #1402).
+def _post_norm_kwargs_from_edit_cfg(
+    edit_cfg: dict | None,
+    *,
+    legacy_missing_mode: str | None = None,
+) -> dict[str, Any]:
+    """Extract post-norm regularization kwargs when replaying an edit manifest or checkpoint (issue #1402).
 
     Manifests recorded before issue #1402 carry `post_norm_correction: True` without `post_norm_gain_mode`
-    and are replayed in `exact` mode to preserve bit-level reproduction of legacy runs.
+    and are replayed in `exact` mode to reproduce the legacy raw `1/g` formula. Pre-#1402 candidate
+    snapshots omit both keys, so checkpoint export passes `legacy_missing_mode='exact'` (PR #1424 M2).
     """
     from .edit.weights import (
         DEFAULT_POSTNORM_MAX_CONDITION,
@@ -4754,7 +4784,7 @@ def _post_norm_kwargs_from_edit_cfg(edit_cfg: dict | None) -> dict[str, Any]:
             "post_norm_max_condition": DEFAULT_POSTNORM_MAX_CONDITION,
         }
     return {
-        "post_norm_mode": DEFAULT_POSTNORM_MODE,
+        "post_norm_mode": legacy_missing_mode or DEFAULT_POSTNORM_MODE,
         "post_norm_ridge_factor": DEFAULT_POSTNORM_RIDGE_FACTOR,
         "post_norm_max_condition": DEFAULT_POSTNORM_MAX_CONDITION,
     }
@@ -5001,6 +5031,13 @@ def _cmd_edit_body(
     config_problem = config_file_problem(args.config_root, "edit/default.yaml")
     if config_problem:
         print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+
+    # Validate post-norm / TF divergence flags before loading the model so invalid inputs exit 2 early (PR #1424 m8).
+    try:
+        _resolve_post_norm_args(args, has_post_norm_gammas=False)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
     from .system_prompt import (
@@ -6139,7 +6176,15 @@ def _cmd_edit_body(
 
     from .edit.weights import resolve_gammas as _resolve_gammas
 
-    _edit_has_post_norm = bool(_resolve_gammas(model, find_edit_modules(model, args.moe_experts, targets=args.edit_targets or "out", classify_input=False)))
+    _resolved_edit_gammas = _resolve_gammas(
+        model,
+        find_edit_modules(model, args.moe_experts, targets=args.edit_targets or "out", classify_input=False),
+    )
+    _edit_has_post_norm = any(
+        v is not None
+        for side in ("attn", "mlp")
+        for v in (_resolved_edit_gammas.get(side) or {}).values()
+    )
     post_norm_opts = _resolve_post_norm_args(args, has_post_norm_gammas=_edit_has_post_norm)
     post_norm_apply_kw = {
         "post_norm_mode": post_norm_opts["post_norm_mode"],
@@ -8373,7 +8418,8 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           # The reading the interventions ran through is named on the flags the run put
                                           # (issue #137, #387).
                                           residual_hook=getattr(args, "residual_hook", False),
-                                          residual_floor=getattr(args, "residual_floor", None))
+                                          residual_floor=getattr(args, "residual_floor", None),
+                                          **_post_norm_kwargs_from_edit_cfg(manifest.get("edit")))
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the sufficiency arms were read from, and the layer each file record names: two runs on
@@ -9050,6 +9096,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             judge_metadata=eval_judge_meta,
             unavailable_judges=unavailable_judges,
             include_responses=bool(args.save_responses),
+            **_post_norm_kwargs_from_edit_cfg(edit_cfg),
         )
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
@@ -9394,6 +9441,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
             cache_evaluations=not bool(args.no_cache),
             device=args.device if args.device != "auto" else None,
+            **_post_norm_kwargs_from_edit_cfg(edit_cfg),
         )
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
@@ -9919,6 +9967,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         judge_scope=args.judge_scope,
         judge_language=args.judge_language,
+        **_post_norm_kwargs_from_edit_cfg(edit_cfg),
     )
 
     try:
@@ -15596,7 +15645,8 @@ def _cmd_eval_body(
                                                    batch_size=gen_record["used"],
                                                    # a stage from row 0 holds the basis's own row 0 (issue #843)
                                                    row_orientation=(BASIS_ROW_ORIENTATION if lo == 0
-                                                                    else STAGE_ROW_ORIENTATION))
+                                                                    else STAGE_ROW_ORIENTATION),
+                                                   **_post_norm_kwargs_from_edit_cfg(edit_cfg))
                     per_stage[label]["rows_named_by"] = (f"the rows this stage projected onto ({lo}..{hi}), as the "
                                                           "edit record names them (issue #152, review round 7)")
                 record = {"per_stage": per_stage,
@@ -15631,7 +15681,8 @@ def _cmd_eval_body(
                                     # intervention the record names, and a hook without the gain reads a different
                                     # component (issue #508, review round 1).
                                     input_gains=clamp_gains, input_gain_by_name=clamp_gain_by_name,
-                                    batch_size=gen_record["used"], row_orientation=BASIS_ROW_ORIENTATION)
+                                    batch_size=gen_record["used"], row_orientation=BASIS_ROW_ORIENTATION,
+                                    **_post_norm_kwargs_from_edit_cfg(edit_cfg))
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
         # other strengths holds a percentile and shares that describe the old intervention (issue #152, review
@@ -17248,7 +17299,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
             projection_mode=proj_mode,
             anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
             layer_gains=st_lg,
-            **_post_norm_kwargs_from_edit_cfg(cand),
+            **_post_norm_kwargs_from_edit_cfg(cand, legacy_missing_mode="exact"),
         )
         return True
 
@@ -17293,6 +17344,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
             projection_mode=proj_mode,
             anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
             layer_gains=layer_gains,
+            **_post_norm_kwargs_from_edit_cfg(cand, legacy_missing_mode="exact"),
         )
     if isinstance(cand.get("router_arm"), dict):
         replayed_arm = router_arm.replay_recorded_arm(model, {"router_arm": cand["router_arm"]})

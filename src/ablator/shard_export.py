@@ -715,10 +715,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # The output side corrects by the post-norm gain (ridge-regularized oblique projection by default, issue #1402;
     # exact 1/g under post_norm_mode='exact', issue #975), so unusable gains are refused before anything is written.
     from .edit.input_gain import GAIN_CONDITION_LIMIT
-    from .edit.weights import output_gain_read
+    from .edit.weights import output_gain_read, post_norm_operator_metrics
 
     post_norm_mode, post_norm_ridge_factor, post_norm_max_condition = validate_post_norm_options(
         post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+    effective_max_cond = (
+        float(GAIN_CONDITION_LIMIT) if (post_norm_mode == "clip" and post_norm_max_condition is None)
+        else post_norm_max_condition
     )
     post_norm_gain: dict[str, dict] = {}
     for name in sorted(n for n in targets if targets[n] in ("attn", "mlp") and passes_on(n)):
@@ -735,7 +739,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             eff_gain,
             post_norm_mode=post_norm_mode,
             post_norm_ridge_factor=post_norm_ridge_factor,
-            post_norm_max_condition=post_norm_max_condition,
+            post_norm_max_condition=effective_max_cond,
         )
         post_norm_gain[name] = {
             "gain": gains.get(name),
@@ -758,18 +762,24 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                         "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
                                    f"max_abs={read['max_abs']}, rms={read['rms']} under the floor, "
                                    f"so post-norm mode {post_norm_mode!r} cannot be applied (issue #975, #1402)")}
-            if post_norm_mode == "ridge":
-                for r_pass, _ in passes_on(name):
-                    try:
-                        post_norm_left_factors(
-                            r_pass.to(torch.float32), eff_gain.to(torch.float32),
-                            post_norm_mode=post_norm_mode,
-                            post_norm_ridge_factor=post_norm_ridge_factor,
-                            post_norm_max_condition=post_norm_max_condition,
-                        )
-                    except ValueError as exc:
-                        return {"path": str(out), "streamed": False,
-                                "reason": f"the post-norm gain {gains.get(name)} for {name}: {exc}"}
+        op_left, op_proj, op_res = 0.0, 0.0, 0.0
+        for r_pass, _ in passes_on(name):
+            try:
+                m_op = post_norm_operator_metrics(
+                    r_pass.to(torch.float32), eff_gain.to(torch.float32),
+                    post_norm_mode=post_norm_mode,
+                    post_norm_ridge_factor=post_norm_ridge_factor,
+                    post_norm_max_condition=effective_max_cond,
+                )
+            except ValueError as exc:
+                return {"path": str(out), "streamed": False,
+                        "reason": f"the post-norm gain {gains.get(name)} for {name}: {exc}"}
+            op_left = max(op_left, m_op["left_norm"])
+            op_proj = max(op_proj, m_op["projector_norm"])
+            op_res = max(op_res, m_op["oblique_residual"])
+        post_norm_gain[name]["left_norm"] = op_left
+        post_norm_gain[name]["projector_norm"] = op_proj
+        post_norm_gain[name]["oblique_residual"] = op_res
 
     # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
     # leaves no directory a reader would take for an artifact (issue #580).
@@ -1106,18 +1116,26 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     max_delta = max((r["delta"] for r in post_norm_gain.values() if r["delta"] is not None), default=0.0)
     max_eff_amp = max((r["effective_amplification"] for r in post_norm_gain.values()
                        if r["effective_amplification"] is not None), default=0.0)
+    max_left_norm = max((r["left_norm"] for r in post_norm_gain.values() if r.get("left_norm") is not None), default=0.0)
+    max_proj_norm = max((r["projector_norm"] for r in post_norm_gain.values()
+                         if r.get("projector_norm") is not None), default=0.0)
+    max_oblique_res = max((r["oblique_residual"] for r in post_norm_gain.values()
+                           if r.get("oblique_residual") is not None), default=0.0)
     return {"path": str(out), "streamed": True, "method": "shard by shard",
             # the post-norm gains the output side corrected by, with raw condition, ridge delta, and amplification (#975, #1402)
             "post_norm_gain": {
                 "mode": post_norm_mode,
                 "ridge_factor": (post_norm_ridge_factor if post_norm_mode == "ridge" else None),
-                "max_condition": post_norm_max_condition,
+                "max_condition": effective_max_cond,
                 "by_tensor": post_norm_gain,
                 "condition_limit": GAIN_CONDITION_LIMIT,
                 "over_condition_limit": over_post_norm,
                 "max_raw_condition": max_raw_cond,
                 "max_delta": max_delta,
                 "max_effective_amplification": max_eff_amp,
+                "max_left_norm": max_left_norm,
+                "max_projector_norm": max_proj_norm,
+                "max_oblique_residual": max_oblique_res,
             },
             "dtype": dtype_named,
             "floating_dtypes_written": floating_written,

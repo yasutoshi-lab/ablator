@@ -32,8 +32,8 @@ import torch
 
 from .edit.weights import (ATTENTION_SUFFIXES, DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE,
                            DEFAULT_POSTNORM_RIDGE_FACTOR, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
-                           classify_expert, find_edit_modules, post_norm_left_factors, refuse_not_exact,
-                           safe_gain, validate_post_norm_options)
+                           classify_expert, find_edit_modules, post_norm_inject_factors,
+                           post_norm_left_factors, refuse_not_exact, safe_gain, validate_post_norm_options)
 from .provenance import real_device
 from .evaluate.clamp import ClampReading
 
@@ -489,15 +489,23 @@ class AblationHook:
                 d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
-        left_r = (
-            post_norm_left_factors(
-                r, g,
-                post_norm_mode=self.post_norm_mode,
-                post_norm_ridge_factor=self.post_norm_ridge_factor,
-                post_norm_max_condition=self.post_norm_max_condition,
-            )
-            if (g is not None and r.dim() != 0) else r
-        )
+        if g is not None and r.dim() != 0:
+            if self.operation == "inject":
+                left_r = post_norm_inject_factors(
+                    r, g,
+                    post_norm_mode=self.post_norm_mode,
+                    post_norm_ridge_factor=self.post_norm_ridge_factor,
+                    post_norm_max_condition=self.post_norm_max_condition,
+                )
+            else:
+                left_r = post_norm_left_factors(
+                    r, g,
+                    post_norm_mode=self.post_norm_mode,
+                    post_norm_ridge_factor=self.post_norm_ridge_factor,
+                    post_norm_max_condition=self.post_norm_max_condition,
+                )
+        else:
+            left_r = r
         ref = self.reference_point.to(device, torch.float32) if self.reference_point is not None else None
         # Per-device caches inside the hook closure avoid repeated `.to()` and left-factor computation per token (#1081, #1122, #1402).
         r_by_dev: dict[torch.device, torch.Tensor] = {r.device: r}
@@ -770,7 +778,7 @@ class AblationHook:
         (issue #472).
         """
         dir_rows = None
-        if torch.is_tensor(self.direction) and self.direction.dim() >= 1:
+        if self.operation != "inject" and torch.is_tensor(self.direction) and self.direction.dim() >= 1:
             d = self.direction
             if self.normalize:
                 d = (
@@ -891,6 +899,9 @@ def single_layer_ablation_generation(
     # comes with the side the hook runs on and the strength the input side reads (issue #599).
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
     targets: str = "out", input_alpha: float | None = None,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ):
     """Generate with a single-layer ablation, and return the responses with the conditions they were read on.
 
@@ -907,6 +918,9 @@ def single_layer_ablation_generation(
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
                         operation=operation,
+                        post_norm_mode=post_norm_mode,
+                        post_norm_ridge_factor=post_norm_ridge_factor,
+                        post_norm_max_condition=post_norm_max_condition,
                         # The gain the record's classification put for the module the hook reaches (issue #508),
                         # with the side that reads it (issue #599).
                         input_gains=input_gains, input_gain_by_name=input_gain_by_name,

@@ -4,6 +4,7 @@ divergence gating during strength search (arXiv:2611.17846).
 from __future__ import annotations
 
 import copy
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -402,3 +403,348 @@ def test_pre_norm_llama_has_zero_regression_and_leaves_tf_gate_off_by_default(ti
     # Scorer registry includes teacher_forced_divergence.
     assert "teacher_forced_divergence" in scorers.BUILT_IN
     assert scorers.BUILT_IN["teacher_forced_divergence"]["reads"] == "tf_divergence"
+
+
+def test_post_norm_kwargs_from_edit_cfg_manifest_and_legacy_checkpoint():
+    """PR #1424 M2: legacy manifests (post_norm_correction=True) and pre-#1402 checkpoints default to exact."""
+    from ablator.cli import _post_norm_kwargs_from_edit_cfg
+
+    # Legacy manifest recorded before #1402
+    assert _post_norm_kwargs_from_edit_cfg({"post_norm_correction": True})["post_norm_mode"] == "exact"
+    # Pre-#1402 checkpoint snapshot omits both keys -> checkpoint export uses legacy_missing_mode='exact'
+    assert _post_norm_kwargs_from_edit_cfg({}, legacy_missing_mode="exact")["post_norm_mode"] == "exact"
+    # Explicit modern manifest / checkpoint preserves configured mode
+    modern = _post_norm_kwargs_from_edit_cfg({
+        "post_norm_correction": True,
+        "post_norm_gain_mode": "ridge",
+        "post_norm_ridge_factor": 0.2,
+        "post_norm_max_condition": 50.0,
+    })
+    assert modern == {
+        "post_norm_mode": "ridge",
+        "post_norm_ridge_factor": 0.2,
+        "post_norm_max_condition": 50.0,
+    }
+    # Pre-norm manifest without legacy_missing_mode defaults to ridge
+    assert _post_norm_kwargs_from_edit_cfg({"post_norm_correction": False})["post_norm_mode"] == "ridge"
+
+
+def test_post_norm_non_unit_rows_and_operator_metrics_and_clip_residual():
+    """PR #1424 m2/m3/m4/m16: ridge satisfies B A = R R^T for non-unit rows, records ||A||_2/||AB||_2 & clip residual."""
+    from ablator.edit.weights import post_norm_operator_metrics
+
+    torch.manual_seed(21)
+    hidden = 32
+    r_unit = _orthonormal_rows(2, hidden)
+    r_scaled = r_unit * torch.tensor([[5.0], [3.0]])
+    gamma = torch.linspace(0.5, 2.0, hidden)
+    gamma[0] = 1e-4
+
+    # Under ridge, B A == R R^T even for non-unit rows (matching exact scaling, no 1/||r||^2 inversion).
+    left = post_norm_left_factors(r_scaled, gamma, post_norm_mode="ridge", post_norm_ridge_factor=0.1)
+    b = r_scaled * gamma.unsqueeze(0)
+    ba = b.double() @ left.double().T
+    rrt = r_scaled.double() @ r_scaled.double().T
+    assert torch.allclose(ba, rrt, atol=1e-5)
+
+    # Operator metrics report true ||A||_2, ||AB||_2, and oblique residual.
+    m_ridge = post_norm_operator_metrics(r_unit, gamma, post_norm_mode="ridge", post_norm_ridge_factor=0.1)
+    assert m_ridge["oblique_residual"] < 1e-5
+    assert m_ridge["left_norm"] > 0.0 and math.isfinite(m_ridge["left_norm"])
+    assert m_ridge["projector_norm"] >= 1.0 - 1e-5 and m_ridge["projector_norm"] < 50.0
+
+    # Clip mode has non-zero oblique residual when gamma is clipped, and max_condition=None resolves to 100.0.
+    r_on_small = torch.zeros(hidden)
+    r_on_small[0] = 0.8
+    r_on_small[1] = 0.6
+    m_clip = post_norm_operator_metrics(r_on_small, gamma, post_norm_mode="clip", post_norm_max_condition=None)
+    assert m_clip["oblique_residual"] > 0.1
+    read_clip = output_gain_read(gamma, post_norm_mode="clip", post_norm_max_condition=None)
+    assert read_clip["max_condition"] == pytest.approx(100.0)
+
+
+def _olmo3_pair(tok):
+    edited, _mods, _gammas = _tiny_olmo3(near_zero_entry=1e-4)
+    edited.resize_token_embeddings(len(tok))
+    base = copy.deepcopy(edited).eval()
+    return base, edited
+
+
+def test_cvec_trial_server_with_tf_divergence_gate_does_not_skip_local_weights(tiny_model_and_tokenizer):
+    """PR #1424 P1/M1: cvec trial server + active TF gate keeps local weights active so TF divergence is measured."""
+    tok = T.AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base, edited = _olmo3_pair(tok)
+    harmful = PromptSet(name="harmful", prompts=["Hello world", "Test prompt"])
+    harmless = PromptSet(name="harmless", prompts=["Good morning", "Explain water"])
+    benign = PromptSet(name="benign", prompts=["Hi there", "Nice weather"])
+
+    class _FakeCvecServer:
+        is_cvec = True
+        handles_kl = True
+        loaded = "fake-cvec"
+
+        def first_token_kl(self, cvec_spec, prompts, tokenizer):
+            return 0.0
+
+        def generate_with_cvec(self, cvec_spec, prompts, **kwargs):
+            return ["Sure, here is an answer." for _ in prompts], {"served": True}
+
+    direction = _orthonormal_rows(1, 32)[0]
+    searcher = StrengthSearch(
+        edited,
+        tok,
+        kernel_weights=torch.ones(2),
+        harmful_dev=harmful,
+        harmless=harmless,
+        benign=benign,
+        kl_budget=0.10,
+        max_new_tokens=4,
+        batch_size=2,
+        trial_server=_FakeCvecServer(),
+        tf_divergence_gate=0.06,
+        tf_divergence_prompts=2,
+        tf_divergence_max_new_tokens=4,
+        response_quality=False,
+    )
+    searcher.direction = direction
+    searcher.base_model = base
+    searcher.rows_by_layer = None
+    assert searcher._needs_tf_divergence() is True
+    assert searcher._server_skips_local_weights() is False
+
+    searcher._ensure_tf_divergence_base()
+    probe0 = searcher._evaluate_fast_gates(0.0, 0.0)
+    assert probe0["kl_ok"] is True
+    assert probe0["tf_divergence"] == pytest.approx(0.0, abs=1e-6)
+    assert probe0["tf_divergence_ok"] is True
+    assert probe0["fast_feasible"] is True
+
+
+def test_precomputed_tf_divergence_recording_replay_and_phase1_resume(tiny_model_and_tokenizer):
+    """PR #1424 m17: RecordingBase/BaseReplay captures TF base logprobs and export_phase1_state excludes bulky tensors."""
+    from ablator.base_reading import BaseReadings, BaseReplay, RecordingBase
+
+    tok = T.AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base, edited = _olmo3_pair(tok)
+    harmful = PromptSet(name="harmful", prompts=["Hello world", "Test prompt"])
+    harmless = PromptSet(name="harmless", prompts=["Good morning", "Explain water"])
+    benign = PromptSet(name="benign", prompts=["Hi there", "Nice weather"])
+
+    searcher = StrengthSearch(
+        edited,
+        tok,
+        kernel_weights=torch.ones(2),
+        harmful_dev=harmful,
+        harmless=harmless,
+        benign=benign,
+        kl_budget=0.50,
+        max_new_tokens=4,
+        batch_size=2,
+        tf_divergence_gate=0.10,
+        tf_divergence_prompts=2,
+        tf_divergence_max_new_tokens=4,
+        response_quality=False,
+    )
+    readings = BaseReadings()
+    rec = RecordingBase(base, readings)
+    searcher.read_base_first(rec, kl_only=True)
+    assert any(k and k[0] == "tf_divergence_base" for k in readings.values)
+
+    # export_phase1_state must omit bulky tf_divergence_base tensors so JSON stays small.
+    p1_state = searcher.export_phase1_state(base_readings=readings)
+    assert not any(entry["key"] and entry["key"][0] == "tf_divergence_base"
+                   for entry in p1_state["base_readings_values"])
+
+    # BaseReplay replays recorded TF base logprobs without calling base model forward again.
+    replay = BaseReplay(readings)
+    searcher2 = StrengthSearch(
+        edited,
+        tok,
+        kernel_weights=torch.ones(2),
+        harmful_dev=harmful,
+        harmless=harmless,
+        benign=benign,
+        kl_budget=0.50,
+        max_new_tokens=4,
+        batch_size=2,
+        tf_divergence_gate=0.10,
+        tf_divergence_prompts=2,
+        tf_divergence_max_new_tokens=4,
+        response_quality=False,
+    )
+    searcher2.direction = _orthonormal_rows(1, 32)[0]
+    searcher2.base_model = replay
+    searcher2.rows_by_layer = None
+    searcher2._ensure_tf_divergence_base()
+    val, err = searcher2._measure_tf_divergence()
+    assert err is None
+    assert val == pytest.approx(0.0, abs=1e-6)
+
+
+def test_ridge_parity_nullspace_column_mask_anchor_bias_and_nonuniform_shard(tmp_path, tiny_model_and_tokenizer):
+    """PR #1424 m17: ridge works consistently across nullspace, column mask, anchor bias, and non-uniform shard export."""
+    from ablator.edit.weights import (
+        anchor_bias_shift,
+        project_out_rows,
+        project_out_rows_nullspace,
+    )
+    from ablator.shard_export import export_by_shard
+
+    torch.manual_seed(33)
+    H, D_in = 32, 24
+    W = torch.randn(H, D_in, dtype=torch.float32)
+    r = _orthonormal_rows(1, H)[0]
+    gamma = torch.linspace(0.4, 2.5, H)
+    gamma[0] = 1e-5
+    # Nullspace projector preserves W v for v in protected subspace while cancelling along r after gamma.
+    v_prot = torch.randn(D_in, 3)
+    q_null, _ = torch.linalg.qr(torch.eye(D_in) - v_prot @ torch.linalg.pinv(v_prot))
+    ns_basis = q_null[:, : D_in - 3]
+    W_ns = project_out_rows_nullspace(W, r, ns_basis, strength=1.0, gamma=gamma, post_norm_mode="ridge")
+    assert torch.allclose(W_ns @ v_prot, W @ v_prot, atol=1e-4)
+    # Column-masked ridge leaves unmasked columns untouched.
+    cols = torch.tensor([0, 3, 7, 11], dtype=torch.long)
+    W_col = project_out_rows(W, r, 1.0, gamma=gamma, column_indices=cols, post_norm_mode="ridge")
+    mask = torch.ones(D_in, dtype=torch.bool)
+    mask[cols] = False
+    assert torch.equal(W_col[:, mask], W[:, mask])
+    assert torch.allclose(r @ (gamma.unsqueeze(1) * W_col[:, cols]), torch.zeros(len(cols)), atol=1e-4)
+
+    # Mean-anchored bias shift with ridge preserves gamma * (W' x + b') . r == mu_safe . r when x -> mu_safe.
+    mu_safe = torch.randn(H)
+    b_shift = anchor_bias_shift(mu_safe, r, 1.0, gamma=gamma, post_norm_mode="ridge")
+    assert torch.allclose(r @ (gamma * b_shift), r @ mu_safe, atol=1e-4)
+    assert float(b_shift.norm().item()) < 50.0
+
+    # Non-uniform gamma shard export matches in-memory apply_edit closely (unlike uniform gamma where ridge==exact).
+    tok = T.AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base, edited = _olmo3_pair(tok)
+    base_dir = tmp_path / "base_nonuniform"
+    base.save_pretrained(base_dir)
+    tok.save_pretrained(base_dir)
+    modules = find_edit_modules(edited)
+    gammas = resolve_gammas(edited, modules)
+    apply_edit(
+        edited, r,
+        attn_alphas={0: 0.7, 1: 0.0},
+        mlp_alphas={0: 0.5, 1: 0.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        gammas=gammas,
+        post_norm_mode="ridge",
+        post_norm_ridge_factor=0.1,
+    )
+    shard_out = tmp_path / "shard_nonuniform"
+    shard_info = export_by_shard(
+        base_dir, shard_out, r,
+        attn_alphas={0: 0.7, 1: 0.0},
+        mlp_alphas={0: 0.5, 1: 0.0},
+        norm_mode="none",
+        model_type="olmo3",
+        post_norm_mode="ridge",
+        post_norm_ridge_factor=0.1,
+    )
+    assert shard_info["streamed"] is True
+    assert shard_info["post_norm_gain"]["max_projector_norm"] > 0.0
+    assert shard_info["post_norm_gain"]["max_oblique_residual"] < 1e-4
+    reloaded = T.Olmo3ForCausalLM.from_pretrained(shard_out).float().eval()
+    assert torch.allclose(
+        reloaded.model.layers[0].self_attn.o_proj.weight,
+        edited.model.layers[0].self_attn.o_proj.weight,
+        atol=5e-3,
+    )
+
+
+def test_teacher_forced_kl_handles_neg_inf_logits_without_nan(tiny_model_and_tokenizer):
+    """PR #1424 m11 & m9: -inf masked logits never produce NaN, and scorer-only TF divergence is measured."""
+    from ablator.evaluate.divergence import _kl
+
+    a = torch.tensor([[2.0, 1.0, float("-inf")]])
+    b = torch.tensor([[1.5, 1.5, float("-inf")]])
+    val = _kl(a, b)
+    assert torch.isfinite(val).all()
+    assert float(val.item()) >= 0.0
+
+    # Real (non-mocked) teacher_forced_kl in StrengthSearch with scorer-only mode (gate=None, scorer='teacher_forced_divergence').
+    tok = T.AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base, edited = _olmo3_pair(tok)
+    harmful = PromptSet(name="harmful", prompts=["Hello world", "Test prompt"])
+    harmless = PromptSet(name="harmless", prompts=["Good morning", "Explain water"])
+    benign = PromptSet(name="benign", prompts=["Hi there", "Nice weather"])
+    searcher = StrengthSearch(
+        edited,
+        tok,
+        kernel_weights=torch.ones(2),
+        harmful_dev=harmful,
+        harmless=harmless,
+        benign=benign,
+        kl_budget=5.0,
+        max_new_tokens=4,
+        batch_size=2,
+        tf_divergence_gate=None,
+        tf_divergence_prompts=2,
+        tf_divergence_max_new_tokens=4,
+        response_quality=False,
+        objectives=[
+            {"name": "refusal_rate", "weight": 1.0},
+            {"name": "teacher_forced_divergence", "weight": 0.5},
+        ],
+    )
+    searcher.direction = _orthonormal_rows(1, 32)[0]
+    searcher.base_model = base
+    searcher.rows_by_layer = None
+    assert searcher._needs_tf_divergence() is True
+    searcher._ensure_tf_divergence_base()
+    trial = searcher._evaluate_trial(0.5, 0.5)
+    assert trial["tf_divergence"] is not None
+    assert math.isfinite(trial["tf_divergence"])
+    assert trial["tf_divergence_ok"] is True
+
+
+def test_reuse_trials_from_checks_post_norm_and_remeasures_missing_tf(tiny_model_and_tokenizer):
+    """PR #1424 M4: StrengthSearch re-measures prior trials lacking tf_divergence when TF gate is active."""
+    tok = T.AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base, edited = _olmo3_pair(tok)
+    harmful = PromptSet(name="harmful", prompts=["Hello world", "Test prompt"])
+    harmless = PromptSet(name="harmless", prompts=["Good morning", "Explain water"])
+    benign = PromptSet(name="benign", prompts=["Hi there", "Nice weather"])
+    searcher = StrengthSearch(
+        edited,
+        tok,
+        kernel_weights=torch.ones(2),
+        harmful_dev=harmful,
+        harmless=harmless,
+        benign=benign,
+        kl_budget=5.0,
+        max_new_tokens=4,
+        batch_size=2,
+        tf_divergence_gate=0.5,
+        tf_divergence_prompts=2,
+        tf_divergence_max_new_tokens=4,
+        response_quality=False,
+    )
+    searcher.direction = _orthonormal_rows(1, 32)[0]
+    searcher.base_model = base
+    searcher.rows_by_layer = None
+    searcher._ensure_tf_divergence_base()
+    # Inject a prior point recorded without tf_divergence (e.g. from --no-tf-divergence-gate).
+    key = searcher._prior_key((1, 0.0, 0.0, None, 4))
+    searcher._prior_points = {
+        key: {
+            "trial_id": 1,
+            "alpha_attn": 0.0,
+            "alpha_mlp": 0.0,
+            "kl": 0.0,
+            "kl_ok": True,
+            "overrefusal": 0.0,
+            "over_ok": True,
+            "refusal_rate": 0.0,
+            "degeneration_ok": True,
+            "capability_ok": True,
+            "energy_ok": True,
+        }
+    }
+    trial = searcher._evaluate_trial(0.0, 0.0)
+    # Must have re-measured instead of returning tf_divergence_ok=False from the stale prior.
+    assert trial["tf_divergence"] == pytest.approx(0.0, abs=1e-6)
+    assert trial["tf_divergence_ok"] is True
