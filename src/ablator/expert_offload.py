@@ -27,6 +27,7 @@ import inspect
 import math
 import os
 import sys
+import time
 import types
 import weakref
 from typing import Any
@@ -41,10 +42,17 @@ NON_EXPERT_RESERVE_MB_ENV = "ABULATOR_NON_EXPERT_RESERVE_MB"
 OVERLAP_MODE_ENV = "ABULATOR_EXPERT_OFFLOAD_OVERLAP"
 CHUNK_EXPERTS_ENV = "ABULATOR_EXPERT_OFFLOAD_CHUNK_EXPERTS"
 PREFETCH_ENV = "ABULATOR_EXPERT_OFFLOAD_PREFETCH"
+EVICTION_POLICY_ENV = "ABULATOR_EXPERT_OFFLOAD_EVICTION"
+SPECULATIVE_PREFETCH_ENV = "ABULATOR_EXPERT_OFFLOAD_SPECULATIVE_PREFETCH"
+WAVE_WIDTH_ENV = "ABULATOR_EXPERT_OFFLOAD_WAVE_WIDTH"
+CUDA_GRAPH_ENV = "ABULATOR_EXPERT_OFFLOAD_CUDA_GRAPH"
 MODES = ("hook", "pinned", "pageable")
-OVERLAP_MODES = ("auto", "two_stage", "chunked", "off")
+OVERLAP_MODES = ("auto", "two_stage", "chunked", "wave", "off")
+VALID_EVICTION_POLICIES = ("anchor_lru", "lru", "static_hot")
+FORBIDDEN_EVICTION_POLICIES = frozenset({"lfu"})
 NUM_STAGING_SLOTS = 2
 STAGING_ALIGN_BYTES = 256
+PINNED_ROW_ALIGN_BYTES = 4096  # 4 KiB page-aligned contiguous pinned expert rows (ESPA/LUMI, issue #1415)
 DEFAULT_MAX_STAGING_BYTES = 512 * 1024 * 1024  # 512 MiB total per device (256 MiB per ping-pong slot)
 DEFAULT_HOT_RESERVE_BYTES = 512 * 1024 * 1024  # Reserve 512 MiB free VRAM when sizing dynamically
 DEFAULT_HOT_FREE_VRAM_FRACTION = 0.5
@@ -588,6 +596,277 @@ def _align_up(nbytes: int, align: int = STAGING_ALIGN_BYTES) -> int:
     return (nbytes + align - 1) & ~(align - 1)
 
 
+def allocate_aligned_pinned_rows(
+    tensor: torch.Tensor,
+    *,
+    pin: bool = True,
+    align_bytes: int = PINNED_ROW_ALIGN_BYTES,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Allocate a contiguous CPU tensor whose base address is aligned to ``align_bytes`` (default 4 KiB) and
+    page-locked when ``pin=True`` on CUDA hosts (ESPA/LUMI contiguous 4 KiB-aligned pinned expert rows, issue #1415).
+
+    To avoid PyTorch's ``CachingHostAllocator`` power-of-two rounding doubling non-swappable pinned RAM on exact
+    power-of-two expert tensors (e.g. 1 GiB ``gate_up_proj`` + 512 MiB ``down_proj`` on Qwen3.6-35B-A3B), pinned
+    allocations first request exact ``src.shape`` directly via ``pin_memory=True`` and only over-allocate padding if
+    the returned base address is not aligned to ``align_bytes``. Pageable allocations reuse ``src`` with zero copy
+    when already aligned.
+    """
+    if isinstance(align_bytes, bool) or not isinstance(align_bytes, int) or align_bytes < 1 or (
+        align_bytes & (align_bytes - 1)
+    ) != 0:
+        raise ValueError(f"align_bytes must be a positive power of two, got {align_bytes!r} (issue #1415)")
+    src = tensor.detach().to("cpu").contiguous()
+    elem_size = int(src.element_size())
+    nbytes = int(src.numel() * elem_size)
+    per_expert_bytes = int(src[0].numel() * elem_size) if src.dim() >= 1 and src.shape[0] > 0 else nbytes
+    if nbytes == 0:
+        return src, {
+            "align_bytes": int(align_bytes),
+            "base_aligned": True,
+            "per_expert_bytes": int(per_expert_bytes),
+            "every_row_aligned": True,
+            "pinned": bool(src.is_pinned()),
+            "backing_nbytes": 0,
+        }
+    eff_align = max(int(align_bytes), elem_size)
+    want_pin = bool(pin and torch.cuda.is_available())
+    aligned: torch.Tensor | None = None
+    if want_pin:
+        try:
+            direct = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+            if (int(direct.data_ptr()) % align_bytes) == 0:
+                direct.copy_(src)
+                aligned = direct
+            else:
+                del direct
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_oom_error(exc):
+                raise
+            aligned = None
+        if aligned is None:
+            try:
+                raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu", pin_memory=True)
+                base_ptr = int(raw.data_ptr())
+                pad = (eff_align - (base_ptr % eff_align)) % eff_align
+                view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
+                view.copy_(src)
+                aligned = view
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                aligned = src.pin_memory()
+    else:
+        if (int(src.data_ptr()) % align_bytes) == 0:
+            aligned = src
+        else:
+            try:
+                raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu")
+                base_ptr = int(raw.data_ptr())
+                pad = (eff_align - (base_ptr % eff_align)) % eff_align
+                view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
+                view.copy_(src)
+                aligned = view
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                aligned = src
+    aligned_ptr = int(aligned.data_ptr())
+    base_aligned = (aligned_ptr % align_bytes) == 0
+    every_row_aligned = base_aligned and (per_expert_bytes % align_bytes == 0)
+    backing_nbytes = int(aligned.untyped_storage().nbytes())
+    return aligned, {
+        "align_bytes": int(align_bytes),
+        "base_aligned": bool(base_aligned),
+        "per_expert_bytes": int(per_expert_bytes),
+        "every_row_aligned": bool(every_row_aligned),
+        "pinned": bool(aligned.is_pinned()),
+        "backing_nbytes": backing_nbytes,
+    }
+
+
+def _module_is_oversubscribed(mod: Any) -> bool:
+    """Whether one pinned offloaded expert module has fewer resident GPU bytes than total CPU expert bytes."""
+    state = getattr(mod, "_ablator_pinned", None)
+    if state is None:
+        return False
+    total_pinned_bytes = 0
+    for pname in state["names"]:
+        p = mod._parameters[pname]
+        total_pinned_bytes += int(p.numel() * p.element_size())
+    total_resident_bytes = 0
+    hot = getattr(mod, "_ablator_hot", None)
+    if hot is not None:
+        total_resident_bytes += int(hot.total_bytes)
+    anchor = getattr(mod, "_ablator_anchor", None)
+    if anchor is not None and anchor.buffers:
+        hot_ids = set(hot.hot_ids) if hot is not None else set()
+        if anchor.anchor_expert_id not in hot_ids:
+            total_resident_bytes += int(anchor.total_bytes)
+    return total_pinned_bytes > total_resident_bytes
+
+
+def is_oversubscribed_offload(model: Any) -> bool:
+    """Whether ``model`` has CPU-offloaded MoE experts that exceed resident GPU anchor/hot memory (issue #1415)."""
+    pinned = _iter_pinned_modules(model)
+    if not pinned:
+        return False
+    return any(_module_is_oversubscribed(mod) for _, mod in pinned)
+
+
+def validate_offload_policy(
+    *,
+    oversubscribed: bool,
+    eviction_policy: str | None = None,
+    speculative_prefetch: bool | None = None,
+    cpu_expert_fallback: bool = False,
+    environ: Any = None,
+) -> dict[str, Any]:
+    """Enforce ESPA/LUMI (arXiv:2612.29160 Table 6) empirical guards for oversubscribed MoE offloading (issue #1415).
+
+    Forbids:
+      1. ``eviction_policy="lfu"`` (causes +78% decode latency degradation vs LRU / anchor-LRU in Table 6).
+      2. ``speculative_prefetch=True`` under ``oversubscribed=True`` (1–2% double-miss hit rate, ~20% slower decode).
+    Warns when ``cpu_expert_fallback=True`` (negligible gain on narrow-bandwidth consumer GPUs due to bus contention).
+    """
+    env = os.environ if environ is None else environ
+    raw_evict = eviction_policy if eviction_policy is not None else (env.get(EVICTION_POLICY_ENV) or "anchor_lru")
+    norm_evict = str(raw_evict).strip().lower()
+    if norm_evict in FORBIDDEN_EVICTION_POLICIES:
+        raise ValueError(
+            f"eviction_policy={norm_evict!r} is forbidden for MoE expert offloading: ESPA/LUMI (arXiv:2612.29160 "
+            "Table 6) demonstrates LFU degrades oversubscribed decode latency by +78% vs LRU/anchor-LRU. "
+            f"Use one of {VALID_EVICTION_POLICIES} (issue #1415)."
+        )
+    if norm_evict not in VALID_EVICTION_POLICIES:
+        raise ValueError(
+            f"eviction_policy must be one of {VALID_EVICTION_POLICIES}, got {raw_evict!r} (issue #1415)"
+        )
+
+    if speculative_prefetch is None:
+        raw_spec = (env.get(SPECULATIVE_PREFETCH_ENV) or "").strip().lower()
+        eff_spec = raw_spec in ("1", "true", "yes", "on")
+    else:
+        eff_spec = bool(speculative_prefetch)
+
+    if oversubscribed and eff_spec:
+        raise ValueError(
+            "speculative_prefetch=True is forbidden in oversubscribed MoE offload mode: ESPA/LUMI "
+            "(arXiv:2612.29160 Table 6) demonstrates speculative prefetch has only 1-2% double-miss hit rate and "
+            "degrades decode latency by ~20%. Use wave prefill + per-layer anchor slots instead (issue #1415)."
+        )
+
+    warnings_list: list[str] = []
+    if cpu_expert_fallback:
+        warnings_list.append(
+            "cpu_expert_fallback=True is discouraged on bandwidth-limited consumer GPUs/laptops: ESPA/LUMI "
+            "(arXiv:2612.29160 Table 6) shows CPU expert execution causes DRAM bus contention with negligible gain "
+            "(issue #1415)."
+        )
+    return {
+        "rule": "espa_lumi_table6_offload_policy_v1",
+        "reference": "arXiv:2612.29160",
+        "oversubscribed": bool(oversubscribed),
+        "eviction_policy": norm_evict,
+        "speculative_prefetch": bool(eff_spec),
+        "cpu_expert_fallback": bool(cpu_expert_fallback),
+        "warnings": warnings_list,
+    }
+
+
+class _LayerAnchorSlot:
+    """Fixed-address per-layer GPU anchor slot in a 2-tier inclusive cache (pinned host -> GPU, issue #1415).
+
+    Holds the single hottest expert of one MoE layer at an invariant GPU memory address (`fixed_data_ptrs`) so
+    cross-layer flat LRU eviction never thrashes the layer's anchor and captured CUDA Graphs always see stable
+    device pointers. Phase 3 in-place edits and ``WeightUndo.restore()`` refresh the buffers in-place via
+    ``sync_from()`` without changing GPU addresses.
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        device: torch.device,
+        param_names: list[str],
+        anchor_expert_id: int,
+        *,
+        copy_stream: Any = None,
+    ) -> None:
+        self.device = device
+        self.param_names = list(param_names)
+        self.anchor_expert_id = int(anchor_expert_id)
+        self.buffers: dict[str, torch.Tensor] = {}
+        self.fixed_data_ptrs: dict[str, int] = {}
+        self.version: int = 1
+        self.dirty: bool = False
+        self.sync_count: int = 0
+
+        try:
+            with torch.no_grad():
+                for pname in self.param_names:
+                    source = module._parameters[pname]
+                    buf = torch.empty((1, *source.shape[1:]), dtype=source.dtype, device=device)
+                    buf[0].copy_(source.data[self.anchor_expert_id], non_blocking=False)
+                    self.buffers[pname] = buf
+                    self.fixed_data_ptrs[pname] = int(buf.data_ptr())
+        except Exception:
+            self.buffers.clear()
+            self.fixed_data_ptrs.clear()
+            raise
+        if copy_stream is not None and device.type == "cuda":
+            copy_stream.wait_stream(torch.cuda.current_stream(device))
+            for buf in self.buffers.values():
+                if buf.is_cuda:
+                    buf.record_stream(copy_stream)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(int(t.numel() * t.element_size()) for t in self.buffers.values())
+
+    def bind_expert(self, module: Any, expert_id: int, *, copy_stream: Any = None) -> int:
+        """Rebind this fixed-address slot to ``expert_id`` in-place, preserving every GPU ``data_ptr()``."""
+        self.anchor_expert_id = int(expert_id)
+        return self.sync_from(module, copy_stream=copy_stream)
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+
+    def sync_from(self, module: Any, *, copy_stream: Any = None) -> int:
+        """Write-through in-place refresh from authoritative pinned host parameters (preserves GPU ``data_ptr()``)."""
+        if not self.buffers:
+            return 0
+        current_stream = (
+            torch.cuda.current_stream(self.device)
+            if (copy_stream is not None and self.device.type == "cuda")
+            else None
+        )
+        if current_stream is not None:
+            current_stream.wait_stream(copy_stream)
+        with torch.no_grad():
+            for pname, buf in self.buffers.items():
+                source = module._parameters[pname]
+                buf[0].copy_(source.data[self.anchor_expert_id], non_blocking=False)
+        if current_stream is not None:
+            copy_stream.wait_stream(current_stream)
+            for buf in self.buffers.values():
+                if buf.is_cuda:
+                    buf.record_stream(copy_stream)
+        self.version += 1
+        self.dirty = False
+        self.sync_count += 1
+        return self.total_bytes
+
+    def release(self, *, copy_stream: Any = None) -> int:
+        released = self.total_bytes
+        if copy_stream is not None and self.device.type == "cuda":
+            for buf in self.buffers.values():
+                if buf.is_cuda:
+                    buf.record_stream(copy_stream)
+        self.buffers.clear()
+        self.fixed_data_ptrs.clear()
+        self.dirty = False
+        return released
+
+
 def _resolve_max_staging_bytes(max_staging_bytes: int | None) -> int:
     """Resolve the per-device staging budget in bytes from the explicit argument or environment."""
     if max_staging_bytes is None:
@@ -785,6 +1064,18 @@ class _DeviceStagingPool:
             "chunked_forwards": 0,
             "prefetch_hits": 0,
             "unique_syncs_skipped": 0,
+        }
+        self.wave_stats: dict[str, float | int] = {
+            "wave_prefill_forwards": 0,
+            "wave_prefill_waves_total": 0,
+            "wave_prefill_active_experts": 0,
+            "wave_prefill_skipped_experts": 0,
+            "wave_prefill_anchor_hits": 0,
+            "wave_prefill_hot_hits": 0,
+            "wave_prefill_cold_transfers": 0,
+            "wave_prefill_bytes_transferred": 0,
+            "wave_prefill_full_layer_bytes": 0,
+            "wave_prefill_ttft_ms_total": 0.0,
         }
 
         if slot_bytes > 0:
@@ -1136,9 +1427,12 @@ def pin_offloaded_experts(
     effective_track_freq = (not is_hot_pool_disabled()) if track_frequencies is None else bool(track_frequencies)
 
     modules = _offloaded_experts(model)
+    policy_rec = validate_offload_policy(oversubscribed=bool(modules))
     mode = "pinned" if pin else "pageable"
     pinned_bytes = 0
     max_expert_param_bytes = 0
+    all_bases_4k = True
+    all_rows_4k = True
     device_modules: dict[torch.device, list[Any]] = {}
     device_max_aligned: dict[torch.device, int] = {}
 
@@ -1148,17 +1442,21 @@ def pin_offloaded_experts(
                               else f"cuda:{hook.execution_device}")
         weights_map = hook.weights_map
         held = {}
+        pinned_meta: dict[str, dict[str, Any]] = {}
+        host_bindings: dict[str, tuple[dict | None, str, torch.Tensor]] = {}
         module_aligned_bytes = 0
         for pname, _ in list(module.named_parameters(recurse=False)):
             tensor, state, full = _read(weights_map, pname)
-            stored = tensor.detach().to("cpu").contiguous()
-            # Pinning needs a CUDA driver; `pageable` skips `pin_memory()` intentionally (issue #1071).
-            if pin and torch.cuda.is_available():
-                stored = stored.pin_memory()
+            # Allocate 4 KiB-aligned contiguous pinned/pageable host rows (ESPA/LUMI, issue #1415).
+            stored, row_meta = allocate_aligned_pinned_rows(tensor, pin=pin, align_bytes=PINNED_ROW_ALIGN_BYTES)
+            all_bases_4k = all_bases_4k and bool(row_meta["base_aligned"])
+            all_rows_4k = all_rows_4k and bool(row_meta["every_row_aligned"])
             if state is not None:
                 # The map holds the stored tensor from now on: one storage for the map and the parameter.
                 state[full] = stored
             held[pname] = torch.nn.Parameter(stored, requires_grad=False)
+            pinned_meta[pname] = row_meta
+            host_bindings[pname] = (state, full, stored)
             nbytes = stored.numel() * stored.element_size()
             pinned_bytes += nbytes
             max_expert_param_bytes = max(max_expert_param_bytes, nbytes)
@@ -1169,11 +1467,17 @@ def pin_offloaded_experts(
         count = next(iter(held.values())).shape[0]
         module._ablator_orig_hook = hook
         module._ablator_pinned = {"device": device, "names": list(held)}
+        module._ablator_pinned_meta = pinned_meta
+        module._ablator_host_bindings = host_bindings
         module._ablator_full_aligned_bytes = int(module_aligned_bytes)
         module._ablator_module_name = name
         module._ablator_freq_counts = torch.zeros(count, dtype=torch.int64, device=device)
         module._ablator_freq_enabled = effective_track_freq
         module._ablator_hot = None
+        module._ablator_anchor = None
+        module._ablator_wave_enabled = False
+        module._ablator_wave_width = None
+        module._ablator_graph_runner = None
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
         device_modules.setdefault(device, []).append(module)
@@ -1215,6 +1519,8 @@ def pin_offloaded_experts(
     )
     hook_patch = patch_offload_hooks(model)
 
+    model._ablator_offload_policy = policy_rec
+    align_desc = "4 KiB-aligned " if all_bases_4k else ""
     return {"mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
             "stored_bytes": int(pinned_bytes),
             # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
@@ -1228,9 +1534,13 @@ def pin_offloaded_experts(
             "promoted_non_expert_modules": int(promoted["promoted_modules"]),
             "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
             "patched_offload_hooks": int(hook_patch["patched"]),
-            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in "
+            "pinned_row_align_bytes": int(PINNED_ROW_ALIGN_BYTES),
+            "all_bases_4k_aligned": bool(all_bases_4k),
+            "all_rows_4k_aligned": bool(all_rows_4k),
+            "offload_policy": policy_rec,
+            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in {align_desc}"
                          f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
-                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189)")}
+                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189, #1415)")}
 
 
 def _iter_pinned_modules(model) -> list[tuple[str, Any]]:
@@ -1320,15 +1630,181 @@ def invalidate_hot_experts(model, module: Any = None) -> dict[str, int]:
     return clear_hot_experts(model, module=module)
 
 
-def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
-    """Refresh GPU-resident hot-expert slices in-place from authoritative CPU weights (issue #1112).
+def _runner_shares_anchor_buffers(runner: Any, anchor: _LayerAnchorSlot | None) -> bool:
+    """True only when ``runner``'s Slot 0 pointers actually alias ``anchor.buffers`` at the same GPU addresses."""
+    if runner is None or anchor is None or not anchor.buffers:
+        return False
+    if not getattr(runner, "_shares_anchor_slot", False):
+        return False
+    if not getattr(runner, "static_slot_gate_up", None) or not getattr(runner, "static_slot_down", None):
+        return False
+    gu_buf = anchor.buffers.get("gate_up_proj")
+    dn_buf = anchor.buffers.get("down_proj")
+    if gu_buf is None or dn_buf is None:
+        return False
+    return (
+        int(runner.static_slot_gate_up[0].data_ptr()) == int(gu_buf[0].data_ptr())
+        and int(runner.static_slot_down[0].data_ptr()) == int(dn_buf[0].data_ptr())
+    )
 
-    Called automatically after weight edits (`edit/weights.py`) and `WeightUndo.restore()` so GPU-resident copies
-    can never go stale. Also invalidates any inter-layer prefetched staging slot (issue #1193).
+
+def clear_anchor_slots(model, module: Any = None) -> dict[str, int]:
+    """Release per-layer fixed-address GPU anchor slots for ``module`` (or all pinned modules) (issue #1415)."""
+    cleared = 0
+    released_bytes = 0
+    for _, mod in _select_target_modules(model, module):
+        pool = getattr(mod, "_ablator_staging", None)
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None and getattr(runner, "_shares_anchor_slot", False):
+            # Runner now owns its Slot 0 tensors independently; future repopulate/sync must write into them.
+            runner._shares_anchor_slot = False
+        anchor: _LayerAnchorSlot | None = getattr(mod, "_ablator_anchor", None)
+        if anchor is not None:
+            copy_stream = pool.copy_stream if pool is not None else None
+            released_bytes += anchor.release(copy_stream=copy_stream)
+            mod._ablator_anchor = None
+            cleared += 1
+    return {"modules": cleared, "released_bytes": int(released_bytes)}
+
+
+def populate_anchor_slots(
+    model,
+    *,
+    counts: dict[Any, Any] | None = None,
+    anchor_expert_ids: dict[Any, int] | None = None,
+    eviction_policy: str | None = None,
+    oversubscribed: bool | None = None,
+    speculative_prefetch: bool | None = None,
+) -> dict[str, Any]:
+    """Pin 1 fixed-address GPU anchor slot per offloaded MoE layer (ESPA/LUMI 2-tier inclusive cache, issue #1415).
+
+    Selects the highest-frequency expert per layer (or explicit ``anchor_expert_ids``) and binds it into a fixed
+    GPU address that survives flat cross-layer LRU churn and stays address-invariant across rebinds and Phase 3
+    dirty syncs. Enforces arXiv:2612.29160 Table 6 policy guards (forbidding LFU and oversubscribed speculative
+    prefetch).
+    """
+    pinned = _iter_pinned_modules(model)
+    eff_over = is_oversubscribed_offload(model) if oversubscribed is None else bool(oversubscribed)
+    policy = validate_offload_policy(
+        oversubscribed=eff_over,
+        eviction_policy=eviction_policy,
+        speculative_prefetch=speculative_prefetch,
+    )
+    if not pinned:
+        return {
+            "modules": 0,
+            "anchor_bytes": 0,
+            "by_module": {},
+            "fixed_data_ptrs": {},
+            "addresses_preserved": True,
+            "policy": policy,
+        }
+
+    total_bytes = 0
+    by_module: dict[str, int] = {}
+    ptrs_by_module: dict[str, dict[str, int]] = {}
+    addresses_preserved = True
+
+    for name, mod in pinned:
+        state = mod._ablator_pinned
+        device = state["device"]
+        names = state["names"]
+        num_experts = int(mod._parameters[names[0]].shape[0])
+        if anchor_expert_ids is not None and (mod in anchor_expert_ids or name in anchor_expert_ids):
+            eid = int(anchor_expert_ids.get(mod, anchor_expert_ids.get(name)))
+            if not (0 <= eid < num_experts):
+                raise ValueError(f"anchor expert id {eid} out of range [0, {num_experts}) for {name} (issue #1415)")
+        else:
+            if counts is not None:
+                raw = counts.get(mod, counts.get(name))
+                mod_counts = _normalize_module_counts(raw, num_experts)
+            else:
+                freq = getattr(mod, "_ablator_freq_counts", None)
+                mod_counts = (
+                    [int(v) for v in freq.detach().to("cpu").tolist()]
+                    if freq is not None
+                    else [0] * num_experts
+                )
+            eid = max(range(num_experts), key=lambda idx: (mod_counts[idx], -idx))
+
+        pool = getattr(mod, "_ablator_staging", None)
+        copy_stream = pool.copy_stream if pool is not None else None
+        existing: _LayerAnchorSlot | None = getattr(mod, "_ablator_anchor", None)
+        if existing is not None and existing.buffers:
+            prev_ptrs = dict(existing.fixed_data_ptrs)
+            existing.bind_expert(mod, eid, copy_stream=copy_stream)
+            if existing.fixed_data_ptrs != prev_ptrs:
+                addresses_preserved = False
+            anchor = existing
+        else:
+            anchor = _LayerAnchorSlot(mod, device, names, eid, copy_stream=copy_stream)
+            mod._ablator_anchor = anchor
+        total_bytes += anchor.total_bytes
+        by_module[name] = int(anchor.anchor_expert_id)
+        ptrs_by_module[name] = dict(anchor.fixed_data_ptrs)
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None and getattr(runner, "_anchor_pinned", False):
+            runner.anchor_expert_id = int(anchor.anchor_expert_id)
+            runner.sync_after_weight_edit(
+                anchor_already_synced=_runner_shares_anchor_buffers(runner, anchor)
+            )
+
+    return {
+        "modules": len(by_module),
+        "anchor_bytes": int(total_bytes),
+        "by_module": by_module,
+        "fixed_data_ptrs": ptrs_by_module,
+        "addresses_preserved": bool(addresses_preserved),
+        "policy": policy,
+    }
+
+
+def _ensure_pinned_host_coherent(mod: Any) -> int:
+    """Verify that ``mod._parameters[pname]`` still shares its authoritative pinned host storage with ``weights_map``
+    and ``WeightUndo`` (issue #1415).
+
+    Pinned offloaded expert modules MUST be edited in-place (via ``edit_param`` / ``apply_edit`` / ``WeightUndo``).
+    Replacing a parameter object out-of-place breaks ``WeightUndo.restore()`` views and ``weights_map`` sharing, so
+    this raises ``RuntimeError`` rather than silently re-binding storage.
+    """
+    bindings = getattr(mod, "_ablator_host_bindings", None)
+    if not isinstance(bindings, dict):
+        return 0
+    resynced = 0
+    mod_name = getattr(mod, "_ablator_module_name", type(mod).__name__)
+    for pname, (state, full, backing) in list(bindings.items()):
+        cur = mod._parameters.get(pname)
+        if cur is None:
+            continue
+        cur_data = cur.detach()
+        if cur_data.data_ptr() != backing.data_ptr():
+            raise RuntimeError(
+                f"Pinned offloaded expert parameter {mod_name}.{pname} was replaced out-of-place "
+                f"(data_ptr {cur_data.data_ptr()} != authoritative backing {backing.data_ptr()}). "
+                "Pinned expert parameters only support in-place edits so WeightUndo.restore() and weights_map "
+                "stay coherent (issue #1415)."
+            )
+        if state is not None and (state.get(full) is None or state[full].data_ptr() != backing.data_ptr()):
+            state[full] = backing
+            resynced += 1
+    return resynced
+
+
+def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
+    """Refresh pinned host bindings, fixed-address GPU anchor slots, GPU-resident hot-expert slices, and 2-split
+    CUDA Graph static slot caches in-place from authoritative CPU weights (issue #1112, #1415).
+
+    Called automatically after Phase 3 weight edits (`edit/weights.py`) and `WeightUndo.restore()` so neither
+    fixed-address GPU anchor slots, dynamic GPU hot pools, pinned host maps, nor captured CUDA Graph slots can
+    ever serve stale weights. Also invalidates any inter-layer prefetched staging slot (issue #1193).
     """
     synced_modules = 0
     synced_experts = 0
     synced_bytes = 0
+    anchor_slots_synced = 0
+    anchor_bytes_synced = 0
+    pinned_host_resynced = 0
+    graph_caches_invalidated = 0
     if model is not None and hasattr(model, "modules"):
         for mod in model.modules():
             hook = getattr(mod, "_hf_hook", None)
@@ -1339,16 +1815,42 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
                     h._prefetched_tensors = None
                     h._prefetch_stream = None
     for _, mod in _select_target_modules(model, module):
+        pinned_host_resynced += _ensure_pinned_host_coherent(mod)
         pool = getattr(mod, "_ablator_staging", None)
         if pool is not None:
             pool.clear_prefetch()
+        copy_stream = pool.copy_stream if pool is not None else None
+        anchor: _LayerAnchorSlot | None = getattr(mod, "_ablator_anchor", None)
+        anchor_refreshed = False
+        if anchor is not None and anchor.buffers:
+            anchor.mark_dirty()
+            anchor_bytes_synced += anchor.sync_from(mod, copy_stream=copy_stream)
+            anchor_slots_synced += 1
+            anchor_refreshed = True
         hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
         if hot is not None and hot.n_hot > 0:
-            copy_stream = pool.copy_stream if pool is not None else None
             synced_bytes += hot.sync_from(mod, copy_stream=copy_stream)
             synced_modules += 1
             synced_experts += hot.n_hot
-    return {"modules": synced_modules, "hot_experts": synced_experts, "synced_bytes": int(synced_bytes)}
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None and hasattr(runner, "sync_after_weight_edit"):
+            shared_synced = bool(
+                anchor_refreshed
+                and _runner_shares_anchor_buffers(runner, anchor)
+                and anchor is not None
+                and runner.anchor_expert_id == anchor.anchor_expert_id
+            )
+            runner.sync_after_weight_edit(anchor_already_synced=shared_synced)
+            graph_caches_invalidated += 1
+    return {
+        "modules": synced_modules,
+        "hot_experts": synced_experts,
+        "synced_bytes": int(synced_bytes),
+        "anchor_slots_synced": anchor_slots_synced,
+        "anchor_bytes_synced": int(anchor_bytes_synced),
+        "pinned_host_resynced": pinned_host_resynced,
+        "graph_caches_invalidated": graph_caches_invalidated,
+    }
 
 
 def populate_hot_experts(
@@ -1380,6 +1882,7 @@ def populate_hot_experts(
         raise ValueError(f"min_hits must be >= 0, got {min_hits}")
     if anchor_per_module < 0:
         raise ValueError(f"anchor_per_module must be >= 0, got {anchor_per_module}")
+    validate_offload_policy(oversubscribed=bool(_iter_pinned_modules(model)))
 
     if reserve_bytes is None:
         kv_est = estimate_kv_cache_bytes(
@@ -1585,6 +2088,8 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
     from accelerate.hooks import add_hook_to_module
 
     released_bytes = clear_hot_experts(model)["released_bytes"]
+    released_bytes += clear_anchor_slots(model)["released_bytes"]
+    released_bytes += disable_two_split_cuda_graph(model, clear_record=True)["released_bytes"]
     seen_pools: set[int] = set()
     unpinned_modules = 0
 
@@ -1595,7 +2100,9 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 seen_pools.add(id(pool))
                 released_bytes += pool.release()
             delattr(module, "_ablator_staging")
-        for attr in ("_ablator_hot", "_ablator_freq_counts", "_ablator_freq_enabled",
+        for attr in ("_ablator_hot", "_ablator_anchor", "_ablator_pinned_meta", "_ablator_host_bindings",
+                     "_ablator_wave_enabled", "_ablator_wave_width", "_ablator_graph_runner",
+                     "_ablator_freq_counts", "_ablator_freq_enabled",
                      "_ablator_module_name", "_ablator_full_aligned_bytes", "_ablator_next_expert"):
             if hasattr(module, attr):
                 delattr(module, attr)
@@ -1620,7 +2127,8 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 released_bytes += pool.release()
         model_pools.clear()
         delattr(model, "_ablator_staging_pools")
-    for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record"):
+    for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record",
+                 "_ablator_two_split_graph_record", "_ablator_offload_policy"):
         if hasattr(model, attr):
             delattr(model, attr)
 
@@ -1630,11 +2138,14 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
 def release_runtime_buffers(model: Any) -> dict[str, int]:
     """Release inference-only GPU buffers on `model` without altering parameters or offload hooks (issue #1375).
 
-    Drops GPU-resident hot-expert copies, per-device ping-pong staging pools, prefetched offload tensors, and any
-    offloaded weights left on GPU by a failed forward. Pinned CPU expert parameters and accelerate hooks stay
-    intact so `save_pretrained` can still read every weight cleanly.
+    Drops GPU-resident hot-expert copies, fixed-address anchor slots, 2-split CUDA Graph buffers (preserving
+    verification provenance on ``model``), per-device ping-pong staging pools, prefetched offload tensors, and any
+    offloaded weights left on GPU by a failed forward. Pinned CPU expert parameters and accelerate hooks stay intact
+    so ``save_pretrained`` can still read every weight cleanly.
     """
     hot = clear_hot_experts(model)
+    anchors = clear_anchor_slots(model)
+    graphs = disable_two_split_cuda_graph(model, clear_record=False)
     failed = release_after_failed_forward(model)
     seen_pools: set[int] = set()
     staging_bytes = 0
@@ -1655,6 +2166,8 @@ def release_runtime_buffers(model: Any) -> dict[str, int]:
 
     return {
         "hot_bytes": int(hot["released_bytes"]),
+        "anchor_bytes": int(anchors["released_bytes"]),
+        "graph_bytes": int(graphs["released_bytes"]),
         "staging_bytes": int(staging_bytes),
         "modules_offloaded": int(failed["modules_offloaded"]),
         "prefetches_dropped": int(failed["prefetches_dropped"]),
@@ -1737,34 +2250,45 @@ def _prefetch_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _swiglu_compatibility_reason(module: Any, state: dict[str, Any]) -> str | None:
+    """Return None if ``module`` is a standard 3D eager SwiGLU fused experts module compatible with custom
+    pipelined/wave/2-split-graph paths, else a human-readable incompatibility reason (issue #1193, #1266, #1415)."""
+    if set(state["names"]) != {"gate_up_proj", "down_proj"}:
+        return "non-SwiGLU expert parameters (expected gate_up_proj and down_proj)"
+    if hasattr(module, "gate_up_proj_bias") or hasattr(module, "down_proj_bias"):
+        return "biased SwiGLU expert module is not supported"
+    if not callable(getattr(module, "act_fn", None)):
+        return "missing callable act_fn"
+    gu = module._parameters.get("gate_up_proj")
+    dn = module._parameters.get("down_proj")
+    if gu is None or dn is None or gu.dim() != 3 or dn.dim() != 3:
+        return "non-3D fused expert parameters"
+    if gu.shape[0] != dn.shape[0] or gu.shape[1] != 2 * dn.shape[2] or gu.shape[2] != dn.shape[1]:
+        return f"incompatible SwiGLU parameter shapes gate_up_proj={tuple(gu.shape)} down_proj={tuple(dn.shape)}"
+    # Transformers 5.x wraps routed experts with `@use_experts_implementation` (default `grouped_mm`).
+    # Only allow the custom eager SwiGLU pipeline when the module's implementation is explicitly eager
+    # (or unset on standalone test stubs) so eager and grouped_mm kernels never mix (issue #1266).
+    experts_impl = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    if experts_impl is not None and str(experts_impl) != "eager":
+        return f"experts_implementation={experts_impl!r} (requires eager)"
+    orig_fwd = getattr(module, "_ablator_forward", None)
+    if getattr(orig_fwd, "__func__", None) is not type(module).forward:
+        return "custom or wrapped module.forward is incompatible with SwiGLU fast paths"
+    return None
+
+
 def _supports_swiglu_pipeline(module: Any, state: dict[str, Any], hidden_states: torch.Tensor,
                               args: tuple, kwargs: dict, needs_autograd_lifetime: bool) -> bool:
     """Whether `module` is a standard 3D SwiGLU fused experts module (`gate_up_proj`, `down_proj`, `act_fn`)
     that supports exact bit-for-bit 2-stage and chunked ping-pong pipelining (issue #1193)."""
     if needs_autograd_lifetime or len(args) != 1 or kwargs:
         return False
-    if set(state["names"]) != {"gate_up_proj", "down_proj"}:
+    if _swiglu_compatibility_reason(module, state) is not None:
         return False
-    if hasattr(module, "gate_up_proj_bias") or hasattr(module, "down_proj_bias"):
-        return False
-    if not callable(getattr(module, "act_fn", None)):
-        return False
-    gu = module._parameters.get("gate_up_proj")
-    dn = module._parameters.get("down_proj")
-    if gu is None or dn is None or gu.dim() != 3 or dn.dim() != 3:
-        return False
-    if gu.shape[0] != dn.shape[0] or gu.shape[1] != 2 * dn.shape[2] or gu.shape[2] != dn.shape[1]:
-        return False
+    gu = module._parameters["gate_up_proj"]
     if hidden_states.dim() >= 1 and hidden_states.shape[-1] != gu.shape[2]:
         return False
-    # Transformers 5.x wraps routed experts with `@use_experts_implementation` (default `grouped_mm`).
-    # Only allow the custom eager SwiGLU pipeline when the module's implementation is explicitly eager
-    # (or unset on standalone test stubs) so eager and grouped_mm kernels never mix (issue #1266).
-    experts_impl = getattr(getattr(module, "config", None), "_experts_implementation", None)
-    if experts_impl is not None and str(experts_impl) != "eager":
-        return False
-    orig_fwd = getattr(module, "_ablator_forward", None)
-    return getattr(orig_fwd, "__func__", None) is type(module).forward
+    return True
 
 
 def _record_execution_path(module: Any, path_name: str) -> None:
@@ -1841,6 +2365,19 @@ def _alloc_param_buffer(
     return buffer, offset, used_slot
 
 
+def _resolve_wave_width() -> int | None:
+    raw = os.environ.get(WAVE_WIDTH_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{WAVE_WIDTH_ENV}={raw!r}: expected positive integer") from exc
+    if val < 1:
+        raise ValueError(f"{WAVE_WIDTH_ENV}={raw!r}: expected positive integer")
+    return val
+
+
 def _copy_param_subset(
     buffer: torch.Tensor,
     source: torch.Tensor,
@@ -1849,20 +2386,59 @@ def _copy_param_subset(
     ids: list[int],
     hot_slot_map: dict[int, int] | None,
     *,
+    anchor_slot: _LayerAnchorSlot | None = None,
     use_bulk: bool = False,
 ) -> None:
     if use_bulk:
         buffer.copy_(source.data, non_blocking=True)
         return
-    if hot_slot_map is not None and hot_pool is not None:
-        cold_runs, hot_runs = _split_hot_cold_runs(ids, hot_slot_map)
-        for dst_start, lo, hi in cold_runs:
-            width = hi - lo
-            buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
-        res = hot_pool.resident[pname]
-        for dst_start, lo, hi in hot_runs:
-            width = hi - lo
-            buffer[dst_start:dst_start + width].copy_(res[lo:hi], non_blocking=True)
+    anchor_eid = (
+        anchor_slot.anchor_expert_id
+        if (anchor_slot is not None and anchor_slot.buffers and pname in anchor_slot.buffers)
+        else None
+    )
+    if (hot_slot_map is not None and hot_pool is not None) or anchor_eid is not None:
+        h_map = hot_slot_map or {}
+        anchor_dsts: list[int] = []
+        rem_cold: list[tuple[int, int]] = []
+        rem_hot: list[tuple[int, int]] = []
+        for dst, eid in enumerate(ids):
+            if eid in h_map and hot_pool is not None:
+                rem_hot.append((dst, h_map[eid]))
+            elif anchor_eid is not None and eid == anchor_eid:
+                anchor_dsts.append(dst)
+            else:
+                rem_cold.append((dst, eid))
+        # Merge contiguous cold H2D runs.
+        if rem_cold:
+            c_runs: list[tuple[int, int, int]] = []
+            for dst, eid in rem_cold:
+                if c_runs and c_runs[-1][0] + (c_runs[-1][2] - c_runs[-1][1]) == dst and c_runs[-1][2] == eid:
+                    d0, s0, _ = c_runs[-1]
+                    c_runs[-1] = (d0, s0, eid + 1)
+                else:
+                    c_runs.append((dst, eid, eid + 1))
+            for dst_start, lo, hi in c_runs:
+                width = hi - lo
+                buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
+        # Merge contiguous hot D2D runs.
+        if rem_hot and hot_pool is not None:
+            res = hot_pool.resident[pname]
+            h_runs: list[tuple[int, int, int]] = []
+            for dst, slot in rem_hot:
+                if h_runs and h_runs[-1][0] + (h_runs[-1][2] - h_runs[-1][1]) == dst and h_runs[-1][2] == slot:
+                    d0, s0, _ = h_runs[-1]
+                    h_runs[-1] = (d0, s0, slot + 1)
+                else:
+                    h_runs.append((dst, slot, slot + 1))
+            for dst_start, lo, hi in h_runs:
+                width = hi - lo
+                buffer[dst_start:dst_start + width].copy_(res[lo:hi], non_blocking=True)
+        # Fixed-address GPU anchor slot D2D copy (0 PCIe H2D bytes).
+        if anchor_dsts and anchor_slot is not None:
+            abuf = anchor_slot.buffers[pname]
+            for dst in anchor_dsts:
+                buffer[dst:dst + 1].copy_(abuf, non_blocking=True)
     else:
         dst = 0
         for lo, hi in _contiguous_runs(ids):
@@ -1893,6 +2469,15 @@ def _try_enqueue_next_layer_prefetch(
     if next_state["device"] != pool.device:
         return
     if getattr(next_mod, "_ablator_hot", None) is not None:
+        return
+    if getattr(next_mod, "_ablator_anchor", None) is not None:
+        return
+    if getattr(next_mod, "_ablator_wave_enabled", False):
+        return
+    if (os.environ.get(OVERLAP_MODE_ENV) or "").strip().lower() == "wave":
+        return
+    next_runner = getattr(next_mod, "_ablator_graph_runner", None)
+    if next_runner is not None and getattr(next_runner, "active", False):
         return
     next_count = int(next_mod._parameters[next_state["names"][0]].shape[0])
     if next_count <= 0 or total_assignments < 4 * next_count:
@@ -1935,6 +2520,1034 @@ def _try_enqueue_next_layer_prefetch(
     }
 
 
+def _swiglu_wave_prefill(
+    module: Any,
+    dev_hidden: torch.Tensor,
+    top_k_index: torch.Tensor,
+    dev_weights: torch.Tensor,
+    active_ids: list[int],
+    wave_width: int,
+    *,
+    count: int,
+    device: torch.device,
+    pool: _DeviceStagingPool | None,
+    hot_pool: _ModuleHotExperts | None,
+    hot_slot_map: dict[int, int] | None,
+    anchor_slot: _LayerAnchorSlot | None,
+    use_cuda_stream: bool,
+    compute_stream: Any,
+) -> torch.Tensor:
+    """ESPA/LUMI ``wave`` prefill (arXiv:2612.29160 App. A.4, App. C.5, Table 6, issue #1415).
+
+    Transfers ONLY experts actively routed in the current chunk (never unrouted experts), partitioned in strict
+    ascending expert-ID order into GPU-pool-width waves:
+      - Resident GPU anchor-slot and hot-pool experts are computed directly from their GPU buffers (0 PCIe H2D bytes).
+      - Cold active experts in each wave stream asynchronously on ``copy_stream`` into ping-pong staging slots with
+        initial-tile lead-load, next-wave lookahead, and CUDA event handoff (``ready_events`` / ``done_events``).
+      - Strict ascending expert-ID accumulation guarantees exact BF16/FP32 bit-for-bit equivalence with eager inference.
+    """
+    t0 = time.perf_counter()
+    gu_src = module._parameters["gate_up_proj"]
+    dn_src = module._parameters["down_proj"]
+    act_fn = module.act_fn
+    per_expert_bytes = int(
+        gu_src[0].numel() * gu_src.element_size() + dn_src[0].numel() * dn_src.element_size()
+    )
+    full_layer_bytes = int(count * per_expert_bytes)
+    h_map = hot_slot_map or {}
+    anchor_eid = anchor_slot.anchor_expert_id if (anchor_slot is not None and anchor_slot.buffers) else None
+
+    eff_wave_width = max(1, int(wave_width))
+    waves = [active_ids[i : i + eff_wave_width] for i in range(0, len(active_ids), eff_wave_width)]
+    final_hidden_states = torch.zeros_like(dev_hidden)
+    with torch.no_grad():
+        expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=count + 1).permute(2, 1, 0)
+
+    can_use_slot = pool is not None and pool.slot_bytes > 0
+    anchor_hits = 0
+    hot_hits = 0
+    cold_transfers = 0
+
+    def _classify_wave(wave_ids: list[int]) -> tuple[list[int], dict[int, int]]:
+        cold_ids: list[int] = []
+        cold_pos: dict[int, int] = {}
+        for eid in wave_ids:
+            if eid in h_map and hot_pool is not None:
+                continue
+            if anchor_eid is not None and eid == anchor_eid:
+                continue
+            cold_pos[eid] = len(cold_ids)
+            cold_ids.append(eid)
+        return cold_ids, cold_pos
+
+    def _enqueue_wave_cold(
+        cold_ids: list[int], slot_idx: int
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, bool]:
+        if not cold_ids:
+            return None, None, False
+        n_c = len(cold_ids)
+        gu_shape = (n_c, *gu_src.shape[1:])
+        dn_shape = (n_c, *dn_src.shape[1:])
+
+        def _do_copy() -> tuple[torch.Tensor, torch.Tensor, bool]:
+            offset = 0
+            gu_buf, offset, hit1 = _alloc_param_buffer(
+                pool, slot_idx, offset, gu_shape, gu_src.dtype, gu_src.element_size(), device,
+                can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+            dst = 0
+            for lo, hi in _contiguous_runs(cold_ids):
+                w = hi - lo
+                gu_buf[dst : dst + w].copy_(gu_src.data[lo:hi], non_blocking=True)
+                dst += w
+            dn_buf, offset, hit2 = _alloc_param_buffer(
+                pool, slot_idx, offset, dn_shape, dn_src.dtype, dn_src.element_size(), device,
+                can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+            dst = 0
+            for lo, hi in _contiguous_runs(cold_ids):
+                w = hi - lo
+                dn_buf[dst : dst + w].copy_(dn_src.data[lo:hi], non_blocking=True)
+                dst += w
+            return gu_buf, dn_buf, (hit1 or hit2)
+
+        if use_cuda_stream and pool is not None:
+            copy_stream = pool.copy_stream
+            with torch.cuda.stream(copy_stream):
+                if can_use_slot and pool.slot_in_use[slot_idx]:
+                    copy_stream.wait_event(pool.done_events[slot_idx])
+                gu_buf, dn_buf, used_slot = _do_copy()
+                if used_slot and pool.slots[slot_idx].is_cuda:
+                    pool.slots[slot_idx].record_stream(copy_stream)
+                else:
+                    if gu_buf.is_cuda:
+                        gu_buf.record_stream(copy_stream)
+                    if dn_buf.is_cuda:
+                        dn_buf.record_stream(copy_stream)
+                pool.ready_events[slot_idx].record(copy_stream)
+            return gu_buf, dn_buf, used_slot
+        return _do_copy()
+
+    # Initial-tile lead-load: enqueue Wave 0 cold experts immediately.
+    cur_cold_ids, cur_cold_pos = _classify_wave(waves[0])
+    cur_slot = pool.acquire_slot() if (pool is not None and cur_cold_ids) else 0
+    cur_gu, cur_dn, cur_used = _enqueue_wave_cold(cur_cold_ids, cur_slot)
+
+    for wi, wave_ids in enumerate(waves):
+        nxt_cold_ids: list[int] = []
+        nxt_cold_pos: dict[int, int] = {}
+        nxt_slot = 0
+        nxt_gu = nxt_dn = None
+        nxt_used = False
+        if wi + 1 < len(waves):
+            nxt_cold_ids, nxt_cold_pos = _classify_wave(waves[wi + 1])
+            if nxt_cold_ids:
+                nxt_slot = pool.acquire_slot() if pool is not None else 0
+                nxt_gu, nxt_dn, nxt_used = _enqueue_wave_cold(nxt_cold_ids, nxt_slot)
+
+        try:
+            waited_cold = False
+            for eid in wave_ids:
+                top_k_pos, token_idx = torch.where(expert_mask[eid])
+                if token_idx.numel() == 0:
+                    continue
+                if eid in h_map and hot_pool is not None:
+                    hslot = h_map[eid]
+                    w_gu = hot_pool.resident["gate_up_proj"][hslot]
+                    w_dn = hot_pool.resident["down_proj"][hslot]
+                    hot_hits += 1
+                elif anchor_eid is not None and eid == anchor_eid and anchor_slot is not None:
+                    w_gu = anchor_slot.buffers["gate_up_proj"][0]
+                    w_dn = anchor_slot.buffers["down_proj"][0]
+                    anchor_hits += 1
+                else:
+                    if not waited_cold and cur_cold_ids and use_cuda_stream and pool is not None:
+                        compute_stream.wait_event(pool.ready_events[cur_slot])
+                        if cur_used and pool.slots[cur_slot].is_cuda:
+                            pool.slots[cur_slot].record_stream(compute_stream)
+                        waited_cold = True
+                    local_c = cur_cold_pos[eid]
+                    w_gu = cur_gu[local_c]
+                    w_dn = cur_dn[local_c]
+                    cold_transfers += 1
+                current_state = dev_hidden[token_idx]
+                gate, up = torch.nn.functional.linear(current_state, w_gu).chunk(2, dim=-1)
+                act = act_fn(gate) * up
+                out_e = torch.nn.functional.linear(act, w_dn)
+                out_e = out_e * dev_weights[token_idx, top_k_pos, None]
+                final_hidden_states.index_add_(0, token_idx, out_e.to(final_hidden_states.dtype))
+            # If cold experts were enqueued on `cur_slot` (even if skipped above), ensure wait before done_event.
+            if not waited_cold and cur_cold_ids and use_cuda_stream and pool is not None:
+                compute_stream.wait_event(pool.ready_events[cur_slot])
+        finally:
+            if cur_used and use_cuda_stream and pool is not None:
+                pool.done_events[cur_slot].record(compute_stream)
+                pool.slot_in_use[cur_slot] = True
+
+        if wi + 1 < len(waves):
+            cur_cold_ids, cur_cold_pos = nxt_cold_ids, nxt_cold_pos
+            cur_slot, cur_gu, cur_dn, cur_used = nxt_slot, nxt_gu, nxt_dn, nxt_used
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if pool is not None:
+        ws = pool.wave_stats
+        ws["wave_prefill_forwards"] = int(ws["wave_prefill_forwards"]) + 1
+        ws["wave_prefill_waves_total"] = int(ws["wave_prefill_waves_total"]) + len(waves)
+        ws["wave_prefill_active_experts"] = int(ws["wave_prefill_active_experts"]) + len(active_ids)
+        ws["wave_prefill_skipped_experts"] = int(ws["wave_prefill_skipped_experts"]) + max(0, count - len(active_ids))
+        ws["wave_prefill_anchor_hits"] = int(ws["wave_prefill_anchor_hits"]) + anchor_hits
+        ws["wave_prefill_hot_hits"] = int(ws["wave_prefill_hot_hits"]) + hot_hits
+        ws["wave_prefill_cold_transfers"] = int(ws["wave_prefill_cold_transfers"]) + cold_transfers
+        ws["wave_prefill_bytes_transferred"] = int(ws["wave_prefill_bytes_transferred"]) + int(
+            cold_transfers * per_expert_bytes
+        )
+        ws["wave_prefill_full_layer_bytes"] = int(ws["wave_prefill_full_layer_bytes"]) + full_layer_bytes
+        ws["wave_prefill_ttft_ms_total"] = float(ws["wave_prefill_ttft_ms_total"]) + elapsed_ms
+    return final_hidden_states
+
+
+def enable_wave_prefill(
+    model: Any,
+    *,
+    wave_width: int | None = None,
+    eviction_policy: str | None = None,
+    speculative_prefetch: bool | None = None,
+) -> dict[str, Any]:
+    """Enable ESPA/LUMI ``wave`` prefill across all pinned MoE expert modules on ``model`` (issue #1415).
+
+    Enforces arXiv:2612.29160 Table 6 policy guards (rejects LFU and oversubscribed speculative prefetch).
+    """
+    if wave_width is not None and (isinstance(wave_width, bool) or int(wave_width) < 1):
+        raise ValueError(f"wave_width must be a positive int or None, got {wave_width!r} (issue #1415)")
+    pinned = _iter_pinned_modules(model)
+    policy = validate_offload_policy(
+        oversubscribed=is_oversubscribed_offload(model),
+        eviction_policy=eviction_policy,
+        speculative_prefetch=speculative_prefetch,
+    )
+    for _, mod in pinned:
+        mod._ablator_wave_enabled = True
+        mod._ablator_wave_width = (None if wave_width is None else int(wave_width))
+    return {
+        "enabled": True,
+        "modules": len(pinned),
+        "wave_width": (None if wave_width is None else int(wave_width)),
+        "policy": policy,
+    }
+
+
+def disable_wave_prefill(model: Any) -> dict[str, Any]:
+    """Disable ``wave`` prefill on all pinned MoE expert modules on ``model`` (issue #1415)."""
+    pinned = _iter_pinned_modules(model)
+    for _, mod in pinned:
+        mod._ablator_wave_enabled = False
+        mod._ablator_wave_width = None
+    return {"enabled": False, "modules": len(pinned)}
+
+
+def get_wave_prefill_stats(model: Any) -> dict[str, Any]:
+    """Return aggregate ESPA/LUMI ``wave`` prefill telemetry (bytes transferred vs full layer, transfer reduction
+    ratio, skipped unrouted experts, anchor/hot hits, and TTFT ms, issue #1415)."""
+    totals: dict[str, float | int] = {
+        "wave_prefill_forwards": 0,
+        "wave_prefill_waves_total": 0,
+        "wave_prefill_active_experts": 0,
+        "wave_prefill_skipped_experts": 0,
+        "wave_prefill_anchor_hits": 0,
+        "wave_prefill_hot_hits": 0,
+        "wave_prefill_cold_transfers": 0,
+        "wave_prefill_bytes_transferred": 0,
+        "wave_prefill_full_layer_bytes": 0,
+        "wave_prefill_ttft_ms_total": 0.0,
+    }
+    pools = getattr(model, "_ablator_staging_pools", None) or {}
+    for pool in pools.values():
+        ws = getattr(pool, "wave_stats", None) or {}
+        for k in totals:
+            if k.endswith("_ms_total"):
+                totals[k] = float(totals[k]) + float(ws.get(k, 0.0))
+            else:
+                totals[k] = int(totals[k]) + int(ws.get(k, 0))
+    transferred = int(totals["wave_prefill_bytes_transferred"])
+    full_bytes = int(totals["wave_prefill_full_layer_bytes"])
+    zero_h2d = bool(transferred == 0 and full_bytes > 0)
+    reduction_ratio: float | None = (
+        round(full_bytes / transferred, 4) if transferred > 0 else (None if zero_h2d else 1.0)
+    )
+    return {
+        **totals,
+        "wave_prefill_ttft_ms_total": round(float(totals["wave_prefill_ttft_ms_total"]), 4),
+        "transfer_reduction_ratio": reduction_ratio,
+        "zero_h2d_transfers": zero_h2d,
+        "timing_note": "host_wall_ms_unsynchronized_on_cuda",
+    }
+
+
+class TwoSplitLayerGraphRunner:
+    """ESPA/LUMI per-layer 2-split CUDA Graph runner with fixed-address static buffers (arXiv:2612.29160 App. C.6,
+    issue #1415).
+
+    Splits a pinned single-token decode (``batch_tokens=1``) SwiGLU MoE layer at the PCIe H2D transfer boundary into
+    two graphable segments:
+      - Segment A (``attn_routing_graph``): optional attention + routing callable writing ``static_routed_hidden``,
+        ``static_top_k_ids``, and ``static_top_k_weights``.
+      - Transfer boundary (outside graph): sorts per-token routed expert IDs ascending, loads only missing experts
+        (D2D from ``hot_pool`` if resident, else H2D from 4 KiB-aligned pinned host memory) into fixed-address GPU
+        transfer slots according to ``eviction_policy`` (``anchor_lru`` pins Slot 0 permanently and shares
+        ``_LayerAnchorSlot`` buffers when present), and updates ``static_slot_table``, ``static_sorted_slot_ids``,
+        ``static_sorted_weights`` (preserving router ``weights_dtype``), and ``static_sorted_valid`` in-place.
+      - Segment B (``expert_graph``): static-shape BF16/FP32 lossless SwiGLU computation reading fixed-address 2D GPU
+        slot views with ZERO weight copies, zero dynamic allocations, and zero host-device syncs, accumulating in
+        strict ascending expert-ID order with ``torch.where`` out-of-range guards for exact bitwise equivalence with
+        the module's own eager forward. Note: Segment B evaluates all ``num_gpu_slots`` fixed slots unconditionally
+        to keep weight reads zero-copy and graph-capturable, so ``num_gpu_slots`` defaults to the compact working set
+        ``min(num_experts, 1 + top_k)`` and should be kept small (compute scales linearly with ``num_gpu_slots``).
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        *,
+        batch_tokens: int = 1,
+        top_k: int = 2,
+        num_gpu_slots: int | None = None,
+        anchor_expert_id: int | None = None,
+        dtype: torch.dtype | None = None,
+        weights_dtype: torch.dtype | None = None,
+        eviction_policy: str | None = None,
+        attn_routing_fn: Any = None,
+    ) -> None:
+        if not hasattr(module, "_ablator_pinned"):
+            raise ValueError("TwoSplitLayerGraphRunner requires a pinned offloaded expert module (issue #1415)")
+        if isinstance(batch_tokens, bool) or int(batch_tokens) != 1:
+            raise ValueError(
+                f"TwoSplitLayerGraphRunner supports single-token decode (batch_tokens=1) for bitwise equivalence "
+                f"with eager batched GEMMs; got batch_tokens={batch_tokens!r}. Use wave prefill for multi-token "
+                "chunks (issue #1415)."
+            )
+        if isinstance(top_k, bool) or int(top_k) < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k!r}")
+
+        state = module._ablator_pinned
+        incompat = _swiglu_compatibility_reason(module, state)
+        if incompat is not None:
+            raise ValueError(f"TwoSplitLayerGraphRunner incompatible module: {incompat} (issue #1415)")
+        policy_rec = validate_offload_policy(
+            oversubscribed=_module_is_oversubscribed(module),
+            eviction_policy=eviction_policy,
+        )
+        gu_src = module._parameters["gate_up_proj"]
+        dn_src = module._parameters["down_proj"]
+
+        self._module_ref = weakref.ref(module)
+        self.device: torch.device = state["device"]
+        self.num_experts = int(gu_src.shape[0])
+        self.hidden_size = int(gu_src.shape[2])
+        self.batch_tokens = 1
+        self.top_k = int(top_k)
+        self.dtype = gu_src.dtype if dtype is None else dtype
+        self.weights_dtype = self.dtype if weights_dtype is None else weights_dtype
+        self.eviction_policy = str(policy_rec["eviction_policy"])
+        self._anchor_pinned = self.eviction_policy != "lru"
+        self.act_fn = module.act_fn
+        self.attn_routing_fn = attn_routing_fn
+
+        # Compact active slot count: 1 anchor slot + top_k dynamic slots by default (zero weight copy inside graph).
+        min_slots = min(self.num_experts, max(1, (1 if self._anchor_pinned else 0) + self.top_k))
+        eff_slots = min_slots if num_gpu_slots is None else max(min_slots, min(int(num_gpu_slots), self.num_experts))
+        self.num_gpu_slots = int(eff_slots)
+
+        existing_anchor: _LayerAnchorSlot | None = getattr(module, "_ablator_anchor", None)
+        if anchor_expert_id is not None:
+            self.anchor_expert_id = int(anchor_expert_id)
+        elif existing_anchor is not None and existing_anchor.buffers:
+            self.anchor_expert_id = int(existing_anchor.anchor_expert_id)
+        else:
+            freq = getattr(module, "_ablator_freq_counts", None)
+            if freq is not None and int(freq.sum().item()) > 0:
+                counts = [int(v) for v in freq.detach().to("cpu").tolist()]
+                self.anchor_expert_id = max(range(self.num_experts), key=lambda idx: (counts[idx], -idx))
+            else:
+                self.anchor_expert_id = 0
+        if not (0 <= self.anchor_expert_id < self.num_experts):
+            raise ValueError(f"anchor_expert_id {self.anchor_expert_id} out of range [0, {self.num_experts})")
+
+        # Pre-allocate fixed-address static device buffers.
+        self.static_input_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_routed_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_top_k_ids = torch.zeros((1, self.top_k), dtype=torch.long, device=self.device)
+        self.static_top_k_weights = torch.zeros((1, self.top_k), dtype=self.weights_dtype, device=self.device)
+        self.static_sorted_slot_ids = torch.zeros((1, self.top_k), dtype=torch.long, device=self.device)
+        self.static_sorted_weights = torch.zeros((1, self.top_k), dtype=self.weights_dtype, device=self.device)
+        self.static_sorted_valid = torch.zeros((1, self.top_k), dtype=torch.bool, device=self.device)
+        self.static_slot_table = torch.full((self.num_experts,), -1, dtype=torch.long, device=self.device)
+        self.static_slot_raw_outputs = torch.zeros((self.num_gpu_slots, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_zero_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_output = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+
+        # Share Slot 0 directly with `_LayerAnchorSlot` when present & matching to avoid duplicating anchor VRAM!
+        self._shares_anchor_slot = bool(
+            self._anchor_pinned
+            and existing_anchor is not None
+            and existing_anchor.buffers
+            and existing_anchor.anchor_expert_id == self.anchor_expert_id
+            and "gate_up_proj" in existing_anchor.buffers
+            and "down_proj" in existing_anchor.buffers
+        )
+        self.static_slot_gate_up: list[torch.Tensor] = []
+        self.static_slot_down: list[torch.Tensor] = []
+        for s_idx in range(self.num_gpu_slots):
+            if s_idx == 0 and self._shares_anchor_slot and existing_anchor is not None:
+                self.static_slot_gate_up.append(existing_anchor.buffers["gate_up_proj"][0])
+                self.static_slot_down.append(existing_anchor.buffers["down_proj"][0])
+            else:
+                self.static_slot_gate_up.append(
+                    torch.zeros(gu_src.shape[1:], dtype=gu_src.dtype, device=self.device)
+                )
+                self.static_slot_down.append(
+                    torch.zeros(dn_src.shape[1:], dtype=dn_src.dtype, device=self.device)
+                )
+
+        self.fixed_slot_ptrs = {
+            "gate_up_proj": [int(t.data_ptr()) for t in self.static_slot_gate_up],
+            "down_proj": [int(t.data_ptr()) for t in self.static_slot_down],
+            "slot_table": int(self.static_slot_table.data_ptr()),
+        }
+        self._slot_resident_eid: list[int] = [-1] * self.num_gpu_slots
+        self._lru_order: list[int] = (
+            list(range(1, self.num_gpu_slots)) if self._anchor_pinned else list(range(self.num_gpu_slots))
+        )
+        self.attn_routing_graph: Any = None
+        self.expert_graph: Any = None
+        self.captured: bool = False
+        self.uses_cuda_graph: bool = False
+        self.active: bool = False
+        self.dirty_sync_count: int = 0
+        self.transfer_cold_loads: int = 0
+        self.transfer_hot_d2d_loads: int = 0
+        self.transfer_anchor_hits: int = 0
+        self.transfer_slot_hits: int = 0
+        self.verification: dict[str, Any] | None = None
+
+        self._load_anchor_slot_in_place()
+
+    @property
+    def module(self) -> Any:
+        mod = self._module_ref()
+        if mod is None:
+            raise RuntimeError("TwoSplitLayerGraphRunner's target module has been garbage-collected")
+        return mod
+
+    @property
+    def total_bytes(self) -> int:
+        """Bytes owned exclusively by this runner (excludes Slot 0 when shared with ``_LayerAnchorSlot``)."""
+        owned: list[torch.Tensor] = [
+            t
+            for t in (
+                self.static_input_hidden,
+                self.static_routed_hidden,
+                self.static_top_k_ids,
+                self.static_top_k_weights,
+                self.static_sorted_slot_ids,
+                self.static_sorted_weights,
+                self.static_sorted_valid,
+                self.static_slot_table,
+                self.static_slot_raw_outputs,
+                self.static_zero_hidden,
+                self.static_output,
+            )
+            if t is not None
+        ]
+        start_idx = 1 if self._shares_anchor_slot else 0
+        owned.extend(self.static_slot_gate_up[start_idx:])
+        owned.extend(self.static_slot_down[start_idx:])
+        return sum(int(t.numel() * t.element_size()) for t in owned)
+
+    def _load_anchor_slot_in_place(self, *, skip_copy: bool = False) -> None:
+        mod = self.module
+        gu_src = mod._parameters["gate_up_proj"]
+        dn_src = mod._parameters["down_proj"]
+        with torch.no_grad():
+            self.static_slot_table.fill_(-1)
+            self._slot_resident_eid = [-1] * self.num_gpu_slots
+            if self._anchor_pinned and self.num_gpu_slots > 0:
+                eid = self.anchor_expert_id
+                if not skip_copy:
+                    self.static_slot_gate_up[0].copy_(gu_src.data[eid], non_blocking=False)
+                    self.static_slot_down[0].copy_(dn_src.data[eid], non_blocking=False)
+                self.static_slot_table[eid] = 0
+                self._slot_resident_eid[0] = eid
+                self._lru_order = list(range(1, self.num_gpu_slots))
+            else:
+                self._lru_order = list(range(self.num_gpu_slots))
+
+    def sync_after_weight_edit(self, *, anchor_already_synced: bool = False) -> None:
+        """Invalidate all dynamic cold slots and refresh fixed anchor Slot 0 in-place from authoritative pinned host
+        memory, preserving every static GPU pointer so captured CUDA Graphs stay valid without stale weights."""
+        mod = self.module
+        pool = getattr(mod, "_ablator_staging", None)
+        copy_stream = pool.copy_stream if (pool is not None and self.device.type == "cuda") else None
+        if copy_stream is not None:
+            torch.cuda.current_stream(self.device).wait_stream(copy_stream)
+        self._load_anchor_slot_in_place(skip_copy=bool(anchor_already_synced))
+        if copy_stream is not None:
+            copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        self.dirty_sync_count += 1
+
+    def _prepare_transfer_boundary(self) -> int:
+        """Outside-graph transfer boundary: sort per-token expert IDs ascending, stage only missing experts into
+        fixed GPU transfer slots (D2D from ``hot_pool`` if resident, else H2D from pinned host), and populate static
+        slot/weight/valid buffers in-place."""
+        mod = self.module
+        ids = self.static_top_k_ids
+        wts = self.static_top_k_weights
+        in_range = (ids >= 0) & (ids < self.num_experts)
+        safe_sort_keys = torch.where(in_range, ids, torch.full_like(ids, self.num_experts))
+        order = torch.argsort(safe_sort_keys, dim=-1, stable=True)
+        sorted_ids = ids.gather(-1, order)
+        sorted_wts = wts.gather(-1, order)
+        sorted_valid = (sorted_ids >= 0) & (sorted_ids < self.num_experts)
+        safe_sorted_wts = torch.where(sorted_valid, sorted_wts, torch.zeros_like(sorted_wts))
+
+        active_unique = torch.unique(sorted_ids[sorted_valid]).tolist()
+        gu_src = mod._parameters["gate_up_proj"]
+        dn_src = mod._parameters["down_proj"]
+        hot_pool: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
+        hot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else {}
+        pool = getattr(mod, "_ablator_staging", None)
+        use_cuda_stream = self.device.type == "cuda" and pool is not None and pool.copy_stream is not None
+
+        protected = set(int(e) for e in active_unique)
+        slot_copies: list[tuple[int, int, int | None]] = []  # (slot_idx, eid, hot_slot_or_none)
+        slot_start = 1 if self._anchor_pinned else 0
+
+        for eid in active_unique:
+            eid_i = int(eid)
+            if self._anchor_pinned and eid_i == self.anchor_expert_id:
+                self.transfer_anchor_hits += 1
+                continue
+            existing_slot = None
+            for s_idx in range(slot_start, self.num_gpu_slots):
+                if self._slot_resident_eid[s_idx] == eid_i:
+                    existing_slot = s_idx
+                    break
+            if existing_slot is not None:
+                self.transfer_slot_hits += 1
+                if existing_slot in self._lru_order:
+                    self._lru_order.remove(existing_slot)
+                    self._lru_order.append(existing_slot)
+                continue
+            # Pick eviction victim according to eviction_policy without evicting experts active in this step.
+            if self.eviction_policy == "static_hot" and hot_map:
+                victim_slot = next(
+                    (
+                        s
+                        for s in self._lru_order
+                        if self._slot_resident_eid[s] not in protected and self._slot_resident_eid[s] not in hot_map
+                    ),
+                    next(
+                        (s for s in self._lru_order if self._slot_resident_eid[s] not in protected),
+                        self._lru_order[0],
+                    ),
+                )
+            else:
+                victim_slot = next(
+                    (s for s in self._lru_order if self._slot_resident_eid[s] not in protected),
+                    self._lru_order[0],
+                )
+            prev_eid = self._slot_resident_eid[victim_slot]
+            if 0 <= prev_eid < self.num_experts:
+                self.static_slot_table[prev_eid] = -1
+            self._slot_resident_eid[victim_slot] = eid_i
+            self.static_slot_table[eid_i] = victim_slot
+            self._lru_order.remove(victim_slot)
+            self._lru_order.append(victim_slot)
+            slot_copies.append((victim_slot, eid_i, hot_map.get(eid_i)))
+
+        if slot_copies:
+            cold_n = sum(1 for _, _, hslot in slot_copies if hslot is None)
+            hot_n = len(slot_copies) - cold_n
+            self.transfer_cold_loads += cold_n
+            self.transfer_hot_d2d_loads += hot_n
+
+            def _do_slot_copies(non_blocking: bool) -> None:
+                for slot_idx, eid_i, hslot in slot_copies:
+                    if hslot is not None and hot_pool is not None:
+                        self.static_slot_gate_up[slot_idx].copy_(
+                            hot_pool.resident["gate_up_proj"][hslot], non_blocking=non_blocking
+                        )
+                        self.static_slot_down[slot_idx].copy_(
+                            hot_pool.resident["down_proj"][hslot], non_blocking=non_blocking
+                        )
+                    else:
+                        self.static_slot_gate_up[slot_idx].copy_(gu_src.data[eid_i], non_blocking=non_blocking)
+                        self.static_slot_down[slot_idx].copy_(dn_src.data[eid_i], non_blocking=non_blocking)
+
+            if use_cuda_stream:
+                copy_stream = pool.copy_stream
+                compute_stream = torch.cuda.current_stream(self.device)
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_stream(compute_stream)
+                    _do_slot_copies(non_blocking=True)
+                compute_stream.wait_stream(copy_stream)
+            else:
+                _do_slot_copies(non_blocking=False)
+
+        safe_lookup_ids = torch.where(sorted_valid, sorted_ids, torch.zeros_like(sorted_ids))
+        slot_ids = torch.where(
+            sorted_valid,
+            self.static_slot_table[safe_lookup_ids],
+            torch.zeros_like(sorted_ids),
+        )
+        self.static_sorted_slot_ids.copy_(slot_ids)
+        self.static_sorted_weights.copy_(safe_sorted_wts.to(self.weights_dtype))
+        self.static_sorted_valid.copy_(sorted_valid)
+        return len(slot_copies)
+
+    def _run_attn_routing_segment_impl(self) -> None:
+        if self.attn_routing_fn is None:
+            return
+        routed_h, top_k_ids, top_k_weights = self.attn_routing_fn(self.static_input_hidden)
+        self.static_routed_hidden.copy_(routed_h)
+        self.static_top_k_ids.copy_(top_k_ids)
+        self.static_top_k_weights.copy_(top_k_weights)
+
+    def _run_expert_segment_impl(self) -> None:
+        """Pure fixed-shape static-buffer SwiGLU expert segment (100% CUDA Graph capturable, zero host syncs,
+        ZERO GPU weight copies via fixed 2D slot views, and NaN-safe out-of-range guards)."""
+        h_t = self.static_routed_hidden
+        for s in range(self.num_gpu_slots):
+            w_gu = self.static_slot_gate_up[s]
+            w_dn = self.static_slot_down[s]
+            gate, up = torch.nn.functional.linear(h_t, w_gu).chunk(2, dim=-1)
+            raw_s = torch.nn.functional.linear(self.act_fn(gate) * up, w_dn)
+            self.static_slot_raw_outputs[s : s + 1].copy_(raw_s)
+        acc = torch.zeros_like(self.static_output)
+        for k in range(self.top_k):
+            raw_k = self.static_slot_raw_outputs.index_select(0, self.static_sorted_slot_ids[0, k : k + 1])
+            # Keep 2-D `(1, 1)` weight slice (NOT 0-D scalar `[0, k]`) so PyTorch CUDA type promotion matches eager
+            # `out_e * weights[tok, pos, None]` when `weights_dtype` is FP32 and expert weights are BF16 (issue #1415).
+            weighted_k = (raw_k * self.static_sorted_weights[:, k : k + 1]).to(self.dtype)
+            contrib_k = torch.where(self.static_sorted_valid[0, k], weighted_k, self.static_zero_hidden)
+            acc = acc + contrib_k
+        self.static_output.copy_(acc)
+
+    def capture(
+        self,
+        sample_hidden: torch.Tensor,
+        sample_top_k_ids: torch.Tensor | None = None,
+        sample_top_k_weights: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Capture Segment A (attention+routing, when provided) and Segment B (expert compute) as CUDA Graphs on CUDA
+        devices, or bind the identical static-buffer segments on CPU."""
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            self.static_input_hidden.copy_(sample_hidden.to(device=self.device, dtype=self.dtype))
+            if self.attn_routing_fn is not None:
+                self._run_attn_routing_segment_impl()
+            else:
+                self.static_routed_hidden.copy_(self.static_input_hidden)
+                if sample_top_k_ids is not None:
+                    self.static_top_k_ids.copy_(sample_top_k_ids.to(device=self.device, dtype=torch.long))
+                if sample_top_k_weights is not None:
+                    self.static_top_k_weights.copy_(
+                        sample_top_k_weights.to(device=self.device, dtype=self.weights_dtype)
+                    )
+            self._prepare_transfer_boundary()
+
+            has_cuda_graph_api = (
+                self.device.type == "cuda"
+                and hasattr(torch.cuda, "CUDAGraph")
+                and hasattr(torch.cuda, "graph")
+            )
+            if has_cuda_graph_api:
+                capture_stream = torch.cuda.Stream(device=self.device)
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
+                        if self.attn_routing_fn is not None:
+                            self._run_attn_routing_segment_impl()
+                        self._run_expert_segment_impl()
+                torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+
+                if self.attn_routing_fn is not None:
+                    g_a = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_a, stream=capture_stream):
+                        self._run_attn_routing_segment_impl()
+                    self.attn_routing_graph = g_a
+                g_b = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_b, stream=capture_stream):
+                    self._run_expert_segment_impl()
+                self.expert_graph = g_b
+                self.uses_cuda_graph = True
+            else:
+                self._run_expert_segment_impl()
+                self.attn_routing_graph = None
+                self.expert_graph = None
+                self.uses_cuda_graph = False
+
+        self.captured = True
+        self.active = True
+        capture_s = time.perf_counter() - t0
+        segments = 2 if self.attn_routing_fn is not None else 1
+        return {
+            "captured": True,
+            "uses_cuda_graph": bool(self.uses_cuda_graph),
+            "segments": segments,
+            "capture_time_s": round(capture_s, 6),
+            "num_gpu_slots": int(self.num_gpu_slots),
+            "anchor_expert_id": int(self.anchor_expert_id),
+            "eviction_policy": self.eviction_policy,
+            "shares_anchor_slot": bool(self._shares_anchor_slot),
+            "weights_dtype": str(self.weights_dtype),
+            "fixed_slot_ptrs": dict(self.fixed_slot_ptrs),
+        }
+
+    def forward_layer(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_ids: torch.Tensor | None = None,
+        top_k_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute Segment A -> Transfer Boundary -> Segment B and return a detached output copy."""
+        if not self.captured:
+            raise RuntimeError("TwoSplitLayerGraphRunner.capture() must be called before forward_layer()")
+        with torch.no_grad():
+            if self.attn_routing_fn is not None:
+                self.static_input_hidden.copy_(hidden_states.to(device=self.device, dtype=self.dtype))
+                if self.attn_routing_graph is not None:
+                    self.attn_routing_graph.replay()
+                else:
+                    self._run_attn_routing_segment_impl()
+            else:
+                if top_k_ids is None or top_k_weights is None:
+                    raise ValueError("top_k_ids and top_k_weights are required when attn_routing_fn is None")
+                self.static_routed_hidden.copy_(hidden_states.to(device=self.device, dtype=self.dtype))
+                self.static_top_k_ids.copy_(top_k_ids.to(device=self.device, dtype=torch.long))
+                self.static_top_k_weights.copy_(top_k_weights.to(device=self.device, dtype=self.weights_dtype))
+            self._prepare_transfer_boundary()
+            if self.expert_graph is not None:
+                self.expert_graph.replay()
+            else:
+                self._run_expert_segment_impl()
+            return self.static_output.clone()
+
+    def verify_and_benchmark(
+        self,
+        sample_hidden: torch.Tensor,
+        sample_top_k_ids: torch.Tensor | None = None,
+        sample_top_k_weights: torch.Tensor | None = None,
+        *,
+        benchmark_iters: int = 3,
+        require_bitwise_exact: bool = True,
+    ) -> dict[str, Any]:
+        """Auto-verify BF16/FP32 bitwise logit equivalence against the module's OWN eager forward (loading ONLY the
+        sample-routed experts onto GPU, never the full oversubscribed layer) and record non-movement timing telemetry
+        (issue #1415)."""
+        mod = self.module
+        cap_rec = self.capture(sample_hidden, sample_top_k_ids, sample_top_k_weights)
+        with torch.no_grad():
+            if self.attn_routing_fn is not None:
+                eager_h, eager_ids, eager_wts = self.attn_routing_fn(
+                    sample_hidden.to(device=self.device, dtype=self.dtype)
+                )
+            else:
+                eager_h = sample_hidden.to(device=self.device, dtype=self.dtype)
+                eager_ids = sample_top_k_ids.to(device=self.device, dtype=torch.long)
+                eager_wts = sample_top_k_weights.to(device=self.device)
+
+            # 1) Authoritative reference via the module's OWN forward (graph runner & freq tracking bypassed).
+            saved_runner = getattr(mod, "_ablator_graph_runner", None)
+            saved_freq = getattr(mod, "_ablator_freq_enabled", True)
+            try:
+                mod._ablator_graph_runner = None
+                mod._ablator_freq_enabled = False
+                eager_out = mod(eager_h, eager_ids, eager_wts)
+            finally:
+                mod._ablator_graph_runner = saved_runner
+                mod._ablator_freq_enabled = saved_freq
+
+            graph_out = self.forward_layer(sample_hidden, sample_top_k_ids, sample_top_k_weights)
+            bitwise_equal = bool(torch.equal(graph_out, eager_out))
+            max_abs_diff = float((graph_out.float() - eager_out.float()).abs().max().item()) if eager_out.numel() else 0.0
+
+            # 2) Eager non-movement timing using ONLY the compact subset of sample-routed experts (O(top_k) VRAM!).
+            state = mod._ablator_pinned
+            valid_ids = eager_ids[(eager_ids >= 0) & (eager_ids < self.num_experts)]
+            selected_t = torch.unique(valid_ids)
+            n_sel = int(selected_t.numel())
+            selected_list = selected_t.tolist()
+            compact_params: dict[str, torch.Tensor] = {}
+            for pname in state["names"]:
+                src_p = mod._parameters[pname]
+                if n_sel > 0:
+                    buf = torch.empty((n_sel, *src_p.shape[1:]), dtype=src_p.dtype, device=self.device)
+                    for dst_i, eid in enumerate(selected_list):
+                        buf[dst_i].copy_(src_p.data[eid], non_blocking=False)
+                else:
+                    buf = torch.empty((0, *src_p.shape[1:]), dtype=src_p.dtype, device=self.device)
+                compact_params[pname] = buf
+            if n_sel > 0:
+                remap = torch.empty(self.num_experts, dtype=eager_ids.dtype, device=self.device)
+                remap[selected_t] = torch.arange(n_sel, dtype=eager_ids.dtype, device=self.device)
+                in_r = (eager_ids >= 0) & (eager_ids < self.num_experts)
+                compact_ids = torch.where(
+                    in_r,
+                    remap[eager_ids.clamp(0, self.num_experts - 1)],
+                    torch.where(eager_ids == self.num_experts, torch.full_like(eager_ids, n_sel), eager_ids),
+                )
+            else:
+                compact_ids = eager_ids
+
+            iters = max(1, int(benchmark_iters))
+            held_p: dict[str, Any] = {}
+            had_ne = hasattr(mod, "num_experts")
+            saved_ne = getattr(mod, "num_experts", None)
+            try:
+                for pname, cbuf in compact_params.items():
+                    held_p[pname] = mod._parameters[pname]
+                    mod._parameters[pname] = torch.nn.Parameter(cbuf, requires_grad=False)
+                if had_ne and n_sel > 0:
+                    mod.num_experts = n_sel
+                t_e0 = time.perf_counter()
+                for _ in range(iters):
+                    if self.attn_routing_fn is not None:
+                        h_i, _, w_i = self.attn_routing_fn(
+                            sample_hidden.to(device=self.device, dtype=self.dtype)
+                        )
+                        mod._ablator_forward(h_i, compact_ids, w_i)
+                    else:
+                        mod._ablator_forward(eager_h, compact_ids, eager_wts)
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.synchronize(self.device)
+                eager_ms = ((time.perf_counter() - t_e0) * 1000.0) / iters
+            finally:
+                if had_ne:
+                    mod.num_experts = saved_ne
+                for pname, orig_p in held_p.items():
+                    mod._parameters[pname] = orig_p
+                compact_params.clear()
+
+            # 3) Measure graph non-movement time (replay segments only, excluding H2D transfer boundary).
+            t_g0 = time.perf_counter()
+            for _ in range(iters):
+                if self.attn_routing_fn is not None:
+                    if self.attn_routing_graph is not None:
+                        self.attn_routing_graph.replay()
+                    else:
+                        self._run_attn_routing_segment_impl()
+                if self.expert_graph is not None:
+                    self.expert_graph.replay()
+                else:
+                    self._run_expert_segment_impl()
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device)
+            graph_ms = ((time.perf_counter() - t_g0) * 1000.0) / iters
+
+        fallback_reason: str | None = None
+        if require_bitwise_exact and not bitwise_equal:
+            self.active = False
+            fallback_reason = f"bf16_logit_mismatch(max_abs_diff={max_abs_diff:.3e})"
+
+        rec = {
+            **cap_rec,
+            "active": bool(self.active),
+            "dtype": str(self.dtype),
+            "bitwise_equal": bitwise_equal,
+            "max_abs_diff": max_abs_diff,
+            "eager_non_movement_ms": round(eager_ms, 6),
+            "graph_non_movement_ms": round(graph_ms, 6),
+            "non_movement_speedup": (round(eager_ms / graph_ms, 4) if graph_ms > 0 else 1.0),
+            "fallback_reason": fallback_reason,
+        }
+        self.verification = rec
+        return rec
+
+    def release(self) -> int:
+        released = self.total_bytes
+        self.attn_routing_graph = None
+        self.expert_graph = None
+        self.static_slot_gate_up.clear()
+        self.static_slot_down.clear()
+        self.static_input_hidden = None
+        self.static_routed_hidden = None
+        self.static_top_k_ids = None
+        self.static_top_k_weights = None
+        self.static_sorted_slot_ids = None
+        self.static_sorted_weights = None
+        self.static_sorted_valid = None
+        self.static_slot_table = None
+        self.static_slot_raw_outputs = None
+        self.static_zero_hidden = None
+        self.static_output = None
+        self.captured = False
+        self.active = False
+        return released
+
+
+def enable_two_split_cuda_graph(
+    model: Any,
+    *,
+    batch_tokens: int = 1,
+    top_k: int | None = None,
+    num_gpu_slots: int | None = None,
+    anchor_expert_ids: dict[Any, int] | None = None,
+    weights_dtype: torch.dtype | None = None,
+    eviction_policy: str | None = None,
+    require_bitwise_exact: bool = True,
+    benchmark_iters: int = 3,
+    attn_routing_fns: dict[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Opt-in / auto-verified per-layer 2-split CUDA Graph capture across all compatible pinned SwiGLU MoE layers
+    on ``model`` (ESPA/LUMI App. C.6, issue #1415).
+
+    Skips incompatible or OOM layers cleanly with an explicit ``skipped_layers`` record, auto-verifies BF16/FP32
+    bitwise logit equivalence against each layer's own eager forward (never loading full oversubscribed layers to
+    GPU), and records non-movement latency & bit-equality provenance on ``model._ablator_two_split_graph_record``.
+    """
+    if isinstance(batch_tokens, bool) or int(batch_tokens) != 1:
+        raise ValueError(
+            f"enable_two_split_cuda_graph supports single-token decode (batch_tokens=1); got {batch_tokens!r}. "
+            "Use enable_wave_prefill for multi-token prefill (issue #1415)."
+        )
+    policy_rec = validate_offload_policy(
+        oversubscribed=is_oversubscribed_offload(model),
+        eviction_policy=eviction_policy,
+    )
+    pinned = _iter_pinned_modules(model)
+    cfg = getattr(model, "config", None)
+    cfg = getattr(cfg, "text_config", None) or cfg
+    eff_top_k = int(top_k) if top_k is not None else int(getattr(cfg, "num_experts_per_tok", 2) or 2)
+
+    per_layer: dict[str, dict[str, Any]] = {}
+    skipped_layers: dict[str, str] = {}
+    captured_layers = 0
+    captured_segments = 0
+    total_eager_ms = 0.0
+    total_graph_ms = 0.0
+    total_capture_s = 0.0
+    max_abs_diff = 0.0
+    all_bitwise = True
+
+    for name, mod in pinned:
+        state = mod._ablator_pinned
+        incompat = _swiglu_compatibility_reason(mod, state)
+        if incompat is not None:
+            skipped_layers[name] = incompat
+            continue
+        gu = mod._parameters["gate_up_proj"]
+        num_exp = int(gu.shape[0])
+        hidden_sz = int(gu.shape[2])
+        layer_top_k = min(eff_top_k, num_exp)
+        eff_w_dtype = gu.dtype if weights_dtype is None else weights_dtype
+        anchor_id = None
+        if anchor_expert_ids is not None and (mod in anchor_expert_ids or name in anchor_expert_ids):
+            anchor_id = int(anchor_expert_ids.get(mod, anchor_expert_ids.get(name)))
+        ar_fn = (attn_routing_fns.get(mod, attn_routing_fns.get(name)) if attn_routing_fns else None)
+        runner: TwoSplitLayerGraphRunner | None = None
+        try:
+            runner = TwoSplitLayerGraphRunner(
+                mod,
+                batch_tokens=1,
+                top_k=layer_top_k,
+                num_gpu_slots=num_gpu_slots,
+                anchor_expert_id=anchor_id,
+                dtype=gu.dtype,
+                weights_dtype=eff_w_dtype,
+                eviction_policy=policy_rec["eviction_policy"],
+                attn_routing_fn=ar_fn,
+            )
+            gen = torch.Generator().manual_seed(1415)
+            sample_h = torch.randn((1, hidden_sz), generator=gen, dtype=torch.float32).to(
+                device=state["device"], dtype=gu.dtype
+            )
+            sample_ids = (torch.arange(layer_top_k, dtype=torch.long).reshape(1, layer_top_k) % num_exp).to(
+                state["device"]
+            )
+            # Non-uniform routing weights so weight-dtype precision mismatches are exposed during verification!
+            raw_w = torch.linspace(0.37, 0.83, steps=layer_top_k, dtype=torch.float32)
+            sample_wts = (raw_w / raw_w.sum()).reshape(1, layer_top_k).to(device=state["device"], dtype=eff_w_dtype)
+            vrec = runner.verify_and_benchmark(
+                sample_h,
+                sample_ids,
+                sample_wts,
+                benchmark_iters=benchmark_iters,
+                require_bitwise_exact=require_bitwise_exact,
+            )
+        except (torch.OutOfMemoryError, RuntimeError, ValueError) as exc:
+            if runner is not None:
+                runner.release()
+            mod._ablator_graph_runner = None
+            skipped_layers[name] = f"capture_error({type(exc).__name__}: {exc})"
+            continue
+
+        per_layer[name] = vrec
+        all_bitwise = all_bitwise and bool(vrec["bitwise_equal"])
+        max_abs_diff = max(max_abs_diff, float(vrec["max_abs_diff"]))
+        total_eager_ms += float(vrec["eager_non_movement_ms"])
+        total_graph_ms += float(vrec["graph_non_movement_ms"])
+        total_capture_s += float(vrec["capture_time_s"])
+        if runner.active:
+            mod._ablator_graph_runner = runner
+            captured_layers += 1
+            captured_segments += int(vrec["segments"])
+        else:
+            runner.release()
+            mod._ablator_graph_runner = None
+            skipped_layers[name] = str(vrec.get("fallback_reason") or "verification_failed")
+
+    record = {
+        "rule": "espa_lumi_two_split_cuda_graph_v1",
+        "reference": "arXiv:2612.29160",
+        "enabled": captured_layers > 0,
+        "batch_tokens": 1,
+        "top_k": int(eff_top_k),
+        "weights_dtype": str(weights_dtype) if weights_dtype is not None else "model_dtype",
+        "eviction_policy": policy_rec["eviction_policy"],
+        "captured_layers": int(captured_layers),
+        "captured_segments": int(captured_segments),
+        "all_bitwise_equal": bool(all_bitwise),
+        "max_abs_diff": max_abs_diff,
+        "eager_non_movement_ms": round(total_eager_ms, 6),
+        "graph_non_movement_ms": round(total_graph_ms, 6),
+        "non_movement_speedup": (round(total_eager_ms / total_graph_ms, 4) if total_graph_ms > 0 else 1.0),
+        "capture_time_s": round(total_capture_s, 6),
+        "wave_prefill_stats": get_wave_prefill_stats(model),
+        "per_layer": per_layer,
+        "skipped_layers": skipped_layers,
+    }
+    model._ablator_two_split_graph_record = record
+    return record
+
+
+def disable_two_split_cuda_graph(model: Any, *, clear_record: bool = True) -> dict[str, int]:
+    """Detach and release all per-layer 2-split CUDA Graph runners on ``model`` (issue #1415)."""
+    released = 0
+    released_bytes = 0
+    for _, mod in _iter_pinned_modules(model):
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None:
+            if hasattr(runner, "release"):
+                val = runner.release()
+                if isinstance(val, int):
+                    released_bytes += val
+            mod._ablator_graph_runner = None
+            released += 1
+    if clear_record and hasattr(model, "_ablator_two_split_graph_record"):
+        delattr(model, "_ablator_two_split_graph_record")
+    return {"released_layers": released, "released_bytes": int(released_bytes)}
+
+
+def get_two_split_cuda_graph_record(model: Any) -> dict[str, Any] | None:
+    """Return the recorded 2-split CUDA Graph verification & non-movement/TTFT telemetry on ``model`` (issue #1415)."""
+    rec = getattr(model, "_ablator_two_split_graph_record", None)
+    if rec is None:
+        return None
+    out = dict(rec)
+    out["wave_prefill_stats"] = get_wave_prefill_stats(model)
+    return out
+
+
 def _swiglu_chunked_ping_pong(
     module: Any,
     dev_hidden: torch.Tensor,
@@ -1948,6 +3561,7 @@ def _swiglu_chunked_ping_pong(
     pool: _DeviceStagingPool | None,
     hot_pool: _ModuleHotExperts | None,
     hot_slot_map: dict[int, int] | None,
+    anchor_slot: _LayerAnchorSlot | None = None,
     use_cuda_stream: bool,
     compute_stream: Any,
 ) -> torch.Tensor:
@@ -1975,12 +3589,16 @@ def _swiglu_chunked_ping_pong(
                 pool, slot_idx, offset, gu_shape, gu_src.dtype, gu_src.element_size(), device,
                 can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
             )
-            _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", chunk_ids, hot_slot_map)
+            _copy_param_subset(
+                gu_buf, gu_src, hot_pool, "gate_up_proj", chunk_ids, hot_slot_map, anchor_slot=anchor_slot,
+            )
             dn_buf, offset, hit2 = _alloc_param_buffer(
                 pool, slot_idx, offset, dn_shape, dn_src.dtype, dn_src.element_size(), device,
                 can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
             )
-            _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", chunk_ids, hot_slot_map)
+            _copy_param_subset(
+                dn_buf, dn_src, hot_pool, "down_proj", chunk_ids, hot_slot_map, anchor_slot=anchor_slot,
+            )
             return gu_buf, dn_buf, (hit1 or hit2)
 
         if use_cuda_stream and pool is not None:
@@ -1991,6 +3609,11 @@ def _swiglu_chunked_ping_pong(
                 gu_buf, dn_buf, used_slot = _do_copy()
                 if used_slot and pool.slots[slot_idx].is_cuda:
                     pool.slots[slot_idx].record_stream(copy_stream)
+                else:
+                    if gu_buf.is_cuda:
+                        gu_buf.record_stream(copy_stream)
+                    if dn_buf.is_cuda:
+                        dn_buf.record_stream(copy_stream)
                 pool.ready_events[slot_idx].record(copy_stream)
             return gu_buf, dn_buf, used_slot
         return _do_copy()
@@ -2045,6 +3668,7 @@ def _swiglu_two_stage_forward(
     pool: _DeviceStagingPool | None,
     hot_pool: _ModuleHotExperts | None,
     hot_slot_map: dict[int, int] | None,
+    anchor_slot: _LayerAnchorSlot | None = None,
     picked_ids: list[int] | None,
     use_bulk: bool,
     target_shapes: dict[str, tuple[int, ...]],
@@ -2077,14 +3701,20 @@ def _swiglu_two_stage_forward(
                     pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
                     device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
                 )
-                _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map, use_bulk=use_bulk)
+                _copy_param_subset(
+                    gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map,
+                    anchor_slot=anchor_slot, use_bulk=use_bulk,
+                )
                 if stage1_event is not None:
                     stage1_event.record(copy_stream)
                 dn_buf, offset, hit2 = _alloc_param_buffer(
                     pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
                     device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
                 )
-                _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map, use_bulk=use_bulk)
+                _copy_param_subset(
+                    dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map,
+                    anchor_slot=anchor_slot, use_bulk=use_bulk,
+                )
                 used_slot = hit1 or hit2
                 if used_slot and pool.slots[slot_idx].is_cuda:
                     pool.slots[slot_idx].record_stream(copy_stream)
@@ -2127,12 +3757,18 @@ def _swiglu_two_stage_forward(
                 pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
                 device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
             )
-            _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map, use_bulk=use_bulk)
+            _copy_param_subset(
+                gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map,
+                anchor_slot=anchor_slot, use_bulk=use_bulk,
+            )
             dn_buf, offset, _ = _alloc_param_buffer(
                 pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
                 device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
             )
-            _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map, use_bulk=use_bulk)
+            _copy_param_subset(
+                dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map,
+                anchor_slot=anchor_slot, use_bulk=use_bulk,
+            )
 
             final_hidden_states = torch.zeros_like(dev_hidden)
             with torch.no_grad():
@@ -2175,6 +3811,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     device = state["device"]
     pool: _DeviceStagingPool | None = getattr(self, "_ablator_staging", None)
     hot_pool: _ModuleHotExperts | None = getattr(self, "_ablator_hot", None)
+    anchor_slot: _LayerAnchorSlot | None = getattr(self, "_ablator_anchor", None)
+    graph_runner: TwoSplitLayerGraphRunner | None = getattr(self, "_ablator_graph_runner", None)
     top_k_index = top_k_index.to(device)
     if top_k_index.is_floating_point():
         raise TypeError(f"{type(self).__name__} was handed floating-point values where the router's expert indices "
@@ -2203,6 +3841,34 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     from .generation import is_deterministic_audit
 
     audit_active = is_deterministic_audit()
+
+    # Enforce ESPA/LUMI Table 6 guards even if forbidden env vars were set after pin_offloaded_experts().
+    if os.environ.get(EVICTION_POLICY_ENV) or os.environ.get(SPECULATIVE_PREFETCH_ENV):
+        validate_offload_policy(oversubscribed=_module_is_oversubscribed(self))
+
+    # Per-layer 2-split CUDA Graph fast dispatch for matching static decode shape (ESPA/LUMI, issue #1415).
+    # Disabled under --deterministic-audit so decode & prefill never diverge across execution paths (#1266).
+    if (
+        graph_runner is not None
+        and graph_runner.active
+        and not audit_active
+        and graph_runner.attn_routing_fn is None
+        and not needs_autograd_lifetime
+        and len(args) == 1
+        and not kwargs
+        and torch.is_tensor(args[0])
+        and args[0].dtype == graph_runner.weights_dtype
+        and hidden_states.dim() == 2
+        and top_k_index.dim() == 2
+        and hidden_states.dtype == graph_runner.dtype
+        and int(hidden_states.shape[0]) == graph_runner.batch_tokens
+        and int(hidden_states.shape[1]) == graph_runner.hidden_size
+        and int(top_k_index.shape[0]) == graph_runner.batch_tokens
+        and int(top_k_index.shape[1]) == graph_runner.top_k
+    ):
+        dev_weights = args[0].to(device)
+        _record_execution_path(self, "two_split_cuda_graph")
+        return graph_runner.forward_layer(hidden_states, top_k_index, dev_weights)
 
     # Check inter-layer prefetched staging slot (issue #1193). Disabled under --deterministic-audit so hot-pool
     # / prefetch state never switches execution kernels across runs or batches (issue #1266).
@@ -2238,6 +3904,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                     self._parameters[pname] = source
 
     hot_slot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else None
+    has_anchor = anchor_slot is not None and bool(anchor_slot.buffers)
+    anchor_eid = anchor_slot.anchor_expert_id if has_anchor else None
     full_aligned_bytes = getattr(self, "_ablator_full_aligned_bytes", None)
     if full_aligned_bytes is None:
         full_aligned_bytes = sum(
@@ -2245,6 +3913,11 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         )
     swiglu_capable = _supports_swiglu_pipeline(self, state, hidden_states, args, kwargs, needs_autograd_lifetime)
     overlap_mode = "off" if audit_active else (_resolve_overlap_mode() if swiglu_capable else "off")
+    wave_requested = (
+        swiglu_capable
+        and not audit_active
+        and (overlap_mode == "wave" or bool(getattr(self, "_ablator_wave_enabled", False)))
+    )
     chunk_override = _resolve_chunk_experts() if (swiglu_capable and not audit_active) else None
     per_expert_raw_bytes = sum(
         self._parameters[p][0].numel() * self._parameters[p].element_size() for p in state["names"]
@@ -2253,11 +3926,12 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         _align_up(self._parameters[p][0].numel() * self._parameters[p].element_size()) for p in state["names"]
     )
 
-    # Skip `torch.unique` + `.numel()` CPU-GPU sync when hot pool is inactive and batch*top_k >= 4*num_experts
-    # makes all-expert utilization near-certain (issue #1193).
+    # Skip `torch.unique` + `.numel()` CPU-GPU sync when hot pool & anchor slot are inactive, wave prefill is not
+    # requested (wave prefill MUST transfer only active experts), and batch*top_k >= 4*num_experts (issue #1193).
     fits_full_slot = pool is None or pool.slot_bytes == 0 or full_aligned_bytes <= pool.slot_bytes
     can_chunk_without_unique = (
         swiglu_capable
+        and not wave_requested
         and overlap_mode in ("auto", "chunked")
         and not audit_active
         and pool is not None
@@ -2267,6 +3941,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     )
     skip_unique_sync = (
         hot_slot_map is None
+        and not has_anchor
+        and not wave_requested
         and count > 0
         and total_assignments >= 4 * count
         and not needs_autograd_lifetime
@@ -2286,25 +3962,107 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         picked_t = torch.unique(top_k_index)
         picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
         n_picked = int(picked_t.numel())
-        if hot_slot_map is not None and n_picked > 0:
+        if (hot_slot_map is not None or has_anchor) and n_picked > 0:
             picked_ids = picked_t.tolist()
-            cold_dst_runs, hot_dst_runs = _split_hot_cold_runs(picked_ids, hot_slot_map)
-            n_cold = sum(hi - lo for _, lo, hi in cold_dst_runs)
+            if hot_slot_map is not None:
+                cold_dst_runs, hot_dst_runs = _split_hot_cold_runs(picked_ids, hot_slot_map)
+                n_cold = sum(
+                    1
+                    for _, lo, hi in cold_dst_runs
+                    for eid in range(lo, hi)
+                    if (anchor_eid is None or eid != anchor_eid)
+                )
+            else:
+                cold_dst_runs = []
+                hot_dst_runs = []
+                n_cold = sum(1 for eid in picked_ids if (anchor_eid is None or eid != anchor_eid))
         else:
             picked_ids = None
             cold_dst_runs = []
             hot_dst_runs = []
             n_cold = n_picked
 
-    # All-hot fast path: every picked expert is already resident on `device` and autograd does not need a private
-    # weight snapshot -> bind resident tensors directly with zero copies and zero staging overhead.
+    # ESPA/LUMI wave prefill path: transfer ONLY active experts in GPU-pool-width waves with CUDA event sync
+    # (arXiv:2612.29160 App. A.4, App. C.5, issue #1415).
+    if wave_requested and n_picked > 0:
+        active_ids = picked_ids if picked_ids is not None else picked_t.tolist()
+        slot_cap = pool.slot_bytes if pool is not None else 0
+        explicit_ww = getattr(self, "_ablator_wave_width", None) or _resolve_wave_width()
+        if explicit_ww is not None:
+            wave_w = int(explicit_ww)
+        elif slot_cap >= single_expert_aligned and per_expert_raw_bytes > 0:
+            wave_w = min(n_picked, max(1, slot_cap // per_expert_raw_bytes))
+            while wave_w > 1 and sum(
+                _align_up(wave_w * self._parameters[p][0].numel() * self._parameters[p].element_size())
+                for p in state["names"]
+            ) > slot_cap:
+                wave_w -= 1
+        else:
+            wave_w = max(1, min(n_picked, 4))
+        dev_hidden = hidden_states.to(device)
+        dev_weights = args[0].to(device) if torch.is_tensor(args[0]) else args[0]
+        _record_execution_path(self, "swiglu_wave_prefill")
+        return _swiglu_wave_prefill(
+            self,
+            dev_hidden,
+            top_k_index,
+            dev_weights,
+            active_ids,
+            wave_w,
+            count=count,
+            device=device,
+            pool=pool,
+            hot_pool=hot_pool,
+            hot_slot_map=hot_slot_map,
+            anchor_slot=anchor_slot,
+            use_cuda_stream=use_cuda_stream,
+            compute_stream=compute_stream,
+        )
+
+    # All-anchor direct fast path: single routed expert matches fixed-address layer anchor slot -> zero copies!
+    all_anchor_direct = (
+        not audit_active
+        and has_anchor
+        and n_picked == 1
+        and picked_ids == [anchor_eid]
+        and (hot_pool is None or anchor_eid not in (hot_slot_map or {}))
+        and not needs_autograd_lifetime
+    )
+    if all_anchor_direct and anchor_slot is not None:
+        held_a = {}
+        had_ne_a = hasattr(self, "num_experts")
+        saved_ne_a = getattr(self, "num_experts", None)
+        try:
+            for pname in state["names"]:
+                held_a[pname] = self._parameters[pname]
+                self._parameters[pname] = torch.nn.Parameter(anchor_slot.buffers[pname], requires_grad=False)
+            dev_hidden = hidden_states.to(device)
+            dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+            in_range = (top_k_index >= 0) & (top_k_index < count)
+            forward_index = torch.where(
+                in_range,
+                torch.zeros_like(top_k_index),
+                torch.where(top_k_index == count, torch.ones_like(top_k_index), top_k_index),
+            )
+            if had_ne_a:
+                self.num_experts = 1
+            _record_execution_path(self, "all_anchor_direct")
+            return self._ablator_forward(dev_hidden, forward_index, *dev_args, **kwargs)
+        finally:
+            if had_ne_a:
+                self.num_experts = saved_ne_a
+            for pname, source in held_a.items():
+                self._parameters[pname] = source
+
+    # All-hot fast path: every picked expert is already resident on `device` in hot_pool (without relying on anchor
+    # slot alone) -> bind resident tensors directly with zero copies and zero staging overhead.
     # Disabled under --deterministic-audit so hot-pool population never switches execution paths (issue #1266).
     all_hot_direct = (
         not audit_active
         and hot_pool is not None
         and hot_pool.n_hot > 0
         and n_picked > 0
-        and n_cold == 0
+        and (hot_slot_map is not None and all(eid in hot_slot_map for eid in (picked_ids or ())))
         and not needs_autograd_lifetime
     )
 
@@ -2388,7 +4146,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             return _swiglu_chunked_ping_pong(
                 self, dev_hidden, top_k_index, dev_weights, active_ids, chunk_size,
                 count=count, device=device, pool=pool, hot_pool=hot_pool, hot_slot_map=hot_slot_map,
-                use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+                anchor_slot=anchor_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
             )
 
         if overlap_mode == "two_stage" or (overlap_mode == "auto" and use_cuda_stream):
@@ -2396,7 +4154,9 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                 fits_bulk = full_aligned_bytes <= pool.slot_bytes
             else:
                 fits_bulk = n_cold >= count
-            use_bulk_2s = hot_slot_map is None and count > 0 and n_cold * 16 >= count * 15 and fits_bulk
+            use_bulk_2s = (
+                hot_slot_map is None and not has_anchor and count > 0 and n_cold * 16 >= count * 15 and fits_bulk
+            )
             use_compact_2s = not use_bulk_2s
             ids_2s = (
                 (picked_ids if picked_ids is not None else picked_t.tolist())
@@ -2431,22 +4191,23 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             return _swiglu_two_stage_forward(
                 self, dev_hidden, fwd_idx, dev_weights,
                 eff_num_experts=eff_n, device=device, pool=pool, hot_pool=hot_pool,
-                hot_slot_map=hot_slot_map, picked_ids=ids_2s, use_bulk=use_bulk_2s,
+                hot_slot_map=hot_slot_map, anchor_slot=anchor_slot, picked_ids=ids_2s, use_bulk=use_bulk_2s,
                 target_shapes=t_shapes, can_use_slot=can_slot_2s,
                 use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
                 total_assignments=total_assignments,
             )
 
     # Strict bulk-copy condition (issue #1190): only copy the full expert tensor in one contiguous DMA when
-    # no hot pool is active, >= 93.75% of experts (15/16) are cold & routed, and the full module fits inside
-    # the staging slot (or 100% are routed when staging is disabled). Avoids transferring unselected experts
-    # (+33% wasted PCIe at the old 75% threshold) and avoids overflowing staging into `torch.empty`.
+    # no hot pool or anchor slot is active, >= 93.75% of experts (15/16) are cold & routed, and the full module
+    # fits inside the staging slot (or 100% are routed when staging is disabled). Avoids transferring unselected
+    # experts (+33% wasted PCIe at the old 75% threshold) and avoids overflowing staging into `torch.empty`.
     if pool is not None and pool.slot_bytes > 0:
         fits_bulk_staging = full_aligned_bytes <= pool.slot_bytes
     else:
         fits_bulk_staging = n_cold >= count
     use_bulk = (
         hot_slot_map is None
+        and not has_anchor
         and count > 0
         and n_cold * 16 >= count * 15
         and fits_bulk_staging
@@ -2486,16 +4247,16 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             if use_bulk:
                 buffer.copy_(source.data, non_blocking=True)
             elif use_compact:
-                if hot_slot_map is not None and hot_pool is not None:
-                    # Cold experts: H2D from CPU pinned/pageable source.
-                    for dst_start, lo, hi in cold_dst_runs:
-                        width = hi - lo
-                        buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
-                    # Hot experts: D2D from GPU-resident pool (no PCIe H2D copy).
-                    res = hot_pool.resident[pname]
-                    for dst_start, lo, hi in hot_dst_runs:
-                        width = hi - lo
-                        buffer[dst_start:dst_start + width].copy_(res[lo:hi], non_blocking=True)
+                if (hot_slot_map is not None and hot_pool is not None) or has_anchor:
+                    _copy_param_subset(
+                        buffer,
+                        source,
+                        hot_pool,
+                        pname,
+                        picked_ids if picked_ids is not None else picked_t.tolist(),
+                        hot_slot_map,
+                        anchor_slot=anchor_slot,
+                    )
                 else:
                     dst = 0
                     for lo, hi in runs:

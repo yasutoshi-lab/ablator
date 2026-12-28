@@ -1200,7 +1200,8 @@ def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma:
 
 
 def _sync_model_hot_experts(model, undo=None, *, module: str | None = None) -> None:
-    """Keep GPU-resident hot-expert pools synchronized with in-place CPU weight edits and undo restores (issue #1112)."""
+    """Keep pinned host maps, fixed-address GPU anchor slots, GPU-resident hot-expert pools, and 2-split CUDA Graph
+    slot caches synchronized with in-place CPU weight edits and undo restores (issue #1112, #1415)."""
     from ..expert_offload import sync_hot_experts
 
     sync_hot_experts(model, module=module)
