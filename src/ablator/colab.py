@@ -2642,22 +2642,40 @@ def run_colab_pipeline(
             launch_lock_file=REMOTE_LAUNCH_LOCK_FILE,
             launch_cancel_dir=REMOTE_LAUNCH_CANCEL_DIR,
         )
-        try:
-            stop_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_py, timeout=35)
-            stop_out = stop_proc.stdout or ""
-            if stop_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_out:
-                record[f"{record_prefix}_stop_verified"] = True
+        stop_detail = ""
+        for attempt in range(2):
+            try:
+                stop_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_py, force=(attempt > 0), timeout=35)
+                stop_out = stop_proc.stdout or ""
+                if stop_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_out:
+                    record[f"{record_prefix}_stop_verified"] = True
+                    record.pop(f"{record_prefix}_stop_error", None)
+                    if driver_nonce == active_token_driver_nonce:
+                        token_driver_stop_verified = True
+                    return True
+                stop_detail = (stop_proc.stderr or stop_out or f"rc={stop_proc.returncode}").strip()
+                is_transient_ssh = (
+                    stop_proc.returncode == 255
+                    or any(tok in stop_detail.lower() for tok in ("401", "429", "timed out", "timeout", "connection"))
+                ) and "__ABLATOR_REAP_SURVIVORS__" not in stop_detail
+            except Exception as stop_exc:  # noqa: BLE001
+                stop_detail = str(stop_exc)
+                is_transient_ssh = True
+            if "no longer active on the server" in stop_detail:
+                session_lost_on_server = True
                 if driver_nonce == active_token_driver_nonce:
                     token_driver_stop_verified = True
                 return True
-            stop_detail = (stop_proc.stderr or stop_out or f"rc={stop_proc.returncode}").strip()
-        except Exception as stop_exc:  # noqa: BLE001
-            stop_detail = str(stop_exc)
-        if "no longer active on the server" in stop_detail:
-            session_lost_on_server = True
-            if driver_nonce == active_token_driver_nonce:
-                token_driver_stop_verified = True
-            return True
+            if attempt == 0 and is_transient_ssh:
+                try:
+                    runner.sessions()
+                except Exception as refresh_exc:  # noqa: BLE001
+                    print(
+                        f"[ablator-colab] Note: session refresh before stop verification retry failed: {refresh_exc}",
+                        file=sys.stderr,
+                    )
+                continue
+            break
         driver_stop_unverified = True
         if record_prefix == "phase_b":
             phase_b_stop_unverified = True
@@ -3032,14 +3050,11 @@ def run_colab_pipeline(
                         )
                         # If [7] publish itself exited 0, the upload already succeeded on Hub even if the
                         # completion budget check noticed the cap was reached — do NOT waste CU re-pulling weights.
-                        # Note: do NOT mark token_driver_stop_verified=True on exit code alone, so if the VM is
-                        # retained (--keep-session) or stop_session fails, teardown still verifies no token-bearing
-                        # descendant survived!
+                        # Always verify Phase B descendants have exited before pulling artifacts so no surviving
+                        # writer races pull_run_dir (and no token-bearing child survives on a retained/unstopped VM).
                         publish_succeeded = job_rc == 0
+                        _stop_phase_b_verified()
                         if not publish_succeeded:
-                            # Verify Phase B publish driver has fully exited (TERM -> KILL) before any local
-                            # recovery pull (critical after budget cutoff where monitor only sent SIGTERM).
-                            _stop_phase_b_verified()
                             _scrub_phase_b_env()
                 except Exception as phase_b_exc:  # noqa: BLE001
                     record["phase_b_error"] = str(phase_b_exc)
@@ -3124,13 +3139,19 @@ def run_colab_pipeline(
 
         if session_lost_on_server:
             record["session_lost_on_server"] = True
-            return 124 if (budget_exceeded and job_rc == 0) else job_rc
+            record["pull_skipped_session_lost"] = True
+            print(
+                f"[ablator-colab] WARNING: session {sess!r} is no longer active on the server before artifact "
+                "pull could complete; local run artifacts were NOT retrieved.",
+                file=sys.stderr,
+            )
+            return 124 if budget_exceeded else (job_rc if job_rc != 0 else 1)
 
         if driver_stop_unverified:
             record["recovery_skipped_unverified_stop"] = True
             if phase_b_stop_unverified:
                 record["recovery_skipped_unverified_phase_b_stop"] = True
-            if not budget_exceeded:
+            if not budget_exceeded and not publish_succeeded and not discard_artifacts:
                 preserve_for_pull_recovery = True
                 record["session_preserved_for_pull_recovery"] = True
                 print(
@@ -3139,12 +3160,20 @@ def run_colab_pipeline(
                     f"(verify/stop remote process, pull artifacts, then run: colab stop -s {sess}).",
                     file=sys.stderr,
                 )
-            else:
-                record["unpublished_weights_lost_on_budget_stop"] = True
+            elif budget_exceeded:
+                if not publish_succeeded and not discard_artifacts:
+                    record["unpublished_weights_lost_on_budget_stop"] = True
                 print(
                     f"[ablator-colab] CRITICAL: --cu-budget was exceeded and {unverified_stop_label} stop could "
                     f"not be verified; skipping concurrent artifact pull and stopping session {sess!r} to honor "
                     "--cu-budget.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[ablator-colab] WARNING: could not confirm {unverified_stop_label} stopped on {sess!r}; "
+                    f"skipping concurrent artifact pull and stopping session {sess!r} "
+                    "(no unpublished weights require VM retention).",
                     file=sys.stderr,
                 )
             return 124 if (budget_exceeded and job_rc == 0) else (job_rc if job_rc != 0 else 1)

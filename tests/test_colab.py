@@ -2398,13 +2398,15 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     assert "colab binary disappeared" in rec_os["session_stop_error"]
     assert rec_os["env_scrub_verified"] is True
 
-    # 12. Successful publish (job_rc == 0) on a RETAINED (--keep-session) VM or failed stop_session MUST STILL
-    #     run the descendant reaper for token-bearing stages and warn if a descendant could not be reaped!
-    #     And for single-phase runs, the reaper runs BEFORE pull_run_dir (skipping concurrent pull on survivor)!
-    for tag, keep_flag, stop_ok, single_phase, expected_rc in (
-        ("pub-ok-keep-survivor", True, True, False, 0),
-        ("pub-ok-stopfail-survivor", False, False, False, 0),
-        ("sp-ok-keep-survivor", True, True, True, 1),
+    # 12. Successful publish (job_rc == 0) runs descendant reaper BEFORE pull_run_dir for BOTH Phase B and single-phase:
+    #     - On a retained (--keep-session) VM or failed stop_session, a survivor skips concurrent pull, returns 1,
+    #       and records token_possibly_resident + CRITICAL SECURITY WARNING!
+    #     - When publish already succeeded and --keep-session is NOT set, a survivor does NOT preserve the billing VM:
+    #       it skips concurrent pull and STOPS the VM (killing any survivor and token)!
+    for tag, keep_flag, stop_ok, single_phase in (
+        ("pub-ok-keep-survivor", True, True, False),
+        ("pub-ok-stopfail-survivor", False, False, False),
+        ("sp-ok-keep-survivor", True, True, True),
     ):
         class _SurvivorAfterSuccessRunner(_FakeRunner):
             def __init__(self, *, _stop_ok: bool = stop_ok, _single: bool = single_phase, **kw):
@@ -2420,7 +2422,7 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
             def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
                 if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
                     self.reap_calls += 1
-                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail post-publish/single-phase reap!
+                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail Phase B / single-phase reap!
                     if self._single or self.reap_calls >= 2:
                         return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="bg token child")
                 return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
@@ -2436,13 +2438,28 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
             poll_seconds=0.0,
             repo_root=tmp_path,
             runner=r_surv,
-        ) == expected_rc
+        ) == 1
         rec_sv = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
         assert rec_sv["token_possibly_resident"] is True
-        if single_phase:
-            assert not any(c[0] == "pull_run_dir" for c in r_surv.calls), "Must not pull concurrently with survivor"
-            assert rec_sv["recovery_skipped_unverified_stop"] is True
+        assert not any(c[0] == "pull_run_dir" for c in r_surv.calls), "Must not pull concurrently with survivor"
+        assert rec_sv["recovery_skipped_unverified_stop"] is True
         assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # When publish already succeeded and --keep-session is False, unverified stop stops the VM instead of preserving it!
+    r_pub_stopok = _SurvivorAfterSuccessRunner(session_info=good_sess, hw=good_hw, _stop_ok=True, _single=False)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pub-ok-stopok-survivor",
+        session_name="sess-r12",
+        keep_session=False,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pub_stopok,
+    ) == 1
+    assert ("stop_session", "sess-r12") in r_pub_stopok.calls
+    rec_pso = json.loads((tmp_path / "runs/test/pub-ok-stopok-survivor/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pso.get("session_preserved_for_pull_recovery") is not True
+    assert rec_pso["session_stopped"] is True
 
     # 13. Real flock + per-nonce cancel linearization: when the reaper runs BEFORE an in-flight launcher acquires
     #     the launch lock, the launcher MUST see the cancel marker and abort WITHOUT spawning the driver!
@@ -2600,3 +2617,50 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     sp_reap_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "reap_stop")
     sp_pull_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "pull_run_dir")
     assert sp_reap_idx < sp_pull_idx, "Single-phase success MUST reap descendants BEFORE pull_run_dir"
+
+    # 17. Transient SSH failure (rc=255) during _stop_driver_verified retries ONCE with force=True after sessions() refresh,
+    #     AND session lost on server BEFORE pull_run_dir (even after rc=0) MUST return non-zero (1), NOT 0!
+    class _TransientStopRetryRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_attempts: list[bool] = []
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_attempts.append(force)
+                if len(self.reap_attempts) == 1:
+                    return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="401 unauthorized")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_tretry = _TransientStopRetryRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-transient-retry",
+        session_name="sess-r12",
+        no_publish=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_tretry,
+    ) == 0
+    assert r_tretry.reap_attempts == [False, True], "Transient SSH error in stop verification must retry once with force=True"
+
+    class _SessionLostBeforePullRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                raise RuntimeError("session is no longer active on the server")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_lost = _SessionLostBeforePullRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/lost-before-pull",
+        session_name="sess-r12",
+        no_publish=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_lost,
+    ) == 1
+    assert not any(c[0] == "pull_run_dir" for c in r_lost.calls)
+    rec_lost = json.loads((tmp_path / "runs/test/lost-before-pull/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_lost["session_lost_on_server"] is True
+    assert rec_lost["pull_skipped_session_lost"] is True
