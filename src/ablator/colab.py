@@ -21,7 +21,9 @@ Design policy:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -30,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -61,6 +64,26 @@ DEFAULT_REQUEST_TIMEOUT = 60.0
 DEFAULT_COLAB_CMD_TIMEOUT = 45.0
 DEFAULT_COLAB_STOP_TIMEOUT = 60.0
 DEFAULT_SSH_CONNECT_TIMEOUT = 30
+DEFAULT_TRANSFER_BUDGET_POLL_SECONDS = 30.0
+DEFAULT_BUDGET_RECOVERY_PULL_TIMEOUT_SECONDS = 300.0
+DEFAULT_LIGHTWEIGHT_RECOVERY_PULL_TIMEOUT_SECONDS = 60.0
+
+
+class ColabBudgetExceededError(RuntimeError):
+    """Raised when a remote transfer is aborted because ``--cu-budget`` was exceeded."""
+
+
+def _call_runner_transfer(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke a runner transfer method, forwarding optional budget/timeout kwargs only if accepted."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not accepts_varkw:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **kwargs)
 
 # Fallback paths excluded when syncing local repo -> remote Colab VM outside a git checkout.
 # Inside a git checkout, ``sync_up`` uses ``git ls-files`` so tracked files like ``vendor/manifest.yaml``
@@ -1307,10 +1330,207 @@ class ColabCliRunner:
                 time.sleep(3.0)
         raise RuntimeError(f"Remote hardware probe failed on session {session_name!r}: {last_err}")
 
-    def sync_up(self, local_repo: Path, session_name: str, remote_repo_dir: str = REMOTE_REPO_DIR) -> None:
-        prep = self.ssh_run(session_name, f"mkdir -p {shlex.quote(remote_repo_dir)}", timeout=60)
+    def _run_transfer_cmd(
+        self,
+        cmd: Sequence[str],
+        *,
+        input_bytes: bytes | None = None,
+        text: bool = True,
+        timeout: float | None = None,
+        budget_check: Callable[[], bool] | None = None,
+        poll_interval: float = 5.0,
+        budget_bounded: bool = False,
+        label: str = "rsync transfer",
+    ) -> subprocess.CompletedProcess:
+        if budget_check is not None and budget_check():
+            raise ColabBudgetExceededError(f"{label} aborted: --cu-budget exceeded before transfer started")
+        if timeout is not None and timeout <= 0:
+            if budget_bounded:
+                raise ColabBudgetExceededError(f"{label} aborted: transfer budget window exhausted")
+            raise RuntimeError(f"{label} timed out before transfer started")
+
+        if self._run is not subprocess.run or (budget_check is None and timeout is None):
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": text,
+                "check": False,
+                "env": self._colab_env(),
+            }
+            if input_bytes is not None:
+                run_kwargs["input"] = input_bytes
+            if timeout is not None:
+                run_kwargs["timeout"] = float(timeout)
+            try:
+                return self._run(cmd, **run_kwargs)
+            except subprocess.TimeoutExpired as exc:
+                if budget_bounded:
+                    raise ColabBudgetExceededError(
+                        f"{label} aborted: transfer timed out after {float(timeout or 0.0):.1f}s under --cu-budget"
+                    ) from exc
+                raise RuntimeError(f"{label} timed out after {float(timeout or 0.0):.1f}s") from exc
+
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE if input_bytes is not None else None,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": self._colab_env(),
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+        out_buf: list[bytes] = []
+        err_buf: list[bytes] = []
+
+        def _drain(stream: Any, bucket: list[bytes]) -> None:
+            if stream is None:
+                return
+            try:
+                data = stream.read()
+                if data:
+                    bucket.append(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        def _feed_stdin(stream: Any, payload: bytes) -> None:
+            if stream is None:
+                return
+            try:
+                stream.write(payload)
+                stream.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+        t_in: threading.Thread | None = None
+        if input_bytes is not None:
+            t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, input_bytes), daemon=True)
+            t_in.start()
+
+        def _terminate_proc_group() -> None:
+            if proc.poll() is not None:
+                return
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        step_base = max(0.05, float(poll_interval))
+        try:
+            while True:
+                if budget_check is not None and budget_check():
+                    _terminate_proc_group()
+                    raise ColabBudgetExceededError(f"{label} aborted: --cu-budget exceeded during transfer")
+                wait_s = step_base
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        _terminate_proc_group()
+                        if budget_bounded:
+                            raise ColabBudgetExceededError(
+                                f"{label} aborted: transfer timeout ({float(timeout):.1f}s) reached under --cu-budget"
+                            )
+                        raise RuntimeError(f"{label} timed out after {float(timeout):.1f}s")
+                    wait_s = min(wait_s, rem)
+                try:
+                    rc = proc.wait(timeout=wait_s)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            _terminate_proc_group()
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            if t_in is not None:
+                t_in.join(timeout=1.0)
+            raise
+
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+        if t_in is not None:
+            t_in.join(timeout=2.0)
+        raw_out = b"".join(out_buf)
+        raw_err = b"".join(err_buf)
+        if text:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=rc,
+                stdout=raw_out.decode("utf-8", errors="replace"),
+                stderr=raw_err.decode("utf-8", errors="replace"),
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout=raw_out, stderr=raw_err)
+
+    def sync_up(
+        self,
+        local_repo: Path,
+        session_name: str,
+        remote_repo_dir: str = REMOTE_REPO_DIR,
+        *,
+        timeout: float | None = None,
+        budget_check: Callable[[], bool] | None = None,
+        poll_interval: float = 5.0,
+    ) -> None:
+        sync_started = time.monotonic()
+        budget_bounded = budget_check is not None
+        if budget_check is not None and budget_check():
+            raise ColabBudgetExceededError("rsync upload aborted: --cu-budget exceeded before upload")
+        if timeout is not None and timeout <= 0:
+            if budget_bounded:
+                raise ColabBudgetExceededError("rsync upload aborted: transfer budget window exhausted")
+            raise RuntimeError("rsync upload timed out before upload started")
+        mkdir_timeout = 60.0 if timeout is None else min(60.0, float(timeout))
+        try:
+            prep = self.ssh_run(session_name, f"mkdir -p {shlex.quote(remote_repo_dir)}", timeout=mkdir_timeout)
+        except subprocess.TimeoutExpired as exc:
+            if budget_bounded and (
+                (budget_check is not None and budget_check())
+                or (timeout is not None and (time.monotonic() - sync_started) >= float(timeout))
+            ):
+                raise ColabBudgetExceededError(
+                    "rsync upload aborted: --cu-budget exceeded while preparing remote repo directory"
+                ) from exc
+            raise RuntimeError(f"Timed out preparing {remote_repo_dir} after {mkdir_timeout:.1f}s") from exc
         if prep.returncode != 0:
             raise RuntimeError(f"Failed to prepare {remote_repo_dir}: {(prep.stderr or prep.stdout).strip()}")
+
+        rem_timeout = None if timeout is None else max(0.0, float(timeout) - (time.monotonic() - sync_started))
         sync_files = list_sync_files(local_repo)
         if sync_files is not None:
             if not sync_files:
@@ -1330,8 +1550,15 @@ class ColabCliRunner:
                 identity=str(self.identity) if self.identity else None,
             )
             payload = b"\0".join(f.encode("utf-8", errors="surrogateescape") for f in sync_files) + b"\0"
-            proc = self._run(
-                cmd, input=payload, capture_output=True, text=False, check=False, env=self._colab_env()
+            proc = self._run_transfer_cmd(
+                cmd,
+                input_bytes=payload,
+                text=False,
+                timeout=rem_timeout,
+                budget_check=budget_check,
+                poll_interval=poll_interval,
+                budget_bounded=budget_bounded,
+                label="rsync upload",
             )
             if proc.returncode != 0:
                 err_b = proc.stderr or proc.stdout or b""
@@ -1350,7 +1577,16 @@ class ColabCliRunner:
             public_api=self.public_api,
             identity=str(self.identity) if self.identity else None,
         )
-        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        proc = self._run_transfer_cmd(
+            cmd,
+            input_bytes=None,
+            text=True,
+            timeout=rem_timeout,
+            budget_check=budget_check,
+            poll_interval=poll_interval,
+            budget_bounded=budget_bounded,
+            label="rsync upload",
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"rsync upload failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
 
@@ -1361,6 +1597,9 @@ class ColabCliRunner:
         session_name: str,
         *,
         pull_artifacts: bool = False,
+        timeout: float | None = None,
+        budget_check: Callable[[], bool] | None = None,
+        poll_interval: float = 5.0,
     ) -> None:
         local_run_dir.mkdir(parents=True, exist_ok=True)
         cmd = build_rsync_pull_cmd(
@@ -1374,7 +1613,16 @@ class ColabCliRunner:
             public_api=self.public_api,
             identity=str(self.identity) if self.identity else None,
         )
-        proc = self._run(cmd, capture_output=True, text=True, check=False, env=self._colab_env())
+        proc = self._run_transfer_cmd(
+            cmd,
+            input_bytes=None,
+            text=True,
+            timeout=timeout,
+            budget_check=budget_check,
+            poll_interval=poll_interval,
+            budget_bounded=budget_check is not None,
+            label="rsync download",
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"rsync download failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
 
@@ -2069,6 +2317,12 @@ def monitor_remote_job(
 
     Returns ``(exit_code, budget_exceeded)``.
     """
+    if cu_budget is not None and (not math.isfinite(cu_budget) or cu_budget <= 0):
+        raise ValueError(f"cu_budget must be a finite positive number, got {cu_budget!r}")
+    if not math.isfinite(poll_seconds) or poll_seconds < 0:
+        raise ValueError(f"poll_seconds must be a finite non-negative number, got {poll_seconds!r}")
+    if not math.isfinite(usage_poll_seconds) or usage_poll_seconds < 0:
+        raise ValueError(f"usage_poll_seconds must be a finite non-negative number, got {usage_poll_seconds!r}")
     local_log_path.parent.mkdir(parents=True, exist_ok=True)
     offset = 0
     post_rc_drain_cap: int | None = None
@@ -2380,8 +2634,12 @@ def run_colab_pipeline(
 ) -> int:
     """Provision a strict Colab GPU runtime, run the remote pipeline end-to-end, and clean up."""
     profile = resolve_gpu_profile(gpu)
-    if cu_budget is not None and cu_budget <= 0:
-        raise ValueError("--cu-budget must be positive")
+    if cu_budget is not None and (not math.isfinite(cu_budget) or cu_budget <= 0):
+        raise ValueError(f"--cu-budget must be a finite positive number, got {cu_budget!r}")
+    if not math.isfinite(request_timeout) or request_timeout <= 0:
+        raise ValueError(f"--request-timeout must be a finite positive number, got {request_timeout!r}")
+    if not math.isfinite(poll_seconds) or poll_seconds < 0:
+        raise ValueError(f"--poll-seconds must be a finite non-negative number, got {poll_seconds!r}")
     if pull_artifacts and discard_artifacts:
         raise ValueError("cannot combine --pull-artifacts with --discard-artifacts")
 
@@ -2611,11 +2869,14 @@ def run_colab_pipeline(
     driver_stop_unverified = False
     phase_b_stop_unverified = False
     unverified_stop_label = "remote driver"
+    active_driver_launched = False
+    active_driver_stop_verified = False
+    active_driver_nonce: str | None = None
+    active_driver_label = "remote driver"
+    active_driver_prefix = "driver"
     token_driver_launched = False
     token_driver_stop_verified = False
     active_token_driver_nonce: str | None = None
-    active_token_driver_label = "remote driver"
-    active_token_driver_prefix = "driver"
     env_scrub_verified: bool | None = None
     usage_during: ColabUsage | None = None
     job_rc = 1
@@ -2630,8 +2891,10 @@ def run_colab_pipeline(
         record_prefix: str = "driver",
     ) -> bool:
         nonlocal session_lost_on_server, driver_stop_unverified, phase_b_stop_unverified
-        nonlocal unverified_stop_label, token_driver_stop_verified
+        nonlocal unverified_stop_label, active_driver_stop_verified, token_driver_stop_verified
         if session_lost_on_server:
+            if driver_nonce == active_driver_nonce:
+                active_driver_stop_verified = True
             if driver_nonce == active_token_driver_nonce:
                 token_driver_stop_verified = True
             return True
@@ -2650,6 +2913,8 @@ def run_colab_pipeline(
                 if stop_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_out:
                     record[f"{record_prefix}_stop_verified"] = True
                     record.pop(f"{record_prefix}_stop_error", None)
+                    if driver_nonce == active_driver_nonce:
+                        active_driver_stop_verified = True
                     if driver_nonce == active_token_driver_nonce:
                         token_driver_stop_verified = True
                     return True
@@ -2663,6 +2928,8 @@ def run_colab_pipeline(
                 is_transient_ssh = True
             if "no longer active on the server" in stop_detail:
                 session_lost_on_server = True
+                if driver_nonce == active_driver_nonce:
+                    active_driver_stop_verified = True
                 if driver_nonce == active_token_driver_nonce:
                     token_driver_stop_verified = True
                 return True
@@ -2840,8 +3107,204 @@ def run_colab_pipeline(
             f"rate={usage_during.rate_cu_per_hour} CU/hr"
         )
 
+        latest_known_rate: float | None = (
+            usage_during.rate_cu_per_hour
+            if usage_during.rate_cu_per_hour is not None and usage_during.rate_cu_per_hour > 0
+            else None
+        )
+        latest_known_balance: float | None = usage_during.balance_cu
+        transfer_unmeasurable_checks = 0
+
+        def _check_pipeline_cu_budget(*, stage: str) -> bool:
+            """Unthrottled CU budget check used at transfer boundaries (upload/download)."""
+            nonlocal latest_known_rate, latest_known_balance, transfer_unmeasurable_checks
+            if cu_budget is None:
+                return False
+            now = time.monotonic()
+            spent: float | None = None
+            cur_balance: float | None = None
+            cur_rate = latest_known_rate
+            try:
+                cur = runner.usage()
+                cur_balance = cur.balance_cu
+                if cur.balance_cu is not None:
+                    latest_known_balance = cur.balance_cu
+                if cur.rate_cu_per_hour is not None and cur.rate_cu_per_hour > 0:
+                    cur_rate = cur.rate_cu_per_hour
+                    latest_known_rate = cur_rate
+                if cur.balance_cu is not None and usage_before.balance_cu is not None:
+                    spent = max(0.0, usage_before.balance_cu - cur.balance_cu)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[ablator-colab] warning: CU budget check during {stage} failed: {exc}", file=sys.stderr)
+            if spent is None and cur_rate is not None and cur_rate > 0:
+                spent = max(0.0, ((now - job_started_mono) / 3600.0) * cur_rate)
+            if spent is None:
+                transfer_unmeasurable_checks += 1
+                print(
+                    f"[ablator-colab] WARNING: cannot measure CU spend during {stage} for --cu-budget "
+                    f"(#{transfer_unmeasurable_checks}/3; balance={cur_balance}, rate={cur_rate})",
+                    file=sys.stderr,
+                )
+                return transfer_unmeasurable_checks >= 3
+            transfer_unmeasurable_checks = 0
+            if spent >= cu_budget:
+                print(
+                    f"[ablator-colab] CU budget reached during {stage} ({spent:.2f} >= {cu_budget:.2f}).",
+                    file=sys.stderr,
+                )
+                return True
+            return False
+
+        def _make_transfer_budget_guard(
+            *,
+            stage: str,
+            recovery_mode: bool = False,
+            pull_artifacts_mode: bool = False,
+        ) -> tuple[Callable[[], bool] | None, float | None, float]:
+            """Build ``(budget_check, timeout_seconds, poll_interval)`` for ``sync_up``/``pull_run_dir``."""
+            nonlocal latest_known_rate, latest_known_balance
+            if cu_budget is None:
+                return None, None, 5.0
+
+            if recovery_mode:
+                base_cap = (
+                    DEFAULT_BUDGET_RECOVERY_PULL_TIMEOUT_SECONDS
+                    if pull_artifacts_mode
+                    else DEFAULT_LIGHTWEIGHT_RECOVERY_PULL_TIMEOUT_SECONDS
+                )
+                min_cap = 10.0 if pull_artifacts_mode else 5.0
+                rec_timeout = float(base_cap)
+                if latest_known_rate is not None and latest_known_rate > 0:
+                    total_budget_wall = (float(cu_budget) / float(latest_known_rate)) * 3600.0
+                    rec_timeout = min(float(base_cap), max(min_cap, 0.05 * total_budget_wall))
+                rec_extra_cap = min(1.0, max(0.05, 0.05 * float(cu_budget)))
+                rec_start_balance: float | None = None
+                try:
+                    rec_u = runner.usage()
+                    if rec_u.balance_cu is not None:
+                        rec_start_balance = rec_u.balance_cu
+                        latest_known_balance = rec_u.balance_cu
+                    if rec_u.rate_cu_per_hour is not None and rec_u.rate_cu_per_hour > 0:
+                        latest_known_rate = rec_u.rate_cu_per_hour
+                except Exception:  # noqa: BLE001
+                    rec_start_balance = None
+                rec_deadline = time.monotonic() + rec_timeout
+                rec_usage_interval = min(DEFAULT_TRANSFER_BUDGET_POLL_SECONDS, max(1.0, rec_timeout / 4.0))
+                rec_last_check = time.monotonic()
+                rec_unmeasurable = 0
+
+                def _recovery_check() -> bool:
+                    nonlocal rec_last_check, rec_unmeasurable, rec_start_balance, latest_known_balance
+                    now = time.monotonic()
+                    if now >= rec_deadline:
+                        print(
+                            f"[ablator-colab] Bounded recovery transfer timeout ({rec_timeout:.1f}s) reached "
+                            f"during {stage} under --cu-budget.",
+                            file=sys.stderr,
+                        )
+                        return True
+                    if (now - rec_last_check) < rec_usage_interval:
+                        return False
+                    rec_last_check = now
+                    try:
+                        cur = runner.usage()
+                        if cur.balance_cu is not None:
+                            latest_known_balance = cur.balance_cu
+                            if rec_start_balance is None:
+                                rec_start_balance = cur.balance_cu
+                            extra_spent = max(0.0, rec_start_balance - cur.balance_cu)
+                            rec_unmeasurable = 0
+                            if extra_spent >= rec_extra_cap:
+                                print(
+                                    f"[ablator-colab] Bounded recovery transfer CU cap reached during {stage} "
+                                    f"(+{extra_spent:.2f} >= +{rec_extra_cap:.2f} CU).",
+                                    file=sys.stderr,
+                                )
+                                return True
+                            return False
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[ablator-colab] warning: recovery CU check failed: {exc}", file=sys.stderr)
+                    rec_unmeasurable += 1
+                    return rec_unmeasurable >= 3
+
+                return _recovery_check, rec_timeout, min(5.0, rec_usage_interval)
+
+            known_spent = 0.0
+            if usage_before.balance_cu is not None and latest_known_balance is not None:
+                known_spent = max(0.0, usage_before.balance_cu - latest_known_balance)
+            elif latest_known_rate is not None and latest_known_rate > 0:
+                known_spent = max(0.0, ((time.monotonic() - job_started_mono) / 3600.0) * latest_known_rate)
+            rem_wall: float | None = None
+            if latest_known_rate is not None and latest_known_rate > 0:
+                rem_cu = max(0.0, float(cu_budget) - known_spent)
+                rem_wall = max(0.0, (rem_cu / float(latest_known_rate)) * 3600.0)
+            usage_interval = (
+                min(DEFAULT_TRANSFER_BUDGET_POLL_SECONDS, max(1.0, rem_wall / 2.0))
+                if rem_wall is not None
+                else DEFAULT_TRANSFER_BUDGET_POLL_SECONDS
+            )
+            last_check = time.monotonic()
+
+            def _active_check() -> bool:
+                nonlocal last_check
+                now = time.monotonic()
+                if (now - last_check) < usage_interval:
+                    return bool(
+                        latest_known_balance is None
+                        and latest_known_rate is not None
+                        and latest_known_rate > 0
+                        and ((now - job_started_mono) / 3600.0) * latest_known_rate >= cu_budget
+                    )
+                last_check = now
+                return _check_pipeline_cu_budget(stage=stage)
+
+            return _active_check, rem_wall, min(5.0, usage_interval)
+
+        if cu_budget is not None:
+            post_alloc_spent: float | None = None
+            if usage_before.balance_cu is not None and usage_during.balance_cu is not None:
+                post_alloc_spent = max(0.0, usage_before.balance_cu - usage_during.balance_cu)
+            elif latest_known_rate is not None and latest_known_rate > 0:
+                post_alloc_spent = max(0.0, ((time.monotonic() - job_started_mono) / 3600.0) * latest_known_rate)
+            if post_alloc_spent is not None and post_alloc_spent >= cu_budget:
+                budget_exceeded = True
+                record["cu_budget_exceeded"] = True
+                record["cu_budget_exceeded_stage"] = "post_allocation"
+                print(
+                    f"[ablator-colab] CU budget already reached after allocation "
+                    f"({post_alloc_spent:.2f} >= {cu_budget:.2f}); skipping repository upload and stopping session.",
+                    file=sys.stderr,
+                )
+                return 124
+
         print(f"[ablator-colab] Syncing repository to {REMOTE_REPO_DIR}...")
-        runner.sync_up(repo_root, sess, remote_repo_dir=REMOTE_REPO_DIR)
+        up_check, up_timeout, up_poll = _make_transfer_budget_guard(stage="sync_up")
+        try:
+            _call_runner_transfer(
+                runner.sync_up,
+                repo_root,
+                sess,
+                remote_repo_dir=REMOTE_REPO_DIR,
+                timeout=up_timeout,
+                budget_check=up_check,
+                poll_interval=up_poll,
+            )
+        except ColabBudgetExceededError as bud_exc:
+            budget_exceeded = True
+            record["cu_budget_exceeded"] = True
+            record["cu_budget_exceeded_stage"] = "sync_up"
+            record["error"] = str(bud_exc)
+            print(f"[ablator-colab] {bud_exc}; stopping session.", file=sys.stderr)
+            return 124
+        if cu_budget is not None and _check_pipeline_cu_budget(stage="sync_up"):
+            budget_exceeded = True
+            record["cu_budget_exceeded"] = True
+            record["cu_budget_exceeded_stage"] = "sync_up"
+            print(
+                "[ablator-colab] CU budget reached during repository upload; skipping remote job launch and stopping session.",
+                file=sys.stderr,
+            )
+            return 124
 
         phase_a_succeeded = False
         publish_succeeded = False
@@ -2871,6 +3334,11 @@ def run_colab_pipeline(
                 source_checkout_state=source_checkout_state,
             )
             phase_a_nonce = secrets.token_hex(16)
+            active_driver_nonce = phase_a_nonce
+            active_driver_label = "Phase A driver"
+            active_driver_prefix = "driver"
+            active_driver_stop_verified = False
+            active_driver_launched = True
             print(f"[ablator-colab] Remote job started (token-isolated pre-publish); streaming log to {local_log_path}...")
             try:
                 job_rc, budget_exceeded = _launch_and_monitor_driver(
@@ -2985,6 +3453,7 @@ def run_colab_pipeline(
                                 f"confirmed ({detail[:200]})"
                             )
                         phase_a_reap_confirmed = True
+                        active_driver_stop_verified = True
                         for line in reap_stdout.splitlines():
                             if line.startswith("__ABLATOR_REAP_CLEAN__"):
                                 payload_s = line[len("__ABLATOR_REAP_CLEAN__") :].strip()
@@ -3035,9 +3504,13 @@ def run_colab_pipeline(
                             source_checkout_state=source_checkout_state,
                         )
                         print("[ablator-colab] Delivering HF_TOKEN for isolated [7] publish stage...")
+                        active_driver_nonce = phase_b_nonce
+                        active_driver_label = "Phase B publish driver"
+                        active_driver_prefix = "phase_b"
+                        active_driver_stop_verified = False
+                        active_driver_launched = True
                         active_token_driver_nonce = phase_b_nonce
-                        active_token_driver_label = "Phase B publish driver"
-                        active_token_driver_prefix = "phase_b"
+                        token_driver_stop_verified = False
                         phase_b_launched = True
                         token_driver_launched = True
                         # Pass initial_last_usage_check=-inf so Phase B immediately checks combined CU budget using
@@ -3099,10 +3572,14 @@ def run_colab_pipeline(
                     _scrub_remote_env_file(retry_on_failure=True)
                     raise
             single_nonce = secrets.token_hex(16)
+            active_driver_nonce = single_nonce
+            active_driver_label = "remote driver"
+            active_driver_prefix = "driver"
+            active_driver_stop_verified = False
+            active_driver_launched = True
             if need_remote_token:
                 active_token_driver_nonce = single_nonce
-                active_token_driver_label = "remote driver"
-                active_token_driver_prefix = "driver"
+                token_driver_stop_verified = False
                 token_driver_launched = True
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
             try:
@@ -3170,15 +3647,24 @@ def run_colab_pipeline(
                     file=sys.stderr,
                 )
             else:
+                action_note = (
+                    f"leaving session {sess!r} retained due to --keep-session"
+                    if keep_session
+                    else f"stopping session {sess!r}"
+                )
                 print(
                     f"[ablator-colab] WARNING: could not confirm {unverified_stop_label} stopped on {sess!r}; "
-                    f"skipping concurrent artifact pull and stopping session {sess!r} "
+                    f"skipping concurrent artifact pull and {action_note} "
                     "(no unpublished weights require VM retention).",
                     file=sys.stderr,
                 )
             return 124 if (budget_exceeded and job_rc == 0) else (job_rc if job_rc != 0 else 1)
 
         remote_run_dir = f"{REMOTE_REPO_DIR}/{run_rel_dir}"
+        if cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pre_pull"):
+            budget_exceeded = True
+            record["cu_budget_exceeded"] = True
+            record["cu_budget_exceeded_stage"] = "pre_pull"
         # Even when --cu-budget stopped [7] publish after Phase A (or export) succeeded, still pull
         # exported weights locally before stopping the VM so completed GPU compute is not silently lost.
         has_unpublished_weights = bool(
@@ -3191,7 +3677,7 @@ def run_colab_pipeline(
             )
         )
 
-        if has_unpublished_weights and not effective_pull_artifacts and not keep_session:
+        if has_unpublished_weights and not effective_pull_artifacts and (not keep_session or budget_exceeded):
             effective_pull_artifacts = True
             record["pull_artifacts"] = True
             record["pull_upgraded_after_publish_failure"] = True
@@ -3207,21 +3693,65 @@ def run_colab_pipeline(
             f"(pull_artifacts={effective_pull_artifacts})..."
         )
         pull_ok = False
+        pull_budget_aborted = False
         last_pull_exc: Exception | None = None
         max_pull_attempts = 3 if effective_pull_artifacts else 1
+        pull_recovery_mode = bool(budget_exceeded)
+        pull_check, pull_timeout, pull_poll = _make_transfer_budget_guard(
+            stage="pull_run_dir",
+            recovery_mode=pull_recovery_mode,
+            pull_artifacts_mode=effective_pull_artifacts,
+        )
+        pull_deadline = (time.monotonic() + float(pull_timeout)) if pull_timeout is not None else None
         for attempt in range(max_pull_attempts):
+            attempt_timeout = (
+                max(0.0, pull_deadline - time.monotonic()) if pull_deadline is not None else None
+            )
             try:
-                runner.pull_run_dir(
+                _call_runner_transfer(
+                    runner.pull_run_dir,
                     remote_run_dir,
                     local_run_dir,
                     sess,
                     pull_artifacts=effective_pull_artifacts,
+                    timeout=attempt_timeout,
+                    budget_check=pull_check,
+                    poll_interval=pull_poll,
                 )
                 pull_ok = True
+                break
+            except ColabBudgetExceededError as bud_exc:
+                last_pull_exc = bud_exc
+                pull_budget_aborted = True
+                budget_exceeded = True
+                record["cu_budget_exceeded"] = True
+                record["cu_budget_exceeded_stage"] = "pull_run_dir"
                 break
             except Exception as exc:  # noqa: BLE001
                 last_pull_exc = exc
                 if attempt + 1 < max_pull_attempts:
+                    if pull_deadline is not None and time.monotonic() >= pull_deadline:
+                        pull_budget_aborted = True
+                        budget_exceeded = True
+                        record["cu_budget_exceeded"] = True
+                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
+                        break
+                    if (
+                        cu_budget is not None
+                        and not pull_recovery_mode
+                        and _check_pipeline_cu_budget(stage="pull_run_dir")
+                    ):
+                        pull_budget_aborted = True
+                        budget_exceeded = True
+                        record["cu_budget_exceeded"] = True
+                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
+                        break
+                    if pull_recovery_mode and pull_check is not None and pull_check():
+                        pull_budget_aborted = True
+                        budget_exceeded = True
+                        record["cu_budget_exceeded"] = True
+                        record["cu_budget_exceeded_stage"] = "pull_run_dir"
+                        break
                     print(
                         f"[ablator-colab] Pull attempt {attempt + 1}/{max_pull_attempts} failed ({exc}); "
                         "refreshing Colab proxy token and retrying...",
@@ -3232,7 +3762,15 @@ def run_colab_pipeline(
                     except Exception as refresh_exc:  # noqa: BLE001
                         print(f"[ablator-colab] Note: session refresh before pull retry failed: {refresh_exc}", file=sys.stderr)
                     if poll_seconds > 0:
-                        time.sleep(min(3.0, poll_seconds))
+                        sleep_s = min(3.0, poll_seconds)
+                        if pull_deadline is not None:
+                            sleep_s = min(sleep_s, max(0.0, pull_deadline - time.monotonic()))
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+        if pull_ok and cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pull_run_dir"):
+            budget_exceeded = True
+            record["cu_budget_exceeded"] = True
+            record["cu_budget_exceeded_stage"] = "pull_run_dir"
         if not pull_ok and last_pull_exc is not None:
             record["pull_error"] = str(last_pull_exc)
             print(f"[ablator-colab] WARNING: failed to pull remote run_dir: {last_pull_exc}", file=sys.stderr)
@@ -3249,14 +3787,15 @@ def run_colab_pipeline(
                 else:
                     record["unpublished_weights_lost_on_budget_stop"] = True
                     print(
-                        f"[ablator-colab] CRITICAL: --cu-budget was exceeded and all {max_pull_attempts} recovery "
-                        f"pull attempts failed; stopping session {sess!r} to honor --cu-budget — unpublished model "
+                        f"[ablator-colab] CRITICAL: --cu-budget was exceeded and recovery pull did not complete; "
+                        f"stopping session {sess!r} to honor --cu-budget — unpublished model "
                         "weights on the VM were NOT recovered!",
                         file=sys.stderr,
                     )
             if job_rc == 0:
-                job_rc = 1
-        return 124 if (budget_exceeded and job_rc == 0) else job_rc
+                job_rc = 124 if budget_exceeded else 1
+        record["cu_budget_exceeded"] = budget_exceeded
+        return 124 if (pull_budget_aborted or (budget_exceeded and job_rc == 0)) else job_rc
     except KeyboardInterrupt:
         record["interrupted"] = True
         if received_signal is not None:
@@ -3363,23 +3902,25 @@ def run_colab_pipeline(
                         should_stop_sess = True
 
             if should_stop_sess:
-                if keep_session or preserve_for_pull_recovery:
-                    # Verify any uploaded credential file is removed AND any interrupted token-bearing
-                    # driver has stopped before leaving the session running.
+                retain_session = (keep_session or preserve_for_pull_recovery) and not budget_exceeded
+                if retain_session:
+                    # Verify any uploaded credential file is removed AND any interrupted active
+                    # driver (token-bearing or tokenless) has stopped before leaving the session running.
                     if remote_env_upload_attempted and env_scrub_verified is not True:
                         _scrub_remote_env_file(retry_on_failure=True)
                     if (
-                        token_driver_launched
-                        and not token_driver_stop_verified
-                        and active_token_driver_nonce is not None
+                        active_driver_launched
+                        and not active_driver_stop_verified
+                        and active_driver_nonce is not None
                         and not driver_stop_unverified
                     ):
                         _stop_driver_verified(
-                            active_token_driver_nonce,
-                            phase_label=active_token_driver_label,
-                            record_prefix=active_token_driver_prefix,
+                            active_driver_nonce,
+                            phase_label=active_driver_label,
+                            record_prefix=active_driver_prefix,
                         )
                     token_driver_unverified = bool(token_driver_launched and not token_driver_stop_verified)
+                    active_driver_unverified = bool(active_driver_launched and not active_driver_stop_verified)
                     if remote_env_upload_attempted and (env_scrub_verified is not True or token_driver_unverified):
                         record["token_possibly_resident"] = True
                         print(
@@ -3389,6 +3930,14 @@ def run_colab_pipeline(
                             f"rotate the token if compromised, and stop with: colab stop -s {sess}",
                             file=sys.stderr,
                         )
+                    elif active_driver_unverified:
+                        record["active_driver_possibly_running"] = True
+                        print(
+                            f"[ablator-colab] WARNING: could not confirm {active_driver_label} stopped on "
+                            f"retained session {sess!r}; remote job may still be running and mutating artifacts. "
+                            f"Inspect processes or stop with: colab stop -s {sess}",
+                            file=sys.stderr,
+                        )
                     if keep_session:
                         print(
                             f"[ablator-colab] --keep-session set; session {sess!r} left running. "
@@ -3396,6 +3945,13 @@ def run_colab_pipeline(
                             file=sys.stderr,
                         )
                 else:
+                    if keep_session and budget_exceeded:
+                        record["keep_session_overridden_by_budget"] = True
+                        print(
+                            f"[ablator-colab] --cu-budget was exceeded; overriding --keep-session and stopping "
+                            f"session {sess!r} to prevent further CU spend.",
+                            file=sys.stderr,
+                        )
                     # If launch/execution aborted after credential upload before remote driver finished,
                     # scrub credentials BEFORE stopping so a failed stop cannot leave HF_TOKEN on the VM.
                     if (
@@ -3432,17 +3988,18 @@ def run_colab_pipeline(
                         if remote_env_upload_attempted and env_scrub_verified is not True:
                             _scrub_remote_env_file(retry_on_failure=True)
                         if (
-                            token_driver_launched
-                            and not token_driver_stop_verified
-                            and active_token_driver_nonce is not None
+                            active_driver_launched
+                            and not active_driver_stop_verified
+                            and active_driver_nonce is not None
                             and not driver_stop_unverified
                         ):
                             _stop_driver_verified(
-                                active_token_driver_nonce,
-                                phase_label=active_token_driver_label,
-                                record_prefix=active_token_driver_prefix,
+                                active_driver_nonce,
+                                phase_label=active_driver_label,
+                                record_prefix=active_driver_prefix,
                             )
                         token_driver_unverified = bool(token_driver_launched and not token_driver_stop_verified)
+                        active_driver_unverified = bool(active_driver_launched and not active_driver_stop_verified)
                         if remote_env_upload_attempted and (env_scrub_verified is not True or token_driver_unverified):
                             record["token_possibly_resident"] = True
                             print(
@@ -3450,6 +4007,14 @@ def run_colab_pipeline(
                                 f"and HF_TOKEN removal could not be verified (env_scrub_verified={env_scrub_verified}, "
                                 f"token_driver_stop_verified={not token_driver_unverified}). "
                                 f"Verify with `colab sessions`, scrub {REMOTE_ENV_FILE}, and stop with: colab stop -s {sess}",
+                                file=sys.stderr,
+                            )
+                        elif active_driver_unverified:
+                            record["active_driver_possibly_running"] = True
+                            print(
+                                f"[ablator-colab] WARNING: VM stop of {sess!r} was NOT confirmed and "
+                                f"{active_driver_label} stop could not be verified; verify with `colab sessions` "
+                                f"and stop with: colab stop -s {sess}",
                                 file=sys.stderr,
                             )
             try:

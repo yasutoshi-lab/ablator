@@ -1273,8 +1273,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
         def usage(self):
             self.usage_calls += 1
-            # 1st (pre-run): 1000 CU; 2nd (post-alloc): 999 CU; 3rd (pre-Phase-B): 940 CU (spent=60 >= budget=50).
-            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls == 2 else 940.0)
+            # 1st (pre-run): 1000 CU; 2nd (post-alloc): 999 CU; 3rd (post-sync_up): 999 CU; 4th (pre-Phase-B): 940 CU (spent=60 >= budget=50).
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 3 else 940.0)
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
@@ -1353,7 +1353,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
         def usage(self):
             self.u_calls += 1
-            bal = 1000.0 if self.u_calls <= 2 else 940.0
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up; 4+=completion over budget.
+            bal = 1000.0 if self.u_calls <= 3 else 940.0
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
     r_pub_bud = _PublishDoneOverBudgetRunner(session_info=good_sess, hw=good_hw)
@@ -1806,8 +1807,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
         def usage(self):
             self.u_calls += 1
-            # 1=pre-run(1000), 2=post-alloc(999), 3=Phase A completion(990), 4=pre-Phase-B(990), 5=Phase B in-flight(930 >= 50)
-            bal = 930.0 if self.u_calls >= 5 else (1000.0 if self.u_calls == 1 else 990.0)
+            # 1=pre-run(1000), 2=post-alloc(990), 3=post-sync_up(990), 4=Phase A completion(990), 5=pre-Phase-B(990), 6=Phase B in-flight(930 >= 50)
+            bal = 930.0 if self.u_calls >= 6 else (1000.0 if self.u_calls == 1 else 990.0)
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
@@ -1850,7 +1851,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
         def usage(self):
             self.u_calls += 1
-            bal = 930.0 if self.u_calls >= 3 else 1000.0
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up; 4+=in-flight budget cutoff.
+            bal = 930.0 if self.u_calls >= 4 else 1000.0
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
@@ -2664,3 +2666,292 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     rec_lost = json.loads((tmp_path / "runs/test/lost-before-pull/colab_session.json").read_text(encoding="utf-8"))
     assert rec_lost["session_lost_on_server"] is True
     assert rec_lost["pull_skipped_session_lost"] is True
+
+
+def test_round18_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_and_finite_validation(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+    import time
+
+    good_sess = colab.ColabSessionInfo(
+        name="sess-r18", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    # 1. Non-finite --cu-budget / --request-timeout / --poll-seconds are rejected upfront (both pipeline & monitor).
+    for bad_val in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0):
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.run_colab_pipeline(model="org/m", cu_budget=bad_val, dry_run=True, repo_root=tmp_path)
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.monitor_remote_job(
+                _FakeRunner(session_info=good_sess, hw=good_hw),
+                "sess-r18",
+                local_log_path=tmp_path / "m.log",
+                cu_budget=bad_val,
+            )
+    for bad_to in (float("nan"), float("inf"), 0.0, -1.0):
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.run_colab_pipeline(model="org/m", request_timeout=bad_to, dry_run=True, repo_root=tmp_path)
+    for bad_poll in (float("nan"), float("inf"), -0.5):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            colab.run_colab_pipeline(model="org/m", poll_seconds=bad_poll, dry_run=True, repo_root=tmp_path)
+
+    # 2. --cu-budget exhaustion OVERRIDES --keep-session and stops the VM (and upgrades unpublished weights pull).
+    monkeypatch.setenv("HF_TOKEN", "hf_r18_secret")
+
+    class _KeepBudgetHitRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up, 4=Phase A completion -> over budget!
+            bal = 1000.0 if self.u_calls <= 3 else 940.0
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_kb = _KeepBudgetHitRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_kb = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-keep-budget",
+        session_name="sess-r18",
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_kb,
+    )
+    assert rc_kb == 124
+    assert ("stop_session", "sess-r18") in r_kb.calls, "Budget exhaustion MUST override --keep-session and stop VM"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_kb.calls), (
+        "Must upgrade unpublished-weights pull when budget overrides --keep-session"
+    )
+    rec_kb = json.loads((tmp_path / "runs/test/r18-keep-budget/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_kb["cu_budget_exceeded"] is True
+    assert rec_kb["keep_session_overridden_by_budget"] is True
+    assert rec_kb["session_stopped"] is True
+
+    # 3a. Real subprocess abort during ColabCliRunner.sync_up and ColabCliRunner.pull_run_dir when budget_check trips.
+    real_runner = colab.ColabCliRunner()
+    monkeypatch.setattr(
+        real_runner,
+        "ssh_run",
+        lambda sess, cmd, **kw: subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "list_sync_files", lambda _p: None)
+        mp.setattr(colab, "build_rsync_up_cmd", lambda *_a, **_kw: sleep_cmd)
+        ticks = {"n": 0}
+
+        def _trip_up() -> bool:
+            ticks["n"] += 1
+            return ticks["n"] >= 3
+
+        t0 = time.monotonic()
+        with pytest.raises(colab.ColabBudgetExceededError, match="rsync upload"):
+            real_runner.sync_up(tmp_path, "sess-r18", budget_check=_trip_up, poll_interval=0.05)
+        assert (time.monotonic() - t0) < 5.0, "sync_up must promptly kill subprocess on budget abort"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "build_rsync_pull_cmd", lambda *_a, **_kw: sleep_cmd)
+        ticks_p = {"n": 0}
+
+        def _trip_pull() -> bool:
+            ticks_p["n"] += 1
+            return ticks_p["n"] >= 3
+
+        t0 = time.monotonic()
+        with pytest.raises(colab.ColabBudgetExceededError, match="rsync download"):
+            real_runner.pull_run_dir(
+                "/content/ablator/runs/x", tmp_path / "pull-abort", "sess-r18", budget_check=_trip_pull, poll_interval=0.05
+            )
+        assert (time.monotonic() - t0) < 5.0, "pull_run_dir must promptly kill subprocess on budget abort"
+
+    # 3b. Budget exceeded during sync_up aborts BEFORE launching remote driver, returns 124, overrides --keep-session.
+    class _SyncUpOverBudgetRunner(_FakeRunner):
+        def sync_up(self, local_repo, session_name, remote_repo_dir=colab.REMOTE_REPO_DIR, **kwargs):
+            self.calls.append(("sync_up", str(local_repo), session_name, remote_repo_dir))
+            assert kwargs.get("budget_check") is not None
+            assert kwargs.get("timeout") is not None
+            raise colab.ColabBudgetExceededError("rsync upload aborted: --cu-budget exceeded during transfer")
+
+    r_sup = _SyncUpOverBudgetRunner(session_info=good_sess, hw=good_hw)
+    rc_sup = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-syncup-bud",
+        session_name="sess-r18",
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sup,
+    )
+    assert rc_sup == 124
+    assert not any(c[0] == "ssh_run_bytes" for c in r_sup.calls), "Must not launch driver after sync_up budget abort"
+    assert ("stop_session", "sess-r18") in r_sup.calls
+    rec_sup = json.loads((tmp_path / "runs/test/r18-syncup-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sup["cu_budget_exceeded"] is True
+    assert rec_sup["cu_budget_exceeded_stage"] == "sync_up"
+    assert rec_sup["keep_session_overridden_by_budget"] is True
+
+    # 3c. Successful slow pull_run_dir that crosses --cu-budget MUST detect exhaustion, return 124, and stop VM!
+    class _SlowPullCrossesBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_done = False
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            assert kwargs.get("budget_check") is not None
+            self.pull_done = True
+
+        def usage(self):
+            bal = 940.0 if self.pull_done else 999.0 if self.usage_calls > 0 else 1000.0
+            self.usage_calls += 1
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_slow_pull = _SlowPullCrossesBudgetRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_slow_pull = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-slow-pull-bud",
+        session_name="sess-r18",
+        no_publish=True,
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_slow_pull,
+    )
+    assert rc_slow_pull == 124, "Slow successful download crossing --cu-budget must return 124, not 0"
+    assert ("stop_session", "sess-r18") in r_slow_pull.calls
+    rec_sp = json.loads((tmp_path / "runs/test/r18-slow-pull-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp["cu_budget_exceeded"] is True
+    assert rec_sp["cu_budget_exceeded_stage"] == "pull_run_dir"
+    assert "pull_error" not in rec_sp, "Completed pull should not be recorded as a pull failure"
+
+    # 3d. Recovery pull aborted by ColabBudgetExceededError stops retrying immediately, does not preserve VM, returns 124.
+    class _RecoveryPullBudgetAbortRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_attempts = 0
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.pull_attempts += 1
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            raise colab.ColabBudgetExceededError("rsync download aborted: --cu-budget exceeded during transfer")
+
+    r_rec_ab = _RecoveryPullBudgetAbortRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_rec_ab = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-abort",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_ab,
+    )
+    assert rc_rec_ab == 124
+    assert r_rec_ab.pull_attempts == 1, "Must not retry recovery pull after budget abort"
+    assert ("stop_session", "sess-r18") in r_rec_ab.calls
+    rec_ra = json.loads((tmp_path / "runs/test/r18-rec-pull-abort/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ra["cu_budget_exceeded"] is True
+    assert rec_ra["unpublished_weights_lost_on_budget_stop"] is True
+    assert rec_ra.get("session_preserved_for_pull_recovery") is not True
+
+    # 4. Interrupt (KeyboardInterrupt) during tokenless Phase A AND tokenless single-phase with --keep-session
+    #    MUST still reap the launched driver before leaving the session running!
+    for label, no_pub in (("phase-a", False), ("single-tokenless", True)):
+        class _TokenlessInterruptRunner(_FakeRunner):
+            def __init__(self, *, fail_reap: bool = False, **kw):
+                super().__init__(**kw)
+                self.reap_nonces: list[str] = []
+                self.fail_reap = fail_reap
+
+            def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+                raise KeyboardInterrupt("user Ctrl-C during tokenless driver")
+
+            def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+                if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                    self.reap_nonces.append(stdin_text)
+                    if self.fail_reap:
+                        return subprocess.CompletedProcess(
+                            args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__"
+                        )
+                return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        r_int = _TokenlessInterruptRunner(session_info=good_sess, hw=good_hw)
+        rc_int = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/r18-int-{label}",
+            session_name="sess-r18",
+            no_publish=no_pub,
+            keep_session=True,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_int,
+        )
+        assert rc_int == 130
+        assert len(r_int.reap_nonces) == 1, f"Interrupted tokenless {label} with --keep-session must reap driver"
+        assert ("stop_session", "sess-r18") not in r_int.calls
+        rec_int = json.loads((tmp_path / f"runs/test/r18-int-{label}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_int["driver_stop_verified"] is True
+
+        r_int_fail = _TokenlessInterruptRunner(session_info=good_sess, hw=good_hw, fail_reap=True)
+        capsys.readouterr()
+        rc_int_fail = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/r18-int-fail-{label}",
+            session_name="sess-r18",
+            no_publish=no_pub,
+            keep_session=True,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_int_fail,
+        )
+        assert rc_int_fail == 130
+        err_int_fail = capsys.readouterr().err
+        assert "may still be running" in err_int_fail
+        rec_if = json.loads(
+            (tmp_path / f"runs/test/r18-int-fail-{label}/colab_session.json").read_text(encoding="utf-8")
+        )
+        assert rec_if["driver_stop_verified"] is False
+        assert rec_if["active_driver_possibly_running"] is True
+
+    # 5. Accurate log wording when publish succeeded, stop verification failed, and --keep-session is set.
+    class _KeepPublishUnverifiedStopRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_word = _KeepPublishUnverifiedStopRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    capsys.readouterr()
+    rc_word = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-keep-wording",
+        session_name="sess-r18",
+        hf_token_all_phases=True,
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_word,
+    )
+    assert rc_word == 1
+    err_word = capsys.readouterr().err
+    assert "retained due to --keep-session" in err_word
+    assert "stopping session 'sess-r18'" not in err_word
