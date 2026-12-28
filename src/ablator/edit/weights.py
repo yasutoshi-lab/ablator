@@ -3136,6 +3136,12 @@ def apply_edit(
     if mhc_ballast_constraints is not None:
         if not isinstance(mhc_ballast_constraints, dict):
             raise ValueError("mhc_ballast_constraints must be a dict or None (issue #1405)")
+        if norm_mode == "full":
+            raise ValueError(
+                "norm_mode='full' is incompatible with mhc_ballast_constraints: per-column rescaling alters weight "
+                "components outside the nullspace-projected direction and leaks into protected constants and "
+                "downstream gate/write networks (issue #1405)"
+            )
         raw_early = mhc_ballast_constraints.get("protect_early_layers", 0)
         if raw_early is None:
             raw_early = 0

@@ -450,39 +450,71 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
             mhc_ballast_constraints={"constants_by_layer": {1: torch.randn(4, 64)}},
         )
 
+    # Combining mHC ballast constraints with norm_mode='full' raises (Codex P1a).
+    with pytest.raises(ValueError, match="norm_mode='full' is incompatible"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            norm_mode="full",
+            mhc_ballast_constraints={"constants_by_layer": {1: torch.randn(4, 64)}},
+        )
+
+    # String-keyed diagnostics with downstream_scope='all' preserve downstream gate/write matrices (Codex P2).
+    str_diag = {
+        "output_constants_by_layer": {"1": torch.randn(4, 64), "2": torch.randn(4, 64)},
+        "gate_write_matrices_by_layer": {"1": [torch.randn(2, 256)], "2": [torch.randn(2, 256)]},
+    }
+    all_constraints = build_mhc_ballast_constraints(str_diag, target="writer", downstream_scope="all")
+    assert len(all_constraints["gate_write_by_layer"][1]) == 1
+
+    # 2-HC block (e.g. Qwen4Exp mlp_hyper_connection) includes intra-block MLP HC in downstream_gate_write_by_layer (Claude Major 2).
+    model.model.layers[1].mlp_hyper_connection = nn.Module()
+    model.model.layers[1].mlp_hyper_connection.input_mix_weight_down = nn.Linear(4 * 64, 2, bias=False)
+    tok = _DummyTokenizer()
+    diag_2hc = collect_mhc_ballast_diagnostics(model, tok, PromptSet("calib", ["a b c", "d e f"]), batch_size=2)
+    assert len(diag_2hc["intra_block_mlp_gate_write_by_layer"][1]) == 1
+    assert len(diag_2hc["downstream_gate_write_by_layer"][1]) == 3  # 1 intra-block MLP HC + 2 block-2 entry mats
+
 
 def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matching(tmp_path):
-    """#1405 Strata cvec audit (Codex P2 + Claude M5/M6): 1-based Strata layer mapping, coverage checks,
-    refusing dishonest ballast_protected=True stamp, unverified missing-file state, and Qwen3-8B non-false-positive."""
+    """#1405 Strata cvec audit (Codex P1b/P2 + Claude M5/Major 1): Strata 0-based layer alignment (direction.l ->
+    hf_layer l), requiring both constants & downstream gate/write coverage, refusing dishonest ballast_protected=True
+    stamp, unverified missing-file state, and Qwen3-8B non-false-positive."""
     # Single-stream dense Qwen3-8B must NOT be flagged as multi-stream!
     assert strata_cvec.is_multi_stream_cvec_arch("Qwen3-8B") is False
+    assert strata_cvec.is_multi_stream_cvec_arch("Qwen3-8B-Instruct") is False
     assert strata_cvec.is_multi_stream_cvec_arch("qwen35moe") is False
     assert strata_cvec.is_multi_stream_cvec_arch("qwen4_moe") is True
     assert strata_cvec.is_multi_stream_cvec_arch("qwen3.8_flash_next") is True
+    assert strata_cvec.is_multi_stream_cvec_arch("Qwen3.8-27B-BF16") is True
 
     model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
     tok = _DummyTokenizer()
     prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
-    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2, protect_early_layers=1)
+    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2, protect_early_layers=2)
 
     # 1) Multi-stream arch without ballast protection warns on write_control_vector_gguf.
-    m1_dir = diag["output_constants_by_layer"][1][2].tolist()
+    m2_dir = diag["output_constants_by_layer"][2][2].tolist()
     with pytest.warns(RuntimeWarning, match="multi-stream architecture"):
         strata_cvec.write_control_vector_gguf(
             tmp_path / "unguarded_qwen4.gguf",
-            {2: m1_dir},  # Strata direction.2 -> hf_layer 1 (layer_index_offset=1)
+            {2: m2_dir},  # Strata direction.2 -> hf_layer 2 (offset=0, matching Strata C++ layer.cpp)
             model_hint="qwen4_moe",
         )
 
-    # 2) Passing ballast_diagnostics checks Strata direction.1 -> hf_layer 0 (early ballast layer!) and direction.2 -> hf_layer 1.
+    # 2) Passing ballast_diagnostics checks Strata direction.1 -> hf_layer 1 (early when protect_early_layers=2!).
     with pytest.warns(RuntimeWarning, match="early ballast-generating layer"):
         rep_early = strata_cvec.check_cvec_ballast_safety(
-            {1: diag["output_constants_by_layer"][0][2].tolist()},
+            {1: diag["output_constants_by_layer"][1][2].tolist()},
             arch="qwen4_moe",
             ballast_diagnostics=diag,
         )
     assert rep_early["safe"] is False
-    assert rep_early["by_layer"][1]["hf_layer"] == 0
+    assert rep_early["by_layer"][1]["hf_layer"] == 1
     assert rep_early["by_layer"][1]["early_protected_layer"] is True
 
     # 3) Refuses stamping ballast_protected=True when direction violates ballast alignment (M5).
@@ -490,18 +522,21 @@ def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matchin
         with pytest.raises(ValueError, match="refusing to stamp controlvector.ballast_protected=True"):
             strata_cvec.write_control_vector_gguf(
                 tmp_path / "dishonest_qwen4.gguf",
-                {2: m1_dir},
+                {2: m2_dir},
                 model_hint="qwen4_moe",
                 ballast_diagnostics=diag,
                 ballast_protected=True,
             )
 
-    # 4) Partial/empty diagnostics do NOT falsely report safe=True (Codex P2 / Claude M5).
-    with pytest.warns(RuntimeWarning, match="missing ballast diagnostics coverage"):
+    # 4) Partial diagnostics (constants only, missing downstream gate/write) must NOT report safe=True (Codex P1b).
+    with pytest.warns(RuntimeWarning, match="missing downstream gate/write diagnostics"):
         rep_partial = strata_cvec.check_cvec_ballast_safety(
-            {2: m1_dir},
+            {2: m2_dir},
             arch="qwen4_moe",
-            ballast_diagnostics={"output_constants_by_layer": {}, "downstream_gate_write_by_layer": {}},
+            ballast_diagnostics={
+                "output_constants_by_layer": {2: diag["output_constants_by_layer"][2]},
+                "downstream_gate_write_by_layer": {},
+            },
         )
     assert rep_partial["safe"] is False
     assert rep_partial["verified"] is False
@@ -517,9 +552,9 @@ def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matchin
     assert remote_info["ballast_safety"]["verified"] is False
     assert remote_info["ballast_safety"]["safe"] is None
 
-    # 5) Properly projected direction for hf_layer 1 (Strata direction.2) passes cleanly.
+    # 5) Properly projected direction for hf_layer 2 (Strata direction.2) passes cleanly with offset=0!
     torch.manual_seed(13)
-    r_proj, _ = project_mhc_protected_direction(torch.randn(64), diag, layer=1, target="writer")
+    r_proj, _ = project_mhc_protected_direction(torch.randn(64), diag, layer=2, target="writer")
     safe_path = tmp_path / "safe_qwen4.gguf"
     strata_cvec.write_control_vector_gguf(
         safe_path,
@@ -539,7 +574,7 @@ def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matchin
     assert info is not None
     assert info["ballast_safety"]["safe"] is True
     assert info["ballast_safety"]["verified"] is True
-    assert info["ballast_safety"]["by_layer"][2]["hf_layer"] == 1
+    assert info["ballast_safety"]["by_layer"][2]["hf_layer"] == 2
     assert info["ballast_safety"]["by_layer"][2]["max_constant_cosine"] < 1e-5
     assert info["ballast_safety"]["by_layer"][2]["max_gate_write_cosine"] < 1e-5
 

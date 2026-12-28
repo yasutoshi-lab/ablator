@@ -73,6 +73,9 @@ WRITE_WEIGHT_NAMES = (
 )
 # Sub-containers that belong to ordinary sublayers (attention / MLP / MoE), never mHC stream gate/write nets.
 _SUBLAYER_CONTAINER_PREFIXES = ("self_attn", "attn", "attention", "mlp", "feed_forward", "ffn", "experts", "moe")
+# Markers identifying an intra-block second HC wrapper (e.g. Qwen4Exp `mlp_hyper_connection`) that reads
+# the same block's attention output (o_proj/out_proj) before the MLP sublayer (PR #1425 Major 2).
+_INTRA_BLOCK_MLP_HC_TOKENS = ("mlp_hyper_connection", "ffn_hyper_connection", "post_attn_hc", "mlp_hc")
 DEFAULT_BALLAST_CONSTANT_RATIO = 0.5
 DEFAULT_PROTECT_EARLY_LAYERS = 1
 
@@ -2859,9 +2862,6 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
     # A block the run asked for but this call could not write is not read as an intervention the edit made, even
     # when the record can name its equivalence: the aggregate says nothing while a requested block was left
     # unwritten (issue #200, review round 8).
-    # A block the run asked for but this call could not write is not read as an intervention the edit made, even
-    # when the record can name its equivalence: the aggregate says nothing while a requested block was left
-    # unwritten (issue #200, review round 8).
     excluded_by_prot = (
         [entry["norm_path"] for entry in blocks
          if int(entry["index"]) in set((ballast_meta or {}).get("excluded_layers") or ())
@@ -3055,6 +3055,11 @@ def _lookup_layer_key(mapping: Mapping[Any, Any] | None, layer: int) -> Any:
     return mapping.get(str(layer))
 
 
+def _is_intra_block_mlp_hc_name(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(tok in low for tok in _INTRA_BLOCK_MLP_HC_TOKENS)
+
+
 def _finalize_stream_diagnostics_from_moments(
     layers_sorted: list[int],
     *,
@@ -3068,6 +3073,7 @@ def _finalize_stream_diagnostics_from_moments(
     read_abs: dict[int, torch.Tensor],
     sublayer_out_sum: dict[int, torch.Tensor],
     gw_by_layer: dict[int, list[torch.Tensor]],
+    intra_block_mlp_gw_by_layer: dict[int, list[torch.Tensor]] | None = None,
     skipped_gw_by_layer: dict[int, list[dict[str, Any]]],
     constant_ratio_threshold: float,
     negligible_write_threshold: float,
@@ -3212,9 +3218,13 @@ def _finalize_stream_diagnostics_from_moments(
         if all_negligible:
             negligible_write_layers.append(layer)
 
-        # Downstream gate/write network that reads block l's output is block l+1's (W_d, W_w) (PR #1425 C1).
-        next_layer = layers_sorted[idx_pos + 1] if idx_pos + 1 < len(layers_sorted) else None
-        downstream_mats = list(gw_by_layer.get(next_layer, ())) if next_layer is not None else []
+        # Downstream gate/write networks that read layer l's writer outputs:
+        # 1) intra-block MLP HC wrapper (if present, e.g. Qwen4Exp `mlp_hyper_connection`) reading o_proj/out_proj;
+        # 2) exact next block `l + 1`'s entry gate/write matrices reading block l's output (PR #1425 C1 + Major 2).
+        next_layer = (layer + 1) if (layer + 1) in gw_by_layer else None
+        intra_mats = list((intra_block_mlp_gw_by_layer or {}).get(layer, ()))
+        next_mats = list(gw_by_layer.get(next_layer, ())) if next_layer is not None else []
+        downstream_mats = intra_mats + next_mats
         downstream_gw_by_layer[layer] = downstream_mats
 
         _, sub_meta = build_protected_subspace_basis(
@@ -3284,6 +3294,7 @@ def _finalize_stream_diagnostics_from_moments(
         "output_constants_by_layer": output_constants_by_layer,
         "sublayer_means_by_layer": sublayer_means_by_layer,
         "gate_write_matrices_by_layer": gw_by_layer,
+        "intra_block_mlp_gate_write_by_layer": dict(intra_block_mlp_gw_by_layer or {}),
         "downstream_gate_write_by_layer": downstream_gw_by_layer,
         "global_ballast_streams": global_ballast,
         "early_protected_layers": early_protected_layers,
@@ -3457,9 +3468,13 @@ def build_mhc_ballast_constraints(
         if use_gw:
             if downstream_scope == "all":
                 raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+                intra_gw = diagnostics.get("intra_block_mlp_gate_write_by_layer") or {}
                 all_layers = sorted(set(int(k) for k in consts_src) | set(int(k) for k in raw_gw))
                 gw_map = {
-                    l: [m for k in all_layers if k > l for m in (raw_gw.get(k) or ())]
+                    l: (
+                        list(_normalize_gw_seq(_lookup_layer_key(intra_gw, l)))
+                        + [m for k in all_layers if k > l for m in _normalize_gw_seq(_lookup_layer_key(raw_gw, k))]
+                    )
                     for l in all_layers
                 }
             else:
@@ -3778,10 +3793,23 @@ def collect_mhc_ballast_diagnostics(
     capture_pos: dict[int, str] = {}
 
     gw_by_layer: dict[int, list[torch.Tensor]] = {}
+    intra_mlp_gw_by_layer: dict[int, list[torch.Tensor]] = {}
     skipped_gw_by_layer: dict[int, list[dict[str, Any]]] = {}
     for i, block in enumerate(layers):
         found_gw, skipped_gw = block_gate_write_matrices(block, hidden_size=hidden, return_skipped=True)
-        gw_by_layer[i] = [t.to(device="cpu") for t in found_gw.values()]
+        entry_mats: list[torch.Tensor] = []
+        intra_mats: list[torch.Tensor] = []
+        for gw_name, gw_t in found_gw.items():
+            t_cpu = gw_t.to(device="cpu")
+            if _is_intra_block_mlp_hc_name(gw_name):
+                intra_mats.append(t_cpu)
+            else:
+                entry_mats.append(t_cpu)
+        # Keep all block matrices in gw_by_layer while also indexing intra-block MLP HC wrappers separately so
+        # attention writers in 2-HC blocks (e.g. Qwen4Exp) protect same-layer mlp_hyper_connection (PR #1425 Major 2).
+        gw_by_layer[i] = entry_mats + intra_mats
+        if intra_mats:
+            intra_mlp_gw_by_layer[i] = intra_mats
         skipped_gw_by_layer[i] = skipped_gw
 
     def _to_streams_4d(tensor: Any) -> torch.Tensor | None:
@@ -3934,6 +3962,7 @@ def collect_mhc_ballast_diagnostics(
         read_abs=read_abs,
         sublayer_out_sum=sub_out_sum,
         gw_by_layer=gw_by_layer,
+        intra_block_mlp_gw_by_layer=intra_mlp_gw_by_layer,
         skipped_gw_by_layer=skipped_gw_by_layer,
         constant_ratio_threshold=constant_ratio_threshold,
         negligible_write_threshold=negligible_write_threshold,

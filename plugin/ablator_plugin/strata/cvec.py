@@ -44,10 +44,10 @@ GGML_TYPE_F32 = 0
 SUPPORTED_CVEC_ARCH_TOKENS = ("qwen", "coder", "flash_next", "flashnext")
 # Multi-stream residual (mHC / Gated Residual / Hyper-Connections) architectures where unguarded cvec
 # residual projection risks perturbing implicit stream constants m_i and bias-free gate/write networks
-# (arXiv:2612.18878, issue #1405). Boundary-aware pattern avoids matching single-stream dense models such
-# as `Qwen3-8B` (`qwen3_8b`).
+# (arXiv:2612.18878, issue #1405). Boundary-aware pattern matches `qwen3.8` / `qwen3_8_*` / `qwen4*` /
+# `mhc` / `hyper_connection` / `gated_residual` while NOT matching single-stream dense `Qwen3-8B` (`qwen3_8b`).
 _MULTI_STREAM_ARCH_RE = re.compile(
-    r"(?:^|_)(?:mhc|hyper_connection(?:s)?|gated_residual|qwen4(?:[a-z0-9_]*)|qwen3_8(?:$|_(?!\d+b\b)[a-z0-9_]*)|qwen38(?:$|_))"
+    r"(?:^|_)(?:mhc|hyper_connection(?:s)?|gated_residual|qwen4(?:[a-z0-9_]*)|qwen3_8(?:$|_)|qwen38(?:$|_))"
 )
 VALID_CVEC_MODES = ("project", "add")
 
@@ -75,7 +75,7 @@ def check_cvec_ballast_safety(
     num_streams: int | None = None,
     ballast_diagnostics: Mapping[str, Any] | None = None,
     ballast_protected: bool = False,
-    layer_index_offset: int = 1,
+    layer_index_offset: int = 0,
     max_alignment_warn: float = 1e-3,
     warn: bool = True,
     _warn_stacklevel: int = 2,
@@ -83,13 +83,17 @@ def check_cvec_ballast_safety(
     """Audit Strata `cvec` directions against mHC ballast stream constants and downstream gate/write row spaces
     (arXiv:2612.18878, issue #1405).
 
-    Layer indexing convention (`layer_index_offset`, default 1):
-      Strata `direction.<l>` uses 1-based layer keys (`l >= 1`, acting after decoder block `l - 1`), whereas
-      `extract.mhc` diagnostics use 0-based decoder layer indices (`hf_layer = l - layer_index_offset`). Pass
-      `layer_index_offset=0` if `ballast_diagnostics` is already keyed by Strata 1-based indices.
+    Layer indexing convention (`layer_index_offset`, default 0):
+      Strata stores `direction.<l>` (`l >= 1`) at 0-based decoder layer `l` and applies it immediately after
+      layer `l`'s FFN write (leaving layer 0 unhooked), matching 0-based `extract.mhc` diagnostics directly
+      (`hf_layer = l - layer_index_offset`, so `offset=0` aligns `direction.l` with layer `l`).
 
-    Returns a dict with `safe`: `True` (all directions verified clean), `False` (violation or missing coverage),
-    or `None` (unverified because directions were unavailable to inspect).
+    Returns a dict with:
+      - `verified`: `True` only when every requested direction had both stream constants and applicable
+        downstream gate/write matrices audited against `ballast_diagnostics`.
+      - `safe`: `True` (all audited directions clean, or single-stream/self-declared protected without
+        diagnostics), `False` (violation or incomplete diagnostics coverage), or `None` (unverified because
+        directions were unavailable locally).
     """
     if isinstance(layer_index_offset, bool) or not isinstance(layer_index_offset, int):
         raise ValueError(f"layer_index_offset must be an int, got {layer_index_offset!r} (issue #1405)")
@@ -146,6 +150,7 @@ def check_cvec_ballast_safety(
         )
         early_layers = set(int(l) for l in (ballast_diagnostics.get("early_protected_layers") or ()))
         neg_layers = set(int(l) for l in (ballast_diagnostics.get("negligible_write_layers") or ()))
+        summary_by_layer = ((ballast_diagnostics.get("manifest_summary") or {}).get("by_layer") or {})
 
         all_covered = True
         for layer in sorted(directions):
@@ -193,12 +198,26 @@ def check_cvec_ballast_safety(
                             if dot > max_gw_cos:
                                 max_gw_cos = dot
 
-            covered = has_consts or has_gw
+            # Distinguish a genuinely final layer (downstream_gate_write_layer is explicitly None in manifest_summary)
+            # from missing or incompatible gate/write diagnostics (PR #1425 Codex P1b).
+            layer_summary = summary_by_layer.get(str(hf_layer)) or summary_by_layer.get(hf_layer)
+            no_downstream_expected = (
+                isinstance(layer_summary, Mapping)
+                and "downstream_gate_write_layer" in layer_summary
+                and layer_summary["downstream_gate_write_layer"] is None
+            )
+            gw_covered = has_gw or no_downstream_expected
+            covered = has_consts and gw_covered
             layer_warn = []
-            if not covered:
+            if not has_consts:
                 all_covered = False
                 layer_warn.append(
-                    f"missing ballast diagnostics coverage for hf_layer={hf_layer} (unverified)"
+                    f"missing stream constant diagnostics for hf_layer={hf_layer} (unverified)"
+                )
+            if not gw_covered:
+                all_covered = False
+                layer_warn.append(
+                    f"missing downstream gate/write diagnostics for hf_layer={hf_layer} (unverified)"
                 )
             if max_const_cos > float(max_alignment_warn):
                 layer_warn.append(f"constant alignment {max_const_cos:.4g} > {max_alignment_warn}")
@@ -311,7 +330,7 @@ def write_control_vector_gguf(
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
     ballast_diagnostics: Mapping[str, Any] | None = None,
     ballast_protected: bool = False,
-    layer_index_offset: int = 1,
+    layer_index_offset: int = 0,
     num_streams: int | None = None,
     warn_ballast: bool = True,
 ) -> Path:
@@ -585,7 +604,7 @@ def cvec_engine_args(
     warn_unsupported: bool = True,
     ballast_diagnostics: Mapping[str, Any] | None = None,
     ballast_protected: bool = False,
-    layer_index_offset: int = 1,
+    layer_index_offset: int = 0,
     num_streams: int | None = None,
     warn_ballast: bool = True,
 ) -> tuple[list[str], dict[str, Any] | None]:
