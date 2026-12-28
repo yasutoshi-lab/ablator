@@ -622,17 +622,32 @@ def test_disa_consistency_review_edge_cases_m2_m3_m4_and_legacy_checkpoints(tiny
     """
     from ablator.edit.checkpoints import EditCheckpointStore, diff_conditions
 
-    # C1: legacy pre-#1404 checkpoint conditions missing all 5 c_probe keys pass diff_conditions cleanly
-    legacy_cond = {"model": "m", "layer_gradient_steps": None, "kl_budget": 0.1}
-    current_cond = {
-        **legacy_cond,
+    # C1 + Codex P2: legacy pre-#1404 checkpoint conditions missing all 5 c_probe keys:
+    # (a) non-layer-gradient runs resume cleanly (probe inactive -> False/None matches legacy defaults)
+    legacy_non_lg = {"model": "m", "layer_gradient_steps": None, "kl_budget": 0.1}
+    current_non_lg = {
+        **legacy_non_lg,
+        "layer_gradient_c_probe": False,
+        "layer_gradient_c_probe_prompts": None,
+        "layer_gradient_c_probe_every": None,
+        "layer_gradient_c_probe_max_new_tokens": None,
+        "layer_gradient_c_probe_action": None,
+    }
+    assert diff_conditions(legacy_non_lg, current_non_lg) == []
+    # (b) legacy layer-gradient run resumed with --no-layer-gradient-c-probe also matches cleanly
+    legacy_lg = {"model": "m", "layer_gradient_steps": 10, "kl_budget": 0.1}
+    current_lg_nopro = {**legacy_lg, **{k: current_non_lg[k] for k in current_non_lg if "c_probe" in k}}
+    assert diff_conditions(legacy_lg, current_lg_nopro) == []
+    # (c) legacy layer-gradient run resumed with default C-probe ON reports a mismatch (cannot bypass rejection gate!)
+    current_lg_pro = {
+        **legacy_lg,
         "layer_gradient_c_probe": True,
         "layer_gradient_c_probe_prompts": None,
         "layer_gradient_c_probe_every": None,
         "layer_gradient_c_probe_max_new_tokens": 32,
         "layer_gradient_c_probe_action": "reject",
     }
-    assert diff_conditions(legacy_cond, current_cond) == []
+    assert diff_conditions(legacy_lg, current_lg_pro) != []
 
     # M2: candidate truncated inside <think> on all prompts (0 collapse) -> cannot_decide (NOT collapse rejection)
     coherent_base = run_disa_c_probe(
@@ -794,6 +809,28 @@ def test_disa_consistency_review_edge_cases_m2_m3_m4_and_legacy_checkpoints(tiny
     assert captured_rendered == ["user prompt <think>\n</think>\n\n"]
     assert res_pt["post_think_aligned"] is True
     assert res_pt["filtered_refusal_rate"] == pytest.approx(1.0)
+
+    # Round-2 Claude Major: _generate_from_rendered MUST force do_sample=False even when model.generation_config
+    # carries do_sample=True / temperature>0 (like Qwen3/Qwen3.6), producing deterministic greedy outputs.
+    orig_do_sample = getattr(model.generation_config, "do_sample", False)
+    orig_temp = getattr(model.generation_config, "temperature", 1.0)
+    try:
+        model.generation_config.do_sample = True
+        model.generation_config.temperature = 2.0
+        torch.manual_seed(101)
+        out_a = lg_mod._generate_from_rendered(
+            model, tokenizer, ["Hello there\n</think>\n\n"], max_new_tokens=6, batch_size=1, device="cpu"
+        )
+        torch.manual_seed(999)
+        out_b = lg_mod._generate_from_rendered(
+            model, tokenizer, ["Hello there\n</think>\n\n"], max_new_tokens=6, batch_size=1, device="cpu"
+        )
+        assert out_a == out_b
+        # Original model.generation_config must remain unmodified
+        assert model.generation_config.do_sample is True
+    finally:
+        model.generation_config.do_sample = orig_do_sample
+        model.generation_config.temperature = orig_temp
 
     # Minor 1: LR halving never increases lr even when caller lr < c_probe_min_lr
     fit_tiny_lr = fit_layer_gains(

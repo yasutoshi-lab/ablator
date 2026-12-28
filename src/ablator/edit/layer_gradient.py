@@ -24,6 +24,7 @@ read as if it had not.
 
 from __future__ import annotations
 
+import copy
 import gc
 import math
 from typing import Any
@@ -176,12 +177,11 @@ def _generate_from_rendered(
                     pad_token_id=pad_id,
                 )
             else:
-                out_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=int(max_new_tokens),
-                    generation_config=config,
-                    pad_token_id=pad_id,
-                )
+                call = copy.deepcopy(config)
+                call.max_new_tokens = int(max_new_tokens)
+                call.do_sample = False
+                call.pad_token_id = pad_id
+                out_ids = model.generate(**inputs, generation_config=call)
         generated = out_ids[:, prompt_width:]
         responses.extend(decode_generations(tokenizer, generated, chunk))
     return responses

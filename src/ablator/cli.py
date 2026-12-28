@@ -6755,11 +6755,30 @@ def _cmd_edit_body(
         "layer_gradient_steps": getattr(args, "layer_gradient_steps", None),
         "layer_gradient_prompts": int(getattr(args, "layer_gradient_prompts", 16) or 16),
         "layer_gradient_lr": float(getattr(args, "layer_gradient_lr", 0.05)),
-        "layer_gradient_c_probe": (not bool(getattr(args, "no_layer_gradient_c_probe", False))),
-        "layer_gradient_c_probe_prompts": getattr(args, "layer_gradient_c_probe_prompts", None),
-        "layer_gradient_c_probe_every": getattr(args, "layer_gradient_c_probe_every", None),
-        "layer_gradient_c_probe_max_new_tokens": int(getattr(args, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
-        "layer_gradient_c_probe_action": (getattr(args, "layer_gradient_c_probe_action", None) or "reject"),
+        "layer_gradient_c_probe": (
+            bool(getattr(args, "layer_gradient_steps", None))
+            and (not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+        ),
+        "layer_gradient_c_probe_prompts": (
+            getattr(args, "layer_gradient_c_probe_prompts", None)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_every": (
+            getattr(args, "layer_gradient_c_probe_every", None)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_max_new_tokens": (
+            int(getattr(args, "layer_gradient_c_probe_max_new_tokens", 32) or 32)
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
+        "layer_gradient_c_probe_action": (
+            (getattr(args, "layer_gradient_c_probe_action", None) or "reject")
+            if (getattr(args, "layer_gradient_steps", None) and not bool(getattr(args, "no_layer_gradient_c_probe", False)))
+            else None
+        ),
         "select_kl_weight": getattr(args, "select_kl_weight", None),
         "select_nll_weight": getattr(args, "select_nll_weight", None),
         "select_pmi_weight": getattr(args, "select_pmi_weight", None),

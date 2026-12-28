@@ -407,14 +407,18 @@ def conditions_fingerprint(conditions: dict[str, Any]) -> str:
 
 
 # Keys added after initial #1383 rollout whose absence in legacy checkpoints equals these default values (#1384, #1404).
+# Legacy pre-#1404 checkpoints never ran the DISA C-probe, so missing c_probe keys correspond to probe disabled (False / None):
+# - Non-layer-gradient runs and `--no-layer-gradient-c-probe` runs resume seamlessly without condition mismatch.
+# - Resuming a legacy `--layer-gradient-steps` run with the new default C-probe enabled cleanly reports a mismatch so
+#   an un-probed Phase 3c cannot silently bypass the new rejection gate (PR #1435 Claude C1 + Codex P2).
 LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "reuse_trials_from": None,
     "reuse_trials_from_manifest_sha256": None,
-    "layer_gradient_c_probe": True,
+    "layer_gradient_c_probe": False,
     "layer_gradient_c_probe_prompts": None,
     "layer_gradient_c_probe_every": None,
-    "layer_gradient_c_probe_max_new_tokens": 32,
-    "layer_gradient_c_probe_action": "reject",
+    "layer_gradient_c_probe_max_new_tokens": None,
+    "layer_gradient_c_probe_action": None,
 }
 
 
