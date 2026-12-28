@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
 import torch
@@ -35,8 +37,10 @@ IMMUTABLE_STATE = (int, float, bool, str, bytes, complex, tuple, frozenset, type
 MODULE_INTERNAL_NAMES = frozenset(nn.Module().__dict__)
 
 from ..data import PromptSet
-from ..edit.weights import (find_edit_modules, hidden_size_from, hyper_connection_streams, project_out_rows,
-                           text_decoder_layers)
+from ..edit.weights import (DEFAULT_MHC_MIN_RETENTION, DEFAULT_MHC_NEGLIGIBLE_WRITE_THRESHOLD,
+                           build_protected_subspace_basis, extract_gate_write_rows, find_edit_modules,
+                           hidden_size_from, hyper_connection_streams, project_direction_to_protected_nullspace,
+                           project_out_rows, text_decoder_layers)
 from ..extract.residuals import _build_inputs
 from ..provenance import real_device
 
@@ -56,6 +60,27 @@ WEIGHT_PATH_NAMES = ("input_mix_weight_down", "mix_weight_down", "weight_path")
 STREAM_NORM_NAMES = ("hc_norm", "stream_norm", "group_norm")
 # The side the block writes a sublayer's output into the row with, read from the names the families use.
 INJECTION_NAMES = ("block_inject_weight", "injection_weight", "inject_weight")
+
+# Bias-free gate/write network naming conventions in mHC / Gated Residual / Hyper-Connections blocks
+# (Wu et al., 2026, arXiv:2612.18878, issue #1405).
+GATE_DOWN_WEIGHT_NAMES = (
+    "W_d", "w_d", "gate_down", "gate_proj_down", "read_gate",
+    "input_mix_weight_down", "mix_weight_down", "weight_path", "phi_pre", "H_pre_proj",
+)
+WRITE_WEIGHT_NAMES = (
+    "W_w", "w_w", "write_proj", "write_gate", "write_weight",
+    "block_inject_weight", "injection_weight", "inject_weight", "phi_post", "H_post_proj",
+)
+# Sub-containers that belong to ordinary sublayers (attention / MLP / MoE), never mHC stream gate/write nets.
+_SUBLAYER_CONTAINER_PREFIXES = ("self_attn", "attn", "attention", "mlp", "feed_forward", "ffn", "experts", "moe")
+# Markers identifying an intra-block second HC wrapper (e.g. Qwen4Exp `mlp_hyper_connection`) that reads
+# the same block's attention output (o_proj/out_proj) before the MLP sublayer (PR #1425 Major 2).
+_INTRA_BLOCK_MLP_HC_TOKENS = (
+    "mlp_hyper_connection", "ffn_hyper_connection", "post_attn_hc",
+    "mlp_hc", "hc_mlp", "ffn_hc", "hc_ffn",
+)
+DEFAULT_BALLAST_CONSTANT_RATIO = 0.5
+DEFAULT_PROTECT_EARLY_LAYERS = 1
 
 
 EMBEDDING_NAMES = ("embed", "embed_tokens", "wte", "tok_embeddings")
@@ -2463,7 +2488,8 @@ def _alphas_read_on(alphas: dict[int, float], blocks: list[dict[str, Any]]) -> d
 
 
 def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *,
-                     record: dict[str, Any] | None = None):
+                     record: dict[str, Any] | None = None,
+                     ballast_protection: dict[str, Any] | None = None):
     """The projection at the row each block's input norm reads (issue #200).
 
     `alphas` is keyed by the block index the record carries: the position in the decoder block list that
@@ -2480,12 +2506,18 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
                          "(issue #200)")
     hidden, _ = hidden_size_from(getattr(model, "config", None))
     rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
+    effective_alphas = dict(alphas)
+    ballast_meta: dict[str, Any] | None = None
+    if ballast_protection is not None:
+        effective_alphas, rows_by_block, ballast_meta = _apply_ballast_protection_to_block_rows(
+            blocks, effective_alphas, rows_by_block, ballast_protection
+        )
     # A block the hook never projects has no reading at this position, so its row is not checked here: a direction
     # that carries a zero row for a block outside `alphas`, or for a block assigned alpha zero, is read as nothing
     # put at that block, not as a row the run has to project (issue #200, review round 10).
     unit = {}
     for index, row in rows_by_block.items():
-        alpha = alphas.get(index)
+        alpha = effective_alphas.get(index)
         if alpha is None or float(alpha) == 0.0:
             continue
         norm = float(row.norm())
@@ -2523,7 +2555,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
             x, slot = the_input_argument(module, args, kwargs)
             if x is None:
                 return
-            alpha = alphas.get(index)
+            alpha = effective_alphas.get(index)
             if alpha is None or float(alpha) == 0.0:
                 return
             # The row is read as a unit vector, so the change is the component along it and not the magnitude of
@@ -2538,7 +2570,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
     # A block the record put no row from has no reading at this position, so no hook is put on its norm: a norm
     # that runs on a later input has no row the run read there, and the run names the block as not read instead of
     # failing on the mapping (issue #200, review round 34).
-    no_row_blocks = [entry for entry in blocks if entry["index"] in alphas and entry["index"] not in rows_by_block]
+    no_row_blocks = [entry for entry in blocks if entry["index"] in effective_alphas and entry["index"] not in rows_by_block]
     for entry in blocks:
         if entry["index"] in unit:
             handles.append(entry["norm"].register_forward_pre_hook(
@@ -2575,7 +2607,8 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
                 "embedding_row": self.embedding_row_named,
                 "projected_at": [entry["norm_path"] for entry in self.blocks if entry["index"] in self.unit_rows],
                 "requested_blocks_the_record_put_no_row_from": self.requested_blocks_the_record_put_no_row_from,
-                **_alphas_read_on(alphas, self.blocks),
+                **_alphas_read_on(effective_alphas, self.blocks),
+                **({"mhc_ballast_protection": ballast_meta} if ballast_meta is not None else {}),
                 "by_block": per_block,
             }
 
@@ -2650,7 +2683,8 @@ def block_input_edit_targets(model, moe_experts: str = "shared", *,
 
 @torch.no_grad()
 def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, float], *,
-                           record: dict[str, Any] | None = None, moe_experts: str = "shared") -> dict[str, Any]:
+                           record: dict[str, Any] | None = None, moe_experts: str = "shared",
+                           ballast_protection: dict[str, Any] | None = None) -> dict[str, Any]:
     """The weight edit that acts at the row each block's input norm reads (issue #200, review round 2).
 
     The hook projects at the row, so the weight version writes the change on the module that put that row. The
@@ -2665,6 +2699,12 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                          "(issue #200)")
     hidden, hidden_named_by = hidden_size_from(getattr(model, "config", None))
     rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
+    effective_alphas = dict(alphas)
+    ballast_meta: dict[str, Any] | None = None
+    if ballast_protection is not None:
+        effective_alphas, rows_by_block, ballast_meta = _apply_ballast_protection_to_block_rows(
+            blocks, effective_alphas, rows_by_block, ballast_protection
+        )
     editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
     decoder_path, _ = text_decoder_layers(model)
     # The rank-1 change is written once per block the run asked for, so a module that two blocks share is written
@@ -2703,7 +2743,8 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
     # for blocks outside `alphas`, or with alpha zero, are not read here because the edit writes nothing at those
     # blocks (issue #97, issue #200, review round 10).
     requested_entries = [entry for entry in blocks
-                         if alphas.get(entry["index"]) is not None and float(alphas[entry["index"]]) != 0.0]
+                         if effective_alphas.get(entry["index"]) is not None
+                         and float(effective_alphas[entry["index"]]) != 0.0]
     # The same tensor can be carried by a module outside the blocks this mode read. Writing the block's mixer
     # writes that module's answer too, and the hook at the row does not change it, so the run names the sharing
     # before it writes anything (issue #200, review round 13, review round 27, review round 28).
@@ -2754,7 +2795,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         unit_rows[entry["index"]] = row / norm
 
     for entry in blocks:
-        alpha = alphas.get(entry["index"])
+        alpha = effective_alphas.get(entry["index"])
         if alpha is None or float(alpha) == 0.0:
             continue
         module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
@@ -2824,15 +2865,24 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
     # A block the run asked for but this call could not write is not read as an intervention the edit made, even
     # when the record can name its equivalence: the aggregate says nothing while a requested block was left
     # unwritten (issue #200, review round 8).
+    excluded_by_prot = (
+        [entry["norm_path"] for entry in blocks
+         if int(entry["index"]) in set((ballast_meta or {}).get("excluded_layers") or ())
+         and alphas.get(entry["index"]) is not None and float(alphas[entry["index"]]) != 0.0]
+        if ballast_meta is not None else []
+    )
     return {
         "read_at": "the row each block's input norm reads, written on the module that put it (issue #200)",
         "weights_written": bool(written),
         "same_intervention_as_the_hook_at_the_block_input": (
-            None if (undecided or left) else (all(entry["mean"]["projection_commutes_with_the_mean"]
-                                                  for entry in decided) if decided else None)),
+            None if (undecided or left or excluded_by_prot) else (
+                all(entry["mean"]["projection_commutes_with_the_mean"] for entry in decided) if decided else None
+            )
+        ),
         "undecided_blocks": [entry["block"] for entry in undecided],
-        "unwritten_requested_blocks": [entry["block"] for entry in left],
-        **_alphas_read_on(alphas, blocks),
+        "unwritten_requested_blocks": [entry["block"] for entry in left] + excluded_by_prot,
+        **_alphas_read_on(effective_alphas, blocks),
+        **({"mhc_ballast_protection": ballast_meta} if ballast_meta is not None else {}),
         "written": written,
         "left_unwritten": left,
         "embedding_row": embedding_row_named,
@@ -2841,3 +2891,1349 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                      "would project the concatenated streams, which is another intervention (issue #132, issue "
                      "#200)"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Ballast stream constant protection & gate/write nullspace constraints
+# (Wu et al., 2026, arXiv:2612.18878, issue #1405)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_gw_seq(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, (torch.Tensor, nn.Module)):
+        return [raw]
+    return list(raw)
+
+
+def _apply_ballast_protection_to_block_rows(
+    blocks: list[dict[str, Any]],
+    alphas: dict[int, float],
+    rows_by_block: dict[int, torch.Tensor],
+    ballast_protection: dict[str, Any],
+) -> tuple[dict[int, float], dict[int, torch.Tensor], dict[str, Any]]:
+    """Apply mHC ballast layer exclusions and constant + gate/write nullspace projection to per-block rows (#1405)."""
+    if not isinstance(ballast_protection, dict):
+        raise ValueError("ballast_protection must be a dict or None (issue #1405)")
+    raw_early = ballast_protection.get("protect_early_layers", 0)
+    if raw_early is None:
+        raw_early = 0
+    if isinstance(raw_early, bool) or not isinstance(raw_early, int) or raw_early < 0:
+        raise ValueError(f"protect_early_layers must be a non-negative int, got {raw_early!r} (issue #1405)")
+    protect_early = int(raw_early)
+    min_ret = float(ballast_protection.get("min_retention", DEFAULT_MHC_MIN_RETENTION))
+    allow_unprotected = bool(ballast_protection.get("allow_unprotected_layers", False))
+    raw_excl = {int(l) for l in (ballast_protection.get("exclude_layers") or ())}
+    negligible_excl = {int(l) for l in (ballast_protection.get("negligible_write_layers") or ())}
+    block_indices = {int(entry["index"]) for entry in blocks}
+    early_excl = {idx for idx in block_indices if idx < protect_early}
+    combined_excl = sorted(raw_excl | early_excl | negligible_excl)
+
+    eff_alphas = dict(alphas)
+    for idx in combined_excl:
+        if idx in eff_alphas:
+            eff_alphas[idx] = 0.0
+
+    consts_map = ballast_protection.get("constants_by_layer") or {}
+    gw_map = ballast_protection.get("gate_write_by_layer") or {}
+    basis_map = ballast_protection.get("protected_basis_by_layer") or {}
+    global_consts = ballast_protection.get("constants")
+    global_gw = ballast_protection.get("gate_write_matrices")
+    global_basis = ballast_protection.get("protected_basis")
+
+    projected_rows = dict(rows_by_block)
+    by_block_meta: dict[int, dict[str, Any]] = {}
+    unprotected_active: list[int] = []
+    missing_const_active: list[int] = []
+    missing_gw_active: list[int] = []
+    require_consts = bool(ballast_protection.get("require_constants", True))
+    require_gw = bool(ballast_protection.get("require_gate_write", False))
+    for entry in blocks:
+        idx = int(entry["index"])
+        alpha = eff_alphas.get(idx)
+        if alpha is None or float(alpha) == 0.0 or idx not in projected_rows:
+            continue
+        l_const = consts_map.get(idx, consts_map.get(str(idx), global_consts))
+        l_gw = _normalize_gw_seq(gw_map.get(idx, gw_map.get(str(idx), global_gw)))
+        l_basis = basis_map.get(idx, basis_map.get(str(idx), global_basis))
+        if l_const is None and not l_gw and l_basis is None:
+            unprotected_active.append(idx)
+            continue
+        if require_consts and l_const is None and l_basis is None:
+            missing_const_active.append(idx)
+        # Block-input edits use each block's OWN entry gate/write matrices (including the final block), so
+        # there is no final-layer exemption when require_gate_write=True (PR #1425 Codex P2).
+        if require_gw and not l_gw and l_basis is None:
+            missing_gw_active.append(idx)
+        proj, rep = project_direction_to_protected_nullspace(
+            projected_rows[idx],
+            constants=l_const,
+            gate_write_matrices=l_gw,
+            protected_basis=l_basis,
+            min_retention=min_ret,
+            normalize=True,
+        )
+        projected_rows[idx] = proj
+        by_block_meta[idx] = rep
+
+    if unprotected_active and not allow_unprotected:
+        raise ValueError(
+            f"ballast_protection missing protection data for active block(s) {unprotected_active}; "
+            "exclude those blocks, supply full diagnostics, or pass allow_unprotected_layers=True (issue #1405)"
+        )
+    if missing_const_active and not allow_unprotected:
+        raise ValueError(
+            f"ballast_protection missing stream constants for active block(s) {missing_const_active} with "
+            "require_constants=True; supply stream constant diagnostics or pass require_constants=False / "
+            "allow_unprotected_layers=True (issue #1405)"
+        )
+    if missing_gw_active and not allow_unprotected:
+        raise ValueError(
+            f"ballast_protection missing gate/write matrices for active block(s) {missing_gw_active} with "
+            "require_gate_write=True; supply gate/write diagnostics or pass require_gate_write=False / "
+            "allow_unprotected_layers=True (issue #1405)"
+        )
+
+    meta = {
+        "active": True,
+        "protect_early_layers": protect_early,
+        "excluded_early_layers": sorted(early_excl),
+        "excluded_negligible_write_layers": sorted(negligible_excl),
+        "excluded_layers": combined_excl,
+        "unprotected_active_layers": unprotected_active,
+        "missing_constants_layers": missing_const_active,
+        "missing_gate_write_layers": missing_gw_active,
+        "by_layer": by_block_meta,
+        "min_retention": min((r["retention_min"] for r in by_block_meta.values()), default=1.0),
+        "max_constant_dot": max((r["max_constant_dot"] for r in by_block_meta.values()), default=0.0),
+        "max_constant_cosine": max((r["max_constant_cosine"] for r in by_block_meta.values()), default=0.0),
+        "max_gate_write_dot": max((r["max_gate_write_dot"] for r in by_block_meta.values()), default=0.0),
+        "max_gate_write_cosine": max((r["max_gate_write_cosine"] for r in by_block_meta.values()), default=0.0),
+    }
+    return eff_alphas, projected_rows, meta
+
+
+def block_gate_write_matrices(
+    block: nn.Module,
+    *,
+    hidden_size: int | None = None,
+    return_skipped: bool = False,
+) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], list[dict[str, Any]]]:
+    """Collect bias-free gate/write projection weight matrices (W_d, W_w) from a multi-stream block (issue #1405).
+
+    Skips non-matrix tensors or tensors whose last dim is incompatible with `hidden_size` (e.g. per-stream
+    scalar/1-col injection weights of shape `(S, 1)`) and ignores ordinary attention/MLP/MoE sub-containers.
+    """
+    found: dict[str, torch.Tensor] = {}
+    skipped: list[dict[str, Any]] = []
+    # Retain strong references keyed by id(src) for the duration of this scan so even dynamically generated
+    # property/parametrized tensors cannot be GC'd and have their memory addresses reused mid-scan.
+    seen_refs: dict[int, Any] = {}
+
+    def _consider(key: str, part: Any) -> None:
+        if part is None:
+            return
+        if isinstance(part, nn.Linear):
+            src = part.weight
+        elif isinstance(part, torch.Tensor):
+            src = part
+        else:
+            return
+        src_id = id(src)
+        if src_id in seen_refs:
+            return
+        seen_refs[src_id] = src
+        w = src.detach()
+        if w.dim() != 2:
+            skipped.append({"name": key, "shape": list(w.shape), "reason": f"expected 2D matrix, got {w.dim()}D"})
+            return
+        if hidden_size is not None:
+            last = int(w.shape[-1])
+            if last != int(hidden_size) and not (last > int(hidden_size) and last % int(hidden_size) == 0):
+                skipped.append({
+                    "name": key,
+                    "shape": list(w.shape),
+                    "reason": f"last dim {last} is not a multiple of hidden_size {int(hidden_size)}",
+                })
+                return
+        found[key] = w
+
+    for name in GATE_DOWN_WEIGHT_NAMES + WRITE_WEIGHT_NAMES:
+        _consider(name, getattr(block, name, None))
+
+    # Inspect direct HC/mHC sub-containers only (skipping self_attn / mlp / experts so unrelated gates are ignored),
+    # covering both nn.Linear submodules and raw nn.Parameter gate/write weights stored on eligible sub-containers.
+    for sub_name, sub_mod in block.named_modules():
+        if not sub_name or not isinstance(sub_mod, nn.Linear):
+            continue
+        top = sub_name.split(".", 1)[0]
+        if top in _SUBLAYER_CONTAINER_PREFIXES:
+            continue
+        leaf = sub_name.split(".")[-1]
+        if leaf in GATE_DOWN_WEIGHT_NAMES or leaf in WRITE_WEIGHT_NAMES:
+            _consider(sub_name, sub_mod)
+
+    for p_name, param in block.named_parameters():
+        if not p_name:
+            continue
+        top = p_name.split(".", 1)[0]
+        if top in _SUBLAYER_CONTAINER_PREFIXES:
+            continue
+        leaf = p_name.split(".")[-1]
+        if leaf in GATE_DOWN_WEIGHT_NAMES or leaf in WRITE_WEIGHT_NAMES:
+            _consider(p_name, param)
+
+    if return_skipped:
+        return found, skipped
+    return found
+
+
+def _lookup_layer_key(mapping: Mapping[Any, Any] | None, layer: int) -> Any:
+    if mapping is None:
+        return None
+    if layer in mapping:
+        return mapping[layer]
+    return mapping.get(str(layer))
+
+
+def _is_intra_block_mlp_hc_name(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(tok in low for tok in _INTRA_BLOCK_MLP_HC_TOKENS)
+
+
+def _finalize_stream_diagnostics_from_moments(
+    layers_sorted: list[int],
+    *,
+    in_count: dict[int, int],
+    in_sum: dict[int, torch.Tensor],
+    in_sq: dict[int, torch.Tensor],
+    out_count: dict[int, int],
+    out_sum: dict[int, torch.Tensor],
+    out_sq: dict[int, torch.Tensor],
+    write_sq: dict[int, torch.Tensor],
+    read_abs: dict[int, torch.Tensor],
+    sublayer_out_sum: dict[int, torch.Tensor],
+    gw_by_layer: dict[int, list[torch.Tensor]],
+    intra_block_mlp_gw_by_layer: dict[int, list[torch.Tensor]] | None = None,
+    skipped_gw_by_layer: dict[int, list[dict[str, Any]]],
+    constant_ratio_threshold: float,
+    negligible_write_threshold: float,
+    protect_early_layers: int,
+    stream_capture_position: dict[int, str],
+    num_layers: int | None = None,
+    allow_input_as_output_fallback: bool = True,
+) -> dict[str, Any]:
+    """Assemble full diagnostic dicts + JSON-serializable manifest_summary from streaming float64 moments (#1405)."""
+    input_constants_by_layer: dict[int, torch.Tensor] = {}
+    output_constants_by_layer: dict[int, torch.Tensor] = {}
+    sublayer_means_by_layer: dict[int, torch.Tensor] = {}
+    downstream_gw_by_layer: dict[int, list[torch.Tensor]] = {}
+    per_layer_summary: dict[str, dict[str, Any]] = {}
+    ballast_votes: dict[int, int] = {}
+    negligible_write_sublayers: list[dict[str, Any]] = []
+    negligible_write_layers: list[int] = []
+    early_protected_layers = [l for l in layers_sorted if l < protect_early_layers]
+    warnings_list: list[str] = []
+
+    for idx_pos, layer in enumerate(layers_sorted):
+        n_in = in_count.get(layer, 0)
+        n_out = out_count.get(layer, 0)
+        # Prefer input stream moments as the primary residual entering block l (Eq.2 denominator & W_d/W_w input).
+        if n_in > 0:
+            means_in = in_sum[layer] / float(n_in)
+            total_sq_in = in_sq[layer] / float(n_in)
+            input_constants_by_layer[layer] = means_in.to(dtype=torch.float32)
+        else:
+            means_in = None
+            total_sq_in = None
+        if n_out > 0:
+            means_out = out_sum[layer] / float(n_out)
+            total_sq_out = out_sq[layer] / float(n_out)
+            output_constants_by_layer[layer] = means_out.to(dtype=torch.float32)
+        else:
+            means_out = None
+            total_sq_out = None
+
+        if means_in is not None:
+            means_primary = means_in
+            total_sq_primary = total_sq_in
+            n_tokens = n_in
+        elif means_out is not None:
+            means_primary = means_out
+            total_sq_primary = total_sq_out
+            n_tokens = n_out
+            # Do NOT substitute output means into input_constants_by_layer when block inputs were not observed
+            # (PR #1425 Codex P2 + Claude Minor).
+        else:
+            raise ValueError(f"layer {layer} observed zero tokens (issue #1405)")
+
+        if means_out is None and allow_input_as_output_fallback and layer in input_constants_by_layer:
+            output_constants_by_layer[layer] = input_constants_by_layer[layer]
+
+        if layer in sublayer_out_sum and n_tokens > 0:
+            sublayer_means_by_layer[layer] = (sublayer_out_sum[layer] / float(n_tokens)).to(dtype=torch.float32)
+
+        n_streams = int(means_primary.shape[0])
+        hidden = int(means_primary.shape[1])
+        mean_sq = (means_primary * means_primary).sum(dim=-1)
+        const_ratios = [
+            float((mean_sq[i] / total_sq_primary[i]).item()) if float(total_sq_primary[i].item()) > 1e-24 else 0.0
+            for i in range(n_streams)
+        ]
+
+        # Eq.2 relative write energy e_{l,i} = E_t[(s_{i,t}^l)^2 ||y_t^l||^2] / E_t[||R_{i,t}^l||^2].
+        rel_write: list[float | None] = [None] * n_streams
+        if layer in write_sq:
+            w_mean_sq = write_sq[layer] / float(n_tokens)
+            rel_write = [
+                float((w_mean_sq[i] / total_sq_primary[i]).item()) if float(total_sq_primary[i].item()) > 1e-24 else 0.0
+                for i in range(n_streams)
+            ]
+
+        read_gate_means: list[float | None] = [None] * n_streams
+        if layer in read_abs:
+            r_mean_abs = read_abs[layer] / float(n_tokens)
+            read_gate_means = [float(r_mean_abs[i].item()) for i in range(n_streams)]
+
+        # Identify ballast stream(s) using BOTH high constant ratio AND low relative write energy
+        # (never mislabeling a high-write stream as ballast merely because it exceeds constant_ratio_threshold).
+        has_write = all(v is not None for v in rel_write)
+        if has_write:
+            write_vals = [float(v) for v in rel_write if v is not None]
+            min_w = min(write_vals)
+            sorted_w = sorted(write_vals)
+            med_w = sorted_w[len(sorted_w) // 2]
+            low_write_cap = max(min_w * 2.0, float(negligible_write_threshold) * 10.0)
+            candidates = [
+                i for i in range(n_streams)
+                if const_ratios[i] >= float(constant_ratio_threshold)
+                and write_vals[i] <= low_write_cap
+                and (write_vals[i] <= med_w or write_vals[i] < 0.05)
+            ]
+            if candidates:
+                layer_ballast = sorted(candidates)
+            else:
+                # Fallback when no stream passes both thresholds: pick minimal write among high-constant streams
+                # only if its write energy is strictly below 0.05, otherwise leave empty.
+                high_const = [i for i in range(n_streams) if const_ratios[i] >= float(constant_ratio_threshold)]
+                if high_const:
+                    best_i = min(high_const, key=lambda i: write_vals[i])
+                    layer_ballast = [best_i] if write_vals[best_i] < 0.05 else []
+                else:
+                    layer_ballast = []
+        else:
+            high_const = [i for i in range(n_streams) if const_ratios[i] >= float(constant_ratio_threshold)]
+            if high_const:
+                max_c = max(const_ratios[i] for i in high_const)
+                layer_ballast = sorted(i for i in high_const if const_ratios[i] >= max_c * 0.9)
+            else:
+                layer_ballast = []
+
+        for s_idx in layer_ballast:
+            ballast_votes[s_idx] = ballast_votes.get(s_idx, 0) + 1
+
+        min_read_stream: int | None = None
+        if all(v is not None for v in read_gate_means):
+            min_read_stream = min(range(n_streams), key=lambda i: float(read_gate_means[i]))  # type: ignore[arg-type]
+
+        stream_entries: list[dict[str, Any]] = []
+        all_negligible = has_write and n_streams > 0
+        for i in range(n_streams):
+            e_val = rel_write[i]
+            is_neg = bool(e_val is not None and e_val < float(negligible_write_threshold))
+            if is_neg:
+                negligible_write_sublayers.append({
+                    "layer": layer,
+                    "stream": i,
+                    "relative_write_energy": round(float(e_val), 8),
+                })
+            else:
+                all_negligible = False
+            stream_entries.append({
+                "stream": i,
+                "constant_norm": round(math.sqrt(max(float(mean_sq[i].item()), 0.0)), 6),
+                "mean_sq_energy": round(float(total_sq_primary[i].item()), 6),
+                "constant_energy_ratio": round(const_ratios[i], 6),
+                "relative_write_energy": (None if e_val is None else round(float(e_val), 8)),
+                "read_gate_mean_abs": (None if read_gate_means[i] is None else round(float(read_gate_means[i]), 6)),
+                "negligible_write": is_neg,
+                "is_ballast": i in layer_ballast,
+            })
+        if all_negligible:
+            negligible_write_layers.append(layer)
+
+        # Downstream gate/write networks that read layer l's writer outputs:
+        # 1) intra-block MLP HC wrapper (if present, e.g. Qwen4Exp `mlp_hyper_connection`) reading o_proj/out_proj;
+        # 2) exact next block `l + 1`'s entry gate/write matrices reading block l's output (PR #1425 C1 + Major 2).
+        next_layer = (layer + 1) if (layer + 1) in gw_by_layer else None
+        intra_mats = list((intra_block_mlp_gw_by_layer or {}).get(layer, ()))
+        next_mats = list(gw_by_layer.get(next_layer, ())) if next_layer is not None else []
+        downstream_mats = intra_mats + next_mats
+        downstream_gw_by_layer[layer] = downstream_mats
+        # Explicit finality flag: only True when the total decoder depth `num_layers` is known and this layer is
+        # `num_layers - 1`. Sparse/truncated subsets must NEVER be misclassified as final layers (PR #1425).
+        is_final_layer = bool(num_layers is not None and int(num_layers) > 0 and layer == int(num_layers) - 1)
+
+        _, sub_meta = build_protected_subspace_basis(
+            constants=output_constants_by_layer.get(layer),
+            gate_write_matrices=downstream_mats,
+            hidden_size=hidden,
+        )
+
+        per_layer_summary[str(layer)] = {
+            "layer": layer,
+            "num_streams": n_streams,
+            "hidden_size": hidden,
+            "tokens_measured": n_tokens,
+            "stream_capture_position": stream_capture_position.get(layer, "input"),
+            "has_observed_input_constants": (means_in is not None),
+            "has_observed_output_constants": (means_out is not None),
+            "ballast_streams": layer_ballast,
+            "min_read_gate_stream": min_read_stream,
+            "ballast_differs_from_min_read_gate": (
+                min_read_stream is not None and bool(layer_ballast) and min_read_stream not in layer_ballast
+            ),
+            "early_protected": layer in early_protected_layers,
+            "negligible_write_layer": all_negligible,
+            "is_final_layer": is_final_layer,
+            "has_intra_block_mlp_gate_write": bool(intra_mats),
+            "has_next_block_gate_write": bool(next_mats),
+            "downstream_gate_write_layer": next_layer,
+            "protected_subspace_dim": sub_meta["protected_dim"],
+            "protected_subspace_fraction": round(sub_meta["protected_fraction"], 6),
+            "skipped_gate_write_params": list(skipped_gw_by_layer.get(layer, ())),
+            "streams": stream_entries,
+        }
+
+    global_ballast = (
+        sorted(s for s, cnt in ballast_votes.items() if cnt == max(ballast_votes.values()))
+        if ballast_votes else []
+    )
+    recommended_excluded = sorted(set(early_protected_layers) | set(negligible_write_layers))
+    if early_protected_layers:
+        warnings_list.append(
+            f"early layer(s) {early_protected_layers} generate the majority of ballast constant m_i "
+            "(arXiv:2612.18878); protect/exclude them from unguarded ablation (issue #1405)"
+        )
+    if negligible_write_layers:
+        warnings_list.append(
+            f"layer(s) {negligible_write_layers} have relative write energy e_{{l,i}} < {negligible_write_threshold} "
+            "across all streams and can be safely excluded from editing (issue #1405)"
+        )
+
+    final_layer_index = (int(num_layers) - 1) if (num_layers is not None and int(num_layers) > 0) else None
+    manifest_summary = {
+        "rule": "mhc_ballast_constant_and_write_energy_v1",
+        "paper": "arXiv:2612.18878",
+        "ballast_criteria": (
+            "constant energy ratio ||m_{l,i}||^2 / E[||R_{l,i}||^2] combined with Eq.2 relative write energy "
+            "e_{l,i} = E[(s_{i,t}^l)^2 ||y_t^l||^2] / E[||R_{i,t}^l||^2] (not minimum read gate alone)"
+        ),
+        "num_layers": (int(num_layers) if num_layers is not None else None),
+        "final_layer_index": final_layer_index,
+        "output_constants_observed_only": (not allow_input_as_output_fallback),
+        "constant_ratio_threshold": float(constant_ratio_threshold),
+        "negligible_write_threshold": float(negligible_write_threshold),
+        "protect_early_layers": int(protect_early_layers),
+        "global_ballast_streams": global_ballast,
+        "early_protected_layers": early_protected_layers,
+        "negligible_write_layers": negligible_write_layers,
+        "negligible_write_sublayers": negligible_write_sublayers,
+        "recommended_excluded_layers": recommended_excluded,
+        "warnings": warnings_list,
+        "by_layer": per_layer_summary,
+    }
+    return {
+        "manifest_summary": manifest_summary,
+        "num_layers": (int(num_layers) if num_layers is not None else None),
+        "final_layer_index": final_layer_index,
+        "output_constants_observed_only": (not allow_input_as_output_fallback),
+        "constants_by_layer": input_constants_by_layer,
+        "input_constants_by_layer": input_constants_by_layer,
+        "output_constants_by_layer": output_constants_by_layer,
+        "sublayer_means_by_layer": sublayer_means_by_layer,
+        "gate_write_matrices_by_layer": gw_by_layer,
+        "intra_block_mlp_gate_write_by_layer": dict(intra_block_mlp_gw_by_layer or {}),
+        "downstream_gate_write_by_layer": downstream_gw_by_layer,
+        "global_ballast_streams": global_ballast,
+        "early_protected_layers": early_protected_layers,
+        "negligible_write_layers": negligible_write_layers,
+        "negligible_write_sublayers": negligible_write_sublayers,
+        "recommended_excluded_layers": recommended_excluded,
+        "warnings": warnings_list,
+    }
+
+
+def diagnose_stream_constants(
+    streams_by_layer: Mapping[int | str, torch.Tensor],
+    *,
+    output_streams_by_layer: Mapping[int | str, torch.Tensor] | None = None,
+    write_deltas_by_layer: Mapping[int | str, torch.Tensor] | None = None,
+    write_gates_by_layer: Mapping[int | str, torch.Tensor] | None = None,
+    sublayer_outputs_by_layer: Mapping[int | str, torch.Tensor] | None = None,
+    read_gates_by_layer: Mapping[int | str, torch.Tensor] | None = None,
+    gate_write_matrices_by_layer: Mapping[int | str, Sequence[torch.Tensor | nn.Module]] | None = None,
+    num_layers: int | None = None,
+    constant_ratio_threshold: float = DEFAULT_BALLAST_CONSTANT_RATIO,
+    negligible_write_threshold: float = DEFAULT_MHC_NEGLIGIBLE_WRITE_THRESHOLD,
+    protect_early_layers: int = DEFAULT_PROTECT_EARLY_LAYERS,
+) -> dict[str, Any]:
+    """Measure per-layer/per-stream constant vectors m_{l,i}, constant energy ratios ||m_{l,i}||^2 / E||R_{l,i}||^2,
+    and Eq.2 relative write energy e_{l,i} = E[(s_{i,t}^l)^2 ||y_t^l||^2] / E[||R_{i,t}^l||^2] (arXiv:2612.18878,
+    issue #1405).
+
+    `streams_by_layer[l]` represents the stream tensor entering block `l` (matching Eq.2 denominator and
+    block `l`'s gate/write inputs). Optionally pass `output_streams_by_layer[l]` for post-block stream means and
+    `num_layers` to explicitly mark layer `num_layers - 1` as the final decoder block (otherwise no layer is
+    assumed final).
+    """
+    if not streams_by_layer:
+        raise ValueError("streams_by_layer must contain at least one layer (issue #1405)")
+    if num_layers is not None:
+        if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers <= 0:
+            raise ValueError(f"num_layers must be a positive int or None, got {num_layers!r} (issue #1405)")
+    if not (0.0 <= float(constant_ratio_threshold) <= 1.0):
+        raise ValueError(f"constant_ratio_threshold must be in [0, 1], got {constant_ratio_threshold!r}")
+    if float(negligible_write_threshold) < 0.0:
+        raise ValueError(f"negligible_write_threshold must be >= 0, got {negligible_write_threshold!r}")
+    if isinstance(protect_early_layers, bool) or not isinstance(protect_early_layers, int) or protect_early_layers < 0:
+        raise ValueError(f"protect_early_layers must be an int >= 0, got {protect_early_layers!r}")
+
+    layers_sorted = sorted(int(k) for k in streams_by_layer)
+    if num_layers is not None and layers_sorted and max(layers_sorted) >= int(num_layers):
+        raise ValueError(
+            f"streams_by_layer contains layer index {max(layers_sorted)} >= num_layers={int(num_layers)} (issue #1405)"
+        )
+    in_count: dict[int, int] = {}
+    in_sum: dict[int, torch.Tensor] = {}
+    in_sq: dict[int, torch.Tensor] = {}
+    out_count: dict[int, int] = {}
+    out_sum: dict[int, torch.Tensor] = {}
+    out_sq: dict[int, torch.Tensor] = {}
+    write_sq: dict[int, torch.Tensor] = {}
+    read_abs: dict[int, torch.Tensor] = {}
+    sub_out_sum: dict[int, torch.Tensor] = {}
+    gw_by_layer: dict[int, list[torch.Tensor]] = {}
+    capture_pos: dict[int, str] = {}
+
+    for layer in layers_sorted:
+        raw_r = _lookup_layer_key(streams_by_layer, layer)
+        if not isinstance(raw_r, torch.Tensor) or raw_r.dim() < 3:
+            raise ValueError(
+                f"streams_by_layer[{layer}] must have shape (..., num_streams, hidden_size), "
+                f"got {tuple(raw_r.shape) if isinstance(raw_r, torch.Tensor) else type(raw_r).__name__} "
+                "(issue #1405)"
+            )
+        r64 = raw_r.detach().to(device="cpu", dtype=torch.float64)
+        n_streams, hidden = int(r64.shape[-2]), int(r64.shape[-1])
+        r_flat = r64.reshape(-1, n_streams, hidden)
+        n_tokens = int(r_flat.shape[0])
+        if n_tokens == 0:
+            raise ValueError(f"streams_by_layer[{layer}] has zero tokens (issue #1405)")
+        in_count[layer] = n_tokens
+        in_sum[layer] = r_flat.sum(dim=0)
+        in_sq[layer] = (r_flat * r_flat).sum(dim=-1).sum(dim=0)
+        capture_pos[layer] = "input"
+
+        raw_out = _lookup_layer_key(output_streams_by_layer, layer)
+        if isinstance(raw_out, torch.Tensor):
+            o64 = raw_out.detach().to(device="cpu", dtype=torch.float64).reshape(-1, n_streams, hidden)
+            out_count[layer] = int(o64.shape[0])
+            out_sum[layer] = o64.sum(dim=0)
+            out_sq[layer] = (o64 * o64).sum(dim=-1).sum(dim=0)
+            capture_pos[layer] = "input+output"
+
+        raw_wd = _lookup_layer_key(write_deltas_by_layer, layer)
+        if isinstance(raw_wd, torch.Tensor):
+            wd_flat = raw_wd.detach().to(device="cpu", dtype=torch.float64).reshape(-1, n_streams, hidden)
+            if int(wd_flat.shape[0]) != n_tokens:
+                raise ValueError(
+                    f"write_deltas_by_layer[{layer}] token count {int(wd_flat.shape[0])} != {n_tokens} (issue #1405)"
+                )
+            write_sq[layer] = (wd_flat * wd_flat).sum(dim=-1).sum(dim=0)
+        else:
+            raw_wg = _lookup_layer_key(write_gates_by_layer, layer)
+            raw_yo = _lookup_layer_key(sublayer_outputs_by_layer, layer)
+            if isinstance(raw_wg, torch.Tensor) and isinstance(raw_yo, torch.Tensor):
+                wg = raw_wg.detach().to(device="cpu", dtype=torch.float64).reshape(-1, n_streams)
+                yo = raw_yo.detach().to(device="cpu", dtype=torch.float64).reshape(-1, hidden)
+                if int(wg.shape[0]) != n_tokens or int(yo.shape[0]) != n_tokens:
+                    raise ValueError(f"write_gates/sublayer_outputs token count mismatch at layer {layer} (issue #1405)")
+                y_sq = (yo * yo).sum(dim=-1, keepdim=True)
+                write_sq[layer] = ((wg * wg) * y_sq).sum(dim=0)
+                sub_out_sum[layer] = yo.sum(dim=0)
+
+        raw_rg = _lookup_layer_key(read_gates_by_layer, layer)
+        if isinstance(raw_rg, torch.Tensor):
+            rg = raw_rg.detach().to(device="cpu", dtype=torch.float64).reshape(-1, n_streams)
+            read_abs[layer] = rg.abs().sum(dim=0)
+
+        raw_gw = _lookup_layer_key(gate_write_matrices_by_layer, layer)
+        gw_mats: list[torch.Tensor] = []
+        for item in _normalize_gw_seq(raw_gw):
+            t = getattr(item, "weight", item)
+            if isinstance(t, torch.Tensor):
+                gw_mats.append(t.detach().to(device="cpu"))
+        gw_by_layer[layer] = gw_mats
+
+    return _finalize_stream_diagnostics_from_moments(
+        layers_sorted,
+        in_count=in_count,
+        in_sum=in_sum,
+        in_sq=in_sq,
+        out_count=out_count,
+        out_sum=out_sum,
+        out_sq=out_sq,
+        write_sq=write_sq,
+        read_abs=read_abs,
+        sublayer_out_sum=sub_out_sum,
+        gw_by_layer=gw_by_layer,
+        skipped_gw_by_layer={},
+        constant_ratio_threshold=constant_ratio_threshold,
+        negligible_write_threshold=negligible_write_threshold,
+        protect_early_layers=protect_early_layers,
+        stream_capture_position=capture_pos,
+        num_layers=num_layers,
+        allow_input_as_output_fallback=(output_streams_by_layer is None),
+    )
+
+
+def build_mhc_ballast_constraints(
+    diagnostics: dict[str, Any],
+    *,
+    target: str = "writer",
+    downstream_scope: str = "next",
+    protect_constants: bool = True,
+    protect_gate_write: bool | None = None,
+    protect_early_layers: int | None = None,
+    exclude_negligible_write: bool = True,
+    min_retention: float = DEFAULT_MHC_MIN_RETENTION,
+    allow_unprotected_layers: bool = False,
+) -> dict[str, Any]:
+    """Convert `diagnose_stream_constants` / `collect_mhc_ballast_diagnostics` output into the
+    `mhc_ballast_constraints` / `ballast_protection` dict accepted by `apply_edit`, `apply_block_input_edit`,
+    and `block_input_hook` (issue #1405).
+
+    Targets:
+      - `'writer'` (default, for `apply_edit` on `o_proj`/`down_proj`): layer `l`'s writer output lands on
+        block `l`'s output streams and is read by downstream block(s) (`l+1`, or all `k > l` when
+        `downstream_scope='all'`). Protects `output_constants_by_layer[l]` and downstream `(W_d, W_w)`.
+      - `'block_input'` (for `block_input_hook` / `apply_block_input_edit`): acts on block `l`'s input row.
+        Protects `input_constants_by_layer[l]` (and defaults `protect_gate_write=False` because
+        `block_input_hook` does not rewrite the multi-stream state read by `W_d, W_w`).
+    """
+    if target not in ("writer", "block_input"):
+        raise ValueError(f"target must be 'writer' or 'block_input', got {target!r} (issue #1405)")
+    if downstream_scope not in ("next", "all"):
+        raise ValueError(f"downstream_scope must be 'next' or 'all', got {downstream_scope!r} (issue #1405)")
+    summary = diagnostics.get("manifest_summary") or {}
+    early = (
+        int(protect_early_layers)
+        if protect_early_layers is not None
+        else int(summary.get("protect_early_layers", DEFAULT_PROTECT_EARLY_LAYERS))
+    )
+    use_gw = (target == "writer") if protect_gate_write is None else bool(protect_gate_write)
+
+    summary_by_layer = summary.get("by_layer") or {}
+    final_layers = sorted(
+        int(k) for k, entry in summary_by_layer.items()
+        if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
+    )
+    final_set = set(final_layers)
+    observed_only_out = bool(summary.get("output_constants_observed_only", False))
+
+    if target == "writer":
+        if observed_only_out:
+            consts_src = diagnostics.get("output_constants_by_layer") or {}
+        else:
+            consts_src = diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
+        if use_gw:
+            if downstream_scope == "all":
+                raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+                intra_gw = diagnostics.get("intra_block_mlp_gate_write_by_layer") or {}
+                all_layers = sorted(
+                    set(int(k) for k in consts_src)
+                    | set(int(k) for k in raw_gw)
+                    | set(int(k) for k in summary_by_layer)
+                )
+                gw_map = {
+                    l: (
+                        list(_normalize_gw_seq(_lookup_layer_key(intra_gw, l)))
+                        + [m for k in all_layers if k > l for m in _normalize_gw_seq(_lookup_layer_key(raw_gw, k))]
+                    )
+                    for l in all_layers
+                }
+            else:
+                gw_map = dict(diagnostics.get("downstream_gate_write_by_layer") or {})
+        else:
+            gw_map = {}
+    else:
+        consts_src = (
+            (diagnostics.get("input_constants_by_layer") or {})
+            if "input_constants_by_layer" in diagnostics
+            else (diagnostics.get("constants_by_layer") or {})
+        )
+        gw_map = dict(diagnostics.get("gate_write_matrices_by_layer") or {}) if use_gw else {}
+
+    missing_next_gw_set: set[int] = set()
+    if target == "writer" and use_gw:
+        for k, entry in summary_by_layer.items():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("is_final_layer") is not True
+                and entry.get("has_next_block_gate_write") is False
+            ):
+                missing_next_gw_set.add(int(k))
+        if downstream_scope == "all":
+            raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+            num_layers_val = summary.get("num_layers")
+            all_layers = sorted(
+                set(int(k) for k in consts_src)
+                | set(int(k) for k in raw_gw)
+                | set(int(k) for k in summary_by_layer)
+            )
+            for l in all_layers:
+                if l in final_set:
+                    continue
+                if isinstance(num_layers_val, int) and not isinstance(num_layers_val, bool) and num_layers_val > 0:
+                    later = list(range(l + 1, num_layers_val))
+                else:
+                    later = [k for k in all_layers if k > l]
+                if not later or any(not _normalize_gw_seq(_lookup_layer_key(raw_gw, k)) for k in later):
+                    missing_next_gw_set.add(l)
+    missing_next_gw_layers = sorted(missing_next_gw_set)
+    return {
+        "target": target,
+        "downstream_scope": downstream_scope if target == "writer" else None,
+        "constants_by_layer": (dict(consts_src) if protect_constants else {}),
+        "gate_write_by_layer": gw_map,
+        "require_constants": bool(protect_constants),
+        "require_gate_write": bool(use_gw),
+        "final_layers": (final_layers if target == "writer" else []),
+        "missing_next_block_gate_write_layers": missing_next_gw_layers,
+        "protect_early_layers": early,
+        "negligible_write_layers": (
+            list(diagnostics.get("negligible_write_layers") or ()) if exclude_negligible_write else []
+        ),
+        "min_retention": float(min_retention),
+        "allow_unprotected_layers": bool(allow_unprotected_layers),
+    }
+
+
+def project_mhc_protected_direction(
+    direction: torch.Tensor,
+    diagnostics: dict[str, Any],
+    *,
+    layer: int | None = None,
+    target: str = "writer",
+    protect_constants: bool = True,
+    protect_gate_write: bool = True,
+    min_retention: float = DEFAULT_MHC_MIN_RETENTION,
+    normalize: bool = True,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Project direction `r` onto `ker([W_d; W_w]) ∩ {m_i}^perp` for a specific layer (or pooled across all
+    diagnosed layers when `layer=None`) (issue #1405).
+
+    With `target='writer'` (default), layer `l` aligns with `output_constants_by_layer[l]` and
+    `downstream_gate_write_by_layer[l]` (block `l+1`'s gate/write rows reading layer `l`'s output).
+    With `target='block_input'`, layer `l` aligns with `input_constants_by_layer[l]` and block `l`'s own
+    `gate_write_matrices_by_layer[l]`.
+    """
+    if target not in ("writer", "block_input"):
+        raise ValueError(f"target must be 'writer' or 'block_input', got {target!r} (issue #1405)")
+    summary = diagnostics.get("manifest_summary") or {}
+    summary_by_layer = summary.get("by_layer") or {}
+    observed_only_out = bool(summary.get("output_constants_observed_only", False))
+    if target == "writer":
+        consts_by_layer = (
+            (diagnostics.get("output_constants_by_layer") or {})
+            if observed_only_out
+            else (diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {})
+        )
+        gw_by_layer = diagnostics.get("downstream_gate_write_by_layer") or diagnostics.get("gate_write_matrices_by_layer") or {}
+    else:
+        consts_by_layer = (
+            (diagnostics.get("input_constants_by_layer") or {})
+            if "input_constants_by_layer" in diagnostics
+            else (diagnostics.get("constants_by_layer") or {})
+        )
+        gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
+    if layer is not None:
+        lyr_int = int(layer)
+        consts = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
+        gw = _normalize_gw_seq(_lookup_layer_key(gw_by_layer, lyr_int)) if protect_gate_write else []
+        if protect_constants and consts is None:
+            raise ValueError(f"diagnostics missing stream constants for requested layer {lyr_int} (issue #1405)")
+        if protect_gate_write:
+            layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
+            # Only writer targets have no downstream block on the final layer; block_input always protects the
+            # block's own entry gates (including on the final block, PR #1425 Codex P2).
+            is_final = (
+                target == "writer"
+                and isinstance(layer_summary, Mapping)
+                and layer_summary.get("is_final_layer") is True
+            )
+            missing_next = (
+                target == "writer"
+                and isinstance(layer_summary, Mapping)
+                and layer_summary.get("has_next_block_gate_write") is False
+            )
+            if not is_final and (not gw or missing_next):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
+                    "(issue #1405)"
+                )
+    else:
+        pooled_layers = sorted(
+            set(int(k) for k in consts_by_layer)
+            | set(int(k) for k in gw_by_layer)
+            | set(int(k) for k in summary_by_layer)
+        )
+        if not pooled_layers:
+            raise ValueError("diagnostics contain no layers for pooled protection (issue #1405)")
+        consts_list = []
+        gw_list = []
+        for lyr_int in pooled_layers:
+            c_l = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
+            g_l = _normalize_gw_seq(_lookup_layer_key(gw_by_layer, lyr_int)) if protect_gate_write else []
+            if protect_constants and c_l is None:
+                raise ValueError(
+                    f"diagnostics missing stream constants for layer {lyr_int} in pooled protection (issue #1405)"
+                )
+            if protect_gate_write:
+                layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
+                is_final = (
+                    target == "writer"
+                    and isinstance(layer_summary, Mapping)
+                    and layer_summary.get("is_final_layer") is True
+                )
+                missing_next = (
+                    target == "writer"
+                    and isinstance(layer_summary, Mapping)
+                    and layer_summary.get("has_next_block_gate_write") is False
+                )
+                if not is_final and (not g_l or missing_next):
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
+                        "in pooled protection (issue #1405)"
+                    )
+            if c_l is not None:
+                consts_list.append(c_l)
+            gw_list.extend(g_l)
+        consts = consts_list if protect_constants else None
+        gw = gw_list
+        if protect_constants and not consts:
+            raise ValueError("diagnostics contain no stream constants for pooled protection (issue #1405)")
+    return project_direction_to_protected_nullspace(
+        direction,
+        constants=consts,
+        gate_write_matrices=(gw if protect_gate_write else None),
+        min_retention=min_retention,
+        normalize=normalize,
+    )
+
+
+def project_streams_centered_protected(
+    streams: torch.Tensor,
+    direction: torch.Tensor,
+    *,
+    alpha: float = 1.0,
+    stream_constants: torch.Tensor | None = None,
+    gate_write_matrices: Sequence[torch.Tensor | Any] | None = None,
+    mode: str = "nullspace",
+    center_source: str = "auto",
+    min_retention: float = DEFAULT_MHC_MIN_RETENTION,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Apply constant-preserving and gate/write-nullspace-protected projection to multi-stream residuals
+    `R` of shape `(..., S, H)` (arXiv:2612.18878, issue #1405).
+
+    Modes:
+      - `'nullspace'`: projects `r` onto `ker([W_d; W_w]) ∩ {m_i}^perp` and applies
+        `R' = R - alpha * (R . r_perp) * r_perp`. Both the constant vectors `m_i` and gate/write outputs are invariant.
+      - `'centered'`: projects `r` onto `ker([W_d; W_w])` and applies per-stream Centered Ablation
+        `R'_i = R_i - alpha * ((R_i - c_i) . r_perp) * r_perp`.
+        - When `center_source='live'` (or `'auto'` with `stream_constants=None`), `c_i` is the empirical mean of
+          the live input tensor `streams`, preserving the live input's stream mean identically (`m_after == m_before`).
+        - When `center_source='calibration'` (or `'auto'` with `stream_constants` supplied), `c_i = stream_constants`
+          preserves the calibration-distribution constant `E_cal[R'_i] = m_i` (note: live batches whose empirical mean
+          differs from `stream_constants` will shift proportionally to `((m_live - m_cal) . r_perp) * r_perp`).
+    """
+    if mode not in ("nullspace", "centered"):
+        raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
+    if center_source not in ("auto", "live", "calibration"):
+        raise ValueError(f"center_source must be 'auto', 'live', or 'calibration', got {center_source!r} (issue #1405)")
+    if not isinstance(streams, torch.Tensor) or streams.dim() < 3:
+        raise ValueError("streams must have shape (..., num_streams, hidden_size) (issue #1405)")
+    r64 = streams.detach().to(torch.float64)
+    n_streams, hidden = int(r64.shape[-2]), int(r64.shape[-1])
+    live_mean = r64.reshape(-1, n_streams, hidden).mean(dim=0)
+    cal_m: torch.Tensor | None = None
+    if stream_constants is not None:
+        cal_m = stream_constants.detach().to(device=r64.device, dtype=torch.float64)
+        if cal_m.shape != (n_streams, hidden):
+            raise ValueError(
+                f"stream_constants shape {tuple(cal_m.shape)} does not match ({n_streams}, {hidden}) (issue #1405)"
+            )
+
+    if center_source == "live" or (center_source == "auto" and cal_m is None):
+        resolved_center_source = "live"
+        center_m = live_mean
+    else:
+        if cal_m is None:
+            raise ValueError("center_source='calibration' requires stream_constants (issue #1405)")
+        resolved_center_source = "calibration"
+        center_m = cal_m
+
+    m_for_nullspace = cal_m if cal_m is not None else live_mean
+    r_perp, proj_report = project_direction_to_protected_nullspace(
+        direction,
+        constants=(m_for_nullspace if mode == "nullspace" else None),
+        gate_write_matrices=gate_write_matrices,
+        min_retention=min_retention,
+        normalize=True,
+    )
+    rp = r_perp.to(device=r64.device, dtype=torch.float64)
+    rp2d = rp.unsqueeze(0) if rp.dim() == 1 else rp  # (k, H)
+
+    if mode == "nullspace":
+        proj_term = (r64 @ rp2d.T) @ rp2d
+        out64 = r64 - float(alpha) * proj_term
+    else:
+        m_bcast = center_m.reshape((1,) * (r64.dim() - 2) + (n_streams, hidden))
+        centered = r64 - m_bcast
+        proj_term = (centered @ rp2d.T) @ rp2d
+        out64 = r64 - float(alpha) * proj_term
+
+    m_before = live_mean
+    m_after = out64.reshape(-1, n_streams, hidden).mean(dim=0)
+    const_norm_delta = (m_after.norm(dim=-1) - m_before.norm(dim=-1)).abs()
+    const_vec_delta = (m_after - m_before).norm(dim=-1)
+
+    gw_max_delta = 0.0
+    if gate_write_matrices:
+        gw_rows = extract_gate_write_rows(gate_write_matrices, hidden).to(device=r64.device, dtype=torch.float64)
+        if gw_rows.shape[0] > 0:
+            delta_r = (out64 - r64).reshape(-1, hidden)
+            gw_max_delta = float((delta_r @ gw_rows.T).abs().max().item())
+
+    return out64.to(dtype=streams.dtype), {
+        "mode": mode,
+        "center_source": resolved_center_source,
+        "alpha": float(alpha),
+        "projection": proj_report,
+        "max_constant_norm_delta": float(const_norm_delta.max().item()),
+        "max_constant_vector_delta": float(const_vec_delta.max().item()),
+        "max_gate_write_output_delta": gw_max_delta,
+    }
+
+
+def mhc_centered_stream_hook(
+    model,
+    direction: torch.Tensor,
+    alphas: Mapping[int, float],
+    *,
+    diagnostics: dict[str, Any],
+    mode: str = "nullspace",
+    center_source: str = "calibration",
+    protect_gate_write: bool = True,
+    protect_early_layers: int | None = None,
+    exclude_negligible_write: bool = True,
+    min_retention: float = DEFAULT_MHC_MIN_RETENTION,
+):
+    """Register constant-preserving, downstream gate/write-invariant forward hooks on multi-stream decoder
+    block outputs (arXiv:2612.18878, issue #1405).
+
+    Acts directly on each active decoder block's output stream tensor `(B, T, S, H)` (or stacked `(B, T, S*H)`):
+      - In `'nullspace'` mode: `R'_i = R_i - alpha * (R_i . r_perp) * r_perp` with
+        `r_perp in ker([W_d^{l+1}; W_w^{l+1}]) ∩ {m_out(l)}^perp`. Preserves the calibration stream constant vectors
+        `m_out(l)` and downstream gate/write pre-activations on every forward pass (including `T=1` decode).
+      - In `'centered'` mode: `R'_i = R_i - alpha * ((R_i - c_i) . r_perp) * r_perp` with
+        `r_perp in ker([W_d^{l+1}; W_w^{l+1}])`:
+        - `center_source='calibration'` (default, safe for `T=1` decode): uses `c_i = m_out(l, i)` from calibration
+          diagnostics, preserving calibration-distribution stream means `E_cal[R'_i] = m_out(l, i)`.
+        - `center_source='live'`: computes `c_i = mean_{b,t}(R_{b,t,i})` over all positions in the live tensor
+          (requires `B * T > 1`), preserving exact live batch stream means for offline/batch analysis on shifted
+          inputs. Note: `'live'` averages across batch items, sequence positions, and any unmasked padding tokens
+          (breaking causal independence), so use `mode='nullspace'` or `center_source='calibration'` for causal
+          generation / padded batches / single-token decode.
+    """
+    if mode not in ("nullspace", "centered"):
+        raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
+    if center_source not in ("calibration", "live"):
+        raise ValueError(f"center_source must be 'calibration' or 'live', got {center_source!r} (issue #1405)")
+    _decoder_path, layers = text_decoder_layers(model)
+    if not layers:
+        raise ValueError("model exposes no decoder layers for mhc_centered_stream_hook (issue #1405)")
+    config = getattr(model, "config", None)
+    cfg_streams = hyper_connection_streams(config)
+    hidden, _ = hidden_size_from(config)
+
+    constraints = build_mhc_ballast_constraints(
+        diagnostics,
+        target="writer",
+        protect_constants=True,
+        protect_gate_write=protect_gate_write,
+        protect_early_layers=protect_early_layers,
+        exclude_negligible_write=exclude_negligible_write,
+        min_retention=min_retention,
+    )
+    excluded = set(constraints["negligible_write_layers"]) | {
+        i for i in range(len(layers)) if i < constraints["protect_early_layers"]
+    }
+    final_layers = set(constraints.get("final_layers") or ())
+    missing_next_gw = set(constraints.get("missing_next_block_gate_write_layers") or ())
+    out_consts = constraints["constants_by_layer"]
+    ds_gw = constraints["gate_write_by_layer"]
+
+    projected_by_layer: dict[int, torch.Tensor] = {}
+    const_by_layer: dict[int, torch.Tensor] = {}
+    meta_by_layer: dict[int, dict[str, Any]] = {}
+    for lyr in range(len(layers)):
+        alpha = float(alphas.get(lyr, 0.0))
+        if alpha == 0.0 or lyr in excluded:
+            continue
+        m_l = _lookup_layer_key(out_consts, lyr)
+        gw_l = _normalize_gw_seq(_lookup_layer_key(ds_gw, lyr))
+        if m_l is None:
+            raise ValueError(f"diagnostics missing output constants for active layer {lyr} (issue #1405)")
+        if protect_gate_write and lyr not in final_layers and (not gw_l or lyr in missing_next_gw):
+            raise ValueError(
+                f"diagnostics missing complete downstream gate/write matrices for non-final active layer {lyr} "
+                "(issue #1405)"
+            )
+        base_d = direction[lyr] if (direction.dim() == 2 and direction.shape[0] == len(layers)) else direction
+        rp, rep = project_direction_to_protected_nullspace(
+            base_d,
+            constants=(m_l if mode == "nullspace" else None),
+            gate_write_matrices=gw_l if protect_gate_write else None,
+            min_retention=min_retention,
+            normalize=True,
+        )
+        rp2d = rp.unsqueeze(0) if rp.dim() == 1 else rp
+        projected_by_layer[lyr] = rp2d.detach().to(dtype=torch.float32)
+        const_by_layer[lyr] = m_l.detach().to(dtype=torch.float32)
+        meta_by_layer[lyr] = rep
+
+    handles = []
+
+    def _make_hook(lyr: int, alpha_val: float):
+        rp_cpu = projected_by_layer[lyr]
+        m_cpu = const_by_layer[lyr]
+        cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+        def _hook(_mod, _inputs, output):
+            primary = output[0] if isinstance(output, tuple) else output
+            if not isinstance(primary, torch.Tensor):
+                return output
+            reshaped_from_3d = False
+            if primary.dim() == 4:
+                s4 = primary
+            elif (
+                primary.dim() == 3 and cfg_streams and hidden
+                and int(primary.shape[-1]) == int(cfg_streams) * int(hidden)
+            ):
+                s4 = primary.reshape(primary.shape[0], primary.shape[1], int(cfg_streams), int(hidden))
+                reshaped_from_3d = True
+            else:
+                return output
+            key = (s4.device, torch.float32)
+            pair = cache.get(key)
+            if pair is None:
+                pair = (rp_cpu.to(device=s4.device, dtype=torch.float32),
+                        m_cpu.to(device=s4.device, dtype=torch.float32))
+                cache[key] = pair
+            rp_d, m_d = pair
+            x32 = s4.to(torch.float32)
+            if mode == "nullspace":
+                x32 = x32 - alpha_val * ((x32 @ rp_d.T) @ rp_d)
+            elif center_source == "live":
+                n_pos = int(x32.shape[0]) * int(x32.shape[1])
+                if n_pos <= 1:
+                    raise ValueError(
+                        "mhc_centered_stream_hook(mode='centered', center_source='live') requires B*T > 1 "
+                        "positions; use center_source='calibration' or mode='nullspace' for single-token decode "
+                        "(issue #1405)"
+                    )
+                m_b = x32.mean(dim=(0, 1), keepdim=True)
+                x32 = x32 - alpha_val * (((x32 - m_b) @ rp_d.T) @ rp_d)
+            else:
+                m_b = m_d.view(1, 1, m_d.shape[0], m_d.shape[1])
+                x32 = x32 - alpha_val * (((x32 - m_b) @ rp_d.T) @ rp_d)
+            out_t = x32.to(dtype=primary.dtype)
+            if reshaped_from_3d:
+                out_t = out_t.reshape(primary.shape)
+            return (out_t, *output[1:]) if isinstance(output, tuple) else out_t
+
+        return _hook
+
+    for lyr in sorted(projected_by_layer):
+        handles.append(layers[lyr].register_forward_hook(_make_hook(lyr, float(alphas[lyr]))))
+
+    class _MhcStreamHookHandle:
+        def __init__(self) -> None:
+            self._handles = handles
+            self.projected_by_layer = projected_by_layer
+            self.excluded_layers = sorted(excluded)
+            self.meta_by_layer = meta_by_layer
+
+        def remove(self) -> None:
+            for h in self._handles:
+                h.remove()
+            self._handles = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.remove()
+
+    return _MhcStreamHookHandle()
+
+
+@torch.no_grad()
+def collect_mhc_ballast_diagnostics(
+    model,
+    tokenizer,
+    prompt_set: PromptSet,
+    *,
+    batch_size: int = 8,
+    device: str | None = None,
+    constant_ratio_threshold: float = DEFAULT_BALLAST_CONSTANT_RATIO,
+    negligible_write_threshold: float = DEFAULT_MHC_NEGLIGIBLE_WRITE_THRESHOLD,
+    protect_early_layers: int = DEFAULT_PROTECT_EARLY_LAYERS,
+) -> dict[str, Any]:
+    """Run calibration prompts through a multi-stream Gated Residual / mHC model using O(1)-memory streaming
+    float64 moment accumulators and diagnose:
+      - Per-layer input & output stream constants m^{in}_{l,i}, m^{out}_{l,i} and constant energy ratios;
+      - Eq.2 relative write energies e_{l,i} = E[(s_{i,t}^l)^2 ||y_t^l||^2] / E[||R^{in}_{i,t}^l||^2];
+      - Bias-free gate/write weight matrices (W_d, W_w) and downstream layer l+1 gate/write mappings
+        (arXiv:2612.18878, issue #1405).
+    """
+    device = device or real_device(model)
+    _decoder_path, layers = text_decoder_layers(model)
+    if not layers:
+        raise ValueError("model exposes no decoder layers for mHC ballast diagnostics (issue #1405)")
+    config = getattr(model, "config", None)
+    cfg_streams = hyper_connection_streams(config)
+    hidden, _ = hidden_size_from(config)
+
+    in_count: dict[int, int] = {}
+    in_sum: dict[int, torch.Tensor] = {}
+    in_sq: dict[int, torch.Tensor] = {}
+    out_count: dict[int, int] = {}
+    out_sum: dict[int, torch.Tensor] = {}
+    out_sq: dict[int, torch.Tensor] = {}
+    write_sq: dict[int, torch.Tensor] = {}
+    read_abs: dict[int, torch.Tensor] = {}
+    sub_out_sum: dict[int, torch.Tensor] = {}
+    capture_pos: dict[int, str] = {}
+
+    gw_by_layer: dict[int, list[torch.Tensor]] = {}
+    intra_mlp_gw_by_layer: dict[int, list[torch.Tensor]] = {}
+    skipped_gw_by_layer: dict[int, list[dict[str, Any]]] = {}
+    for i, block in enumerate(layers):
+        found_gw, skipped_gw = block_gate_write_matrices(block, hidden_size=hidden, return_skipped=True)
+        entry_mats: list[torch.Tensor] = []
+        intra_mats: list[torch.Tensor] = []
+        for gw_name, gw_t in found_gw.items():
+            t_cpu = gw_t.to(device="cpu")
+            if _is_intra_block_mlp_hc_name(gw_name):
+                intra_mats.append(t_cpu)
+            else:
+                entry_mats.append(t_cpu)
+        # Keep all block matrices in gw_by_layer while also indexing intra-block MLP HC wrappers separately so
+        # attention writers in 2-HC blocks (e.g. Qwen4Exp) protect same-layer mlp_hyper_connection (PR #1425 Major 2).
+        gw_by_layer[i] = entry_mats + intra_mats
+        if intra_mats:
+            intra_mlp_gw_by_layer[i] = intra_mats
+        skipped_gw_by_layer[i] = skipped_gw
+
+    def _is_stream_shape(tensor: Any) -> bool:
+        if not isinstance(tensor, torch.Tensor):
+            return False
+        if tensor.dim() == 4:
+            return True
+        return bool(
+            tensor.dim() == 3 and cfg_streams and hidden and int(tensor.shape[-1]) == int(cfg_streams) * int(hidden)
+        )
+
+    def _to_streams_4d(tensor: Any) -> torch.Tensor | None:
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        if tensor.dim() == 4:
+            return tensor.detach().to(device="cpu", dtype=torch.float64)
+        if tensor.dim() == 3 and cfg_streams and hidden and int(tensor.shape[-1]) == int(cfg_streams) * int(hidden):
+            b, t, _ = tensor.shape
+            return tensor.detach().to(device="cpu", dtype=torch.float64).reshape(b, t, int(cfg_streams), int(hidden))
+        return None
+
+    current_valid_mask: list[torch.Tensor | None] = [None]
+
+    def _mask_select(flat_t: torch.Tensor, *, where: str) -> torch.Tensor:
+        vm = current_valid_mask[0]
+        if vm is None:
+            return flat_t
+        if int(vm.numel()) != int(flat_t.shape[0]):
+            raise ValueError(
+                f"attention_mask token count ({int(vm.numel())}) does not match {where} token count "
+                f"({int(flat_t.shape[0])}); refusing to silently drop padding mask (issue #1405)"
+            )
+        return flat_t[vm]
+
+    def _accum_stream(
+        t4: torch.Tensor,
+        layer_idx: int,
+        counts: dict[int, int],
+        sums: dict[int, torch.Tensor],
+        sqs: dict[int, torch.Tensor],
+        where: str,
+    ) -> int:
+        flat = _mask_select(t4.reshape(-1, int(t4.shape[-2]), int(t4.shape[-1])), where=where)
+        n = int(flat.shape[0])
+        if n == 0:
+            return 0
+        s_vec = flat.sum(dim=0)
+        sq_vec = (flat * flat).sum(dim=-1).sum(dim=0)
+        counts[layer_idx] = counts.get(layer_idx, 0) + n
+        sums[layer_idx] = s_vec if layer_idx not in sums else (sums[layer_idx] + s_vec)
+        sqs[layer_idx] = sq_vec if layer_idx not in sqs else (sqs[layer_idx] + sq_vec)
+        return n
+
+    handles = []
+    for idx, block in enumerate(layers):
+        def _post_hook(mod, inputs, kwargs, output, layer_idx=idx):
+            in_primary = inputs[0] if inputs else None
+            if in_primary is None and isinstance(kwargs, Mapping):
+                for key in ("hidden_states", "x", "inputs", "stream_states", "streams"):
+                    cand = kwargs.get(key)
+                    if isinstance(cand, torch.Tensor):
+                        in_primary = cand
+                        break
+                if in_primary is None:
+                    _skip_kw = {
+                        "attention_mask", "causal_mask", "position_ids", "cache_position",
+                        "past_key_values", "position_embeddings", "cu_seqlens",
+                    }
+                    for k_name, cand in kwargs.items():
+                        if k_name in _skip_kw or "mask" in str(k_name).lower():
+                            continue
+                        if isinstance(cand, torch.Tensor) and cand.is_floating_point() and _is_stream_shape(cand):
+                            in_primary = cand
+                            break
+            out_primary = output[0] if isinstance(output, tuple) else output
+            s_in = _to_streams_4d(in_primary)
+            s_out = _to_streams_4d(out_primary)
+            if s_in is not None:
+                _accum_stream(s_in, layer_idx, in_count, in_sum, in_sq, f"layer {layer_idx} input streams")
+            if s_out is not None:
+                _accum_stream(s_out, layer_idx, out_count, out_sum, out_sq, f"layer {layer_idx} output streams")
+            if s_in is not None and s_out is not None:
+                capture_pos[layer_idx] = "input+output"
+            elif s_in is not None:
+                capture_pos[layer_idx] = "input"
+            elif s_out is not None:
+                capture_pos[layer_idx] = "output"
+
+            wd = getattr(mod, "last_write_delta", None)
+            if isinstance(wd, torch.Tensor):
+                w4 = _to_streams_4d(wd)
+                if w4 is not None:
+                    w_flat = _mask_select(
+                        w4.reshape(-1, int(w4.shape[-2]), int(w4.shape[-1])),
+                        where=f"layer {layer_idx} write_delta",
+                    )
+                    w_sq = (w_flat * w_flat).sum(dim=-1).sum(dim=0)
+                    write_sq[layer_idx] = w_sq if layer_idx not in write_sq else (write_sq[layer_idx] + w_sq)
+            else:
+                wg = getattr(mod, "last_write_gate", None)
+                yo = getattr(mod, "last_sublayer_output", None)
+                if isinstance(wg, torch.Tensor) and isinstance(yo, torch.Tensor):
+                    wg_f = _mask_select(
+                        wg.detach().to(device="cpu", dtype=torch.float64).reshape(-1, int(wg.shape[-1])),
+                        where=f"layer {layer_idx} write_gate",
+                    )
+                    yo_f = _mask_select(
+                        yo.detach().to(device="cpu", dtype=torch.float64).reshape(-1, int(yo.shape[-1])),
+                        where=f"layer {layer_idx} sublayer_output",
+                    )
+                    y_sq = (yo_f * yo_f).sum(dim=-1, keepdim=True)
+                    w_sq = ((wg_f * wg_f) * y_sq).sum(dim=0)
+                    write_sq[layer_idx] = w_sq if layer_idx not in write_sq else (write_sq[layer_idx] + w_sq)
+                    yo_s = yo_f.sum(dim=0)
+                    sub_out_sum[layer_idx] = yo_s if layer_idx not in sub_out_sum else (sub_out_sum[layer_idx] + yo_s)
+            rg = getattr(mod, "last_read_gate", None)
+            if isinstance(rg, torch.Tensor):
+                rg_f = _mask_select(
+                    rg.detach().to(device="cpu", dtype=torch.float64).reshape(-1, int(rg.shape[-1])),
+                    where=f"layer {layer_idx} read_gate",
+                )
+                r_sum = rg_f.abs().sum(dim=0)
+                read_abs[layer_idx] = r_sum if layer_idx not in read_abs else (read_abs[layer_idx] + r_sum)
+
+        handles.append(block.register_forward_hook(_post_hook, with_kwargs=True))
+
+    # Inspect model.forward signature once upfront instead of catching TypeError (which could double-accumulate hooks).
+    pass_use_cache = False
+    try:
+        sig = inspect.signature(model.forward)
+        params = sig.parameters
+        if "use_cache" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            pass_use_cache = True
+    except (TypeError, ValueError):
+        pass_use_cache = False
+
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    try:
+        prompts = list(prompt_set.prompts)
+        step = max(int(batch_size or 1), 1)
+        with torch.no_grad():
+            for start in range(0, len(prompts), step):
+                batch = prompts[start: start + step]
+                enc = _build_inputs(tokenizer, batch, device)
+                am = enc.get("attention_mask") if hasattr(enc, "get") else None
+                current_valid_mask[0] = (
+                    am.detach().to(device="cpu").reshape(-1).bool() if isinstance(am, torch.Tensor) else None
+                )
+                if pass_use_cache:
+                    model(**enc, use_cache=False)
+                else:
+                    model(**enc)
+    finally:
+        current_valid_mask[0] = None
+        for h in handles:
+            h.remove()
+        if was_training:
+            model.train()
+
+    observed_layers = sorted(set(in_count) | set(out_count))
+    if not observed_layers:
+        raise ValueError(
+            "no multi-stream residual tensors (B, T, S, H) or (B, T, S*H) were observed on decoder blocks "
+            "during calibration forward passes (issue #1405)"
+        )
+
+    diag = _finalize_stream_diagnostics_from_moments(
+        observed_layers,
+        in_count=in_count,
+        in_sum=in_sum,
+        in_sq=in_sq,
+        out_count=out_count,
+        out_sum=out_sum,
+        out_sq=out_sq,
+        write_sq=write_sq,
+        read_abs=read_abs,
+        sublayer_out_sum=sub_out_sum,
+        gw_by_layer=gw_by_layer,
+        intra_block_mlp_gw_by_layer=intra_mlp_gw_by_layer,
+        skipped_gw_by_layer=skipped_gw_by_layer,
+        constant_ratio_threshold=constant_ratio_threshold,
+        negligible_write_threshold=negligible_write_threshold,
+        protect_early_layers=protect_early_layers,
+        stream_capture_position=capture_pos,
+        num_layers=len(layers),
+        allow_input_as_output_fallback=False,
+    )
+    diag["constraints"] = build_mhc_ballast_constraints(diag, target="writer")
+    return diag
