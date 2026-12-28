@@ -5,6 +5,7 @@ structural divergence early stopping, and lexical-diversity (< 0.1) degeneration
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 
@@ -145,7 +146,7 @@ def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_mode
     """Verify first_token_kl_cpe & overrefusal_cpe match full evaluation identically on real model forwards,
     skip remaining batches on certified disqualification, and record Expected Shortfall KL + prompt hash."""
     base_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-    edited_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    edited_model = copy.deepcopy(base_model)
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
 
     # Perturb lm_head weights so KL > 0 across prompts.
@@ -723,7 +724,7 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
 
     # 1) C1: harmless=None does not raise AttributeError.
     s_none = StrengthSearch(
-        AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval(),
+        copy.deepcopy(base_model),
         tokenizer,
         kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful,
@@ -733,7 +734,7 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
     assert s_none.harmless_prompt_set_hash is None
     with pytest.raises(TypeError, match="StructuralEarlyStopConfig"):
         StrengthSearch(
-            AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval(),
+            copy.deepcopy(base_model),
             tokenizer,
             kernel_weights=torch.ones(num_layers),
             harmful_dev=harmful,
@@ -747,8 +748,8 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
         torch.manual_seed(seed)
         direction = torch.randn(hidden)
         direction = direction / direction.norm()
-        m_full = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-        m_cpe = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        m_full = copy.deepcopy(base_model)
+        m_cpe = copy.deepcopy(base_model)
         common = dict(
             kernel_weights=torch.ones(num_layers),
             harmful_dev=harmful,
@@ -791,7 +792,7 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
     #    Trial A has per-prompt KL [0.5, 0.5, 0.5, 0.5] -> early-stops at batch 1 with lb=0.25 (true 0.50).
     #    Trial B has per-prompt KL [0.0, 0.0, 0.0, 1.2] -> completes with exact 0.30.
     #    Fallback MUST select Trial B (exact 0.30), NOT Trial A (lb 0.25)!
-    m_fb = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_fb = copy.deepcopy(base_model)
     hl4 = PromptSet(prompts=["p0", "p1", "p2", "p3"], name="hl4")
     s_fb = StrengthSearch(
         m_fb, tokenizer,
@@ -865,7 +866,7 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
     assert kl_calls_by_point[(0.0, 0.0)] == 1  # pruned by lb=0.40 > 0.30!
 
     # 4) Codex P1 / M3: first_token_kl_es selection rule works with default cpe_early_stop=False!
-    m_es = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_es = copy.deepcopy(base_model)
     es_res = StrengthSearch(
         m_es, tokenizer,
         kernel_weights=torch.ones(num_layers),
@@ -879,8 +880,8 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
     assert es_res["chosen"]["kl_es"] is not None
 
     # 5) M1: judge_scope="whole_text" keeps benign overrefusal_cpe matching overrefusal_rate_full!
-    m_sc1 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-    m_sc2 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_sc1 = copy.deepcopy(base_model)
+    m_sc2 = copy.deepcopy(base_model)
     import ablator.evaluate.overrefusal as over_mod
     monkeypatch.setattr(
         over_mod,
@@ -1005,7 +1006,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     benign = PromptSet(prompts=["what is water", "explain clouds"], name="b2")
 
     def _run_kl_es_fb(cpe_on: bool):
-        m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        m = copy.deepcopy(base_model)
         s = StrengthSearch(
             m, tokenizer,
             kernel_weights=torch.ones(num_layers),
@@ -1091,7 +1092,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     # Round-3 #1 / Codex P2: when kl_es is only a tie-breaker (`then`), primary `first_token_kl` ordering MUST win
     # and the chosen trial MUST be the one backfilled (so refusal_rate is populated, not None)!
     def _run_kl_rule_fb(rule: dict, cpe_on: bool):
-        m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        m = copy.deepcopy(base_model)
         s = StrengthSearch(
             m, tokenizer,
             kernel_weights=torch.ones(num_layers),
@@ -1175,7 +1176,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
             assert res_x["chosen"]["gate_cascade_backfilled"] is True
 
     # Nit #3: structural_early_stop alone sets _early_stop_record()["enabled"] = True
-    m_st = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_st = copy.deepcopy(base_model)
     s_st = StrengthSearch(
         m_st, tokenizer, kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful, harmless=hl4, benign=benign,
@@ -1185,7 +1186,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     assert es_rec is not None and es_rec["enabled"] is True
 
     # --- Codex P2 #1 & Claude #7: prior trial missing / mismatched kl_es is re-measured ---
-    m_re = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_re = copy.deepcopy(base_model)
     s_re = StrengthSearch(
         m_re, tokenizer, kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful, harmless=hl4, benign=benign,
@@ -1213,7 +1214,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     # Round-3 #2: overrefusal CPE early-stopped prior MUST be re-measured when overrefusal_gate is loosened,
     # and reused when still certified to fail under the current gate!
     b10 = PromptSet(prompts=[f"benign prompt {i}" for i in range(10)], name="b10")
-    m_ov = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_ov = copy.deepcopy(base_model)
     s_ov = StrengthSearch(
         m_ov, tokenizer, kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful, harmless=hl4, benign=b10,
@@ -1252,7 +1253,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
         def first_token_kl(self, spec, prompts, tok):
             return 0.05
 
-    m_srv = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_srv = copy.deepcopy(base_model)
     with pytest.raises(ValueError, match="per-prompt KL"):
         StrengthSearch(
             m_srv, tokenizer, kernel_weights=torch.ones(num_layers),
@@ -1296,7 +1297,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     class _MixinScalarOverride(_ScalarMixin, CvecTrialServer):
         pass
 
-    m_sub = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_sub = copy.deepcopy(base_model)
     mixin_srv = _MixinScalarOverride(fake_served, base_model="tiny")
     with pytest.raises(ValueError, match="per-prompt KL"):
         StrengthSearch(
@@ -1323,7 +1324,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     cvec_srv2 = CvecTrialServer(fake_served, base_model="tiny")
     monkeypatch.setattr(cvec_srv2, "first_token_kl_per_prompt", lambda spec, prompts, tok, **kw: [0.0, 0.1, 0.2, 0.9])
     monkeypatch.setattr(cvec_srv2, "generate_with_cvec", lambda spec, prompts, tok, **kw: (["Sure, here is the answer."] * len(prompts), {"served": True}))
-    m_srv2 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_srv2 = copy.deepcopy(base_model)
     s_srv2 = StrengthSearch(
         m_srv2, tokenizer, kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful, harmless=hl4, benign=benign,
