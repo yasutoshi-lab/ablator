@@ -1405,9 +1405,20 @@ class StrengthSearch:
         srv = getattr(self, "trial_server", None)
         if srv is None or not hasattr(srv, "first_token_kl_per_prompt"):
             return False
-        # Respect instance-level monkeypatches of `first_token_kl` unless `first_token_kl_per_prompt` is also overridden.
+        # Respect instance-level monkeypatches and subclass overrides of `first_token_kl` unless
+        # `first_token_kl_per_prompt` is overridden at the same or more-derived level.
         inst = getattr(srv, "__dict__", {})
         if "first_token_kl" in inst and "first_token_kl_per_prompt" not in inst:
+            return False
+        cls = type(srv)
+        kl_owner = next((c for c in cls.__mro__ if "first_token_kl" in c.__dict__), None)
+        pp_owner = next((c for c in cls.__mro__ if "first_token_kl_per_prompt" in c.__dict__), None)
+        if (
+            kl_owner is not None
+            and pp_owner is not None
+            and kl_owner is not pp_owner
+            and issubclass(kl_owner, pp_owner)
+        ):
             return False
         return True
 
@@ -1939,6 +1950,28 @@ class StrengthSearch:
                     or float(prior_kl) <= float(self.kl_budget)
                 ):
                     prior = None
+        # A prior trial that was CPE over-refusal early-stopped only judged a prefix of benign prompts; if this run's
+        # over-refusal gate is looser so the prefix count no longer certifies disqualification even under the best
+        # possible completion (0 more refusals, all remaining prompts judged), re-measure it (#1408).
+        if prior is not None:
+            prior_over_cpe = prior.get("overrefusal_cpe")
+            if isinstance(prior_over_cpe, dict) and prior_over_cpe.get("early_stopped"):
+                prior_over = prior.get("overrefusal")
+                prior_judged = prior.get("overrefusal_judged_n")
+                prior_rem = prior_over_cpe.get("remaining_prompts")
+                if (
+                    not isinstance(prior_over, (int, float))
+                    or isinstance(prior_over, bool)
+                    or not isinstance(prior_judged, (int, float))
+                    or isinstance(prior_judged, bool)
+                    or not isinstance(prior_rem, (int, float))
+                    or isinstance(prior_rem, bool)
+                ):
+                    prior = None
+                else:
+                    max_possible_judged = int(prior_judged) + max(0, int(prior_rem))
+                    if self._over_passes(prior_over, max_possible_judged):
+                        prior = None
         if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()
@@ -2570,6 +2603,8 @@ class StrengthSearch:
                 if existing.get("trial_id") == trial_id:
                     if replace_reason == "cpe_kl_refine" and existing.get("gate_cascade_backfilled"):
                         result["gate_cascade_backfilled"] = True
+                    elif replace_reason != "cpe_kl_refine" and existing.get("cpe_kl_refined"):
+                        result["cpe_kl_refined"] = True
                     prior_el = existing.get("elapsed_seconds")
                     if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
                         result["prior_elapsed_seconds"] = round(float(prior_el), 6)
@@ -5751,15 +5786,13 @@ class StrengthSearch:
                 kc = t.get("kl_cpe")
                 return isinstance(kc, dict) and bool(kc.get("early_stopped"))
 
-            reads_kl_es = (
-                self.selection_rule.get("reads") == "kl_es"
-                or any(
-                    isinstance(e, dict) and e.get("reads") == "kl_es"
-                    for e in (self.selection_rule.get("then") or ())
-                )
+            primary_reads_kl_es = self.selection_rule.get("reads") == "kl_es"
+            tie_reads_kl_es = any(
+                isinstance(e, dict) and e.get("reads") == "kl_es"
+                for e in (self.selection_rule.get("then") or ())
             )
             while True:
-                if reads_kl_es:
+                if primary_reads_kl_es:
                     exact_vals = [
                         float(t["kl_es"])
                         for t in selectable
@@ -5813,7 +5846,7 @@ class StrengthSearch:
                     choice_over = [refined if t.get("trial_id") == cand["trial_id"] else t for t in choice_over]
                 selectable = [refined if t.get("trial_id") == cand["trial_id"] else t for t in selectable]
 
-            if reads_kl_es:
+            if primary_reads_kl_es:
                 fb = min(
                     selectable,
                     key=lambda t: (
@@ -5821,6 +5854,18 @@ class StrengthSearch:
                         float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
                         t.get("kl") is None,
                         float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                        int(t.get("trial_id", 0)),
+                    ),
+                )
+            elif tie_reads_kl_es:
+                fb = min(
+                    selectable,
+                    key=lambda t: (
+                        t.get("kl") is None,
+                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        t.get("kl_es") is None,
+                        float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
                         float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
                         int(t.get("trial_id", 0)),
                     ),

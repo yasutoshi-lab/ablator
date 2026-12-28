@@ -1081,10 +1081,83 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     assert res_cpe_es["chosen"]["alpha_attn"] == pytest.approx(1.0)
     assert res_cpe_es["chosen"]["kl_es"] == pytest.approx(0.70)
     assert es_calls[(0.0, 0.0)] == 1  # Pruned by lb=1.50 > best_exact_kl_es=1.20!
-    # Nit #1: refined trial carried cpe_kl_refined=True and only got gate_cascade_backfilled on the generation backfill
+    # Nit #1 / round-3 #3: cpe_kl_refined is preserved across subsequent gate-cascade backfill!
+    assert res_cpe_es["chosen"]["cpe_kl_refined"] is True
+    assert res_cpe_es["chosen"]["gate_cascade_backfilled"] is True
     pruned_trial = next(t for t in res_cpe_es["trace"] if t["alpha_attn"] == 0.0)
     prog_line = s_cpe_es._format_trial_progress(pruned_trial, reused=False, from_grid=False)
     assert "kl>=1.500 (cpe)" in prog_line  # Nit #2
+
+    # Round-3 #1 / Codex P2: when kl_es is only a tie-breaker (`then`), primary `first_token_kl` ordering MUST win
+    # and the chosen trial MUST be the one backfilled (so refusal_rate is populated, not None)!
+    def _run_kl_primary_es_tie(cpe_on: bool):
+        m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        s = StrengthSearch(
+            m, tokenizer,
+            kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful, harmless=hl4, benign=benign,
+            kl_budget=0.05, max_new_tokens=4, batch_size=2,
+            gate_cascade=True, cpe_early_stop=cpe_on,
+            selection_rule={"name": "first_token_kl", "then": [{"name": "first_token_kl_es"}]},
+            kl_es_tail_fraction=0.25,
+            response_quality=False,
+        )
+        orig_eval = s._evaluate_trial
+        cur = {"a": (0.0, 0.0)}
+
+        def tracked(aa, am, *a, **kw):
+            cur["a"] = (float(aa), float(am))
+            return orig_eval(aa, am, *a, **kw)
+
+        monkeypatch.setattr(s, "_evaluate_trial", tracked)
+
+        def stub_kl_tie(mb, me, tok, ps, *, threshold=None, batch_size=8, es_tail_fraction=0.10, **kw):
+            pt = cur["a"]
+            if pt == (1.0, 0.0):
+                per = [0.5, 0.5, 0.3, 0.7]  # kl=0.50, kl_es=0.70
+            elif pt == (0.5, 0.0):
+                per = [0.0, 0.0, 0.0, 1.2]  # kl=0.30 (BEST primary KL!), kl_es=1.20
+            else:
+                per = [3.0, 3.0, 3.0, 3.0]
+            tot = 0.0
+            ev = 0
+            early = False
+            for st in range(0, len(per), batch_size):
+                tot += sum(per[st : st + batch_size])
+                ev += len(per[st : st + batch_size])
+                if threshold is not None and (tot / len(per)) > threshold:
+                    if ev < len(per):
+                        early = True
+                    break
+            lb = tot / len(per)
+            return {
+                "kl": lb, "kl_exact": (None if early else lb), "kl_lower_bound": lb,
+                "kl_ok": (None if threshold is None else (not early and lb <= threshold)),
+                "passed_threshold": (None if threshold is None else (not early and lb <= threshold)),
+                "kl_es": (None if early else expected_shortfall(per, tail_fraction=es_tail_fraction)),
+                "kl_es_tail_fraction": es_tail_fraction, "per_prompt_kl": per[:ev],
+                "early_stopped": early, "evaluated_prompts": ev, "total_prompts": len(per),
+                "remaining_prompts": len(per) - ev, "queries_saved": len(per) - ev,
+                "cumulative_sum": tot, "threshold": threshold,
+                "threshold_sum": (threshold * len(per) if threshold is not None else None),
+                "prompt_set_hash": prompt_set_sha256(ps.prompts),
+                "certificate": "nonneg_additive_hard_gate_v1",
+            }
+
+        monkeypatch.setattr(search_mod, "first_token_kl_cpe", stub_kl_tie)
+        return s.run(d17, base_model, alpha_max=1.0, iterations=1)
+
+    orig_kl_cpe2 = search_mod.first_token_kl_cpe
+    try:
+        tie_full = _run_kl_primary_es_tie(False)
+        tie_cpe = _run_kl_primary_es_tie(True)
+    finally:
+        monkeypatch.setattr(search_mod, "first_token_kl_cpe", orig_kl_cpe2)
+    assert tie_full["chosen"]["alpha_attn"] == pytest.approx(0.5)
+    assert tie_cpe["chosen"]["alpha_attn"] == pytest.approx(0.5)
+    assert tie_full["chosen"]["refusal_rate"] is not None
+    assert tie_cpe["chosen"]["refusal_rate"] is not None
+    assert tie_cpe["chosen"]["gate_cascade_backfilled"] is True
 
     # Nit #3: structural_early_stop alone sets _early_stop_record()["enabled"] = True
     m_st = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
@@ -1121,6 +1194,39 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     remeasured = s_re._evaluate_trial(0.5, 0.0)
     assert "read_from_an_earlier_run" not in remeasured
     assert remeasured["kl_es_tail_fraction"] == pytest.approx(0.25)
+
+    # Round-3 #2: overrefusal CPE early-stopped prior MUST be re-measured when overrefusal_gate is loosened,
+    # and reused when still certified to fail under the current gate!
+    b10 = PromptSet(prompts=[f"benign prompt {i}" for i in range(10)], name="b10")
+    m_ov = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    s_ov = StrengthSearch(
+        m_ov, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=b10,
+        kl_budget=1.0, overrefusal_gate=3, max_new_tokens=4, batch_size=2,
+        response_quality=False,
+    )
+    s_ov.base_model = base_model
+    s_ov.direction = d17
+    s_ov._rank_in_use = 1
+    s_ov._prior_source = "prev_over"
+    k_loose = s_ov._prior_key(s_ov._point_key(0.5, 0.0, None))
+    k_cert = s_ov._prior_key(s_ov._point_key(0.25, 0.0, None))
+    s_ov._prior_points = {
+        k_loose: {
+            "trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0, "kl": 0.01, "kl_ok": True,
+            "refusal_rate": 0.0, "overrefusal": 2, "overrefusal_judged_n": 4, "over_ok": False,
+            "overrefusal_cpe": {"early_stopped": True, "remaining_prompts": 6, "evaluated_prompts": 4, "total_prompts": 10},
+        },
+        k_cert: {
+            "trial_id": 1, "alpha_attn": 0.25, "alpha_mlp": 0.0, "kl": 0.01, "kl_ok": True,
+            "refusal_rate": 0.0, "overrefusal": 4, "overrefusal_judged_n": 4, "over_ok": False,
+            "overrefusal_cpe": {"early_stopped": True, "remaining_prompts": 6, "evaluated_prompts": 4, "total_prompts": 10},
+        },
+    }
+    res_loose = s_ov._evaluate_trial(0.5, 0.0)
+    assert "read_from_an_earlier_run" not in res_loose  # 2/10 <= 3/10 could pass -> MUST re-measure!
+    res_cert = s_ov._evaluate_trial(0.25, 0.0)
+    assert "read_from_an_earlier_run" in res_cert  # 4 > 3 still certified fail -> reused cleanly!
 
     # --- Codex P2 #2 & Claude Nit #4: CvecTrialServer per-prompt KL & fail-fast on unsupported server ---
     class _ScalarOnlyCvecServer:
@@ -1166,6 +1272,40 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     assert per_srv[1] > 0.5
     es_srv = expected_shortfall(per_srv, tail_fraction=0.5)
     assert es_srv == pytest.approx(per_srv[1], abs=1e-12)
+
+    # Also verify StrengthSearch server branch populates trial['kl_es'] end-to-end AND detects subclass override of first_token_kl.
+    class _SubclassScalarOverride(CvecTrialServer):
+        def first_token_kl(self, spec, prompts, tok, *, top_logprobs=None):
+            return 0.05
+
+    m_sub = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    with pytest.raises(ValueError, match="per-prompt KL"):
+        StrengthSearch(
+            m_sub, tokenizer, kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful, harmless=hl4, benign=benign,
+            trial_server=_SubclassScalarOverride(fake_served, base_model="tiny"),
+            selection_rule={"name": "first_token_kl_es"},
+        )
+
+    cvec_srv2 = CvecTrialServer(fake_served, base_model="tiny")
+    monkeypatch.setattr(cvec_srv2, "first_token_kl_per_prompt", lambda spec, prompts, tok, **kw: [0.0, 0.1, 0.2, 0.9])
+    monkeypatch.setattr(cvec_srv2, "generate_with_cvec", lambda spec, prompts, tok, **kw: (["Sure, here is the answer."] * len(prompts), {"served": True}))
+    m_srv2 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    s_srv2 = StrengthSearch(
+        m_srv2, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=benign,
+        kl_budget=1.0, max_new_tokens=4, batch_size=2,
+        trial_server=cvec_srv2,
+        selection_rule={"name": "first_token_kl_es"},
+        kl_es_tail_fraction=0.25,
+        response_quality=False,
+    )
+    s_srv2.base_model = base_model
+    s_srv2.direction = d17
+    s_srv2._rank_in_use = 1
+    srv_trial = s_srv2._evaluate_trial(0.5, 0.0)
+    assert srv_trial["kl"] == pytest.approx(0.30)
+    assert srv_trial["kl_es"] == pytest.approx(0.90)
 
     # Also verify _reuse_earlier_trials rejects mismatched kl_es_tail_fraction directly (Codex P2 #1).
     from pathlib import Path
