@@ -2507,6 +2507,7 @@ def run_colab_pipeline(
         publish_succeeded = False
         session_lost_on_server = False
         driver_stop_unverified = False
+        phase_b_stop_unverified = False
         unverified_stop_label = "remote driver"
 
         def _stop_driver_verified(
@@ -2515,7 +2516,7 @@ def run_colab_pipeline(
             phase_label: str = "remote driver",
             record_prefix: str = "driver",
         ) -> bool:
-            nonlocal session_lost_on_server, driver_stop_unverified, unverified_stop_label
+            nonlocal session_lost_on_server, driver_stop_unverified, phase_b_stop_unverified, unverified_stop_label
             if session_lost_on_server:
                 return True
             stop_py = _build_remote_phase_a_reap_script(
@@ -2536,6 +2537,8 @@ def run_colab_pipeline(
                 session_lost_on_server = True
                 return True
             driver_stop_unverified = True
+            if record_prefix == "phase_b":
+                phase_b_stop_unverified = True
             unverified_stop_label = phase_label
             record[f"{record_prefix}_stop_verified"] = False
             record[f"{record_prefix}_stop_error"] = stop_detail[:200]
@@ -2580,12 +2583,27 @@ def run_colab_pipeline(
             )
             phase_a_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started (token-isolated pre-publish); streaming log to {local_log_path}...")
-            job_rc, budget_exceeded = _launch_and_monitor_driver(
-                pre_driver,
-                started_mono=job_started_mono,
-                snapshot_procs_file=REMOTE_PRE_PHASE_A_PROCS_FILE,
-                extra_env={REMOTE_DRIVER_NONCE_ENV: phase_a_nonce},
-            )
+            try:
+                job_rc, budget_exceeded = _launch_and_monitor_driver(
+                    pre_driver,
+                    started_mono=job_started_mono,
+                    snapshot_procs_file=REMOTE_PRE_PHASE_A_PROCS_FILE,
+                    extra_env={REMOTE_DRIVER_NONCE_ENV: phase_a_nonce},
+                )
+            except Exception as phase_a_exc:  # noqa: BLE001
+                record["monitor_error"] = str(phase_a_exc)
+                session_lost_on_server = "no longer active on the server" in str(phase_a_exc)
+                print(
+                    f"[ablator-colab] ERROR while monitoring Phase A: {phase_a_exc}"
+                    + (
+                        "; session is no longer active on server."
+                        if session_lost_on_server
+                        else "; verifying Phase A stop and attempting artifact recovery."
+                    ),
+                    file=sys.stderr,
+                )
+                job_rc = 1
+                budget_exceeded = False
             if job_rc == 0:
                 phase_a_succeeded = True
             if job_rc == 0 and not budget_exceeded:
@@ -2632,6 +2650,10 @@ def run_colab_pipeline(
                             )
                             job_rc = 124
                             budget_exceeded = True
+                            # Verify no surviving Phase A child is still writing before recovery pull.
+                            _stop_driver_verified(
+                                phase_a_nonce, phase_label="Phase A driver", record_prefix="driver"
+                            )
 
                     if not budget_exceeded:
                         # Fail-closed descendant cleanup via pure-Python /proc inspection: kills and verifies
@@ -2643,6 +2665,13 @@ def run_colab_pipeline(
                         reap_stdout = reap_proc.stdout or ""
                         if reap_proc.returncode != 0 or "__ABLATOR_REAP_CLEAN__" not in reap_stdout:
                             detail = (reap_proc.stderr or reap_stdout or f"rc={reap_proc.returncode}").strip()
+                            if "no longer active on the server" in detail:
+                                session_lost_on_server = True
+                            else:
+                                driver_stop_unverified = True
+                                unverified_stop_label = "Phase A driver"
+                                record["driver_stop_verified"] = False
+                                record["driver_stop_error"] = detail[:200]
                             raise RuntimeError(
                                 f"Refusing to upload HF_TOKEN because Phase A descendant cleanup could not be "
                                 f"confirmed ({detail[:200]})"
@@ -2708,7 +2737,8 @@ def run_colab_pipeline(
                             _scrub_phase_b_env()
                 except Exception as phase_b_exc:  # noqa: BLE001
                     record["phase_b_error"] = str(phase_b_exc)
-                    session_lost_on_server = "no longer active on the server" in str(phase_b_exc)
+                    if "no longer active on the server" in str(phase_b_exc):
+                        session_lost_on_server = True
                     print(
                         f"[ablator-colab] ERROR during isolated [7] publish stage: {phase_b_exc}"
                         + (
@@ -2723,8 +2753,8 @@ def run_colab_pipeline(
                         _scrub_phase_b_env()
                     job_rc = 1
                     publish_succeeded = False
-            elif job_rc != 0 or budget_exceeded:
-                # Phase A ended non-zero or hit budget cutoff (monitor only sent SIGTERM); verify full stop
+            else:
+                # Phase A ended non-zero, hit budget cutoff, or errored during monitoring; verify full stop
                 # before pulling artifacts so no concurrent writer races pull_run_dir.
                 _stop_driver_verified(phase_a_nonce, phase_label="Phase A driver", record_prefix="driver")
         else:
@@ -2734,15 +2764,30 @@ def run_colab_pipeline(
                 _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
             single_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
-            job_rc, budget_exceeded = _launch_and_monitor_driver(
-                driver_script,
-                started_mono=job_started_mono,
-                extra_env={REMOTE_DRIVER_NONCE_ENV: single_nonce},
-            )
+            try:
+                job_rc, budget_exceeded = _launch_and_monitor_driver(
+                    driver_script,
+                    started_mono=job_started_mono,
+                    extra_env={REMOTE_DRIVER_NONCE_ENV: single_nonce},
+                )
+            except Exception as mon_exc:  # noqa: BLE001
+                record["monitor_error"] = str(mon_exc)
+                session_lost_on_server = "no longer active on the server" in str(mon_exc)
+                print(
+                    f"[ablator-colab] ERROR while monitoring remote job: {mon_exc}"
+                    + (
+                        "; session is no longer active on server."
+                        if session_lost_on_server
+                        else "; verifying remote driver stop and attempting artifact recovery."
+                    ),
+                    file=sys.stderr,
+                )
+                job_rc = 1
+                budget_exceeded = False
             publish_succeeded = bool(will_publish and job_rc == 0)
             if job_rc != 0 or budget_exceeded:
                 # Verify single-phase driver has fully exited (TERM -> KILL) before pulling artifacts
-                # (critical after budget cutoff where monitor only sent SIGTERM) and scrub REMOTE_ENV_FILE.
+                # (critical after budget cutoff or monitor failure) and scrub REMOTE_ENV_FILE.
                 _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
                 if need_remote_token:
                     _scrub_remote_env_file()
@@ -2757,7 +2802,7 @@ def run_colab_pipeline(
 
         if driver_stop_unverified:
             record["recovery_skipped_unverified_stop"] = True
-            if unverified_stop_label == "Phase B publish driver":
+            if phase_b_stop_unverified:
                 record["recovery_skipped_unverified_phase_b_stop"] = True
             if not budget_exceeded:
                 preserve_for_pull_recovery = True

@@ -1150,7 +1150,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         uv_path="/usr/local/bin/uv",
     )
 
-    # 1. Reap failure MUST abort HF_TOKEN upload (fail-closed) AND recover Phase A weights via pull_artifacts=True!
+    # 1. Phase A reap failure (survivors remain after SIGKILL!) MUST abort HF_TOKEN upload (fail-closed),
+    #    MUST NOT pull concurrently while survivors are running, and MUST preserve the session for manual recovery!
     class _ReapFailRunner(_FakeRunner):
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or ""):
@@ -1168,7 +1169,11 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     )
     assert rc_reap == 1
     assert r_reap.written_env is None, "HF_TOKEN MUST NOT be uploaded when descendant cleanup fails"
-    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_reap.calls)
+    assert not any(c[0] == "pull_run_dir" for c in r_reap.calls), "Must not pull concurrently while Phase A survivors remain"
+    assert ("stop_session", "sess-r4") not in r_reap.calls, "Must preserve session when Phase A stop is unverified"
+    rec_reap = json.loads((tmp_path / "runs/test/reap-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_reap["recovery_skipped_unverified_stop"] is True
+    assert rec_reap["session_preserved_for_pull_recovery"] is True
 
     # 2. Exception during Phase B token upload/launch still routes into pull recovery instead of destroying weights!
     class _PhaseBExceptionRunner(_FakeRunner):
@@ -1756,6 +1761,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
                 self.reap_calls += 1
+                self.calls.append(("reap_stop", session_name))
             return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
         def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
@@ -1784,11 +1790,59 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         )
     assert rc_sp_cut == 124
     assert r_sp_bud.reap_calls == 1, "Single-phase budget cutoff MUST run verified TERM->KILL stop reaper"
+    reap_idx = next(i for i, c in enumerate(r_sp_bud.calls) if c[0] == "reap_stop")
+    pull_idx = next(i for i, c in enumerate(r_sp_bud.calls) if c[0] == "pull_run_dir")
+    assert reap_idx < pull_idx, "Verified stop reaper MUST execute BEFORE pull_run_dir"
     rec_sp_cut = json.loads((tmp_path / "runs/test/sp-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
     assert rec_sp_cut["driver_stop_verified"] is True
 
+    # 9d. Phase A & single-phase monitoring failure (12 malformed headers) routes through verified stop + recovery
+    #     (pulling exported artifacts when stop is verified; preserving session when stop is unverified)!
+    class _PhaseAMalformedRecoveryRunner(_FakeRunner):
+        def __init__(self, *, unverified_stop: bool = False, **kw):
+            super().__init__(**kw)
+            self.unverified_stop = unverified_stop
+            self.reap_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_HAS_ARTIFACTS__\n", stderr="")
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+                if self.unverified_stop:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__::1:\n", stderr=b"")
+
+    r_pa_rec = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m", run_dir="runs/test/pa-mf-rec", session_name="sess-r4", poll_seconds=0.0, repo_root=tmp_path, runner=r_pa_rec
+    ) == 1
+    assert r_pa_rec.reap_calls == 1
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pa_rec.calls)
+
+    r_sp_unv = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-unv",
+        session_name="sess-r4",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_unv,
+    ) == 1
+    assert r_sp_unv.reap_calls == 1
+    assert not any(c[0] == "pull_run_dir" for c in r_sp_unv.calls)
+    assert ("stop_session", "sess-r4") not in r_sp_unv.calls
+    rec_sp_unv = json.loads((tmp_path / "runs/test/sp-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_sp_unv["session_preserved_for_pull_recovery"] is True
+
     # 10. Invalid poll-header alive field is retried instead of aborting a running job, AND 12 consecutive
-    #     malformed headers with cu_budget=None fail cleanly with RuntimeError instead of hanging forever!
+    #     malformed OR headerless outputs with cu_budget=None fail cleanly with RuntimeError!
     class _BadAliveThenOkRunner:
         def __init__(self):
             self.calls = 0
@@ -1805,15 +1859,19 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     ) == (0, False)
     assert bad_alive_r.calls == 2
 
-    class _AlwaysMalformedHeaderRunner:
-        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__::1:\n", stderr=b"")
+    for bad_payload in (b"__ABLATOR_META__::1:\n", b"banner without newline or prefix"):
+        class _AlwaysMalformedHeaderRunner:
+            def __init__(self, payload: bytes):
+                self._payload = payload
 
-    with pytest.raises(RuntimeError, match="consecutive malformed poll headers"):
-        colab.monitor_remote_job(
-            _AlwaysMalformedHeaderRunner(),
-            "sess-mf",
-            local_log_path=tmp_path / "mf.log",
-            poll_seconds=0.0,
-            stream_to_stdout=False,
-        )
+            def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=self._payload, stderr=b"")
+
+        with pytest.raises(RuntimeError, match="consecutive malformed poll headers"):
+            colab.monitor_remote_job(
+                _AlwaysMalformedHeaderRunner(bad_payload),
+                "sess-mf",
+                local_log_path=tmp_path / "mf.log",
+                poll_seconds=0.0,
+                stream_to_stdout=False,
+            )
