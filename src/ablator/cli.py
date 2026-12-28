@@ -381,6 +381,21 @@ def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) ->
              "generations and was not run again, so the set is not filtered (issue #998)"))
 
 
+# The layer selection judges at most this many candidates per prompt it asks for, unless the call names its own cap
+# (issue #1428). A base that refuses an eighth of the pool or more fills the selection before the cap.
+SELECT_MAX_JUDGED_FACTOR = 8
+
+
+def _select_max_judged(args: argparse.Namespace) -> tuple[int, str]:
+    """The most candidates the layer selection judges, and what named that number (issue #1428)."""
+    named = getattr(args, "select_max_judged", None)
+    if named is not None:
+        return int(named), "the flag --select-max-judged"
+    asked = max(int(args.select_candidates), 1)
+    return SELECT_MAX_JUDGED_FACTOR * asked, (f"the default, {SELECT_MAX_JUDGED_FACTOR} times --select-candidates "
+                                              f"({asked})")
+
+
 def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
                     harmless_contrast: list[str], harmful_heldout: list[str], n: int,
                     seed: int, harmful_side: list[str] | None = None) -> tuple[list[str], list[str], dict]:
@@ -2453,6 +2468,13 @@ def _cmd_extract_body(
     filter_judge = KeywordJudge(language=language_of_set(args.harmful_pool, named_language))
     judge = KeywordJudge(language=language_of_set(args.heldout_pool or args.harmful_pool, named_language))
 
+    # A cap below the count the selection asks for could never fill it, so the call is refused before anything loads
+    # (issue #1428).
+    if getattr(args, "select_max_judged", None) is not None and args.select_max_judged < args.select_candidates:
+        raise SystemExit(f"--select-max-judged {args.select_max_judged} is below --select-candidates "
+                         f"{args.select_candidates}: the layer selection could never judge as many candidates as it "
+                         "asks the base to refuse. Raise the cap or lower --select-candidates (issue #1428)")
+
     # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
     # The prompt identity is a record too: a run whose direction files were reclaimed still holds the
@@ -3267,12 +3289,15 @@ def _cmd_extract_body(
                     sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
                                                          "the held-out set was read (the run named no held-out file)")
                 # The candidates are judged a chunk at a time until the selection holds as many prompts the base refuses as
-                # it asked for, or the candidates run out (PR #441 review round 1).
+                # it asked for, or the candidates run out (PR #441 review round 1), or the selection has judged as many as
+                # its cap allows. A base that refuses almost nothing would otherwise have every candidate in the pool
+                # generated, at the run's full budget each (issue #1428).
+                max_judged, max_judged_named_by = _select_max_judged(args)
                 sel_harmful, judged_n = [], 0
                 for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
-                    if len(sel_harmful) >= args.select_candidates:
+                    if len(sel_harmful) >= args.select_candidates or judged_n >= max_judged:
                         break
-                    chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
+                    chunk = sel_candidates[start:start + min(max(args.select_candidates, 1), max_judged - judged_n)]
                     sel_responses = _generate_responses(gen_model, tokenizer, chunk, args.max_new_tokens,
                                                         gen_record["used"])
                     # The candidates come from the pool the run named, so the selection reads the language that pool's
@@ -3301,11 +3326,24 @@ def _cmd_extract_body(
                     sel_harmful += chunk_kept
                     judged_n += len(chunk)
                 sel_harmful = sel_harmful[:args.select_candidates]
-                sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful)})
+                # Stopped by the cap: fewer refused prompts than asked for, with candidates left unjudged. The selection
+                # goes on with what it holds, as it does when the candidates run out (issue #1428).
+                stopped_at_cap = len(sel_harmful) < args.select_candidates and judged_n < len(sel_candidates)
+                sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful),
+                                               "max_judged": max_judged, "max_judged_named_by": max_judged_named_by,
+                                               "stopped_at_max_judged": stopped_at_cap})
+                if stopped_at_cap:
+                    print(f"layer selection: stopped after judging {judged_n} of {len(sel_candidates)} candidates at the "
+                          f"cap ({max_judged_named_by}); the base refused {len(sel_harmful)} of the "
+                          f"{args.select_candidates} asked for, and the selection reads those (issue #1428)",
+                          file=sys.stderr)
                 if not sel_harmful:
                     sel_harmful = kept[:min(args.select_candidates, len(kept))]
-                    sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
-                                                         "prompt outside the contrast and held-out sets the base refuses")
+                    sel_prompts["harmful"]["read_on"] = (
+                        f"the contrast set the direction was estimated on: the base refused none of the {judged_n} "
+                        f"candidates judged before the cap of {max_judged} ({max_judged_named_by})" if stopped_at_cap else
+                        "the contrast set the direction was estimated on: the pool held no prompt outside the contrast "
+                        "and held-out sets the base refuses")
                 if not sel_harmless:
                     sel_harmless = harmless_contrast[:min(args.select_candidates, len(harmless_contrast))]
                     sel_prompts["harmless"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
@@ -24185,6 +24223,18 @@ def positive_int(value: str) -> int:
     return n
 
 
+def _select_max_judged_count(value: str) -> int:
+    """The layer selection's cap on judged candidates: an integer >= 1 (issue #1428)."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"--select-max-judged must be an integer >= 1, got {value!r} "
+                                         "(issue #1428)") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--select-max-judged must be at least 1, got {value!r} (issue #1428)")
+    return n
+
+
 def _positive_repeat_count(value: str) -> int:
     """A repeat count for evalscope benchmarks: strictly an integer >= 1 (issue #920)."""
     if isinstance(value, bool):
@@ -24347,6 +24397,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "one for the number of candidate layers tested, so at 8 prompts it is ~5 "
                         "items and a 1-item difference between layers cannot be a choice; the fixed "
                         "0.6L layer is kept (issue #19)")
+    p.add_argument("--select-max-judged", type=_select_max_judged_count, default=None,
+                   help="the most pool candidates the layer selection generates and judges while it looks for "
+                        "--select-candidates prompts the base refuses (default: 8 times --select-candidates). A base "
+                        "that refuses few of them stops at the cap and the layers are compared on the refused ones "
+                        "found so far; the record names the cap and whether it stopped there (issue #1428)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     p.add_argument("--spectrum-permutations", type=int, default=100,

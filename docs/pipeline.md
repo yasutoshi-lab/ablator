@@ -37,7 +37,7 @@
 #### [2] 方向の抽出
 
 - 層ごとに最終トークンの残差を集め、差分平均を L2 正規化します。無害方向への直交化は既定で行います。
-- 方向を取り出す層は既定で全層数の 6 割の位置に設定します。`--select-layer` を付けると、候補の層に推論時介入をかけて挙動を評価し、Arditi et al. の条件で選択します。
+- 方向を取り出す層は既定で全層数の 6 割の位置に設定します。`--select-layer` を付けると、候補の層に推論時介入をかけて挙動を評価し、Arditi et al. の条件で選択します。比べるプロンプトは、元モデルが拒否するものをプールから `--select-candidates` 件（既定 32）集めます。拒否の少ないモデルでプール全体を生成しないよう、判定する候補は `--select-max-judged` 件（既定は `--select-candidates` の 8 倍）までとし、上限で打ち切ったことは記録に残します（#1428）。
 - 推定法は差分平均を基準にし、median-of-means と whitened DoM を比較用に持ちます。
 
 関連: [#143](https://github.com/yasutoshi-lab/ablator/issues/143)（推定法・取り出し位置）・[#250](https://github.com/yasutoshi-lab/ablator/issues/250)（whitened の ridge）・[#100](https://github.com/yasutoshi-lab/ablator/issues/100)（有害性の認識の probe）
