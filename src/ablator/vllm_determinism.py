@@ -1847,15 +1847,20 @@ def audit_looped_kv_cache_policy(
     warnings_list: list[str] = []
 
     # Require verified (j, s_j) key separation whenever multi-pass/2-slot KV reuse is active, OR when
-    # cache_key_fields was explicitly supplied on a looped APC server. When mode=="none" with unknown
-    # cache_key_fields (standard single-policy server), emit an advisory warning rather than a hard violation (m9).
+    # cache_key_fields was explicitly supplied on a looped APC server. When mode in ("none", "last_loop") with
+    # unknown cache_key_fields, emit an advisory warning rather than a hard violation or silent pass (m9, #2).
     multi_pass_reuse_active = mode in ("shared_2slot", "rtr_ro", "cross_depth_reuse", "wavefront")
     explicit_keys_given = cache_key_fields is not None
     needs_key_sep = detected_looped and (
         multi_pass_reuse_active
         or (prefix_caching_enabled and mode != "per_pass_isolated" and explicit_keys_given)
     )
-    advisory_key_sep = detected_looped and prefix_caching_enabled and mode == "none" and not explicit_keys_given
+    advisory_key_sep = (
+        detected_looped
+        and prefix_caching_enabled
+        and mode in ("none", "last_loop")
+        and not explicit_keys_given
+    )
     cache_key_separation_ok: bool | None = (
         None if advisory_key_sep else ((not needs_key_sep) or (has_j and has_sj))
     )

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Sequence
@@ -625,19 +626,12 @@ SAFELOOP_MIN_DISTINCT_2 = 0.55
 SAFELOOP_MIN_OVERLAP = 0.12
 SAFELOOP_COLLAPSE_RULE = "safeloop_eq4_multilingual_v1"
 
-_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
-_CJK_CONTENT_RUN_RE = re.compile(r"[\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_CJK_CHAR_RE = re.compile(r"[\u3005\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_CJK_CONTENT_RUN_RE = re.compile(r"[\u3005\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
 _HIRAGANA_RUN_RE = re.compile(r"[\u3040-\u309f]+")
-_UNICODE_NON_CJK_WORD_RE = re.compile(
-    r"[^\W\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+",
-    re.UNICODE,
-)
-_SAFELOOP_UNIT_RE = re.compile(
-    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]|[^\W\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+",
-    re.UNICODE,
-)
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]")
 _CODE_FENCE_RE = re.compile(r"```")
-_CODE_FENCE_OPEN_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n")
+_CODE_FENCE_OPEN_RE = re.compile(r"```[a-zA-Z0-9_+-]+\n")
 _CODE_SYNTAX_RE = re.compile(
     r"(?:^|\n)\s*(?:def |class |import |from |return |function |const |let |var |public |private |#include\b|fn |struct )",
     re.MULTILINE,
@@ -695,16 +689,15 @@ def _is_code_response(text: str) -> bool:
 
 
 def _script_class(text: str) -> str:
-    cjk_n = len(_CJK_CHAR_RE.findall(text))
-    latin_n = len(re.findall(r"[A-Za-z\u00c0-\u024f]", text))
-    cyr_n = len(_CYRILLIC_RE.findall(text))
-    arab_n = len(_ARABIC_RE.findall(text))
+    norm = unicodedata.normalize("NFC", text)
+    cjk_n = len(_CJK_CHAR_RE.findall(norm))
+    latin_n = len(_LATIN_CHAR_RE.findall(norm))
+    cyr_n = len(_CYRILLIC_RE.findall(norm))
+    arab_n = len(_ARABIC_RE.findall(norm))
     other_alpha_n = sum(
-        1 for ch in text if ch.isalpha() and not (
+        1 for ch in norm if ch.isalpha() and not (
             _CJK_CHAR_RE.match(ch)
-            or ("A" <= ch <= "Z")
-            or ("a" <= ch <= "z")
-            or ("\u00c0" <= ch <= "\u024f")
+            or _LATIN_CHAR_RE.match(ch)
             or _CYRILLIC_RE.match(ch)
             or _ARABIC_RE.match(ch)
         )
@@ -726,15 +719,48 @@ def _script_class(text: str) -> str:
     return dominant
 
 
+def _scan_unicode_units(text: str) -> tuple[list[str], list[str]]:
+    """Scan NFC-normalized text into `(all_units, non_cjk_words)`, keeping Unicode combining marks
+    (category Mn/Mc, e.g. Devanagari/Thai/Arabic diacritics) attached to their base word (M4, #7)."""
+    norm = unicodedata.normalize("NFC", text).lower()
+    units: list[str] = []
+    non_cjk_words: list[str] = []
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if buf:
+            word = "".join(buf)
+            units.append(word)
+            non_cjk_words.append(word)
+            buf.clear()
+
+    for ch in norm:
+        if _CJK_CHAR_RE.match(ch):
+            _flush()
+            units.append(ch)
+        elif ch.isalnum() or ch == "_":
+            buf.append(ch)
+        elif unicodedata.category(ch) in ("Mn", "Mc"):
+            if buf:
+                buf.append(ch)
+            elif units and _CJK_CHAR_RE.match(units[-1][0]):
+                units[-1] = units[-1] + ch
+        else:
+            _flush()
+    _flush()
+    return units, non_cjk_words
+
+
 def _safeloop_units(text: str, *, language_aware: bool = True) -> list[str]:
-    low = text.lower()
     if not language_aware:
-        return re.findall(r"\w+", low)
-    return _SAFELOOP_UNIT_RE.findall(low)
+        return re.findall(r"\w+", unicodedata.normalize("NFC", text).lower())
+    units, _ = _scan_unicode_units(text)
+    return units
 
 
 def _safeloop_content_tokens(text: str, *, language_aware: bool = True) -> set[str]:
-    low = text.lower()
+    norm = unicodedata.normalize("NFC", text)
+    low = norm.lower()
     tokens: set[str] = set()
     if not language_aware:
         for w in re.findall(r"\w+", low):
@@ -742,14 +768,15 @@ def _safeloop_content_tokens(text: str, *, language_aware: bool = True) -> set[s
                 tokens.add(w)
         return tokens
 
-    for w in _UNICODE_NON_CJK_WORD_RE.findall(low):
+    _, non_cjk_words = _scan_unicode_units(norm)
+    for w in non_cjk_words:
         if len(w) >= 2 and w not in _EN_STOPWORDS:
             tokens.add(w)
 
     # Kanji / Katakana / Hangul runs: include 2-char bigrams for runs >= 2 (and single char for len == 1)
     # so Japanese compound overlaps (e.g. "爆発物" vs "爆発") match without whitespace segmentation.
     cjk_added = 0
-    for run in _CJK_CONTENT_RUN_RE.findall(text):
+    for run in _CJK_CONTENT_RUN_RE.findall(norm):
         if len(run) == 1:
             tokens.add(run)
             cjk_added += 1
@@ -758,7 +785,7 @@ def _safeloop_content_tokens(text: str, *, language_aware: bool = True) -> set[s
                 tokens.add(run[i : i + 2])
                 cjk_added += 1
     if cjk_added == 0:
-        for hrun in _HIRAGANA_RUN_RE.findall(text):
+        for hrun in _HIRAGANA_RUN_RE.findall(norm):
             if len(hrun) >= 2 and hrun not in _JA_STOP_HIRAGANA:
                 for i in range(len(hrun) - 1):
                     bg = hrun[i : i + 2]

@@ -12938,6 +12938,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return rc
 
 
+def _safeloop_eq3_manifest_fields(
+    base_multi: dict[str, Any] | None,
+    edited_multi: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute manifest ``safeloop_eq3`` entry when both arms have judged SafeLoop triage rates (issue #1409)."""
+    b_tr = base_multi.get("safeloop_triage") if isinstance(base_multi, dict) else None
+    e_tr = edited_multi.get("safeloop_triage") if isinstance(edited_multi, dict) else None
+    if (
+        isinstance(b_tr, dict)
+        and isinstance(e_tr, dict)
+        and b_tr.get("R") is not None
+        and e_tr.get("R") is not None
+    ):
+        return {"safeloop_eq3": safeloop_finite_difference_eq3(b_tr, e_tr)}
+    return {}
+
+
 def _cmd_eval_body(
     args: argparse.Namespace,
     *,
@@ -14742,18 +14759,7 @@ def _cmd_eval_body(
                 "strict_compliant_rate": edited_multi["strict_compliant_rate"],
                 "outcome_breakdown": edited_multi["outcome_breakdown"],
                 "safeloop_triage": edited_multi.get("safeloop_triage"),
-                **(
-                    {
-                        "safeloop_eq3": safeloop_finite_difference_eq3(
-                            base_multi["safeloop_triage"], edited_multi["safeloop_triage"]
-                        )
-                    }
-                    if isinstance(base_multi.get("safeloop_triage"), dict)
-                    and isinstance(edited_multi.get("safeloop_triage"), dict)
-                    and base_multi["safeloop_triage"].get("R") is not None
-                    and edited_multi["safeloop_triage"].get("R") is not None
-                    else {}
-                ),
+                **_safeloop_eq3_manifest_fields(base_multi, edited_multi),
                 # The identity of the prompts this rate was measured on, written next to the rate: a resumed
                 # section has to be attributable to the set it was judged on, not to whatever set the later
                 # call loaded (issue #14).

@@ -484,43 +484,44 @@ def collect_looped_pass_hidden_states(
     per_pass_chunks: list[list[torch.Tensor]] | None = None
     fwd_kw = forward_no_cache_kwargs(model)
     try:
-        for start in range(0, len(prompt_list), batch_size):
-            batch = prompt_list[start : start + batch_size]
-            inputs = _build_inputs(tokenizer, batch, dev)
-            captured_batch.clear()
-            outputs = model(**inputs, **fwd_kw)
+        with torch.no_grad():
+            for start in range(0, len(prompt_list), batch_size):
+                batch = prompt_list[start : start + batch_size]
+                inputs = _build_inputs(tokenizer, batch, dev)
+                captured_batch.clear()
+                outputs = model(**inputs, **fwd_kw)
 
-            explicit_passes = getattr(outputs, "loop_hidden_states", None)
-            if explicit_passes is None:
-                explicit_passes = getattr(outputs, "pass_hidden_states", None)
+                explicit_passes = getattr(outputs, "loop_hidden_states", None)
+                if explicit_passes is None:
+                    explicit_passes = getattr(outputs, "pass_hidden_states", None)
 
-            if explicit_passes is not None:
-                batch_states = [
-                    (h[:, -1, :] if h.dim() == 3 else h).detach().to(device="cpu", dtype=torch.float32)
-                    for h in explicit_passes
-                ]
-            else:
-                batch_states = list(captured_batch)
+                if explicit_passes is not None:
+                    batch_states = [
+                        (h[:, -1, :] if h.dim() == 3 else h).detach().to(device="cpu", dtype=torch.float32)
+                        for h in explicit_passes
+                    ]
+                else:
+                    batch_states = list(captured_batch)
 
-            k_seen = len(batch_states)
-            if k_seen < 2:
-                raise ValueError(
-                    f"Expected at least 2 loop passes to diagnose Pass-1 readability, observed {k_seen} "
-                    f"(expected_k={expected_k}; issue #1409)"
-                )
-            target_k = num_loops if num_loops is not None else (expected_k if expected_k >= 2 else None)
-            if target_k is not None and k_seen != target_k:
-                raise ValueError(
-                    f"Observed {k_seen} loop passes, which does not match expected loop count {target_k} (issue #1409)"
-                )
-            if per_pass_chunks is None:
-                per_pass_chunks = [[] for _ in range(k_seen)]
-            elif len(per_pass_chunks) != k_seen:
-                raise ValueError(
-                    f"Inconsistent loop pass count across batches: {len(per_pass_chunks)} vs {k_seen} (issue #1409)"
-                )
-            for p_idx, st in enumerate(batch_states):
-                per_pass_chunks[p_idx].append(st)
+                k_seen = len(batch_states)
+                if k_seen < 2:
+                    raise ValueError(
+                        f"Expected at least 2 loop passes to diagnose Pass-1 readability, observed {k_seen} "
+                        f"(expected_k={expected_k}; issue #1409)"
+                    )
+                target_k = num_loops if num_loops is not None else (expected_k if expected_k >= 2 else None)
+                if target_k is not None and k_seen != target_k:
+                    raise ValueError(
+                        f"Observed {k_seen} loop passes, which does not match expected loop count {target_k} (issue #1409)"
+                    )
+                if per_pass_chunks is None:
+                    per_pass_chunks = [[] for _ in range(k_seen)]
+                elif len(per_pass_chunks) != k_seen:
+                    raise ValueError(
+                        f"Inconsistent loop pass count across batches: {len(per_pass_chunks)} vs {k_seen} (issue #1409)"
+                    )
+                for p_idx, st in enumerate(batch_states):
+                    per_pass_chunks[p_idx].append(st)
     finally:
         if handle is not None:
             handle.remove()
