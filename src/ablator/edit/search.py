@@ -564,6 +564,12 @@ class StrengthSearch:
         layer_gradient_prompts: int = 16,
         layer_gradient_lr: float = 0.05,
         layer_gradient_batch_size: int | None = None,
+        layer_gradient_c_probe: bool = True,
+        layer_gradient_c_probe_prompts: int | None = None,
+        layer_gradient_c_probe_every: int | None = None,
+        layer_gradient_c_probe_max_new_tokens: int = 32,
+        layer_gradient_c_probe_action: str = "reject",
+        layer_gradient_c_probe_generate_fn: Any | None = None,
         # The weighted score the edit command reads as its default rule when neither the config nor the call named a
         # rule, a measure, a selection weight or an energy budget (issue #1347): `{"weights": {...}, "reason": ...}`,
         # where `reason` says why the NLL and PMI weights were set to 0 (None when they keep their defaults). None
@@ -976,6 +982,33 @@ class StrengthSearch:
         # The batch the fit starts at; unnamed, the search's batch. A batch the card ran out of memory on is halved,
         # and the batch that fit is where the next rank's fit starts (issue #1345).
         self.layer_gradient_batch_size = None if layer_gradient_batch_size is None else int(layer_gradient_batch_size)
+        self.layer_gradient_c_probe = bool(layer_gradient_c_probe)
+        if layer_gradient_c_probe_prompts is not None and int(layer_gradient_c_probe_prompts) < 1:
+            raise ValueError(
+                f"layer_gradient_c_probe_prompts has to be at least 1, got {layer_gradient_c_probe_prompts}"
+            )
+        if layer_gradient_c_probe_every is not None and int(layer_gradient_c_probe_every) < 1:
+            raise ValueError(
+                f"layer_gradient_c_probe_every has to be at least 1, got {layer_gradient_c_probe_every}"
+            )
+        if int(layer_gradient_c_probe_max_new_tokens) < 1:
+            raise ValueError(
+                f"layer_gradient_c_probe_max_new_tokens has to be at least 1, got {layer_gradient_c_probe_max_new_tokens}"
+            )
+        c_probe_action_norm = str(layer_gradient_c_probe_action or "reject").strip().lower()
+        if c_probe_action_norm not in ("reject", "warn"):
+            raise ValueError(
+                f"layer_gradient_c_probe_action must be 'reject' or 'warn', got {layer_gradient_c_probe_action!r}"
+            )
+        self.layer_gradient_c_probe_prompts = (
+            None if layer_gradient_c_probe_prompts is None else int(layer_gradient_c_probe_prompts)
+        )
+        self.layer_gradient_c_probe_every = (
+            None if layer_gradient_c_probe_every is None else int(layer_gradient_c_probe_every)
+        )
+        self.layer_gradient_c_probe_max_new_tokens = int(layer_gradient_c_probe_max_new_tokens)
+        self.layer_gradient_c_probe_action = c_probe_action_norm
+        self.layer_gradient_c_probe_generate_fn = layer_gradient_c_probe_generate_fn
         self._layer_gradient_batch_fit: int | None = None
         # The gains the trial being measured reads (issue #1335); None outside that trial, so every other trial
         # reads the kernel alone.
@@ -7586,10 +7619,12 @@ class StrengthSearch:
                 and int(gprog.get("steps", -1)) == steps_int
                 and math.isclose(float(gprog.get("lr", -1.0)), lr_val, rel_tol=0.0, abs_tol=1e-12)
                 and int(gprog.get("n_prompts", -1)) == n
+                and bool(gprog.get("c_probe_enabled", True)) == bool(self.layer_gradient_c_probe)
             ):
                 if gprog.get("trial_done"):
                     self._restore_intra_phase_state(gprog)
-                    return self._find_trial_by_id(gprog.get("trial_id"))
+                    tid = gprog.get("trial_id")
+                    return None if tid is None else self._find_trial_by_id(tid)
                 if gprog.get("completed") and isinstance(gprog.get("fit_result"), dict):
                     completed_fit = dict(gprog["fit_result"])
                     completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
@@ -7612,6 +7647,7 @@ class StrengthSearch:
                             "caps": gprog.get("caps"),
                             "batch_size": gprog.get("batch_size"),
                             "halvings": [dict(h) for h in (gprog.get("halvings") or []) if isinstance(h, dict)],
+                            "c_probe_state": gprog.get("c_probe_state"),
                         }
 
         def _on_grad_step(cp_state: dict[str, Any]) -> None:
@@ -7630,6 +7666,7 @@ class StrengthSearch:
                 "steps": steps_int,
                 "lr": lr_val,
                 "n_prompts": n,
+                "c_probe_enabled": bool(self.layer_gradient_c_probe),
                 "completed": bool(cp_state.get("completed", False)),
                 "step": int(cp_state.get("step", 0)),
                 "next_step": int(cp_state.get("next_step", 0)),
@@ -7639,6 +7676,7 @@ class StrengthSearch:
                 "caps": cp_state.get("caps"),
                 "batch_size": cp_state.get("batch_size"),
                 "halvings": cp_state.get("halvings"),
+                "c_probe_state": cp_state.get("c_probe_state"),
                 "optimizer_meta": opt_meta,
                 "tensors_file": tensors_file,
             }
@@ -7649,6 +7687,23 @@ class StrengthSearch:
                 payload["fit_result"] = fit_res
             store.save_progress(grad_prog_key, payload)
             store.prune_progress_tensors(grad_prog_key, keep=tensors_file)
+
+        def _on_c_probe(cp_event: dict[str, Any]) -> None:
+            logger = getattr(self, "event_logger", None)
+            if logger is None:
+                return
+            fields = {
+                "run": getattr(self, "_run_number", 0),
+                "rank": getattr(self, "_rank_in_use", None),
+                "alpha_attn": float(alpha_attn),
+                "alpha_mlp": float(alpha_mlp),
+                **{k: v for k, v in cp_event.items() if k != "per_prompt"},
+            }
+            if getattr(self, "search_id", None) is not None:
+                fields["search_id"] = self.search_id
+            if getattr(self, "edit_stage", None) is not None:
+                fields["edit_stage"] = self.edit_stage
+            logger.emit("layer_gradient_c_probe", **fields)
 
         entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                                  "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
@@ -7682,6 +7737,12 @@ class StrengthSearch:
                     device=real_device(self.model),
                     resume_state=grad_resume_state,
                     on_step_checkpoint=(_on_grad_step if (store is not None and grad_prog_key) else None),
+                    c_probe_enabled=bool(getattr(self, "layer_gradient_c_probe", True)),
+                    c_probe_prompts=getattr(self, "layer_gradient_c_probe_prompts", None),
+                    c_probe_every=getattr(self, "layer_gradient_c_probe_every", None),
+                    c_probe_max_new_tokens=int(getattr(self, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
+                    c_probe_generate_fn=getattr(self, "layer_gradient_c_probe_generate_fn", None),
+                    on_c_probe=_on_c_probe,
                 )
             except (ValueError, RuntimeError) as exc:
                 entry["not_fit"] = f"{type(exc).__name__}: {exc}"
@@ -7699,6 +7760,56 @@ class StrengthSearch:
         # The stand-in's readings at the first and the last step, named apart from the point the fit started at.
         entry["stand_in_first_step"], entry["stand_in_last_step"] = fit["start"], fit["end"]
         entry["losses"] = [h["loss"] for h in fit["history"]]
+        disa_probe = fit.get("disa_c_probe") if isinstance(fit.get("disa_c_probe"), dict) else None
+        disa_inconsistent = bool(disa_probe and disa_probe.get("disa_inconsistent"))
+        entry["disa_inconsistent"] = disa_inconsistent
+        if disa_inconsistent:
+            final_cons = (disa_probe or {}).get("final_consistency") or {}
+            action_taken = str(getattr(self, "layer_gradient_c_probe_action", "reject") or "reject")
+            entry["disa_warning"] = disa_probe.get("warning") or final_cons.get("reason")
+            logger = getattr(self, "event_logger", None)
+            if logger is not None:
+                ev_fields: dict[str, Any] = {
+                    "run": getattr(self, "_run_number", 0),
+                    "rank": getattr(self, "_rank_in_use", None),
+                    "alpha_attn": float(alpha_attn),
+                    "alpha_mlp": float(alpha_mlp),
+                    "status": "DISA-inconsistent",
+                    "action": action_taken,
+                    "delta_anchor_refusal": final_cons.get("delta_anchor_refusal"),
+                    "delta_free_gen_refusal_rate": final_cons.get("delta_free_gen_refusal_rate"),
+                    "delta_collapsed_rate": final_cons.get("delta_collapsed_rate"),
+                    "lr_halvings": list((disa_probe or {}).get("lr_halvings") or []),
+                    "reason": entry["disa_warning"],
+                }
+                if getattr(self, "search_id", None) is not None:
+                    ev_fields["search_id"] = self.search_id
+                if getattr(self, "edit_stage", None) is not None:
+                    ev_fields["edit_stage"] = self.edit_stage
+                logger.emit("layer_gradient_disa_inconsistent", **ev_fields)
+            if action_taken == "reject":
+                entry["rejected"] = True
+                entry["rejected_reason"] = "DISA-inconsistent"
+                self._layer_gradient_read.append(entry)
+                if store is not None and grad_prog_key:
+                    store.save_progress(
+                        grad_prog_key,
+                        {
+                            "alpha_attn": float(alpha_attn),
+                            "alpha_mlp": float(alpha_mlp),
+                            "steps": steps_int,
+                            "lr": lr_val,
+                            "n_prompts": n,
+                            "c_probe_enabled": bool(self.layer_gradient_c_probe),
+                            "completed": True,
+                            "trial_done": True,
+                            "trial_id": None,
+                            "rejected_reason": "DISA-inconsistent",
+                            **self._snapshot_intra_phase_state(),
+                        },
+                    )
+                return None
+            entry["rejected"] = False
         self._layer_gains = fit["gains"]
         try:
             with self._stage_progress_scope("layer gradient"):
@@ -7708,6 +7819,9 @@ class StrengthSearch:
         trial["layer_gains"] = fit["gains"]
         trial["layer_gains_named_by"] = ("the gains the gradient fit on the refusal anchor and the first-token KL; "
                                          "the trial reads kernel x strength x gain on each layer (issue #1335)")
+        if disa_inconsistent:
+            trial["disa_inconsistent"] = True
+            trial["disa_c_probe"] = disa_probe
         # The trial is not the plain point: a later read of (attn, mlp) is the trial without the gains.
         key = self._point_key(alpha_attn, alpha_mlp, fixed_in)
         if getattr(self, "_measured_by_point", {}).get(key) is trial:
@@ -7724,6 +7838,7 @@ class StrengthSearch:
                     "steps": steps_int,
                     "lr": lr_val,
                     "n_prompts": n,
+                    "c_probe_enabled": bool(self.layer_gradient_c_probe),
                     "completed": True,
                     "trial_done": True,
                     "trial_id": trial.get("trial_id"),
@@ -7740,11 +7855,18 @@ class StrengthSearch:
         return {"steps": int(self.layer_gradient_steps), "prompts": int(self.layer_gradient_prompts),
                 "lr": float(self.layer_gradient_lr),
                 "batch_size_named": getattr(self, "layer_gradient_batch_size", None),
+                "c_probe": {
+                    "enabled": bool(getattr(self, "layer_gradient_c_probe", True)),
+                    "prompts": getattr(self, "layer_gradient_c_probe_prompts", None),
+                    "every": getattr(self, "layer_gradient_c_probe_every", None),
+                    "max_new_tokens": int(getattr(self, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
+                    "action": str(getattr(self, "layer_gradient_c_probe_action", "reject") or "reject"),
+                },
                 "read": read,
                 "named_by": ("after the strength search, one gain per layer and side was fit by Adam on the refusal "
-                             "anchor's probability plus a penalty on the first-token KL above the budget, and the "
-                             "point the gains name was measured as one more trial; the selection rule reads it with "
-                             "every other trial (issue #1335)")}
+                             "anchor's probability plus a penalty on the first-token KL above the budget, audited by "
+                             "DISA mini free-generation C-probes (issue #1335, #1404), and the point the gains name "
+                             "was measured as one more trial unless rejected as DISA-inconsistent")}
 
     def _boundary_active(self) -> bool:
         """Whether this searcher reads rays (issue #1334). The CLI refuses TPE and a two-budget reading with rays; a
