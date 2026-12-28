@@ -12,7 +12,9 @@ itself make two readings different.
 
 from __future__ import annotations
 
+import os
 import platform
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -276,6 +278,11 @@ def checkout_state(where: Path) -> str:
     where = Path(where)
     top = _run(["git", "-C", str(where), "rev-parse", "--show-toplevel"])
     if not top or Path(top).resolve() != where.resolve():
+        # Remote sync environments (e.g. Colab without .git) can carry the local checkout's
+        # precomputed state via ABLATOR_SOURCE_CHECKOUT_STATE for the ablator root only (issue #1398).
+        override = (os.environ.get("ABLATOR_SOURCE_CHECKOUT_STATE") or "").strip()
+        if override.startswith("git ") and where.resolve() == Path(__file__).resolve().parents[2].resolve():
+            return override
         return "a local directory, not a git checkout"
     head = _run(["git", "-C", str(where), "rev-parse", "HEAD"])
     if not head:
@@ -321,6 +328,9 @@ def ablator_commit() -> str:
     package = Path(__file__).resolve().parent
     top = _run(["git", "-C", str(package), "rev-parse", "--show-toplevel"])
     if not top or Path(top).resolve() / "src" / "ablator" != package:
+        override = (os.environ.get("ABLATOR_SOURCE_COMMIT") or "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}", override):
+            return override.lower()
         return "unknown"
     if not _run(["git", "-C", str(package), "ls-files", "--error-unmatch", "__init__.py"]):
         return "unknown"

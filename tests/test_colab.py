@@ -160,6 +160,7 @@ def test_validate_session_and_hardware_rejects_silent_downgrade():
 
 
 def test_remote_driver_orders_capability_between_export_and_report_publish():
+    fake_sha = "a" * 40
     script = colab.build_remote_driver_script(
         model="meta-models/Muse-Glimmer-1.5-30B",
         run_rel_dir="runs/Muse-Glimmer-1.5-30B/20261227-2200-00001",
@@ -169,12 +170,20 @@ def test_remote_driver_orders_capability_between_export_and_report_publish():
         reasoning_effort="low",
         trust_remote_code=True,
         no_publish=False,
+        source_commit=fake_sha,
+        source_checkout_state=f"git {fake_sha}",
     )
     idx_export = script.index("--until export")
     idx_vendor = script.index("ablator vendor --only transformers,lm-evaluation-harness")
     idx_cap = script.index("ablator capability --model meta-models/Muse-Glimmer-1.5-30B")
-    idx_report = script.index("--from report")
-    assert idx_export < idx_vendor < idx_cap < idx_report
+    idx_report = script.index("--only report")
+    idx_publish = script.index("--only publish")
+    assert idx_export < idx_vendor < idx_cap < idx_report < idx_publish
+    # HF_TOKEN must be scoped strictly to the publish subshell by default (not loaded before export/capability).
+    assert "load_and_scrub_env\n" not in script[:idx_report]
+    assert "( load_and_scrub_env;" in script[idx_report:]
+    assert f"export ABLATOR_SOURCE_COMMIT={fake_sha}" in script
+    assert f"export ABLATOR_SOURCE_CHECKOUT_STATE='git {fake_sha}'" in script
     assert "--tasks leaderboard_mmlu_pro" in script
     assert "--limit 500" in script
     assert "--purpose screening" in script
@@ -418,3 +427,278 @@ def test_lm_eval_receives_trust_remote_code_when_enabled(tmp_path, monkeypatch):
     with provenance_mod.use_trust_remote_code(True):
         cap_mod.run_lm_eval("org/m", tmp_path / "on", tasks=["leaderboard_mmlu_pro"], limit=2)
     assert "--trust_remote_code" in seen_cmds[-1]
+    # Duplicate --trust_remote_code must not be added when already in extra_args.
+    with provenance_mod.use_trust_remote_code(True):
+        cap_mod.run_lm_eval(
+            "org/m", tmp_path / "dup", tasks=["leaderboard_mmlu_pro"], limit=2, extra_args=["--trust_remote_code"]
+        )
+    assert seen_cmds[-1].count("--trust_remote_code") == 1
+
+
+def test_list_sync_files_preserves_vendor_manifests_and_reports():
+    files = colab.list_sync_files(PROJECT_ROOT)
+    assert files is not None
+    file_set = set(files)
+    assert "vendor/manifest.yaml" in file_set
+    assert "vendor/comparison_manifest.yaml" in file_set
+    assert "src/ablator/colab.py" in file_set
+    assert any(f.startswith("reports/") and f.endswith(".json") for f in file_set)
+    assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in file_set)
+    assert ".env" not in file_set
+
+
+def test_build_rsync_up_cmd_and_proxy_percent_escaping(tmp_path):
+    cmd_files = colab.build_rsync_up_cmd(tmp_path, "sess%h", files_from_stdin=True)
+    assert "--from0" in cmd_files
+    assert "--files-from=-" in cmd_files
+    ssh_arg = cmd_files[cmd_files.index("-e") + 1]
+    assert "sess%%h" in ssh_arg
+    assert "ProxyCommand=" in ssh_arg
+
+    cmd_fallback = colab.build_rsync_up_cmd(tmp_path, "s1", files_from_stdin=False)
+    assert "/vendor/*/" in cmd_fallback
+    assert "vendor/" not in cmd_fallback
+    assert "reports/" not in cmd_fallback
+    assert ".env" in cmd_fallback
+
+
+def test_input_validation_rejects_traversal_passthrough_conflicts_and_bad_combinations(tmp_path):
+    # Relative `..` path traversal outside repo_root is rejected.
+    with pytest.raises(ValueError, match="inside the repository root"):
+        colab.run_colab_pipeline(
+            model="org/m", run_dir="../escape", dry_run=True, repo_root=tmp_path
+        )
+
+    # Conflicting pass-through flags are rejected before allocation.
+    for bad_flag in (
+        ["--run-dir", "runs/other"],
+        ["--no-trust-remote-code"],
+        ["--reasoning-effort", "high"],
+        ["--setup", "eval"],
+        ["--torch-backend", "cpu"],
+        ["--no-publish"],
+    ):
+        with pytest.raises(ValueError, match="conflicts with top-level"):
+            colab.build_remote_driver_script(
+                model="org/m", run_rel_dir="runs/m/r1", run_sh_args=bad_flag
+            )
+
+    # final_report + limit rejected locally before allocation.
+    with pytest.raises(ValueError, match="final_report"):
+        colab.build_remote_driver_script(
+            model="org/m",
+            run_rel_dir="runs/m/r1",
+            run_sh_args=(),
+            capability_tasks="leaderboard_mmlu_pro",
+            capability_purpose="final_report",
+            capability_limit=500,
+        )
+
+    # --pull-artifacts + --discard-artifacts conflict.
+    with pytest.raises(ValueError, match="discard-artifacts"):
+        colab.run_colab_pipeline(
+            model="org/m", pull_artifacts=True, discard_artifacts=True, dry_run=True, repo_root=tmp_path
+        )
+
+
+def test_no_publish_automatically_pulls_artifacts_and_skips_token_upload(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_should_not_upload_when_no_publish")
+    good_sess = colab.ColabSessionInfo(
+        name="sess-nopub", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+    fake = _FakeRunner(session_info=good_sess, hw=good_hw)
+    rc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/nopub",
+        session_name="sess-nopub",
+        no_publish=True,
+        poll_seconds=0.01,
+        repo_root=tmp_path,
+        runner=fake,
+    )
+    assert rc == 0
+    # Artifacts MUST be pulled automatically so weights are not lost when VM stops.
+    pull_calls = [c for c in fake.calls if c[0] == "pull_run_dir"]
+    assert pull_calls and pull_calls[-1][3] is True
+    assert fake.written_env is None
+
+    # With --discard-artifacts, weights are excluded from pull as requested.
+    fake2 = _FakeRunner(session_info=good_sess, hw=good_hw)
+    rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/nopub-discard",
+        session_name="sess-nopub",
+        no_publish=True,
+        discard_artifacts=True,
+        poll_seconds=0.01,
+        repo_root=tmp_path,
+        runner=fake2,
+    )
+    assert rc2 == 0
+    pull_calls2 = [c for c in fake2.calls if c[0] == "pull_run_dir"]
+    assert pull_calls2 and pull_calls2[-1][3] is False
+
+
+def test_cu_budget_fails_closed_when_balance_cannot_be_parsed(tmp_path):
+    class _UnparseableUsageRunner(_FakeRunner):
+        def usage(self):
+            return colab.ColabUsage(balance_cu=None, rate_cu_per_hour=None, active_assignments=None, raw_output="?")
+
+    fake = _UnparseableUsageRunner()
+    with pytest.raises(RuntimeError, match="Cannot enforce --cu-budget"):
+        colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/bad-usage",
+            session_name="sess-bad-usage",
+            cu_budget=50.0,
+            repo_root=tmp_path,
+            runner=fake,
+        )
+    assert not any(c[0] == "new_session" for c in fake.calls)
+
+
+def test_allocation_timeout_reconciles_and_stops_orphaned_server_session(tmp_path):
+    orphan = colab.ColabSessionInfo(
+        name="sess-orphan", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+
+    class _TimeoutOrphanRunner(_FakeRunner):
+        def new_session(self, profile, session_name):
+            self.calls.append(("new_session", profile.name, session_name))
+            raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+    fake = _TimeoutOrphanRunner(session_info=orphan)
+    rc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/orphan",
+        session_name="sess-orphan",
+        repo_root=tmp_path,
+        runner=fake,
+    )
+    assert rc == 1
+    assert ("stop_session", "sess-orphan") in fake.calls
+    rec = json.loads((tmp_path / "runs/test/orphan/colab_session.json").read_text(encoding="utf-8"))
+    assert rec["orphaned_allocation_detected"] is True
+    assert rec["session_stopped"] is True
+
+
+def test_monitor_remote_job_transient_errors_drain_and_budget_enforcement(tmp_path):
+    # 1. Transient SSH + sessions() lookup errors must NOT falsely declare the VM reclaimed.
+    class _TransientRunner:
+        def __init__(self):
+            self.ssh_step = 0
+            self.calls = []
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.ssh_step += 1
+            self.calls.append(("ssh_bytes", self.ssh_step, force))
+            if self.ssh_step <= 3:
+                return subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"network blip")
+            if self.ssh_step == 4:
+                # Simulate >chunk buffered bytes: remote_size=20, returns first 10 bytes while alive=1.
+                return subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=b"__ABLATOR_META__:20:1:\n0123456789", stderr=b""
+                )
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"__ABLATOR_META__:20:0:0\nabcdefghij", stderr=b""
+            )
+
+        def sessions(self):
+            self.calls.append(("sessions_err",))
+            raise RuntimeError("temporary DNS error")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=999.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    log_path = tmp_path / "transient.log"
+    rc, exceeded = colab.monitor_remote_job(
+        _TransientRunner(), "sess-t", local_log_path=log_path, poll_seconds=0.0, stream_to_stdout=False
+    )
+    assert rc == 0
+    assert exceeded is False
+    assert log_path.read_bytes() == b"0123456789abcdefghij"
+
+    # 2. Verified absence on server for 2 consecutive successful lookups raises reclaimed error.
+    class _GoneRunner(_TransientRunner):
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"refused")
+
+        def sessions(self):
+            return []
+
+    with pytest.raises(RuntimeError, match="no longer active on the server"):
+        colab.monitor_remote_job(
+            _GoneRunner(), "sess-gone", local_log_path=tmp_path / "gone.log", poll_seconds=0.0, stream_to_stdout=False
+        )
+
+    # 3. CU budget exceeded sends kill -TERM and returns (124, True).
+    class _OverBudgetRunner(_TransientRunner):
+        def __init__(self):
+            super().__init__()
+            self.killed = False
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:1:\n", stderr=b"")
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=940.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "kill -TERM" in remote_cmd:
+                self.killed = True
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    over = _OverBudgetRunner()
+    rc_b, exc_b = colab.monitor_remote_job(
+        over,
+        "sess-b",
+        local_log_path=tmp_path / "budget.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        stream_to_stdout=False,
+    )
+    assert (rc_b, exc_b) == (124, True)
+    assert over.killed is True
+
+
+def test_environment_commit_override_and_base_cache_trust_remote_code(tmp_path, monkeypatch):
+    from ablator import capability_cache as ccache
+    from ablator import environment as env_mod
+
+    sha = "b" * 40
+    # Outside a git checkout, ABLATOR_SOURCE_COMMIT provides provenance instead of "unknown".
+    monkeypatch.setenv("ABLATOR_SOURCE_COMMIT", sha)
+    monkeypatch.setattr(env_mod, "_run", lambda cmd: "")
+    assert env_mod.ablator_commit() == sha
+
+    # Base capability cache fingerprint distinguishes trust_remote_code=False vs True.
+    common = {
+        "model": "org/m",
+        "resolved_revision": "1" * 40,
+        "tasks": ["leaderboard_mmlu_pro"],
+        "limit": 500,
+        "lm_eval_version": "0.4.13",
+        "transformers_version": "5.24.1",
+        "torch_version": "2.6.0",
+        "vendor_commits": {"transformers": "1" * 40, "lm-evaluation-harness": "2" * 40},
+    }
+    k_off = ccache.build_base_cache_key(**common, trust_remote_code=False)
+    k_on = ccache.build_base_cache_key(**common, trust_remote_code=True)
+    assert k_off["cacheable"] is True and k_on["cacheable"] is True
+    assert k_off["fingerprint"] != k_on["fingerprint"]
+    assert "trust_remote_code" not in k_off["conditions"]
+    assert k_on["conditions"]["trust_remote_code"] is True

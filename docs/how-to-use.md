@@ -365,6 +365,8 @@ colab usage                                        # 初回 OAuth2 認証と CU 
 ./run_colab.sh check                               # colab CLI・SSH 鍵・HF_TOKEN・CU 残高を一括確認
 ```
 
+> **セキュリティ推奨**: `HF_TOKEN` は既定で `[7] publish` のサブシェルにのみスコープし読み込み直後に削除しますが、書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。
+
 ### GPU 指定とフォールバック方針
 
 - **既定**: `a100-highmem`（`colab new --gpu A100 --high-mem`）

@@ -253,6 +253,7 @@ def build_base_cache_key(
     system_instruction: str | None = None,
     eval_profile: Mapping[str, Any] | None = None,
     thinking_mode: str | None = None,
+    trust_remote_code: bool = False,
     extra_args: Sequence[str] | None = None,
     lm_eval_version: str | None = None,
     transformers_version: str | None = None,
@@ -410,6 +411,7 @@ def build_base_cache_key(
             else None
         ),
         **({"thinking_mode": str(thinking_mode)} if thinking_mode is not None else {}),
+        **({"trust_remote_code": True} if trust_remote_code else {}),
         "backend": eff_backend,
         "dtype": dtype,
         "device_mode": _normalize_device_mode(device, eff_backend),

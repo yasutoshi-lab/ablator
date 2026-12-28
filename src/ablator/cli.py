@@ -21070,6 +21070,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 },
             }
         try:
+            from .provenance import trust_remote_code_enabled
+
             key_info = build_base_cache_key(
                 model=args.model,
                 resolved_revision=load_revision,
@@ -21086,6 +21088,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 reasoning_effort=run_effort_spec,
                 eval_profile=run_common.get("eval_profile"),
                 thinking_mode=run_common.get("thinking_mode"),
+                trust_remote_code=trust_remote_code_enabled(),
                 extra_args=run_common.get("extra_args"),
                 lm_eval_version=_lm_eval_version(),
             )

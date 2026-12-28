@@ -674,10 +674,10 @@ def run_lm_eval(
     ]
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
-    if provider is None and trust_remote_code_enabled():
-        cmd += ["--trust_remote_code"]
     requested_cap = None
     extra = list(extra_args) if extra_args else []
+    if provider is None and trust_remote_code_enabled() and "--trust_remote_code" not in extra:
+        cmd += ["--trust_remote_code"]
     if extra:
         if "--gen_kwargs" in extra:
             # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
