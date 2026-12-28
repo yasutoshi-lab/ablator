@@ -2609,6 +2609,7 @@ def run_colab_pipeline(
             if job_rc == 0 and not budget_exceeded:
                 # Route ANY Phase B setup/reap/upload/launch/monitor failure into artifact recovery
                 # instead of jumping to teardown and destroying completed Phase A model weights.
+                phase_a_reap_confirmed = False
                 phase_b_env_uploaded = False
                 phase_b_launched = False
                 phase_b_nonce = secrets.token_hex(16)
@@ -2661,7 +2662,21 @@ def run_colab_pipeline(
                         # launch nonce in /proc/<pid>/environ) BEFORE uploading HF_TOKEN, without touching
                         # unrelated Colab services, reused PIDs, or interactive user shells.
                         reap_py = _build_remote_phase_a_reap_script(driver_nonce=phase_a_nonce)
-                        reap_proc = runner.ssh_run(sess, "python3 -", stdin_text=reap_py, timeout=45)
+                        try:
+                            reap_proc = runner.ssh_run(sess, "python3 -", stdin_text=reap_py, timeout=45)
+                        except Exception as reap_exc:
+                            detail = str(reap_exc).strip()
+                            if "no longer active on the server" in detail:
+                                session_lost_on_server = True
+                            else:
+                                driver_stop_unverified = True
+                                unverified_stop_label = "Phase A driver"
+                                record["driver_stop_verified"] = False
+                                record["driver_stop_error"] = detail[:200]
+                            raise RuntimeError(
+                                f"Refusing to upload HF_TOKEN because Phase A descendant cleanup could not be "
+                                f"confirmed ({detail[:200]})"
+                            ) from reap_exc
                         reap_stdout = reap_proc.stdout or ""
                         if reap_proc.returncode != 0 or "__ABLATOR_REAP_CLEAN__" not in reap_stdout:
                             detail = (reap_proc.stderr or reap_stdout or f"rc={reap_proc.returncode}").strip()
@@ -2676,6 +2691,7 @@ def run_colab_pipeline(
                                 f"Refusing to upload HF_TOKEN because Phase A descendant cleanup could not be "
                                 f"confirmed ({detail[:200]})"
                             )
+                        phase_a_reap_confirmed = True
                         for line in reap_stdout.splitlines():
                             if line.startswith("__ABLATOR_REAP_CLEAN__"):
                                 payload_s = line[len("__ABLATOR_REAP_CLEAN__") :].strip()
@@ -2699,9 +2715,11 @@ def run_colab_pipeline(
                                         pass
                                 break
                         # Phase B: deliver HF_TOKEN strictly after earlier phases and descendants have exited.
+                        # Mark uploaded BEFORE writing so any timeout/failure after partial creation still scrubs
+                        # REMOTE_ENV_FILE on the VM (critical if the session is later retained for recovery).
                         remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
-                        _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
                         phase_b_env_uploaded = True
+                        _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
                         pub_driver = build_remote_driver_script(
                             model=model,
                             run_rel_dir=run_rel_dir,
@@ -2749,6 +2767,11 @@ def run_colab_pipeline(
                         file=sys.stderr,
                     )
                     if not session_lost_on_server:
+                        if not phase_a_reap_confirmed and not phase_b_launched and not driver_stop_unverified:
+                            driver_stop_unverified = True
+                            unverified_stop_label = "Phase A driver"
+                            record["driver_stop_verified"] = False
+                            record["driver_stop_error"] = str(phase_b_exc)[:200]
                         _stop_phase_b_verified()
                         _scrub_phase_b_env()
                     job_rc = 1
@@ -2761,7 +2784,11 @@ def run_colab_pipeline(
             need_remote_token = bool(hf_token and (will_publish or hf_token_all_phases))
             if need_remote_token and hf_token:
                 remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
-                _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+                try:
+                    _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
+                except Exception:
+                    _scrub_remote_env_file()
+                    raise
             single_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
             try:

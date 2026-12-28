@@ -1175,11 +1175,45 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert rec_reap["recovery_skipped_unverified_stop"] is True
     assert rec_reap["session_preserved_for_pull_recovery"] is True
 
-    # 2. Exception during Phase B token upload/launch still routes into pull recovery instead of destroying weights!
+    # 1b. Phase A reaper ssh_run raising (e.g. subprocess.TimeoutExpired) MUST ALSO be treated as an
+    #     unverified Phase A stop (no HF_TOKEN upload, no concurrent pull, session preserved)!
+    class _ReapTimeoutRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or ""):
+                raise subprocess.TimeoutExpired(cmd="colab ssh", timeout=45)
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_reap_to = _ReapTimeoutRunner(session_info=good_sess, hw=good_hw)
+    rc_reap_to = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/reap-timeout",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_reap_to,
+    )
+    assert rc_reap_to == 1
+    assert r_reap_to.written_env is None, "HF_TOKEN MUST NOT be uploaded when reaper times out"
+    assert not any(c[0] == "pull_run_dir" for c in r_reap_to.calls), "Must not pull concurrently on reaper timeout"
+    assert ("stop_session", "sess-r4") not in r_reap_to.calls, "Must preserve session on unverified reaper timeout"
+    rec_reap_to = json.loads((tmp_path / "runs/test/reap-timeout/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_reap_to["driver_stop_verified"] is False
+    assert "timed out" in rec_reap_to["driver_stop_error"].lower()
+    assert rec_reap_to["recovery_skipped_unverified_stop"] is True
+    assert rec_reap_to["session_preserved_for_pull_recovery"] is True
+
+    # 2. Exception during Phase B token upload still scrubs REMOTE_ENV_FILE (in case partial write occurred)
+    #    AND routes into pull recovery instead of destroying weights!
     class _PhaseBExceptionRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.env_scrub_calls = 0
+
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
                 raise RuntimeError("transient ssh error uploading token")
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.env_scrub_calls += 1
             return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
     r_pb = _PhaseBExceptionRunner(session_info=good_sess, hw=good_hw)
@@ -1192,22 +1226,32 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         runner=r_pb,
     )
     assert rc_pb == 1
+    assert r_pb.env_scrub_calls == 1, "REMOTE_ENV_FILE MUST be scrubbed even if token upload raised/timed out"
     assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb.calls)
     rec_pb = json.loads((tmp_path / "runs/test/pb-exc/colab_session.json").read_text(encoding="utf-8"))
     assert "transient ssh error" in rec_pb["phase_b_error"]
 
-    # 3. CU budget exceeded right after Phase A finishes -> skips HF_TOKEN upload/publish, STILL upgrades pull to
-    # recover Phase A's exported weights, and stops the VM to honor --cu-budget!
+    # 3. CU budget exceeded right after Phase A finishes -> skips HF_TOKEN upload/publish, verifies Phase A stop
+    #    BEFORE upgrading pull to recover Phase A's exported weights, and stops the VM to honor --cu-budget!
+    #    When Phase A stop cannot be verified on budget cutoff, skips concurrent pull, still stops VM, and records loss.
     class _BudgetHitAfterPhaseARunner(_FakeRunner):
-        def __init__(self, **kw):
+        def __init__(self, *, unverified_stop: bool = False, **kw):
             super().__init__(**kw)
             self.usage_calls = 0
+            self.unverified_stop = unverified_stop
 
         def usage(self):
             self.usage_calls += 1
             # 1st (pre-run): 1000 CU; 2nd (post-alloc): 999 CU; 3rd (pre-Phase-B): 940 CU (spent=60 >= budget=50).
             bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls == 2 else 940.0)
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                if self.unverified_stop:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
     r_bud = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw)
     rc_bud = colab.run_colab_pipeline(
@@ -1221,8 +1265,29 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     )
     assert rc_bud == 124
     assert r_bud.written_env is None
-    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_bud.calls)
+    bud_reap_idx = next(i for i, c in enumerate(r_bud.calls) if c[0] == "reap_stop")
+    bud_pull_idx = next(i for i, c in enumerate(r_bud.calls) if c[0] == "pull_run_dir" and c[3] is True)
+    assert bud_reap_idx < bud_pull_idx, "Verified Phase A stop MUST run before recovery pull on pre-publish budget cutoff"
     assert ("stop_session", "sess-r4") in r_bud.calls
+
+    r_bud_unv = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    rc_bud_unv = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/bud-after-a-unv",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_bud_unv,
+    )
+    assert rc_bud_unv == 124
+    assert r_bud_unv.written_env is None
+    assert not any(c[0] == "pull_run_dir" for c in r_bud_unv.calls), "Must not pull concurrently when stop is unverified"
+    assert ("stop_session", "sess-r4") in r_bud_unv.calls, "Must still stop VM to honor --cu-budget"
+    rec_bud_unv = json.loads((tmp_path / "runs/test/bud-after-a-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_bud_unv["driver_stop_verified"] is False
+    assert rec_bud_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_bud_unv["unpublished_weights_lost_on_budget_stop"] is True
 
     # 4. monitor_remote_job forces a fresh unthrottled CU budget check on completion and preserves real exit code!
     class _InstantCompleteOverBudgetRunner:
@@ -1822,7 +1887,20 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         model="org/m", run_dir="runs/test/pa-mf-rec", session_name="sess-r4", poll_seconds=0.0, repo_root=tmp_path, runner=r_pa_rec
     ) == 1
     assert r_pa_rec.reap_calls == 1
-    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pa_rec.calls)
+    pa_reap_idx = next(i for i, c in enumerate(r_pa_rec.calls) if c[0] == "reap_stop")
+    pa_pull_idx = next(i for i, c in enumerate(r_pa_rec.calls) if c[0] == "pull_run_dir" and c[3] is True)
+    assert pa_reap_idx < pa_pull_idx, "Verified Phase A stop MUST run before recovery pull"
+
+    r_pa_unv = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    assert colab.run_colab_pipeline(
+        model="org/m", run_dir="runs/test/pa-unv", session_name="sess-r4", poll_seconds=0.0, repo_root=tmp_path, runner=r_pa_unv
+    ) == 1
+    assert r_pa_unv.reap_calls == 1
+    assert not any(c[0] == "pull_run_dir" for c in r_pa_unv.calls)
+    assert ("stop_session", "sess-r4") not in r_pa_unv.calls
+    rec_pa_unv = json.loads((tmp_path / "runs/test/pa-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pa_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_pa_unv["session_preserved_for_pull_recovery"] is True
 
     r_sp_unv = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
     assert colab.run_colab_pipeline(
