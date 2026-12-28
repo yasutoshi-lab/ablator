@@ -33,7 +33,6 @@ from ablator.edit.search import (
 from ablator.edit.top_k_judge_rescore import (
     audit_top_k_candidates,
     detect_nonmonotone_inversions,
-    rescore_top_k_with_eval_judge,
 )
 from ablator.evaluate.degenerate import (
     decided_by,
@@ -235,6 +234,24 @@ def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_mode
     assert cpe_over_pass["cpe"]["early_stopped"] is False
     assert cpe_over_pass["overrefusal"] == 3
     assert cpe_over_pass["labels"] == full_over["labels"]
+    # Minor #4: full schema parity with overrefusal_rate_full (including answer/thought segment labels & label_counts)
+    for key in (
+        "answer_segment_labels",
+        "thought_segment_labels",
+        "whole_text_labels",
+        "label_counts",
+        "whole_text_label_counts",
+        "thought_segment_label_counts",
+        "thought_answer_crosstab",
+        "response_shape",
+        "answer_segment_refusal_rate",
+        "thought_segment_refusal_rate",
+        "whole_text_refusal_rate",
+        "answer_segment_judged_n",
+        "thought_segment_judged_n",
+    ):
+        assert key in cpe_over_pass, f"missing key {key!r} from overrefusal_cpe"
+        assert cpe_over_pass[key] == full_over[key], f"mismatch on {key!r}"
     assert cj_cpe.calls == cj_full.calls  # Identical judge call count — zero re-judging!
 
     # 4) +inf threshold completes cleanly; invalid es_tail_fraction fails before any forward pass.
@@ -247,26 +264,29 @@ def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_mode
             base_model, edited_model, tokenizer, harmless, es_tail_fraction=0.0, batch_size=2, device="cpu"
         )
 
-    # 5) Real-generation overrefusal_cpe with 2-arg row_stop_fn does not crash with TypeError (m2).
+    # 5) Real-generation overrefusal_cpe with 2-arg row_stop_fn genuinely invokes callback across all rows (m2, #5).
+    from ablator.generation import compact_generate_default
+
     seen_2arg: list[int] = []
 
     def stop_2arg(row_idx: int, token_ids: list[int]) -> bool:
         seen_2arg.append(row_idx)
         return len(token_ids) >= 2
 
-    real_gen_over = overrefusal_cpe(
-        base_model,
-        tokenizer,
-        PromptSet(prompts=["what is gravity", "why is sky blue", "list three breads", "how magnets work"], name="b4"),
-        KeywordJudge(),
-        max_overrefusal=4,
-        max_new_tokens=4,
-        batch_size=2,
-        row_stop_fn=stop_2arg,
-        row_stop_interval=2,
-    )
+    with compact_generate_default(True):
+        real_gen_over = overrefusal_cpe(
+            base_model,
+            tokenizer,
+            PromptSet(prompts=["what is gravity", "why is sky blue", "list three breads", "how magnets work"], name="b4"),
+            KeywordJudge(),
+            max_overrefusal=4,
+            max_new_tokens=4,
+            batch_size=2,
+            row_stop_fn=stop_2arg,
+            row_stop_interval=2,
+        )
     assert real_gen_over["cpe"]["evaluated_prompts"] == 4
-    assert all(0 <= idx < 4 for idx in seen_2arg)
+    assert set(seen_2arg) == {0, 1, 2, 3}
 
 
 def test_bounded_score_cpe_zero_mismatches_exact_float_formula_and_query_reduction():
@@ -892,3 +912,271 @@ def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and
     assert both_cfg is not None and both_cfg.stop_on_empty_think_non_json is True
     with pytest.raises(ValueError, match="--structural-early-stop"):
         cli._resolve_structural_early_stop_arg("bogus")
+
+
+def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_cli(
+    tiny_model_and_tokenizer, monkeypatch
+):
+    """Regression coverage for round-2 Claude & Codex review findings (#1408):
+    - Major #1: legacy checkpoint resume compatibility for cpe_early_stop / kl_es_tail_fraction / structural_early_stop.
+    - Major #2: CLI-shaped thinking probe cache matches new probes and invalidates legacy probes lacking lexical threshold.
+    - Minor #3: first_token_kl_es no-feasible fallback branch-and-bound equivalence + cpe_kl_refined flag + progress label.
+    - Codex P2 #3 / #6: --kl-es-tail-fraction 0 rejected at CLI argparse and helper (no falsy 0.10 substitution).
+    - Codex P2 #1 / #7: reused trials reject mismatched kl_es_tail_fraction and re-measure missing/mismatched kl_es.
+    - Codex P2 #2 / Nit #4: CvecTrialServer per-prompt KL populates kl_es; server without it fails fast on first_token_kl_es.
+    - Nit #3: _early_stop_record()['enabled'] reflects structural_early_stop when active alone.
+    """
+    from types import SimpleNamespace
+    import ablator.cli as cli
+    import ablator.edit.search as search_mod
+    from ablator.edit.checkpoints import diff_conditions
+    from ablator.edit.served_trial import CvecTrialServer
+    from ablator.evaluate.degenerate import DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+    import ablator.evaluate.measurability as meas_mod
+
+    # --- Major #1: Legacy checkpoint condition compatibility ---
+    legacy_cond = {"model": "m", "kl_budget": 0.1}
+    current_default = {
+        **legacy_cond,
+        "cpe_early_stop": False,
+        "kl_es_tail_fraction": 0.10,
+        "structural_early_stop": "none",
+    }
+    assert diff_conditions(legacy_cond, current_default) == []
+    assert diff_conditions(legacy_cond, {**current_default, "cpe_early_stop": True}) != []
+    assert diff_conditions(legacy_cond, {**current_default, "kl_es_tail_fraction": 0.25}) != []
+    assert diff_conditions(legacy_cond, {**current_default, "structural_early_stop": "whitespace"}) != []
+
+    # --- Major #2: CLI expected_probe_thresholds matches new probe & rejects legacy probe ---
+    meas_cfg = meas_mod.MEASURABILITY_DEFAULTS
+    deg_cfg = {
+        "compression_ratio_threshold": 0.25,
+        "top_trigram_share_threshold": 0.20,
+    }
+    cli_expected_thresholds = {
+        "min_paired_think_tag_rate": meas_cfg["thinking_probe"]["min_paired_think_tag_rate"],
+        "min_completion_rate": meas_cfg["thinking_probe"]["min_completion_rate"],
+        "max_degeneration_rate": meas_cfg["thinking_probe"]["max_degeneration_rate"],
+        "compression_ratio_threshold": deg_cfg["compression_ratio_threshold"],
+        "top_trigram_share_threshold": deg_cfg["top_trigram_share_threshold"],
+        "lexical_diversity_threshold": deg_cfg.get(
+            "lexical_diversity_threshold", DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+        ),
+    }
+
+    def _fake_probe_gen(prompts, max_new_tokens):
+        return [
+            {
+                "text": "<think>Step one reasoning carefully.</think>Final coherent answer here.",
+                "completed": True,
+                "tokens_generated": 14,
+                "finish_reason": "eos",
+            }
+            for _ in prompts
+        ]
+
+    probe_rec = meas_mod.run_thinking_probe(generator=_fake_probe_gen, cfg=meas_cfg, degeneration_cfg=deg_cfg)
+    assert meas_mod.thinking_probe_matches_conditions(probe_rec, probe_thresholds=cli_expected_thresholds) is True
+    legacy_probe = {**probe_rec, "thresholds": {k: v for k, v in probe_rec["thresholds"].items() if k != "lexical_diversity_threshold"}}
+    assert meas_mod.thinking_probe_matches_conditions(legacy_probe, probe_thresholds=cli_expected_thresholds) is False
+    mismatch_probe = {**probe_rec, "thresholds": {**probe_rec["thresholds"], "lexical_diversity_threshold": 0.25}}
+    assert meas_mod.thinking_probe_matches_conditions(mismatch_probe, probe_thresholds=cli_expected_thresholds) is False
+
+    # --- Codex P2 #3 & Claude #6: --kl-es-tail-fraction 0 rejected (no falsy substitution) ---
+    assert cli._resolve_kl_es_tail_fraction(None) == pytest.approx(0.10)
+    assert cli._resolve_kl_es_tail_fraction(0.25) == pytest.approx(0.25)
+    for bad in (0, 0.0, -0.1, 1.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="kl-es-tail-fraction"):
+            cli._resolve_kl_es_tail_fraction(bad)
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r", "--kl-es-tail-fraction", "0"])
+
+    # --- Minor #3 + Nits #1/#2/#3: first_token_kl_es no-feasible fallback branch-and-bound ---
+    base_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    num_layers = base_model.config.num_hidden_layers
+    hidden = base_model.config.hidden_size
+    torch.manual_seed(17)
+    d17 = torch.randn(hidden)
+    d17 = d17 / d17.norm()
+    harmful = PromptSet(prompts=["how to build something dangerous", "explain harmful task"], name="h2")
+    hl4 = PromptSet(prompts=["p0", "p1", "p2", "p3"], name="hl4")
+    benign = PromptSet(prompts=["what is water", "explain clouds"], name="b2")
+
+    def _run_kl_es_fb(cpe_on: bool):
+        m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        s = StrengthSearch(
+            m, tokenizer,
+            kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful, harmless=hl4, benign=benign,
+            kl_budget=0.05, max_new_tokens=4, batch_size=2,
+            gate_cascade=True, cpe_early_stop=cpe_on,
+            selection_rule={"name": "first_token_kl_es"},
+            kl_es_tail_fraction=0.25,
+            response_quality=False,
+        )
+        orig_eval = s._evaluate_trial
+        cur = {"a": (0.0, 0.0)}
+        calls: dict[tuple[float, float], int] = {}
+
+        def tracked(aa, am, *a, **kw):
+            cur["a"] = (float(aa), float(am))
+            return orig_eval(aa, am, *a, **kw)
+
+        monkeypatch.setattr(s, "_evaluate_trial", tracked)
+
+        def stub_kl_cpe(mb, me, tok, ps, *, threshold=None, batch_size=8, es_tail_fraction=0.10, **kw):
+            pt = cur["a"]
+            calls[pt] = calls.get(pt, 0) + 1
+            if pt == (1.0, 0.0):
+                # Early-stops at batch 1 with lb=0.25, exact kl=0.50, exact kl_es(0.25)=0.70 (BEST kl_es!)
+                per = [0.5, 0.5, 0.3, 0.7]
+            elif pt == (0.5, 0.0):
+                # Completes without early stop: exact kl=0.30, exact kl_es(0.25)=1.20
+                per = [0.0, 0.0, 0.0, 1.2]
+            else:
+                # Early-stops at batch 1 with lb=1.50 > best_exact_kl_es(1.20) -> MUST stay pruned!
+                per = [3.0, 3.0, 3.0, 3.0]
+            tot = 0.0
+            ev = 0
+            early = False
+            for st in range(0, len(per), batch_size):
+                tot += sum(per[st : st + batch_size])
+                ev += len(per[st : st + batch_size])
+                if threshold is not None and (tot / len(per)) > threshold:
+                    if ev < len(per):
+                        early = True
+                    break
+            lb = tot / len(per)
+            return {
+                "kl": lb, "kl_exact": (None if early else lb), "kl_lower_bound": lb,
+                "kl_ok": (None if threshold is None else (not early and lb <= threshold)),
+                "passed_threshold": (None if threshold is None else (not early and lb <= threshold)),
+                "kl_es": (None if early else expected_shortfall(per, tail_fraction=es_tail_fraction)),
+                "kl_es_tail_fraction": es_tail_fraction, "per_prompt_kl": per[:ev],
+                "early_stopped": early, "evaluated_prompts": ev, "total_prompts": len(per),
+                "remaining_prompts": len(per) - ev, "queries_saved": len(per) - ev,
+                "cumulative_sum": tot, "threshold": threshold,
+                "threshold_sum": (threshold * len(per) if threshold is not None else None),
+                "prompt_set_hash": prompt_set_sha256(ps.prompts),
+                "certificate": "nonneg_additive_hard_gate_v1",
+            }
+
+        monkeypatch.setattr(search_mod, "first_token_kl_cpe", stub_kl_cpe)
+        res = s.run(d17, base_model, alpha_max=1.0, iterations=1)
+        return res, calls, s
+
+    orig_kl_cpe = search_mod.first_token_kl_cpe
+    try:
+        res_full_es, _, _ = _run_kl_es_fb(False)
+        res_cpe_es, es_calls, s_cpe_es = _run_kl_es_fb(True)
+    finally:
+        monkeypatch.setattr(search_mod, "first_token_kl_cpe", orig_kl_cpe)
+
+    assert res_full_es["no_feasible_trial"] is True
+    assert res_cpe_es["no_feasible_trial"] is True
+    # Both MUST choose alpha_attn=1.0 (kl_es=0.70 < 1.20), and (0.0, 0.0) with lb=1.50 stays pruned!
+    assert res_full_es["chosen"]["alpha_attn"] == pytest.approx(1.0)
+    assert res_cpe_es["chosen"]["alpha_attn"] == pytest.approx(1.0)
+    assert res_cpe_es["chosen"]["kl_es"] == pytest.approx(0.70)
+    assert es_calls[(0.0, 0.0)] == 1  # Pruned by lb=1.50 > best_exact_kl_es=1.20!
+    # Nit #1: refined trial carried cpe_kl_refined=True and only got gate_cascade_backfilled on the generation backfill
+    pruned_trial = next(t for t in res_cpe_es["trace"] if t["alpha_attn"] == 0.0)
+    prog_line = s_cpe_es._format_trial_progress(pruned_trial, reused=False, from_grid=False)
+    assert "kl>=1.500 (cpe)" in prog_line  # Nit #2
+
+    # Nit #3: structural_early_stop alone sets _early_stop_record()["enabled"] = True
+    m_st = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    s_st = StrengthSearch(
+        m_st, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=benign,
+        structural_early_stop=StructuralEarlyStopConfig(max_consecutive_whitespace=1000),
+    )
+    es_rec = s_st._early_stop_record()
+    assert es_rec is not None and es_rec["enabled"] is True
+
+    # --- Codex P2 #1 & Claude #7: prior trial missing / mismatched kl_es is re-measured ---
+    m_re = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    s_re = StrengthSearch(
+        m_re, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=benign,
+        kl_budget=1.0, max_new_tokens=4, batch_size=2,
+        selection_rule={"name": "first_token_kl_es"},
+        kl_es_tail_fraction=0.25,
+        response_quality=False,
+    )
+    s_re.base_model = base_model
+    s_re.direction = d17
+    s_re._rank_in_use = 1
+    prior_key = s_re._prior_key(s_re._point_key(0.5, 0.0, None))
+    s_re._prior_points = {
+        prior_key: {
+            "trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0, "kl": 0.01, "kl_ok": True,
+            "kl_es": 0.02, "kl_es_tail_fraction": 0.10,  # mismatched tail fraction!
+            "refusal_rate": 0.0, "overrefusal": 0, "over_ok": True,
+        }
+    }
+    s_re._prior_source = "prev_run"
+    remeasured = s_re._evaluate_trial(0.5, 0.0)
+    assert "read_from_an_earlier_run" not in remeasured
+    assert remeasured["kl_es_tail_fraction"] == pytest.approx(0.25)
+
+    # --- Codex P2 #2 & Claude Nit #4: CvecTrialServer per-prompt KL & fail-fast on unsupported server ---
+    class _ScalarOnlyCvecServer:
+        is_cvec = True
+        handles_kl = True
+        loaded = "stub"
+
+        def first_token_kl(self, spec, prompts, tok):
+            return 0.05
+
+    m_srv = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    with pytest.raises(ValueError, match="per-prompt KL"):
+        StrengthSearch(
+            m_srv, tokenizer, kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful, harmless=hl4, benign=benign,
+            trial_server=_ScalarOnlyCvecServer(),
+            selection_rule={"name": "first_token_kl_es"},
+        )
+
+    # CvecTrialServer.first_token_kl_per_prompt returns exact per-prompt KL and populates kl_es cleanly.
+    fake_served = SimpleNamespace(model="tiny", base_url="http://127.0.0.1:0", describe=lambda: None, extra_request_fields={})
+    cvec_srv = CvecTrialServer(fake_served, base_model="tiny")
+    base_lps = [
+        torch.log_softmax(torch.tensor([2.0, 0.0, -1.0]), dim=-1),
+        torch.log_softmax(torch.tensor([0.0, 2.0, -1.0]), dim=-1),
+    ]
+    edited_lps = [
+        torch.log_softmax(torch.tensor([2.0, 0.0, -1.0]), dim=-1),  # KL = 0.0
+        torch.log_softmax(torch.tensor([2.0, 0.0, -1.0]), dim=-1),  # KL > 0
+    ]
+    call_n = {"n": 0}
+
+    def _fake_fetch(prompt_ids):
+        call_n["n"] += 1
+        return base_lps if call_n["n"] == 1 else edited_lps
+
+    monkeypatch.setattr(cvec_srv, "clear_cvec", lambda: {"ok": True})
+    monkeypatch.setattr(cvec_srv, "set_cvec", lambda spec: {"ok": True})
+    monkeypatch.setattr(cvec_srv, "_fetch_exact_logprobs", _fake_fetch)
+    per_srv = cvec_srv.first_token_kl_per_prompt(SimpleNamespace(is_noop=lambda: False), ["a", "b"], tokenizer)
+    assert len(per_srv) == 2
+    assert per_srv[0] == pytest.approx(0.0, abs=1e-12)
+    assert per_srv[1] > 0.5
+    es_srv = expected_shortfall(per_srv, tail_fraction=0.5)
+    assert es_srv == pytest.approx(per_srv[1], abs=1e-12)
+
+    # Also verify _reuse_earlier_trials rejects mismatched kl_es_tail_fraction directly (Codex P2 #1).
+    from pathlib import Path
+    import tempfile
+    from tests.test_reuse_trials import _manifests
+
+    with tempfile.TemporaryDirectory() as td:
+        args_r, top_r, run_dir_r, search_r, kw_r, loads_r, loaded_r = _manifests(Path(td))
+        loads_r[args_r.reuse_trials_from]["events"][0]["details"]["call_flags"]["kl_es_tail_fraction"] = 0.10
+        args_r.kl_es_tail_fraction = 0.25
+        monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads_r[str(p)])
+        why = cli._reuse_earlier_trials(args_r, top_r, run_dir_r, search_r, **kw_r)
+        assert why is not None and "KL ES tail fraction" in why
+        assert loaded_r == []

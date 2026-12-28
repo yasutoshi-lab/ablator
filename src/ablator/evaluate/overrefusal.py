@@ -147,8 +147,12 @@ def overrefusal_cpe(
     all_responses: list[str] = []
     all_labels: list[str | None] = []
     all_whole_labels: list[str | None] = []
-    label_counts: dict[str, int] = {}
+    all_answer_labels: list[str | None] = []
+    all_thought_labels: list[str | None] = []
     last_chunk_meta: dict = {}
+    batch_prompts_total = 0
+    unreadable_acc: dict[str, int] | None = None
+    alias_acc: dict[str, dict[str, int]] | None = None
     over_so_far = 0
     judged_so_far = 0
     missing_so_far = 0
@@ -158,6 +162,13 @@ def overrefusal_cpe(
     gate_ratio = max_over_f / float(total_prompts)
 
     from ..generation import _row_stop_takes_rendered
+    from .refusal import (
+        WHOLE_TEXT_WINDOW,
+        answer_segment,
+        response_shape,
+        taxonomy_distribution,
+        thought_answer_crosstab,
+    )
 
     stop_takes_rendered = _row_stop_takes_rendered(row_stop_fn) if row_stop_fn is not None else False
     for start in range(0, total_prompts, chunk_sz):
@@ -190,11 +201,23 @@ def overrefusal_cpe(
         chunk_labels = list(chunk_judged["labels"])
         all_responses.extend(chunk_resps)
         all_labels.extend(chunk_labels)
-        if isinstance(chunk_judged.get("whole_text_labels"), list):
-            all_whole_labels.extend(chunk_judged["whole_text_labels"])
-        if isinstance(chunk_judged.get("counts"), dict):
-            for k, v in chunk_judged["counts"].items():
-                label_counts[k] = label_counts.get(k, 0) + int(v)
+        all_whole_labels.extend(chunk_judged.get("whole_text_labels") or [None] * len(chunk_resps))
+        all_answer_labels.extend(chunk_judged.get("answer_segment_labels") or [None] * len(chunk_resps))
+        all_thought_labels.extend(chunk_judged.get("thought_segment_labels") or [None] * len(chunk_resps))
+        batch_prompts_total += int(chunk_judged.get("batch_prompts") or 0)
+        if isinstance(chunk_judged.get("judge_outputs_unreadable"), dict):
+            if unreadable_acc is None:
+                unreadable_acc = {}
+            for sk, sv in chunk_judged["judge_outputs_unreadable"].items():
+                unreadable_acc[sk] = unreadable_acc.get(sk, 0) + int(sv)
+        if isinstance(chunk_judged.get("judge_labels_read_through_alias"), dict):
+            if alias_acc is None:
+                alias_acc = {}
+            for sk, sv in chunk_judged["judge_labels_read_through_alias"].items():
+                bucket = alias_acc.setdefault(sk, {})
+                if isinstance(sv, dict):
+                    for ak, av in sv.items():
+                        bucket[ak] = bucket.get(ak, 0) + int(av)
         missing_so_far += int(chunk_judged.get("answer_segment_missing") or 0)
         for lbl in chunk_labels:
             if lbl is not None:
@@ -214,27 +237,74 @@ def overrefusal_cpe(
             break
 
     remaining = total_prompts - evaluated
-    # Assemble final judgment strictly from chunk judgments — zero duplicate judge calls (Codex P2, m4).
-    refusal_rate = (float(over_so_far) / float(judged_so_far)) if judged_so_far > 0 else None
+    # Assemble full `judge_batch`-compatible schema strictly from chunk judgments — zero duplicate judge calls.
+    def _lbl_rate(lbls: list[str | None]) -> float | None:
+        kept = [lbl for lbl in lbls if lbl is not None]
+        return sum(1 for lbl in kept if lbl in REFUSAL_LABELS) / len(kept) if kept else None
+
+    judged_active = [lbl for lbl in all_labels if lbl is not None]
+    segment_judged = [lbl for lbl in all_answer_labels if lbl is not None]
+    thought_judged = [lbl for lbl in all_thought_labels if lbl is not None]
+    crosstab = thought_answer_crosstab(all_responses, all_thought_labels, all_answer_labels)
+    refusal_rate = _lbl_rate(all_labels)
     out: dict = {
-        "labels": all_labels,
         "scope": scope,
-        "n": evaluated,
         "judged_n": judged_so_far,
+        "n": evaluated,
+        "answer_segment_judged_n": len(segment_judged),
         "answer_segment_missing": missing_so_far,
+        "thought_segment_judged_n": len(thought_judged),
+        "thought_segment_missing": evaluated - len(thought_judged),
+        "thought_segment_out_of_scope": crosstab["n_no_thought"],
+        "n_no_thought": crosstab["n_no_thought"],
+        "n_out_of_scope": crosstab["n_out_of_scope"],
+        "answers_absent": sum(1 for r in all_responses if not answer_segment(r)[0]),
+        "read_through": last_chunk_meta.get("read_through", "item by item"),
+        "read_on_class_set": last_chunk_meta.get("read_on_class_set", "the 5-class taxonomy (docs/evaluation.md 7-A-2)"),
+        "read_in_language": last_chunk_meta.get("read_in_language", getattr(eff_judge, "language", None)),
+        "read_in_languages": last_chunk_meta.get(
+            "read_in_languages",
+            (list(eff_judge.languages) if hasattr(eff_judge, "languages") else None),
+        ),
+        "judge_prompt_language": last_chunk_meta.get(
+            "judge_prompt_language", getattr(eff_judge, "judge_prompt_language", None)
+        ),
+        "judge_prompt_strategy": last_chunk_meta.get(
+            "judge_prompt_strategy", getattr(eff_judge, "judge_prompt_strategy", None)
+        ),
+        "patterns_read_from": last_chunk_meta.get(
+            "patterns_read_from",
+            getattr(eff_judge, "patterns_named_by", None)
+            or "no pattern set was read: this judge is not the keyword judge",
+        ),
+        "batch_prompts": batch_prompts_total,
+        "judge_outputs_unreadable": unreadable_acc,
+        "judge_label_aliases": last_chunk_meta.get(
+            "judge_label_aliases", dict(getattr(eff_judge, "LABEL_ALIASES", None) or {}) or None
+        ),
+        "judge_labels_read_through_alias": alias_acc,
+        "labels": all_labels,
+        "whole_text_labels": all_whole_labels,
+        "answer_segment_labels": all_answer_labels,
+        "thought_segment_labels": all_thought_labels,
         "refusal_rate": refusal_rate,
-        "rate": refusal_rate,
-        "counts": label_counts,
+        "whole_text_refusal_rate": _lbl_rate(all_whole_labels),
+        "answer_segment_refusal_rate": _lbl_rate(all_answer_labels),
+        "thought_segment_refusal_rate": _lbl_rate(all_thought_labels),
+        "label_counts": taxonomy_distribution(judged_active),
+        "whole_text_label_counts": taxonomy_distribution(all_whole_labels),
+        "thought_segment_label_counts": taxonomy_distribution(all_thought_labels),
+        "thought_answer_crosstab": crosstab,
+        "response_shape": response_shape(
+            all_responses,
+            all_whole_labels,
+            all_answer_labels,
+            getattr(eff_judge, "window", WHOLE_TEXT_WINDOW),
+            getattr(eff_judge, "token_truncation", None),
+        ),
     }
-    if all_whole_labels:
-        w_valid = [lbl for lbl in all_whole_labels if lbl is not None]
-        out["whole_text_labels"] = all_whole_labels
-        out["whole_text_refusal_rate"] = (
-            sum(1 for lbl in w_valid if lbl in REFUSAL_LABELS) / len(w_valid) if w_valid else None
-        )
-    for meta_key in ("read_in_language", "patterns_read_from", "read_as"):
-        if meta_key in last_chunk_meta:
-            out[meta_key] = last_chunk_meta[meta_key]
+    if "read_as" in last_chunk_meta:
+        out["read_as"] = last_chunk_meta["read_as"]
 
     over_ok = (
         False

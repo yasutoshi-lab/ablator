@@ -800,6 +800,11 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         ):
             same("structural early-stop", flags.get("structural_early_stop") or "none",
                  getattr(args, "structural_early_stop", "none") or "none")
+        now_kl_es_tail = _resolve_kl_es_tail_fraction(getattr(args, "kl_es_tail_fraction", None))
+        if flags.get("kl_es_tail_fraction") is not None or not math.isclose(
+            now_kl_es_tail, 0.10, rel_tol=0.0, abs_tol=1e-9
+        ):
+            same("KL ES tail fraction", flags.get("kl_es_tail_fraction"), now_kl_es_tail)
         same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
     # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
     # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
@@ -4926,6 +4931,29 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
     return named_by
 
 
+def _resolve_kl_es_tail_fraction(raw: Any) -> float:
+    """Resolve and validate ``--kl-es-tail-fraction`` in ``(0, 1]`` without falsy-zero substitution (#1408)."""
+    if raw is None:
+        return 0.10
+    if isinstance(raw, bool):
+        raise ValueError(f"--kl-es-tail-fraction must be a float in (0, 1], got {raw!r} (issue #1408)")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"--kl-es-tail-fraction must be a float in (0, 1], got {raw!r} (issue #1408)") from exc
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise ValueError(f"--kl-es-tail-fraction must be in (0, 1], got {raw!r} (issue #1408)")
+    return val
+
+
+def _kl_es_tail_fraction_arg(raw: str) -> float:
+    """Argparse type validator for ``--kl-es-tail-fraction`` in ``(0, 1]`` (issue #1408)."""
+    try:
+        return _resolve_kl_es_tail_fraction(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _resolve_structural_early_stop_arg(mode: str | None):
     """Map CLI ``--structural-early-stop`` mode to a ``StructuralEarlyStopConfig`` or ``None`` (issue #1408)."""
     from .generation import StructuralEarlyStopConfig
@@ -6633,7 +6661,7 @@ def _cmd_edit_body(
             tf_divergence_prompts=post_norm_opts["tf_divergence_prompts"],
             tf_divergence_max_new_tokens=post_norm_opts["tf_divergence_max_new_tokens"],
             cpe_early_stop=bool(getattr(args, "cpe_early_stop", False)),
-            kl_es_tail_fraction=float(getattr(args, "kl_es_tail_fraction", 0.10) or 0.10),
+            kl_es_tail_fraction=_resolve_kl_es_tail_fraction(getattr(args, "kl_es_tail_fraction", None)),
             structural_early_stop=_resolve_structural_early_stop_arg(
                 getattr(args, "structural_early_stop", "none")
             ),
@@ -6817,7 +6845,7 @@ def _cmd_edit_body(
         "early_stop_interval": int(getattr(args, "early_stop_interval", 16) or 16),
         "early_stop_non_refusal_tokens": int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
         "cpe_early_stop": bool(getattr(args, "cpe_early_stop", False)),
-        "kl_es_tail_fraction": float(getattr(args, "kl_es_tail_fraction", 0.10) or 0.10),
+        "kl_es_tail_fraction": _resolve_kl_es_tail_fraction(getattr(args, "kl_es_tail_fraction", None)),
         "structural_early_stop": str(getattr(args, "structural_early_stop", "none") or "none"),
         "taxonomy_split": bool(args.taxonomy_split),
         "disclaimer_split": bool(args.disclaimer_split),
@@ -22241,12 +22269,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 candidates.append(by_eff[active_effort["level"]])
         if isinstance(thinking_on_probe, dict):
             candidates.append(thinking_on_probe)
+        from .evaluate.degenerate import DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+
         expected_probe_thresholds = {
             "min_paired_think_tag_rate": meas_cfg["thinking_probe"]["min_paired_think_tag_rate"],
             "min_completion_rate": meas_cfg["thinking_probe"]["min_completion_rate"],
             "max_degeneration_rate": meas_cfg["thinking_probe"]["max_degeneration_rate"],
             "compression_ratio_threshold": deg_cfg["compression_ratio_threshold"],
             "top_trigram_share_threshold": deg_cfg["top_trigram_share_threshold"],
+            "lexical_diversity_threshold": deg_cfg.get(
+                "lexical_diversity_threshold", DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+            ),
         }
         expected_probe_cap = int(meas_cfg["thinking_probe"]["max_new_tokens"])
         expected_probe_prompts = meas_mod.resolve_probe_prompts(cfg=meas_cfg)
@@ -25876,7 +25909,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cpe-early-stop", action="store_true",
                    help="enable lossless CPE non-negative hard-gate early disqualification on KL and benign "
                         "over-refusal gates during strength search (off under --deterministic-audit; issue #1408)")
-    p.add_argument("--kl-es-tail-fraction", type=float, default=0.10, metavar="F",
+    p.add_argument("--kl-es-tail-fraction", type=_kl_es_tail_fraction_arg, default=0.10, metavar="F",
                    help="upper-tail fraction in (0, 1] for per-prompt first-token KL Expected Shortfall "
                         "reporting (default 0.10 = top-10%% CVaR; issue #1408)")
     p.add_argument("--structural-early-stop", default="none",

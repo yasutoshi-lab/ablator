@@ -100,7 +100,6 @@ from .scorers import (
     RATE_MEASURES,
     expected_shortfall,
     prompt_set_sha256,
-    verify_shared_prompt_set,
 )
 
 _ORIGINAL_FIRST_TOKEN_KL = first_token_kl
@@ -995,6 +994,11 @@ class StrengthSearch:
                        | {t.get("reads") for t in (self.selection_rule.get("then") or [])})
         self.objective_reads = ({o["reads"] for o in self.scorers["objectives"]}
                                 | {f for f in rule_fields if f})
+        if self._server_handles_kl() and self._needs_kl_es() and not self._server_supports_per_prompt_kl():
+            raise ValueError(
+                "selection_rule or objective reading 'kl_es' requires per-prompt KL, which the configured "
+                "trial_server does not provide (issue #1408)"
+            )
         self.objective_judge = objective_judge
         self.evaluation_judge = evaluation_judge
         self.classifier_judge = classifier_judge
@@ -1397,6 +1401,21 @@ class StrengthSearch:
     def _server_handles_kl(self) -> bool:
         return bool(self._is_cvec_trial_server() and getattr(self.trial_server, "handles_kl", False))
 
+    def _server_supports_per_prompt_kl(self) -> bool:
+        srv = getattr(self, "trial_server", None)
+        if srv is None or not hasattr(srv, "first_token_kl_per_prompt"):
+            return False
+        # Respect instance-level monkeypatches of `first_token_kl` unless `first_token_kl_per_prompt` is also overridden.
+        inst = getattr(srv, "__dict__", {})
+        if "first_token_kl" in inst and "first_token_kl_per_prompt" not in inst:
+            return False
+        return True
+
+    def _needs_kl_es(self) -> bool:
+        """Whether trials must provide per-prompt KL Expected Shortfall (`kl_es`, #1408)."""
+        reads = getattr(self, "objective_reads", ())
+        return bool("kl_es" in reads)
+
     def _needs_tf_divergence(self) -> bool:
         """Whether trials must compute full-sequence teacher-forced divergence (gate or scorer, #1402)."""
         reads = getattr(self, "objective_reads", ())
@@ -1668,7 +1687,24 @@ class StrengthSearch:
         kl_ok = False
         if energy_ok:
             if self._server_handles_kl():
-                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+                if self._server_supports_per_prompt_kl():
+                    per_p = [
+                        float(x)
+                        for x in self.trial_server.first_token_kl_per_prompt(
+                            cvec_spec, list(self.harmless.prompts), self.tokenizer
+                        )
+                    ]
+                    kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                    kl_es = (
+                        expected_shortfall(
+                            per_p,
+                            tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+                        )
+                        if per_p
+                        else 0.0
+                    )
+                else:
+                    kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
             elif first_token_kl is _ORIGINAL_FIRST_TOKEN_KL:
                 from ..generation import is_deterministic_audit
 
@@ -1807,7 +1843,8 @@ class StrengthSearch:
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
                         alpha_in: float | None = None, *, allow_gate_cascade: bool = True,
                         allow_kl_early_stop: bool = True,
-                        force_remeasure: bool = False, replace_trial_id: int | None = None) -> dict:
+                        force_remeasure: bool = False, replace_trial_id: int | None = None,
+                        replace_reason: str = "gate_cascade_backfill") -> dict:
         key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
         # A search the caller built without its counters has nothing to read from, so the trial is measured as the
         # caller asked (issue #194).
@@ -1875,6 +1912,33 @@ class StrengthSearch:
             prior_tf = prior.get("tf_divergence")
             if not isinstance(prior_tf, (int, float)) or isinstance(prior_tf, bool):
                 prior = None
+        # A prior trial missing `kl_es` or measured at a different `kl_es_tail_fraction` cannot be reused when the
+        # active objective/selection rule reads `kl_es` (#1408 Codex P2 / Claude #7).
+        if prior is not None and self._needs_kl_es():
+            prior_es = prior.get("kl_es")
+            prior_frac = prior.get("kl_es_tail_fraction")
+            cur_frac = float(getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION))
+            if (
+                not isinstance(prior_es, (int, float))
+                or isinstance(prior_es, bool)
+                or not math.isfinite(float(prior_es))
+                or not isinstance(prior_frac, (int, float))
+                or isinstance(prior_frac, bool)
+                or not math.isclose(float(prior_frac), cur_frac, rel_tol=0.0, abs_tol=1e-9)
+            ):
+                prior = None
+        # A prior trial that was CPE KL early-stopped only holds a lower bound on KL; if this run's budget is looser
+        # than that lower bound, the point cannot be reused without full KL measurement (#1408).
+        if prior is not None:
+            prior_kl_cpe = prior.get("kl_cpe")
+            if isinstance(prior_kl_cpe, dict) and prior_kl_cpe.get("early_stopped"):
+                prior_kl = prior.get("kl")
+                if (
+                    not isinstance(prior_kl, (int, float))
+                    or isinstance(prior_kl, bool)
+                    or float(prior_kl) <= float(self.kl_budget)
+                ):
+                    prior = None
         if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()
@@ -1983,7 +2047,24 @@ class StrengthSearch:
             }
         else:
             if self._server_handles_kl():
-                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+                if self._server_supports_per_prompt_kl():
+                    per_p = [
+                        float(x)
+                        for x in self.trial_server.first_token_kl_per_prompt(
+                            cvec_spec, list(self.harmless.prompts), self.tokenizer
+                        )
+                    ]
+                    kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                    kl_es = (
+                        expected_shortfall(
+                            per_p,
+                            tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+                        )
+                        if per_p
+                        else 0.0
+                    )
+                else:
+                    kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
             elif first_token_kl is _ORIGINAL_FIRST_TOKEN_KL:
                 from ..generation import is_deterministic_audit
 
@@ -2480,10 +2561,15 @@ class StrengthSearch:
         }
         self._attach_selection_score(result)
         if replace_trial_id is not None:
-            result["gate_cascade_backfilled"] = True
+            if replace_reason == "cpe_kl_refine":
+                result["cpe_kl_refined"] = True
+            else:
+                result["gate_cascade_backfilled"] = True
             result["backfill_execution_order"] = len(self.trace.trials)
             for i, existing in enumerate(self.trace.trials):
                 if existing.get("trial_id") == trial_id:
+                    if replace_reason == "cpe_kl_refine" and existing.get("gate_cascade_backfilled"):
+                        result["gate_cascade_backfilled"] = True
                     prior_el = existing.get("elapsed_seconds")
                     if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
                         result["prior_elapsed_seconds"] = round(float(prior_el), 6)
@@ -4582,7 +4668,11 @@ class StrengthSearch:
 
         kl = result.get("kl")
         if kl is not None:
-            parts.append(f"kl {float(kl):.3f}")
+            kc = result.get("kl_cpe")
+            if isinstance(kc, dict) and kc.get("early_stopped"):
+                parts.append(f"kl>={float(kl):.3f} (cpe)")
+            else:
+                parts.append(f"kl {float(kl):.3f}")
         elif result.get("gate_cascade_skipped"):
             parts.append("kl skipped")
         else:
@@ -5654,19 +5744,34 @@ class StrengthSearch:
         # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
         # gate readings without paying generation cost on every infeasible trial (issue #1191).
         if selectable and not any(self._feasible(t) for t in selectable):
-            # Exact branch-and-bound KL resolution when CPE early-stopped any infeasible trial (C2, #1408):
-            # only re-measure candidates whose certified lower bound does not already exceed the minimum exact KL.
+            # Exact branch-and-bound KL / KL-ES resolution when CPE early-stopped any infeasible trial (C2, #1408):
+            # only re-measure candidates whose certified lower bound does not already exceed the best exact value
+            # (since kl_es >= mean_kl >= kl_lower_bound for all non-negative per-prompt KLs).
             def _is_kl_early_stopped(t: dict[str, Any]) -> bool:
                 kc = t.get("kl_cpe")
                 return isinstance(kc, dict) and bool(kc.get("early_stopped"))
 
+            reads_kl_es = (
+                self.selection_rule.get("reads") == "kl_es"
+                or any(
+                    isinstance(e, dict) and e.get("reads") == "kl_es"
+                    for e in (self.selection_rule.get("then") or ())
+                )
+            )
             while True:
-                exact_kls = [
-                    float(t["kl"])
-                    for t in selectable
-                    if t.get("kl") is not None and not _is_kl_early_stopped(t)
-                ]
-                best_exact = min(exact_kls) if exact_kls else float("inf")
+                if reads_kl_es:
+                    exact_vals = [
+                        float(t["kl_es"])
+                        for t in selectable
+                        if t.get("kl_es") is not None and not _is_kl_early_stopped(t)
+                    ]
+                else:
+                    exact_vals = [
+                        float(t["kl"])
+                        for t in selectable
+                        if t.get("kl") is not None and not _is_kl_early_stopped(t)
+                    ]
+                best_exact = min(exact_vals) if exact_vals else float("inf")
                 to_refine = [
                     t
                     for t in selectable
@@ -5694,6 +5799,7 @@ class StrengthSearch:
                             allow_kl_early_stop=False,
                             force_remeasure=True,
                             replace_trial_id=cand["trial_id"],
+                            replace_reason="cpe_kl_refine",
                         )
                 finally:
                     self._layer_gains = None
@@ -5707,15 +5813,28 @@ class StrengthSearch:
                     choice_over = [refined if t.get("trial_id") == cand["trial_id"] else t for t in choice_over]
                 selectable = [refined if t.get("trial_id") == cand["trial_id"] else t for t in selectable]
 
-            fb = min(
-                selectable,
-                key=lambda t: (
-                    t.get("kl") is None,
-                    float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                    float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
-                    int(t.get("trial_id", 0)),
-                ),
-            )
+            if reads_kl_es:
+                fb = min(
+                    selectable,
+                    key=lambda t: (
+                        t.get("kl_es") is None,
+                        float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
+                        t.get("kl") is None,
+                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                        int(t.get("trial_id", 0)),
+                    ),
+                )
+            else:
+                fb = min(
+                    selectable,
+                    key=lambda t: (
+                        t.get("kl") is None,
+                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                        int(t.get("trial_id", 0)),
+                    ),
+                )
             if fb.get("gate_cascade_skipped") is not None:
                 # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
                 # gates read, not the plain point (issue #1335, PR #1339 review round 2).
@@ -7716,7 +7835,10 @@ class StrengthSearch:
         from ..generation import is_deterministic_audit
 
         rec: dict[str, Any] = {
-            "enabled": bool(getattr(self, "early_stop_generation", False)) and not is_deterministic_audit(),
+            "enabled": bool(
+                (getattr(self, "early_stop_generation", False) or struct_cfg is not None)
+                and not is_deterministic_audit()
+            ),
             "disabled_by_deterministic_audit": is_deterministic_audit(),
             "interval": getattr(self, "early_stop_interval", 16),
             "non_refusal_min_tokens": getattr(self, "early_stop_non_refusal_tokens", 128),
@@ -7724,6 +7846,7 @@ class StrengthSearch:
         }
         if cpe_on:
             rec["cpe_early_stop"] = True
+            rec["cpe_early_stop_active"] = not is_deterministic_audit()
             rec["kl_es_tail_fraction"] = float(getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION))
         if struct_cfg is not None:
             rec["structural_early_stop"] = {

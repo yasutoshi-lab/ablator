@@ -6,7 +6,7 @@ first-token KL (docs/evaluation.md 3.1), so both are always recorded.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
 import inspect
 import math

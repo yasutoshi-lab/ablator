@@ -419,6 +419,9 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "layer_gradient_c_probe_every": None,
     "layer_gradient_c_probe_max_new_tokens": None,
     "layer_gradient_c_probe_action": None,
+    "cpe_early_stop": False,
+    "kl_es_tail_fraction": 0.10,
+    "structural_early_stop": "none",
 }
 
 
