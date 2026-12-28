@@ -121,6 +121,8 @@ def test_a_generation_past_the_token_limit_fails_the_test(tiny_model_and_tokeniz
     # (PR #1427 review round 1).
     prompt_len = int(inputs["input_ids"].shape[1])
     model.generate(**inputs, max_length=prompt_len + TINY_GENERATION_TOKEN_LIMIT, do_sample=False)
+    # A call with no prompt starts from one BOS token, which `max_length` counts too (PR #1427 review round 2).
+    model.generate(max_length=1 + TINY_GENERATION_TOKEN_LIMIT, do_sample=False)
     assert _tiny_generation_token_limit == []
 
     model.generate(**inputs, max_new_tokens=over, do_sample=False)
@@ -128,9 +130,10 @@ def test_a_generation_past_the_token_limit_fails_the_test(tiny_model_and_tokeniz
     model.generate(**inputs, max_length=prompt_len + over, do_sample=False)
     model.generate(inputs["input_ids"], generation_config=GenerationConfig(max_length=prompt_len + over,
                                                                            do_sample=False))
+    model.generate(max_length=1 + over, do_sample=False)
     generation._greedy_generate_compacted(model, dict(inputs), max_new_tokens=over, eos_ids=set(), pad_token_id=0)
     assert _tiny_generation_token_limit == [
-        ("generate", over), ("generate", over), ("generate", over), ("generate", over),
+        ("generate", over), ("generate", over), ("generate", over), ("generate", over), ("generate", over),
         ("compacted greedy decode", over),
     ]
     # The calls past the limit are the ones this test makes on purpose, so they are cleared before the guard reads

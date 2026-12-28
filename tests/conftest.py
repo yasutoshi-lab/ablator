@@ -180,8 +180,11 @@ def _new_tokens_asked(model, args: tuple, kwargs: dict) -> int | None:
     prompt = kwargs.get("input_ids", args[0] if args else kwargs.get("inputs"))
     if prompt is None:
         prompt = kwargs.get("inputs_embeds")
-    prompt_len = int(prompt.shape[1]) if getattr(prompt, "ndim", 0) >= 2 else 0
-    return length - prompt_len
+    if prompt is None:
+        # Without a prompt, transformers starts the sequence from one BOS token, which `max_length` counts
+        # (PR #1427 review round 2).
+        return length - 1
+    return length - (int(prompt.shape[1]) if getattr(prompt, "ndim", 0) >= 2 else 0)
 
 
 @pytest.fixture(autouse=True)
