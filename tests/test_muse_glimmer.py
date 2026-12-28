@@ -369,6 +369,8 @@ def test_muse_glimmer_end_to_end_pipeline(tmp_path, tiny_model_and_tokenizer):
         "extract", "--b1-empty", "unfiltered", *common,
         "--n-contrast", "4", "--seed", "0",
         "--heldout-pool", "pool_seed40_en", "--max-new-tokens", "8",
+        # The probe's 256-token default, read again at 1024, took 68 of this test's 75 seconds (issue #1426).
+        "--probe-budget-tokens", "4",
     ]) == 0
     assert main([
         "edit", *common,

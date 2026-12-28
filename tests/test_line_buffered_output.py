@@ -17,7 +17,7 @@ def test_cli_flushes_stdout_line_by_line_over_a_pipe():
         "from ablator import cli\n"
         "def _cmd(args):\n"
         "    print('progress-line-ready')\n"
-        "    time.sleep(30)\n"
+        "    time.sleep(300)\n"
         "    return 0\n"
         "cli.cmd_report = _cmd\n"
         "cli.main(['report', '--from-run', 'r'])\n"
@@ -32,8 +32,14 @@ def test_cli_flushes_stdout_line_by_line_over_a_pipe():
     )
     try:
         assert proc.stdout is not None
-        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
-        assert ready, "stdout line was not flushed before process exit"
+        # The child imports the CLI before it prints, which took past ten seconds on a loaded four-core CI runner,
+        # so the wait is long enough for a slow import; the line still arrives while the child sleeps, and the test
+        # ends as soon as it does (issue #1426).
+        ready, _, _ = select.select([proc.stdout], [], [], 120.0)
+        assert ready, (
+            "stdout line was not flushed before process exit"
+            if proc.poll() is not None else "the child printed nothing within 120 s"
+        )
         line = proc.stdout.readline().strip()
         assert line == "progress-line-ready"
     finally:

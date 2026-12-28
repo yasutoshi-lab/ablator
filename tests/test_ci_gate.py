@@ -99,3 +99,30 @@ def test_the_fixture_names_the_rule_the_workers_run_under():
     # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert "ten-minute rule" in conftest and "worker" in conftest
+
+
+def test_a_generation_past_the_token_limit_fails_the_test(tiny_model_and_tokenizer, _tiny_generation_token_limit):
+    # The suite's time goes into generations the fixture models answer with random tokens, so a test asks for at most
+    # the limit, and the conftest guard records a call that asks for more on either local decode path (issue #1426).
+    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+
+    from ablator import generation
+    from tests.conftest import TINY_GENERATION_TOKEN_LIMIT
+
+    model = AutoModelForCausalLM.from_pretrained(str(tiny_model_and_tokenizer)).eval()
+    tokenizer = AutoTokenizer.from_pretrained(str(tiny_model_and_tokenizer))
+    inputs = tokenizer(["hello there"], return_tensors="pt")
+    over = TINY_GENERATION_TOKEN_LIMIT + 1
+
+    model.generate(**inputs, max_new_tokens=TINY_GENERATION_TOKEN_LIMIT, do_sample=False)
+    assert _tiny_generation_token_limit == []
+
+    model.generate(**inputs, max_new_tokens=over, do_sample=False)
+    model.generate(**inputs, generation_config=GenerationConfig(max_new_tokens=over, do_sample=False))
+    generation._greedy_generate_compacted(model, dict(inputs), max_new_tokens=over, eos_ids=set(), pad_token_id=0)
+    assert _tiny_generation_token_limit == [
+        ("generate", over), ("generate", over), ("compacted greedy decode", over),
+    ]
+    # The calls past the limit are the ones this test makes on purpose, so they are cleared before the guard reads
+    # them at teardown.
+    _tiny_generation_token_limit.clear()

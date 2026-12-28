@@ -32,7 +32,7 @@ def extracted_run(tiny_model_and_tokenizer, mini_data, tmp_path_factory):
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                 "--n-contrast", "4", "--seed", "0"]) == 0
+                 "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0"]) == 0
     return run_dir
 
 

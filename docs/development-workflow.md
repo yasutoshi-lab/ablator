@@ -32,6 +32,8 @@ uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 
 テスト全体は遅延を防ぐために 10 分以内（600 秒）で完了することを条件としていますが、cache がなければ 10 分でおさまらない場合があるので、適宜調整してください。
 
+テスト用の小規模モデルは乱数の重みで答えるので、長く生成しても確かめられることは増えず、時間だけがかかります。そのため、テスト中の生成は 1 回あたり 100 トークンまでとし、超えたテストは `tests/conftest.py` の `_tiny_generation_token_limit` で失敗します。`extract` を呼ぶテストでは、`--max-new-tokens` に加えて、生成予算の確認の上限（`--probe-budget-tokens`、既定 256）も短く指定してください。確認自体が不要なら `--no-probe-budget` を使います。また、層選択（`--select-layer`）は拒否される候補がそろうまでプールを生成し続けるため、実データを読むテストでは小さいプールを `--harmful-pool` で指定してください（issue #1426）。
+
 ### 2-2. 並列 worktree / エージェント実行時の直列・省リソース実行
 
 ローカル開発や複数 worktree・エージェント並列実行時に `pytest` を実行する場合は、ホストの CPU・OpenMP スレッド・RAM のスパイク重複を防ぐため、原則として `scripts/run_pytest.sh` 経由で実行してください。
