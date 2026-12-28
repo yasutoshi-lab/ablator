@@ -257,9 +257,10 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     def not_settled(why: str) -> tuple[None, str]:
         return None, f"{TURN_END_NOT_SETTLED} {sorted(set(ends))} and {why}, so no end of a turn was read"
 
-    if not getattr(tokenizer, "chat_template", None):
+    from ..chat_template import apply_chat_template, has_chat_template
+
+    if not has_chat_template(tokenizer):
         return not_settled("the tokenizer has no chat template to read the end of a turn from")
-    from ..chat_template import apply_chat_template
 
     try:
         text = apply_chat_template(tokenizer, [{"role": "user", "content": "hi"},

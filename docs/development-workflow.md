@@ -15,6 +15,7 @@ issue 起票 → ブランチ作成 → 実装・テスト → PR → review・�
 
 venv の作成、torch のインストール、本体と dev・report extra のインストールまでを run.sh で実施します。
 判定器が `tokenizer.model` を読むモデルを扱うなら、`uv pip install -e ".[judge]"` で `judge` extra もインストールします。
+`Qwen/Qwen4-35B-A3B`（`qwen4_moe` / `Qwen4Tokenizer`）を扱う場合は Python 3.11+ 環境で `./run.sh --setup-only --setup dev,qwen4`（または `uv pip install "transformers>=5.26.0" "tiktoken>=0.7" "xgrammar>=0.1"`）により導入します（#1401）。
 
 ## 2. テスト
 

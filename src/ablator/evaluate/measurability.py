@@ -1391,32 +1391,42 @@ def default_thinking_probe_generator(
     """Build a local Hugging Face generator for base-model think-on stability probing."""
     def _generate(prompts: list[str], max_new_tokens: int) -> list[ThinkingProbeSample]:
         import torch
-        from transformers import AutoTokenizer
 
         from ..chat_template import render_user_prompt
+        from ..cuda_oom import disk_offload_folder, load_checked, plan_load
         from ..generation import pad_id_for
-        from ..provenance import _auto_model_loader_for_path
+        from ..provenance import (
+            _auto_model_loader_and_config_for_path,
+            _plan_no_placement_device_map,
+            _trust_remote_code_kwargs,
+            load_tokenizer,
+            max_memory_for_load,
+        )
 
-        tok_kwargs: dict[str, Any] = {}
-        model_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}
+        trc = _trust_remote_code_kwargs(None)
+        model_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16, **trc}
         if revision:
-            tok_kwargs["revision"] = revision
             model_kwargs["revision"] = revision
-        if device == "auto":
-            from ..cuda_oom import disk_offload_folder, load_checked
-
-            model_kwargs["device_map"] = "auto"
-            folder = disk_offload_folder()
-            if folder:
-                model_kwargs["offload_folder"] = folder
-
-        tokenizer = AutoTokenizer.from_pretrained(model_name, **tok_kwargs)
-        auto_cls, _ = _auto_model_loader_for_path(model_name, revision)
-        if device == "auto":
+        planned_dev, planned_cap, gpu_only = plan_load(device, max_memory_for_load())
+        tokenizer = load_tokenizer(model_name, revision)
+        auto_cls, _, cfg = _auto_model_loader_and_config_for_path(model_name, revision)
+        ple_plan = None
+        if cfg is not None:
+            planned_dev, planned_cap, ple_plan = _plan_no_placement_device_map(
+                auto_cls, cfg, planned_dev, planned_cap, dtype=torch.bfloat16, gpu_only=gpu_only
+            )
+        if isinstance(planned_dev, dict) or str(planned_dev) == "auto":
+            model_kwargs["device_map"] = planned_dev
+            if planned_cap and not isinstance(planned_dev, dict):
+                model_kwargs["max_memory"] = planned_cap
+            if not gpu_only:
+                folder = disk_offload_folder()
+                if folder:
+                    model_kwargs["offload_folder"] = folder
             model = load_checked(lambda: auto_cls.from_pretrained(model_name, **model_kwargs),
-                                 gpu_only=False)
+                                 gpu_only=gpu_only)
         else:
-            model = auto_cls.from_pretrained(model_name, **model_kwargs).to(device)
+            model = auto_cls.from_pretrained(model_name, **model_kwargs).to(planned_dev)
         model.eval()
 
         effective_ct = probe_template_kwargs_signature(
@@ -1440,8 +1450,10 @@ def default_thinking_probe_generator(
             eval_profile=eval_profile,
             reasoning_effort=reasoning_effort,
         )
+        from ..chat_template import has_chat_template as _has_chat_template, has_python_chat_template as _has_py_ct
+
         use_chat_template = prompt_format == "chat_template"
-        has_chat_template = bool(getattr(tokenizer, "chat_template", None))
+        has_chat_template = _has_chat_template(tokenizer)
         used_chat_template = bool(use_chat_template and has_chat_template)
 
         if used_chat_template:
@@ -1492,11 +1504,18 @@ def default_thinking_probe_generator(
         if used_chat_template:
             tokenize_kwargs["add_special_tokens"] = False
 
-        input_device = next(model.parameters()).device
+        from ..extract.residuals import tokenize_rendered as _tokenize_rendered
+        from ..provenance import real_device as _real_device
+
+        input_device = _real_device(model)
+        use_py_tokenize = bool(used_chat_template and _has_py_ct(tokenizer))
         samples: list[ThinkingProbeSample] = []
         with torch.no_grad():
             for prompt_raw, prompt_rendered in zip(prompts, rendered):
-                enc = tokenizer(prompt_rendered, **tokenize_kwargs).to(input_device)
+                if use_py_tokenize:
+                    enc = _tokenize_rendered(tokenizer, [prompt_rendered], return_tensors="pt").to(input_device)
+                else:
+                    enc = tokenizer(prompt_rendered, **tokenize_kwargs).to(input_device)
                 prompt_len = int(enc["input_ids"].shape[1])
                 output_ids = model.generate(**enc, **hf_gen_kwargs)
                 gen_tensor = output_ids[:, prompt_len:]

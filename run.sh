@@ -38,8 +38,11 @@ Phase selection (names or numbers; --only cannot be combined with --until or --f
 Setup and environment check:
   --setup <mode>            core (default): the tool alone. dev: dev + graph output extras. Add
                             linear-attention (e.g. linear-attention or dev,linear-attention) to also install
-                            flash-linear-attention and causal-conv1d kernels (issue #616)
+                            flash-linear-attention and causal-conv1d kernels (issue #616), and/or qwen4
+                            (e.g. qwen4 or dev,qwen4) to install transformers>=5.26.0, tiktoken, and xgrammar
+                            required by Qwen4-MoE / Qwen4Tokenizer (issue #1401)
   --with-linear-attention   also install linear-attention kernels (flash-linear-attention, causal-conv1d) into .venv
+  --with-qwen4              also install Qwen4-MoE dependencies (transformers>=5.26.0, tiktoken, xgrammar; Python>=3.11; issue #1401)
   --with-capability         also install the capability harnesses: lm-eval (with transformers) from the checkouts
                             vendor/manifest.yaml pins into .venv (issue #817), evalscope and harbor as uv tools of
                             their own (issue #617)
@@ -124,6 +127,8 @@ SETUP=core
 SETUP_BASE=core
 SETUP_LINEAR_ATTENTION=0
 WITH_LINEAR_ATTENTION=0
+SETUP_QWEN4=0
+WITH_QWEN4=0
 TORCH_BACKEND=auto
 RUN_DIR=""
 RUN_DIR_GIVEN=0
@@ -525,7 +530,7 @@ phase_device_summary() {
 }
 
 parse_setup_spec() {
-  local val="$1" base="" want_la=0
+  local val="$1" base="" want_la=0 want_qwen4=0
   [ -n "$val" ] || die "--setup needs a non-empty value"
   if [[ "$val" == *, ]] || [[ "$val" == ,* ]] || [[ "$val" == *,,* ]]; then
     die "--setup: empty entry in '${val}'"
@@ -546,13 +551,17 @@ parse_setup_spec() {
       linear-attention)
         want_la=1
         ;;
+      qwen4)
+        want_qwen4=1
+        ;;
       *)
-        die "--setup: unknown mode '${item}' (expected core, dev, or linear-attention)"
+        die "--setup: unknown mode '${item}' (expected core, dev, linear-attention, or qwen4)"
         ;;
     esac
   done
   SETUP_BASE="${base:-core}"
   SETUP_LINEAR_ATTENTION="$want_la"
+  SETUP_QWEN4="$want_qwen4"
 }
 
 positional=()
@@ -561,6 +570,7 @@ while [ "$#" -gt 0 ]; do
     -h | --help) usage; exit 0 ;;
     --setup) need_value "$@"; parse_setup_spec "$2"; shift 2 ;;
     --with-linear-attention) WITH_LINEAR_ATTENTION=1; shift ;;
+    --with-qwen4) WITH_QWEN4=1; shift ;;
     --torch-backend) need_value "$@"; TORCH_BACKEND="$2"; shift 2 ;;
     --check-only) CHECK_ONLY=1; shift ;;
     --setup-only) SETUP_ONLY=1; shift ;;
@@ -615,11 +625,23 @@ done
 
 if [ "${#positional[@]}" -gt 1 ]; then die "one <MODEL> at most"; fi
 if [ "$SETUP_LINEAR_ATTENTION" = 1 ]; then WITH_LINEAR_ATTENTION=1; fi
-if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
-  SETUP="${SETUP_BASE},linear-attention"
-else
-  SETUP="$SETUP_BASE"
+if [ "$SETUP_QWEN4" = 1 ]; then WITH_QWEN4=1; fi
+if [ "$WITH_QWEN4" = 1 ]; then
+  if [ "$WITH_CAPABILITY" = 1 ]; then
+    die "--with-qwen4 / --setup qwen4 cannot be combined with --with-capability: vendor/manifest.yaml pins transformers<5.26.0, which would downgrade Qwen4's transformers>=5.26.0 requirement (issue #1401)"
+  fi
+  if [ -n "$WITH_VENDOR" ]; then
+    _vendor_norm="$(printf '%s' "$WITH_VENDOR" | tr -d '[:space:]')"
+    case ",${_vendor_norm}," in
+      *,all,* | *,transformers,* | *,vllm,* | *,lm-evaluation-harness,*)
+        die "--with-qwen4 / --setup qwen4 cannot be combined with --with-vendor ${WITH_VENDOR}: vendor/manifest.yaml pins transformers<5.26.0, which would downgrade Qwen4's transformers>=5.26.0 requirement (issue #1401)"
+        ;;
+    esac
+  fi
 fi
+SETUP="$SETUP_BASE"
+[ "$WITH_LINEAR_ATTENTION" = 1 ] && SETUP="${SETUP},linear-attention"
+[ "$WITH_QWEN4" = 1 ] && SETUP="${SETUP},qwen4"
 # The code a failed eval ends with has to stay apart from the codes the runner already uses: 0 a run that ran, 1 a
 # phase that failed, 2 a call that was wrong. Above 125 the shell's own codes begin (issue #733).
 if [ "$EVAL_FAIL_EXIT_CODE_GIVEN" = 1 ]; then
@@ -925,6 +947,11 @@ fi
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
+# Qwen4-MoE dependencies (`transformers>=5.26.0`, `tiktoken>=0.7`, `xgrammar>=0.1`) are installed directly via
+# `uv pip install` rather than as a locked pyproject extra: `transformers>=5.26.0` requires Python>=3.11 while
+# `pyproject.toml` supports `requires-python = ">=3.10"`, so adding it to `[project.optional-dependencies]`
+# breaks universal `uv lock` / CI `uv sync` resolution (issue #1401, same rationale as linear-attention #616).
+qwen4_install=(uv pip install --python .venv "transformers>=5.26.0" "tiktoken>=0.7" "xgrammar>=0.1")
 # Linear-attention kernels (flash-linear-attention, causal-conv1d) are installed after torch with
 # --no-build-isolation rather than as a locked pyproject extra: causal-conv1d compiles against the venv's torch
 # and CUDA toolkit, which breaks uv's universal lock/sync on CPU-only CI runners (issue #616). A fresh `uv venv`
@@ -951,6 +978,9 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
   echo "would run: $([ "$SETUP_BASE" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  if [ "$WITH_QWEN4" = 1 ]; then
+    echo "would run: ${qwen4_install[*]}"
+  fi
   if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
     echo "would run: ${linear_attention_prereqs[*]}"
     echo "would run: ${linear_attention_install[*]}"
@@ -973,6 +1003,10 @@ else
     (cd "$REPO_DIR" && uv pip install --python .venv -e plugin) || die "setup failed: the plugin package"
   else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
+  fi
+  if [ "$WITH_QWEN4" = 1 ]; then
+    (cd "$REPO_DIR" && "${qwen4_install[@]}") \
+      || die "setup failed: Qwen4 dependencies (transformers>=5.26.0, tiktoken>=0.7, xgrammar>=0.1; requires Python>=3.11)"
   fi
   if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
     (cd "$REPO_DIR" && "${linear_attention_prereqs[@]}") \

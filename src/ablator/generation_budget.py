@@ -37,6 +37,7 @@ _JINJA_EFFORT_DEFAULT_RE = re.compile(
 )
 _MUSE_STRENGTH_RE = re.compile(r"\breasoning\s+strength:\s*(\d+)\b", re.IGNORECASE)
 _HARMONY_REASONING_RE = re.compile(r"\breasoning:\s*(none|off|low|medium|high|xhigh)\b", re.IGNORECASE)
+_QWEN4_EFFORT_RE = re.compile(r"\breasoning\s+effort\s+is\s+set\s+to\s+(none|off|low|medium|high|xhigh)\b", re.IGNORECASE)
 
 
 def _normalize_effort_key(value: Any) -> str | None:
@@ -79,6 +80,12 @@ def _template_default_reasoning_effort(template: Any, rendered: str | None = Non
             norm = _normalize_effort_key(raw)
             if norm is not None:
                 return norm, f"the rendered template sets Reasoning: {raw!r}"
+        m_qwen4 = _QWEN4_EFFORT_RE.search(rendered)
+        if m_qwen4 is not None:
+            raw = m_qwen4.group(1)
+            norm = _normalize_effort_key(raw)
+            if norm is not None:
+                return norm, f"the rendered template sets Reasoning effort is set to {raw!r}"
     return None, ""
 
 
@@ -89,14 +96,19 @@ def reasoning_effort_level(tokenizer, *, chat_template_kwargs: dict | None = Non
     `"high"`, `"xhigh"` when the model is a reasoning model (including thinking-OFF / effort=none states), or `None`
     for ordinary non-reasoning models (issue #1382).
     """
-    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+    from .chat_template import (
+        apply_chat_template,
+        has_chat_template,
+        resolve_chat_template_kwargs,
+        validate_chat_template_kwargs,
+    )
     from .evaluate.decode import THINK_PAIRS, has_muse_recipient_tokens
     from .reasoning_effort import active_reasoning_effort
 
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
     effort_spec = active_reasoning_effort()
     template = getattr(tokenizer, "chat_template", None)
-    if not template:
+    if not has_chat_template(tokenizer):
         if effective:
             validate_chat_template_kwargs(tokenizer, effective)
         if effort_spec and effort_spec.get("delivery") == "harmony_system":

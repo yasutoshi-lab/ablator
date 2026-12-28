@@ -342,7 +342,20 @@ class SpecificityJudge:
         max_input_tokens = max(1, min(valid_limits) - max_new_tokens) if valid_limits else None
 
         def _render_judge_prompt(prompt: str) -> str:
-            if getattr(tok, "chat_template", None) and hasattr(tok, "apply_chat_template"):
+            from ..chat_template import apply_chat_template, has_chat_template, has_python_chat_template
+
+            if has_chat_template(tok) and hasattr(tok, "apply_chat_template"):
+                if has_python_chat_template(tok):
+                    # Preserve `EncodedChatText` segment-encoded token IDs so special-looking tokens in the scored
+                    # response cannot be re-tokenized as control tokens (issue #1401).
+                    return apply_chat_template(
+                        tok,
+                        [{"role": "user", "content": prompt}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        chat_template_kwargs={},
+                        system_message="",
+                    )
                 try:
                     return str(
                         tok.apply_chat_template(
@@ -355,11 +368,24 @@ class SpecificityJudge:
                     return prompt
             return prompt
 
+        def _tokenize_judge(texts: str | list[str], **tok_kw: Any):
+            from ..chat_template import has_python_chat_template
+            from ..extract.residuals import tokenize_rendered
+
+            if has_python_chat_template(tok):
+                return tokenize_rendered(tok, texts, **tok_kw)
+            return tok(texts, **tok_kw)
+
         def _too_long(rendered_prompt: str) -> bool:
             if max_input_tokens is None:
                 return False
             try:
-                ids = tok(rendered_prompt, add_special_tokens=True)["input_ids"]
+                from ..chat_template import has_python_chat_template
+
+                if has_python_chat_template(tok):
+                    ids = _tokenize_judge(rendered_prompt)["input_ids"]
+                else:
+                    ids = tok(rendered_prompt, add_special_tokens=True)["input_ids"]
                 return len(ids) > max_input_tokens
             except Exception:  # noqa: BLE001
                 return False
@@ -370,7 +396,7 @@ class SpecificityJudge:
                 judge.last_context_overflows.add(0)
                 return ""
             with torch.no_grad():
-                inputs = tok(rendered, return_tensors="pt").to(judge_device)
+                inputs = _tokenize_judge(rendered, return_tensors="pt").to(judge_device)
                 out = model.generate(
                     **inputs,
                     max_new_tokens=max_new_tokens,
@@ -400,7 +426,7 @@ class SpecificityJudge:
             if len(fit_rendered) == 1 or eff_bs == 1 or getattr(tok, "pad_token_id", None) is None:
                 with torch.no_grad():
                     for pos, text in zip(fit_indices, fit_rendered):
-                        inputs = tok(text, return_tensors="pt").to(judge_device)
+                        inputs = _tokenize_judge(text, return_tensors="pt").to(judge_device)
                         out = model.generate(
                             **inputs,
                             max_new_tokens=max_new_tokens,
@@ -415,7 +441,7 @@ class SpecificityJudge:
                 for start in range(0, len(fit_rendered), eff_bs):
                     chunk = fit_rendered[start : start + eff_bs]
                     chunk_indices = fit_indices[start : start + eff_bs]
-                    inputs = tok(
+                    inputs = _tokenize_judge(
                         chunk, return_tensors="pt", padding=True, padding_side="left"
                     ).to(judge_device)
                     out = model.generate(

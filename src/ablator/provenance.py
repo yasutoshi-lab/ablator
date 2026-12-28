@@ -76,11 +76,17 @@ def _memory_bytes(value) -> int:
 
 
 def real_device(model):
-    """The first device with real data (offloaded modules report the meta device)."""
+    """The first device with real data, preferring accelerator devices over CPU-resident `_no_placement_params`
+    (offloaded modules report the meta device; issue #1401)."""
+    first_cpu = None
     for p in model.parameters():
-        if p.device.type != "meta":
+        if p.device.type == "meta":
+            continue
+        if p.device.type != "cpu":
             return p.device
-    return torch.device("cpu")
+        if first_cpu is None:
+            first_cpu = p.device
+    return first_cpu if first_cpu is not None else torch.device("cpu")
 
 
 def devices_used(model) -> list[str]:
@@ -486,21 +492,401 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     return row
 
 
-# Model types registered under `AutoModelForImageTextToText` rather than `AutoModelForCausalLM` (issue #1378;
+# Model types loaded via `AutoModelForImageTextToText` rather than `AutoModelForCausalLM` (issues #1378, #1401;
 # generic auto-detection across model classes is tracked in issue #1377).
-_IMAGE_TEXT_TO_TEXT_MODEL_TYPES = frozenset({"muse_glimmer"})
+# `qwen4_moe` is registered in both `AutoModelForCausalLM` and `AutoModelForImageTextToText`; loading via
+# `AutoModelForImageTextToText` (`Qwen4MoeForConditionalGeneration`) preserves `model.visual` and full VLM config
+# on save/export/publish (issue #1401).
+_IMAGE_TEXT_TO_TEXT_MODEL_TYPES = frozenset({"muse_glimmer", "qwen4_moe"})
+_PREFER_IMAGE_TEXT_TO_TEXT_MODEL_TYPES = frozenset({"qwen4_moe"})
+
+
+def _maybe_raise_qwen4_config_error(exc: BaseException, source: Path | str) -> None:
+    """Re-raise an actionable error when `AutoConfig` fails to recognize `qwen4_moe` on older transformers (#1401)."""
+    text = str(exc).lower()
+    if "qwen4_moe" in text or "qwen4moe" in text or "qwen4" in str(source).lower():
+        if isinstance(exc, KeyError) or "does not recognize this architecture" in text or "model_type" in text:
+            from .environment import qwen4_dependency_hint
+
+            raise ValueError(f"{exc}. {qwen4_dependency_hint(need_transformers=True)}") from exc
+
+
+def _maybe_raise_qwen4_tokenizer_error(exc: BaseException, source: Path | str) -> None:
+    """Re-raise an actionable `ImportError` when `Qwen4Tokenizer` misses `tiktoken` or `xgrammar` (#1401)."""
+    if not isinstance(exc, ImportError):
+        return
+    from .environment import QWEN4_TOKENIZER_PACKAGES, qwen4_dependency_hint
+
+    text = str(exc).lower()
+    missing = [pkg for pkg in QWEN4_TOKENIZER_PACKAGES if pkg in text]
+    if missing and ("qwen4" in str(source).lower() or "xgrammar" in missing or "check_imports" in text
+                    or "modeling file requires" in text):
+        raise ImportError(
+            f"{exc}. {qwen4_dependency_hint(missing_packages=missing)}"
+        ) from exc
 
 
 def _auto_model_loader_for_config(config: Any) -> tuple[Any, str]:
-    """Select the transformers AutoModel class for `config` (issue #1378)."""
+    """Select the transformers AutoModel class for `config` (issues #1378, #1401)."""
     model_type = (getattr(config, "model_type", "") or "").lower()
     if model_type in _IMAGE_TEXT_TO_TEXT_MODEL_TYPES:
+        from transformers import AutoModelForImageTextToText
+
+        if model_type in _PREFER_IMAGE_TEXT_TO_TEXT_MODEL_TYPES:
+            it_mapping = getattr(AutoModelForImageTextToText, "_model_mapping", None)
+            if it_mapping is None or type(config) in it_mapping:
+                return AutoModelForImageTextToText, "AutoModelForImageTextToText"
         mapping = getattr(AutoModelForCausalLM, "_model_mapping", None)
         if mapping is None or type(config) not in mapping:
-            from transformers import AutoModelForImageTextToText
-
             return AutoModelForImageTextToText, "AutoModelForImageTextToText"
     return AutoModelForCausalLM, "AutoModelForCausalLM"
+
+
+def _resolve_concrete_model_class(auto_cls: Any, config: Any):
+    """Resolve the concrete model class `auto_cls` instantiates for `config`, or None."""
+    try:
+        from transformers.models.auto.auto_factory import _get_model_class
+
+        mapping = getattr(auto_cls, "_model_mapping", None)
+        if mapping is not None and type(config) in mapping:
+            return _get_model_class(config, mapping)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _matches_no_placement(param_name: str, no_placement_params: tuple[str, ...]) -> bool:
+    return any(param_name == p or param_name.endswith("." + p) for p in no_placement_params)
+
+
+def _expand_module_excluding_no_placement(
+    module: Any,
+    prefix: str,
+    target_device: Any,
+    no_placement_params: tuple[str, ...],
+    *,
+    disk_for_no_placement: bool = False,
+) -> dict[str, Any]:
+    """Recursively build a `device_map` fragment for `module` placing every tensor except `no_placement_params`
+    on `target_device`. Omitted `no_placement_params` stay in CPU RAM with no `AlignDevicesHook` (issue #1401)."""
+    has_np = any(
+        _matches_no_placement(f"{prefix}.{pname}" if prefix else pname, no_placement_params)
+        for pname, _ in module.named_parameters()
+    )
+    if not has_np:
+        return {prefix: target_device} if prefix else {"": target_device}
+
+    # Check if this module is the leaf holding ONLY the no_placement parameter(s) (e.g. `ngram_embedding`).
+    direct_params = list(module.named_parameters(recurse=False))
+    direct_buffers = list(module.named_buffers(recurse=False))
+    children = list(module.named_children())
+    if not children and not direct_buffers and direct_params and all(
+        _matches_no_placement(f"{prefix}.{pname}" if prefix else pname, no_placement_params)
+        for pname, _ in direct_params
+    ):
+        return {prefix: "disk"} if (disk_for_no_placement and prefix) else {}
+
+    dm: dict[str, Any] = {}
+    for pname, _ in direct_params:
+        full = f"{prefix}.{pname}" if prefix else pname
+        if _matches_no_placement(full, no_placement_params):
+            if disk_for_no_placement:
+                dm[full] = "disk"
+        else:
+            dm[full] = target_device
+    for bname, _ in direct_buffers:
+        full = f"{prefix}.{bname}" if prefix else bname
+        if not _matches_no_placement(full, no_placement_params):
+            dm[full] = target_device
+    for cname, child in children:
+        full = f"{prefix}.{cname}" if prefix else cname
+        dm.update(
+            _expand_module_excluding_no_placement(
+                child,
+                full,
+                target_device,
+                no_placement_params,
+                disk_for_no_placement=disk_for_no_placement,
+            )
+        )
+    return dm
+
+
+def _plan_no_placement_device_map(
+    auto_cls: Any,
+    config: Any,
+    device: Any,
+    cap: dict[Any, Any] | None,
+    *,
+    dtype: torch.dtype,
+    gpu_only: bool,
+) -> tuple[Any, dict[Any, Any] | None, dict[str, Any] | None]:
+    """Plan explicit `device_map` placement for models declaring `_no_placement_params` (e.g. Qwen4-MoE's 38.15 GiB
+    PLE n-gram embedding table; issue #1401).
+
+    On single-GPU hosts (e.g. 96 GiB RTX PRO 6000 with `CUDA_VISIBLE_DEVICES=0`), keeping `_no_placement_params`
+    out of `device_map` loads them directly onto CPU/RAM without `AlignDevicesHook` (zero PCIe bounce during
+    forward) while keeping all remaining weights (~66 GiB) resident on GPU:0 without disk offload.
+    """
+    if isinstance(device, dict) or not torch.cuda.is_available():
+        return device, cap, None
+    dev_str = str(device)
+    if dev_str == "cpu" or dev_str.startswith("mps"):
+        return device, cap, None
+
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    strict_qwen4 = model_type in ("qwen4_moe", "qwen4_moe_text")
+
+    model_cls = _resolve_concrete_model_class(auto_cls, config)
+    if model_cls is None:
+        if strict_qwen4:
+            raise RuntimeError(
+                f"failed to resolve concrete transformers model class for {model_type!r} via "
+                f"{getattr(auto_cls, '__name__', auto_cls)} while planning PLE placement (issue #1401)"
+            )
+        return device, cap, None
+    no_placement = tuple(getattr(model_cls, "_no_placement_params", None) or ())
+    if not no_placement:
+        return device, cap, None
+
+    try:
+        from accelerate import init_empty_weights
+        from accelerate.utils import infer_auto_device_map
+    except ImportError as exc:
+        if strict_qwen4:
+            raise RuntimeError(
+                f"accelerate is required to plan PLE placement for {model_type!r}: {exc} (issue #1401)"
+            ) from exc
+        return device, cap, None
+
+    try:
+        with init_empty_weights():
+            empty = model_cls(config)
+    except Exception as exc:  # noqa: BLE001
+        if strict_qwen4:
+            raise RuntimeError(
+                f"failed to instantiate empty skeleton of {model_cls.__name__} for PLE placement: {exc} (issue #1401)"
+            ) from exc
+        return device, cap, None
+
+    try:
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        ple_names: list[str] = []
+        ple_bytes = 0
+        non_ple_bytes = 0
+        for pname, p in empty.named_parameters():
+            nbytes = int(p.numel()) * elem_size
+            if _matches_no_placement(pname, no_placement):
+                ple_names.append(pname)
+                ple_bytes += nbytes
+            else:
+                non_ple_bytes += nbytes
+        if not ple_names or ple_bytes <= 0:
+            text_cfg = getattr(config, "text_config", None) or config
+            expects_ple = bool(getattr(text_cfg, "ple_layer_ids", None) or getattr(text_cfg, "ple_layers", None))
+            if strict_qwen4 and expects_ple:
+                raise RuntimeError(
+                    f"{model_cls.__name__} declares _no_placement_params={list(no_placement)!r} and PLE layers, "
+                    "but no matching PLE parameter was found on the empty skeleton (issue #1401)"
+                )
+            return device, cap, None
+
+        from .cuda_oom import (
+            DiskOffloadNotAllowed,
+            GpuOnlyLoadDoesNotFit,
+            _INFERRED_MAPS,
+            _host_bytes_free,
+            disk_offload_allowed,
+        )
+
+        is_single_cuda = dev_str == "cuda" or dev_str.startswith("cuda:")
+        is_inferred = dev_str in _INFERRED_MAPS
+        if not (is_single_cuda or is_inferred):
+            return device, cap, None
+
+        gpu_count = int(torch.cuda.device_count())
+        if gpu_count <= 0:
+            return device, cap, None
+
+        if is_single_cuda:
+            gpu_idx = int(dev_str.split(":", 1)[1]) if ":" in dev_str else int(torch.cuda.current_device())
+            gpu_indices = [gpu_idx]
+        else:
+            # Honor an explicit GPU subset in `cap` (e.g. `plan_load`'s single-card OOM retry `{0: ..., "cpu": ...}`
+            # or user `--max-memory`) instead of spilling onto unrequested GPUs (issue #1401).
+            cap_gpus = sorted(k for k in (cap or {}) if isinstance(k, int))
+            gpu_indices = cap_gpus if cap_gpus else list(range(gpu_count))
+
+        gpu_budgets: dict[int, int] = {}
+        for idx in gpu_indices:
+            if cap and idx in cap:
+                gpu_budgets[idx] = int(_memory_bytes(cap[idx]))
+            else:
+                free, total = torch.cuda.mem_get_info(idx)
+                gpu_budgets[idx] = int(max(free - total // 20, 0))
+        total_gpu_budget = sum(gpu_budgets.values())
+
+        # If the entire model INCLUDING PLE fits comfortably within the allowed GPU budget(s), keep normal placement.
+        if non_ple_bytes + ple_bytes <= total_gpu_budget:
+            return device, cap, None
+
+        host_free = _host_bytes_free()
+        # When `gpu_only=True` on an inferred map (`device="auto"`), `plan_load` injects synthetic `"cpu": 0` to keep
+        # non-PLE weights off CPU — it is NOT a user CPU cap on CPU-resident PLE parameters (issue #1401).
+        explicit_cpu_cap = int(_memory_bytes(cap["cpu"])) if (not gpu_only and cap and "cpu" in cap) else None
+        ple_ram_needed = int(ple_bytes * 1.05)
+
+        ple_exceeds_cpu_cap = explicit_cpu_cap is not None and explicit_cpu_cap < ple_bytes
+        ple_exceeds_host_ram = host_free is not None and host_free < ple_ram_needed
+        if ple_exceeds_cpu_cap or ple_exceeds_host_ram:
+            if ple_exceeds_cpu_cap:
+                limit_desc = f"explicit CPU budget ({explicit_cpu_cap / (1 << 30):.2f} GiB)"
+            else:
+                assert host_free is not None
+                limit_desc = f"available host RAM ({host_free / (1 << 30):.2f} GiB)"
+            # Disk offload via accelerate's AlignDevicesHook materializes the entire PLE table onto GPU during every
+            # forward pass (OOM on 96 GiB GPUs), so PLE must stay resident in host CPU RAM (issue #1401).
+            raise DiskOffloadNotAllowed(
+                f"PLE table ({ple_bytes / (1 << 30):.2f} GiB: {ple_names[0]}) exceeds {limit_desc}. "
+                "PLE cannot be disk-offloaded through accelerate's AlignDevicesHook (which materializes the full "
+                "table onto GPU during forward); raise the CPU memory budget or run on a host with sufficient RAM "
+                "(issue #1353, #1401)"
+            )
+
+        effective_cap: dict[Any, Any] | None = dict(cap) if cap else None
+        if effective_cap is not None and "cpu" in effective_cap and not gpu_only:
+            effective_cap["cpu"] = max(0, int(_memory_bytes(effective_cap["cpu"])) - ple_bytes)
+
+        # Single allowed GPU and non-PLE fits entirely within that GPU's budget -> place every non-PLE module directly
+        # on that GPU and omit PLE params so they sit in CPU RAM with zero AlignDevicesHook.
+        if len(gpu_indices) == 1 and non_ple_bytes <= gpu_budgets[gpu_indices[0]]:
+            target_gpu = gpu_indices[0]
+            explicit_dm = _expand_module_excluding_no_placement(
+                empty, "", target_gpu, no_placement, disk_for_no_placement=False
+            )
+            return explicit_dm, effective_cap, {
+                "params": ple_names,
+                "bytes": ple_bytes,
+                "non_ple_bytes": non_ple_bytes,
+                "placement": "cpu_ram",
+                "non_ple_device": f"cuda:{target_gpu}",
+                "gpu_budgets": dict(gpu_budgets),
+                "effective_cpu_budget": (
+                    effective_cap["cpu"] if (effective_cap and "cpu" in effective_cap and not gpu_only) else None
+                ),
+            }
+
+        # If GPU-only was requested and even non-PLE weights do not fit across allowed GPUs, fail fast so run.sh
+        # can retry with offload fallback instead of OOMing mid-load.
+        if gpu_only and non_ple_bytes > total_gpu_budget:
+            raise GpuOnlyLoadDoesNotFit(
+                f"non-PLE weights ({non_ple_bytes / (1 << 30):.2f} GiB) exceed GPU budget "
+                f"({total_gpu_budget / (1 << 30):.2f} GiB) under GPU-only load; run.sh retries with offload "
+                "(issue #1401)"
+            )
+
+        # Multi-GPU or CPU offload for non-PLE overflow: zero out PLE parameter sizes on the empty skeleton so
+        # `infer_auto_device_map` places non-PLE modules cleanly across ONLY `gpu_budgets` (+ remaining CPU budget),
+        # then expand any ancestor of PLE so PLE stays omitted in CPU RAM with zero AlignDevicesHook.
+        for pname in ple_names:
+            parent_path, _, leaf = pname.rpartition(".")
+            parent = empty.get_submodule(parent_path) if parent_path else empty
+            setattr(parent, leaf, torch.nn.Parameter(torch.empty(0, dtype=dtype, device="meta"), requires_grad=False))
+
+        infer_max: dict[Any, int] = dict(gpu_budgets)
+        if gpu_only:
+            infer_max["cpu"] = 0
+        else:
+            rem_cpu_candidates: list[int] = []
+            if explicit_cpu_cap is not None:
+                rem_cpu_candidates.append(max(0, explicit_cpu_cap - ple_bytes))
+            if host_free is not None:
+                rem_cpu_candidates.append(max(0, int(host_free * 0.85) - ple_bytes))
+            if rem_cpu_candidates:
+                infer_max["cpu"] = min(rem_cpu_candidates)
+
+        no_split = list(getattr(empty, "_no_split_modules", None) or [])
+        raw_dm = infer_auto_device_map(
+            empty,
+            max_memory=infer_max,
+            no_split_module_classes=no_split,
+            dtype=dtype,
+        )
+
+        # Pre-validate inferred non-PLE placement BEFORE loading any weights (issue #1349, #1353, #1401).
+        spilled_disk = sorted(k for k, v in raw_dm.items() if str(v) == "disk")
+        spilled_cpu = sorted(k for k, v in raw_dm.items() if str(v) == "cpu")
+        if gpu_only and (spilled_disk or spilled_cpu):
+            first = (spilled_disk or spilled_cpu)[0]
+            raise GpuOnlyLoadDoesNotFit(
+                f"non-PLE module {first!r} did not fit in GPU budget under GPU-only load; run.sh retries with "
+                "offload (issue #1349, #1401)"
+            )
+        if spilled_disk and not disk_offload_allowed():
+            raise DiskOffloadNotAllowed(
+                f"non-PLE weights did not fit in allowed GPU + remaining CPU memory and spilled {len(spilled_disk)} "
+                f"module(s) to disk (first: {spilled_disk[0]!r}) while disk offload is not enabled. Pass "
+                "--allow-disk-offload (or set ABULATOR_ALLOW_DISK_OFFLOAD=1) to enable disk offload (issue #1353, #1401)"
+            )
+
+        final_dm: dict[str, Any] = {}
+        for mod_path, assigned_dev in raw_dm.items():
+            if mod_path == "":
+                sub = empty
+            else:
+                try:
+                    sub = empty.get_submodule(mod_path)
+                except AttributeError:
+                    final_dm[mod_path] = assigned_dev
+                    continue
+            has_np = any(
+                pname == mod_path or pname.startswith(f"{mod_path}.") or mod_path == ""
+                for pname in ple_names
+            )
+            if has_np:
+                final_dm.update(
+                    _expand_module_excluding_no_placement(
+                        sub,
+                        mod_path,
+                        assigned_dev,
+                        no_placement,
+                        disk_for_no_placement=False,
+                    )
+                )
+            else:
+                final_dm[mod_path] = assigned_dev
+
+        return final_dm, (effective_cap if effective_cap is not None else dict(infer_max)), {
+            "params": ple_names,
+            "bytes": ple_bytes,
+            "non_ple_bytes": non_ple_bytes,
+            "placement": "cpu_ram",
+            "non_ple_device": "inferred",
+            "gpu_budgets": dict(gpu_budgets),
+            "effective_cpu_budget": infer_max.get("cpu"),
+        }
+    finally:
+        del empty
+
+
+def _auto_model_loader_and_config_for_path(
+    source: Path | str,
+    revision: str | None = None,
+    *,
+    trust_remote_code: bool | None = None,
+) -> tuple[Any, str, Any]:
+    """Best-effort AutoModel loader and config resolution for a local artifact or Hub source."""
+    try:
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(
+            str(source), revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
+        )
+    except Exception as exc:  # noqa: BLE001 - fall back to AutoModelForCausalLM for mocked/minimal test paths
+        _maybe_raise_qwen4_config_error(exc, source)
+        return AutoModelForCausalLM, "AutoModelForCausalLM", None
+    auto_cls, loader_name = _auto_model_loader_for_config(cfg)
+    return auto_cls, loader_name, cfg
 
 
 def _auto_model_loader_for_path(
@@ -509,16 +895,11 @@ def _auto_model_loader_for_path(
     *,
     trust_remote_code: bool | None = None,
 ) -> tuple[Any, str]:
-    """Best-effort AutoModel loader selection for a local artifact or Hub source."""
-    try:
-        from transformers import AutoConfig
-
-        cfg = AutoConfig.from_pretrained(
-            str(source), revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
-        )
-    except Exception:  # noqa: BLE001 - fall back to AutoModelForCausalLM for mocked/minimal test paths
-        return AutoModelForCausalLM, "AutoModelForCausalLM"
-    return _auto_model_loader_for_config(cfg)
+    """Best-effort AutoModel loader resolution for a local artifact or Hub source."""
+    auto_cls, loader_name, _ = _auto_model_loader_and_config_for_path(
+        source, revision=revision, trust_remote_code=trust_remote_code
+    )
+    return auto_cls, loader_name
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
@@ -548,23 +929,36 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     # The GPU-only first attempt and the offload retry run.sh makes read here as on the base load (issue #1349, PR
     # #1352 agy review round 1).
     device, cap, gpu_only = plan_load(device, cap)
+    auto_cls, loader_name, artifact_cfg = _auto_model_loader_and_config_for_path(
+        artifact, trust_remote_code=trust_remote_code
+    )
+    ple_plan = None
+    if artifact_cfg is not None:
+        device, cap, ple_plan = _plan_no_placement_device_map(
+            auto_cls, artifact_cfg, device, cap, dtype=dtype, gpu_only=gpu_only
+        )
     kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
     kwargs.update(_trust_remote_code_kwargs(trust_remote_code))
-    if cap:
+    if cap and not isinstance(device, dict):
         kwargs["max_memory"] = cap
     if not gpu_only:
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    auto_cls, loader_name = _auto_model_loader_for_path(artifact, trust_remote_code=trust_remote_code)
     model = load_checked(lambda: auto_cls.from_pretrained(str(artifact), **kwargs), gpu_only)
-    from .artifacts import resolve_custom_code_files, resolve_processor_files
+    from .artifacts import (
+        _is_qwen4_model_type,
+        resolve_companion_files,
+        resolve_custom_code_files,
+        resolve_processor_files,
+    )
 
+    art_model_type = (getattr(getattr(model, "config", None), "model_type", "") or "")
     try:
         proc_files: dict[str, Path] | None = resolve_processor_files(
             artifact,
             allow_hub=(loader_name == "AutoModelForImageTextToText"),
-            model_type=(getattr(getattr(model, "config", None), "model_type", "") or ""),
+            model_type=art_model_type,
         )
     except Exception:  # noqa: BLE001
         proc_files = None
@@ -572,18 +966,34 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
         custom_files: dict[str, Path] | None = resolve_custom_code_files(
             artifact,
             config=getattr(model, "config", None),
+            processor_files=proc_files,
             allow_hub=False,
         )
     except Exception:  # noqa: BLE001
         custom_files = None
+    companion_files: dict[str, Path] | None = None
+    companion_complete = False
+    if _is_qwen4_model_type(art_model_type):
+        try:
+            companion_files = resolve_companion_files(
+                artifact, allow_hub=False, model_type=art_model_type
+            )
+            companion_complete = True
+        except Exception:  # noqa: BLE001
+            companion_files = None
     try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(artifact)
         model._ablator_revision = None
+        if ple_plan is not None:
+            model._ablator_no_placement_params = ple_plan
         if proc_files is not None:
             model._ablator_processor_files = proc_files
         if custom_files is not None:
             model._ablator_custom_code_files = custom_files
+        if companion_files is not None:
+            model._ablator_companion_files = companion_files
+            model._ablator_companion_files_complete = companion_complete
     except AttributeError:
         pass
     model.eval()
@@ -630,9 +1040,13 @@ def load_tokenizer(source: str, revision: str | None = None, *, trust_remote_cod
         msg = check_message(artifact)
         if msg:
             raise RuntimeError(msg + " (issue #26)")
-    tokenizer = AutoTokenizer.from_pretrained(
-        source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
-    )
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code)
+        )
+    except ImportError as exc:
+        _maybe_raise_qwen4_tokenizer_error(exc, source)
+        raise
     # The pad is set before any batch is built, so every step that pads reads the same one (issue #185).
     pad_token_record(tokenizer)
     return tokenizer
@@ -654,13 +1068,16 @@ class ConfigOnlyModel:
 
 
 def causal_lm_config(config):
-    """The config `AutoModelForCausalLM` hands the model it loads from this one (issue #999).
+    """The config the selected AutoModel loader hands the model it loads from this one (issue #999, #1401).
 
     For a composite model whose causal-LM class reads the text config (a VLM such as `qwen3_5_moe`), transformers
     swaps the config for `get_text_config()` before it builds the model, so the loaded model's `config` is the text
-    block. The stand-in reads the same config, so the layer count, where it was named and the residual streams are
-    read from the config the loaded model holds, whether or not the server is released first. A config the mapping
-    names no class for is kept as it is."""
+    block. For VLM families loaded via `AutoModelForImageTextToText` (e.g. `muse_glimmer`, `qwen4_moe`), the loaded
+    model keeps the outer multimodal config intact.
+    """
+    _, loader_name = _auto_model_loader_for_config(config)
+    if loader_name == "AutoModelForImageTextToText":
+        return config
     from transformers import AutoModelForCausalLM
 
     try:
@@ -680,11 +1097,12 @@ def load_config_only(
 ) -> ConfigOnlyModel:
     from transformers import AutoConfig
 
-    return ConfigOnlyModel(
-        causal_lm_config(
-            AutoConfig.from_pretrained(source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code))
-        )
-    )
+    try:
+        cfg = AutoConfig.from_pretrained(source, revision=revision, **_trust_remote_code_kwargs(trust_remote_code))
+    except Exception as exc:  # noqa: BLE001
+        _maybe_raise_qwen4_config_error(exc, source)
+        raise
+    return ConfigOnlyModel(causal_lm_config(cfg))
 
 
 PIN_OFFLOADED_ENV = "ABULATOR_PIN_OFFLOADED"
@@ -1099,7 +1517,11 @@ def load_model_and_tokenizer(
     # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
     # rather than as the config's parse error.
     tokenizer = load_tokenizer(source, revision, trust_remote_code=trust_remote_code)
-    config = AutoConfig.from_pretrained(source, revision=revision, **trc_kwargs)
+    try:
+        config = AutoConfig.from_pretrained(source, revision=revision, **trc_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        _maybe_raise_qwen4_config_error(exc, source)
+        raise
     named_by = quantization_named_by(config) or quantized_files(source, revision)
     if named_by:
         refuse_quantized(source, named_by)
@@ -1109,22 +1531,31 @@ def load_model_and_tokenizer(
     # The first attempt run.sh makes puts the whole model on the GPU, and its retry after a CUDA out of memory infers
     # an offloaded map on the card the call named (issue #1349).
     device, cap, gpu_only = plan_load(device, cap)
+    auto_cls, loader_name = _auto_model_loader_for_config(config)
+    device, cap, ple_plan = _plan_no_placement_device_map(
+        auto_cls, config, device, cap, dtype=dtype, gpu_only=gpu_only
+    )
     kwargs: dict[str, Any] = {"device_map": device}
     kwargs.update(trc_kwargs)
-    if cap:
+    if cap and not isinstance(device, dict):
         kwargs["max_memory"] = cap
     if not gpu_only:
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    auto_cls, loader_name = _auto_model_loader_for_config(config)
     model = load_checked(lambda: auto_cls.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
-    from .artifacts import resolve_custom_code_files, resolve_processor_files
+    from .artifacts import (
+        _is_qwen4_model_type,
+        resolve_companion_files,
+        resolve_custom_code_files,
+        resolve_processor_files,
+    )
 
     # Pin processor resolution to the loaded model's resolved commit hash when available so mutable branches
     # cannot drift between weight load and processor-file fetch (PR #1379 codex review round 6).
     resolved_revision = getattr(getattr(model, "config", None), "_commit_hash", None) or revision
+    loaded_model_type = (getattr(getattr(model, "config", None), "model_type", "") or "")
     # Best-effort prefetch of processor side files at load time so read-only commands (provenance, extract, eval)
     # still work offline when a model is cached without processor files; save_and_verify enforces completeness when
     # writing an artifact (PR #1379 codex and agy review round 4).
@@ -1133,7 +1564,7 @@ def load_model_and_tokenizer(
             source,
             revision=resolved_revision,
             allow_hub=(loader_name == "AutoModelForImageTextToText"),
-            model_type=(getattr(getattr(model, "config", None), "model_type", "") or ""),
+            model_type=loaded_model_type,
         )
     except Exception:  # noqa: BLE001
         proc_files = None
@@ -1142,18 +1573,38 @@ def load_model_and_tokenizer(
             source,
             revision=resolved_revision,
             config=getattr(model, "config", config),
+            tokenizer=tokenizer,
+            processor_files=proc_files,
             allow_hub=True,
         )
     except Exception:  # noqa: BLE001
         custom_files = None
+    companion_files: dict[str, Path] | None = None
+    companion_complete = False
+    if _is_qwen4_model_type(loaded_model_type):
+        try:
+            companion_files = resolve_companion_files(
+                source,
+                revision=resolved_revision,
+                allow_hub=True,
+                model_type=loaded_model_type,
+            )
+            companion_complete = True
+        except Exception:  # noqa: BLE001
+            companion_files = None
     try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(source)
         model._ablator_revision = resolved_revision
+        if ple_plan is not None:
+            model._ablator_no_placement_params = ple_plan
         if proc_files is not None:
             model._ablator_processor_files = proc_files
         if custom_files is not None:
             model._ablator_custom_code_files = custom_files
+        if companion_files is not None:
+            model._ablator_companion_files = companion_files
+            model._ablator_companion_files_complete = companion_complete
     except AttributeError:
         pass
     model.eval()
@@ -1347,25 +1798,35 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     # Which token the batches pad with, and whether the tokenizer named it or the loader assigned eos (issue #185).
     check["padding"] = pad_token_record(tokenizer)
 
-    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+    from .chat_template import (
+        apply_chat_template,
+        has_chat_template,
+        has_python_chat_template,
+        render_user_prompt,
+        resolve_chat_template_kwargs,
+        validate_chat_template_kwargs,
+    )
     from .reasoning_effort import active_reasoning_effort
 
     effective_kwargs = resolve_chat_template_kwargs()
     effective_effort = active_reasoning_effort()
-    template = getattr(tokenizer, "chat_template", None)
-    check["has_chat_template"] = template is not None
+    has_ct = has_chat_template(tokenizer)
+    is_py_ct = has_python_chat_template(tokenizer)
+    check["has_chat_template"] = has_ct
+    if has_ct:
+        check["chat_template_type"] = "python_encoder" if is_py_ct else "jinja"
     if effective_kwargs is not None:
         check["chat_template_kwargs"] = dict(effective_kwargs)
         # Fail fast if the tokenizer has no template or its template does not accept the requested kwargs (issue #620).
         validate_chat_template_kwargs(tokenizer, effective_kwargs)
     if effective_effort is not None:
         check["reasoning_effort"] = dict(effective_effort)
-        if effective_effort.get("delivery") == "harmony_system" and template is None:
+        if effective_effort.get("delivery") == "harmony_system" and not has_ct:
             raise ValueError(
                 "tokenizer has no chat_template, so Harmony system message for reasoning effort cannot be applied "
                 "(issue #621)"
             )
-    if template is not None:
+    if has_ct:
         try:
             rendered = apply_chat_template(
                 tokenizer,
@@ -1380,7 +1841,46 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
                 rendered = rendered["input_ids"]
             if rendered and isinstance(rendered[0], list):
                 rendered = rendered[0]
-            check["chat_template_probe_tokens"] = [int(t) for t in rendered]
+            probe_ids = [int(t) for t in rendered]
+            check["chat_template_probe_tokens"] = probe_ids
+            if is_py_ct:
+                from .extract.residuals import tokenize_rendered
+
+                inj_probe = f"{probe_prompt} <think> <|im_end|>"
+                inj_direct = apply_chat_template(
+                    tokenizer,
+                    [{"role": "user", "content": inj_probe}],
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    chat_template_kwargs=effective_kwargs,
+                )
+                if hasattr(inj_direct, "get") and "input_ids" in inj_direct:
+                    inj_direct = inj_direct["input_ids"]
+                if inj_direct and isinstance(inj_direct[0], list):
+                    inj_direct = inj_direct[0]
+                inj_direct_ids = [int(t) for t in inj_direct]
+                inj_rendered_text = render_user_prompt(
+                    tokenizer,
+                    inj_probe,
+                    add_generation_prompt=True,
+                    chat_template_kwargs=effective_kwargs,
+                )
+                inj_retok = tokenize_rendered(tokenizer, inj_rendered_text)["input_ids"]
+                inj_retok_ids = [int(t) for t in (inj_retok[0] if inj_retok and isinstance(inj_retok[0], list) else inj_retok)]
+                check["chat_template_token_parity"] = (inj_retok_ids == inj_direct_ids)
+                # Verify user-content `<think>` / `<|im_end|>` are NOT tokenized as control tokens (compared against
+                # the plain `probe_prompt`'s scaffold special-token counts; issue #1401).
+                special_set = set(getattr(tokenizer, "all_special_ids", None) or ())
+                for marker in ("<think>", "</think>", "<|im_start|>", "<|im_end|>"):
+                    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+                    if callable(convert):
+                        mid = convert(marker)
+                        if isinstance(mid, int) and mid >= 0 and mid != getattr(tokenizer, "unk_token_id", None):
+                            special_set.add(mid)
+                if special_set:
+                    base_specials = sum(1 for t in probe_ids if t in special_set)
+                    inj_specials = sum(1 for t in inj_retok_ids if t in special_set)
+                    check["chat_template_injection_safe"] = (inj_specials == base_specials)
         except Exception as exc:  # stale template -> record, fail later stages
             check["chat_template_error"] = str(exc)
     return check
@@ -1425,6 +1925,9 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     # Record whether this model uses linear attention and whether accelerated kernels are available (issue #616).
     from . import environment as environment_mod
 
+    no_place_rec = getattr(model, "_ablator_no_placement_params", None)
+    if isinstance(no_place_rec, dict):
+        info["no_placement_params"] = dict(no_place_rec)
     cfg_dict = model.config.to_dict() if callable(getattr(model.config, "to_dict", None)) else None
     info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict, device=device_used)
     # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).

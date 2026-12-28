@@ -307,12 +307,14 @@ def opened_tag(rendered: str) -> str:
 
 
 def template_opens_think(tokenizer, rendered: str) -> bool:
-    """True when a chat template rendered the prompt and left the think block open (PR #318 review round 2).
+    """True when a chat template rendered the prompt and left the think block open (PR #318 review round 2, #1401).
 
     A tokenizer with no chat template reads the user's raw text as the prompt, so a `<think>` the user ended it
     with is not an assistant prefix.
     """
-    return bool(getattr(tokenizer, "chat_template", None)) and prompt_opens_think(rendered)
+    from ..chat_template import has_chat_template
+
+    return has_chat_template(tokenizer) and prompt_opens_think(rendered)
 
 
 def prompt_opens_harmony(rendered: str) -> str | None:
@@ -323,7 +325,9 @@ def prompt_opens_harmony(rendered: str) -> str | None:
 
 def template_opens_harmony(tokenizer, rendered: str) -> str | None:
     """Return the Harmony channel prefix opened by the tokenizer's chat template, or None (issue #621)."""
-    if not getattr(tokenizer, "chat_template", None):
+    from ..chat_template import has_chat_template
+
+    if not has_chat_template(tokenizer):
         return None
     return prompt_opens_harmony(rendered)
 
@@ -349,7 +353,9 @@ def prompt_opens_muse_recipient(rendered: str) -> str | None:
 
 def template_opens_muse_recipient(tokenizer, rendered: str) -> str | None:
     """Return the Muse-Glimmer recipient prefix opened by the tokenizer's chat template, or None (issue #1381)."""
-    if not getattr(tokenizer, "chat_template", None):
+    from ..chat_template import has_chat_template
+
+    if not has_chat_template(tokenizer):
         return None
     explicit = prompt_opens_muse_recipient(rendered)
     if explicit is not None:

@@ -443,16 +443,20 @@ def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tup
     The answer segment is read with that block closed empty, where the model writes an answer. The whole text, the
     reasoning included, is read where it was generated: after the block the template opened (PR #1342 review round
     1)."""
+    from ..chat_template import append_control_suffix, has_python_chat_template
     from ..generation import render_prompts
     from .decode import THINK_PAIRS, opened_tag, template_opens_think
 
+    py_ct = has_python_chat_template(tokenizer)
     out, opened = [], []
     for text in render_prompts(tokenizer, prompts):
         tag = opened_tag(text) if template_opens_think(tokenizer, text) else None
         if tag is not None and close_think:
             # Closed with the tag that matches the one the template opened (PR #1342 agy review round 1).
+            # Preserve attached segment-encoded IDs on Python chat encoders (issue #1401).
             close = next((c for o, c in THINK_PAIRS if o == tag), "</think>")
-            text = text + "\n" + close + "\n\n"
+            suffix = close if (py_ct and text.endswith(tag)) else ("\n" + close + "\n\n")
+            text = append_control_suffix(tokenizer, text, suffix)
         out.append(text)
         opened.append(tag)
     return out, opened
