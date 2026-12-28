@@ -157,6 +157,43 @@ def vllm_takes_flashinfer_autotune() -> bool | None:
     return any(f.name == "enable_flashinfer_autotune" for f in dataclasses.fields(EngineArgs))
 
 
+def vllm_takes_prompt_tokens_details() -> bool | None:
+    """Whether the installed vLLM exposes ``enable_prompt_tokens_details`` (issue #1403).
+
+    Checks ``EngineArgs`` and vLLM's OpenAI/common CLI argument modules (supporting both vLLM 0.33+
+    ``vllm.entrypoints.common.cli_args`` and older ``vllm.entrypoints.openai.cli_args``); returns ``None``
+    when vLLM is not importable in the current environment.
+    """
+    if importlib.util.find_spec("vllm") is None:
+        return None
+    try:
+        import dataclasses
+
+        from vllm.engine.arg_utils import EngineArgs
+
+        if any(f.name == "enable_prompt_tokens_details" for f in dataclasses.fields(EngineArgs)):
+            return True
+    except (ImportError, RuntimeError, OSError):
+        return None
+    import inspect
+
+    inspected_any = False
+    for mod_name in (
+        "vllm.entrypoints.common.cli_args",
+        "vllm.entrypoints.openai.cli_args",
+        "vllm.entrypoints.openai.api_server",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            src = inspect.getsource(mod)
+        except (ImportError, RuntimeError, OSError, TypeError):
+            continue
+        inspected_any = True
+        if "enable-prompt-tokens-details" in src or "enable_prompt_tokens_details" in src:
+            return True
+    return False if inspected_any else None
+
+
 def headroom_bytes(total: int) -> int:
     return max(total // HEADROOM_DIVISOR, 0)
 
@@ -930,6 +967,84 @@ def is_hybrid_state_model(model: str | Path, revision: str | None = None) -> tup
     return is_hybrid, f"{why}, read through {resolved_from}"
 
 
+# Query-Sparse Attention (QSA) architectures (e.g. Qwen4, TwinCore arXiv:2612.28716 §6.1–6.3, issue #1403) where
+# visible sequence length >= 2,052 tokens (513 candidates) triggers native GPU block-arrival reduction non-determinism.
+# Boundary-aware regex matches `qwen4*` or standalone `qsa` token without false-positives like `qsar`.
+QSA_MODEL_TYPE_RE = re.compile(r"(?:^|_)(?:qwen4(?:[a-z0-9_]*)|qsa(?:$|_))")
+QSA_CONFIG_KEYS = (
+    "qsa_top_k",
+    "qsa_block_size",
+    "qsa_candidates",
+    "qsa_num_blocks",
+    "use_qsa",
+    "query_sparse_attention",
+    "sparse_attention_top_k",
+    "sparse_attention_block_size",
+)
+QSA_LAYER_TOKENS = ("qsa", "query_sparse_attention", "query_sparse")
+
+
+def is_qsa_config(
+    config: dict[str, Any] | None,
+    *,
+    model_name: str | None = None,
+) -> tuple[bool, str]:
+    """Detect whether a HF ``config.json`` (or model name hint) describes a QSA-equipped architecture such as
+    Qwen4 (Xiao et al., 2026, arXiv:2612.28716, issue #1403)."""
+    if isinstance(config, dict) and config:
+        from .edit.weights import config_blocks
+
+        for where, block in config_blocks(config):
+            if not isinstance(block, dict):
+                continue
+            model_type = block.get("model_type")
+            if isinstance(model_type, str):
+                norm_mt = model_type.strip().lower().replace("-", "_").replace(".", "_")
+                if QSA_MODEL_TYPE_RE.search(norm_mt):
+                    return True, f"model_type={model_type!r} on {where}"
+            archs = block.get("architectures")
+            if isinstance(archs, list):
+                for arch in archs:
+                    if not isinstance(arch, str):
+                        continue
+                    norm_a = arch.strip().lower().replace("-", "_").replace(".", "_")
+                    if QSA_MODEL_TYPE_RE.search(norm_a):
+                        return True, f"architecture={arch!r} on {where}"
+            layer_types = block.get("layer_types")
+            if isinstance(layer_types, list):
+                for entry in layer_types:
+                    if not isinstance(entry, str):
+                        continue
+                    low = entry.strip().lower().replace("-", "_")
+                    if any(
+                        tok == low or tok in low.split("_") or (tok in ("query_sparse_attention", "query_sparse") and tok in low)
+                        for tok in QSA_LAYER_TOKENS
+                    ):
+                        return True, f"layer_types contains {entry!r} on {where}"
+            attn_type = block.get("attention_type")
+            if isinstance(attn_type, str):
+                low_at = attn_type.strip().lower().replace("-", "_")
+                if low_at in QSA_LAYER_TOKENS or "query_sparse" in low_at:
+                    return True, f"attention_type={attn_type!r} on {where}"
+            for key in QSA_CONFIG_KEYS:
+                val = block.get(key)
+                if val is not None and val is not False and val != 0 and val != "" and val != [] and val != {}:
+                    return True, f"config key {key!r} is set on {where}"
+    if isinstance(model_name, str) and model_name.strip():
+        norm_name = model_name.strip().lower().replace("/", "_").replace("-", "_").replace(".", "_")
+        if QSA_MODEL_TYPE_RE.search(norm_name):
+            return True, f"model_name={model_name!r}"
+    return False, "no QSA markers in config or model name"
+
+
+def is_qsa_model(model: str | Path, revision: str | None = None) -> tuple[bool, str]:
+    """Detect whether ``model`` is a QSA-equipped architecture from cached config.json or model name (issue #1403)."""
+    path, resolved_from = cache_dir(model, revision)
+    config = json_loads(path / "config.json") if (path is not None and path.is_dir()) else None
+    is_qsa, why = is_qsa_config(config, model_name=str(model))
+    return is_qsa, f"{why}, read through {resolved_from}"
+
+
 VLM_CONFIG_KEYS = ("vision_config", "visual", "image_token_index", "image_token_id", "mm_projector_type")
 VLM_ARCHITECTURE_TOKENS = ("conditionalgeneration", "vision", "multimodal", "_vl", "vlfor")
 
@@ -1623,9 +1738,40 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
                     prompt_lookup_min: int | None = None,
                     language_model_only: bool = False,
                     kv_cache_dtype: str | None = None,
-                    seed: int | None = None) -> list[str]:
+                    seed: int | None = None,
+                    deterministic_audit: bool = False,
+                    enable_prompt_tokens_details: bool | None = None,
+                    max_logprobs: int | None = None) -> list[str]:
     """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, determinism, and
-    speculative-decoding policies (issues #921, #1113, #1116, #1163)."""
+    speculative-decoding policies (issues #921, #1113, #1116, #1163, #1403)."""
+    if deterministic_audit:
+        if enable_prefix_caching is True:
+            raise ValueError("deterministic_audit=True refuses enable_prefix_caching=True (issue #1403)")
+        if enable_flashinfer_autotune is True:
+            raise ValueError("deterministic_audit=True refuses enable_flashinfer_autotune=True (issue #1403)")
+        if enable_prompt_tokens_details is False:
+            raise ValueError("deterministic_audit=True refuses enable_prompt_tokens_details=False (issue #1403)")
+        if kv_cache_dtype is not None and str(kv_cache_dtype).strip().lower() != "bfloat16":
+            raise ValueError(
+                f"deterministic_audit=True enforces kv_cache_dtype='bfloat16' and refuses {kv_cache_dtype!r} (issue #1403)"
+            )
+        if seed is not None and int(seed) != 0:
+            raise ValueError(f"deterministic_audit=True enforces seed=0 and refuses seed={seed!r} (issue #1403)")
+        if max_logprobs is not None and (isinstance(max_logprobs, bool) or (int(max_logprobs) != -1 and int(max_logprobs) < 200)):
+            raise ValueError(
+                f"deterministic_audit=True requires max_logprobs == -1 or >= 200 to support top_logprobs=200 without empty "
+                f"logprob_token_ids, got {max_logprobs!r} (issue #1403)"
+            )
+        if (speculative_decoding is not None or num_speculative_tokens is not None
+                or settings.get("speculative_config") is not None):
+            raise ValueError("deterministic_audit=True disables speculative decoding (issue #1403)")
+        enable_prefix_caching = False
+        enable_flashinfer_autotune = False
+        kv_cache_dtype = "bfloat16" if kv_cache_dtype is None else kv_cache_dtype
+        seed = 0 if seed is None else seed
+        enable_prompt_tokens_details = True
+        max_logprobs = 200 if max_logprobs is None else int(max_logprobs)
+
     args = [str(model), "--dtype", "bfloat16"]
     if revision:
         args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
@@ -1646,6 +1792,14 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
         args += ["--kv-cache-dtype", str(kv_cache_dtype)]
     if seed is not None:
         args += ["--seed", str(int(seed))]
+    if max_logprobs is not None:
+        if isinstance(max_logprobs, bool) or (int(max_logprobs) != -1 and int(max_logprobs) < 1):
+            raise ValueError(f"max_logprobs must be -1 (unlimited) or a positive int, got {max_logprobs!r} (issue #1403)")
+        args += ["--max-logprobs", str(int(max_logprobs))]
+    if enable_prompt_tokens_details is True:
+        args.append("--enable-prompt-tokens-details")
+    elif enable_prompt_tokens_details is False:
+        args.append("--no-enable-prompt-tokens-details")
     if language_model_only:
         args.append("--language-model-only")
     if enable_lora:

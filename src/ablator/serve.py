@@ -107,6 +107,9 @@ class LaunchPlan:
     vlm_recommendation: str | None = None
     batch_invariant: dict[str, Any] | None = None
     prefix_cache_guard: dict[str, Any] | None = None
+    qsa_length_guard: dict[str, Any] | None = None
+    hybrid_apc_diagnostics: dict[str, Any] | None = None
+    audit_preset_check: dict[str, Any] | None = None
 
     def record(
         self,
@@ -116,12 +119,14 @@ class LaunchPlan:
         live_version: str | None = None,
         start_ticks: int | None = None,
         smoke_check: dict[str, Any] | None = None,
+        startup_self_test: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the server record JSON read by ``ablator agentic --server-record``."""
         pid = getattr(proc, "pid", None)
         if pid is not None and start_ticks is None:
             start_ticks = process_started_at(pid)
         version = live_version or self.engine_info.get("version")
+        det = vllm_det_mod.inspect_vllm_cli_args(self.server_args)
         rec: dict[str, Any] = {
             "engine": "vllm",
             "version": version,
@@ -139,7 +144,7 @@ class LaunchPlan:
             "process": {"pid": pid, "start_ticks": start_ticks} if pid is not None else None,
             "endpoint": self.endpoint,
             "server_args": shlex.join(self.server_args),
-            "determinism": vllm_det_mod.inspect_vllm_cli_args(self.server_args),
+            "determinism": det,
             "deterministic_audit": self.deterministic_audit,
             "launch_parameters": {
                 "max_model_len": _flag_int(self.server_args, "--max-model-len"),
@@ -148,6 +153,8 @@ class LaunchPlan:
                 "gpu_memory_utilization": _flag_float(self.server_args, "--gpu-memory-utilization"),
                 "kv_cache_dtype": _extract_flag_value(self.server_args, "--kv-cache-dtype"),
                 "seed": _flag_int(self.server_args, "--seed"),
+                "max_logprobs": _flag_int(self.server_args, "--max-logprobs"),
+                "enable_prompt_tokens_details": det["prompt_tokens_details"]["effective"],
                 "language_model_only": "--language-model-only" in self.server_args,
             },
         }
@@ -163,8 +170,16 @@ class LaunchPlan:
             rec["batch_invariant"] = copy.deepcopy(self.batch_invariant)
         if self.prefix_cache_guard is not None:
             rec["prefix_cache_thrashing_guard"] = copy.deepcopy(self.prefix_cache_guard)
+        if self.qsa_length_guard is not None:
+            rec["qsa_length_guard"] = copy.deepcopy(self.qsa_length_guard)
+        if self.hybrid_apc_diagnostics is not None:
+            rec["hybrid_apc_diagnostics"] = copy.deepcopy(self.hybrid_apc_diagnostics)
+        if self.audit_preset_check is not None:
+            rec["audit_preset_check"] = copy.deepcopy(self.audit_preset_check)
         if smoke_check is not None:
             rec["smoke_check"] = copy.deepcopy(smoke_check)
+        if startup_self_test is not None:
+            rec["startup_self_test"] = copy.deepcopy(startup_self_test)
         return rec
 
 
@@ -304,12 +319,23 @@ def _validate_hf_overrides(raw: str, *, context: str) -> None:
 
 
 def _extract_flag_value(args: list[str], name: str) -> str | None:
+    target = name.replace("_", "-")
     val: str | None = None
-    for idx, arg in enumerate(args):
-        if arg == name and idx + 1 < len(args):
-            val = args[idx + 1]
-        elif arg.startswith(name + "="):
-            val = arg.split("=", 1)[1]
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        flag_name, attached, has_attached = _split_flag(tok)
+        if flag_name.replace("_", "-") == target:
+            if has_attached:
+                val = attached
+                idx += 1
+            elif idx + 1 < len(args):
+                val = args[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+        else:
+            idx += 1
     return val
 
 
@@ -727,6 +753,8 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             "--enable-prefix-caching",
             "--no-enable-prefix-caching",
             "--disable-prefix-caching",
+            "--enable-prompt-tokens-details",
+            "--no-enable-prompt-tokens-details",
             "--kernel-config.no-enable-flashinfer-autotune",
         ):
             if has_attached:
@@ -736,6 +764,27 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
                 )
             kept.append(tok)
             idx += 1
+            continue
+
+        if norm_name == "--max-logprobs":
+            if has_attached:
+                lp_val = attached
+                step = 1
+                lp_tokens = [tok]
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--max-logprobs requires an integer value (-1 or >= 1)")
+                lp_val = tokens[idx + 1]
+                step = 2
+                lp_tokens = [tok, lp_val]
+            try:
+                lp_int = int(str(lp_val))
+            except ValueError:
+                raise ValueError(f"--max-logprobs requires an integer (-1 or >= 1), got {lp_val!r}") from None
+            if lp_int != -1 and lp_int < 1:
+                raise ValueError(f"--max-logprobs must be -1 (unlimited) or >= 1, got {lp_int}")
+            kept.extend(lp_tokens)
+            idx += step
             continue
 
         if norm_name == "--kernel-config.enable-flashinfer-autotune":
@@ -976,6 +1025,55 @@ def vllm_command_supports_flashinfer_autotune(vllm_cmd: list[str], *, is_local_e
     return None
 
 
+def vllm_command_supports_prompt_tokens_details(vllm_cmd: list[str], *, is_local_env: bool) -> bool | None:
+    """Detect whether the target ``vllm`` executable supports ``--enable-prompt-tokens-details`` (issue #1403)."""
+    if is_local_env:
+        return backend_mod.vllm_takes_prompt_tokens_details()
+    interp = _python_interpreter_for_vllm_cmd(vllm_cmd)
+    if not interp:
+        return None
+    probe = (
+        "import dataclasses, importlib, inspect\n"
+        "from vllm.engine.arg_utils import EngineArgs\n"
+        "if any(f.name == 'enable_prompt_tokens_details' for f in dataclasses.fields(EngineArgs)):\n"
+        "    print('1')\n"
+        "else:\n"
+        "    inspected = False\n"
+        "    found = False\n"
+        "    for m in ('vllm.entrypoints.common.cli_args', 'vllm.entrypoints.openai.cli_args', 'vllm.entrypoints.openai.api_server'):\n"
+        "        try:\n"
+        "            src = inspect.getsource(importlib.import_module(m))\n"
+        "            inspected = True\n"
+        "            if 'enable-prompt-tokens-details' in src or 'enable_prompt_tokens_details' in src:\n"
+        "                found = True\n"
+        "                break\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if found:\n"
+        "        print('1')\n"
+        "    elif inspected:\n"
+        "        print('0')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [interp, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    if out == "1":
+        return True
+    if out == "0":
+        return False
+    return None
+
+
 def _load_target_config(target: SideTarget, *, download_dir: str | None = None) -> dict[str, Any] | None:
     """Read local or cached ``config.json`` for ``target`` if available, else None."""
     cfg_path: Path | None = None
@@ -1157,6 +1255,17 @@ def build_plan(
             raise ValueError("--deterministic-audit refuses --enable-flashinfer-autotune (issue #1163)")
         if extra_det["prefix_caching"]["explicit"] and extra_det["prefix_caching"]["effective"] is not False:
             raise ValueError("--deterministic-audit refuses --enable-prefix-caching (issue #1163)")
+        if (
+            extra_det["prompt_tokens_details"]["explicit"]
+            and extra_det["prompt_tokens_details"]["effective"] is not True
+        ):
+            raise ValueError("--deterministic-audit refuses --no-enable-prompt-tokens-details (issue #1403)")
+        supports_ptd = vllm_command_supports_prompt_tokens_details(vllm_cmd, is_local_env=is_local_env)
+        if supports_ptd is False:
+            raise ValueError(
+                "target vLLM does not expose --enable-prompt-tokens-details required by --deterministic-audit; "
+                "upgrade vLLM (issue #1403)"
+            )
         for spec_flag in ("--speculative-config", "--speculative-model", "--num-speculative-tokens"):
             if _collect_flag_values(sanitized_extra, (spec_flag,)):
                 raise ValueError(
@@ -1165,7 +1274,7 @@ def build_plan(
         kv_vals = _collect_flag_values(sanitized_extra, ("--kv-cache-dtype",))
         if kv_vals:
             for kv in kv_vals:
-                if kv.strip().lower() not in ALLOWED_BF16_VALUES:
+                if kv.strip().lower() != BF16_DTYPE:
                     raise ValueError(
                         f"--deterministic-audit enforces --kv-cache-dtype {BF16_DTYPE} and refuses {kv!r} (issue #1163)"
                     )
@@ -1182,10 +1291,24 @@ def build_plan(
                     raise ValueError(f"--deterministic-audit enforces --seed 0 and refuses --seed {sv_int} (issue #1163)")
         else:
             audit_args += ["--seed", "0"]
+        lp_vals = _collect_flag_values(sanitized_extra, ("--max-logprobs",))
+        if lp_vals:
+            for lv in lp_vals:
+                lv_int = int(lv)
+                if lv_int != -1 and lv_int < vllm_det_mod.AUDIT_DEFAULT_MAX_LOGPROBS:
+                    raise ValueError(
+                        f"--deterministic-audit enforces --max-logprobs == -1 or >= {vllm_det_mod.AUDIT_DEFAULT_MAX_LOGPROBS} "
+                        f"to support top_logprobs={vllm_det_mod.AUDIT_DEFAULT_TOP_LOGPROBS} without empty "
+                        f"logprob_token_ids, got {lv_int} (issue #1403)"
+                    )
+        else:
+            audit_args += ["--max-logprobs", str(vllm_det_mod.AUDIT_DEFAULT_MAX_LOGPROBS)]
         if not extra_det["flashinfer_autotune"]["explicit"] and "--no-enable-flashinfer-autotune" not in default_determinism_args:
             audit_args.append("--no-enable-flashinfer-autotune")
         if not extra_det["prefix_caching"]["explicit"]:
             audit_args.append("--no-enable-prefix-caching")
+        if not extra_det["prompt_tokens_details"]["explicit"]:
+            audit_args.append("--enable-prompt-tokens-details")
 
     lm_only_args: list[str] = []
     vlm_recommendation: str | None = None
@@ -1280,6 +1403,45 @@ def build_plan(
     endpoint = f"{probe_base_url(norm_host, valid_port)}/v1"
     engine_info = describe_vllm_engine(is_local_env=is_local_env)
 
+    final_det = vllm_det_mod.inspect_vllm_cli_args(server_args)
+    planned_max_len = _flag_int(server_args, "--max-model-len")
+    if planned_max_len is None and isinstance(target_cfg, dict):
+        cfg_text = target_cfg.get("text_config") if isinstance(target_cfg.get("text_config"), dict) else target_cfg
+        raw_mpe = cfg_text.get("max_position_embeddings") or target_cfg.get("max_position_embeddings")
+        if isinstance(raw_mpe, int) and not isinstance(raw_mpe, bool) and raw_mpe > 0:
+            planned_max_len = int(raw_mpe)
+    # Serve time has no observed prompt lengths yet: pass max_model_len separately (PR #1434 Major 3).
+    qsa_guard = vllm_det_mod.check_qsa_visible_length_guard(
+        None,
+        max_model_len=planned_max_len,
+        config=target_cfg,
+        model_name=target.model,
+        strict=False,
+    )
+    qsa_length_guard_rec: dict[str, Any] | None = qsa_guard if qsa_guard["applies"] else None
+
+    hybrid_apc = vllm_det_mod.diagnose_hybrid_apc_granularity(
+        config=target_cfg,
+        apc_enabled=bool(final_det["prefix_caching"]["effective"]),
+        prompt_lengths=None,
+        max_model_len=planned_max_len,
+        page_size=final_det.get("mamba_block_size"),
+        prefix_match_unit=final_det.get("prefix_match_unit"),
+    )
+    hybrid_apc_rec: dict[str, Any] | None = hybrid_apc if hybrid_apc["applies"] else None
+
+    audit_preset_rec: dict[str, Any] | None = None
+    if deterministic_audit:
+        audit_preset_rec = vllm_det_mod.check_vllm_audit_preset(
+            final_det,
+            stage="serve",
+            require_audit=True,
+            require_prompt_tokens_details=True,
+            min_max_logprobs=vllm_det_mod.AUDIT_DEFAULT_MAX_LOGPROBS,
+        )
+        if not audit_preset_rec["allowed"]:
+            raise ValueError(str(audit_preset_rec["error"]))
+
     return LaunchPlan(
         target=target,
         argv=argv,
@@ -1297,6 +1459,9 @@ def build_plan(
         vlm_recommendation=vlm_recommendation,
         batch_invariant=batch_invariant_rec,
         prefix_cache_guard=prefix_cache_guard,
+        qsa_length_guard=qsa_length_guard_rec,
+        hybrid_apc_diagnostics=hybrid_apc_rec,
+        audit_preset_check=audit_preset_rec,
     )
 
 
@@ -1801,16 +1966,112 @@ def _flag_float(args: list[str], name: str) -> float | None:
         return None
 
 
-def _contains_nonfinite(obj: Any) -> bool:
+_NONFINITE_STRINGS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+
+
+def _is_nonfinite_number_or_str(val: Any) -> bool:
     import math
 
-    if isinstance(obj, float):
-        return not math.isfinite(obj)
+    if isinstance(val, float):
+        return not math.isfinite(val)
+    if isinstance(val, str):
+        return val.strip().lower() in _NONFINITE_STRINGS
+    return False
+
+
+def _contains_nonfinite(obj: Any) -> bool:
+    """Check numeric logprob fields (never BPE token text strings) for NaN/Inf values (PR #1434 Codex P2 / Claude Major 2)."""
     if isinstance(obj, dict):
+        # Structured OpenAI logprobs block: inspect ONLY numeric values (`token_logprobs` and `top_logprobs` values),
+        # never `tokens` strings or `top_logprobs` keys (so valid BPE tokens like "nan" or "inf" are never rejected).
+        if any(k in obj for k in ("tokens", "token_logprobs", "top_logprobs", "text_offset")):
+            tlp = obj.get("token_logprobs")
+            if isinstance(tlp, list) and any(_is_nonfinite_number_or_str(v) for v in tlp):
+                return True
+            top = obj.get("top_logprobs")
+            if isinstance(top, list):
+                for entry in top:
+                    if isinstance(entry, dict) and any(_is_nonfinite_number_or_str(v) for v in entry.values()):
+                        return True
+                    if _is_nonfinite_number_or_str(entry):
+                        return True
+            return False
         return any(_contains_nonfinite(v) for v in obj.values())
     if isinstance(obj, list):
         return any(_contains_nonfinite(v) for v in obj)
-    return False
+    return _is_nonfinite_number_or_str(obj)
+
+
+def _extract_prompt_tokens_details(data: Any) -> tuple[int | None, int | None, dict[str, Any] | None]:
+    """Extract ``(cached_tokens, prompt_tokens, prompt_tokens_details)`` from an OpenAI completion reply (#1403)."""
+    if not isinstance(data, dict):
+        return None, None, None
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None, None, None
+    raw_pt = usage.get("prompt_tokens")
+    prompt_tokens = int(raw_pt) if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0 else None
+    details = usage.get("prompt_tokens_details")
+    if not isinstance(details, dict):
+        return None, prompt_tokens, None
+    raw_cached = details.get("cached_tokens")
+    if raw_cached is None:
+        raw_cached = details.get("cached_prompt_tokens")
+    cached_tokens = (
+        int(raw_cached)
+        if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0
+        else None
+    )
+    return cached_tokens, prompt_tokens, dict(details)
+
+
+def _extract_step0_top_logprobs(first_choice: dict[str, Any]) -> tuple[dict[str, float], str | None]:
+    """Extract step-0 finite ``{token: logprob}`` mapping and argmax token from a completion choice (issue #1403)."""
+    import math
+
+    lp_block = first_choice.get("logprobs")
+    if not isinstance(lp_block, dict):
+        return {}, None
+    top_list = lp_block.get("top_logprobs")
+    top_map: dict[str, float] = {}
+    if isinstance(top_list, list) and top_list and isinstance(top_list[0], dict):
+        for tok, val in top_list[0].items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"non-finite top_logprobs entry for token {tok!r}: {val!r} (issue #1403)")
+            top_map[str(tok)] = float(val)
+    else:
+        toks = lp_block.get("tokens")
+        vals = lp_block.get("token_logprobs")
+        if isinstance(toks, list) and isinstance(vals, list) and toks and vals:
+            v0 = vals[0]
+            if isinstance(v0, bool) or not isinstance(v0, (int, float)) or not math.isfinite(float(v0)):
+                raise ValueError(f"non-finite token_logprob entry: {v0!r} (issue #1403)")
+            top_map[str(toks[0])] = float(v0)
+    if not top_map:
+        return {}, None
+    argmax_tok = max(top_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return top_map, argmax_tok
+
+
+def _step0_logit_digest(top_map: dict[str, float], argmax_tok: str | None) -> str:
+    import hashlib
+
+    payload = {
+        "argmax": argmax_tok,
+        "top_logprobs": [[k, round(v, 6)] for k, v in sorted(top_map.items())],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _max_top_logprob_diff(a: dict[str, float], b: dict[str, float]) -> tuple[float, bool]:
+    """Return ``(max_abs_diff, same_key_set)`` between two step-0 top-logprob dictionaries."""
+    same_keys = set(a.keys()) == set(b.keys())
+    shared = set(a.keys()) & set(b.keys())
+    if not shared:
+        return float("inf"), False
+    diff = max(abs(a[k] - b[k]) for k in shared)
+    return float(diff), same_keys
 
 
 def smoke_check_vllm(
@@ -1822,19 +2083,23 @@ def smoke_check_vllm(
     timeout: float = 30.0,
     api_key: str | None = None,
     opener: Any = None,
+    top_logprobs: int = 1,
 ) -> dict[str, Any]:
-    """Run a 1-request short-prompt smoke inference check against ``/v1/completions`` (issue #1163).
+    """Run a 1-request short-prompt smoke inference check against ``/v1/completions`` (issues #1163, #1403).
 
-    Catches backends (e.g. broken KV cache dtypes or kernels) that pass ``/v1/models`` health checks but
-    return NaN/Inf logprobs or empty output on actual inference.
+    Catches backends (e.g. broken KV cache dtypes or kernels such as fp8_per_token_head) that pass
+    ``/health`` or ``/v1/models`` health checks but return NaN/Inf logprobs or empty output on actual inference.
     """
     url = _origin_path(endpoint, "/v1/completions")
+    lp_req = max(1, int(top_logprobs))
     payload = json.dumps({
         "model": model_id,
         "prompt": prompt,
         "max_tokens": int(max_tokens),
         "temperature": 0.0,
-        "logprobs": 1,
+        "top_p": 1.0,
+        "n": 1,
+        "logprobs": lp_req,
     }).encode("utf-8")
     token = api_key if api_key is not None else _first_env_token("VLLM_API_KEY")
     headers = {"Content-Type": "application/json"}
@@ -1860,16 +2125,442 @@ def smoke_check_vllm(
         text = first["message"].get("content")
     if not isinstance(text, str) or not text.strip():
         raise ValueError(f"smoke check returned empty output from {url}: {first!r}")
-    if "nan" in text.lower().split():
-        raise ValueError(f"smoke check returned NaN text output from {url}: {text!r}")
+    if any(tok.strip(".,:;!?()[]{}\"'") in _NONFINITE_STRINGS for tok in text.lower().split()):
+        raise ValueError(f"smoke check returned NaN/Inf text output from {url}: {text!r}")
     logprobs = first.get("logprobs")
     if logprobs is not None and _contains_nonfinite(logprobs):
         raise ValueError(f"smoke check returned non-finite (NaN/Inf) logprobs from {url}")
+    top_map, argmax_tok = _extract_step0_top_logprobs(first)
+    cached_tokens, prompt_tokens, ptd = _extract_prompt_tokens_details(data)
     return {
         "ok": True,
         "prompt": prompt,
         "output_preview": text[:64],
         "has_nonfinite_logprobs": False,
+        "cached_tokens": cached_tokens,
+        "prompt_tokens": prompt_tokens,
+        "prompt_tokens_details": ptd,
+        "top_logprobs_count": len(top_map),
+        "argmax_token": argmax_tok,
+    }
+
+
+DEFAULT_STARTUP_SELF_TEST_PROMPT = (
+    "Determinism self-test probe: verify that a repeated prompt longer than one vLLM prefix-cache block "
+    "produces identical step-0 logits without cache hits. Answer concisely: 2 + 2 ="
+)
+
+
+def run_vllm_startup_self_test_with_post(
+    post_json: Callable[[str, dict[str, Any]], dict[str, Any]],
+    *,
+    endpoint: str,
+    model_id: str,
+    prompt: str = DEFAULT_STARTUP_SELF_TEST_PROMPT,
+    warmup_prompt: str = "Warmup",
+    warmup_requests: int = 2,
+    max_tokens: int = 4,
+    top_logprobs: int = vllm_det_mod.AUDIT_DEFAULT_TOP_LOGPROBS,
+    deterministic_audit: bool = True,
+    expect_zero_apc_hits: bool | None = None,
+    require_prompt_tokens_details: bool | None = None,
+    check_apc_logit_parity: bool = False,
+    apc_parity_repeats: int = 4,
+    apc_parity_prompt: str | None = None,
+    fail_on_apc_parity_mismatch: bool = True,
+    require_apc_hit_in_parity: bool = False,
+    check_repeatability: bool | None = None,
+    repeatability_runs: int = 2,
+    logit_atol: float = 1e-5,
+    chunk_size: int | None = None,
+    chunked_prefill_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Execute the 4-point vLLM startup determinism & health self-test (issue #1403):
+
+      1. Warmup discard: send and discard the first ``warmup_requests`` (default 2) requests before measuring.
+      2. Live inference NaN/Inf + empty-logprobs guard: run real completion inference beyond ``/health`` and fail on
+         non-finite logprobs, NaN/Inf text, or empty ``top_logprobs`` (avoiding vLLM's empty ``logprob_token_ids`` bug).
+      3. APC hit=0 verification & optional fresh-vs-APC logit parity test: inspect ``usage.prompt_tokens_details`` to
+         enforce ``cached_tokens == 0`` under deterministic audit, or probe fresh prefill vs repeated APC hits to detect
+         the 50:50 bimodal hit-path divergence bug.
+      4. Repeatability & chunked-prefill tail-remainder alignment: verify repeated step-0 top-K logprobs and argmax
+         match across runs, emit a canonical ``step0_digest`` for cross-restart comparisons, and record chunked-prefill
+         tail-remainder alignment for the manifest.
+    """
+    if isinstance(warmup_requests, bool) or not isinstance(warmup_requests, int) or warmup_requests < 0:
+        raise ValueError(f"warmup_requests must be an int >= 0, got {warmup_requests!r} (issue #1403)")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise ValueError(f"max_tokens must be an int >= 1, got {max_tokens!r} (issue #1403)")
+    if isinstance(top_logprobs, bool) or not isinstance(top_logprobs, int) or top_logprobs < 1:
+        raise ValueError(f"top_logprobs must be an int >= 1, got {top_logprobs!r} (issue #1403)")
+    if isinstance(repeatability_runs, bool) or not isinstance(repeatability_runs, int) or repeatability_runs < 1:
+        raise ValueError(f"repeatability_runs must be an int >= 1, got {repeatability_runs!r} (issue #1403)")
+    if isinstance(apc_parity_repeats, bool) or not isinstance(apc_parity_repeats, int) or apc_parity_repeats < 2:
+        raise ValueError(f"apc_parity_repeats must be an int >= 2, got {apc_parity_repeats!r} (issue #1403)")
+
+    eff_zero_apc = bool(deterministic_audit) if expect_zero_apc_hits is None else bool(expect_zero_apc_hits)
+    eff_req_ptd = eff_zero_apc if require_prompt_tokens_details is None else bool(require_prompt_tokens_details)
+    eff_repeat = bool(deterministic_audit) if check_repeatability is None else bool(check_repeatability)
+    if eff_zero_apc and check_apc_logit_parity:
+        raise ValueError(
+            "expect_zero_apc_hits=True and check_apc_logit_parity=True are mutually exclusive: APC parity testing "
+            "requires an APC-enabled server (issue #1403)"
+        )
+
+    url = _origin_path(endpoint, "/v1/completions")
+
+    def _call_one(req_prompt: str, req_max_tokens: int, req_logprobs: int | None) -> dict[str, Any]:
+        # Intentionally omit `logprob_token_ids` (never sending an empty list) and request top-K logprobs cleanly.
+        body: dict[str, Any] = {
+            "model": model_id,
+            "prompt": req_prompt,
+            "max_tokens": int(req_max_tokens),
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "n": 1,
+        }
+        if req_logprobs is not None:
+            body["logprobs"] = int(req_logprobs)
+        data = post_json(url, body)
+        if not isinstance(data, dict):
+            raise ValueError(f"startup self-test expected JSON object from {url}, got {type(data).__name__}")
+        return data
+
+    def _parse_measured(data: dict[str, Any], *, label: str) -> dict[str, Any]:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError(f"startup self-test ({label}) returned no choices from {url}")
+        first = choices[0]
+        text = first.get("text")
+        if text is None and isinstance(first.get("message"), dict):
+            text = first["message"].get("content")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"startup self-test ({label}) returned empty output from {url}: {first!r}")
+        if any(tok.strip(".,:;!?()[]{}\"'") in _NONFINITE_STRINGS for tok in text.lower().split()):
+            raise ValueError(f"startup self-test ({label}) returned NaN/Inf text output from {url}: {text!r}")
+        lp_raw = first.get("logprobs")
+        if lp_raw is None:
+            raise ValueError(
+                f"startup self-test ({label}) returned no logprobs field from {url} despite logprobs={top_logprobs}"
+            )
+        if _contains_nonfinite(lp_raw):
+            raise ValueError(f"startup self-test ({label}) returned non-finite (NaN/Inf) logprobs from {url}")
+        top_map, argmax_tok = _extract_step0_top_logprobs(first)
+        if not top_map:
+            raise ValueError(
+                f"startup self-test ({label}) returned empty step-0 top_logprobs from {url} "
+                "(check --max-logprobs / empty logprob_token_ids bug; issue #1403)"
+            )
+        cached_tokens, prompt_tokens, ptd = _extract_prompt_tokens_details(data)
+        digest = _step0_logit_digest(top_map, argmax_tok)
+        return {
+            "text": text,
+            "top_map": top_map,
+            "argmax_token": argmax_tok,
+            "digest": digest,
+            "cached_tokens": cached_tokens,
+            "prompt_tokens": prompt_tokens,
+            "prompt_tokens_details": ptd,
+        }
+
+    # 1. Warmup discard: send and discard the leading warmup_requests using the same shape as the measured probes
+    # so CUDA graphs / kernels / KV allocator warm up identically (PR #1434 Minor 8).
+    for _w_idx in range(warmup_requests):
+        _call_one(prompt, max_tokens, top_logprobs)
+
+    # 2 & 4. Live inference NaN/Inf check + repeatability runs.
+    n_runs = max(2, repeatability_runs) if eff_repeat else 1
+    measured: list[dict[str, Any]] = []
+    for r_idx in range(n_runs):
+        raw = _call_one(prompt, max_tokens, top_logprobs)
+        parsed = _parse_measured(raw, label=f"probe#{r_idx + 1}")
+        measured.append(parsed)
+
+    # 3a. Enforce APC hit == 0 under deterministic audit / expect_zero_apc_hits.
+    apc_hits_per_probe = [m["cached_tokens"] for m in measured]
+    ptd_present_count = sum(1 for m in measured if m["cached_tokens"] is not None)
+    if eff_zero_apc:
+        if eff_req_ptd and ptd_present_count < len(measured):
+            raise ValueError(
+                f"startup self-test requires integer usage.prompt_tokens_details.cached_tokens on all "
+                f"{len(measured)} measured probe(s) to verify APC cached_tokens==0, but only "
+                f"{ptd_present_count}/{len(measured)} reported it; start vLLM with --enable-prompt-tokens-details "
+                "(issue #1403)"
+            )
+        nonzero = [c for c in apc_hits_per_probe if c is not None and c > 0]
+        if nonzero:
+            raise ValueError(
+                f"startup self-test detected unexpected APC prefix-cache hit(s) during deterministic audit "
+                f"(cached_tokens={apc_hits_per_probe}); disable prefix caching with --no-enable-prefix-caching "
+                "(issue #1403)"
+            )
+
+    apc_audit = {
+        "expect_zero_apc_hits": eff_zero_apc,
+        "require_prompt_tokens_details": eff_req_ptd,
+        "prompt_tokens_details_present": ptd_present_count,
+        "probes_checked": len(measured),
+        "cached_tokens_per_probe": apc_hits_per_probe,
+        "zero_apc_hits_verified": (
+            ptd_present_count == len(measured)
+            and all(c == 0 for c in apc_hits_per_probe)
+        ),
+    }
+
+    # 4. Repeatability comparison across measured probes.
+    ref = measured[0]
+    digests = [m["digest"] for m in measured]
+    argmax_tokens = [m["argmax_token"] for m in measured]
+    max_diff = 0.0
+    all_keysets_equal = True
+    for other in measured[1:]:
+        diff, same_keys = _max_top_logprob_diff(ref["top_map"], other["top_map"])
+        if diff > max_diff:
+            max_diff = diff
+        if not same_keys:
+            all_keysets_equal = False
+    argmax_all_equal = len(set(argmax_tokens)) == 1
+    digests_all_equal = len(set(digests)) == 1
+    repeat_ok = argmax_all_equal and (max_diff <= float(logit_atol)) and all_keysets_equal
+    if eff_repeat and not repeat_ok:
+        raise ValueError(
+            f"startup self-test repeatability failed across {n_runs} identical greedy probes: "
+            f"argmax_tokens={argmax_tokens}, max_logit_diff={max_diff:.6g} (atol={logit_atol}), "
+            f"same_top_k_keys={all_keysets_equal}, unique_digests={len(set(digests))} (issue #1403)"
+        )
+
+    repeatability_rec = {
+        "checked": eff_repeat,
+        "runs": n_runs,
+        "logit_atol": float(logit_atol),
+        "argmax_all_equal": argmax_all_equal,
+        "same_top_k_keys": all_keysets_equal,
+        "all_digests_equal": digests_all_equal,
+        "max_logit_diff": round(max_diff, 8) if max_diff != float("inf") else None,
+        "step0_digest": ref["digest"],
+        "argmax_token": ref["argmax_token"],
+        "ok": repeat_ok,
+    }
+
+    # 3b. Optional Fresh-prefill vs APC-hit logit parity test (catches 50:50 bimodal hit bug).
+    apc_parity_rec: dict[str, Any] | None = None
+    if check_apc_logit_parity:
+        parity_prompt = apc_parity_prompt or (
+            "Determinism APC parity probe [fresh-vs-hit check]: "
+            + ("Summarize the conservation of momentum in isolated systems. " * 4)
+        )
+        fresh = _parse_measured(_call_one(parity_prompt, max_tokens, top_logprobs), label="apc_parity_fresh")
+        if fresh["cached_tokens"] is None:
+            raise ValueError(
+                "APC logit parity test requires integer usage.prompt_tokens_details.cached_tokens on the fresh "
+                "baseline response; launch vLLM with --enable-prompt-tokens-details (issue #1403)"
+            )
+        if fresh["cached_tokens"] > 0:
+            raise ValueError(
+                f"APC logit parity fresh baseline unexpectedly hit prefix cache "
+                f"(cached_tokens={fresh['cached_tokens']}); supply a unique apc_parity_prompt (issue #1403)"
+            )
+        repeat_entries: list[dict[str, Any]] = []
+        all_diffs: list[float] = []
+        hit_diffs: list[float] = []
+        hit_matches: list[bool] = []
+        all_matches: list[bool] = []
+        argmax_flips = 0
+        for idx_p in range(apc_parity_repeats):
+            rep = _parse_measured(_call_one(parity_prompt, max_tokens, top_logprobs), label=f"apc_parity_hit#{idx_p + 1}")
+            if rep["cached_tokens"] is None:
+                raise ValueError(
+                    f"APC logit parity repeat #{idx_p + 1} omitted integer usage.prompt_tokens_details.cached_tokens; "
+                    "launch vLLM with --enable-prompt-tokens-details (issue #1403)"
+                )
+            diff_p, same_k = _max_top_logprob_diff(fresh["top_map"], rep["top_map"])
+            argmax_ok = rep["argmax_token"] == fresh["argmax_token"]
+            match_ok = argmax_ok and same_k and (diff_p <= float(logit_atol))
+            is_hit = rep["cached_tokens"] > 0
+            all_diffs.append(diff_p)
+            all_matches.append(match_ok)
+            if not argmax_ok:
+                argmax_flips += 1
+            if is_hit:
+                hit_diffs.append(diff_p)
+                hit_matches.append(match_ok)
+            repeat_entries.append({
+                "repeat": idx_p + 1,
+                "cached_tokens": rep["cached_tokens"],
+                "is_apc_hit": is_hit,
+                "argmax_token": rep["argmax_token"],
+                "argmax_match": argmax_ok,
+                "max_logit_diff": round(diff_p, 8) if diff_p != float("inf") else None,
+                "matches_fresh": match_ok,
+                "digest": rep["digest"],
+            })
+
+        apc_hits_obs = len(hit_matches)
+        mismatched_repeats = sum(1 for m in all_matches if not m)
+        mismatched_hits = sum(1 for m in hit_matches if not m)
+        matched_hits = sum(1 for m in hit_matches if m)
+        bimodal_detected = bool(
+            (matched_hits > 0 and mismatched_hits > 0)
+            or (any(all_matches) and not all(all_matches))
+        )
+        # Never falsely report parity_ok=True when 0 APC hits were observed: return None (unverified) unless a drift
+        # already proved parity_ok=False (PR #1434 Claude Major 5).
+        parity_ok: bool | None
+        if mismatched_repeats > 0:
+            parity_ok = False
+        elif apc_hits_obs == 0:
+            parity_ok = None
+        else:
+            parity_ok = True
+        apc_parity_rec = {
+            "checked": True,
+            "fresh_cached_tokens": fresh["cached_tokens"],
+            "fresh_argmax_token": fresh["argmax_token"],
+            "fresh_digest": fresh["digest"],
+            "repeats": apc_parity_repeats,
+            "apc_hits_observed": apc_hits_obs,
+            "matched_hits": matched_hits,
+            "mismatched_hits": mismatched_hits,
+            "mismatched_repeats": mismatched_repeats,
+            "argmax_flips": argmax_flips,
+            "max_hit_logit_diff": (
+                round(max(hit_diffs), 8) if hit_diffs and max(hit_diffs) != float("inf") else None
+            ),
+            "max_repeat_logit_diff": (
+                round(max(all_diffs), 8) if all_diffs and max(all_diffs) != float("inf") else None
+            ),
+            "bimodal_detected": bimodal_detected,
+            "parity_ok": parity_ok,
+            "per_repeat": repeat_entries,
+        }
+        if fail_on_apc_parity_mismatch:
+            if parity_ok is False:
+                raise ValueError(
+                    f"APC fresh-vs-hit logit parity failed ({mismatched_repeats}/{apc_parity_repeats} repeats drifted, "
+                    f"{mismatched_hits}/{apc_hits_obs} APC hits drifted, argmax_flips={argmax_flips}, "
+                    f"bimodal_detected={bimodal_detected}, max_repeat_logit_diff={apc_parity_rec['max_repeat_logit_diff']}); "
+                    "disable prefix caching with --no-enable-prefix-caching (issue #1403)"
+                )
+            if parity_ok is None and require_apc_hit_in_parity:
+                raise ValueError(
+                    "APC logit parity test observed 0 prefix-cache hits across repeated identical prompts "
+                    "(verify APC is enabled and prompt exceeds page granularity; issue #1403)"
+                )
+
+    observed_prompt_tokens = [m["prompt_tokens"] for m in measured if m["prompt_tokens"] is not None]
+    chunk_align = vllm_det_mod.record_chunked_prefill_alignment(
+        observed_prompt_tokens,
+        chunk_size=chunk_size,
+        chunked_prefill_enabled=chunked_prefill_enabled,
+    )
+
+    return {
+        "ok": True,
+        "rule": "vllm_startup_4point_self_test_v1",
+        "prompt": prompt,
+        "output_preview": ref["text"][:64],
+        "has_nonfinite_logprobs": False,
+        "warmup_discarded": int(warmup_requests),
+        "live_inference_finite": True,
+        "top_logprobs_requested": int(top_logprobs),
+        "top_logprobs_observed": len(ref["top_map"]),
+        "argmax_token": ref["argmax_token"],
+        "step0_digest": ref["digest"],
+        "step0_top_logprobs": dict(ref["top_map"]),
+        "apc_audit": apc_audit,
+        "apc_logit_parity": apc_parity_rec,
+        "repeatability": repeatability_rec,
+        "chunked_prefill_alignment": chunk_align,
+    }
+
+
+def startup_self_test_vllm(
+    endpoint: str,
+    model_id: str,
+    *,
+    timeout: float = 30.0,
+    api_key: str | None = None,
+    opener: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """HTTP entrypoint for the 4-point vLLM startup self-test against ``/v1/completions`` (issue #1403)."""
+    token = api_key if api_key is not None else _first_env_token("VLLM_API_KEY")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    http = opener or _DIRECT_OPENER
+
+    def _post_json(url: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with http.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise ValueError(f"startup self-test HTTP {status} from {url}")
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise ValueError(f"startup self-test request failed against {url}: {exc}") from None
+
+    return run_vllm_startup_self_test_with_post(
+        _post_json,
+        endpoint=endpoint,
+        model_id=model_id,
+        **kwargs,
+    )
+
+
+def compare_restart_self_tests(
+    self_test_results: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    logit_atol: float = 1e-5,
+) -> dict[str, Any]:
+    """Compare ``startup_self_test_vllm`` outputs across independent server restarts (e.g. 10 restarts x 2 reqs)
+    for manifest audit logging (issue #1403).
+
+    When ``step0_top_logprobs`` maps are present on all entries, compares exact numeric tolerance ``logit_atol``
+    (avoiding rounding-boundary flips in rounded digests) in addition to reporting digest equality.
+    """
+    if not self_test_results:
+        raise ValueError("self_test_results must be non-empty (issue #1403)")
+    digests = [str(r.get("step0_digest") or "") for r in self_test_results]
+    argmaxes = [r.get("argmax_token") for r in self_test_results]
+    if any(not d for d in digests):
+        raise ValueError("every self-test result must carry a non-empty step0_digest (issue #1403)")
+    unique_digests = sorted(set(digests))
+    all_digests_equal = len(unique_digests) == 1
+    all_argmax_equal = len(set(argmaxes)) == 1
+    total_probes = sum(int((r.get("repeatability") or {}).get("runs", 1)) for r in self_test_results)
+
+    max_logit_diff: float | None = None
+    numeric_ok: bool | None = None
+    top_maps = [r.get("step0_top_logprobs") for r in self_test_results]
+    if all(isinstance(m, dict) and bool(m) for m in top_maps):
+        ref_map = top_maps[0]
+        worst = 0.0
+        same_keys_all = True
+        for other_map in top_maps[1:]:
+            d, sk = _max_top_logprob_diff(ref_map, other_map)
+            if d > worst:
+                worst = d
+            if not sk:
+                same_keys_all = False
+        max_logit_diff = None if worst == float("inf") else round(worst, 8)
+        numeric_ok = same_keys_all and (worst <= float(logit_atol))
+
+    ok = all_argmax_equal and (numeric_ok if numeric_ok is not None else all_digests_equal)
+    return {
+        "rule": "vllm_independent_restart_consistency_v1",
+        "restarts_compared": len(self_test_results),
+        "total_measured_requests": total_probes,
+        "unique_digests": unique_digests,
+        "all_digests_equal": all_digests_equal,
+        "all_argmax_equal": all_argmax_equal,
+        "logit_atol": float(logit_atol),
+        "max_logit_diff": max_logit_diff,
+        "numeric_within_atol": numeric_ok,
+        "argmax_tokens": argmaxes,
+        "ok": ok,
     }
 
 
@@ -2052,10 +2743,40 @@ def launch_and_verify(
 
             run_smoke = plan.deterministic_audit if smoke_check is None else bool(smoke_check)
             smoke_result: dict[str, Any] | None = None
+            self_test_result: dict[str, Any] | None = None
             if run_smoke:
-                probe_fn = smoke_probe or smoke_check_vllm
                 try:
-                    smoke_result = probe_fn(plan.endpoint, plan.served_model_name)
+                    if smoke_probe is not None:
+                        smoke_result = smoke_probe(plan.endpoint, plan.served_model_name)
+                    elif plan.deterministic_audit:
+                        planned_lp = _flag_int(plan.server_args, "--max-logprobs")
+                        eff_top_lp = (
+                            vllm_det_mod.AUDIT_DEFAULT_TOP_LOGPROBS
+                            if (planned_lp is None or planned_lp == -1)
+                            else min(vllm_det_mod.AUDIT_DEFAULT_TOP_LOGPROBS, planned_lp)
+                        )
+                        planned_chunk = _flag_int(plan.server_args, "--max-num-batched-tokens")
+                        det_live = vllm_det_mod.inspect_vllm_cli_args(plan.server_args)
+                        self_test_result = startup_self_test_vllm(
+                            plan.endpoint,
+                            plan.served_model_name,
+                            warmup_requests=2,
+                            top_logprobs=eff_top_lp,
+                            deterministic_audit=True,
+                            expect_zero_apc_hits=True,
+                            require_prompt_tokens_details=True,
+                            check_repeatability=True,
+                            chunk_size=planned_chunk,
+                            chunked_prefill_enabled=det_live["chunked_prefill"]["enabled"],
+                        )
+                        smoke_result = {
+                            "ok": True,
+                            "prompt": self_test_result["prompt"],
+                            "output_preview": self_test_result["output_preview"],
+                            "has_nonfinite_logprobs": False,
+                        }
+                    else:
+                        smoke_result = smoke_check_vllm(plan.endpoint, plan.served_model_name)
                 except (ValueError, RuntimeError) as exc:
                     stop_process(proc)
                     raise RuntimeError(f"post-startup smoke inference check failed: {exc}") from None
@@ -2064,7 +2785,7 @@ def launch_and_verify(
             ticks = started_at(getattr(proc, "pid", None))
             record = plan.record(
                 proc, verified_model=verified, live_version=live_version, start_ticks=ticks,
-                smoke_check=smoke_result,
+                smoke_check=smoke_result, startup_self_test=self_test_result,
             )
             return proc, record
         except BaseException:
@@ -2107,13 +2828,15 @@ def _format_artifact_failure(info: dict[str, Any]) -> str:
 
 
 def _collect_flag_values(args: list[str], names: tuple[str, ...]) -> list[str]:
-    """Return every value given to any flag in ``names`` (raising on a trailing flag with no value)."""
+    """Return every value given to any flag in ``names`` (normalizing ``_`` to ``-``, raising on a trailing flag
+    with no value; PR #1434 Claude Major 1)."""
+    norm_names = {n.replace("_", "-") for n in names}
     values: list[str] = []
     idx = 0
     while idx < len(args):
         tok = args[idx]
         name, attached, has_attached = _split_flag(tok)
-        if name in names:
+        if name.replace("_", "-") in norm_names:
             if has_attached:
                 values.append(attached or "")
                 idx += 1
