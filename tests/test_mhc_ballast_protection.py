@@ -643,6 +643,73 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
     with pytest.raises(ValueError, match="missing stream constants for requested layer 1"):
         project_mhc_protected_direction(torch.randn(8), partial_out_diag, layer=1, target="writer")
 
+    # apply_edit ALSO refuses active layer with gate/write matrices but missing stream constants (Codex P1 + Claude Major).
+    partial_writer_c = build_mhc_ballast_constraints(
+        diagnose_stream_constants(
+            {0: torch.randn(4, 4, 64), 1: torch.randn(4, 4, 64), 2: torch.randn(4, 4, 64)},
+            output_streams_by_layer={0: torch.randn(4, 4, 64)},
+            gate_write_matrices_by_layer={0: [torch.randn(2, 256)], 1: [torch.randn(2, 256)], 2: [torch.randn(2, 256)]},
+            num_layers=3,
+        ),
+        target="writer",
+    )
+    with pytest.raises(ValueError, match="missing stream constants for active layer"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints=partial_writer_c,
+        )
+    # Opting out via require_constants=False permits gate/write-only projection explicitly.
+    undo_nc = WeightUndo(model=model)
+    partial_writer_c_opt = dict(partial_writer_c, require_constants=False)
+    stats_nc = apply_edit(
+        model,
+        r,
+        attn_alphas={1: 1.0},
+        mlp_alphas={},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        mhc_ballast_constraints=partial_writer_c_opt,
+        undo=undo_nc,
+    )
+    assert stats_nc["mhc_ballast_protection"]["missing_constants_layers"] == []
+    undo_nc.restore()
+
+    # Block whose input was uncapturable MUST NOT substitute output means as input_constants_by_layer (Codex P2).
+    class _OutputOnlyBlock(nn.Module):
+        def __init__(self, inner_blk):
+            super().__init__()
+            self.inner = inner_blk
+            self.W_d = inner_blk.W_d
+            self.W_w = inner_blk.W_w
+
+        def forward(self, flat_token_ids: torch.Tensor) -> torch.Tensor:
+            # Takes a 2D (B, T) tensor (not capturable as 4D/S*H streams), outputs 4D streams!
+            b, t = flat_token_ids.shape
+            h = torch.ones(b, t, 4, 32)
+            return self.inner(h)
+
+    class _OutputOnlyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            base = _Dummy4StreamModel(hidden=32, num_streams=4).eval()
+            self.config = base.config
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_OutputOnlyBlock(base.model.layers[0])])
+
+        def forward(self, input_ids, attention_mask=None):
+            return self.model.layers[0](input_ids)
+
+    oo_diag = collect_mhc_ballast_diagnostics(_OutputOnlyModel().eval(), tok, PromptSet("calib", ["a b c", "d e f"]), batch_size=2)
+    assert 0 in oo_diag["output_constants_by_layer"]
+    assert 0 not in oo_diag["input_constants_by_layer"]
+    with pytest.raises(ValueError, match="missing stream constants for requested layer 0"):
+        project_mhc_protected_direction(torch.randn(32), oo_diag, layer=0, target="block_input")
+
     # diagnose_stream_constants rejects num_layers smaller than observed layer indices.
     with pytest.raises(ValueError, match=">= num_layers"):
         diagnose_stream_constants({0: torch.randn(2, 4, 8), 2: torch.randn(2, 4, 8)}, num_layers=2)

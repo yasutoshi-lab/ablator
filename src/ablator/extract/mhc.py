@@ -2945,7 +2945,9 @@ def _apply_ballast_protection_to_block_rows(
     projected_rows = dict(rows_by_block)
     by_block_meta: dict[int, dict[str, Any]] = {}
     unprotected_active: list[int] = []
+    missing_const_active: list[int] = []
     missing_gw_active: list[int] = []
+    require_consts = bool(ballast_protection.get("require_constants", True))
     require_gw = bool(ballast_protection.get("require_gate_write", False))
     for entry in blocks:
         idx = int(entry["index"])
@@ -2958,6 +2960,8 @@ def _apply_ballast_protection_to_block_rows(
         if l_const is None and not l_gw and l_basis is None:
             unprotected_active.append(idx)
             continue
+        if require_consts and l_const is None and l_basis is None:
+            missing_const_active.append(idx)
         # Block-input edits use each block's OWN entry gate/write matrices (including the final block), so
         # there is no final-layer exemption when require_gate_write=True (PR #1425 Codex P2).
         if require_gw and not l_gw and l_basis is None:
@@ -2978,6 +2982,12 @@ def _apply_ballast_protection_to_block_rows(
             f"ballast_protection missing protection data for active block(s) {unprotected_active}; "
             "exclude those blocks, supply full diagnostics, or pass allow_unprotected_layers=True (issue #1405)"
         )
+    if missing_const_active and not allow_unprotected:
+        raise ValueError(
+            f"ballast_protection missing stream constants for active block(s) {missing_const_active} with "
+            "require_constants=True; supply stream constant diagnostics or pass require_constants=False / "
+            "allow_unprotected_layers=True (issue #1405)"
+        )
     if missing_gw_active and not allow_unprotected:
         raise ValueError(
             f"ballast_protection missing gate/write matrices for active block(s) {missing_gw_active} with "
@@ -2992,6 +3002,7 @@ def _apply_ballast_protection_to_block_rows(
         "excluded_negligible_write_layers": sorted(negligible_excl),
         "excluded_layers": combined_excl,
         "unprotected_active_layers": unprotected_active,
+        "missing_constants_layers": missing_const_active,
         "missing_gate_write_layers": missing_gw_active,
         "by_layer": by_block_meta,
         "min_retention": min((r["retention_min"] for r in by_block_meta.values()), default=1.0),
@@ -3016,7 +3027,9 @@ def block_gate_write_matrices(
     """
     found: dict[str, torch.Tensor] = {}
     skipped: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
+    # Retain strong references keyed by id(src) for the duration of this scan so even dynamically generated
+    # property/parametrized tensors cannot be GC'd and have their memory addresses reused mid-scan.
+    seen_refs: dict[int, Any] = {}
 
     def _consider(key: str, part: Any) -> None:
         if part is None:
@@ -3027,12 +3040,10 @@ def block_gate_write_matrices(
             src = part
         else:
             return
-        # Deduplicate by the persistent module Parameter/Tensor identity (NOT a transient detach() view whose
-        # memory address CPython could reuse after deallocation, PR #1425 Claude Major).
         src_id = id(src)
-        if src_id in seen_ids:
+        if src_id in seen_refs:
             return
-        seen_ids.add(src_id)
+        seen_refs[src_id] = src
         w = src.detach()
         if w.dim() != 2:
             skipped.append({"name": key, "shape": list(w.shape), "reason": f"expected 2D matrix, got {w.dim()}D"})
@@ -3152,11 +3163,12 @@ def _finalize_stream_diagnostics_from_moments(
             means_primary = means_out
             total_sq_primary = total_sq_out
             n_tokens = n_out
-            input_constants_by_layer[layer] = means_out.to(dtype=torch.float32)
+            # Do NOT substitute output means into input_constants_by_layer when block inputs were not observed
+            # (PR #1425 Codex P2 + Claude Minor).
         else:
             raise ValueError(f"layer {layer} observed zero tokens (issue #1405)")
 
-        if means_out is None and allow_input_as_output_fallback:
+        if means_out is None and allow_input_as_output_fallback and layer in input_constants_by_layer:
             output_constants_by_layer[layer] = input_constants_by_layer[layer]
 
         if layer in sublayer_out_sum and n_tokens > 0:
@@ -3275,6 +3287,7 @@ def _finalize_stream_diagnostics_from_moments(
             "hidden_size": hidden,
             "tokens_measured": n_tokens,
             "stream_capture_position": stream_capture_position.get(layer, "input"),
+            "has_observed_input_constants": (means_in is not None),
             "has_observed_output_constants": (means_out is not None),
             "ballast_streams": layer_ballast,
             "min_read_gate_stream": min_read_stream,
@@ -3556,7 +3569,11 @@ def build_mhc_ballast_constraints(
         else:
             gw_map = {}
     else:
-        consts_src = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
+        consts_src = (
+            (diagnostics.get("input_constants_by_layer") or {})
+            if "input_constants_by_layer" in diagnostics
+            else (diagnostics.get("constants_by_layer") or {})
+        )
         gw_map = dict(diagnostics.get("gate_write_matrices_by_layer") or {}) if use_gw else {}
 
     missing_next_gw_set: set[int] = set()
@@ -3591,8 +3608,9 @@ def build_mhc_ballast_constraints(
         "downstream_scope": downstream_scope if target == "writer" else None,
         "constants_by_layer": (dict(consts_src) if protect_constants else {}),
         "gate_write_by_layer": gw_map,
+        "require_constants": bool(protect_constants),
         "require_gate_write": bool(use_gw),
-        "final_layers": final_layers,
+        "final_layers": (final_layers if target == "writer" else []),
         "missing_next_block_gate_write_layers": missing_next_gw_layers,
         "protect_early_layers": early,
         "negligible_write_layers": (
@@ -3635,7 +3653,11 @@ def project_mhc_protected_direction(
         )
         gw_by_layer = diagnostics.get("downstream_gate_write_by_layer") or diagnostics.get("gate_write_matrices_by_layer") or {}
     else:
-        consts_by_layer = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
+        consts_by_layer = (
+            (diagnostics.get("input_constants_by_layer") or {})
+            if "input_constants_by_layer" in diagnostics
+            else (diagnostics.get("constants_by_layer") or {})
+        )
         gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
     if layer is not None:
         lyr_int = int(layer)

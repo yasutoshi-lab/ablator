@@ -3201,14 +3201,20 @@ def apply_edit(
         by_layer_mhc: dict[int, dict[str, Any]] = {}
         unprotected_active: list[int] = []
         layers_without_gw: list[int] = []
+        missing_const_active: list[int] = []
         missing_gw_active: list[int] = []
+        require_consts = bool(mhc_ballast_constraints.get("require_constants", True))
         require_gw = bool(
             mhc_ballast_constraints.get(
                 "require_gate_write",
                 mhc_ballast_constraints.get("target", "writer") != "block_input",
             )
         )
-        final_layers = {int(l) for l in (mhc_ballast_constraints.get("final_layers") or ())}
+        final_layers = (
+            {int(l) for l in (mhc_ballast_constraints.get("final_layers") or ())}
+            if mhc_ballast_constraints.get("target", "writer") == "writer"
+            else set()
+        )
         missing_next_gw_layers = {
             int(l) for l in (mhc_ballast_constraints.get("missing_next_block_gate_write_layers") or ())
         }
@@ -3221,6 +3227,8 @@ def apply_edit(
                 continue
             if rows_by_layer is not None and lyr not in rows_by_layer:
                 continue
+            if require_consts and l_const is None and l_basis is None:
+                missing_const_active.append(lyr)
             incomplete_gw = (not l_gw) or (lyr in missing_next_gw_layers)
             if incomplete_gw and l_basis is None:
                 layers_without_gw.append(lyr)
@@ -3246,6 +3254,12 @@ def apply_edit(
                 f"active layer(s) {unprotected_active}; exclude those layers, supply full diagnostics, or pass "
                 "allow_unprotected_layers=True (issue #1405)"
             )
+        if missing_const_active and not allow_unprotected:
+            raise ValueError(
+                f"mhc_ballast_constraints missing stream constants for active layer(s) {missing_const_active} with "
+                "require_constants=True; supply observed stream constant diagnostics or opt out explicitly with "
+                "require_constants=False / allow_unprotected_layers=True (issue #1405)"
+            )
         if missing_gw_active and not allow_unprotected:
             raise ValueError(
                 f"mhc_ballast_constraints missing complete downstream gate/write matrices for non-final active "
@@ -3262,6 +3276,7 @@ def apply_edit(
             "excluded_layers": combined_excl,
             "unprotected_active_layers": unprotected_active,
             "layers_without_gate_write": layers_without_gw,
+            "missing_constants_layers": missing_const_active,
             "missing_gate_write_layers": missing_gw_active,
             "by_layer": by_layer_mhc,
             "min_retention": (
