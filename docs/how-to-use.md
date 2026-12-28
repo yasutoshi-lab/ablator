@@ -340,6 +340,7 @@ uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldo
 | コマンド | オプション | 効果 |
 |---|---|---|
 | extract | `--select-layer` | 既定の「全層数の 6 割の位置」の代わりに、挙動の評価で層を選ぶ |
+| extract | `--select-max-judged 256` | 層選択で、元モデルが拒否するプロンプトを探すときに生成・判定する候補の上限（既定は `--select-candidates` の 8 倍）。上限に達したら、それまでに見つかった分で層を比べる（#1428） |
 | extract | `--spectrum` | 拒否部分空間のスペクトル診断。rank-1 で足りるかを事前に判定する（4.4.1） |
 | extract | `--rank 4` | 拒否部分空間の基底を保存する（4.4.1） |
 | extract | `--capability-anchor` | reasoning に必要な成分を残すよう編集方向を補正する |
