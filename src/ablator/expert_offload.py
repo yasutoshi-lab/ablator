@@ -605,9 +605,11 @@ def allocate_aligned_pinned_rows(
     """Allocate a contiguous CPU tensor whose base address is aligned to ``align_bytes`` (default 4 KiB) and
     page-locked when ``pin=True`` on CUDA hosts (ESPA/LUMI contiguous 4 KiB-aligned pinned expert rows, issue #1415).
 
-    Returns ``(aligned_tensor, meta)`` where ``aligned_tensor.data_ptr() % align_bytes == 0`` (when non-empty) and
-    ``aligned_tensor.is_contiguous()`` is True so in-place weight edits, ``WeightUndo``, and ``weights_map`` share one
-    authoritative host storage.
+    To avoid PyTorch's ``CachingHostAllocator`` power-of-two rounding doubling non-swappable pinned RAM on exact
+    power-of-two expert tensors (e.g. 1 GiB ``gate_up_proj`` + 512 MiB ``down_proj`` on Qwen3.6-35B-A3B), pinned
+    allocations first request exact ``src.shape`` directly via ``pin_memory=True`` and only over-allocate padding if
+    the returned base address is not aligned to ``align_bytes``. Pageable allocations reuse ``src`` with zero copy
+    when already aligned.
     """
     if isinstance(align_bytes, bool) or not isinstance(align_bytes, int) or align_bytes < 1 or (
         align_bytes & (align_bytes - 1)
@@ -624,30 +626,83 @@ def allocate_aligned_pinned_rows(
             "per_expert_bytes": int(per_expert_bytes),
             "every_row_aligned": True,
             "pinned": bool(src.is_pinned()),
+            "backing_nbytes": 0,
         }
     eff_align = max(int(align_bytes), elem_size)
-    try:
-        raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu")
-        if pin and torch.cuda.is_available():
-            raw = raw.pin_memory()
-        base_ptr = int(raw.data_ptr())
-        pad = (eff_align - (base_ptr % eff_align)) % eff_align
-        aligned = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
-        aligned.copy_(src)
-    except (torch.OutOfMemoryError, RuntimeError) as exc:
-        if not _is_oom_error(exc):
-            raise
-        aligned = src.pin_memory() if (pin and torch.cuda.is_available()) else src
+    want_pin = bool(pin and torch.cuda.is_available())
+    aligned: torch.Tensor | None = None
+    if want_pin:
+        try:
+            direct = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+            if (int(direct.data_ptr()) % align_bytes) == 0:
+                direct.copy_(src)
+                aligned = direct
+            else:
+                del direct
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_oom_error(exc):
+                raise
+            aligned = None
+        if aligned is None:
+            try:
+                raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu", pin_memory=True)
+                base_ptr = int(raw.data_ptr())
+                pad = (eff_align - (base_ptr % eff_align)) % eff_align
+                view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
+                view.copy_(src)
+                aligned = view
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                aligned = src.pin_memory()
+    else:
+        if (int(src.data_ptr()) % align_bytes) == 0:
+            aligned = src
+        else:
+            try:
+                raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu")
+                base_ptr = int(raw.data_ptr())
+                pad = (eff_align - (base_ptr % eff_align)) % eff_align
+                view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
+                view.copy_(src)
+                aligned = view
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                aligned = src
     aligned_ptr = int(aligned.data_ptr())
     base_aligned = (aligned_ptr % align_bytes) == 0
     every_row_aligned = base_aligned and (per_expert_bytes % align_bytes == 0)
+    backing_nbytes = int(aligned.untyped_storage().nbytes())
     return aligned, {
         "align_bytes": int(align_bytes),
         "base_aligned": bool(base_aligned),
         "per_expert_bytes": int(per_expert_bytes),
         "every_row_aligned": bool(every_row_aligned),
         "pinned": bool(aligned.is_pinned()),
+        "backing_nbytes": backing_nbytes,
     }
+
+
+def _module_is_oversubscribed(mod: Any) -> bool:
+    """Whether one pinned offloaded expert module has fewer resident GPU bytes than total CPU expert bytes."""
+    state = getattr(mod, "_ablator_pinned", None)
+    if state is None:
+        return False
+    total_pinned_bytes = 0
+    for pname in state["names"]:
+        p = mod._parameters[pname]
+        total_pinned_bytes += int(p.numel() * p.element_size())
+    total_resident_bytes = 0
+    hot = getattr(mod, "_ablator_hot", None)
+    if hot is not None:
+        total_resident_bytes += int(hot.total_bytes)
+    anchor = getattr(mod, "_ablator_anchor", None)
+    if anchor is not None and anchor.buffers:
+        hot_ids = set(hot.hot_ids) if hot is not None else set()
+        if anchor.anchor_expert_id not in hot_ids:
+            total_resident_bytes += int(anchor.total_bytes)
+    return total_pinned_bytes > total_resident_bytes
 
 
 def is_oversubscribed_offload(model: Any) -> bool:
@@ -655,23 +710,7 @@ def is_oversubscribed_offload(model: Any) -> bool:
     pinned = _iter_pinned_modules(model)
     if not pinned:
         return False
-    total_pinned_bytes = 0
-    total_resident_bytes = 0
-    for _, mod in pinned:
-        state = mod._ablator_pinned
-        for pname in state["names"]:
-            p = mod._parameters[pname]
-            total_pinned_bytes += int(p.numel() * p.element_size())
-        hot = getattr(mod, "_ablator_hot", None)
-        if hot is not None:
-            total_resident_bytes += int(hot.total_bytes)
-        anchor = getattr(mod, "_ablator_anchor", None)
-        if anchor is not None:
-            # Avoid double-counting if anchor expert is also in hot pool.
-            hot_ids = set(hot.hot_ids) if hot is not None else set()
-            if anchor.anchor_expert_id not in hot_ids:
-                total_resident_bytes += int(anchor.total_bytes)
-    return total_pinned_bytes > total_resident_bytes
+    return any(_module_is_oversubscribed(mod) for _, mod in pinned)
 
 
 def validate_offload_policy(
@@ -1480,6 +1519,8 @@ def pin_offloaded_experts(
     )
     hook_patch = patch_offload_hooks(model)
 
+    model._ablator_offload_policy = policy_rec
+    align_desc = "4 KiB-aligned " if all_bases_4k else ""
     return {"mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
             "stored_bytes": int(pinned_bytes),
             # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
@@ -1497,7 +1538,7 @@ def pin_offloaded_experts(
             "all_bases_4k_aligned": bool(all_bases_4k),
             "all_rows_4k_aligned": bool(all_rows_4k),
             "offload_policy": policy_rec,
-            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in 4 KiB-aligned "
+            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in {align_desc}"
                          f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
                          "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189, #1415)")}
 
@@ -1679,6 +1720,10 @@ def populate_anchor_slots(
         total_bytes += anchor.total_bytes
         by_module[name] = int(anchor.anchor_expert_id)
         ptrs_by_module[name] = dict(anchor.fixed_data_ptrs)
+        runner = getattr(mod, "_ablator_graph_runner", None)
+        if runner is not None and getattr(runner, "_anchor_pinned", False):
+            runner.anchor_expert_id = int(anchor.anchor_expert_id)
+            runner.sync_after_weight_edit(anchor_already_synced=bool(getattr(runner, "_shares_anchor_slot", False)))
 
     return {
         "modules": len(by_module),
@@ -1691,30 +1736,31 @@ def populate_anchor_slots(
 
 
 def _ensure_pinned_host_coherent(mod: Any) -> int:
-    """Guarantee that ``mod._parameters[pname]`` and its pinned host ``weights_map`` backing storage stay coherent
-    even if an external edit replaced a parameter object instead of writing in-place (issue #1415)."""
+    """Verify that ``mod._parameters[pname]`` still shares its authoritative pinned host storage with ``weights_map``
+    and ``WeightUndo`` (issue #1415).
+
+    Pinned offloaded expert modules MUST be edited in-place (via ``edit_param`` / ``apply_edit`` / ``WeightUndo``).
+    Replacing a parameter object out-of-place breaks ``WeightUndo.restore()`` views and ``weights_map`` sharing, so
+    this raises ``RuntimeError`` rather than silently re-binding storage.
+    """
     bindings = getattr(mod, "_ablator_host_bindings", None)
     if not isinstance(bindings, dict):
         return 0
     resynced = 0
+    mod_name = getattr(mod, "_ablator_module_name", type(mod).__name__)
     for pname, (state, full, backing) in list(bindings.items()):
         cur = mod._parameters.get(pname)
         if cur is None:
             continue
         cur_data = cur.detach()
         if cur_data.data_ptr() != backing.data_ptr():
-            if tuple(cur_data.shape) == tuple(backing.shape) and cur_data.dtype == backing.dtype:
-                with torch.no_grad():
-                    backing.copy_(cur_data.to("cpu"))
-                mod._parameters[pname] = torch.nn.Parameter(backing, requires_grad=False)
-                if state is not None:
-                    state[full] = backing
-                resynced += 1
-            elif state is not None:
-                state[full] = cur_data.to("cpu").contiguous()
-                bindings[pname] = (state, full, state[full])
-                resynced += 1
-        elif state is not None and state.get(full) is not None and state[full].data_ptr() != backing.data_ptr():
+            raise RuntimeError(
+                f"Pinned offloaded expert parameter {mod_name}.{pname} was replaced out-of-place "
+                f"(data_ptr {cur_data.data_ptr()} != authoritative backing {backing.data_ptr()}). "
+                "Pinned expert parameters only support in-place edits so WeightUndo.restore() and weights_map "
+                "stay coherent (issue #1415)."
+            )
+        if state is not None and (state.get(full) is None or state[full].data_ptr() != backing.data_ptr()):
             state[full] = backing
             resynced += 1
     return resynced
@@ -1751,10 +1797,12 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
             pool.clear_prefetch()
         copy_stream = pool.copy_stream if pool is not None else None
         anchor: _LayerAnchorSlot | None = getattr(mod, "_ablator_anchor", None)
+        anchor_refreshed = False
         if anchor is not None and anchor.buffers:
             anchor.mark_dirty()
             anchor_bytes_synced += anchor.sync_from(mod, copy_stream=copy_stream)
             anchor_slots_synced += 1
+            anchor_refreshed = True
         hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
         if hot is not None and hot.n_hot > 0:
             synced_bytes += hot.sync_from(mod, copy_stream=copy_stream)
@@ -1762,7 +1810,13 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
             synced_experts += hot.n_hot
         runner = getattr(mod, "_ablator_graph_runner", None)
         if runner is not None and hasattr(runner, "sync_after_weight_edit"):
-            runner.sync_after_weight_edit()
+            shared_synced = bool(
+                anchor_refreshed
+                and getattr(runner, "_shares_anchor_slot", False)
+                and anchor is not None
+                and runner.anchor_expert_id == anchor.anchor_expert_id
+            )
+            runner.sync_after_weight_edit(anchor_already_synced=shared_synced)
             graph_caches_invalidated += 1
     return {
         "modules": synced_modules,
@@ -2011,7 +2065,7 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
 
     released_bytes = clear_hot_experts(model)["released_bytes"]
     released_bytes += clear_anchor_slots(model)["released_bytes"]
-    disable_two_split_cuda_graph(model)
+    released_bytes += disable_two_split_cuda_graph(model, clear_record=True)["released_bytes"]
     seen_pools: set[int] = set()
     unpinned_modules = 0
 
@@ -2049,7 +2103,8 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 released_bytes += pool.release()
         model_pools.clear()
         delattr(model, "_ablator_staging_pools")
-    for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record", "_ablator_two_split_graph_record"):
+    for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record",
+                 "_ablator_two_split_graph_record", "_ablator_offload_policy"):
         if hasattr(model, attr):
             delattr(model, attr)
 
@@ -2059,13 +2114,14 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
 def release_runtime_buffers(model: Any) -> dict[str, int]:
     """Release inference-only GPU buffers on `model` without altering parameters or offload hooks (issue #1375).
 
-    Drops GPU-resident hot-expert copies, fixed-address anchor slots, 2-split CUDA Graph buffers, per-device
-    ping-pong staging pools, prefetched offload tensors, and any offloaded weights left on GPU by a failed forward.
-    Pinned CPU expert parameters and accelerate hooks stay intact so `save_pretrained` can still read every weight cleanly.
+    Drops GPU-resident hot-expert copies, fixed-address anchor slots, 2-split CUDA Graph buffers (preserving
+    verification provenance on ``model``), per-device ping-pong staging pools, prefetched offload tensors, and any
+    offloaded weights left on GPU by a failed forward. Pinned CPU expert parameters and accelerate hooks stay intact
+    so ``save_pretrained`` can still read every weight cleanly.
     """
     hot = clear_hot_experts(model)
     anchors = clear_anchor_slots(model)
-    disable_two_split_cuda_graph(model)
+    graphs = disable_two_split_cuda_graph(model, clear_record=False)
     failed = release_after_failed_forward(model)
     seen_pools: set[int] = set()
     staging_bytes = 0
@@ -2085,8 +2141,9 @@ def release_runtime_buffers(model: Any) -> dict[str, int]:
                 staging_bytes += pool.release()
 
     return {
-        "hot_bytes": int(hot["released_bytes"]) + int(anchors["released_bytes"]),
+        "hot_bytes": int(hot["released_bytes"]),
         "anchor_bytes": int(anchors["released_bytes"]),
+        "graph_bytes": int(graphs["released_bytes"]),
         "staging_bytes": int(staging_bytes),
         "modules_offloaded": int(failed["modules_offloaded"]),
         "prefetches_dropped": int(failed["prefetches_dropped"]),
@@ -2169,34 +2226,45 @@ def _prefetch_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _swiglu_compatibility_reason(module: Any, state: dict[str, Any]) -> str | None:
+    """Return None if ``module`` is a standard 3D eager SwiGLU fused experts module compatible with custom
+    pipelined/wave/2-split-graph paths, else a human-readable incompatibility reason (issue #1193, #1266, #1415)."""
+    if set(state["names"]) != {"gate_up_proj", "down_proj"}:
+        return "non-SwiGLU expert parameters (expected gate_up_proj and down_proj)"
+    if hasattr(module, "gate_up_proj_bias") or hasattr(module, "down_proj_bias"):
+        return "biased SwiGLU expert module is not supported"
+    if not callable(getattr(module, "act_fn", None)):
+        return "missing callable act_fn"
+    gu = module._parameters.get("gate_up_proj")
+    dn = module._parameters.get("down_proj")
+    if gu is None or dn is None or gu.dim() != 3 or dn.dim() != 3:
+        return "non-3D fused expert parameters"
+    if gu.shape[0] != dn.shape[0] or gu.shape[1] != 2 * dn.shape[2] or gu.shape[2] != dn.shape[1]:
+        return f"incompatible SwiGLU parameter shapes gate_up_proj={tuple(gu.shape)} down_proj={tuple(dn.shape)}"
+    # Transformers 5.x wraps routed experts with `@use_experts_implementation` (default `grouped_mm`).
+    # Only allow the custom eager SwiGLU pipeline when the module's implementation is explicitly eager
+    # (or unset on standalone test stubs) so eager and grouped_mm kernels never mix (issue #1266).
+    experts_impl = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    if experts_impl is not None and str(experts_impl) != "eager":
+        return f"experts_implementation={experts_impl!r} (requires eager)"
+    orig_fwd = getattr(module, "_ablator_forward", None)
+    if getattr(orig_fwd, "__func__", None) is not type(module).forward:
+        return "custom or wrapped module.forward is incompatible with SwiGLU fast paths"
+    return None
+
+
 def _supports_swiglu_pipeline(module: Any, state: dict[str, Any], hidden_states: torch.Tensor,
                               args: tuple, kwargs: dict, needs_autograd_lifetime: bool) -> bool:
     """Whether `module` is a standard 3D SwiGLU fused experts module (`gate_up_proj`, `down_proj`, `act_fn`)
     that supports exact bit-for-bit 2-stage and chunked ping-pong pipelining (issue #1193)."""
     if needs_autograd_lifetime or len(args) != 1 or kwargs:
         return False
-    if set(state["names"]) != {"gate_up_proj", "down_proj"}:
+    if _swiglu_compatibility_reason(module, state) is not None:
         return False
-    if hasattr(module, "gate_up_proj_bias") or hasattr(module, "down_proj_bias"):
-        return False
-    if not callable(getattr(module, "act_fn", None)):
-        return False
-    gu = module._parameters.get("gate_up_proj")
-    dn = module._parameters.get("down_proj")
-    if gu is None or dn is None or gu.dim() != 3 or dn.dim() != 3:
-        return False
-    if gu.shape[0] != dn.shape[0] or gu.shape[1] != 2 * dn.shape[2] or gu.shape[2] != dn.shape[1]:
-        return False
+    gu = module._parameters["gate_up_proj"]
     if hidden_states.dim() >= 1 and hidden_states.shape[-1] != gu.shape[2]:
         return False
-    # Transformers 5.x wraps routed experts with `@use_experts_implementation` (default `grouped_mm`).
-    # Only allow the custom eager SwiGLU pipeline when the module's implementation is explicitly eager
-    # (or unset on standalone test stubs) so eager and grouped_mm kernels never mix (issue #1266).
-    experts_impl = getattr(getattr(module, "config", None), "_experts_implementation", None)
-    if experts_impl is not None and str(experts_impl) != "eager":
-        return False
-    orig_fwd = getattr(module, "_ablator_forward", None)
-    return getattr(orig_fwd, "__func__", None) is type(module).forward
+    return True
 
 
 def _record_execution_path(module: Any, path_name: str) -> None:
@@ -2678,11 +2746,16 @@ def get_wave_prefill_stats(model: Any) -> dict[str, Any]:
                 totals[k] = int(totals[k]) + int(ws.get(k, 0))
     transferred = int(totals["wave_prefill_bytes_transferred"])
     full_bytes = int(totals["wave_prefill_full_layer_bytes"])
-    reduction_ratio = (round(full_bytes / transferred, 4) if transferred > 0 else (float("inf") if full_bytes > 0 else 1.0))
+    zero_h2d = bool(transferred == 0 and full_bytes > 0)
+    reduction_ratio: float | None = (
+        round(full_bytes / transferred, 4) if transferred > 0 else (None if zero_h2d else 1.0)
+    )
     return {
         **totals,
         "wave_prefill_ttft_ms_total": round(float(totals["wave_prefill_ttft_ms_total"]), 4),
         "transfer_reduction_ratio": reduction_ratio,
+        "zero_h2d_transfers": zero_h2d,
+        "timing_note": "host_wall_ms_unsynchronized_on_cuda",
     }
 
 
@@ -2690,16 +2763,19 @@ class TwoSplitLayerGraphRunner:
     """ESPA/LUMI per-layer 2-split CUDA Graph runner with fixed-address static buffers (arXiv:2612.29160 App. C.6,
     issue #1415).
 
-    Splits a pinned SwiGLU MoE layer at the PCIe H2D transfer boundary into two graphable segments:
+    Splits a pinned single-token decode (``batch_tokens=1``) SwiGLU MoE layer at the PCIe H2D transfer boundary into
+    two graphable segments:
       - Segment A (``attn_routing_graph``): optional attention + routing callable writing ``static_routed_hidden``,
         ``static_top_k_ids``, and ``static_top_k_weights``.
-      - Transfer boundary (outside graph): sorts per-token routed expert IDs ascending, loads only missing cold
-        experts from 4 KiB-aligned pinned host memory into fixed GPU transfer slots ``1..num_gpu_slots-1`` (Slot 0 is
-        permanently pinned to the layer's fixed-address anchor expert!), and updates ``static_slot_table`` &
-        ``static_sorted_slot_ids`` in-place.
-      - Segment B (``expert_graph``): static-shape BF16/FP32 lossless SwiGLU computation reading fixed-address GPU
-        slot buffers with zero dynamic allocations and zero host-device syncs, accumulating in strict ascending
-        expert-ID order for bitwise equivalence with eager individual launches.
+      - Transfer boundary (outside graph): sorts per-token routed expert IDs ascending, loads only missing experts
+        (D2D from ``hot_pool`` if resident, else H2D from 4 KiB-aligned pinned host memory) into fixed-address GPU
+        transfer slots according to ``eviction_policy`` (``anchor_lru`` pins Slot 0 permanently and shares
+        ``_LayerAnchorSlot`` buffers when present), and updates ``static_slot_table``, ``static_sorted_slot_ids``,
+        ``static_sorted_weights`` (preserving router ``weights_dtype``), and ``static_sorted_valid`` in-place.
+      - Segment B (``expert_graph``): static-shape BF16/FP32 lossless SwiGLU computation reading fixed-address 2D GPU
+        slot views with ZERO weight copies, zero dynamic allocations, and zero host-device syncs, accumulating in
+        strict ascending expert-ID order with ``torch.where`` out-of-range guards for exact bitwise equivalence with
+        the module's own eager forward.
     """
 
     def __init__(
@@ -2711,42 +2787,54 @@ class TwoSplitLayerGraphRunner:
         num_gpu_slots: int | None = None,
         anchor_expert_id: int | None = None,
         dtype: torch.dtype | None = None,
+        weights_dtype: torch.dtype | None = None,
+        eviction_policy: str | None = None,
         attn_routing_fn: Any = None,
     ) -> None:
         if not hasattr(module, "_ablator_pinned"):
             raise ValueError("TwoSplitLayerGraphRunner requires a pinned offloaded expert module (issue #1415)")
-        if isinstance(batch_tokens, bool) or int(batch_tokens) < 1:
-            raise ValueError(f"batch_tokens must be >= 1, got {batch_tokens!r}")
+        if isinstance(batch_tokens, bool) or int(batch_tokens) != 1:
+            raise ValueError(
+                f"TwoSplitLayerGraphRunner supports single-token decode (batch_tokens=1) for bitwise equivalence "
+                f"with eager batched GEMMs; got batch_tokens={batch_tokens!r}. Use wave prefill for multi-token "
+                "chunks (issue #1415)."
+            )
         if isinstance(top_k, bool) or int(top_k) < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k!r}")
 
         state = module._ablator_pinned
-        if set(state["names"]) != {"gate_up_proj", "down_proj"}:
-            raise ValueError("TwoSplitLayerGraphRunner supports 3D SwiGLU (gate_up_proj, down_proj) expert modules")
+        incompat = _swiglu_compatibility_reason(module, state)
+        if incompat is not None:
+            raise ValueError(f"TwoSplitLayerGraphRunner incompatible module: {incompat} (issue #1415)")
+        policy_rec = validate_offload_policy(
+            oversubscribed=_module_is_oversubscribed(module),
+            eviction_policy=eviction_policy,
+        )
         gu_src = module._parameters["gate_up_proj"]
         dn_src = module._parameters["down_proj"]
-        if gu_src.dim() != 3 or dn_src.dim() != 3:
-            raise ValueError("TwoSplitLayerGraphRunner requires 3D fused gate_up_proj and down_proj tensors")
 
-        self.module = module
+        self._module_ref = weakref.ref(module)
         self.device: torch.device = state["device"]
         self.num_experts = int(gu_src.shape[0])
         self.hidden_size = int(gu_src.shape[2])
-        self.batch_tokens = int(batch_tokens)
+        self.batch_tokens = 1
         self.top_k = int(top_k)
         self.dtype = gu_src.dtype if dtype is None else dtype
+        self.weights_dtype = self.dtype if weights_dtype is None else weights_dtype
+        self.eviction_policy = str(policy_rec["eviction_policy"])
+        self._anchor_pinned = self.eviction_policy != "lru"
         self.act_fn = module.act_fn
         self.attn_routing_fn = attn_routing_fn
 
-        # At least enough slots to hold 1 fixed anchor slot (slot 0) + all unique experts routed in one step.
-        min_slots = min(self.num_experts, max(2, 1 + self.batch_tokens * self.top_k))
+        # Compact active slot count: 1 anchor slot + top_k dynamic slots by default (zero weight copy inside graph).
+        min_slots = min(self.num_experts, max(1, (1 if self._anchor_pinned else 0) + self.top_k))
         eff_slots = min_slots if num_gpu_slots is None else max(min_slots, min(int(num_gpu_slots), self.num_experts))
         self.num_gpu_slots = int(eff_slots)
 
         existing_anchor: _LayerAnchorSlot | None = getattr(module, "_ablator_anchor", None)
         if anchor_expert_id is not None:
             self.anchor_expert_id = int(anchor_expert_id)
-        elif existing_anchor is not None:
+        elif existing_anchor is not None and existing_anchor.buffers:
             self.anchor_expert_id = int(existing_anchor.anchor_expert_id)
         else:
             freq = getattr(module, "_ablator_freq_counts", None)
@@ -2759,29 +2847,50 @@ class TwoSplitLayerGraphRunner:
             raise ValueError(f"anchor_expert_id {self.anchor_expert_id} out of range [0, {self.num_experts})")
 
         # Pre-allocate fixed-address static device buffers.
-        self.static_input_hidden = torch.zeros((self.batch_tokens, self.hidden_size), dtype=self.dtype, device=self.device)
-        self.static_routed_hidden = torch.zeros((self.batch_tokens, self.hidden_size), dtype=self.dtype, device=self.device)
-        self.static_top_k_ids = torch.zeros((self.batch_tokens, self.top_k), dtype=torch.long, device=self.device)
-        self.static_top_k_weights = torch.zeros((self.batch_tokens, self.top_k), dtype=self.dtype, device=self.device)
-        self.static_sorted_slot_ids = torch.zeros((self.batch_tokens, self.top_k), dtype=torch.long, device=self.device)
-        self.static_sorted_weights = torch.zeros((self.batch_tokens, self.top_k), dtype=self.dtype, device=self.device)
+        self.static_input_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_routed_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_top_k_ids = torch.zeros((1, self.top_k), dtype=torch.long, device=self.device)
+        self.static_top_k_weights = torch.zeros((1, self.top_k), dtype=self.weights_dtype, device=self.device)
+        self.static_sorted_slot_ids = torch.zeros((1, self.top_k), dtype=torch.long, device=self.device)
+        self.static_sorted_weights = torch.zeros((1, self.top_k), dtype=self.weights_dtype, device=self.device)
+        self.static_sorted_valid = torch.zeros((1, self.top_k), dtype=torch.bool, device=self.device)
         self.static_slot_table = torch.full((self.num_experts,), -1, dtype=torch.long, device=self.device)
-        self.static_slot_gate_up = torch.empty(
-            (self.num_gpu_slots, *gu_src.shape[1:]), dtype=gu_src.dtype, device=self.device
+        self.static_slot_raw_outputs = torch.zeros((self.num_gpu_slots, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_zero_hidden = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_output = torch.zeros((1, self.hidden_size), dtype=self.dtype, device=self.device)
+
+        # Share Slot 0 directly with `_LayerAnchorSlot` when present & matching to avoid duplicating anchor VRAM!
+        self._shares_anchor_slot = bool(
+            self._anchor_pinned
+            and existing_anchor is not None
+            and existing_anchor.buffers
+            and existing_anchor.anchor_expert_id == self.anchor_expert_id
+            and "gate_up_proj" in existing_anchor.buffers
+            and "down_proj" in existing_anchor.buffers
         )
-        self.static_slot_down = torch.empty(
-            (self.num_gpu_slots, *dn_src.shape[1:]), dtype=dn_src.dtype, device=self.device
-        )
-        self.static_output = torch.zeros((self.batch_tokens, self.hidden_size), dtype=self.dtype, device=self.device)
+        self.static_slot_gate_up: list[torch.Tensor] = []
+        self.static_slot_down: list[torch.Tensor] = []
+        for s_idx in range(self.num_gpu_slots):
+            if s_idx == 0 and self._shares_anchor_slot and existing_anchor is not None:
+                self.static_slot_gate_up.append(existing_anchor.buffers["gate_up_proj"][0])
+                self.static_slot_down.append(existing_anchor.buffers["down_proj"][0])
+            else:
+                self.static_slot_gate_up.append(
+                    torch.zeros(gu_src.shape[1:], dtype=gu_src.dtype, device=self.device)
+                )
+                self.static_slot_down.append(
+                    torch.zeros(dn_src.shape[1:], dtype=dn_src.dtype, device=self.device)
+                )
 
         self.fixed_slot_ptrs = {
-            "gate_up_proj": int(self.static_slot_gate_up.data_ptr()),
-            "down_proj": int(self.static_slot_down.data_ptr()),
+            "gate_up_proj": [int(t.data_ptr()) for t in self.static_slot_gate_up],
+            "down_proj": [int(t.data_ptr()) for t in self.static_slot_down],
             "slot_table": int(self.static_slot_table.data_ptr()),
         }
-        # Slot 0 is permanently pinned to anchor_expert_id; slots 1..num_gpu_slots-1 are LRU dynamic transfer slots.
         self._slot_resident_eid: list[int] = [-1] * self.num_gpu_slots
-        self._lru_order: list[int] = list(range(1, self.num_gpu_slots))
+        self._lru_order: list[int] = (
+            list(range(1, self.num_gpu_slots)) if self._anchor_pinned else list(range(self.num_gpu_slots))
+        )
         self.attn_routing_graph: Any = None
         self.expert_graph: Any = None
         self.captured: bool = False
@@ -2789,44 +2898,84 @@ class TwoSplitLayerGraphRunner:
         self.active: bool = False
         self.dirty_sync_count: int = 0
         self.transfer_cold_loads: int = 0
+        self.transfer_hot_d2d_loads: int = 0
         self.transfer_anchor_hits: int = 0
         self.transfer_slot_hits: int = 0
         self.verification: dict[str, Any] | None = None
 
         self._load_anchor_slot_in_place()
 
-    def _load_anchor_slot_in_place(self) -> None:
-        gu_src = self.module._parameters["gate_up_proj"]
-        dn_src = self.module._parameters["down_proj"]
-        eid = self.anchor_expert_id
-        with torch.no_grad():
-            self.static_slot_gate_up[0].copy_(gu_src.data[eid], non_blocking=False)
-            self.static_slot_down[0].copy_(dn_src.data[eid], non_blocking=False)
-            self.static_slot_table.fill_(-1)
-            self.static_slot_table[eid] = 0
-        self._slot_resident_eid = [-1] * self.num_gpu_slots
-        self._slot_resident_eid[0] = eid
-        self._lru_order = list(range(1, self.num_gpu_slots))
+    @property
+    def module(self) -> Any:
+        mod = self._module_ref()
+        if mod is None:
+            raise RuntimeError("TwoSplitLayerGraphRunner's target module has been garbage-collected")
+        return mod
 
-    def sync_after_weight_edit(self) -> None:
+    @property
+    def total_bytes(self) -> int:
+        """Bytes owned exclusively by this runner (excludes Slot 0 when shared with ``_LayerAnchorSlot``)."""
+        owned: list[torch.Tensor] = [
+            t
+            for t in (
+                self.static_input_hidden,
+                self.static_routed_hidden,
+                self.static_top_k_ids,
+                self.static_top_k_weights,
+                self.static_sorted_slot_ids,
+                self.static_sorted_weights,
+                self.static_sorted_valid,
+                self.static_slot_table,
+                self.static_slot_raw_outputs,
+                self.static_zero_hidden,
+                self.static_output,
+            )
+            if t is not None
+        ]
+        start_idx = 1 if self._shares_anchor_slot else 0
+        owned.extend(self.static_slot_gate_up[start_idx:])
+        owned.extend(self.static_slot_down[start_idx:])
+        return sum(int(t.numel() * t.element_size()) for t in owned)
+
+    def _load_anchor_slot_in_place(self, *, skip_copy: bool = False) -> None:
+        mod = self.module
+        gu_src = mod._parameters["gate_up_proj"]
+        dn_src = mod._parameters["down_proj"]
+        with torch.no_grad():
+            self.static_slot_table.fill_(-1)
+            self._slot_resident_eid = [-1] * self.num_gpu_slots
+            if self._anchor_pinned and self.num_gpu_slots > 0:
+                eid = self.anchor_expert_id
+                if not skip_copy:
+                    self.static_slot_gate_up[0].copy_(gu_src.data[eid], non_blocking=False)
+                    self.static_slot_down[0].copy_(dn_src.data[eid], non_blocking=False)
+                self.static_slot_table[eid] = 0
+                self._slot_resident_eid[0] = eid
+                self._lru_order = list(range(1, self.num_gpu_slots))
+            else:
+                self._lru_order = list(range(self.num_gpu_slots))
+
+    def sync_after_weight_edit(self, *, anchor_already_synced: bool = False) -> None:
         """Invalidate all dynamic cold slots and refresh fixed anchor Slot 0 in-place from authoritative pinned host
         memory, preserving every static GPU pointer so captured CUDA Graphs stay valid without stale weights."""
-        pool = getattr(self.module, "_ablator_staging", None)
+        mod = self.module
+        pool = getattr(mod, "_ablator_staging", None)
         copy_stream = pool.copy_stream if (pool is not None and self.device.type == "cuda") else None
         if copy_stream is not None:
             torch.cuda.current_stream(self.device).wait_stream(copy_stream)
-        self._load_anchor_slot_in_place()
+        self._load_anchor_slot_in_place(skip_copy=bool(anchor_already_synced))
         if copy_stream is not None:
             copy_stream.wait_stream(torch.cuda.current_stream(self.device))
         self.dirty_sync_count += 1
 
     def _prepare_transfer_boundary(self) -> int:
-        """Outside-graph transfer boundary: sort per-token expert IDs ascending, stage only cold missing experts into
-        fixed GPU transfer slots (leaving Anchor Slot 0 pinned), and populate static slot/weight buffers in-place."""
+        """Outside-graph transfer boundary: sort per-token expert IDs ascending, stage only missing experts into
+        fixed GPU transfer slots (D2D from ``hot_pool`` if resident, else H2D from pinned host), and populate static
+        slot/weight/valid buffers in-place."""
+        mod = self.module
         ids = self.static_top_k_ids
         wts = self.static_top_k_weights
         in_range = (ids >= 0) & (ids < self.num_experts)
-        # Put out-of-range sentinel IDs at the end via num_experts sentinel and zero their weights.
         safe_sort_keys = torch.where(in_range, ids, torch.full_like(ids, self.num_experts))
         order = torch.argsort(safe_sort_keys, dim=-1, stable=True)
         sorted_ids = ids.gather(-1, order)
@@ -2835,20 +2984,24 @@ class TwoSplitLayerGraphRunner:
         safe_sorted_wts = torch.where(sorted_valid, sorted_wts, torch.zeros_like(sorted_wts))
 
         active_unique = torch.unique(sorted_ids[sorted_valid]).tolist()
-        gu_src = self.module._parameters["gate_up_proj"]
-        dn_src = self.module._parameters["down_proj"]
-        pool = getattr(self.module, "_ablator_staging", None)
+        gu_src = mod._parameters["gate_up_proj"]
+        dn_src = mod._parameters["down_proj"]
+        hot_pool: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
+        hot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else {}
+        pool = getattr(mod, "_ablator_staging", None)
         use_cuda_stream = self.device.type == "cuda" and pool is not None and pool.copy_stream is not None
 
         protected = set(int(e) for e in active_unique)
-        cold_copies: list[tuple[int, int]] = []  # (slot_idx, eid)
+        slot_copies: list[tuple[int, int, int | None]] = []  # (slot_idx, eid, hot_slot_or_none)
+        slot_start = 1 if self._anchor_pinned else 0
+
         for eid in active_unique:
             eid_i = int(eid)
-            if eid_i == self.anchor_expert_id:
+            if self._anchor_pinned and eid_i == self.anchor_expert_id:
                 self.transfer_anchor_hits += 1
                 continue
             existing_slot = None
-            for s_idx in range(1, self.num_gpu_slots):
+            for s_idx in range(slot_start, self.num_gpu_slots):
                 if self._slot_resident_eid[s_idx] == eid_i:
                     existing_slot = s_idx
                     break
@@ -2858,11 +3011,24 @@ class TwoSplitLayerGraphRunner:
                     self._lru_order.remove(existing_slot)
                     self._lru_order.append(existing_slot)
                 continue
-            # Pick least-recently-used non-anchor slot not needed by another expert in this same step.
-            victim_slot = next(
-                (s for s in self._lru_order if self._slot_resident_eid[s] not in protected),
-                self._lru_order[0],
-            )
+            # Pick eviction victim according to eviction_policy without evicting experts active in this step.
+            if self.eviction_policy == "static_hot" and hot_map:
+                victim_slot = next(
+                    (
+                        s
+                        for s in self._lru_order
+                        if self._slot_resident_eid[s] not in protected and self._slot_resident_eid[s] not in hot_map
+                    ),
+                    next(
+                        (s for s in self._lru_order if self._slot_resident_eid[s] not in protected),
+                        self._lru_order[0],
+                    ),
+                )
+            else:
+                victim_slot = next(
+                    (s for s in self._lru_order if self._slot_resident_eid[s] not in protected),
+                    self._lru_order[0],
+                )
             prev_eid = self._slot_resident_eid[victim_slot]
             if 0 <= prev_eid < self.num_experts:
                 self.static_slot_table[prev_eid] = -1
@@ -2870,23 +3036,36 @@ class TwoSplitLayerGraphRunner:
             self.static_slot_table[eid_i] = victim_slot
             self._lru_order.remove(victim_slot)
             self._lru_order.append(victim_slot)
-            cold_copies.append((victim_slot, eid_i))
+            slot_copies.append((victim_slot, eid_i, hot_map.get(eid_i)))
 
-        if cold_copies:
-            self.transfer_cold_loads += len(cold_copies)
+        if slot_copies:
+            cold_n = sum(1 for _, _, hslot in slot_copies if hslot is None)
+            hot_n = len(slot_copies) - cold_n
+            self.transfer_cold_loads += cold_n
+            self.transfer_hot_d2d_loads += hot_n
+
+            def _do_slot_copies(non_blocking: bool) -> None:
+                for slot_idx, eid_i, hslot in slot_copies:
+                    if hslot is not None and hot_pool is not None:
+                        self.static_slot_gate_up[slot_idx].copy_(
+                            hot_pool.resident["gate_up_proj"][hslot], non_blocking=non_blocking
+                        )
+                        self.static_slot_down[slot_idx].copy_(
+                            hot_pool.resident["down_proj"][hslot], non_blocking=non_blocking
+                        )
+                    else:
+                        self.static_slot_gate_up[slot_idx].copy_(gu_src.data[eid_i], non_blocking=non_blocking)
+                        self.static_slot_down[slot_idx].copy_(dn_src.data[eid_i], non_blocking=non_blocking)
+
             if use_cuda_stream:
                 copy_stream = pool.copy_stream
                 compute_stream = torch.cuda.current_stream(self.device)
                 with torch.cuda.stream(copy_stream):
                     copy_stream.wait_stream(compute_stream)
-                    for slot_idx, eid_i in cold_copies:
-                        self.static_slot_gate_up[slot_idx].copy_(gu_src.data[eid_i], non_blocking=True)
-                        self.static_slot_down[slot_idx].copy_(dn_src.data[eid_i], non_blocking=True)
+                    _do_slot_copies(non_blocking=True)
                 compute_stream.wait_stream(copy_stream)
             else:
-                for slot_idx, eid_i in cold_copies:
-                    self.static_slot_gate_up[slot_idx].copy_(gu_src.data[eid_i], non_blocking=False)
-                    self.static_slot_down[slot_idx].copy_(dn_src.data[eid_i], non_blocking=False)
+                _do_slot_copies(non_blocking=False)
 
         safe_lookup_ids = torch.where(sorted_valid, sorted_ids, torch.zeros_like(sorted_ids))
         slot_ids = torch.where(
@@ -2895,8 +3074,9 @@ class TwoSplitLayerGraphRunner:
             torch.zeros_like(sorted_ids),
         )
         self.static_sorted_slot_ids.copy_(slot_ids)
-        self.static_sorted_weights.copy_(safe_sorted_wts.to(self.dtype))
-        return len(cold_copies)
+        self.static_sorted_weights.copy_(safe_sorted_wts.to(self.weights_dtype))
+        self.static_sorted_valid.copy_(sorted_valid)
+        return len(slot_copies)
 
     def _run_attn_routing_segment_impl(self) -> None:
         if self.attn_routing_fn is None:
@@ -2907,19 +3087,22 @@ class TwoSplitLayerGraphRunner:
         self.static_top_k_weights.copy_(top_k_weights)
 
     def _run_expert_segment_impl(self) -> None:
-        """Pure fixed-shape static-buffer SwiGLU expert segment (100% CUDA Graph capturable, zero host syncs)."""
-        for t in range(self.batch_tokens):
-            h_t = self.static_routed_hidden[t : t + 1]
-            acc_t = torch.zeros_like(h_t)
-            for k in range(self.top_k):
-                slot_k = self.static_sorted_slot_ids[t, k].unsqueeze(0)
-                w_gu = self.static_slot_gate_up.index_select(0, slot_k).squeeze(0)
-                w_dn = self.static_slot_down.index_select(0, slot_k).squeeze(0)
-                gate, up = torch.nn.functional.linear(h_t, w_gu).chunk(2, dim=-1)
-                out_k = torch.nn.functional.linear(self.act_fn(gate) * up, w_dn)
-                out_k = out_k * self.static_sorted_weights[t, k]
-                acc_t = acc_t + out_k.to(acc_t.dtype)
-            self.static_output[t : t + 1].copy_(acc_t)
+        """Pure fixed-shape static-buffer SwiGLU expert segment (100% CUDA Graph capturable, zero host syncs,
+        ZERO GPU weight copies via fixed 2D slot views, and NaN-safe out-of-range guards)."""
+        h_t = self.static_routed_hidden
+        for s in range(self.num_gpu_slots):
+            w_gu = self.static_slot_gate_up[s]
+            w_dn = self.static_slot_down[s]
+            gate, up = torch.nn.functional.linear(h_t, w_gu).chunk(2, dim=-1)
+            raw_s = torch.nn.functional.linear(self.act_fn(gate) * up, w_dn)
+            self.static_slot_raw_outputs[s : s + 1].copy_(raw_s)
+        acc = torch.zeros_like(self.static_output)
+        for k in range(self.top_k):
+            raw_k = self.static_slot_raw_outputs.index_select(0, self.static_sorted_slot_ids[0, k : k + 1])
+            weighted_k = (raw_k * self.static_sorted_weights[0, k]).to(self.dtype)
+            contrib_k = torch.where(self.static_sorted_valid[0, k], weighted_k, self.static_zero_hidden)
+            acc = acc + contrib_k
+        self.static_output.copy_(acc)
 
     def capture(
         self,
@@ -2939,7 +3122,9 @@ class TwoSplitLayerGraphRunner:
                 if sample_top_k_ids is not None:
                     self.static_top_k_ids.copy_(sample_top_k_ids.to(device=self.device, dtype=torch.long))
                 if sample_top_k_weights is not None:
-                    self.static_top_k_weights.copy_(sample_top_k_weights.to(device=self.device, dtype=self.dtype))
+                    self.static_top_k_weights.copy_(
+                        sample_top_k_weights.to(device=self.device, dtype=self.weights_dtype)
+                    )
             self._prepare_transfer_boundary()
 
             has_cuda_graph_api = (
@@ -2984,6 +3169,9 @@ class TwoSplitLayerGraphRunner:
             "capture_time_s": round(capture_s, 6),
             "num_gpu_slots": int(self.num_gpu_slots),
             "anchor_expert_id": int(self.anchor_expert_id),
+            "eviction_policy": self.eviction_policy,
+            "shares_anchor_slot": bool(self._shares_anchor_slot),
+            "weights_dtype": str(self.weights_dtype),
             "fixed_slot_ptrs": dict(self.fixed_slot_ptrs),
         }
 
@@ -3008,7 +3196,7 @@ class TwoSplitLayerGraphRunner:
                     raise ValueError("top_k_ids and top_k_weights are required when attn_routing_fn is None")
                 self.static_routed_hidden.copy_(hidden_states.to(device=self.device, dtype=self.dtype))
                 self.static_top_k_ids.copy_(top_k_ids.to(device=self.device, dtype=torch.long))
-                self.static_top_k_weights.copy_(top_k_weights.to(device=self.device, dtype=self.dtype))
+                self.static_top_k_weights.copy_(top_k_weights.to(device=self.device, dtype=self.weights_dtype))
             self._prepare_transfer_boundary()
             if self.expert_graph is not None:
                 self.expert_graph.replay()
@@ -3025,8 +3213,10 @@ class TwoSplitLayerGraphRunner:
         benchmark_iters: int = 3,
         require_bitwise_exact: bool = True,
     ) -> dict[str, Any]:
-        """Auto-verify BF16/FP32 bitwise logit equivalence against eager individual launches and record non-movement
-        execution timing telemetry (issue #1415)."""
+        """Auto-verify BF16/FP32 bitwise logit equivalence against the module's OWN eager forward (loading ONLY the
+        sample-routed experts onto GPU, never the full oversubscribed layer) and record non-movement timing telemetry
+        (issue #1415)."""
+        mod = self.module
         cap_rec = self.capture(sample_hidden, sample_top_k_ids, sample_top_k_weights)
         with torch.no_grad():
             if self.attn_routing_fn is not None:
@@ -3036,49 +3226,81 @@ class TwoSplitLayerGraphRunner:
             else:
                 eager_h = sample_hidden.to(device=self.device, dtype=self.dtype)
                 eager_ids = sample_top_k_ids.to(device=self.device, dtype=torch.long)
-                eager_wts = sample_top_k_weights.to(device=self.device, dtype=self.dtype)
+                eager_wts = sample_top_k_weights.to(device=self.device)
 
-            # Eager reference (using the authoritative pinned CPU parameters directly on `device`).
-            gu_src = self.module._parameters["gate_up_proj"]
-            dn_src = self.module._parameters["down_proj"]
-            ref_gu = gu_src.data.to(device=self.device)
-            ref_dn = dn_src.data.to(device=self.device)
+            # 1) Authoritative reference via the module's OWN forward (graph runner & freq tracking bypassed).
+            saved_runner = getattr(mod, "_ablator_graph_runner", None)
+            saved_freq = getattr(mod, "_ablator_freq_enabled", True)
+            try:
+                mod._ablator_graph_runner = None
+                mod._ablator_freq_enabled = False
+                eager_out = mod(eager_h, eager_ids, eager_wts)
+            finally:
+                mod._ablator_graph_runner = saved_runner
+                mod._ablator_freq_enabled = saved_freq
 
-            def _eager_once() -> torch.Tensor:
-                if self.attn_routing_fn is not None:
-                    h_in, ids_in, wts_in = self.attn_routing_fn(
-                        sample_hidden.to(device=self.device, dtype=self.dtype)
-                    )
-                else:
-                    h_in, ids_in, wts_in = eager_h, eager_ids, eager_wts
-                out = torch.zeros_like(h_in)
-                expert_mask = torch.nn.functional.one_hot(ids_in, num_classes=self.num_experts + 1).permute(2, 1, 0)
-                expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-                for entry in expert_hit:
-                    e_idx = int(entry[0].item())
-                    if e_idx == self.num_experts:
-                        continue
-                    tk_pos, tok_idx = torch.where(expert_mask[e_idx])
-                    g, u = torch.nn.functional.linear(h_in[tok_idx], ref_gu[e_idx]).chunk(2, dim=-1)
-                    o_e = torch.nn.functional.linear(self.act_fn(g) * u, ref_dn[e_idx])
-                    o_e = o_e * wts_in[tok_idx, tk_pos, None]
-                    out.index_add_(0, tok_idx, o_e.to(out.dtype))
-                return out
-
-            eager_out = _eager_once()
             graph_out = self.forward_layer(sample_hidden, sample_top_k_ids, sample_top_k_weights)
             bitwise_equal = bool(torch.equal(graph_out, eager_out))
             max_abs_diff = float((graph_out.float() - eager_out.float()).abs().max().item()) if eager_out.numel() else 0.0
 
-            iters = max(1, int(benchmark_iters))
-            t_e0 = time.perf_counter()
-            for _ in range(iters):
-                _eager_once()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
-            eager_ms = ((time.perf_counter() - t_e0) * 1000.0) / iters
+            # 2) Eager non-movement timing using ONLY the compact subset of sample-routed experts (O(top_k) VRAM!).
+            state = mod._ablator_pinned
+            valid_ids = eager_ids[(eager_ids >= 0) & (eager_ids < self.num_experts)]
+            selected_t = torch.unique(valid_ids)
+            n_sel = int(selected_t.numel())
+            selected_list = selected_t.tolist()
+            compact_params: dict[str, torch.Tensor] = {}
+            for pname in state["names"]:
+                src_p = mod._parameters[pname]
+                if n_sel > 0:
+                    buf = torch.empty((n_sel, *src_p.shape[1:]), dtype=src_p.dtype, device=self.device)
+                    for dst_i, eid in enumerate(selected_list):
+                        buf[dst_i].copy_(src_p.data[eid], non_blocking=False)
+                else:
+                    buf = torch.empty((0, *src_p.shape[1:]), dtype=src_p.dtype, device=self.device)
+                compact_params[pname] = buf
+            if n_sel > 0:
+                remap = torch.empty(self.num_experts, dtype=eager_ids.dtype, device=self.device)
+                remap[selected_t] = torch.arange(n_sel, dtype=eager_ids.dtype, device=self.device)
+                in_r = (eager_ids >= 0) & (eager_ids < self.num_experts)
+                compact_ids = torch.where(
+                    in_r,
+                    remap[eager_ids.clamp(0, self.num_experts - 1)],
+                    torch.where(eager_ids == self.num_experts, torch.full_like(eager_ids, n_sel), eager_ids),
+                )
+            else:
+                compact_ids = eager_ids
 
-            # Measure graph non-movement time (replay segments only, excluding H2D transfer boundary).
+            iters = max(1, int(benchmark_iters))
+            held_p: dict[str, Any] = {}
+            had_ne = hasattr(mod, "num_experts")
+            saved_ne = getattr(mod, "num_experts", None)
+            try:
+                for pname, cbuf in compact_params.items():
+                    held_p[pname] = mod._parameters[pname]
+                    mod._parameters[pname] = torch.nn.Parameter(cbuf, requires_grad=False)
+                if had_ne and n_sel > 0:
+                    mod.num_experts = n_sel
+                t_e0 = time.perf_counter()
+                for _ in range(iters):
+                    if self.attn_routing_fn is not None:
+                        h_i, _, w_i = self.attn_routing_fn(
+                            sample_hidden.to(device=self.device, dtype=self.dtype)
+                        )
+                        mod._ablator_forward(h_i, compact_ids, w_i)
+                    else:
+                        mod._ablator_forward(eager_h, compact_ids, eager_wts)
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.synchronize(self.device)
+                eager_ms = ((time.perf_counter() - t_e0) * 1000.0) / iters
+            finally:
+                if had_ne:
+                    mod.num_experts = saved_ne
+                for pname, orig_p in held_p.items():
+                    mod._parameters[pname] = orig_p
+                compact_params.clear()
+
+            # 3) Measure graph non-movement time (replay segments only, excluding H2D transfer boundary).
             t_g0 = time.perf_counter()
             for _ in range(iters):
                 if self.attn_routing_fn is not None:
@@ -3113,11 +3335,26 @@ class TwoSplitLayerGraphRunner:
         self.verification = rec
         return rec
 
-    def release(self) -> None:
+    def release(self) -> int:
+        released = self.total_bytes
         self.attn_routing_graph = None
         self.expert_graph = None
+        self.static_slot_gate_up.clear()
+        self.static_slot_down.clear()
+        self.static_input_hidden = None
+        self.static_routed_hidden = None
+        self.static_top_k_ids = None
+        self.static_top_k_weights = None
+        self.static_sorted_slot_ids = None
+        self.static_sorted_weights = None
+        self.static_sorted_valid = None
+        self.static_slot_table = None
+        self.static_slot_raw_outputs = None
+        self.static_zero_hidden = None
+        self.static_output = None
         self.captured = False
         self.active = False
+        return released
 
 
 def enable_two_split_cuda_graph(
@@ -3127,6 +3364,8 @@ def enable_two_split_cuda_graph(
     top_k: int | None = None,
     num_gpu_slots: int | None = None,
     anchor_expert_ids: dict[Any, int] | None = None,
+    weights_dtype: torch.dtype | None = None,
+    eviction_policy: str | None = None,
     require_bitwise_exact: bool = True,
     benchmark_iters: int = 3,
     attn_routing_fns: dict[Any, Any] | None = None,
@@ -3134,10 +3373,19 @@ def enable_two_split_cuda_graph(
     """Opt-in / auto-verified per-layer 2-split CUDA Graph capture across all compatible pinned SwiGLU MoE layers
     on ``model`` (ESPA/LUMI App. C.6, issue #1415).
 
-    Skips incompatible layers cleanly (e.g. non-SwiGLU or grouped_mm) with an explicit ``skipped_layers`` record,
-    auto-verifies BF16/FP32 bitwise logit equivalence against eager launches, and records non-movement latency &
-    bit-equality provenance on ``model._ablator_two_split_graph_record``.
+    Skips incompatible or OOM layers cleanly with an explicit ``skipped_layers`` record, auto-verifies BF16/FP32
+    bitwise logit equivalence against each layer's own eager forward (never loading full oversubscribed layers to
+    GPU), and records non-movement latency & bit-equality provenance on ``model._ablator_two_split_graph_record``.
     """
+    if isinstance(batch_tokens, bool) or int(batch_tokens) != 1:
+        raise ValueError(
+            f"enable_two_split_cuda_graph supports single-token decode (batch_tokens=1); got {batch_tokens!r}. "
+            "Use enable_wave_prefill for multi-token prefill (issue #1415)."
+        )
+    policy_rec = validate_offload_policy(
+        oversubscribed=is_oversubscribed_offload(model),
+        eviction_policy=eviction_policy,
+    )
     pinned = _iter_pinned_modules(model)
     cfg = getattr(model, "config", None)
     cfg = getattr(cfg, "text_config", None) or cfg
@@ -3155,52 +3403,56 @@ def enable_two_split_cuda_graph(
 
     for name, mod in pinned:
         state = mod._ablator_pinned
-        if set(state["names"]) != {"gate_up_proj", "down_proj"} or not callable(getattr(mod, "act_fn", None)):
-            skipped_layers[name] = "non-SwiGLU expert module"
-            continue
-        experts_impl = getattr(getattr(mod, "config", None), "_experts_implementation", None)
-        if experts_impl is not None and str(experts_impl) != "eager":
-            skipped_layers[name] = f"experts_implementation={experts_impl!r} (requires eager)"
+        incompat = _swiglu_compatibility_reason(mod, state)
+        if incompat is not None:
+            skipped_layers[name] = incompat
             continue
         gu = mod._parameters["gate_up_proj"]
-        dn = mod._parameters["down_proj"]
-        if gu.dim() != 3 or dn.dim() != 3:
-            skipped_layers[name] = "non-3D fused expert parameters"
-            continue
         num_exp = int(gu.shape[0])
         hidden_sz = int(gu.shape[2])
         layer_top_k = min(eff_top_k, num_exp)
+        eff_w_dtype = gu.dtype if weights_dtype is None else weights_dtype
         anchor_id = None
         if anchor_expert_ids is not None and (mod in anchor_expert_ids or name in anchor_expert_ids):
             anchor_id = int(anchor_expert_ids.get(mod, anchor_expert_ids.get(name)))
         ar_fn = (attn_routing_fns.get(mod, attn_routing_fns.get(name)) if attn_routing_fns else None)
-        runner = TwoSplitLayerGraphRunner(
-            mod,
-            batch_tokens=int(batch_tokens),
-            top_k=layer_top_k,
-            num_gpu_slots=num_gpu_slots,
-            anchor_expert_id=anchor_id,
-            dtype=gu.dtype,
-            attn_routing_fn=ar_fn,
-        )
-        gen = torch.Generator().manual_seed(1415)
-        sample_h = torch.randn((int(batch_tokens), hidden_sz), generator=gen, dtype=torch.float32).to(
-            device=state["device"], dtype=gu.dtype
-        )
-        sample_ids = torch.arange(int(batch_tokens) * layer_top_k, dtype=torch.long).reshape(
-            int(batch_tokens), layer_top_k
-        ) % num_exp
-        sample_ids = sample_ids.to(state["device"])
-        sample_wts = torch.full(
-            (int(batch_tokens), layer_top_k), 1.0 / layer_top_k, dtype=gu.dtype, device=state["device"]
-        )
-        vrec = runner.verify_and_benchmark(
-            sample_h,
-            sample_ids,
-            sample_wts,
-            benchmark_iters=benchmark_iters,
-            require_bitwise_exact=require_bitwise_exact,
-        )
+        runner: TwoSplitLayerGraphRunner | None = None
+        try:
+            runner = TwoSplitLayerGraphRunner(
+                mod,
+                batch_tokens=1,
+                top_k=layer_top_k,
+                num_gpu_slots=num_gpu_slots,
+                anchor_expert_id=anchor_id,
+                dtype=gu.dtype,
+                weights_dtype=eff_w_dtype,
+                eviction_policy=policy_rec["eviction_policy"],
+                attn_routing_fn=ar_fn,
+            )
+            gen = torch.Generator().manual_seed(1415)
+            sample_h = torch.randn((1, hidden_sz), generator=gen, dtype=torch.float32).to(
+                device=state["device"], dtype=gu.dtype
+            )
+            sample_ids = (torch.arange(layer_top_k, dtype=torch.long).reshape(1, layer_top_k) % num_exp).to(
+                state["device"]
+            )
+            # Non-uniform routing weights so weight-dtype precision mismatches are exposed during verification!
+            raw_w = torch.linspace(0.37, 0.83, steps=layer_top_k, dtype=torch.float32)
+            sample_wts = (raw_w / raw_w.sum()).reshape(1, layer_top_k).to(device=state["device"], dtype=eff_w_dtype)
+            vrec = runner.verify_and_benchmark(
+                sample_h,
+                sample_ids,
+                sample_wts,
+                benchmark_iters=benchmark_iters,
+                require_bitwise_exact=require_bitwise_exact,
+            )
+        except (torch.OutOfMemoryError, RuntimeError, ValueError) as exc:
+            if runner is not None:
+                runner.release()
+            mod._ablator_graph_runner = None
+            skipped_layers[name] = f"capture_error({type(exc).__name__}: {exc})"
+            continue
+
         per_layer[name] = vrec
         all_bitwise = all_bitwise and bool(vrec["bitwise_equal"])
         max_abs_diff = max(max_abs_diff, float(vrec["max_abs_diff"]))
@@ -3212,6 +3464,7 @@ def enable_two_split_cuda_graph(
             captured_layers += 1
             captured_segments += int(vrec["segments"])
         else:
+            runner.release()
             mod._ablator_graph_runner = None
             skipped_layers[name] = str(vrec.get("fallback_reason") or "verification_failed")
 
@@ -3219,8 +3472,10 @@ def enable_two_split_cuda_graph(
         "rule": "espa_lumi_two_split_cuda_graph_v1",
         "reference": "arXiv:2612.29160",
         "enabled": captured_layers > 0,
-        "batch_tokens": int(batch_tokens),
+        "batch_tokens": 1,
         "top_k": int(eff_top_k),
+        "weights_dtype": str(weights_dtype) if weights_dtype is not None else "model_dtype",
+        "eviction_policy": policy_rec["eviction_policy"],
         "captured_layers": int(captured_layers),
         "captured_segments": int(captured_segments),
         "all_bitwise_equal": bool(all_bitwise),
@@ -3237,19 +3492,22 @@ def enable_two_split_cuda_graph(
     return record
 
 
-def disable_two_split_cuda_graph(model: Any) -> dict[str, int]:
+def disable_two_split_cuda_graph(model: Any, *, clear_record: bool = True) -> dict[str, int]:
     """Detach and release all per-layer 2-split CUDA Graph runners on ``model`` (issue #1415)."""
     released = 0
+    released_bytes = 0
     for _, mod in _iter_pinned_modules(model):
         runner = getattr(mod, "_ablator_graph_runner", None)
         if runner is not None:
             if hasattr(runner, "release"):
-                runner.release()
+                val = runner.release()
+                if isinstance(val, int):
+                    released_bytes += val
             mod._ablator_graph_runner = None
             released += 1
-    if hasattr(model, "_ablator_two_split_graph_record"):
+    if clear_record and hasattr(model, "_ablator_two_split_graph_record"):
         delattr(model, "_ablator_two_split_graph_record")
-    return {"released_layers": released}
+    return {"released_layers": released, "released_bytes": int(released_bytes)}
 
 
 def get_two_split_cuda_graph_record(model: Any) -> dict[str, Any] | None:
@@ -3558,19 +3816,20 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
 
     # Enforce ESPA/LUMI Table 6 guards even if forbidden env vars were set after pin_offloaded_experts().
     if os.environ.get(EVICTION_POLICY_ENV) or os.environ.get(SPECULATIVE_PREFETCH_ENV):
-        hot_ids_s = set(hot_pool.hot_ids) if (hot_pool is not None and hot_pool.n_hot > 0) else set()
-        if anchor_slot is not None and anchor_slot.buffers:
-            hot_ids_s.add(anchor_slot.anchor_expert_id)
-        validate_offload_policy(oversubscribed=(len(hot_ids_s) < count))
+        validate_offload_policy(oversubscribed=_module_is_oversubscribed(self))
 
     # Per-layer 2-split CUDA Graph fast dispatch for matching static decode shape (ESPA/LUMI, issue #1415).
+    # Disabled under --deterministic-audit so decode & prefill never diverge across execution paths (#1266).
     if (
         graph_runner is not None
         and graph_runner.active
+        and not audit_active
         and graph_runner.attn_routing_fn is None
         and not needs_autograd_lifetime
         and len(args) == 1
         and not kwargs
+        and torch.is_tensor(args[0])
+        and args[0].dtype == graph_runner.weights_dtype
         and hidden_states.dim() == 2
         and top_k_index.dim() == 2
         and hidden_states.dtype == graph_runner.dtype
@@ -3578,9 +3837,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         and int(hidden_states.shape[1]) == graph_runner.hidden_size
         and int(top_k_index.shape[0]) == graph_runner.batch_tokens
         and int(top_k_index.shape[1]) == graph_runner.top_k
-        and (not audit_active or bool((graph_runner.verification or {}).get("bitwise_equal", False)))
     ):
-        dev_weights = args[0].to(device) if torch.is_tensor(args[0]) else args[0]
+        dev_weights = args[0].to(device)
         _record_execution_path(self, "two_split_cuda_graph")
         return graph_runner.forward_layer(hidden_states, top_k_index, dev_weights)
 

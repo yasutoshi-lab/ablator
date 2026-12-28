@@ -16,7 +16,9 @@ Covers:
 from __future__ import annotations
 
 import contextlib
+import json
 import types
+import weakref
 
 import pytest
 import torch
@@ -26,6 +28,7 @@ from transformers import AutoModelForCausalLM
 from ablator import expert_offload
 from ablator.edit.undo import WeightUndo
 from ablator.edit.weights import apply_edit, find_edit_modules
+from ablator.generation import deterministic_audit_mode
 
 try:
     from transformers import Qwen3MoeConfig
@@ -207,11 +210,11 @@ def test_phase3_edit_and_weight_undo_dirty_sync_no_stale_weights(dtype):
     ids_prefill = torch.randint(0, 64, (2, 5), generator=torch.Generator().manual_seed(23))
     ids_decode = torch.randint(0, 64, (1, 1), generator=torch.Generator().manual_seed(29))
 
-    plain = _tiny_moe(dtype=dtype)
+    plain = _tiny_moe(num_experts=6, dtype=dtype)
     ref_orig_prefill = _logits(plain, ids_prefill)
     ref_orig_decode = _logits(plain, ids_decode)
 
-    hooked = _tiny_moe(dtype=dtype)
+    hooked = _tiny_moe(num_experts=6, dtype=dtype)
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked, pin=False)
 
@@ -236,6 +239,8 @@ def test_phase3_edit_and_weight_undo_dirty_sync_no_stale_weights(dtype):
     direction = torch.randn(16, dtype=torch.float32)
     plain_mods = find_edit_modules(plain, moe_experts="all", targets="out")
     hooked_mods = find_edit_modules(hooked, moe_experts="all", targets="out")
+    assert hooked_mods["fused"] and hooked_mods["fused"][0]["axis"] == 0
+    orig_down_proj = mod0.down_proj.data.clone()
 
     undo = WeightUndo()
     apply_edit(
@@ -245,6 +250,7 @@ def test_phase3_edit_and_weight_undo_dirty_sync_no_stale_weights(dtype):
         mlp_alphas={0: 1.0, 1: 1.0},
         attn_modules=plain_mods["attn"],
         mlp_modules=plain_mods["mlp"],
+        fused_modules=plain_mods["fused"],
     )
     apply_edit(
         hooked,
@@ -253,14 +259,23 @@ def test_phase3_edit_and_weight_undo_dirty_sync_no_stale_weights(dtype):
         mlp_alphas={0: 1.0, 1: 1.0},
         attn_modules=hooked_mods["attn"],
         mlp_modules=hooked_mods["mlp"],
+        fused_modules=hooked_mods["fused"],
         undo=undo,
     )
 
-    # Verify dirty sync ran automatically and kept every fixed address invariant!
-    assert mod0._ablator_anchor.sync_count >= 1
+    # Confirm the fused expert parameter itself was edited in-place, and dirty sync ran automatically ONCE per
+    # edited layer (no duplicate double-sync) while keeping every fixed address invariant!
+    assert not torch.equal(mod0.down_proj.data, orig_down_proj)
+    assert mod0._ablator_anchor.sync_count == 1
     assert mod0._ablator_anchor.fixed_data_ptrs == ptrs_before["model.layers.0.mlp.experts"]
-    assert mod0._ablator_graph_runner.dirty_sync_count >= 1
+    assert mod0._ablator_graph_runner.dirty_sync_count == 1
     assert mod0._ablator_graph_runner.fixed_slot_ptrs == graph_ptrs_before
+    # Slot 0 shares `_LayerAnchorSlot` directly -> zero duplicate anchor VRAM!
+    assert mod0._ablator_graph_runner._shares_anchor_slot is True
+    assert (
+        mod0._ablator_graph_runner.static_slot_down[0].data_ptr()
+        == mod0._ablator_anchor.buffers["down_proj"][0].data_ptr()
+    )
 
     # Edited outputs MUST match edited plain model bit-for-bit (both prefill & 2-split graph decode)
     # and MUST differ from unedited baseline!
@@ -276,18 +291,14 @@ def test_phase3_edit_and_weight_undo_dirty_sync_no_stale_weights(dtype):
     assert torch.equal(mod0._ablator_anchor.buffers["down_proj"][0], mod0.down_proj.data[anchor_eid])
     assert torch.equal(mod0._ablator_graph_runner.static_slot_down[0], mod0.down_proj.data[anchor_eid])
 
-    # Also test non-in-place parameter replacement coherence through sync_hot_experts().
-    saved_dp = mod0.down_proj.data.clone()
-    replaced = torch.nn.Parameter(saved_dp * 0.5, requires_grad=False)
-    mod0._parameters["down_proj"] = replaced
-    sync_rec = expert_offload.sync_hot_experts(hooked)
-    assert sync_rec["pinned_host_resynced"] >= 1
-    assert sync_rec["anchor_slots_synced"] == 2
-    assert sync_rec["graph_caches_invalidated"] == 2
-    # Restore parameter data back to edited state before testing WeightUndo.restore().
-    with torch.no_grad():
-        mod0.down_proj.data.copy_(saved_dp)
-    expert_offload.sync_hot_experts(hooked)
+    # Out-of-place parameter replacement MUST raise RuntimeError on sync_hot_experts() rather than silently
+    # breaking WeightUndo.restore() views!
+    orig_param = mod0._parameters["down_proj"]
+    mod0._parameters["down_proj"] = torch.nn.Parameter(orig_param.data.clone() * 0.5, requires_grad=False)
+    with pytest.raises(RuntimeError, match="replaced out-of-place"):
+        expert_offload.sync_hot_experts(hooked)
+    # Restore authoritative parameter binding before testing WeightUndo.restore().
+    mod0._parameters["down_proj"] = orig_param
 
     # Restore via WeightUndo -> ZERO stale edited weights may remain in ANY tier!
     undo.restore()
@@ -440,8 +451,15 @@ def test_wave_prefill_cuda_stream_and_event_handoff_mocked(monkeypatch):
     idx_done0_rec = timeline.index(("record", "done0@compute"))
     idx_done0_wait = timeline.index(("wait_event", "copy<-done0"))
     assert idx_ready0_rec < idx_ready1_rec < idx_ready0_wait < idx_done0_rec < idx_done0_wait
-    # Next-layer full-expert prefetch must NOT fire when wave prefill is active on next layer.
+    # Directly test that _try_enqueue_next_layer_prefetch refuses to prefetch when next layer has wave enabled.
+    expert_offload._try_enqueue_next_layer_prefetch(
+        mod0, pool, total_assignments=1000, use_cuda_stream=True, compute_stream=compute_stream
+    )
     assert pool.prefetched is None
+
+    # Verify get_wave_prefill_stats is always strictly JSON-serializable (no float("inf")).
+    encoded = json.dumps(expert_offload.get_wave_prefill_stats(hooked), allow_nan=False)
+    assert "transfer_reduction_ratio" in encoded
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -589,6 +607,158 @@ def test_two_split_cuda_graph_bf16_bitwise_segments_telemetry_and_fallback(dtype
     assert bad_rec["fallback_reason"].startswith("bf16_logit_mismatch")
 
 
+def test_review_regressions_power_of_two_fp32_weights_audit_oom_nan_and_policies(monkeypatch):
+    """Covers critical & major review regressions:
+    1) Exact-size pinned allocation avoids 2x power-of-two CachingHostAllocator blowup.
+    2) FP32 router weights with BF16 experts preserve precision & fallback when mismatched.
+    3) batch_tokens > 1 is rejected cleanly in TwoSplitLayerGraphRunner / enable_two_split_cuda_graph.
+    4) verify_and_benchmark never loads the full expert layer to execution device & handles per-layer OOM.
+    5) --deterministic-audit disables 2-split CUDA Graph dispatch (issue #1266).
+    6) Out-of-range sentinel IDs with inf output remain NaN-free via torch.where.
+    7) eviction_policy ('anchor_lru' vs 'lru') has real eviction behavior & release_runtime_buffers preserves record.
+    """
+    # 1) Exact power-of-two pinned allocation requests exact shape (NOT nbytes + 4096).
+    t_pow2 = torch.randn((16, 64, 64), dtype=torch.bfloat16)  # 131,072 bytes = 2^17
+    requested_pinned_nbytes: list[int] = []
+    real_empty = expert_offload.torch.empty
+
+    def spy_pinned_empty(*args, **kwargs):
+        out = real_empty(*args, **{k: v for k, v in kwargs.items() if k != "pin_memory"})
+        if kwargs.get("pin_memory"):
+            requested_pinned_nbytes.append(int(out.numel() * out.element_size()))
+            # Guarantee 4 KiB-aligned base address for the mock direct allocation.
+            raw = real_empty(out.numel() * out.element_size() + 4096, dtype=torch.uint8, device="cpu")
+            pad = (4096 - (int(raw.data_ptr()) % 4096)) % 4096
+            out = raw[pad : pad + out.numel() * out.element_size()].view(out.dtype).view(out.shape)
+        return out
+
+    monkeypatch.setattr(expert_offload.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(expert_offload.torch, "empty", spy_pinned_empty)
+    aligned_p2, meta_p2 = expert_offload.allocate_aligned_pinned_rows(t_pow2, pin=True, align_bytes=4096)
+    assert meta_p2["base_aligned"] is True
+    assert requested_pinned_nbytes == [t_pow2.numel() * t_pow2.element_size()]
+    assert torch.equal(aligned_p2, t_pow2)
+    monkeypatch.setattr(expert_offload.torch, "empty", real_empty)
+    monkeypatch.setattr(expert_offload.torch.cuda, "is_available", lambda: False)
+
+    # 2) FP32 router weights with BF16 experts: exact bitwise match when weights_dtype=float32,
+    #    and clean fallback to non-graph path when captured with BF16 weights_dtype!
+    plain = _tiny_moe(num_experts=10, num_experts_per_tok=2, num_hidden_layers=2, dtype=torch.bfloat16)
+    hooked = _tiny_moe(num_experts=10, num_experts_per_tok=2, num_hidden_layers=2, dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+    mod0 = hooked.model.layers[0].mlp.experts
+    plain_mod0 = plain.model.layers[0].mlp.experts
+
+    # 3) batch_tokens > 1 is explicitly rejected.
+    with pytest.raises(ValueError, match="batch_tokens=1"):
+        expert_offload.enable_two_split_cuda_graph(hooked, batch_tokens=2)
+    with pytest.raises(ValueError, match="batch_tokens=1"):
+        expert_offload.TwoSplitLayerGraphRunner(mod0, batch_tokens=2, top_k=2)
+
+    # 4) Verify NO full-layer (num_experts=10) tensor is allocated during enable_two_split_cuda_graph!
+    max_first_dim_allocated = 0
+
+    def spy_no_full_layer(*args, **kwargs):
+        nonlocal max_first_dim_allocated
+        if args and isinstance(args[0], tuple) and len(args[0]) == 3:
+            max_first_dim_allocated = max(max_first_dim_allocated, int(args[0][0]))
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(expert_offload.torch, "empty", spy_no_full_layer)
+    rec_fp32w = expert_offload.enable_two_split_cuda_graph(
+        hooked, batch_tokens=1, top_k=2, weights_dtype=torch.float32, benchmark_iters=1
+    )
+    monkeypatch.setattr(expert_offload.torch, "empty", real_empty)
+    assert rec_fp32w["enabled"] is True and rec_fp32w["all_bitwise_equal"] is True
+    assert max_first_dim_allocated < 10  # Never allocated full 10-expert buffer!
+
+    # Direct FP32 routing weights match plain eager bit-for-bit via graph dispatch!
+    h1 = torch.randn((1, 16), dtype=torch.bfloat16)
+    idx1 = torch.tensor([[7, 2]], dtype=torch.long)
+    w_fp32 = torch.tensor([[0.61234567, 0.38765433]], dtype=torch.float32)
+    with torch.no_grad():
+        out_g_fp32 = mod0(h1, idx1, w_fp32)
+        ref_e_fp32 = plain_mod0(h1, idx1, w_fp32)
+    assert torch.equal(out_g_fp32, ref_e_fp32)
+    assert "two_split_cuda_graph" in mod0._ablator_execution_paths
+
+    # When captured with BF16 weights_dtype, passing FP32 weights falls back cleanly (bit-exact, NOT graph)!
+    expert_offload.enable_two_split_cuda_graph(
+        hooked, batch_tokens=1, top_k=2, weights_dtype=torch.bfloat16, benchmark_iters=1
+    )
+    mod0._ablator_execution_paths.clear()
+    with torch.no_grad():
+        out_fb = mod0(h1, idx1, w_fp32)
+    assert torch.equal(out_fb, ref_e_fp32)
+    assert "two_split_cuda_graph" not in mod0._ablator_execution_paths
+
+    # 5) --deterministic-audit disables 2-split CUDA Graph dispatch completely!
+    mod0._ablator_execution_paths.clear()
+    w_bf16 = w_fp32.to(torch.bfloat16)
+    with deterministic_audit_mode(True):
+        with torch.no_grad():
+            out_audit = mod0(h1, idx1, w_bf16)
+            ref_audit = plain_mod0(h1, idx1, w_bf16)
+    assert torch.equal(out_audit, ref_audit)
+    assert "two_split_cuda_graph" not in mod0._ablator_execution_paths
+
+    # 6) Out-of-range sentinel ID with inf weight on unrouted Anchor Slot 0 produces ZERO NaN (torch.where guard)!
+    runner0 = mod0._ablator_graph_runner
+    valid_eid = (runner0.anchor_expert_id + 1) % 10
+    saved_slot0 = runner0.static_slot_down[0].clone()
+    with torch.no_grad():
+        runner0.static_slot_down[0].fill_(float("inf"))
+        out_oor = runner0.forward_layer(
+            h1,
+            torch.tensor([[valid_eid, 10]], dtype=torch.long),  # 10 is out-of-range sentinel mapped to Slot 0!
+            torch.tensor([[0.7, 0.3]], dtype=torch.bfloat16),
+        )
+        runner0.static_slot_down[0].copy_(saved_slot0)
+    assert torch.isfinite(out_oor).all()
+    with torch.no_grad():
+        ref_oor = plain_mod0(
+            h1,
+            torch.tensor([[valid_eid, 10]], dtype=torch.long),
+            torch.tensor([[0.7, 0.3]], dtype=torch.bfloat16),
+        )
+    assert torch.equal(out_oor, ref_oor)
+
+    # 7) Per-layer OOM resilience during enable_two_split_cuda_graph: layer 0 skipped cleanly, layer 1 captured!
+    orig_runner_cls = expert_offload.TwoSplitLayerGraphRunner
+    calls = {"n": 0}
+
+    def oom_first_layer(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return orig_runner_cls(*args, **kwargs)
+
+    monkeypatch.setattr(expert_offload, "TwoSplitLayerGraphRunner", oom_first_layer)
+    rec_oom = expert_offload.enable_two_split_cuda_graph(hooked, batch_tokens=1, top_k=2, benchmark_iters=1)
+    monkeypatch.setattr(expert_offload, "TwoSplitLayerGraphRunner", orig_runner_cls)
+    assert rec_oom["captured_layers"] == 1
+    assert "model.layers.0.mlp.experts" in rec_oom["skipped_layers"]
+    assert "OutOfMemoryError" in rec_oom["skipped_layers"]["model.layers.0.mlp.experts"]
+    assert hooked._ablator_two_split_graph_record is rec_oom
+
+    # 8) eviction_policy="lru" allows Slot 0 eviction (unlike "anchor_lru"), and release_runtime_buffers
+    #    reports graph_bytes separately while keeping hot_bytes clean and preserving the graph record!
+    runner_lru = expert_offload.TwoSplitLayerGraphRunner(
+        mod0, batch_tokens=1, top_k=2, num_gpu_slots=2, anchor_expert_id=0, eviction_policy="lru"
+    )
+    runner_lru.capture(h1, torch.tensor([[0, 1]], dtype=torch.long), w_bf16)
+    runner_lru.forward_layer(h1, torch.tensor([[2, 3]], dtype=torch.long), w_bf16)
+    assert 0 not in runner_lru._slot_resident_eid  # LRU evicted Slot 0!
+    assert isinstance(runner_lru._module_ref, weakref.ReferenceType)
+    assert runner_lru.release() > 0
+
+    rel = expert_offload.release_runtime_buffers(hooked)
+    assert rel["graph_bytes"] > 0
+    assert rel["hot_bytes"] == 0
+    assert expert_offload.get_two_split_cuda_graph_record(hooked) is not None
+
+
 def test_espa_lumi_table6_offload_policy_guards(monkeypatch):
     """Enforce arXiv:2612.29160 Table 6 empirical guards: forbid LFU (+78% slower) and oversubscribed
     speculative prefetch (~20% slower); warn on CPU expert fallback."""
@@ -656,6 +826,15 @@ def test_real_cuda_bf16_anchor_wave_two_split_graph_and_dirty_sync():
     mod0 = hooked.model.layers[0].mlp.experts
     assert mod0.down_proj.is_pinned()
     assert mod0.down_proj.data_ptr() % 4096 == 0
+    # Verify exact-size pinned allocation on real CUDA CachingHostAllocator for a >=2 MiB power-of-two tensor
+    # (no 2x power-of-two blowup: e.g. Qwen3.6-35B-A3B 512 MiB / 1 GiB expert layers allocate exact size!).
+    t_real_p2 = torch.randn((64, 256, 128), dtype=torch.bfloat16)  # 4 MiB = 2^22 bytes
+    aligned_real_p2, meta_real_p2 = expert_offload.allocate_aligned_pinned_rows(t_real_p2, pin=True, align_bytes=4096)
+    assert meta_real_p2["pinned"] is True
+    assert meta_real_p2["base_aligned"] is True
+    assert meta_real_p2["every_row_aligned"] is True
+    assert meta_real_p2["backing_nbytes"] == t_real_p2.numel() * t_real_p2.element_size()
+    assert torch.equal(aligned_real_p2, t_real_p2)
 
     # 1) Populate fixed-address GPU anchor slots and verify BF16 bitwise match.
     _logits(hooked, ids_prefill)
@@ -713,6 +892,8 @@ def test_real_cuda_bf16_anchor_wave_two_split_graph_and_dirty_sync():
     direction = torch.randn(16, dtype=torch.float32)
     plain_mods = find_edit_modules(plain, moe_experts="all", targets="out")
     hooked_mods = find_edit_modules(hooked, moe_experts="all", targets="out")
+    assert hooked_mods["fused"] and hooked_mods["fused"][0]["axis"] == 0
+    orig_cuda_down = mod0.down_proj.data.clone()
 
     undo = WeightUndo()
     apply_edit(
@@ -722,6 +903,7 @@ def test_real_cuda_bf16_anchor_wave_two_split_graph_and_dirty_sync():
         mlp_alphas={0: 1.0, 1: 1.0},
         attn_modules=plain_mods["attn"],
         mlp_modules=plain_mods["mlp"],
+        fused_modules=plain_mods["fused"],
     )
     apply_edit(
         hooked,
@@ -730,8 +912,12 @@ def test_real_cuda_bf16_anchor_wave_two_split_graph_and_dirty_sync():
         mlp_alphas={0: 1.0, 1: 1.0},
         attn_modules=hooked_mods["attn"],
         mlp_modules=hooked_mods["mlp"],
+        fused_modules=hooked_mods["fused"],
         undo=undo,
     )
+    assert not torch.equal(mod0.down_proj.data, orig_cuda_down)
+    assert mod0._ablator_anchor.sync_count == 1
+    assert mod0._ablator_graph_runner.dirty_sync_count == 1
     ref_edit_prefill = _logits(plain, ids_prefill)
     ref_edit_decode = _logits(plain, ids_decode)
     assert not torch.equal(ref_edit_decode, ref_decode)
