@@ -464,11 +464,17 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     (repo / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
     (repo / ".env.local").write_text("HF_TOKEN=hf_untracked_secret\n", encoding="utf-8")
+    (repo / ".ENV.Upper").write_text("HF_TOKEN=hf_upper_secret\n", encoding="utf-8")
     (repo / "apps" / "api").mkdir(parents=True)
     (repo / "apps" / "api" / ".env.production").write_text("HF_TOKEN=hf_nested_secret\n", encoding="utf-8")
     (repo / ".netrc").write_text("machine huggingface.co password secret\n", encoding="utf-8")
-    (repo / "private.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (repo / ".git-credentials").write_text("https://tok@github.com\n", encoding="utf-8")
+    (repo / ".envrc").write_text("export HF_TOKEN=secret\n", encoding="utf-8")
+    (repo / "id_ed25519").write_text("SSH PRIVATE KEY\n", encoding="utf-8")
+    (repo / "private.PEM").write_text("PRIVATE KEY\n", encoding="utf-8")
     (repo / "deploy.key").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (repo / ".huggingface").mkdir()
+    (repo / ".huggingface" / "token").write_text("hf_tok\n", encoding="utf-8")
     (repo / ".claude").mkdir()
     (repo / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
     (repo / ".venv").mkdir()
@@ -483,14 +489,52 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     assert "reports/sample.json" in synth_set
     assert "src/app.py" in synth_set
     assert "vendor/transformers/huge.py" not in synth_set
-    assert ".env" not in synth_set
-    assert ".env.local" not in synth_set
-    assert "apps/api/.env.production" not in synth_set
-    assert ".netrc" not in synth_set
-    assert "private.pem" not in synth_set
-    assert "deploy.key" not in synth_set
-    assert ".claude/settings.json" not in synth_set
+    for sensitive in (
+        ".env",
+        ".env.local",
+        ".ENV.Upper",
+        "apps/api/.env.production",
+        ".netrc",
+        ".git-credentials",
+        ".envrc",
+        "id_ed25519",
+        "private.PEM",
+        "deploy.key",
+        ".huggingface/token",
+        ".claude/settings.json",
+    ):
+        assert sensitive not in synth_set, f"Sensitive file {sensitive!r} must be excluded from git sync"
     assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in synth_set)
+
+    # Verify non-Git fallback SYNC_UP_EXCLUDES also excludes mixed-case credential files via rsync!
+    import shutil
+
+    if shutil.which("rsync"):
+        dst = tmp_path / "rsync_dry_dst"
+        dst.mkdir()
+        dry_cmd = ["rsync", "-an", "--out-format=%n"]
+        for pat in colab.SYNC_UP_EXCLUDES:
+            dry_cmd.extend(["--exclude", pat])
+        dry_cmd.extend([str(repo) + "/", str(dst) + "/"])
+        dry_proc = subprocess.run(dry_cmd, capture_output=True, text=True, check=True)
+        dry_files = set(dry_proc.stdout.splitlines())
+        assert "src/app.py" in dry_files
+        assert "vendor/manifest.yaml" in dry_files
+        for sensitive in (
+            ".env",
+            ".env.local",
+            ".ENV.Upper",
+            "apps/api/.env.production",
+            ".netrc",
+            ".git-credentials",
+            ".envrc",
+            "id_ed25519",
+            "private.PEM",
+            "deploy.key",
+            ".huggingface/token",
+            ".claude/settings.json",
+        ):
+            assert sensitive not in dry_files, f"Sensitive file {sensitive!r} must be excluded from non-git rsync fallback"
 
     # Also verify against the live repository checkout when .git is present.
     if (PROJECT_ROOT / ".git").exists():

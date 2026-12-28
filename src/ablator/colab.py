@@ -85,10 +85,48 @@ def _call_runner_transfer(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> 
             kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
     return fn(*args, **kwargs)
 
+_SYNC_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        ".claude",
+        ".gemini",
+        ".codex",
+        ".huggingface",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
+_SYNC_EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({"runs", "ablation-research"})
+_SYNC_EXCLUDED_SENSITIVE_NAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        ".envrc",
+        ".netrc",
+        ".git-credentials",
+        ".pypirc",
+        ".npmrc",
+        "credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+)
+_SYNC_EXCLUDED_SENSITIVE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".jks")
+
+
+def _ci_rsync_pattern(pattern: str) -> str:
+    """Convert ASCII letters in an rsync glob pattern to ``[aA]`` classes for case-insensitive matching."""
+    return "".join(f"[{ch.lower()}{ch.upper()}]" if ch.isalpha() and ch.isascii() else ch for ch in pattern)
+
+
 # Fallback paths excluded when syncing local repo -> remote Colab VM outside a git checkout.
-# Inside a git checkout, ``sync_up`` uses ``git ls-files`` so tracked files like ``vendor/manifest.yaml``
-# and ``reports/*.json`` are always preserved while gitignored checkouts, ``.git/``, ``.env``, and
-# local tool state are excluded automatically.
+# Inside a git checkout, ``sync_up`` uses ``git ls-files`` filtered through ``_is_sync_excluded`` so tracked
+# files like ``vendor/manifest.yaml`` and ``reports/*.json`` are always preserved while gitignored checkouts,
+# ``.git/``, credential files (case-insensitively), and local tool state are excluded in both modes.
 SYNC_UP_EXCLUDES: tuple[str, ...] = (
     ".git/",
     ".venv/",
@@ -97,12 +135,19 @@ SYNC_UP_EXCLUDES: tuple[str, ...] = (
     "ablation-research/",
     ".env",
     ".env.*",
-    ".netrc",
-    "*.pem",
-    "*.key",
-    ".claude/",
-    ".gemini/",
-    ".codex/",
+    *(
+        _ci_rsync_pattern(name)
+        for name in sorted(_SYNC_EXCLUDED_SENSITIVE_NAMES)
+    ),
+    _ci_rsync_pattern(".env.*"),
+    *(
+        _ci_rsync_pattern(f"*{suffix}")
+        for suffix in _SYNC_EXCLUDED_SENSITIVE_SUFFIXES
+    ),
+    *(
+        f"{_ci_rsync_pattern(d)}/"
+        for d in sorted(_SYNC_EXCLUDED_DIR_NAMES - {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+    ),
     "__pycache__/",
     "*.pyc",
     ".pytest_cache/",
@@ -110,20 +155,7 @@ SYNC_UP_EXCLUDES: tuple[str, ...] = (
     ".mypy_cache/",
 )
 
-_SYNC_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
-    {
-        ".git",
-        ".venv",
-        ".claude",
-        ".gemini",
-        ".codex",
-        "__pycache__",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".mypy_cache",
-    }
-)
-_SYNC_EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({"runs", "ablation-research"})
+_SYNC_EXCLUDED_DIR_NAMES_LOWER: frozenset[str] = frozenset(d.lower() for d in _SYNC_EXCLUDED_DIR_NAMES)
 
 
 def _is_sync_excluded(rel_path: str) -> bool:
@@ -133,15 +165,14 @@ def _is_sync_excluded(rel_path: str) -> bool:
         return True
     if parts[0] in _SYNC_EXCLUDED_TOP_DIRS:
         return True
-    if any(part in _SYNC_EXCLUDED_DIR_NAMES for part in parts[:-1]):
+    if any(part.lower() in _SYNC_EXCLUDED_DIR_NAMES_LOWER for part in parts[:-1]):
         return True
-    name = parts[-1]
-    name_l = name.lower()
-    if name in _SYNC_EXCLUDED_DIR_NAMES:
+    name_l = parts[-1].lower()
+    if name_l in _SYNC_EXCLUDED_DIR_NAMES_LOWER:
         return True
-    if name_l == ".env" or name_l.startswith(".env."):
+    if name_l in _SYNC_EXCLUDED_SENSITIVE_NAMES or name_l.startswith(".env."):
         return True
-    return name_l == ".netrc" or name_l.endswith((".pem", ".key", ".pyc"))
+    return name_l.endswith((*_SYNC_EXCLUDED_SENSITIVE_SUFFIXES, ".pyc"))
 
 # Pass-through flags controlled by top-level ``ablator colab run`` options; allowing them after ``--``
 # would cause run.sh, capability, and local artifact pull to diverge.
