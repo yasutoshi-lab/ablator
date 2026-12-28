@@ -1413,7 +1413,7 @@ def _read_and_verify_server_record_for_served(
         return None, None
     try:
         verified = read_server_record(record_path, endpoint=served.root)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(f"{flag_name}: {exc} (issue #1403)") from None
     rec_served_model = verified.get("served_model_name")
     if rec_served_model and served.model and str(rec_served_model) != str(served.model):

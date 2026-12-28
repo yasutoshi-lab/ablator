@@ -521,7 +521,7 @@ class ServedGeneration:
     def startup_self_test(
         self,
         *,
-        prompt: str = "Hello, please answer concisely: 2 + 2 =",
+        prompt: str | None = None,
         warmup_requests: int = 2,
         max_tokens: int = 4,
         top_logprobs: int = 200,
@@ -553,11 +553,12 @@ class ServedGeneration:
                 merged.pop("logprob_token_ids", None)
             return self.post(url, merged, float(self.timeout), headers)
 
+        eff_prompt = serve_mod.DEFAULT_STARTUP_SELF_TEST_PROMPT if prompt is None else prompt
         result = serve_mod.run_vllm_startup_self_test_with_post(
             _post_json,
             endpoint=self.root,
             model_id=str(self.model),
-            prompt=prompt,
+            prompt=eff_prompt,
             warmup_requests=warmup_requests,
             max_tokens=max_tokens,
             top_logprobs=top_logprobs,
@@ -1176,6 +1177,15 @@ class ServedGeneration:
                 qsa_guard["violating_lengths_sample"] = list(self.visible_lengths_over_qsa_sample)
                 if qsa_guard["applies"] and self.visible_lengths_over_qsa_count > 0:
                     qsa_guard["nondeterministic_risk"] = True
+                    qsa_guard["warning"] = (
+                        f"QSA architecture ({qsa_guard['qsa_reason']}) with observed visible length(s) >= "
+                        f"{int(qsa_guard['threshold'])} tokens (max={self.max_visible_length_seen}, "
+                        f"count={int(self.visible_lengths_over_qsa_count)}/{int(self.visible_length_count)}): "
+                        "arXiv:2612.28716 demonstrates that visible length >= 2,052 (513 candidates) triggers native "
+                        "GPU block-arrival reduction non-determinism (6 distinct logit digests across 6 runs). Keep "
+                        "strict determinism audit sequences <= 2,051 visible tokens or record non-deterministic "
+                        "caveat in manifest (issue #1403)."
+                    )
             apc_eff = bool(det["prefix_caching"]["effective"]) if det is not None else (not self.expect_zero_apc_hits)
             hybrid_apc = vdet.diagnose_hybrid_apc_granularity(
                 config=self.model_config,

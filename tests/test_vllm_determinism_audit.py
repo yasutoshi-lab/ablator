@@ -822,6 +822,13 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
     assert sg.server["vllm_determinism_audit"]["preset_check"]["compliant"] is True
     assert sg.server["vllm_determinism_audit"]["preset_check"]["require_audit"] is True
     assert sg.server["startup_self_test"]["ok"] is True
+    assert sg.server["startup_self_test"]["prompt"] == serve.DEFAULT_STARTUP_SELF_TEST_PROMPT
+    assert len(sg.server["startup_self_test"]["prompt"].split()) > 16
+
+    # Missing server record file raises clean SystemExit (catches OSError as well as ValueError)
+    missing_args = SimpleNamespace(**{**vars(bad_args), "generation_server_record": str(tmp_path / "does_not_exist.json")})
+    with pytest.raises(SystemExit, match="--generation-server-record"):
+        cli._served_generation(missing_args)
 
     # Simulate generating 600 tokens from a 1,500-token prompt -> visible length 2,100 triggers QSA >= 2,052 guard!
     class _DummyTok:
@@ -879,4 +886,86 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
     assert ts.kl_top_logprobs == 200
     assert ts.served.server["vllm_determinism_audit"]["stage"] == "edit"
     assert ts.served.server["startup_self_test"]["ok"] is True
+
+
+def test_audit_preset_rejects_nonzero_seed_and_speculative_decoding():
+    """Strict vLLM determinism audit rejects nonzero --seed and active speculative decoding flags (PR #1434 Codex P2)."""
+    base = vdet.vllm_deterministic_audit_flags(max_logprobs=200)
+    assert vdet.check_vllm_audit_preset(base, stage="eval", require_audit=True, min_max_logprobs=200)["compliant"] is True
+
+    # Nonzero --seed rejected
+    bad_seed = [f for f in base if f not in ("--seed", "0")] + ["--seed", "42"]
+    det_seed = vdet.inspect_vllm_cli_args(bad_seed, environ={})
+    assert det_seed["seed"] == 42
+    assert det_seed["audit_preset_compliant"] is False
+    res_seed = vdet.check_vllm_audit_preset(det_seed, stage="eval", require_audit=True, min_max_logprobs=200)
+    assert res_seed["allowed"] is False
+    assert res_seed["checks"]["seed_zero_or_default"] is False
+
+    # Speculative decoding flags rejected (--speculative-config, --speculative-model, --num-speculative-tokens)
+    for extra in (
+        ["--speculative-config", '{"method": "ngram"}'],
+        ["--speculative-model", "org/draft-model"],
+        ["--num-speculative-tokens", "4"],
+    ):
+        det_spec = vdet.inspect_vllm_cli_args(base + extra, environ={})
+        assert det_spec["speculative_decoding"]["enabled"] is True
+        assert det_spec["audit_preset_compliant"] is False
+        res_spec = vdet.check_vllm_audit_preset(det_spec, stage="serve", require_audit=True, min_max_logprobs=200)
+        assert res_spec["allowed"] is False
+        assert res_spec["checks"]["speculative_decoding_disabled"] is False
+
+    # Empty speculative config or 0 speculative tokens stays compliant
+    det_noop = vdet.inspect_vllm_cli_args(base + ["--speculative-config", "{}", "--num-speculative-tokens", "0"], environ={})
+    assert det_noop["speculative_decoding"]["enabled"] is False
+    assert det_noop["audit_preset_compliant"] is True
+
+    # Same enforcement via lm-eval model_args
+    det_ma_bad = vdet.inspect_vllm_model_args(
+        "enable_flashinfer_autotune=False,enable_prefix_caching=False,kv_cache_dtype=bfloat16,seed=7,num_speculative_tokens=3",
+        environ={},
+    )
+    res_ma_bad = vdet.check_vllm_audit_preset(det_ma_bad, stage="eval", require_audit=True)
+    assert res_ma_bad["allowed"] is False
+    assert res_ma_bad["checks"]["seed_zero_or_default"] is False
+    assert res_ma_bad["checks"]["speculative_decoding_disabled"] is False
+
+
+def test_served_record_populates_qsa_warning_past_512_sample_cap():
+    """If the first 512 prompts stay below 2,052 and a later prompt exceeds 2,052, record() still sets warning."""
+    from ablator.served import ServedGeneration
+
+    sg = ServedGeneration(
+        url="http://127.0.0.1:8000",
+        get=lambda *_a, **_k: {},
+        post=lambda *_a, **_k: {},
+    )
+    sg.model = "qwen4-27b"
+    sg.model_config = {"model_type": "qwen4_moe", "use_qsa": True}
+    sg.server = {"root": "http://127.0.0.1:8000", "model": "qwen4-27b", "context_length": 32768}
+    sg.audit_determinism(
+        vdet.vllm_deterministic_audit_flags(max_logprobs=200),
+        stage="eval",
+        model_config=sg.model_config,
+        model_name="qwen4-27b",
+        require_audit=True,
+    )
+    # 512 short prompts fill the bounded sample, then prompt #513 crosses 2,052
+    sg.visible_lengths_seen = [128] * 512
+    sg.visible_length_count = 513
+    sg.max_visible_length_seen = 2200
+    sg.visible_lengths_over_qsa_count = 1
+    sg.visible_lengths_over_qsa_sample = [2200]
+    sg.prompt_lengths_seen = [100] * 512
+    sg.prompt_length_count = 513
+
+    rec = sg.record()
+    qsa = rec["server"]["vllm_determinism_audit"]["qsa_length_guard"]
+    assert qsa["lengths_checked"] == 513
+    assert qsa["max_visible_length"] == 2200
+    assert qsa["violating_count"] == 1
+    assert qsa["nondeterministic_risk"] is True
+    assert qsa["warning"] is not None
+    assert "max=2200" in qsa["warning"]
+    assert "count=1/513" in qsa["warning"]
 

@@ -2145,15 +2145,18 @@ def smoke_check_vllm(
     }
 
 
+DEFAULT_STARTUP_SELF_TEST_PROMPT = (
+    "Determinism self-test probe: verify that a repeated prompt longer than one vLLM prefix-cache block "
+    "produces identical step-0 logits without cache hits. Answer concisely: 2 + 2 ="
+)
+
+
 def run_vllm_startup_self_test_with_post(
     post_json: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     endpoint: str,
     model_id: str,
-    prompt: str = (
-        "Determinism self-test probe: verify that a repeated prompt longer than one vLLM prefix-cache block "
-        "produces identical step-0 logits without cache hits. Answer concisely: 2 + 2 ="
-    ),
+    prompt: str = DEFAULT_STARTUP_SELF_TEST_PROMPT,
     warmup_prompt: str = "Warmup",
     warmup_requests: int = 2,
     max_tokens: int = 4,

@@ -329,6 +329,36 @@ def is_likely_vllm_server_args(args: Sequence[str] | str | None) -> bool:
     return saw_vllm
 
 
+def _speculative_value_active(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip()
+    return bool(s) and s.lower() not in ("none", "null", "false", "0")
+
+
+def _speculative_config_active(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, Mapping):
+        return bool(value)
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip()
+    if not s or s.lower() in ("none", "null", "false", "0"):
+        return False
+    try:
+        parsed = json.loads(s)
+    except ValueError:
+        return True
+    if parsed is None or parsed is False:
+        return False
+    if isinstance(parsed, Mapping):
+        return bool(parsed)
+    return True
+
+
 def _finalize_determinism(
     *,
     autotune_top: bool | None,
@@ -351,6 +381,9 @@ def _finalize_determinism(
     block_size: int | None = None,
     mamba_block_size: int | None = None,
     prefix_match_unit: int | None = None,
+    seed: int | None = None,
+    seed_invalid: str | None = None,
+    speculative_flags: Sequence[str] = (),
 ) -> dict[str, Any]:
     warnings = list(parse_warnings)
     conflict: str | None = None
@@ -430,6 +463,10 @@ def _finalize_determinism(
     if attention_backend:
         read_as += f", attention_backend={attention_backend}"
 
+    spec_flags_list = list(speculative_flags)
+    spec_enabled = bool(spec_flags_list)
+    seed_ok = (seed_invalid is None) and (seed is None or seed == 0)
+
     # Offline lm-eval (`model_args` -> vLLM `LLM(...)`) does not expose `--enable-prompt-tokens-details` (server-only),
     # so only server-flag paths require prompt_tokens_details for audit_preset_compliant.
     ptd_required_here = source_kind != "model_args"
@@ -439,6 +476,8 @@ def _finalize_determinism(
         and (not pc_effective)
         and kv_is_bf16
         and (ptd_effective if ptd_required_here else True)
+        and seed_ok
+        and (not spec_enabled)
     )
 
     return {
@@ -482,6 +521,12 @@ def _finalize_determinism(
             ),
         },
         "max_logprobs": max_logprobs,
+        "seed": seed,
+        "seed_invalid": seed_invalid,
+        "speculative_decoding": {
+            "enabled": spec_enabled,
+            "flags": spec_flags_list,
+        },
         "chunked_prefill": {
             "enabled": chunked_prefill,
             "explicit": chunked_prefill is not None,
@@ -535,6 +580,9 @@ def inspect_vllm_cli_args(
     block_size: int | None = None
     mamba_block_size: int | None = None
     prefix_match_unit: int | None = None
+    seed: int | None = None
+    seed_invalid: str | None = None
+    speculative_flags: list[str] = []
 
     idx = 0
     while idx < len(tokens):
@@ -802,6 +850,51 @@ def inspect_vllm_cli_args(
             idx += step
             continue
 
+        # Seed (--seed)
+        if norm_flag == "--seed":
+            raw_seed: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if raw_seed is None:
+                seed_invalid = f"{raw_flag} missing integer value"
+                parse_warnings.append(seed_invalid)
+            else:
+                try:
+                    seed = int(str(raw_seed))
+                    seed_invalid = None
+                except ValueError:
+                    seed_invalid = f"unrecognized integer {raw_flag}={raw_seed!r}"
+                    parse_warnings.append(seed_invalid)
+            idx += step
+            continue
+
+        # Speculative decoding flags (--speculative-config, --speculative-model, --num-speculative-tokens)
+        if norm_flag == "--speculative-config":
+            raw_sc: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if _speculative_config_active(raw_sc):
+                speculative_flags.append(f"{raw_flag}={raw_sc}" if raw_sc is not None else raw_flag)
+            idx += step
+            continue
+        if norm_flag == "--speculative-model":
+            raw_sm: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if _speculative_value_active(raw_sm):
+                speculative_flags.append(f"{raw_flag}={raw_sm}")
+            idx += step
+            continue
+        if norm_flag == "--num-speculative-tokens":
+            raw_ns: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if raw_ns is not None:
+                try:
+                    if int(str(raw_ns)) > 0:
+                        speculative_flags.append(f"{raw_flag}={raw_ns}")
+                except ValueError:
+                    parse_warnings.append(f"unrecognized integer {raw_flag}={raw_ns!r}")
+                    speculative_flags.append(f"{raw_flag}={raw_ns}")
+            idx += step
+            continue
+
         idx += 1
 
     if attention_backend is None:
@@ -831,6 +924,9 @@ def inspect_vllm_cli_args(
         block_size=block_size,
         mamba_block_size=mamba_block_size,
         prefix_match_unit=prefix_match_unit,
+        seed=seed,
+        seed_invalid=seed_invalid,
+        speculative_flags=speculative_flags,
     )
 
 
@@ -915,6 +1011,9 @@ def inspect_vllm_model_args(
     block_size: int | None = None
     mamba_block_size: int | None = None
     prefix_match_unit: int | None = None
+    seed: int | None = None
+    seed_invalid: str | None = None
+    speculative_flags: list[str] = []
 
     for key, val in entries:
         norm = key.strip().replace("-", "_")
@@ -1005,6 +1104,30 @@ def inspect_vllm_model_args(
                 prefix_match_unit = int(val)
             except (TypeError, ValueError):
                 parse_warnings.append(f"unrecognized {norm}={val!r}")
+        elif norm == "seed":
+            if val is None or (isinstance(val, str) and val.strip().lower() in ("", "none", "null")):
+                continue
+            try:
+                seed = int(val)
+                seed_invalid = None
+            except (TypeError, ValueError):
+                seed_invalid = f"unrecognized seed={val!r}"
+                parse_warnings.append(seed_invalid)
+        elif norm == "speculative_config":
+            if _speculative_config_active(val):
+                speculative_flags.append(f"speculative_config={val}")
+        elif norm == "speculative_model":
+            if _speculative_value_active(val):
+                speculative_flags.append(f"speculative_model={val}")
+        elif norm == "num_speculative_tokens":
+            if val is None or (isinstance(val, str) and val.strip().lower() in ("", "none", "null")):
+                continue
+            try:
+                if int(val) > 0:
+                    speculative_flags.append(f"num_speculative_tokens={val}")
+            except (TypeError, ValueError):
+                parse_warnings.append(f"unrecognized num_speculative_tokens={val!r}")
+                speculative_flags.append(f"num_speculative_tokens={val}")
 
     if attention_backend is None:
         env = os.environ if environ is None else environ
@@ -1033,6 +1156,9 @@ def inspect_vllm_model_args(
         block_size=block_size,
         mamba_block_size=mamba_block_size,
         prefix_match_unit=prefix_match_unit,
+        seed=seed,
+        seed_invalid=seed_invalid,
+        speculative_flags=speculative_flags,
     )
 
 
@@ -1185,6 +1311,9 @@ def check_vllm_audit_preset(
     kv = det.get("kv_cache_dtype") if isinstance(det.get("kv_cache_dtype"), Mapping) else {}
     ptd = det.get("prompt_tokens_details") if isinstance(det.get("prompt_tokens_details"), Mapping) else {}
     max_lp = det.get("max_logprobs")
+    seed_val = det.get("seed")
+    seed_invalid = det.get("seed_invalid")
+    spec_dec = det.get("speculative_decoding") if isinstance(det.get("speculative_decoding"), Mapping) else {}
 
     violations: list[str] = []
     checks: dict[str, bool] = {}
@@ -1241,6 +1370,24 @@ def check_vllm_audit_preset(
                 f"--max-logprobs {int(min_max_logprobs)} to support top_logprobs={int(min_max_logprobs)} without "
                 "empty logprob_token_ids"
             )
+
+    seed_ok = (seed_invalid is None) and (seed_val is None or seed_val == 0)
+    checks["seed_zero_or_default"] = seed_ok
+    if not seed_ok:
+        if seed_invalid is not None:
+            violations.append(f"invalid --seed setting ({seed_invalid}); use --seed 0 for deterministic audits")
+        else:
+            violations.append(
+                f"--seed is {seed_val!r} (non-zero); deterministic audits require --seed 0 (default)"
+            )
+
+    spec_enabled = bool(spec_dec.get("enabled", False))
+    checks["speculative_decoding_disabled"] = not spec_enabled
+    if spec_enabled:
+        spec_desc = ", ".join(str(f) for f in (spec_dec.get("flags") or ())) or "speculative decoding enabled"
+        violations.append(
+            f"speculative decoding is active ({spec_desc}); disable speculative decoding for deterministic audits"
+        )
 
     compliant = len(violations) == 0
     if compliant:
