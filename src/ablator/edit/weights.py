@@ -4385,6 +4385,9 @@ def apply_edit(
     stats["anchor_bias_summary"] = summarize_anchor_bias(
         projection_mode, anchor_bias_records, bias_skipped_layers
     )
+    # Guarantee all pinned host maps, fixed-address GPU anchor slots, hot pools, and 2-split CUDA Graph slot caches
+    # reflect the completed Phase 3 edit and stay synced on WeightUndo.restore() (issue #1112, #1415).
+    _sync_model_hot_experts(model, undo=undo)
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.
