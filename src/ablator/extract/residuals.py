@@ -9,6 +9,7 @@ averaged into the hidden state the collection reads.
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any, Callable
 
 import torch
@@ -788,6 +789,36 @@ def _select_mode_offset(offsets: list[int], scores: list[float]) -> int:
     )
 
 
+def _binomial_min_successes(n: int, p: float, alpha: float = 0.01) -> int:
+    """Smallest k in [1, n] with P(Binomial(n, p) >= k) <= alpha (capped at n; Claude R2 Minor #1)."""
+    if n <= 0:
+        return 1
+    p_c = min(max(float(p), 0.0), 1.0)
+    if p_c <= 0.0:
+        return 1
+    if p_c >= 1.0:
+        return n
+    log_p = math.log(p_c)
+    log_q = math.log(1.0 - p_c)
+    log_n_fact = math.lgamma(n + 1)
+    tail = 0.0
+    best_k = n
+    for k in range(n, 0, -1):
+        log_pmf = log_n_fact - math.lgamma(k + 1) - math.lgamma(n - k + 1) + k * log_p + (n - k) * log_q
+        tail += math.exp(log_pmf)
+        if tail <= alpha:
+            best_k = k
+        else:
+            break
+    return max(1, best_k)
+
+
+def _median_int(values: list[int]) -> float:
+    s = sorted(values)
+    mid = len(s) // 2
+    return float(s[mid]) if len(s) % 2 == 1 else 0.5 * float(s[mid - 1] + s[mid])
+
+
 def identify_hard_trajectory_positions(
     harmful_sequences: list[dict[int, torch.Tensor] | torch.Tensor],
     *,
@@ -834,11 +865,32 @@ def identify_hard_trajectory_positions(
         raise ValueError(f"min_above_tau_fraction must be in [0, 1] or None, got {min_above_tau_fraction!r} (#1407)")
 
     cal_info: dict[str, Any] | None = None
+    cal_len_ratio = 1.0
+    cal_quantile_eff = float(quantile)
     if tau_h is None or tau_r is None:
         if not harmless_calibration_sequences:
             raise ValueError(
                 "Either (tau_h, tau_r) or non-empty harmless_calibration_sequences must be supplied (issue #1407)"
             )
+        probe_lens_raw: list[int] = []
+        for s_p in harmful_sequences:
+            if isinstance(s_p, dict):
+                probe_lens_raw.append(int(next(iter(s_p.values())).shape[0]))
+            elif torch.is_tensor(s_p):
+                probe_lens_raw.append(int(s_p.shape[1]) if s_p.dim() == 3 else int(s_p.shape[0]))
+        cal_lens_raw: list[int] = []
+        for s_c in harmless_calibration_sequences:
+            if isinstance(s_c, dict):
+                cal_lens_raw.append(int(next(iter(s_c.values())).shape[0]))
+            elif torch.is_tensor(s_c):
+                cal_lens_raw.append(int(s_c.shape[1]) if s_c.dim() == 3 else int(s_c.shape[0]))
+        if probe_lens_raw and cal_lens_raw:
+            cal_len_ratio = max(1.0, _median_int(probe_lens_raw) / max(1.0, _median_int(cal_lens_raw)))
+        # Šidák extreme-value adjustment when probing longer sequences than calibration sequences (#1407):
+        # for equal lengths (cal_len_ratio == 1.0), cal_quantile_eff == quantile (exact 95th percentile).
+        cal_quantile_eff = (
+            min(0.9999, float(quantile) ** (1.0 / cal_len_ratio)) if cal_len_ratio > 1.0 else float(quantile)
+        )
         cal_sh = [
             hard_trajectory_scores(seq, mu_h, nu_h, layers=layers_h)["scores"]
             for seq in harmless_calibration_sequences
@@ -847,7 +899,9 @@ def identify_hard_trajectory_positions(
             hard_trajectory_scores(seq, mu_r, nu_r, layers=layers_r)["scores"]
             for seq in harmless_calibration_sequences
         ]
-        cal_info = calibrate_hard_thresholds(cal_sh, cal_sr, quantile=quantile, unit=calibration_unit)
+        cal_info = calibrate_hard_thresholds(cal_sh, cal_sr, quantile=cal_quantile_eff, unit=calibration_unit)
+        cal_info["requested_quantile"] = float(quantile)
+        cal_info["length_ratio"] = round(cal_len_ratio, 6)
         eff_tau_h = float(cal_info["tau_h"]) if tau_h is None else float(tau_h)
         eff_tau_r = float(cal_info["tau_r"]) if tau_r is None else float(tau_r)
     else:
@@ -918,21 +972,33 @@ def identify_hard_trajectory_positions(
     n_prompts = len(harmful_sequences)
     h_above_frac = len(h_above_offsets) / n_prompts
     r_above_frac = len(r_above_offsets) / n_prompts
+    null_exceedance_prob: float | None = None
     if min_above_tau_fraction is not None:
-        eff_min_frac = float(min_above_tau_fraction)
-    elif cal_info is not None and n_prompts >= 4:
-        # Guard against ~5% chance false triggers on pure noise exceeding calibrated 95th-percentile threshold (#6).
-        eff_min_frac = max(0.10, 2.0 * (1.0 - float(quantile)))
+        min_above_count = max(1, math.ceil(float(min_above_tau_fraction) * n_prompts - 1e-12))
+    elif cal_info is not None:
+        # Exact binomial upper-tail guard (alpha=0.01) accounting for finite calibration size AND length mismatch
+        # between calibration and probe sequences so long pure-noise prompts still fall back cleanly (#1407).
+        probe_lens = [int(p["seq_len"]) for p in per_prompt]
+        med_probe_len = _median_int(probe_lens)
+        if cal_info.get("calibration_unit") == "prompt_max":
+            n_cal = max(1, int(cal_info.get("n_calibration_prompts") or len(harmless_calibration_sequences or []) or 1))
+            p_cal = min(0.95, (1.0 - cal_quantile_eff) + 1.0 / (n_cal + 1))
+            # Add 97.5% one-sided finite-sample order-statistic uncertainty so unlucky calibration draws do not false-trigger.
+            p_cal_ucb = min(0.95, p_cal + 1.96 * math.sqrt(p_cal * (1.0 - p_cal) / (n_cal + 2)))
+            null_exceedance_prob = min(0.95, 1.0 - ((1.0 - p_cal_ucb) ** cal_len_ratio))
+        else:
+            null_exceedance_prob = min(0.95, 1.0 - (cal_quantile_eff ** med_probe_len))
+        min_above_count = _binomial_min_successes(n_prompts, null_exceedance_prob, alpha=0.01)
     else:
-        eff_min_frac = 0.0
+        min_above_count = 1
 
-    h_fallback = (not h_above_offsets) or (h_above_frac < eff_min_frac)
+    h_fallback = len(h_above_offsets) < min_above_count
     rec_h_offset = (
         _select_mode_offset(all_h_offsets, all_h_scores)
         if h_fallback
         else _select_mode_offset(h_above_offsets, h_above_scores)
     )
-    r_fallback = (not r_above_offsets) or (r_above_frac < eff_min_frac)
+    r_fallback = len(r_above_offsets) < min_above_count
     rec_r_offset = (
         int(default_refusal_offset)
         if r_fallback
@@ -959,6 +1025,8 @@ def identify_hard_trajectory_positions(
         "tau_h": eff_tau_h,
         "tau_r": eff_tau_r,
         "calibration": cal_info,
+        "min_above_tau_count": min_above_count,
+        "null_exceedance_prob": (round(null_exceedance_prob, 6) if null_exceedance_prob is not None else None),
         "recommended_harmfulness_offset": rec_h_offset,
         "recommended_refusal_offset": rec_r_offset,
         "recommended_position": f"offset:{rec_r_offset}",

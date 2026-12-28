@@ -106,6 +106,23 @@ def check_cvec_equivalence(
                 "(issue #1258)"
             ),
         }
+    if targets == "out+v":
+        return {
+            "supported": False,
+            "exact": False,
+            "mode": "unsupported",
+            "norm_mode": norm_mode,
+            "targets": targets,
+            "moe_experts": moe_experts,
+            "has_post_norm_gammas": bool(has_post_norm_gammas),
+            "projection_mode": projection_mode,
+            "reason": (
+                "served cvec hooks are unsupported under targets='out+v': vLLM fuses Q/K/V into `qkv_proj`, "
+                "where an input pre-hook cannot isolate Value without mutating Q/K (and skipping `qkv_proj` "
+                "would silently drop alpha_in). Use LoRA adapter or weight-edit mode for targets='out+v' "
+                "(HaRD arXiv:2612.37759, issue #1407)."
+            ),
+        }
     if has_post_norm_gammas:
         return {
             "supported": True,
@@ -152,23 +169,6 @@ def check_cvec_equivalence(
             "reason": (
                 "exact up to column-norm rounding: under norm_mode='pre' and targets='out', per-column normalization "
                 "commutes with row-side projection (issue #258); verify the final chosen candidate with apply_edit"
-            ),
-        }
-    if targets == "out+v":
-        return {
-            "supported": False,
-            "exact": False,
-            "mode": "unsupported",
-            "norm_mode": norm_mode,
-            "targets": targets,
-            "moe_experts": moe_experts,
-            "has_post_norm_gammas": False,
-            "projection_mode": projection_mode,
-            "reason": (
-                "served cvec hooks are unsupported under targets='out+v': vLLM fuses Q/K/V into `qkv_proj`, "
-                "where an input pre-hook cannot isolate Value without mutating Q/K (and skipping `qkv_proj` "
-                "would silently drop alpha_in). Use LoRA adapter or weight-edit mode for targets='out+v' "
-                "(HaRD arXiv:2612.37759, issue #1407)."
             ),
         }
     if norm_mode == "none" and targets == "out+qkv" and input_gain_mode == "ignore":
@@ -293,10 +293,10 @@ class CvecSpec:
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize to a compact JSON-safe dict for HTTP / vLLM collective_rpc transport."""
-        # Bump payload version to 2 whenever non-legacy targets (e.g. out+v) are specified so older v1 workers
-        # cannot silently ignore `targets` and project Q/K inside fused qkv_proj (issue #1407).
+        # Bump payload version to 2 only for targets='out+v' so default 'out' and legacy 'out+qkv' remain
+        # version 1 for backward compatibility with external v1 workers (issue #1407).
         payload: dict[str, Any] = {
-            "version": (2 if self.targets != "out+qkv" else 1),
+            "version": (2 if self.targets == "out+v" else 1),
             "moe_experts": self.moe_experts,
             "targets": self.targets,
             "rank": int(self.rank),

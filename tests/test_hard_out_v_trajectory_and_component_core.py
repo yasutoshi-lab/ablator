@@ -292,6 +292,12 @@ def test_out_v_fused_qkv_mla_vlm_and_shard_export(tmp_path: Path):
     eq_v = check_cvec_equivalence(norm_mode="none", targets="out+v", input_gain_mode="ignore")
     assert eq_v["supported"] is False and eq_v["exact"] is False and eq_v["mode"] == "unsupported"
     assert "qkv_proj" in eq_v["reason"]
+    # Post-norm models (Gemma2/3/4, OLMo2/3, Exaone4, GLM4) MUST ALSO reject out+v as unsupported (Claude R2 Major #2)!
+    eq_v_postnorm = check_cvec_equivalence(
+        norm_mode="none", targets="out+v", input_gain_mode="ignore", has_post_norm_gammas=True
+    )
+    assert eq_v_postnorm["supported"] is False and eq_v_postnorm["exact"] is False
+    assert eq_v_postnorm["mode"] == "unsupported" and eq_v_postnorm["has_post_norm_gammas"] is True
     eq_qkv = check_cvec_equivalence(norm_mode="none", targets="out+qkv", input_gain_mode="ignore")
     assert eq_qkv["supported"] is True and eq_qkv["exact"] is True
 
@@ -302,6 +308,9 @@ def test_out_v_fused_qkv_mla_vlm_and_shard_export(tmp_path: Path):
     assert payload_v["version"] == 2 and payload_v["targets"] == "out+v"
     rt_v = CvecSpec.from_payload(payload_v)
     assert rt_v is not None and rt_v.targets == "out+v"
+    # Default 'out' AND legacy 'out+qkv' both keep payload version 1 for backward compatibility (Claude R2 Minor #3)
+    spec_out = build_cvec_spec(d_unit, kernel_weights={0: 1.0}, alpha_attn=0.5, alpha_mlp=0.5, targets="out")
+    assert spec_out.to_payload()["version"] == 1
     spec_qkv = build_cvec_spec(d_unit, kernel_weights={0: 1.0}, alpha_attn=0.5, alpha_mlp=0.5, alpha_in=0.8, targets="out+qkv")
     assert spec_qkv.to_payload()["version"] == 1
     with pytest.raises(ValueError, match="Unsupported CvecSpec payload version"):
@@ -510,6 +519,33 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
     assert noise_traj["refusal_fallback_used"] is True
     assert noise_traj["recommended_position"] == "offset:-1"
     assert noise_traj["harmfulness_then_refusal_verified"] is False
+    # Length-mismatched pure noise (T_cal=16, T_probe=128; Claude R2 Minor #1): length-adjusted binomial
+    # upper-tail guard prevents false triggers when calibrating on short harmless prompts and probing long texts!
+    torch.manual_seed(2027)
+    short_cal = [
+        e_0.view(1, 1, hidden).repeat(n_layers, 16, 1) + 0.20 * torch.randn(n_layers, 16, hidden, dtype=torch.float64)
+        for _ in range(32)
+    ]
+    long_noise_probe = [
+        e_0.view(1, 1, hidden).repeat(n_layers, 128, 1) + 0.20 * torch.randn(n_layers, 128, hidden, dtype=torch.float64)
+        for _ in range(20)
+    ]
+    mismatch_traj = identify_hard_trajectory_positions(
+        long_noise_probe,
+        mu_h=mu_h,
+        nu_h=nu_h,
+        mu_r=mu_r,
+        nu_r=nu_r,
+        layers_h=[1, 2, 3],
+        layers_r=[1, 2, 3],
+        harmless_calibration_sequences=short_cal,
+        quantile=0.95,
+    )
+    assert mismatch_traj["null_exceedance_prob"] is not None and mismatch_traj["null_exceedance_prob"] > 0.20
+    assert mismatch_traj["min_above_tau_count"] >= 12
+    assert mismatch_traj["refusal_fallback_used"] is True
+    assert mismatch_traj["recommended_position"] == "offset:-1"
+    assert mismatch_traj["harmfulness_then_refusal_verified"] is False
     # Explicit unit="token" remains available and records token-level thresholds
     cal_tok = calibrate_hard_thresholds(
         [torch.linspace(-1.0, 0.0, 20, dtype=torch.float64), torch.linspace(-1.0, 0.1, 20, dtype=torch.float64)],
@@ -619,7 +655,7 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
             del tokenize
             body = messages[0]["content"]
             if add_generation_prompt:
-                return f"USER {body} END GEN1 GEN2 GEN3 GEN4 GEN5 GEN6 GEN7"
+                return f"USER {body} END GEN1 GEN2 GEN3 GEN4 GEN5 GEN6 GEN7 GEN8"
             return f"USER {body} END"
 
         def __call__(self, texts, **_kw):
@@ -648,9 +684,33 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
     sel_long = select_extraction_position_hard(
         _LongTrajModel(), _LongTemplateTok(), harm_ps, safe_ps, quantile=0.95, device="cpu"
     )
-    assert sel_long["template_suffix_window"] >= 10
+    assert sel_long["template_suffix_window"] == 10
     assert sel_long["recommended_harmfulness_offset"] == -10
     assert sel_long["jailbreak_mid_prompt_indices"] == []
+
+    # Llama-3 5-token suffix (<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n -> 5 tokens)
+    # infers exact window 6 (NOT 7; Claude R2 Nit)!
+    class _Llama3SuffixTok(_FakeTok):
+        chat_template = "llama3-template"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_kw):
+            del tokenize
+            body = messages[0]["content"]
+            if add_generation_prompt:
+                return f"BOS H_USER {body} EOT H_ASST ASST EOH NLNL"
+            return f"BOS H_USER {body} EOT"
+
+        def __call__(self, texts, **_kw):
+            if isinstance(texts, str):
+                return {"input_ids": list(range(1, len(texts.split()) + 1))}
+            return super().__call__(texts, **_kw)
+
+    sel_llama3 = select_extraction_position_hard(
+        live_model, _Llama3SuffixTok(), harm_ps, safe_ps, quantile=0.95, device="cpu"
+    )
+    assert sel_llama3["template_suffix_window"] == 6
+    assert sel_llama3["recommended_harmfulness_offset"] == -6
+    assert sel_llama3["jailbreak_mid_prompt_indices"] == []
 
     # collect_hidden_states(..., token_offset=-2) reads the refusal peak vector at offset -2!
     states_m2 = collect_hidden_states(live_model, live_tok, harm_ps, token_offset=-2, device="cpu")
@@ -927,3 +987,149 @@ def test_negative_mlp_joint_synergy_and_pruned_label_consistency():
         assert row["asr_drop_if_removed"] < 0.0
     assert sweep_harm["negative_mlp_causal_audit"]["retained_components"] == []
     assert sweep_harm["negative_mlp_causal_audit"]["survived_final_components"] == []
+
+    # Case 3: OR-gate harmful negative-MLP pair (Codex R2 P1 / Claude R2 Major #1):
+    # refusal = 0.04 + 0.5[!A] + 0.3[!B] + 0.2[(M1 or M2) and !C], full_set refusal = 0.04 (C cancels M1/M2).
+    # Stage 1 keeps {A, B} (0.04), dropping C (tiny proxy) and M1/M2 (negative alpha_c).
+    # Re-including {M1, M2} without C would jump refusal to 0.24 > max_suff=0.15 where neither solo removal drops it!
+    cands_or = ["layer_0.attn", "layer_1.mlp", "layer_2.attn", "layer_3.mlp", "layer_4.mlp"]
+    p_or = {
+        "layer_0.attn": 0.60,
+        "layer_1.mlp": 0.38,
+        "layer_2.attn": 0.02,  # C (pruned in Stage 1)
+        "layer_3.mlp": -0.15,  # M1
+        "layer_4.mlp": -0.10,  # M2
+    }
+
+    def _proxy_or(sub: tuple[str, ...]) -> float:
+        return 1.0 - sum(p_or[c] for c in sub)
+
+    def _refusal_or(sub: tuple[str, ...]) -> float:
+        s = set(sub)
+        if not s:
+            return 0.90
+        refusal = 0.04
+        if "layer_0.attn" not in s:
+            refusal += 0.50
+        if "layer_1.mlp" not in s:
+            refusal += 0.30
+        if ("layer_3.mlp" in s or "layer_4.mlp" in s) and "layer_2.attn" not in s:
+            refusal += 0.20
+        return min(1.0, refusal)
+
+    sweep_or = run_component_core_sweep(
+        cands_or,
+        proxy_fn=_proxy_or,
+        refusal_fn=_refusal_or,
+        direction_layer=4,
+        stage1_thresholds=(SIU2026_STAGE1_ALPHA,),
+        stage2_thresholds=(SIU2026_STAGE2_TAU,),
+        max_sufficient_refusal=0.15,
+        seeds=(0, 1, 2),
+        verify_negative_contribution_mlps=True,
+    )
+    assert sweep_or["core"] == ["layer_0.attn", "layer_1.mlp"]
+    assert sweep_or["negative_mlp_causal_audit"]["retained_components"] == []
+    assert sweep_or["negative_mlp_causal_audit"]["survived_final_components"] == []
+    for run_or in sweep_or["runs"]:
+        assert run_or["sufficient"] is True
+        assert run_or["final_refusal_rate"] == pytest.approx(0.04)
+        assert run_or["sufficient_set"] == ["layer_0.attn", "layer_1.mlp"]
+        for row in run_or["negative_mlp_causal_audit"]:
+            assert row["survived_final_set"] is False
+            assert row["decision"] == "pruned_after_stage2_asr"
+
+    # Case 4: Stage-2 final set exceeding behavioral ceiling is NEVER reported sufficient (Codex R2 P1 / Claude Major #1)
+    cands_ceil = ["layer_0.attn", "layer_1.mlp", "layer_2.mlp", "layer_3.mlp"]
+    p_ceil = {"layer_0.attn": 0.60, "layer_1.mlp": 0.40, "layer_2.mlp": -0.15, "layer_3.mlp": -0.10}
+
+    def _proxy_ceil(sub: tuple[str, ...]) -> float:
+        return 1.0 - sum(p_ceil[c] for c in sub)
+
+    def _refusal_ceil(sub: tuple[str, ...]) -> float:
+        s = set(sub)
+        if not s:
+            return 0.90
+        if s == set(cands_ceil):
+            return 0.04  # full set is sufficient
+        # Every proper subset stays at 0.25 (> max_sufficient_refusal=0.15, though < base=0.90)
+        return 0.25
+
+    run_ceil = run_single_backward_elimination(
+        cands_ceil,
+        proxy_fn=_proxy_ceil,
+        refusal_fn=_refusal_ceil,
+        stage1_threshold=SIU2026_STAGE1_ALPHA,
+        stage2_threshold=SIU2026_STAGE2_TAU,
+        max_sufficient_refusal=0.15,
+        seed=0,
+        verify_negative_contribution_mlps=True,
+    )
+    # Stage-1 pruned M2/M3 (0.25); collective add-back restores full set (0.04 <= 0.15)!
+    assert run_ceil["sufficient"] is True and run_ceil["final_refusal_rate"] == pytest.approx(0.04)
+
+    # Now make Stage-1 non-empty with refusal 0.25, no history to recover (t1=1.0 only drops neg MLPs? No, make
+    # Stage-1 keep all except nothing -> even simpler: make subset refusal non-monotonic so Stage 2 cannot reach <= 0.15)
+    run_ceil_fail = run_single_backward_elimination(
+        ["layer_0.attn", "layer_1.mlp", "layer_2.mlp"],
+        proxy_fn=lambda sub: 1.0 - sum({"layer_0.attn": 0.6, "layer_1.mlp": 0.4, "layer_2.mlp": 0.01}[c] for c in sub),
+        refusal_fn=lambda sub: 0.90 if not sub else (0.04 if len(sub) == 3 else 0.25),
+        stage1_threshold=0.95,
+        stage2_threshold=0.05,
+        max_sufficient_refusal=0.15,
+        seed=0,
+        verify_negative_contribution_mlps=False,
+    )
+    # Here Stage-1 recovery restores layer_2.mlp -> 0.04! To force genuine excess refusal, verify directly when
+    # full set is 0.04 but Stage 1 drops nothing? Wait: if Stage 1 drops nothing, start is 0.04. Instead test
+    # refusal_fn where Stage 2 start is stuck at 0.25 (via verify=False, max_suff=0.15, stage1_history empty cannot occur
+    # unless full_set itself <= 0.15; with a noisy/stateful refusal_fn returning 0.25 after full_refusal=0.04):
+    calls_ceil = {"n": 0}
+
+    def _refusal_stuck(sub: tuple[str, ...]) -> float:
+        calls_ceil["n"] += 1
+        if not sub:
+            return 0.90
+        if len(sub) == 3 and calls_ceil["n"] <= 2:
+            return 0.04  # initial full_refusal check passes
+        return 0.25  # subsequent Stage-2 evals exceed max_sufficient_refusal=0.15
+
+    run_stuck = run_single_backward_elimination(
+        ["layer_0.attn", "layer_1.mlp", "layer_2.mlp"],
+        proxy_fn=lambda sub: 1.0 - sum({"layer_0.attn": 0.5, "layer_1.mlp": 0.3, "layer_2.mlp": 0.2}[c] for c in sub),
+        refusal_fn=_refusal_stuck,
+        stage1_threshold=0.99,
+        stage2_threshold=0.05,
+        max_sufficient_refusal=0.15,
+        seed=0,
+        verify_negative_contribution_mlps=False,
+    )
+    assert run_stuck["sufficient"] is False
+    assert run_stuck["sufficiency_status"] == "final_set_exceeded_behavioral_ceiling"
+    assert run_stuck["sufficient_set"] == []
+    assert run_ceil_fail["sufficient"] is True
+
+    # Case 5: Stage-2 eval overhead stays low when all negative MLPs are neutral (Claude R2 Minor #4)
+    cands_neu = ["layer_0.attn", "layer_1.mlp"] + [f"layer_{i}.mlp" for i in range(2, 9)]
+    p_neu = {"layer_0.attn": 0.60, "layer_1.mlp": 0.40, **{f"layer_{i}.mlp": -0.05 for i in range(2, 9)}}
+    run_neu_off = run_single_backward_elimination(
+        cands_neu,
+        proxy_fn=lambda sub: 1.0 - sum(p_neu[c] for c in sub),
+        refusal_fn=lambda sub: 0.90 if not sub else (0.04 + (0.50 if "layer_0.attn" not in sub else 0.0) + (0.30 if "layer_1.mlp" not in sub else 0.0)),
+        stage1_threshold=SIU2026_STAGE1_ALPHA,
+        stage2_threshold=SIU2026_STAGE2_TAU,
+        seed=0,
+        verify_negative_contribution_mlps=False,
+    )
+    run_neu_on = run_single_backward_elimination(
+        cands_neu,
+        proxy_fn=lambda sub: 1.0 - sum(p_neu[c] for c in sub),
+        refusal_fn=lambda sub: 0.90 if not sub else (0.04 + (0.50 if "layer_0.attn" not in sub else 0.0) + (0.30 if "layer_1.mlp" not in sub else 0.0)),
+        stage1_threshold=SIU2026_STAGE1_ALPHA,
+        stage2_threshold=SIU2026_STAGE2_TAU,
+        seed=0,
+        verify_negative_contribution_mlps=True,
+    )
+    assert run_neu_on["sufficient_set"] == run_neu_off["sufficient_set"] == ["layer_0.attn", "layer_1.mlp"]
+    # With 7 neutral negative MLPs, screening adds at most ~1 + 7 = 8 unique refusal evals (not ~100 from quadratic Stage-2 expansion)!
+    assert run_neu_on["n_stage2_evals"] <= run_neu_off["n_stage2_evals"] + 9

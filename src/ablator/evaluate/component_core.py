@@ -499,10 +499,16 @@ def run_single_backward_elimination(
     Stage 1 prunes least-impactful components using ``proxy_fn`` (generation-free) while
     ``retained_fraction >= stage1_threshold``.
     Stage 2 verifies that the full candidate set achieves behavioral sufficiency
-    (``full_refusal <= max_sufficient_refusal`` and reduces refusal vs baseline), then prunes
-    from the Stage-1 survivors using ``refusal_fn`` while
-    ``refusal_rate <= min(min(stage2_start_refusal, full_refusal) + stage2_threshold, max_sufficient_refusal)``.
-    Ties at each step are broken deterministically with ``random.Random(seed)``.
+    (``full_refusal <= max_sufficient_refusal`` and reduces refusal vs baseline). When
+    ``verify_negative_contribution_mlps`` is True, Stage-1-pruned MLPs with ``alpha_c < 0`` are
+    screened collectively and individually against Stage-2 refusal (so synergistic pairs are
+    re-included while collectively neutral or OR-harmful groups neither inflate Stage-2 cost nor
+    push refusal past the ceiling). Stage 2 then prunes using ``refusal_fn`` under the budget
+    ``max_allowed_refusal = min(min(stage2_start_refusal, stage1_refusal_rate, full_refusal) +
+    stage2_threshold, max_sufficient_refusal)`` (allowing greedy descent whenever starting above the
+    budget, falling back to ``stage1_set`` if negative-MLP re-inclusion leaves refusal above the
+    behavioral ceiling, and marking ``sufficient=False`` if the final refusal still exceeds the
+    behavioral ceiling). Ties at each step are broken deterministically with ``random.Random(seed)``.
     """
     t1 = float(stage1_threshold)
     t2 = float(stage2_threshold)
@@ -644,9 +650,12 @@ def run_single_backward_elimination(
         # Siu et al., COLM 2026, arXiv:2610.06903; issue #1407):
         # Naively dropping negative-contribution MLPs by proxy sign alone can drop actual ASR by ~0.10 due to
         # nonlinear downstream interactions (including synergistic pairs of negative MLPs; Codex P1).
-        # Every Stage-1-pruned negative-contribution MLP is therefore re-included together into Stage 2 so
-        # ALL negative-contribution MLPs are decided strictly by Stage-2 joint behavioral ASR elimination,
-        # never dropped by Stage-1 proxy sign alone.
+        # Screen Stage-1-pruned negative MLPs collectively first (1 eval) and individually only when the
+        # collective add-back does not reduce refusal: this rescues synergistic pairs, avoids ~2.8x wasted
+        # Stage-2 evals on neutral MLPs (Claude Minor #4), and prevents OR-harmful pairs from trapping
+        # Stage 2 above the behavioral ceiling (Codex R2 P1 / Claude R2 Major #1).
+        neg_reincluded_names: set[str] = set()
+        screened_solo_refusal: dict[str, float] = {}
         if verify_negative_contribution_mlps:
             current_set = set(current)
             mlp_cands = [c for c in cand_list if _is_mlp_component_id(c)]
@@ -684,12 +693,30 @@ def run_single_backward_elimination(
                     pruned_neg_mlps.append((comp, alpha_c, alpha_source))
 
             if pruned_neg_mlps:
-                # Re-include ALL Stage-1-pruned negative MLPs together so interacting/synergistic pairs are
-                # verified jointly in Stage 2 rather than tested in isolation without each other (Codex P1).
-                for comp, _alpha_c, _src in pruned_neg_mlps:
-                    current_set.add(comp)
-                current = [c for c in cand_list if c in current_set]
-                stage2_start_refusal = _eval_refusal(current)
+                neg_all_names = {comp for comp, _a, _s in pruned_neg_mlps}
+                with_all_neg = [c for c in cand_list if c in current_set or c in neg_all_names]
+                r_with_all_neg = _eval_refusal(with_all_neg)
+                if r_with_all_neg < stage1_refusal_rate - _ZERO_EPS:
+                    # Collectively beneficial (single essential negative MLP or synergistic pair):
+                    # re-include all together so Stage 2 decides their minimal sufficient subset jointly.
+                    neg_reincluded_names = set(neg_all_names)
+                    current_set.update(neg_reincluded_names)
+                    current = with_all_neg
+                    stage2_start_refusal = r_with_all_neg
+                else:
+                    # Collective add-back did not improve refusal (neutral or harmful/OR-harmful group):
+                    # still check each negative MLP solo in case one beneficial MLP was masked by a harmful one.
+                    for comp, _alpha_c, _src in pruned_neg_mlps:
+                        with_one = [c for c in cand_list if c in current_set or c == comp]
+                        r_one = _eval_refusal(with_one)
+                        screened_solo_refusal[comp] = r_one
+                        if r_one < stage1_refusal_rate - _ZERO_EPS:
+                            neg_reincluded_names.add(comp)
+                    if neg_reincluded_names:
+                        current_set.update(neg_reincluded_names)
+                        current = [c for c in cand_list if c in current_set]
+                        stage2_start_refusal = _eval_refusal(current)
+
                 for comp, alpha_c, alpha_source in pruned_neg_mlps:
                     negative_mlp_audit.append(
                         {
@@ -698,10 +725,12 @@ def run_single_backward_elimination(
                             "alpha_source": alpha_source,
                             "pruned_in_stage1_by_proxy": True,
                             "stage2_causal_checked": True,
-                            "refusal_without": None,
-                            "refusal_with": stage2_start_refusal,
+                            "refusal_without": stage1_refusal_rate,
+                            "refusal_with": stage2_start_refusal if comp in neg_reincluded_names else r_with_all_neg,
                             "asr_drop_if_removed": None,
-                            "decision": "carried_into_stage2",
+                            "decision": (
+                                "carried_into_stage2" if comp in neg_reincluded_names else "pruned_after_stage2_asr"
+                            ),
                             "survived_final_set": False,
                         }
                     )
@@ -740,49 +769,84 @@ def run_single_backward_elimination(
                 if _is_behaviorally_sufficient(r_rec, current):
                     break
 
+        def _run_stage2_loop(
+            start_items: list[str],
+            start_ref: float,
+            allowed_ref: float,
+        ) -> tuple[list[str], float, list[dict[str, Any]]]:
+            cur = list(start_items)
+            cur_ref = float(start_ref)
+            hist: list[dict[str, Any]] = []
+            step_idx = 0
+            while cur:
+                trial_results_s2: list[tuple[str, float]] = []
+                for comp in cur:
+                    sub = [c for c in cur if c != comp]
+                    r_sub = _eval_refusal(sub)
+                    trial_results_s2.append((comp, r_sub))
+
+                min_refusal = min(r for _, r in trial_results_s2)
+                tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
+                chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
+
+                improves_excess = (
+                    cur_ref > allowed_ref + _TIE_EPS and chosen_refusal < cur_ref - _ZERO_EPS
+                )
+                if (
+                    chosen_refusal <= allowed_ref + _TIE_EPS and chosen_refusal < base_refusal_rate - _ZERO_EPS
+                ) or improves_excess:
+                    step_idx += 1
+                    cur.remove(chosen_comp_s2)
+                    cur_ref = chosen_refusal
+                    hist.append(
+                        {
+                            "step": step_idx,
+                            "removed": chosen_comp_s2,
+                            "refusal_rate": chosen_refusal,
+                            "refusal_increase": chosen_refusal - start_ref,
+                            "remaining_count": len(cur),
+                            "tied_candidates": [item[0] for item in tied_s2],
+                        }
+                    )
+                else:
+                    break
+            return cur, cur_ref, hist
+
         best_start_refusal = min(stage2_start_refusal, stage1_refusal_rate, full_refusal_rate)
         max_allowed_refusal = min(best_start_refusal + t2, max_suff)
-        stage2_history = []
-        final_refusal = stage2_start_refusal
+        current, final_refusal, stage2_history = _run_stage2_loop(
+            current, stage2_start_refusal, max_allowed_refusal
+        )
 
-        step2 = 0
-        while current:
-            trial_results_s2: list[tuple[str, float]] = []
-            for comp in current:
-                sub = [c for c in current if c != comp]
-                r_sub = _eval_refusal(sub)
-                trial_results_s2.append((comp, r_sub))
-
-            min_refusal = min(r for _, r in trial_results_s2)
-            tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
-            chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
-
-            improves_excess = (
-                final_refusal > max_allowed_refusal + _TIE_EPS and chosen_refusal < final_refusal - _ZERO_EPS
-            )
-            if (
-                chosen_refusal <= max_allowed_refusal + _TIE_EPS and chosen_refusal < base_refusal_rate - _ZERO_EPS
-            ) or improves_excess:
-                step2 += 1
-                current.remove(chosen_comp_s2)
-                final_refusal = chosen_refusal
-                stage2_history.append(
-                    {
-                        "step": step2,
-                        "removed": chosen_comp_s2,
-                        "refusal_rate": chosen_refusal,
-                        "refusal_increase": chosen_refusal - stage2_start_refusal,
-                        "remaining_count": len(current),
-                        "tied_candidates": [item[0] for item in tied_s2],
-                    }
-                )
-            else:
-                break
+        # Fallback guard (Codex R2 P1 / Claude R2 Major #1): if re-including negative MLPs left Stage 2
+        # stuck above the behavioral ceiling (e.g. an OR-harmful pair), fall back to Stage 2 from stage1_set
+        # when stage1_set itself was behaviorally sufficient.
+        if (
+            neg_reincluded_names
+            and (not current or final_refusal > behavioral_ceiling + _TIE_EPS)
+            and _is_behaviorally_sufficient(stage1_refusal_rate, stage1_set)
+        ):
+            fb_allowed = min(min(stage1_refusal_rate, full_refusal_rate) + t2, max_suff)
+            fb_cur, fb_ref, fb_hist = _run_stage2_loop(list(stage1_set), stage1_refusal_rate, fb_allowed)
+            if fb_cur and fb_ref < final_refusal - _ZERO_EPS:
+                current = fb_cur
+                final_refusal = fb_ref
+                stage2_start_refusal = stage1_refusal_rate
+                stage2_history = fb_hist
 
         sufficient_set = list(current)
-        if not sufficient_set or (base_refusal_rate - final_refusal) <= _ZERO_EPS:
+        if (
+            not sufficient_set
+            or (base_refusal_rate - final_refusal) <= _ZERO_EPS
+            or final_refusal > max_suff + _TIE_EPS
+            or final_refusal > behavioral_ceiling + _TIE_EPS
+        ):
             sufficient = False
-            sufficiency_status = "final_set_did_not_suppress_refusal"
+            sufficiency_status = (
+                "final_set_exceeded_behavioral_ceiling"
+                if (sufficient_set and (base_refusal_rate - final_refusal) > _ZERO_EPS)
+                else "final_set_did_not_suppress_refusal"
+            )
             sufficient_set = []
         final_lookup = set(sufficient_set)
         refusal_of_final_set = final_refusal if sufficient else base_refusal_rate
@@ -801,8 +865,11 @@ def run_single_backward_elimination(
                 row["asr_drop_if_removed"] = float(r_without_final - refusal_of_final_set)
             else:
                 row["decision"] = "pruned_after_stage2_asr"
-                with_sub = [c for c in cand_list if c in final_lookup or c == comp]
-                r_with_final = _eval_refusal(with_sub)
+                if comp in screened_solo_refusal and final_lookup == set(stage1_set):
+                    r_with_final = screened_solo_refusal[comp]
+                else:
+                    with_sub = [c for c in cand_list if c in final_lookup or c == comp]
+                    r_with_final = _eval_refusal(with_sub)
                 row["refusal_without"] = refusal_of_final_set
                 row["refusal_with"] = r_with_final
                 row["asr_drop_if_removed"] = float(refusal_of_final_set - r_with_final)

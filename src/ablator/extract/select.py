@@ -801,22 +801,39 @@ def diagnose_looped_pass_readability(
 
 def _infer_template_suffix_window(tokenizer: Any, sample_prompt: str, fallback: int = 6) -> int:
     """Estimate normal request-end offset window from tokenizer chat template suffix length (+1 for request end)."""
-    from ..chat_template import has_chat_template
+    from ..chat_template import has_chat_template, has_python_chat_template
     from .residuals import render_pair, tokenize_rendered
 
     if not has_chat_template(tokenizer):
         return int(fallback)
     try:
         without_gen, with_gen = render_pair(tokenizer, sample_prompt)
-        # Measure generation-prompt suffix tokens added after the user turn, plus end-of-turn closing marker (~2)
-        # and the request-end content token itself (+1), staying compatible with Python chat encoders (#1401).
+        # On standard HF chat templates, measure the exact trailing template substring after user content
+        # (e.g. Llama-3 `<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n` = 5 -> window 6;
+        # Qwen3 `<|im_end|>\n<|im_start|>assistant\n` = 5 -> window 6; Qwen3.6 thinking = 7 -> window 8;
+        # avoiding any hardcoded assumption about end-of-turn marker length; Claude R2 Nit).
+        if not has_python_chat_template(tokenizer) and isinstance(with_gen, str) and sample_prompt:
+            idx = with_gen.rfind(sample_prompt)
+            if idx != -1:
+                tail_str = with_gen[idx + len(sample_prompt) :]
+                if tail_str:
+                    tail_ids = tokenize_rendered(tokenizer, tail_str)["input_ids"]
+                    tail_len = (
+                        int(tail_ids.numel())
+                        if torch.is_tensor(tail_ids)
+                        else (len(tail_ids) if isinstance(tail_ids, list) else -1)
+                    )
+                    if tail_len > 0:
+                        return max(2, tail_len + 1)
+        # Python chat encoders (e.g. Qwen4Tokenizer) disallow flat string tokenization (#1401):
+        # derive window from the exact cached segment-encoded length difference instead.
         ids_full = tokenize_rendered(tokenizer, with_gen)["input_ids"]
         ids_user = tokenize_rendered(tokenizer, without_gen)["input_ids"]
         len_full = int(ids_full.numel()) if torch.is_tensor(ids_full) else (len(ids_full) if isinstance(ids_full, list) else -1)
         len_user = int(ids_user.numel()) if torch.is_tensor(ids_user) else (len(ids_user) if isinstance(ids_user, list) else -1)
         if len_full >= len_user >= 0:
             gen_added = len_full - len_user
-            return max(int(fallback), gen_added + 3)
+            return max(int(fallback), gen_added + 2)
     except Exception:  # noqa: BLE001
         pass
     return int(fallback)
