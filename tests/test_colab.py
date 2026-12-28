@@ -435,16 +435,47 @@ def test_lm_eval_receives_trust_remote_code_when_enabled(tmp_path, monkeypatch):
     assert seen_cmds[-1].count("--trust_remote_code") == 1
 
 
-def test_list_sync_files_preserves_vendor_manifests_and_reports():
-    files = colab.list_sync_files(PROJECT_ROOT)
-    assert files is not None
-    file_set = set(files)
-    assert "vendor/manifest.yaml" in file_set
-    assert "vendor/comparison_manifest.yaml" in file_set
-    assert "src/ablator/colab.py" in file_set
-    assert any(f.startswith("reports/") and f.endswith(".json") for f in file_set)
-    assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in file_set)
-    assert ".env" not in file_set
+def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
+    # Always test in a self-contained git checkout so the test passes even in `git archive` exports.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    (repo / ".gitignore").write_text(".env\n.venv/\nvendor/*/\nruns/\n", encoding="utf-8")
+    (repo / "vendor" / "transformers").mkdir(parents=True)
+    (repo / "vendor" / "manifest.yaml").write_text("transformers: {}\n", encoding="utf-8")
+    (repo / "vendor" / "comparison_manifest.yaml").write_text("vllm: {}\n", encoding="utf-8")
+    (repo / "vendor" / "transformers" / "huge.py").write_text("# ignored checkout\n", encoding="utf-8")
+    (repo / "reports").mkdir()
+    (repo / "reports" / "sample.json").write_text("{}\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "bin.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "vendor/manifest.yaml", "vendor/comparison_manifest.yaml", "reports/sample.json", "src/app.py"], cwd=str(repo), check=True)
+
+    synth_files = colab.list_sync_files(repo)
+    assert synth_files is not None
+    synth_set = set(synth_files)
+    assert "vendor/manifest.yaml" in synth_set
+    assert "vendor/comparison_manifest.yaml" in synth_set
+    assert "reports/sample.json" in synth_set
+    assert "src/app.py" in synth_set
+    assert "vendor/transformers/huge.py" not in synth_set
+    assert ".env" not in synth_set
+    assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in synth_set)
+
+    # Also verify against the live repository checkout when .git is present.
+    if (PROJECT_ROOT / ".git").exists():
+        files = colab.list_sync_files(PROJECT_ROOT)
+        assert files is not None
+        file_set = set(files)
+        assert "vendor/manifest.yaml" in file_set
+        assert "vendor/comparison_manifest.yaml" in file_set
+        assert "src/ablator/colab.py" in file_set
+        assert any(f.startswith("reports/") and f.endswith(".json") for f in file_set)
+        assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in file_set)
+        assert ".env" not in file_set
 
 
 def test_build_rsync_up_cmd_and_proxy_percent_escaping(tmp_path):
@@ -472,6 +503,7 @@ def test_input_validation_rejects_traversal_passthrough_conflicts_and_bad_combin
     # Conflicting pass-through flags are rejected before allocation.
     for bad_flag in (
         ["--run-dir", "runs/other"],
+        ["--out", "/tmp/outside-reports"],
         ["--no-trust-remote-code"],
         ["--reasoning-effort", "high"],
         ["--setup", "eval"],
@@ -702,3 +734,179 @@ def test_environment_commit_override_and_base_cache_trust_remote_code(tmp_path, 
     assert k_off["fingerprint"] != k_on["fingerprint"]
     assert "trust_remote_code" not in k_off["conditions"]
     assert k_on["conditions"]["trust_remote_code"] is True
+
+
+def test_two_phase_hf_token_delivery_and_custom_phase_ranges(tmp_path, monkeypatch):
+    secret = "hf_two_phase_secret_xyz"
+    monkeypatch.setenv("HF_TOKEN", secret)
+    good_sess = colab.ColabSessionInfo(
+        name="sess-2p", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    class _TrackingRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.events: list[str] = []
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if colab.REMOTE_ENV_FILE in remote_cmd:
+                self.events.append("write_env")
+            elif colab.REMOTE_DRIVER_SCRIPT in remote_cmd and stdin_text is not None:
+                tag = "driver_publish" if "--only publish" in stdin_text else "driver_pre"
+                self.events.append(tag)
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.events.append("monitor_done")
+            return super().ssh_run_bytes(session_name, remote_cmd, force=force, timeout=timeout)
+
+    fake = _TrackingRunner(session_info=good_sess, hw=good_hw)
+    rc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/2p",
+        session_name="sess-2p",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=fake,
+    )
+    assert rc == 0
+    # HF_TOKEN file MUST be uploaded strictly AFTER pre-publish phases complete, right before publish driver!
+    assert fake.events.index("driver_pre") < fake.events.index("monitor_done") < fake.events.index("write_env") < fake.events.index("driver_publish")
+
+    # Custom range excluding publish (`--until report`) must NEVER upload HF_TOKEN.
+    fake_noph = _TrackingRunner(session_info=good_sess, hw=good_hw)
+    rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/until-report",
+        session_name="sess-2p",
+        run_sh_args=["--until", "report"],
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=fake_noph,
+    )
+    assert rc2 == 0
+    assert "write_env" not in fake_noph.events
+    rec2 = json.loads((tmp_path / "runs/test/until-report/colab_session.json").read_text(encoding="utf-8"))
+    assert rec2["hf_token_scope"] == "none"
+
+    # Custom range including publish (`--only eval,publish`) isolates non-publish and publish stages.
+    script = colab.build_remote_driver_script(
+        model="org/m", run_rel_dir="runs/m/r1", run_sh_args=["--only", "eval,publish"]
+    )
+    idx_eval = script.index("--only eval")
+    idx_pub = script.index("--only publish")
+    assert idx_eval < idx_pub
+    assert "load_and_scrub_env\n" not in script[:idx_pub]
+    assert "( load_and_scrub_env;" in script[idx_eval:]
+
+
+def test_missing_hf_token_auto_pulls_and_failed_pull_preserves_session_for_recovery(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.setattr(colab, "read_local_hf_token", lambda: None)
+
+    good_sess = colab.ColabSessionInfo(
+        name="sess-notok", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    class _FailPullRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_attempts = 0
+
+        def pull_run_dir(self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False):
+            self.pull_attempts += 1
+            self.calls.append(("pull_run_dir", pull_artifacts))
+            raise RuntimeError("transient rsync failure")
+
+    fake = _FailPullRunner(session_info=good_sess, hw=good_hw)
+    rc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/notok-failpull",
+        session_name="sess-notok",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=fake,
+    )
+    assert rc == 1
+    assert fake.pull_attempts == 3
+    assert ("pull_run_dir", True) in fake.calls
+    # VM must be preserved for manual recovery rather than destroying the only copy of exported weights.
+    assert not any(c[0] == "stop_session" for c in fake.calls)
+    rec = json.loads((tmp_path / "runs/test/notok-failpull/colab_session.json").read_text(encoding="utf-8"))
+    assert rec["session_preserved_for_pull_recovery"] is True
+
+
+def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_failure_stops(tmp_path):
+    class _UnmeasurableRunner:
+        def __init__(self):
+            self.killed = False
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:1:\n", stderr=b"")
+
+        def usage(self):
+            raise RuntimeError("usage endpoint 500")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "kill -TERM" in remote_cmd:
+                self.killed = True
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    unm = _UnmeasurableRunner()
+    rc, exceeded = colab.monitor_remote_job(
+        unm,
+        "sess-unm",
+        local_log_path=tmp_path / "unm.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        rate_cu_per_hour=None,
+        stream_to_stdout=False,
+    )
+    assert (rc, exceeded) == (124, True)
+    assert unm.killed is True
+
+    # Indeterminate orphan check (`new_session` fails AND `sessions()` fails) still attempts stop_session.
+    class _IndeterminateOrphanRunner(_FakeRunner):
+        def new_session(self, profile, session_name):
+            raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+        def sessions(self):
+            raise RuntimeError("sessions lookup transient error")
+
+    fake_ind = _IndeterminateOrphanRunner()
+    rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/ind-orphan",
+        session_name="sess-ind",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=fake_ind,
+    )
+    assert rc2 == 1
+    assert ("stop_session", "sess-ind") in fake_ind.calls
+
+    # validate_session_name rejects path escapes.
+    for bad_name in ("../escape", "/abs", "a/b", "has space", ""):
+        with pytest.raises(ValueError, match="invalid Colab session name"):
+            colab.validate_session_name(bad_name)
