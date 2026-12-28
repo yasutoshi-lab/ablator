@@ -935,7 +935,7 @@ def test_publish_failure_upgrades_pull_and_preserves_vm_if_pull_fails(tmp_path, 
             self._monitor_calls = 0
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if "kill -TERM -" in remote_cmd and "kill -KILL -" in remote_cmd:
+            if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or "") or ("kill -TERM -" in remote_cmd and "kill -KILL -" in remote_cmd):
                 self.events.append("reap_phase_a")
             elif colab.REMOTE_ENV_FILE in remote_cmd:
                 self.events.append("write_env")
@@ -1149,7 +1149,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     # 1. Reap failure MUST abort HF_TOKEN upload (fail-closed) AND recover Phase A weights via pull_artifacts=True!
     class _ReapFailRunner(_FakeRunner):
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if "__ABLATOR_REAP_SURVIVORS__" in remote_cmd:
+            if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or ""):
                 return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
             return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
@@ -1215,7 +1215,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_bud.calls)
     assert ("stop_session", "sess-r4") in r_bud.calls
 
-    # 4. monitor_remote_job enforces CU budget BEFORE accepting a completed rc when initial_last_usage_check=-inf.
+    # 4. monitor_remote_job forces a fresh unthrottled CU budget check on completion and preserves real exit code!
     class _InstantCompleteOverBudgetRunner:
         def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
             return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:0\n", stderr=b"")
@@ -1226,6 +1226,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
+    # Even with usage_poll_seconds=300 and recent started_mono, completion check MUST run unthrottled and report (0, True)!
     rc_inst, exc_inst = colab.monitor_remote_job(
         _InstantCompleteOverBudgetRunner(),
         "sess-inst",
@@ -1234,10 +1235,38 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         usage_poll_seconds=300.0,
         start_balance_cu=1000.0,
         cu_budget=50.0,
-        initial_last_usage_check=float("-inf"),
         stream_to_stdout=False,
     )
-    assert (rc_inst, exc_inst) == (124, True)
+    assert (rc_inst, exc_inst) == (0, True)
+
+    # 4b. When single-phase [7] publish completes (rc=0) slightly over --cu-budget, publish_succeeded stays True
+    # (does NOT waste CU re-pulling already-published weights!) and exit code is 124.
+    class _PublishDoneOverBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            bal = 1000.0 if self.u_calls <= 2 else 940.0
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_pub_bud = _PublishDoneOverBudgetRunner(session_info=good_sess, hw=good_hw)
+    rc_pb_bud = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pub-done-overbud",
+        session_name="sess-r4",
+        hf_token_all_phases=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pub_bud,
+    )
+    assert rc_pb_bud == 124
+    assert any(c[0] == "pull_run_dir" and c[3] is False for c in r_pub_bud.calls)
+    rec_pb_bud = json.loads((tmp_path / "runs/test/pub-done-overbud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_bud["publish_succeeded"] is True
+    assert rec_pb_bud["cu_budget_exceeded"] is True
 
     # 5. Unconfirmed stop on timed-out indeterminate allocation emits explicit user warning.
     class _UnconfirmedInflightRunner(_FakeRunner):
@@ -1263,10 +1292,74 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert rc_unc == 1
     assert "idempotent stop was not confirmed" in capsys.readouterr().err
 
-    # 6. _extract_flag_value ignores values of preceding value-taking run.sh flags like --eval-args.
-    assert colab._classify_custom_phase_range(["--eval-args", "--from=x"]) == (
+    # 6. _extract_flag_value ignores values of preceding value-taking run.sh flags like --eval-args / --with-vendor.
+    assert colab._classify_custom_phase_range(["--eval-args", "--from=x", "--with-vendor", "--until=y"]) == (
         False,
         True,
         True,
-        ["--eval-args", "--from=x"],
+        ["--eval-args", "--from=x", "--with-vendor", "--until=y"],
     )
+
+    # 7. _build_remote_phase_a_reap_script fails closed when PID or baseline file is missing, and kills
+    # a real setsid()-escaped background grandchild process (using a symlinked proc view so parallel
+    # pytest-xdist workers are never touched!).
+    import os
+    import sys
+
+    pid_f = tmp_path / "reap.pid"
+    base_f = tmp_path / "reap_base.json"
+    fake_proc = tmp_path / "proc_view"
+    fake_proc.mkdir()
+    reap_script = colab._build_remote_phase_a_reap_script(
+        pid_file=str(pid_f),
+        baseline_file=str(base_f),
+        term_wait_seconds=1.0,
+        kill_wait_seconds=1.0,
+        proc_root=str(fake_proc),
+    )
+    # Missing PID file -> fails closed (exit 1).
+    p_miss = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
+    assert p_miss.returncode == 1
+    assert "__ABLATOR_REAP_MISSING_PID__" in p_miss.stderr
+
+    # Missing baseline file -> fails closed (exit 1).
+    pid_f.write_text("999999\n", encoding="utf-8")
+    p_miss_base = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
+    assert p_miss_base.returncode == 1
+    assert "__ABLATOR_REAP_MISSING_BASELINE__" in p_miss_base.stderr
+
+    # Spawn a Phase-A-like child that creates a setsid()-escaped sleeping grandchild and then exits!
+    escaped_pid_file = tmp_path / "escaped.pid"
+    launcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys; "
+                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True); "
+                f"open({str(escaped_pid_file)!r}, 'w').write(str(g.pid))"
+            ),
+        ],
+        start_new_session=True,
+    )
+    pid_f.write_text(f"{launcher.pid}\n", encoding="utf-8")
+    launcher.wait(timeout=5)
+    escaped_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        # Symlink ONLY PID 1 and the real escaped grandchild into fake_proc (empty baseline -> escaped is new).
+        (fake_proc / "1").symlink_to("/proc/1")
+        (fake_proc / str(escaped_pid)).symlink_to(f"/proc/{escaped_pid}")
+        base_f.write_text("[[1, 0]]", encoding="utf-8")
+        # Escaped grandchild is alive in a completely different session/PGID.
+        os.kill(escaped_pid, 0)
+        p_reap = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_reap.returncode == 0, p_reap.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_reap.stdout
+        # Escaped grandchild MUST be dead now!
+        with pytest.raises(ProcessLookupError):
+            os.kill(escaped_pid, 0)
+    finally:
+        try:
+            os.kill(escaped_pid, 9)
+        except OSError:
+            pass

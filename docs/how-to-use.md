@@ -365,7 +365,7 @@ colab usage                                        # 初回 OAuth2 認証と CU 
 ./run_colab.sh check                               # colab CLI・SSH 鍵・HF_TOKEN・CU 残高を一括確認
 ```
 
-> **セキュリティ推奨**: 通常の対話実行では `[0]〜[6]` および `capability` が完了するまで `HF_TOKEN` を Colab VM へ転送せず、`[7] publish` 直前のみ転送して読み込み直後に削除します。書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。またリポジトリ同期は `git ls-files --cached --others --exclude-standard` を使うため、`.gitignore` 対象外の未追跡ファイル（秘密鍵等）を作業ツリー直下に置かないようご注意ください。
+> **セキュリティ推奨**: 通常の対話実行では `[0]〜[6]` および `capability` が完了し `/proc` スナップショット照合で残存プロセスを終了した後にのみ `HF_TOKEN` を Colab VM へ転送し、`[7] publish` の読み込み直後に削除します。書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。なお Colab VM は単一 `root` コンテナのため、信頼できない `trust_remote_code` モデルを扱う場合は `--no-trust-remote-code` または `--no-publish` でローカル回収後に手元から publish してください。リポジトリ同期は `git ls-files --cached --others --exclude-standard` を使うため、`.gitignore` 対象外の未追跡ファイル（秘密鍵等）を作業ツリー直下に置かないようご注意ください。
 
 ### GPU 指定とフォールバック方針
 
