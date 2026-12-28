@@ -605,12 +605,43 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
     with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
         project_mhc_protected_direction(r, diag_missing_next, layer=None, target="writer")
 
-    # Nested raw nn.Parameter gate/write weights inside an eligible HC sub-container are discovered (Codex P1a).
+    # Nested raw nn.Parameter gate/write weights inside an eligible HC sub-container are discovered (Codex P1a)
+    # and skipped non-matrix parameters are not duplicated by the parameter scan (Claude Major).
     sub_hc = nn.Module()
     sub_hc.phi_pre = nn.Parameter(torch.randn(2, 4 * 64))
     model.model.layers[0].attn_hyper_connection = sub_hc
-    found_with_param = block_gate_write_matrices(model.model.layers[0], hidden_size=64)
+    found_with_param, skipped_with_param = block_gate_write_matrices(
+        model.model.layers[0], hidden_size=64, return_skipped=True
+    )
     assert "attn_hyper_connection.phi_pre" in found_with_param
+    assert sum(1 for s in skipped_with_param if s["name"] == "inject_weight") == 1
+
+    # downstream_scope='all' flags layer 0 when later block 2 is missing gate/write matrices even if block 1 has them (Codex P1b).
+    all_scope_missing = build_mhc_ballast_constraints(diag_missing_next, target="writer", downstream_scope="all")
+    assert 0 in all_scope_missing["missing_next_block_gate_write_layers"]
+
+    # target='block_input' requires the final block's own entry gate/write matrices (no final-layer exemption, Codex P2).
+    final_no_gw = diagnose_stream_constants(
+        {0: torch.randn(4, 4, 8), 1: torch.randn(4, 4, 8)},
+        gate_write_matrices_by_layer={0: [torch.randn(2, 32)], 1: []},
+        num_layers=2,
+    )
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        project_mhc_protected_direction(torch.randn(8), final_no_gw, layer=1, target="block_input")
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        project_mhc_protected_direction(torch.randn(8), final_no_gw, layer=None, target="block_input")
+
+    # Partial output_streams_by_layer MUST NOT silently substitute input constants for layers missing output (Codex P1a).
+    partial_out_diag = diagnose_stream_constants(
+        {0: torch.randn(4, 4, 8), 1: torch.randn(4, 4, 8)},
+        output_streams_by_layer={0: torch.randn(4, 4, 8)},
+        gate_write_matrices_by_layer={0: [torch.randn(2, 32)], 1: [torch.randn(2, 32)]},
+        num_layers=2,
+    )
+    assert 0 in partial_out_diag["output_constants_by_layer"]
+    assert 1 not in partial_out_diag["output_constants_by_layer"]
+    with pytest.raises(ValueError, match="missing stream constants for requested layer 1"):
+        project_mhc_protected_direction(torch.randn(8), partial_out_diag, layer=1, target="writer")
 
     # diagnose_stream_constants rejects num_layers smaller than observed layer indices.
     with pytest.raises(ValueError, match=">= num_layers"):

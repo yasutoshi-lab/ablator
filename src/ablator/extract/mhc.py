@@ -2947,7 +2947,6 @@ def _apply_ballast_protection_to_block_rows(
     unprotected_active: list[int] = []
     missing_gw_active: list[int] = []
     require_gw = bool(ballast_protection.get("require_gate_write", False))
-    final_layers = {int(l) for l in (ballast_protection.get("final_layers") or ())}
     for entry in blocks:
         idx = int(entry["index"])
         alpha = eff_alphas.get(idx)
@@ -2959,7 +2958,9 @@ def _apply_ballast_protection_to_block_rows(
         if l_const is None and not l_gw and l_basis is None:
             unprotected_active.append(idx)
             continue
-        if require_gw and not l_gw and l_basis is None and idx not in final_layers:
+        # Block-input edits use each block's OWN entry gate/write matrices (including the final block), so
+        # there is no final-layer exemption when require_gate_write=True (PR #1425 Codex P2).
+        if require_gw and not l_gw and l_basis is None:
             missing_gw_active.append(idx)
         proj, rep = project_direction_to_protected_nullspace(
             projected_rows[idx],
@@ -3021,13 +3022,18 @@ def block_gate_write_matrices(
         if part is None:
             return
         if isinstance(part, nn.Linear):
-            w = part.weight.detach()
+            src = part.weight
         elif isinstance(part, torch.Tensor):
-            w = part.detach()
+            src = part
         else:
             return
-        if id(w) in seen_ids:
+        # Deduplicate by the persistent module Parameter/Tensor identity (NOT a transient detach() view whose
+        # memory address CPython could reuse after deallocation, PR #1425 Claude Major).
+        src_id = id(src)
+        if src_id in seen_ids:
             return
+        seen_ids.add(src_id)
+        w = src.detach()
         if w.dim() != 2:
             skipped.append({"name": key, "shape": list(w.shape), "reason": f"expected 2D matrix, got {w.dim()}D"})
             return
@@ -3040,7 +3046,6 @@ def block_gate_write_matrices(
                     "reason": f"last dim {last} is not a multiple of hidden_size {int(hidden_size)}",
                 })
                 return
-        seen_ids.add(id(w))
         found[key] = w
 
     for name in GATE_DOWN_WEIGHT_NAMES + WRITE_WEIGHT_NAMES:
@@ -3106,6 +3111,7 @@ def _finalize_stream_diagnostics_from_moments(
     protect_early_layers: int,
     stream_capture_position: dict[int, str],
     num_layers: int | None = None,
+    allow_input_as_output_fallback: bool = True,
 ) -> dict[str, Any]:
     """Assemble full diagnostic dicts + JSON-serializable manifest_summary from streaming float64 moments (#1405)."""
     input_constants_by_layer: dict[int, torch.Tensor] = {}
@@ -3150,7 +3156,7 @@ def _finalize_stream_diagnostics_from_moments(
         else:
             raise ValueError(f"layer {layer} observed zero tokens (issue #1405)")
 
-        if means_out is None:
+        if means_out is None and allow_input_as_output_fallback:
             output_constants_by_layer[layer] = input_constants_by_layer[layer]
 
         if layer in sublayer_out_sum and n_tokens > 0:
@@ -3258,7 +3264,7 @@ def _finalize_stream_diagnostics_from_moments(
         is_final_layer = bool(num_layers is not None and int(num_layers) > 0 and layer == int(num_layers) - 1)
 
         _, sub_meta = build_protected_subspace_basis(
-            constants=output_constants_by_layer[layer],
+            constants=output_constants_by_layer.get(layer),
             gate_write_matrices=downstream_mats,
             hidden_size=hidden,
         )
@@ -3269,6 +3275,7 @@ def _finalize_stream_diagnostics_from_moments(
             "hidden_size": hidden,
             "tokens_measured": n_tokens,
             "stream_capture_position": stream_capture_position.get(layer, "input"),
+            "has_observed_output_constants": (means_out is not None),
             "ballast_streams": layer_ballast,
             "min_read_gate_stream": min_read_stream,
             "ballast_differs_from_min_read_gate": (
@@ -3312,6 +3319,7 @@ def _finalize_stream_diagnostics_from_moments(
         ),
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
+        "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constant_ratio_threshold": float(constant_ratio_threshold),
         "negligible_write_threshold": float(negligible_write_threshold),
         "protect_early_layers": int(protect_early_layers),
@@ -3327,6 +3335,7 @@ def _finalize_stream_diagnostics_from_moments(
         "manifest_summary": manifest_summary,
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
+        "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constants_by_layer": input_constants_by_layer,
         "input_constants_by_layer": input_constants_by_layer,
         "output_constants_by_layer": output_constants_by_layer,
@@ -3473,6 +3482,7 @@ def diagnose_stream_constants(
         protect_early_layers=protect_early_layers,
         stream_capture_position=capture_pos,
         num_layers=num_layers,
+        allow_input_as_output_fallback=(output_streams_by_layer is None),
     )
 
 
@@ -3512,13 +3522,28 @@ def build_mhc_ballast_constraints(
     )
     use_gw = (target == "writer") if protect_gate_write is None else bool(protect_gate_write)
 
+    summary_by_layer = summary.get("by_layer") or {}
+    final_layers = sorted(
+        int(k) for k, entry in summary_by_layer.items()
+        if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
+    )
+    final_set = set(final_layers)
+    observed_only_out = bool(summary.get("output_constants_observed_only", False))
+
     if target == "writer":
-        consts_src = diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
+        if observed_only_out:
+            consts_src = diagnostics.get("output_constants_by_layer") or {}
+        else:
+            consts_src = diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
         if use_gw:
             if downstream_scope == "all":
                 raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
                 intra_gw = diagnostics.get("intra_block_mlp_gate_write_by_layer") or {}
-                all_layers = sorted(set(int(k) for k in consts_src) | set(int(k) for k in raw_gw))
+                all_layers = sorted(
+                    set(int(k) for k in consts_src)
+                    | set(int(k) for k in raw_gw)
+                    | set(int(k) for k in summary_by_layer)
+                )
                 gw_map = {
                     l: (
                         list(_normalize_gw_seq(_lookup_layer_key(intra_gw, l)))
@@ -3534,17 +3559,33 @@ def build_mhc_ballast_constraints(
         consts_src = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
         gw_map = dict(diagnostics.get("gate_write_matrices_by_layer") or {}) if use_gw else {}
 
-    summary_by_layer = summary.get("by_layer") or {}
-    final_layers = sorted(
-        int(k) for k, entry in summary_by_layer.items()
-        if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
-    )
-    missing_next_gw_layers = sorted(
-        int(k) for k, entry in summary_by_layer.items()
-        if isinstance(entry, Mapping)
-        and entry.get("is_final_layer") is not True
-        and entry.get("has_next_block_gate_write") is False
-    ) if (target == "writer" and use_gw) else []
+    missing_next_gw_set: set[int] = set()
+    if target == "writer" and use_gw:
+        for k, entry in summary_by_layer.items():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("is_final_layer") is not True
+                and entry.get("has_next_block_gate_write") is False
+            ):
+                missing_next_gw_set.add(int(k))
+        if downstream_scope == "all":
+            raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+            num_layers_val = summary.get("num_layers")
+            all_layers = sorted(
+                set(int(k) for k in consts_src)
+                | set(int(k) for k in raw_gw)
+                | set(int(k) for k in summary_by_layer)
+            )
+            for l in all_layers:
+                if l in final_set:
+                    continue
+                if isinstance(num_layers_val, int) and not isinstance(num_layers_val, bool) and num_layers_val > 0:
+                    later = list(range(l + 1, num_layers_val))
+                else:
+                    later = [k for k in all_layers if k > l]
+                if not later or any(not _normalize_gw_seq(_lookup_layer_key(raw_gw, k)) for k in later):
+                    missing_next_gw_set.add(l)
+    missing_next_gw_layers = sorted(missing_next_gw_set)
     return {
         "target": target,
         "downstream_scope": downstream_scope if target == "writer" else None,
@@ -3583,13 +3624,19 @@ def project_mhc_protected_direction(
     """
     if target not in ("writer", "block_input"):
         raise ValueError(f"target must be 'writer' or 'block_input', got {target!r} (issue #1405)")
+    summary = diagnostics.get("manifest_summary") or {}
+    summary_by_layer = summary.get("by_layer") or {}
+    observed_only_out = bool(summary.get("output_constants_observed_only", False))
     if target == "writer":
-        consts_by_layer = diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
+        consts_by_layer = (
+            (diagnostics.get("output_constants_by_layer") or {})
+            if observed_only_out
+            else (diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {})
+        )
         gw_by_layer = diagnostics.get("downstream_gate_write_by_layer") or diagnostics.get("gate_write_matrices_by_layer") or {}
     else:
         consts_by_layer = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
         gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
-    summary_by_layer = (diagnostics.get("manifest_summary") or {}).get("by_layer") or {}
     if layer is not None:
         lyr_int = int(layer)
         consts = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
@@ -3598,7 +3645,13 @@ def project_mhc_protected_direction(
             raise ValueError(f"diagnostics missing stream constants for requested layer {lyr_int} (issue #1405)")
         if protect_gate_write:
             layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
-            is_final = isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True
+            # Only writer targets have no downstream block on the final layer; block_input always protects the
+            # block's own entry gates (including on the final block, PR #1425 Codex P2).
+            is_final = (
+                target == "writer"
+                and isinstance(layer_summary, Mapping)
+                and layer_summary.get("is_final_layer") is True
+            )
             missing_next = (
                 target == "writer"
                 and isinstance(layer_summary, Mapping)
@@ -3628,7 +3681,11 @@ def project_mhc_protected_direction(
                 )
             if protect_gate_write:
                 layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
-                is_final = isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True
+                is_final = (
+                    target == "writer"
+                    and isinstance(layer_summary, Mapping)
+                    and layer_summary.get("is_final_layer") is True
+                )
                 missing_next = (
                     target == "writer"
                     and isinstance(layer_summary, Mapping)
@@ -3646,12 +3703,6 @@ def project_mhc_protected_direction(
         gw = gw_list
         if protect_constants and not consts:
             raise ValueError("diagnostics contain no stream constants for pooled protection (issue #1405)")
-        if protect_gate_write and not gw and not all(
-            isinstance(_lookup_layer_key(summary_by_layer, l), Mapping)
-            and _lookup_layer_key(summary_by_layer, l).get("is_final_layer") is True
-            for l in pooled_layers
-        ):
-            raise ValueError("diagnostics contain no gate/write matrices for pooled protection (issue #1405)")
     return project_direction_to_protected_nullspace(
         direction,
         constants=consts,
@@ -3976,6 +4027,15 @@ def collect_mhc_ballast_diagnostics(
             intra_mlp_gw_by_layer[i] = intra_mats
         skipped_gw_by_layer[i] = skipped_gw
 
+    def _is_stream_shape(tensor: Any) -> bool:
+        if not isinstance(tensor, torch.Tensor):
+            return False
+        if tensor.dim() == 4:
+            return True
+        return bool(
+            tensor.dim() == 3 and cfg_streams and hidden and int(tensor.shape[-1]) == int(cfg_streams) * int(hidden)
+        )
+
     def _to_streams_4d(tensor: Any) -> torch.Tensor | None:
         if not isinstance(tensor, torch.Tensor):
             return None
@@ -4036,7 +4096,7 @@ def collect_mhc_ballast_diagnostics(
                     for k_name, cand in kwargs.items():
                         if k_name in _skip_kw or "mask" in str(k_name).lower():
                             continue
-                        if isinstance(cand, torch.Tensor) and cand.is_floating_point() and _to_streams_4d(cand) is not None:
+                        if isinstance(cand, torch.Tensor) and cand.is_floating_point() and _is_stream_shape(cand):
                             in_primary = cand
                             break
             out_primary = output[0] if isinstance(output, tuple) else output
@@ -4151,6 +4211,7 @@ def collect_mhc_ballast_diagnostics(
         protect_early_layers=protect_early_layers,
         stream_capture_position=capture_pos,
         num_layers=len(layers),
+        allow_input_as_output_fallback=False,
     )
     diag["constraints"] = build_mhc_ballast_constraints(diag, target="writer")
     return diag

@@ -138,11 +138,15 @@ def check_cvec_ballast_safety(
 
     if ballast_diagnostics is not None:
         # Prefer post-block output constants and downstream gate/write rows matching block output cvec hooks.
-        consts_by_layer = (
-            ballast_diagnostics.get("output_constants_by_layer")
-            or ballast_diagnostics.get("constants_by_layer")
-            or {}
-        )
+        summary = ballast_diagnostics.get("manifest_summary") or {}
+        if summary.get("output_constants_observed_only") is True:
+            consts_by_layer = ballast_diagnostics.get("output_constants_by_layer") or {}
+        else:
+            consts_by_layer = (
+                ballast_diagnostics.get("output_constants_by_layer")
+                or ballast_diagnostics.get("constants_by_layer")
+                or {}
+            )
         gw_by_layer = (
             ballast_diagnostics.get("downstream_gate_write_by_layer")
             or ballast_diagnostics.get("gate_write_matrices_by_layer")
@@ -150,7 +154,7 @@ def check_cvec_ballast_safety(
         )
         early_layers = set(int(l) for l in (ballast_diagnostics.get("early_protected_layers") or ()))
         neg_layers = set(int(l) for l in (ballast_diagnostics.get("negligible_write_layers") or ()))
-        summary_by_layer = ((ballast_diagnostics.get("manifest_summary") or {}).get("by_layer") or {})
+        summary_by_layer = summary.get("by_layer") or {}
 
         all_covered = True
         for layer in sorted(directions):
