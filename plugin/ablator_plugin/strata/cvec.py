@@ -199,14 +199,20 @@ def check_cvec_ballast_safety(
                                 max_gw_cos = dot
 
             # Exempt missing downstream gate/write ONLY when diagnostics explicitly established this layer as
-            # the model's final decoder block (`is_final_layer is True`), never for sparse/truncated subsets
-            # (PR #1425 Codex P1b + Claude Major).
+            # the model's final decoder block (`is_final_layer is True`), never for sparse/truncated subsets;
+            # and for 2-HC blocks with intra-block matrices, ALSO require next-block coverage (`has_next_block_gate_write`)
+            # on non-final layers (PR #1425 Codex P1 + Claude Major).
             layer_summary = summary_by_layer.get(str(hf_layer)) or summary_by_layer.get(hf_layer)
             no_downstream_expected = (
                 isinstance(layer_summary, Mapping)
                 and layer_summary.get("is_final_layer") is True
             )
-            gw_covered = has_gw or no_downstream_expected
+            missing_next_block_gw = (
+                isinstance(layer_summary, Mapping)
+                and not no_downstream_expected
+                and layer_summary.get("has_next_block_gate_write") is False
+            )
+            gw_covered = no_downstream_expected or (has_gw and not missing_next_block_gw)
             covered = has_consts and gw_covered
             layer_warn = []
             if not has_consts:

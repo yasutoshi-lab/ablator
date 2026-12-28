@@ -3254,6 +3254,8 @@ def _finalize_stream_diagnostics_from_moments(
             "early_protected": layer in early_protected_layers,
             "negligible_write_layer": all_negligible,
             "is_final_layer": is_final_layer,
+            "has_intra_block_mlp_gate_write": bool(intra_mats),
+            "has_next_block_gate_write": bool(next_mats),
             "downstream_gate_write_layer": next_layer,
             "protected_subspace_dim": sub_meta["protected_dim"],
             "protected_subspace_fraction": round(sub_meta["protected_fraction"], 6),
@@ -3354,6 +3356,10 @@ def diagnose_stream_constants(
         raise ValueError(f"protect_early_layers must be an int >= 0, got {protect_early_layers!r}")
 
     layers_sorted = sorted(int(k) for k in streams_by_layer)
+    if num_layers is not None and layers_sorted and max(layers_sorted) >= int(num_layers):
+        raise ValueError(
+            f"streams_by_layer contains layer index {max(layers_sorted)} >= num_layers={int(num_layers)} (issue #1405)"
+        )
     in_count: dict[int, int] = {}
     in_sum: dict[int, torch.Tensor] = {}
     in_sq: dict[int, torch.Tensor] = {}
@@ -3510,6 +3516,12 @@ def build_mhc_ballast_constraints(
         int(k) for k, entry in summary_by_layer.items()
         if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
     )
+    missing_next_gw_layers = sorted(
+        int(k) for k, entry in summary_by_layer.items()
+        if isinstance(entry, Mapping)
+        and entry.get("is_final_layer") is not True
+        and entry.get("has_next_block_gate_write") is False
+    ) if (target == "writer" and use_gw) else []
     return {
         "target": target,
         "downstream_scope": downstream_scope if target == "writer" else None,
@@ -3517,6 +3529,7 @@ def build_mhc_ballast_constraints(
         "gate_write_by_layer": gw_map,
         "require_gate_write": bool(use_gw),
         "final_layers": final_layers,
+        "missing_next_block_gate_write_layers": missing_next_gw_layers,
         "protect_early_layers": early,
         "negligible_write_layers": (
             list(diagnostics.get("negligible_write_layers") or ()) if exclude_negligible_write else []
@@ -3553,16 +3566,37 @@ def project_mhc_protected_direction(
     else:
         consts_by_layer = diagnostics.get("input_constants_by_layer") or diagnostics.get("constants_by_layer") or {}
         gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
+    summary_by_layer = (diagnostics.get("manifest_summary") or {}).get("by_layer") or {}
     if layer is not None:
-        consts = _lookup_layer_key(consts_by_layer, int(layer)) if protect_constants else None
-        gw = _lookup_layer_key(gw_by_layer, int(layer)) if protect_gate_write else None
+        lyr_int = int(layer)
+        consts = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
+        gw = _normalize_gw_seq(_lookup_layer_key(gw_by_layer, lyr_int)) if protect_gate_write else []
+        if protect_constants and consts is None:
+            raise ValueError(f"diagnostics missing stream constants for requested layer {lyr_int} (issue #1405)")
+        if protect_gate_write:
+            layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
+            is_final = isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True
+            missing_next = (
+                target == "writer"
+                and isinstance(layer_summary, Mapping)
+                and layer_summary.get("has_next_block_gate_write") is False
+            )
+            if not is_final and (not gw or missing_next):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
+                    "(issue #1405)"
+                )
     else:
         consts = [consts_by_layer[k] for k in sorted(consts_by_layer)] if protect_constants else None
-        gw = [m for k in sorted(gw_by_layer) for m in (gw_by_layer.get(k) or ())] if protect_gate_write else None
+        gw = [m for k in sorted(gw_by_layer) for m in _normalize_gw_seq(gw_by_layer.get(k))] if protect_gate_write else []
+        if protect_constants and not consts:
+            raise ValueError("diagnostics contain no stream constants for pooled protection (issue #1405)")
+        if protect_gate_write and not gw:
+            raise ValueError("diagnostics contain no gate/write matrices for pooled protection (issue #1405)")
     return project_direction_to_protected_nullspace(
         direction,
         constants=consts,
-        gate_write_matrices=gw,
+        gate_write_matrices=(gw if protect_gate_write else None),
         min_retention=min_retention,
         normalize=normalize,
     )
@@ -3686,8 +3720,11 @@ def mhc_centered_stream_hook(
         `r_perp in ker([W_d^{l+1}; W_w^{l+1}])`:
         - `center_source='calibration'` (default, safe for `T=1` decode): uses `c_i = m_out(l, i)` from calibration
           diagnostics, preserving calibration-distribution stream means `E_cal[R'_i] = m_out(l, i)`.
-        - `center_source='live'`: computes `c_i = mean_{b,t}(R_{b,t,i})` over the live batch positions (requires
-          `B * T > 1`), preserving exact live batch stream means for arbitrary out-of-distribution inputs.
+        - `center_source='live'`: computes `c_i = mean_{b,t}(R_{b,t,i})` over all positions in the live tensor
+          (requires `B * T > 1`), preserving exact live batch stream means for offline/batch analysis on shifted
+          inputs. Note: `'live'` averages across batch items, sequence positions, and any unmasked padding tokens
+          (breaking causal independence), so use `mode='nullspace'` or `center_source='calibration'` for causal
+          generation / padded batches / single-token decode.
     """
     if mode not in ("nullspace", "centered"):
         raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
@@ -3713,6 +3750,7 @@ def mhc_centered_stream_hook(
         i for i in range(len(layers)) if i < constraints["protect_early_layers"]
     }
     final_layers = set(constraints.get("final_layers") or ())
+    missing_next_gw = set(constraints.get("missing_next_block_gate_write_layers") or ())
     out_consts = constraints["constants_by_layer"]
     ds_gw = constraints["gate_write_by_layer"]
 
@@ -3727,9 +3765,10 @@ def mhc_centered_stream_hook(
         gw_l = _normalize_gw_seq(_lookup_layer_key(ds_gw, lyr))
         if m_l is None:
             raise ValueError(f"diagnostics missing output constants for active layer {lyr} (issue #1405)")
-        if protect_gate_write and not gw_l and lyr not in final_layers:
+        if protect_gate_write and lyr not in final_layers and (not gw_l or lyr in missing_next_gw):
             raise ValueError(
-                f"diagnostics missing downstream gate/write matrices for non-final active layer {lyr} (issue #1405)"
+                f"diagnostics missing complete downstream gate/write matrices for non-final active layer {lyr} "
+                "(issue #1405)"
             )
         base_d = direction[lyr] if (direction.dim() == 2 and direction.shape[0] == len(layers)) else direction
         rp, rep = project_direction_to_protected_nullspace(
@@ -3922,8 +3961,19 @@ def collect_mhc_ballast_diagnostics(
 
     handles = []
     for idx, block in enumerate(layers):
-        def _post_hook(mod, inputs, output, layer_idx=idx):
+        def _post_hook(mod, inputs, kwargs, output, layer_idx=idx):
             in_primary = inputs[0] if inputs else None
+            if in_primary is None and isinstance(kwargs, Mapping):
+                for key in ("hidden_states", "x", "inputs", "stream_states", "streams"):
+                    cand = kwargs.get(key)
+                    if isinstance(cand, torch.Tensor):
+                        in_primary = cand
+                        break
+                if in_primary is None:
+                    for cand in kwargs.values():
+                        if isinstance(cand, torch.Tensor):
+                            in_primary = cand
+                            break
             out_primary = output[0] if isinstance(output, tuple) else output
             s_in = _to_streams_4d(in_primary)
             s_out = _to_streams_4d(out_primary)
@@ -3974,7 +4024,7 @@ def collect_mhc_ballast_diagnostics(
                 r_sum = rg_f.abs().sum(dim=0)
                 read_abs[layer_idx] = r_sum if layer_idx not in read_abs else (read_abs[layer_idx] + r_sum)
 
-        handles.append(block.register_forward_hook(_post_hook))
+        handles.append(block.register_forward_hook(_post_hook, with_kwargs=True))
 
     # Inspect model.forward signature once upfront instead of catching TypeError (which could double-accumulate hooks).
     pass_use_cache = False

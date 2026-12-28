@@ -462,7 +462,7 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
         )
 
     # Active layer with constants-only (missing downstream gate/write) on non-final layer raises ValueError (Codex P1).
-    with pytest.raises(ValueError, match="missing downstream gate/write matrices"):
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
         apply_edit(
             model,
             r,
@@ -472,7 +472,41 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
             mlp_modules=modules["mlp"],
             mhc_ballast_constraints={"constants_by_layer": {1: torch.randn(4, 64)}},
         )
-    # Explicit terminal layer OR require_gate_write=False permits constants-only protection.
+    # Explicit terminal layer, require_gate_write=False, OR allow_unprotected_layers=True permits constants-only,
+    # AND allow_unprotected_layers=True MUST STILL project orthogonal to available constants (Claude Major).
+    m1_const = torch.randn(4, 64)
+    w1_before = model.model.layers[1].self_attn.o_proj.weight.detach().clone()
+    undo_opt = WeightUndo(model=model)
+    stats_allow = apply_edit(
+        model,
+        r,
+        attn_alphas={1: 1.0},
+        mlp_alphas={},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        mhc_ballast_constraints={"constants_by_layer": {1: m1_const}, "allow_unprotected_layers": True},
+        undo=undo_opt,
+    )
+    delta_w1_allow = (model.model.layers[1].self_attn.o_proj.weight.detach() - w1_before).double()
+    assert float((m1_const.double() @ delta_w1_allow).abs().max().item()) < 1e-5
+    assert stats_allow["mhc_ballast_protection"]["missing_gate_write_layers"] == [1]
+    undo_opt.restore()
+
+    undo_nogw = WeightUndo(model=model)
+    stats_nogw = apply_edit(
+        model,
+        r,
+        attn_alphas={1: 1.0},
+        mlp_alphas={},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        mhc_ballast_constraints={"constants_by_layer": {1: m1_const}, "require_gate_write": False},
+        undo=undo_nogw,
+    )
+    assert stats_nogw["mhc_ballast_protection"]["missing_gate_write_layers"] == []
+    undo_nogw.restore()
+
+    undo_final = WeightUndo(model=model)
     stats_final = apply_edit(
         model,
         r,
@@ -481,9 +515,10 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
         attn_modules=modules["attn"],
         mlp_modules=modules["mlp"],
         mhc_ballast_constraints={"constants_by_layer": {3: torch.randn(4, 64)}, "final_layers": [3]},
-        undo=WeightUndo(model=model),
+        undo=undo_final,
     )
     assert stats_final["mhc_ballast_protection"]["active"] is True
+    undo_final.restore()
 
     # Combining mHC ballast constraints with non-exact post_norm_mode on post-norm gammas raises (M8).
     gammas = {"attn": {1: torch.linspace(0.5, 2.0, 64)}, "mlp": {}}
@@ -528,6 +563,68 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
     diag_2hc = collect_mhc_ballast_diagnostics(model, tok, PromptSet("calib", ["a b c", "d e f"]), batch_size=2)
     assert len(diag_2hc["intra_block_mlp_gate_write_by_layer"][1]) == 1
     assert len(diag_2hc["downstream_gate_write_by_layer"][1]) == 3  # 1 intra-block MLP HC + 2 block-2 entry mats
+    assert diag_2hc["manifest_summary"]["by_layer"]["1"]["has_next_block_gate_write"] is True
+
+    # If next block (layer 2) lacks recognized gate/write matrices, intra-block MLP HC alone MUST NOT count as
+    # complete downstream coverage for non-final layer 1 (Codex P1a).
+    blk2 = model.model.layers[2]
+    orig_wd, orig_ww = blk2.W_d, blk2.W_w
+    del blk2.W_d
+    del blk2.W_w
+    blk2.custom_unrecognized_gate_a = orig_wd
+    blk2.custom_unrecognized_gate_b = orig_ww
+    blk2.forward = lambda streams: streams
+    diag_missing_next = collect_mhc_ballast_diagnostics(model, tok, PromptSet("calib", ["a b c", "d e f"]), batch_size=2)
+    assert diag_missing_next["manifest_summary"]["by_layer"]["1"]["has_intra_block_mlp_gate_write"] is True
+    assert diag_missing_next["manifest_summary"]["by_layer"]["1"]["has_next_block_gate_write"] is False
+    assert 1 in diag_missing_next["constraints"]["missing_next_block_gate_write_layers"]
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        project_mhc_protected_direction(r, diag_missing_next, layer=1, target="writer")
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={1: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints=diag_missing_next["constraints"],
+        )
+    with pytest.warns(RuntimeWarning, match="missing downstream gate/write diagnostics"):
+        rep_mn = strata_cvec.check_cvec_ballast_safety(
+            {1: r.tolist()}, arch="qwen4_moe", ballast_diagnostics=diag_missing_next
+        )
+    assert rep_mn["verified"] is False
+    assert rep_mn["safe"] is False
+
+    # Missing requested layer in project_mhc_protected_direction raises instead of returning unprotected vector (Codex P1b).
+    with pytest.raises(ValueError, match="missing stream constants for requested layer 99"):
+        project_mhc_protected_direction(r, diag_2hc, layer=99, target="writer")
+
+    # diagnose_stream_constants rejects num_layers smaller than observed layer indices.
+    with pytest.raises(ValueError, match=">= num_layers"):
+        diagnose_stream_constants({0: torch.randn(2, 4, 8), 2: torch.randn(2, 4, 8)}, num_layers=2)
+
+    # Keyword-invoked decoder blocks (hidden_states=...) still capture distinct input vs output constants (Codex P2).
+    class _KwargWrapperModel(nn.Module):
+        def __init__(self, inner: _Dummy4StreamModel):
+            super().__init__()
+            self.config = inner.config
+            self.inner = inner
+            self.model = inner.model
+
+        def forward(self, input_ids, attention_mask=None):
+            x = self.model.embed_tokens(input_ids)
+            h = x.unsqueeze(2).expand(-1, -1, self.model.layers[0].num_streams, -1).contiguous()
+            for blk in self.model.layers:
+                h = blk(streams=h)
+            return type("Out", (), {"logits": self.inner.lm_head(h.mean(dim=2))})()
+
+    kw_base = _Dummy4StreamModel(hidden=32, num_streams=4).eval()
+    kw_model = _KwargWrapperModel(kw_base).eval()
+    kw_diag = collect_mhc_ballast_diagnostics(kw_model, tok, PromptSet("calib", ["a b c", "d e f"]), batch_size=2)
+    assert kw_diag["manifest_summary"]["by_layer"]["0"]["stream_capture_position"] == "input+output"
+    assert not torch.allclose(kw_diag["input_constants_by_layer"][0], kw_diag["output_constants_by_layer"][0])
 
 
 def test_strata_cvec_ballast_safety_coverage_offset_honest_flag_and_arch_matching(tmp_path):
