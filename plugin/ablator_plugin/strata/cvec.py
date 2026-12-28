@@ -40,7 +40,141 @@ GGML_TYPE_F32 = 0
 
 # Strata's cvec projection path is wired for Flash-Next / Qwen / Coder architectures.
 SUPPORTED_CVEC_ARCH_TOKENS = ("qwen", "coder", "flash_next", "flashnext")
+# Multi-stream residual (mHC / Gated Residual / Hyper-Connections) architectures where unguarded cvec
+# residual projection destroys implicit stream constants m_i and bias-free gate/write networks (arXiv:2612.18878,
+# issue #1405).
+MULTI_STREAM_CVEC_ARCH_TOKENS = (
+    "mhc",
+    "hyper_connection",
+    "gated_residual",
+    "qwen4",
+    "qwen3_8",
+    "qwen38",
+    "flash_next",
+    "flashnext",
+)
 VALID_CVEC_MODES = ("project", "add")
+
+
+def is_multi_stream_cvec_arch(arch: str, *, num_streams: int | None = None) -> bool:
+    """Whether `arch` or `num_streams` denotes a multi-stream residual (mHC / Gated Residual) architecture
+    requiring ballast constant & gate/write nullspace protection before `cvec` projection (issue #1405).
+    """
+    if num_streams is not None and not isinstance(num_streams, bool) and int(num_streams) > 1:
+        return True
+    normalized = str(arch or "").strip().lower().replace("-", "_").replace(".", "_")
+    if not normalized:
+        return False
+    return any(token in normalized for token in MULTI_STREAM_CVEC_ARCH_TOKENS)
+
+
+def check_cvec_ballast_safety(
+    directions: Mapping[int, Sequence[float]] | None,
+    *,
+    arch: str,
+    num_streams: int | None = None,
+    ballast_diagnostics: Mapping[str, Any] | None = None,
+    ballast_protected: bool = False,
+    max_alignment_warn: float = 1e-3,
+    warn: bool = True,
+) -> dict[str, Any]:
+    """Audit Strata `cvec` directions against mHC ballast stream constants and gate/write row spaces
+    (arXiv:2612.18878, issue #1405).
+
+    Emits a `RuntimeWarning` (when `warn=True`) if:
+      1. `arch` / `num_streams` indicates a multi-stream residual architecture without `ballast_protected=True`
+         or `ballast_diagnostics`;
+      2. `ballast_diagnostics` is provided and any layer direction has non-negligible cosine alignment with
+         stream constants `m_{l,i}` or gate/write rows `(W_d, W_w)`, or targets an early/negligible-write layer.
+    """
+    multi_stream = is_multi_stream_cvec_arch(arch, num_streams=num_streams)
+    issues: list[str] = []
+    by_layer: dict[int, dict[str, Any]] = {}
+
+    if multi_stream and not ballast_protected and ballast_diagnostics is None:
+        issues.append(
+            f"multi-stream architecture {arch!r} detected without mHC ballast protection: unguarded Strata cvec "
+            "projection destroys implicit stream constants m_i (+4.09 to +18.59 nats collapse) and perturbs "
+            "bias-free gate/write networks (W_d, W_w) (arXiv:2612.18878). Project directions with "
+            "`ablator.extract.mhc.project_mhc_protected_direction` before exporting cvec GGUF (issue #1405)."
+        )
+
+    if ballast_diagnostics is not None and directions:
+        consts_by_layer = ballast_diagnostics.get("constants_by_layer") or {}
+        gw_by_layer = ballast_diagnostics.get("gate_write_matrices_by_layer") or {}
+        early_layers = set(int(l) for l in (ballast_diagnostics.get("early_protected_layers") or ()))
+        neg_layers = set(int(l) for l in (ballast_diagnostics.get("negligible_write_layers") or ()))
+
+        for layer in sorted(directions):
+            vec = _coerce_vector(int(layer), directions[layer], normalize=True)
+            dim = len(vec)
+            max_const_cos = 0.0
+            raw_consts = consts_by_layer.get(int(layer), consts_by_layer.get(str(layer)))
+            if raw_consts is not None:
+                rows_c = raw_consts.tolist() if hasattr(raw_consts, "tolist") else list(raw_consts)
+                if rows_c and isinstance(rows_c[0], (int, float)):
+                    rows_c = [rows_c]
+                for crow in rows_c:
+                    if len(crow) != dim:
+                        continue
+                    cnorm = math.sqrt(sum(float(x) * float(x) for x in crow))
+                    if cnorm > 1e-12:
+                        dot = abs(sum(float(a) * float(b) for a, b in zip(vec, crow))) / cnorm
+                        if dot > max_const_cos:
+                            max_const_cos = dot
+
+            max_gw_cos = 0.0
+            raw_gw = gw_by_layer.get(int(layer), gw_by_layer.get(str(layer))) or ()
+            for mat in raw_gw:
+                tensor = getattr(mat, "weight", mat)
+                mat_list = tensor.tolist() if hasattr(tensor, "tolist") else list(tensor)
+                if mat_list and isinstance(mat_list[0], (int, float)):
+                    mat_list = [mat_list]
+                for row in mat_list:
+                    rlen = len(row)
+                    if rlen == dim:
+                        slices = [row]
+                    elif rlen > dim and rlen % dim == 0:
+                        slices = [row[s * dim: (s + 1) * dim] for s in range(rlen // dim)]
+                    else:
+                        continue
+                    for sl in slices:
+                        snorm = math.sqrt(sum(float(x) * float(x) for x in sl))
+                        if snorm > 1e-12:
+                            dot = abs(sum(float(a) * float(b) for a, b in zip(vec, sl))) / snorm
+                            if dot > max_gw_cos:
+                                max_gw_cos = dot
+
+            layer_warn = []
+            if max_const_cos > float(max_alignment_warn):
+                layer_warn.append(f"constant alignment {max_const_cos:.4g} > {max_alignment_warn}")
+            if max_gw_cos > float(max_alignment_warn):
+                layer_warn.append(f"gate/write row alignment {max_gw_cos:.4g} > {max_alignment_warn}")
+            if int(layer) in early_layers:
+                layer_warn.append("targets early ballast-generating layer")
+            if int(layer) in neg_layers:
+                layer_warn.append("targets negligible-write layer (e_{l,i} < 1e-3)")
+            if layer_warn:
+                issues.append(f"direction.{layer}: " + "; ".join(layer_warn) + " (issue #1405)")
+            by_layer[int(layer)] = {
+                "max_constant_cosine": round(max_const_cos, 6),
+                "max_gate_write_cosine": round(max_gw_cos, 6),
+                "early_protected_layer": int(layer) in early_layers,
+                "negligible_write_layer": int(layer) in neg_layers,
+                "warnings": layer_warn,
+            }
+
+    if issues and warn:
+        warnings.warn(" | ".join(issues), RuntimeWarning, stacklevel=2)
+
+    return {
+        "multi_stream_arch": multi_stream,
+        "arch": str(arch),
+        "ballast_protected": bool(ballast_protected),
+        "safe": not issues,
+        "warnings": issues,
+        "by_layer": by_layer,
+    }
 
 
 def is_supported_cvec_family(arch: str) -> bool:
@@ -106,6 +240,10 @@ def write_control_vector_gguf(
     model_hint: str = "qwen35moe",
     normalize: bool = True,
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
+    ballast_diagnostics: Mapping[str, Any] | None = None,
+    ballast_protected: bool = False,
+    num_streams: int | None = None,
+    warn_ballast: bool = True,
 ) -> Path:
     """Write a minimal GGUF v3 `controlvector` file with 32-byte aligned F32 `direction.<l>` tensors (issue #1116).
 
@@ -113,6 +251,7 @@ def write_control_vector_gguf(
       - `general.architecture` = `"controlvector"`
       - `controlvector.model_hint` = `model_hint`
       - `general.alignment` = `alignment` (default 32)
+      - `controlvector.ballast_protected` = `True` (only when `ballast_protected=True`, issue #1405)
     """
     if not isinstance(directions, Mapping) or not directions:
         raise ValueError("directions must be a non-empty mapping of layer index to 1D float vector (issue #1116)")
@@ -134,11 +273,22 @@ def write_control_vector_gguf(
             raise ValueError(f"direction.{layer} has length {len(vec)}, expected {expected_dim} (issue #1116)")
         normalized_dirs.append((layer, vec))
 
+    check_cvec_ballast_safety(
+        {layer: vec for layer, vec in normalized_dirs},
+        arch=model_hint.strip(),
+        num_streams=num_streams,
+        ballast_diagnostics=ballast_diagnostics,
+        ballast_protected=ballast_protected,
+        warn=warn_ballast,
+    )
+
     metadata = [
         ("general.architecture", GGUF_TYPE_STRING, "controlvector"),
         ("controlvector.model_hint", GGUF_TYPE_STRING, model_hint.strip()),
         ("general.alignment", GGUF_TYPE_UINT32, alignment),
     ]
+    if ballast_protected:
+        metadata.append(("controlvector.ballast_protected", GGUF_TYPE_BOOL, True))
 
     buf = bytearray()
     buf += GGUF_MAGIC
@@ -151,6 +301,8 @@ def write_control_vector_gguf(
             buf += _pack_gguf_str(str(val))
         elif vtype == GGUF_TYPE_UINT32:
             buf += struct.pack("<I", int(val))
+        elif vtype == GGUF_TYPE_BOOL:
+            buf += struct.pack("<?", bool(val))
 
     # Compute aligned tensor offsets relative to the start of the tensor data section.
     offsets: list[int] = []
@@ -354,6 +506,10 @@ def cvec_engine_args(
     gguf: Path | str | None = None,
     allow_unsupported_family: bool = False,
     warn_unsupported: bool = True,
+    ballast_diagnostics: Mapping[str, Any] | None = None,
+    ballast_protected: bool = False,
+    num_streams: int | None = None,
+    warn_ballast: bool = True,
 ) -> tuple[list[str], dict[str, Any] | None]:
     """Validate and build Strata engine CLI args for control vector projection (issue #1116, #1280).
 
@@ -391,6 +547,28 @@ def cvec_engine_args(
         "arch": effective_arch,
         "sha256": sha256_file(cvec_path) if cvec_path.is_file() else None,
     }
+    if (
+        is_multi_stream_cvec_arch(effective_arch, num_streams=num_streams)
+        or ballast_diagnostics is not None
+        or ballast_protected
+    ):
+        file_dirs: dict[int, list[float]] | None = None
+        file_protected = bool(ballast_protected)
+        if cvec_path.is_file():
+            try:
+                cv_meta, file_dirs = read_control_vector_gguf(cvec_path)
+                if cv_meta.get("controlvector.ballast_protected") is True:
+                    file_protected = True
+            except ValueError:
+                file_dirs = None
+        info["ballast_safety"] = check_cvec_ballast_safety(
+            file_dirs,
+            arch=effective_arch,
+            num_streams=num_streams,
+            ballast_diagnostics=ballast_diagnostics,
+            ballast_protected=file_protected,
+            warn=warn_ballast,
+        )
     return args, info
 
 
