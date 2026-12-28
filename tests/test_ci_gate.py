@@ -86,19 +86,23 @@ def test_the_suite_runs_in_balanced_shards_on_separate_runners():
 
 def test_a_newer_commit_cancels_the_run_of_the_one_it_replaces():
     concurrency = _workflow()["concurrency"]
-    # One group per pull request (or branch), never one shared by all of them: GitHub cancels the pending runs of a
-    # group beyond one, which would drop other pull requests' runs (issue #1429).
+    # One group per pull request, and one per run otherwise: GitHub cancels a group's pending runs beyond one even
+    # without cancel-in-progress, so a group shared by main pushes would leave merges unchecked, and one shared by
+    # pull requests would drop other pull requests' runs (issue #1429, PR #1430 review round 1).
     assert "github.event.pull_request.number" in concurrency["group"]
-    assert "github.ref" in concurrency["group"]
+    assert "github.run_id" in concurrency["group"]
+    assert "github.ref" not in concurrency["group"]
     assert "pull_request" in str(concurrency["cancel-in-progress"])
 
 
 def test_the_gate_reads_the_rule_on_all_shards_and_keeps_the_two_decisions_apart():
     workflow = _workflow()
     gate = workflow["jobs"]["test"]
-    # The check a pull request reads keeps its name and waits for every shard, also when one of them failed.
+    # The check a pull request reads keeps its name and waits for every shard, also when one of them failed. It sets
+    # up its own interpreter, because a shard's does not carry over (PR #1430 review round 1).
     assert gate["name"] == "test" and gate["needs"] == "shard"
     assert "!cancelled()" in gate["if"]
+    assert any(str(step.get("uses", "")).startswith("actions/setup-python") for step in gate["steps"])
     text = _text()
     # The gate decides on the same number this file names, not merely carries it somewhere in its text: a gate left
     # at the old limit fails runs the rule now accepts (issue #128). It reads the sum of the shards' times, so
@@ -129,6 +133,8 @@ def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():
     assert "elapsed = time.monotonic() - start" in text
     assert "{elapsed:.2f}" in text
     assert not re.search(r"\$\(date \+%", text), "the gate reads a whole-second clock"
+    # The shard hands the gate its time unrounded; two decimals are for the log only (PR #1430 review round 1).
+    assert 'out.write(f"elapsed_{group}={elapsed!r}\\n")' in text
 
 
 def test_ci_names_what_decided_the_run_it_measured():

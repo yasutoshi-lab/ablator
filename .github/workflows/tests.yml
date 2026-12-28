@@ -9,12 +9,13 @@ on:
   pull_request:
   workflow_dispatch:
 
-# One run per pull request (or branch): a newer commit cancels the run of the commit it replaces, so a pull request
-# holds at most the shards of its latest commit. Runs on main are not cancelled, so each merge is checked. A group
-# shared by all pull requests is not used: GitHub keeps one pending run per group and cancels the others, which
-# would drop other pull requests' runs (issue #1429).
+# One run per pull request: a newer commit cancels the run of the commit it replaces, so a pull request holds at
+# most the shards of its latest commit. GitHub keeps one pending run per group and cancels the others even without
+# cancel-in-progress, so a group is never shared beyond one pull request: runs on main and manual runs each get a
+# group of their own, so every merge is checked, and other pull requests' runs are not dropped (issue #1429, PR #1430
+# review round 1).
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('tests-pr-{0}', github.event.pull_request.number) || format('tests-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -106,8 +107,10 @@ jobs:
           # review round 1).
           elapsed = time.monotonic() - start
           print(f"shard {group} took {elapsed:.2f} s and exited {status}")
+          # The time reaches the gate unrounded, so a sum just past the rule is not rounded back under it (PR #1430
+          # review round 1).
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"elapsed_{group}={elapsed:.2f}\n")
+              out.write(f"elapsed_{group}={elapsed!r}\n")
               out.write(f"status_{group}={status}\n")
           raise SystemExit(status)
           PY
@@ -122,6 +125,11 @@ jobs:
     runs-on: [self-hosted, linux, x64, ablator-ci]
     timeout-minutes: 5
     steps:
+      # The interpreter a shard set up does not carry over to this job, and a runner need not hold `python` on its
+      # own PATH (PR #1430 review round 1).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Gate the suite on all its shards
         env:
           SHARD_OUTPUTS: ${{ toJSON(needs.shard.outputs) }}
