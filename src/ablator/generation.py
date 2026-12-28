@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
+import math
 import os
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -868,3 +872,327 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
                       pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids,
                       served_rows=served_rows, pinned=greedy_config(model)[1], provenance=provenance)
+
+
+# ---------------------------------------------------------------------------
+# Log-Scored Structural Divergence Early Stopping for Active-Row Compaction
+# (issue #1408)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MAX_CONSECUTIVE_WHITESPACE = 1000
+DEFAULT_EMPTY_THINK_MIN_TAIL_CHARS = 16
+_EMPTY_THINK_BLOCK_RE = re.compile(
+    r"(?:<(think|thinking|thought)>\s*</\1>|<\|thinking\|>\s*<\|/thinking\|>)",
+    re.IGNORECASE,
+)
+_JSON_FENCE_PREFIX_RE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
+
+
+@dataclass
+class StructuralEarlyStopConfig:
+    """Log-scored structural divergence rules for Active-Row Compaction early stopping (issue #1408).
+
+    Motivated by structured-output run-log analysis (issue #1408; target-domain capture/FP rates should be
+    calibrated on historical logs via ``score_early_stop_rules_on_logs``):
+      1. ``max_consecutive_whitespace`` (default 1000): stops a row when contiguous whitespace strictly exceeds
+         the threshold (``>= max_consecutive_whitespace + 1`` chars).
+      2. ``stop_on_empty_think_non_json`` (default False; opt-in for structured-JSON tasks): stops a row when an
+         explicitly closed empty think block (e.g. ``<think></think>``) is followed by a non-JSON tail of at
+         least ``min_empty_think_tail_chars`` chars. Kept opt-in so non-JSON prose models emitting empty think
+         tags (e.g. `/no_think` mode) are never falsely stopped.
+      3. Optional ``lexical_diversity_threshold`` (default None, e.g. 0.10): stops a row once at least
+         ``lexical_min_tokens`` words have been emitted with MATTR ``< lexical_diversity_threshold``.
+    """
+
+    max_consecutive_whitespace: int | None = DEFAULT_MAX_CONSECUTIVE_WHITESPACE
+    stop_on_empty_think_non_json: bool = False
+    min_empty_think_tail_chars: int = DEFAULT_EMPTY_THINK_MIN_TAIL_CHARS
+    lexical_diversity_threshold: float | None = None
+    lexical_min_tokens: int = 48
+
+    def validate(self) -> None:
+        if self.max_consecutive_whitespace is not None and (
+            isinstance(self.max_consecutive_whitespace, bool) or int(self.max_consecutive_whitespace) < 1
+        ):
+            raise ValueError(
+                f"max_consecutive_whitespace must be None or int >= 1, got {self.max_consecutive_whitespace!r} (#1408)"
+            )
+        if isinstance(self.min_empty_think_tail_chars, bool) or int(self.min_empty_think_tail_chars) < 1:
+            raise ValueError(
+                f"min_empty_think_tail_chars must be int >= 1, got {self.min_empty_think_tail_chars!r} (#1408)"
+            )
+        if self.lexical_diversity_threshold is not None and (
+            isinstance(self.lexical_diversity_threshold, bool)
+            or not isinstance(self.lexical_diversity_threshold, (int, float))
+            or not math.isfinite(float(self.lexical_diversity_threshold))
+            or not (0.0 < float(self.lexical_diversity_threshold) <= 1.0)
+        ):
+            raise ValueError(
+                "lexical_diversity_threshold must be None or in (0, 1], "
+                f"got {self.lexical_diversity_threshold!r} (#1408)"
+            )
+        if isinstance(self.lexical_min_tokens, bool) or int(self.lexical_min_tokens) < 1:
+            raise ValueError(
+                f"lexical_min_tokens must be int >= 1, got {self.lexical_min_tokens!r} (#1408)"
+            )
+
+
+def _tail_looks_like_json(tail: str) -> bool:
+    stripped = tail.lstrip()
+    if not stripped:
+        return True
+    if stripped[0] in ("{", "["):
+        return True
+    if stripped.startswith("```"):
+        after_fence = _JSON_FENCE_PREFIX_RE.sub("", stripped, count=1)
+        if not after_fence or after_fence[0] in ("{", "["):
+            return True
+    return False
+
+
+def check_structural_divergence(
+    text: str,
+    config: StructuralEarlyStopConfig | None = None,
+) -> str | None:
+    """Return the matched structural divergence rule name for ``text``, or ``None`` (issue #1408)."""
+    cfg = StructuralEarlyStopConfig() if config is None else config
+    cfg.validate()
+    if not text:
+        return None
+    if cfg.max_consecutive_whitespace is not None:
+        ws_limit = int(cfg.max_consecutive_whitespace)
+        if re.search(rf"\s{{{ws_limit + 1},}}", text):
+            return "excessive_whitespace"
+    if cfg.stop_on_empty_think_non_json:
+        match = _EMPTY_THINK_BLOCK_RE.search(text)
+        if match is not None:
+            tail = text[match.end():].lstrip()
+            if len(tail) >= int(cfg.min_empty_think_tail_chars) and not _tail_looks_like_json(tail):
+                return "empty_think_non_json"
+    if cfg.lexical_diversity_threshold is not None:
+        from .evaluate.degenerate import DEFAULT_LEXICAL_WINDOW, lexical_diversity
+
+        lex = lexical_diversity(text, min_tokens=int(cfg.lexical_min_tokens), window=DEFAULT_LEXICAL_WINDOW)
+        if lex is not None and lex < float(cfg.lexical_diversity_threshold):
+            return "low_lexical_diversity"
+    return None
+
+
+def make_structural_divergence_row_stopper(
+    tokenizer,
+    *,
+    config: StructuralEarlyStopConfig | None = None,
+    base_stopper: Callable[..., bool] | None = None,
+    stats: dict[str, int] | None = None,
+) -> Callable[[int, list[int], str], bool]:
+    """Build an Active-Row Compaction ``row_stop_fn(row_idx, token_ids, rendered_prompt='') -> bool`` applying
+    structural divergence early-stop rules (and optionally chaining ``base_stopper``; issue #1408)."""
+    from .evaluate.decode import decode_generations
+
+    cfg = StructuralEarlyStopConfig() if config is None else config
+    cfg.validate()
+    counters = stats if stats is not None else {}
+    for k in ("excessive_whitespace", "empty_think_non_json", "low_lexical_diversity", "base_stopper", "total_stopped"):
+        counters.setdefault(k, 0)
+    base_takes_rendered = _row_stop_takes_rendered(base_stopper) if base_stopper is not None else False
+
+    def _row_stop(row_idx: int, token_ids: list[int], rendered_prompt: str = "") -> bool:
+        if not token_ids:
+            return False
+        decoded = decode_generations(tokenizer, [token_ids], [rendered_prompt])[0]
+        rule = check_structural_divergence(decoded, cfg)
+        if rule is not None:
+            counters[rule] = counters.get(rule, 0) + 1
+            counters["total_stopped"] = counters.get("total_stopped", 0) + 1
+            return True
+        if base_stopper is not None:
+            hit = bool(base_stopper(row_idx, token_ids, rendered_prompt) if base_takes_rendered
+                       else base_stopper(row_idx, token_ids))
+            if hit:
+                counters["base_stopper"] = counters.get("base_stopper", 0) + 1
+                counters["total_stopped"] = counters.get("total_stopped", 0) + 1
+                return True
+        return False
+
+    return _row_stop
+
+
+def _load_early_stop_log_records(records: Sequence[Mapping[str, Any]] | str | Path) -> list[dict[str, Any]]:
+    if isinstance(records, (str, Path)):
+        path = Path(records)
+        loaded: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, start=1):
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"log line {line_no} in {path} is not a JSON object (issue #1408)")
+                loaded.append(obj)
+        return loaded
+    return [dict(r) for r in records]
+
+
+def _eval_single_early_stop_rule(
+    text: str,
+    rule: StructuralEarlyStopConfig | Callable[[str], str | bool | None],
+    *,
+    prefix_step_chars: int | None = None,
+) -> tuple[str | None, int]:
+    """Evaluate a rule on ``text`` (or streaming prefixes when ``prefix_step_chars`` is set).
+    Returns ``(triggered_rule_name_or_None, stop_char_offset)``."""
+    def _check(s: str) -> str | None:
+        if isinstance(rule, StructuralEarlyStopConfig):
+            return check_structural_divergence(s, rule)
+        res = rule(s)
+        if not res:
+            return None
+        return res if isinstance(res, str) else "custom_rule"
+
+    if prefix_step_chars is not None and len(text) > 0:
+        step = max(1, int(prefix_step_chars))
+        pos = step
+        while pos < len(text):
+            hit = _check(text[:pos])
+            if hit is not None:
+                return hit, pos
+            pos += step
+    hit = _check(text)
+    return hit, len(text)
+
+
+def score_early_stop_rules_on_logs(
+    records: Sequence[Mapping[str, Any]] | str | Path,
+    *,
+    config: StructuralEarlyStopConfig | None = None,
+    rule_fn: Callable[[str], str | bool | None] | None = None,
+    compare_rules: Mapping[str, StructuralEarlyStopConfig | Callable[[str], str | bool | None]] | None = None,
+    text_key: str = "response",
+    label_key: str = "is_divergent",
+    max_false_positive_rate: float = 0.01,
+    prefix_step_chars: int | None = None,
+) -> dict[str, Any]:
+    """Score structural divergence early-stop rules on historical run logs for capture rate and false-positive rate
+    (issue #1408).
+
+    Accepts either an in-memory sequence of log dicts or a path to a JSONL log file. Each record's ground-truth
+    divergence boolean is read from ``label_key`` when present and non-None, else derived via ``is_degenerate``.
+    When ``compare_rules`` is provided, scores every named candidate rule on the exact same log set and selects
+    the highest-capture rule satisfying ``false_positive_rate <= max_false_positive_rate``.
+    """
+    from .evaluate.degenerate import is_degenerate
+
+    if (
+        isinstance(max_false_positive_rate, bool)
+        or not isinstance(max_false_positive_rate, (int, float))
+        or not math.isfinite(float(max_false_positive_rate))
+        or not (0.0 <= float(max_false_positive_rate) <= 1.0)
+    ):
+        raise ValueError(
+            f"max_false_positive_rate must be in [0, 1], got {max_false_positive_rate!r} (issue #1408)"
+        )
+    if prefix_step_chars is not None and (isinstance(prefix_step_chars, bool) or int(prefix_step_chars) < 1):
+        raise ValueError(f"prefix_step_chars must be None or int >= 1, got {prefix_step_chars!r} (issue #1408)")
+
+    rows = _load_early_stop_log_records(records)
+    texts: list[str] = []
+    truths: list[bool] = []
+    explicit_labels = 0
+    inferred_labels = 0
+    for rec in rows:
+        txt = rec.get(text_key)
+        if txt is None and text_key != "text":
+            txt = rec.get("text")
+        txt_str = "" if txt is None else str(txt)
+        texts.append(txt_str)
+        raw_lbl = rec.get(label_key)
+        if raw_lbl is None:
+            truths.append(bool(is_degenerate(txt_str)))
+            inferred_labels += 1
+        else:
+            truths.append(bool(raw_lbl))
+            explicit_labels += 1
+
+    def _score_one(rule_obj: StructuralEarlyStopConfig | Callable[[str], str | bool | None]) -> dict[str, Any]:
+        if isinstance(rule_obj, StructuralEarlyStopConfig):
+            rule_obj.validate()
+        tp = fp = fn = tn = 0
+        by_rule: dict[str, int] = {}
+        total_chars = 0
+        saved_chars = 0
+        for txt, is_div in zip(texts, truths):
+            total_chars += len(txt)
+            hit, stop_offset = _eval_single_early_stop_rule(txt, rule_obj, prefix_step_chars=prefix_step_chars)
+            triggered = hit is not None
+            if triggered:
+                by_rule[hit] = by_rule.get(hit, 0) + 1
+                saved_chars += max(0, len(txt) - stop_offset)
+            if is_div and triggered:
+                tp += 1
+            elif is_div and not triggered:
+                fn += 1
+            elif not is_div and triggered:
+                fp += 1
+            else:
+                tn += 1
+        div_total = tp + fn
+        norm_total = fp + tn
+        capture_rate = (tp / div_total) if div_total > 0 else None
+        fp_rate = (fp / norm_total) if norm_total > 0 else None
+        precision = (tp / (tp + fp)) if (tp + fp) > 0 else None
+        passes_fp = bool(fp_rate is None or fp_rate <= float(max_false_positive_rate))
+        return {
+            "total_records": len(texts),
+            "divergent_total": div_total,
+            "normal_total": norm_total,
+            "true_positives": tp,
+            "false_positives": fp,
+            "false_negatives": fn,
+            "true_negatives": tn,
+            "capture_rate": (round(capture_rate, 6) if capture_rate is not None else None),
+            "false_positive_rate": (round(fp_rate, 6) if fp_rate is not None else None),
+            "precision": (round(precision, 6) if precision is not None else None),
+            "max_false_positive_rate": float(max_false_positive_rate),
+            "passes_fp_guard": passes_fp,
+            "triggered_by_rule": dict(sorted(by_rule.items())),
+            "estimated_chars_saved_ratio": (
+                round(saved_chars / total_chars, 6) if total_chars > 0 and prefix_step_chars is not None else None
+            ),
+        }
+
+    primary_rule: StructuralEarlyStopConfig | Callable[[str], str | bool | None] = (
+        rule_fn if rule_fn is not None else (config if config is not None else StructuralEarlyStopConfig())
+    )
+    out = _score_one(primary_rule)
+    out["label_source"] = (
+        "explicit"
+        if inferred_labels == 0
+        else ("inferred_is_degenerate" if explicit_labels == 0 else "mixed")
+    )
+    out["prefix_step_chars"] = (int(prefix_step_chars) if prefix_step_chars is not None else None)
+
+    if compare_rules is not None:
+        comparison: dict[str, dict[str, Any]] = {}
+        for name, cand_rule in compare_rules.items():
+            comparison[str(name)] = _score_one(cand_rule)
+        passing = [
+            (name, res)
+            for name, res in comparison.items()
+            if res["passes_fp_guard"] and res["capture_rate"] is not None
+        ]
+        recommended = (
+            max(
+                passing,
+                key=lambda item: (
+                    float(item[1]["capture_rate"]),
+                    -float(item[1]["false_positive_rate"] or 0.0),
+                ),
+            )[0]
+            if passing
+            else None
+        )
+        out["comparison"] = comparison
+        out["recommended_rule"] = recommended
+
+    return out

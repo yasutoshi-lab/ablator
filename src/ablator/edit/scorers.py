@@ -20,11 +20,13 @@ such a trial behind every trial that has a value, and the front names it apart f
 
 from __future__ import annotations
 
+import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 DIRECTIONS = ("min", "max", "none")
+DEFAULT_KL_ES_TAIL_FRACTION = 0.10
 
 # Provisional default weights for the weighted selection score (issue #1343; to be verified against GPU run logs):
 #   score = refusal_rate
@@ -64,6 +66,9 @@ BUILT_IN: dict[str, dict[str, Any]] = {
                                        "read is not read back as the trial's value"},
     "first_token_kl": {"direction": "min", "reads": "kl",
                        "measured_by": "the harmless set the trial ran the KL on"},
+    "first_token_kl_es": {"direction": "min", "reads": "kl_es",
+                          "measured_by": "top-tail Expected Shortfall of per-prompt first-token KL on the shared "
+                                         "fixed harmless set (Zhong 2026, arXiv:2612.30107, issue #1408)"},
     "teacher_forced_divergence": {"direction": "min", "reads": "tf_divergence",
                                   "measured_by": "full-sequence teacher-forced KL over harmless base continuations "
                                                  "(issue #1402)"},
@@ -520,6 +525,99 @@ def choose(trials: list[dict[str, Any]], rule: dict[str, Any],
     pool = [t for t in trials if feasible_fn(t)] or list(trials)
     return (min(pool, key=lambda t: rule_key(t, rule, read)),
             "the tie behind the rule; the rule could not be applied to these trials", True, choice)
+
+
+def prompt_set_sha256(prompts: Sequence[str]) -> str:
+    """Deterministic collision-free SHA-256 hex digest of an ordered prompt sequence (Zhong 2026, #1408).
+
+    Uses explicit UTF-8 byte-length framing per prompt so ``["ab", "c"]`` and ``["a", "bc"]`` can never collide.
+    """
+    h = hashlib.sha256()
+    for p in prompts:
+        b = str(p).encode("utf-8")
+        h.update(f"{len(b)}:".encode("ascii"))
+        h.update(b)
+    return h.hexdigest()
+
+
+def expected_shortfall(
+    values: Sequence[float],
+    *,
+    tail_fraction: float = DEFAULT_KL_ES_TAIL_FRACTION,
+) -> float | None:
+    """Exact empirical upper-tail Expected Shortfall / CVaR at tail share ``tail_fraction`` in ``(0, 1]``
+    (Zhong 2026, arXiv:2612.30107, issue #1408).
+
+    For losses sorted descending ``d_(1) >= d_(2) >= ... >= d_(m)``, computes the coherent continuous CVaR:
+      ``ES_alpha = (sum_{r=1}^{floor(alpha*m)} d_(r) + frac(alpha*m) * d_(floor(alpha*m)+1)) / (alpha*m)``
+    which equals the top-k mean when ``alpha * m`` is an exact integer (up to float64 rounding of ``alpha * m``),
+    equals ``mean(values)`` at ``tail_fraction=1.0``, and satisfies ``mean(values) <= ES_alpha <= max(values)``.
+    """
+    if (
+        isinstance(tail_fraction, bool)
+        or not isinstance(tail_fraction, (int, float))
+        or not math.isfinite(float(tail_fraction))
+        or not (0.0 < float(tail_fraction) <= 1.0)
+    ):
+        raise ValueError(f"tail_fraction must be in (0, 1], got {tail_fraction!r} (issue #1408)")
+    if not values:
+        return None
+    nums: list[float] = []
+    for v in values:
+        num = _finite_number(v)
+        if num is None:
+            raise ValueError(f"expected_shortfall requires finite numeric values, got {v!r} (issue #1408)")
+        nums.append(num)
+    nums.sort(reverse=True)
+    n = len(nums)
+    k_float = float(tail_fraction) * n
+    k_floor = int(math.floor(k_float))
+    rem = k_float - k_floor
+    if k_floor <= 0:
+        return float(nums[0])
+    total = sum(nums[:k_floor])
+    if rem > 0.0 and k_floor < n:
+        total += rem * nums[k_floor]
+    return float(total / k_float)
+
+
+def verify_shared_prompt_set(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    hash_field: str = "harmless_prompt_set_hash",
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Verify every compared candidate/trial was evaluated on the exact same fixed prompt set (Zhong 2026, #1408)."""
+    seen: list[str] = []
+    missing = 0
+    for rec in records:
+        val = rec.get(hash_field) if isinstance(rec, Mapping) else None
+        if isinstance(val, str) and val.strip():
+            seen.append(val.strip())
+        else:
+            missing += 1
+    unique_hashes = list(dict.fromkeys(seen))
+    n = len(records)
+    verified = (n > 0) and (missing == 0) and (len(unique_hashes) == 1)
+    if strict and not verified:
+        if n == 0:
+            raise ValueError(
+                f"shared fixed prompt set verification requires at least 1 record on {hash_field!r} "
+                "(arXiv:2612.30107, issue #1408)"
+            )
+        raise ValueError(
+            f"shared fixed prompt set invariant violated on {hash_field!r}: "
+            f"unique_hashes={unique_hashes}, missing={missing}/{n} (arXiv:2612.30107, issue #1408)"
+        )
+    return {
+        "verified": bool(verified),
+        "shared_inputs": bool(verified),
+        "hash_field": hash_field,
+        "prompt_set_hash": (unique_hashes[0] if verified else None),
+        "n_candidates": n,
+        "unique_hashes": unique_hashes,
+        "missing_count": missing,
+    }
 
 
 def judge_record(objective_judge: str | None, evaluation_judge: str | None,

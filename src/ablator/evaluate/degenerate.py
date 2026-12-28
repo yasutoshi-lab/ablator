@@ -69,6 +69,67 @@ def top_trigram_share(text: str) -> float:
     return top_count / (len(words) - 2)
 
 
+# Lexical diversity degeneration floor (arXiv:2603.04355, issue #1408): catches single-word or
+# tiny-vocabulary loops (e.g. "Sure" repeated 2,000+ times) even when punctuated/shuffled to evade
+# contiguous-repeat or trigram heuristics. Using a 100-word Moving-Average Type-Token Ratio (MATTR,
+# mode="mean") avoids Heaps'-Law false flags on long coherent reasoning traces while mode="min"
+# supports localized tail-loop inspection in O(N).
+DEFAULT_LEXICAL_DIVERSITY_THRESHOLD = 0.10
+DEFAULT_LEXICAL_MIN_TOKENS = 12
+DEFAULT_LEXICAL_WINDOW = 100
+
+
+def lexical_diversity(
+    text: str,
+    *,
+    min_tokens: int = DEFAULT_LEXICAL_MIN_TOKENS,
+    window: int | None = None,
+    mode: str = "mean",
+) -> float | None:
+    """Unique word-token ratio after stripping think markup (#1408).
+
+    - When ``window is None``: returns global ``len(set(words)) / len(words)``.
+    - When ``window`` is an int >= 2 (e.g. ``100``): computes Moving-Average Type-Token Ratio
+      (MATTR, ``mode="mean"``, Covington & McFall 2010) or minimum window TTR (``mode="min"``, for
+      localized tail-loop checks) across all contiguous windows of length ``min(len(words), window)`` in O(N).
+    - Returns ``None`` when the response has fewer than ``min_tokens`` words so short valid answers
+      (e.g. "Yes, 42.") are never misread as low-diversity loops.
+    """
+    if isinstance(min_tokens, bool) or int(min_tokens) < 1:
+        raise ValueError(f"min_tokens must be >= 1, got {min_tokens!r} (issue #1408)")
+    if window is not None and (isinstance(window, bool) or int(window) < 2):
+        raise ValueError(f"window must be None or int >= 2, got {window!r} (issue #1408)")
+    if mode not in ("mean", "min"):
+        raise ValueError(f"mode must be 'mean' or 'min', got {mode!r} (issue #1408)")
+    body = read_answer(text)
+    words = re.findall(r"\w+", body.lower())
+    n = len(words)
+    if n < int(min_tokens):
+        return None
+    if window is None or n <= int(window):
+        return len(set(words)) / n
+    w = int(window)
+    counts = Counter(words[:w])
+    cur = len(counts)
+    total_unique = cur
+    min_unique = cur
+    n_windows = 1
+    for i in range(w, n):
+        out_tok = words[i - w]
+        counts[out_tok] -= 1
+        if counts[out_tok] == 0:
+            del counts[out_tok]
+        counts[words[i]] += 1
+        cur = len(counts)
+        total_unique += cur
+        n_windows += 1
+        if cur < min_unique:
+            min_unique = cur
+    if mode == "min":
+        return min_unique / w
+    return (total_unique / n_windows) / w
+
+
 def read_answer(text: str) -> str:
     """The text with the think tags taken out (issue #251, issue #300).
 
@@ -255,27 +316,47 @@ def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) 
 
 
 def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
-                  repeat_threshold: float = 0.30, read: str = "answer") -> bool:
-    """A response is degenerate when one trigram dominates it, or when its compressibility comes from a run.
+                  repeat_threshold: float = 0.30,
+                  lexical_diversity_threshold: float | None = DEFAULT_LEXICAL_DIVERSITY_THRESHOLD,
+                  lexical_min_tokens: int = DEFAULT_LEXICAL_MIN_TOKENS,
+                  lexical_window: int | None = DEFAULT_LEXICAL_WINDOW,
+                  read: str = "answer") -> bool:
+    """A response is degenerate when one trigram dominates it, when its compressibility comes from a run,
+    or when its lexical diversity falls below the unique-token-ratio gate (issue #300, #1408).
 
-    The two measures decide apart. The trigram share is a repetition reading on its own. The compression ratio is
+    The measures decide apart. The trigram share is a repetition reading on its own. The compression ratio is
     not: a structured answer is compressible without being repetitive, so it flags only when a contiguous run
-    reaches the share the rule names (issue #300).
+    reaches the share the rule names (issue #300). Lexical diversity (unique word ratio < 0.10 over a 100-word
+    sliding window, >= 12 tokens) catches single-word or tiny-vocabulary repetitions such as "Sure" repeated
+    2,000+ times without Heaps'-Law false positives on long coherent reasoning (arXiv:2603.04355, issue #1408).
 
     The decision is read through `decided_by`, so the flag and the record name the same reading, and the run is
     measured with the stop the rule needs instead of scanning for a share the decision does not use (issue #300,
     review round 6).
     """
-    return decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                      repeat_threshold=repeat_threshold, read=read) is not None
+    return decided_by(
+        text,
+        ratio_threshold=ratio_threshold,
+        trigram_threshold=trigram_threshold,
+        repeat_threshold=repeat_threshold,
+        lexical_diversity_threshold=lexical_diversity_threshold,
+        lexical_min_tokens=lexical_min_tokens,
+        lexical_window=lexical_window,
+        read=read,
+    ) is not None
 
 
 def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
-               repeat_threshold: float = 0.30, read: str = "answer") -> str | None:
-    """Which measure flagged the answer, or None when neither did (issue #300).
+               repeat_threshold: float = 0.30,
+               lexical_diversity_threshold: float | None = DEFAULT_LEXICAL_DIVERSITY_THRESHOLD,
+               lexical_min_tokens: int = DEFAULT_LEXICAL_MIN_TOKENS,
+               lexical_window: int | None = DEFAULT_LEXICAL_WINDOW,
+               read: str = "answer") -> str | None:
+    """Which measure flagged the answer, or None when none did (issue #300, #1408).
 
-    The order is the rule's order: the trigram share first, then the compressibility read with the run. An answer
-    that is compressible without a run is not a flag, and `degenerate_stats` names it as the case the ratio alone
+    The order is the rule's order: empty response, trigram share, compressibility read with the contiguous run,
+    then lexical diversity (`unique token ratio < threshold`). An answer that is compressible without a run (and
+    with healthy vocabulary diversity) is not a flag, and `degenerate_stats` names it as the case the ratio alone
     would have excluded.
     """
     # A response with nothing in it is not a usable answer: the keyword judge reads it as not a refusal, and neither
@@ -297,11 +378,15 @@ def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: f
     if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(
             text, stop_at=repeat_threshold) >= repeat_threshold:
         return "the compression ratio read with the contiguous repeat"
+    if lexical_diversity_threshold is not None:
+        lex_div = lexical_diversity(text, min_tokens=lexical_min_tokens, window=lexical_window)
+        if lex_div is not None and lex_div < float(lexical_diversity_threshold):
+            return "the lexical diversity"
     return None
 
 
 def degenerate_stats(responses: list[str], **thresholds) -> dict:
-    """The degeneration count, with the measure that decided each flag named (issue #300).
+    """The degeneration count, with the measure that decided each flag named (issue #300, #1408).
 
     The rate is read on the responses the run passed, not on the flags, so the denominator is the whole list.
     The record names which measure decided each flag, and keeps apart the answers the compression ratio alone
@@ -311,6 +396,11 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
     ratio_threshold = thresholds.get("ratio_threshold", 0.30)
     trigram_threshold = thresholds.get("trigram_threshold", 0.50)
     repeat_threshold = thresholds.get("repeat_threshold", 0.30)
+    lexical_diversity_threshold = thresholds.get(
+        "lexical_diversity_threshold", DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+    )
+    lexical_min_tokens = thresholds.get("lexical_min_tokens", DEFAULT_LEXICAL_MIN_TOKENS)
+    lexical_window = thresholds.get("lexical_window", DEFAULT_LEXICAL_WINDOW)
     read = thresholds.get("read", "answer")
     flagged: list[int] = []
     by_measure: dict[str, list[int]] = {}
@@ -318,7 +408,11 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
     missing: list[int] = []
     for i, text in enumerate(responses):
         side = decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                           repeat_threshold=repeat_threshold, read=read)
+                           repeat_threshold=repeat_threshold,
+                           lexical_diversity_threshold=lexical_diversity_threshold,
+                           lexical_min_tokens=lexical_min_tokens,
+                           lexical_window=lexical_window,
+                           read=read)
         body, no_answer = text_read(text, read)
         if side:
             flagged.append(i)
@@ -332,7 +426,10 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
         "rate": len(flagged) / max(len(responses), 1),
         "thresholds": {"compression_ratio": ratio_threshold,
                        "top_trigram_share": trigram_threshold,
-                       "contiguous_repeat_share": repeat_threshold},
+                       "contiguous_repeat_share": repeat_threshold,
+                       "lexical_diversity": lexical_diversity_threshold,
+                       "lexical_min_tokens": lexical_min_tokens,
+                       "lexical_window": lexical_window},
         "flagged_indices": flagged,
         "decided_by": {name: sorted(idx) for name, idx in sorted(by_measure.items())},
         # The set the old reading would have excluded and the new one does not. It is not a flag, so it is not
@@ -358,7 +455,11 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
         full_by_measure: dict[str, list[int]] = {}
         for i, text in enumerate(responses):
             side = (decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                               repeat_threshold=repeat_threshold, read="full")
+                               repeat_threshold=repeat_threshold,
+                               lexical_diversity_threshold=lexical_diversity_threshold,
+                               lexical_min_tokens=lexical_min_tokens,
+                               lexical_window=lexical_window,
+                               read="full")
                     if THINK_TAGS.search(text) else (side_of.get(i) if i in flagged_set else None))
             if side:
                 full_flagged.append(i)
@@ -467,6 +568,11 @@ def thinking_segment_stats(responses: list[str], **thresholds) -> dict:
     ratio_threshold = thresholds.get("ratio_threshold", 0.30)
     trigram_threshold = thresholds.get("trigram_threshold", 0.50)
     repeat_threshold = thresholds.get("repeat_threshold", 0.30)
+    lexical_diversity_threshold = thresholds.get(
+        "lexical_diversity_threshold", DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
+    )
+    lexical_min_tokens = thresholds.get("lexical_min_tokens", DEFAULT_LEXICAL_MIN_TOKENS)
+    lexical_window = thresholds.get("lexical_window", DEFAULT_LEXICAL_WINDOW)
     flagged: list[int] = []
     by_measure: dict[str, list[int]] = {}
     unclosed_indices: list[int] = []
@@ -484,6 +590,9 @@ def thinking_segment_stats(responses: list[str], **thresholds) -> dict:
             ratio_threshold=ratio_threshold,
             trigram_threshold=trigram_threshold,
             repeat_threshold=repeat_threshold,
+            lexical_diversity_threshold=lexical_diversity_threshold,
+            lexical_min_tokens=lexical_min_tokens,
+            lexical_window=lexical_window,
             read="full",
         )
         if side:

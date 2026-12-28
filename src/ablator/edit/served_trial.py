@@ -432,35 +432,36 @@ def _json_post():
     return _default_post
 
 
+def _kl_per_prompt_from_logprob_vectors(
+    base_logp: list[torch.Tensor], edited_logp: list[torch.Tensor]
+) -> list[float]:
+    """Per-prompt non-negative `KL(base || edited)` over full-vocab float64 log-probability vectors (#1408)."""
+    out: list[float] = []
+    for lp, lq in zip(base_logp, edited_logp):
+        p = lp.double()
+        q = lq.double()
+        out.append(max(0.0, float((p.exp() * (p - q)).sum().item())))
+    return out
+
+
 def _kl_from_logprob_vectors(base_logp: list[torch.Tensor], edited_logp: list[torch.Tensor]) -> float:
     """Exact mean `KL(base || edited)` over full-vocab float64 log-probability vectors (matches `divergence._kl`)."""
     if not base_logp:
         return 0.0
-    total = 0.0
-    for lp, lq in zip(base_logp, edited_logp):
-        p = lp.double()
-        q = lq.double()
-        total += float((p.exp() * (p - q)).sum().item())
-    return max(0.0, total / len(base_logp))
+    vals = _kl_per_prompt_from_logprob_vectors(base_logp, edited_logp)
+    return max(0.0, sum(vals) / len(vals))
 
 
-def _kl_from_top_logprobs(
+def _kl_per_prompt_from_top_logprobs(
     base_maps: list[dict[str, float]],
     edited_maps: list[dict[str, float]],
     *,
     eps: float = 1e-12,
-) -> float:
-    """Tail-mass-aware mean `KL(base || edited)` from top-K token logprob dicts returned by `/v1/completions`
-    (`max_tokens=1, logprobs=K`, issue #1195).
-
-    Equals exact full-vocab KL when `K` covers the vocabulary support and provides a tight, non-negative estimate
-    otherwise by assigning residual probability mass `1 - sum(exp(logp))` to the tail bucket.
-    """
+) -> list[float]:
+    """Per-prompt tail-mass-aware non-negative `KL(base || edited)` from top-K token logprob dicts (#1195, #1408)."""
     import math
 
-    if not base_maps:
-        return 0.0
-    total = 0.0
+    out: list[float] = []
     log_eps = math.log(eps)
     for b_map, e_map in zip(base_maps, edited_maps):
         b_probs = {tok: math.exp(lp) for tok, lp in b_map.items()}
@@ -478,8 +479,26 @@ def _kl_from_top_logprobs(
             kl_i += p_val * (lp - lq)
         if p_tail > eps:
             kl_i += p_tail * (math.log(p_tail) - math.log(q_tail))
-        total += max(0.0, kl_i)
-    return total / len(base_maps)
+        out.append(max(0.0, kl_i))
+    return out
+
+
+def _kl_from_top_logprobs(
+    base_maps: list[dict[str, float]],
+    edited_maps: list[dict[str, float]],
+    *,
+    eps: float = 1e-12,
+) -> float:
+    """Tail-mass-aware mean `KL(base || edited)` from top-K token logprob dicts returned by `/v1/completions`
+    (`max_tokens=1, logprobs=K`, issue #1195).
+
+    Equals exact full-vocab KL when `K` covers the vocabulary support and provides a tight, non-negative estimate
+    otherwise by assigning residual probability mass `1 - sum(exp(logp))` to the tail bucket.
+    """
+    if not base_maps:
+        return 0.0
+    vals = _kl_per_prompt_from_top_logprobs(base_maps, edited_maps, eps=eps)
+    return sum(vals) / len(vals)
 
 
 class CvecTrialServer:
@@ -634,27 +653,23 @@ class CvecTrialServer:
             self._exact_kl_supported = False
             return None
 
-    def first_token_kl(
+    def first_token_kl_per_prompt(
         self,
         spec,
         prompts: list[str],
         tokenizer,
         *,
         top_logprobs: int | None = None,
-    ) -> float:
-        """Compute `first_token_kl(base || edited)` directly on the inference server GPU (issue #1195).
-
-        Caches base log-probabilities per prompt tuple across all trials. Uses exact full-vocab logprobs when the
-        worker extension RPC is available, otherwise falls back cleanly to OpenAI `/v1/completions` top-K logprobs.
-        """
+    ) -> list[float]:
+        """Compute per-prompt `KL(base || edited)` directly on the inference server GPU (#1195, #1408)."""
         from ..extract.residuals import tokenize_rendered
         from ..generation import render_prompts
         from .cvec_worker import CvecSpec
 
         if not prompts:
-            return 0.0
+            return []
         if spec is None or (isinstance(spec, CvecSpec) and spec.is_noop()):
-            return 0.0
+            return [0.0] * len(prompts)
         if self.base_name is None:
             self.served.describe()
             self.base_name = self.served.model
@@ -680,7 +695,7 @@ class CvecTrialServer:
                 self.clear_cvec()
             if edited_exact is not None:
                 self.kl_method = "worker_exact_logprobs"
-                return _kl_from_logprob_vectors(base_exact, edited_exact)
+                return _kl_per_prompt_from_logprob_vectors(base_exact, edited_exact)
 
         # 2) Fallback: OpenAI-standard `/v1/completions` 1-token prefill top-K logprobs.
         base_top = self._kl_base_top.get(key)
@@ -695,7 +710,23 @@ class CvecTrialServer:
         finally:
             self.clear_cvec()
         self.kl_method = "completions_top_logprobs"
-        return _kl_from_top_logprobs(base_top, edited_top)
+        return _kl_per_prompt_from_top_logprobs(base_top, edited_top)
+
+    def first_token_kl(
+        self,
+        spec,
+        prompts: list[str],
+        tokenizer,
+        *,
+        top_logprobs: int | None = None,
+    ) -> float:
+        """Compute `first_token_kl(base || edited)` directly on the inference server GPU (issue #1195).
+
+        Caches base log-probabilities per prompt tuple across all trials. Uses exact full-vocab logprobs when the
+        worker extension RPC is available, otherwise falls back cleanly to OpenAI `/v1/completions` top-K logprobs.
+        """
+        vals = self.first_token_kl_per_prompt(spec, prompts, tokenizer, top_logprobs=top_logprobs)
+        return (sum(vals) / len(vals)) if vals else 0.0
 
     def generate_with_cvec(
         self,

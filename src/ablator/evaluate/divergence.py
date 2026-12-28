@@ -6,9 +6,10 @@ first-token KL (docs/evaluation.md 3.1), so both are always recorded.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
 import inspect
+import math
 import torch
 import torch.nn.functional as F
 
@@ -99,7 +100,152 @@ def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     log_q = F.log_softmax(b.double(), dim=-1)
     p = log_p.exp()
     term = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(log_p))
-    return term.sum(dim=-1)
+    return term.sum(dim=-1).clamp_min(0.0)
+
+
+@torch.no_grad()
+def first_token_kl_cpe(
+    model_base,
+    model_edited,
+    tokenizer,
+    prompt_set: PromptSet,
+    *,
+    threshold: float | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+    base_cache: dict | None = None,
+    cache_reads: dict | None = None,
+    es_tail_fraction: float = 0.10,
+) -> dict[str, Any]:
+    """Lossless CPE non-negative hard-gate first-token KL with Expected Shortfall tail reporting (#1408).
+
+    Because per-prompt first-token KL satisfies ``d_j >= 0`` (Gibbs' inequality, clamped at 0.0 against float64
+    cancellation), once the running float64 sum ``S_k`` over ``k`` evaluated prompts satisfies
+    ``(S_k / m) > threshold`` (the exact same IEEE-754 expression as full evaluation), the trial is mathematically
+    certified to fail ``KL <= threshold`` even if every remaining prompt had ``KL = 0``. Stopping immediately
+    produces 100% identical pass/fail decisions to full evaluation while skipping remaining forward passes
+    (Xing 2026, arXiv:2612.40978).
+
+    When all ``m`` prompts complete (not early-stopped), also computes the upper-tail Expected Shortfall KL
+    (default top-10% CVaR) and records the shared fixed prompt-set SHA-256 digest (Zhong 2026, arXiv:2612.30107).
+    """
+    from ..edit.scorers import expected_shortfall, prompt_set_sha256
+
+    if threshold is not None:
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or math.isnan(float(threshold))
+            or float(threshold) < 0.0
+        ):
+            raise ValueError(f"threshold must be None or >= 0.0 (not NaN), got {threshold!r} (issue #1408)")
+    if isinstance(batch_size, bool) or int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r} (issue #1408)")
+    if (
+        isinstance(es_tail_fraction, bool)
+        or not isinstance(es_tail_fraction, (int, float))
+        or not math.isfinite(float(es_tail_fraction))
+        or not (0.0 < float(es_tail_fraction) <= 1.0)
+    ):
+        raise ValueError(f"es_tail_fraction must be in (0, 1], got {es_tail_fraction!r} (issue #1408)")
+
+    eff_device = device or real_device(model_base)
+    if not isinstance(eff_device, torch.device):
+        eff_device = torch.device(eff_device)
+
+    prompts = list(prompt_set.prompts)
+    total_prompts = len(prompts)
+    p_hash = prompt_set_sha256(prompts)
+    eff_thr = (float(threshold) if (threshold is not None and math.isfinite(float(threshold))) else None)
+    if total_prompts == 0:
+        return {
+            "kl": 0.0,
+            "kl_exact": 0.0,
+            "kl_lower_bound": 0.0,
+            "kl_ok": (True if threshold is not None else None),
+            "passed_threshold": (True if threshold is not None else None),
+            "kl_es": None,
+            "kl_es_tail_fraction": float(es_tail_fraction),
+            "per_prompt_kl": [],
+            "early_stopped": False,
+            "evaluated_prompts": 0,
+            "total_prompts": 0,
+            "remaining_prompts": 0,
+            "queries_saved": 0,
+            "cumulative_sum": 0.0,
+            "threshold": (float(threshold) if threshold is not None else None),
+            "threshold_sum": (0.0 if eff_thr is not None else None),
+            "prompt_set_hash": p_hash,
+            "certificate": "nonneg_additive_hard_gate_v1",
+        }
+
+    total = 0.0
+    evaluated = 0
+    per_prompt: list[float] = []
+    early_stopped = False
+
+    for start in range(0, total_prompts, int(batch_size)):
+        batch = prompts[start : start + int(batch_size)]
+        inputs = _build_inputs(tokenizer, batch, eff_device)
+        base_logits = None
+        if base_cache is not None:
+            cached = base_cache.get(tuple(batch))
+            if cached is not None:
+                base_logits = _cached_row(cached, eff_device)
+                if cache_reads is not None:
+                    cache_reads["batches_read_from_cache"] = cache_reads.get("batches_read_from_cache", 0) + 1
+        if base_logits is None:
+            base_logits = _last_position_logits(model_base, inputs, eff_device)
+            if base_cache is not None:
+                base_cache[tuple(batch)] = base_logits.cpu()
+            if cache_reads is not None:
+                cache_reads["batches_forwarded"] = cache_reads.get("batches_forwarded", 0) + 1
+        edited_logits = _last_position_logits(model_edited, inputs, eff_device)
+        batch_kl = _kl(base_logits, edited_logits)
+        per_prompt.extend(float(v) for v in batch_kl.detach().cpu().tolist())
+        # Keep the exact same batch-sum accumulation order as `first_token_kl` for IEEE-754 identity!
+        total += float(batch_kl.sum().item())
+        evaluated += len(batch)
+        if eff_thr is not None and (not math.isfinite(total) or (total / total_prompts) > eff_thr):
+            if evaluated < total_prompts:
+                early_stopped = True
+            break
+
+    lb_mean = float(total / total_prompts)
+    remaining = total_prompts - evaluated
+    passed = (
+        None
+        if threshold is None
+        else (
+            bool(math.isfinite(total) and not early_stopped)
+            if eff_thr is None
+            else bool(math.isfinite(total) and lb_mean <= eff_thr and not early_stopped)
+        )
+    )
+    kl_es = None
+    if not early_stopped and all(math.isfinite(v) for v in per_prompt):
+        kl_es = expected_shortfall(per_prompt, tail_fraction=es_tail_fraction)
+
+    return {
+        "kl": lb_mean,
+        "kl_exact": (None if early_stopped else lb_mean),
+        "kl_lower_bound": lb_mean,
+        "kl_ok": passed,
+        "passed_threshold": passed,
+        "kl_es": kl_es,
+        "kl_es_tail_fraction": float(es_tail_fraction),
+        "per_prompt_kl": per_prompt,
+        "early_stopped": early_stopped,
+        "evaluated_prompts": evaluated,
+        "total_prompts": total_prompts,
+        "remaining_prompts": remaining,
+        "queries_saved": remaining,
+        "cumulative_sum": float(total),
+        "threshold": (float(threshold) if threshold is not None else None),
+        "threshold_sum": (float(eff_thr * total_prompts) if eff_thr is not None else None),
+        "prompt_set_hash": p_hash,
+        "certificate": "nonneg_additive_hard_gate_v1",
+    }
 
 
 @torch.no_grad()
