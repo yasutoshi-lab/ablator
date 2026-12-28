@@ -21,6 +21,7 @@ projections; routed experts are left untouched unless the run names a scope that
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -4503,3 +4504,622 @@ def scale_writer_columns(weight: torch.Tensor, scales: torch.Tensor) -> torch.Te
     with torch.no_grad():
         weight.copy_(scaled)
     return weight
+
+
+# ---------------------------------------------------------------------------
+# Online Iterative Orthogonal Peeling & MoE Shared-Path Priority helpers
+# (Dai & Xu 2026, arXiv:2612.35476, issue #1406)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MAX_LAYER_FROBENIUS_RATIO = 0.25
+
+
+def _tensor_bit_sha256(tensor: torch.Tensor) -> str:
+    """Exact bit-level SHA-256 digest of a tensor's raw bytes (BF16/FP16/FP32/FP64 lossless)."""
+    raw = tensor.detach().to("cpu").contiguous().view(torch.uint8)
+    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+
+
+def find_shared_path_modules(
+    model,
+    *,
+    targets: str = "out",
+    mhc_block_input: bool = False,
+    input_gain_mode: str = "auto",
+    path_check: bool = True,
+    classify_input: bool = True,
+) -> dict[str, Any]:
+    """MoE shared-path-first module preset: edits ONLY shared Attention/MLA + shared/dense MLP while keeping all
+    routed experts strictly read-only frozen (Dai & Xu 2026, arXiv:2612.35476; issue #924, #1406)."""
+    found = find_edit_modules(
+        model,
+        moe_experts="shared",
+        targets=targets,
+        mhc_block_input=mhc_block_input,
+        input_gain_mode=input_gain_mode,
+        path_check=path_check,
+        classify_input=classify_input,
+    )
+    # Defensive invariant: shared-path priority must never include any routed expert or fused routed tensor.
+    routed_leaks = [
+        name for name in (*found.get("attn", ()), *found.get("mlp", ())) if classify_expert(name) == "routed"
+    ] + [
+        entry["parameter"]
+        for entry in found.get("fused", ())
+        if classify_expert(entry["parameter"]) == "routed"
+    ]
+    if routed_leaks:
+        raise RuntimeError(
+            f"find_shared_path_modules unexpectedly included routed expert tensors: {routed_leaks[:4]} (issue #1406)"
+        )
+    found["moe_shared_priority"] = True
+    found["routed_experts_frozen"] = True
+    return found
+
+
+def snapshot_routed_expert_checksums(model) -> dict[str, str]:
+    """Snapshot bit-level SHA-256 digests of every routed expert parameter (and router gate) under the text decoder
+    so MoE shared-path-first runs can prove routed experts remained 100% bit-invariant (issue #1406)."""
+    decoder_path, _ = text_decoder_layers(model)
+    decoder_prefix = f"{decoder_path}." if decoder_path else ""
+    checksums: dict[str, str] = {}
+    for name, _param in model.named_parameters():
+        if decoder_prefix and not name.startswith(decoder_prefix):
+            continue
+        mod_path = name.rsplit(".", 1)[0] if "." in name else name
+        if classify_expert(name) != "routed" and not is_gate(mod_path) and router_side_word(mod_path) is None:
+            continue
+        tensor = edit_param(model, name, hold=False)
+        if tensor is None or tensor.device.type == "meta":
+            continue
+        checksums[name] = _tensor_bit_sha256(tensor)
+    return checksums
+
+
+def verify_routed_experts_frozen(
+    model,
+    before_checksums: Mapping[str, str],
+    *,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Verify every snapshotted routed expert and router parameter is bit-identical to ``before_checksums`` (#1406)."""
+    after = snapshot_routed_expert_checksums(model)
+    mutated: list[str] = []
+    missing: list[str] = []
+    for name, digest in before_checksums.items():
+        if name not in after:
+            missing.append(name)
+        elif after[name] != digest:
+            mutated.append(name)
+    verified = (len(mutated) == 0) and (len(missing) == 0)
+    rec = {
+        "verified": bool(verified),
+        "has_routed_experts": any(classify_expert(name) == "routed" for name in before_checksums),
+        "checked_parameters": len(before_checksums),
+        "mutated_parameters": mutated,
+        "missing_parameters": missing,
+    }
+    if strict and not verified:
+        raise RuntimeError(
+            f"MoE shared-path priority invariant violated: routed experts mutated={mutated[:4]}, "
+            f"missing={missing[:4]} (issue #1406)"
+        )
+    return rec
+
+
+def _resolve_tracked_tensor(model, name: str, *, hold: bool = True) -> tuple[torch.Tensor | None, bool]:
+    """Return ``(tensor, is_fused_param)`` for either a module path (`edit_tensor`) or a parameter path (`edit_param`)."""
+    try:
+        W = edit_tensor(model, name, hold=hold)
+    except AttributeError:
+        W = None
+    if W is not None:
+        return W, False
+    try:
+        P = edit_param(model, name, hold=hold)
+    except AttributeError:
+        return None, False
+    if P is None:
+        return None, False
+    return P, (P.dim() == 3)
+
+
+def _resolve_tracked_bias(model, name: str, *, hold: bool = True) -> tuple[torch.Tensor | None, bool]:
+    """Return ``(bias_tensor, is_fused_bias)`` for a module path or fused parameter path, else ``(None, False)``."""
+    try:
+        mod = model.get_submodule(name)
+    except AttributeError:
+        mod = None
+    if mod is not None:
+        b = getattr(mod, "bias", None)
+        if isinstance(b, torch.Tensor):
+            try:
+                b_real = edit_param(model, f"{name}.bias", hold=hold)
+            except AttributeError:
+                b_real = b
+            if b_real is not None and b_real.device.type != "meta":
+                return b_real, False
+        return None, False
+    fb = fused_bias(model, name, hold=hold)
+    if fb is not None and fb.device.type != "meta":
+        return fb, True
+    return None, False
+
+
+def snapshot_module_weights(model, module_names: Sequence[str]) -> dict[str, torch.Tensor]:
+    """Snapshot detached CPU float32 weight copies for ``module_names`` (dense/shared modules or fused params, #1406)."""
+    snaps: dict[str, torch.Tensor] = {}
+    for name in module_names:
+        if name in snaps:
+            continue
+        W, _ = _resolve_tracked_tensor(model, name, hold=False)
+        if W is None or W.device.type == "meta":
+            continue
+        snaps[name] = W.detach().to(device="cpu", dtype=torch.float32).clone()
+    return snaps
+
+
+def snapshot_module_biases(model, module_names: Sequence[str]) -> dict[str, torch.Tensor]:
+    """Snapshot detached CPU float32 bias copies for any module/fused parameter in ``module_names`` carrying a bias."""
+    snaps: dict[str, torch.Tensor] = {}
+    for name in module_names:
+        if name in snaps:
+            continue
+        b, _ = _resolve_tracked_bias(model, name, hold=False)
+        if b is None or b.device.type == "meta":
+            continue
+        snaps[name] = b.detach().to(device="cpu", dtype=torch.float32).clone()
+    return snaps
+
+
+def compute_layer_frobenius_ratios(
+    model,
+    baseline_weights: Mapping[str, torch.Tensor],
+) -> dict[str, Any]:
+    """Compute cumulative per-layer relative Frobenius change ``||W_cur,l - W_0,l||_F / ||W_0,l||_F`` in float64
+    against unedited baseline weights ``baseline_weights`` (Dai & Xu 2026, arXiv:2612.35476, issue #1406)."""
+    layer_delta_sq: dict[int, float] = {}
+    layer_base_sq: dict[int, float] = {}
+    per_module: dict[str, float] = {}
+
+    for name, w0 in baseline_weights.items():
+        W, _ = _resolve_tracked_tensor(model, name, hold=False)
+        if W is None or W.device.type == "meta":
+            continue
+        w0_64 = w0.detach().to(device="cpu", dtype=torch.float64)
+        wc_64 = W.detach().to(device="cpu", dtype=torch.float64)
+        base_sq = float((w0_64 ** 2).sum().item())
+        delta_sq = float(((wc_64 - w0_64) ** 2).sum().item())
+        per_module[name] = (math.sqrt(delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
+        lyr = _layer_index(name)
+        layer_delta_sq[lyr] = layer_delta_sq.get(lyr, 0.0) + delta_sq
+        layer_base_sq[lyr] = layer_base_sq.get(lyr, 0.0) + base_sq
+
+    by_layer: dict[int, float] = {}
+    for lyr in sorted(layer_base_sq):
+        bsq = layer_base_sq[lyr]
+        dsq = layer_delta_sq[lyr]
+        by_layer[lyr] = (math.sqrt(dsq) / math.sqrt(bsq)) if bsq > 0.0 else 0.0
+
+    max_ratio = max(by_layer.values()) if by_layer else 0.0
+    return {
+        "by_layer": by_layer,
+        "per_module": per_module,
+        "max_observed_ratio": float(max_ratio),
+    }
+
+
+def enforce_layer_frobenius_cap(
+    model,
+    baseline_weights: Mapping[str, torch.Tensor],
+    *,
+    max_layer_frobenius_ratio: float = DEFAULT_MAX_LAYER_FROBENIUS_RATIO,
+    prev_weights: Mapping[str, torch.Tensor] | None = None,
+    prev_biases: Mapping[str, torch.Tensor] | None = None,
+    undo=None,
+) -> dict[str, Any]:
+    """Enforce cumulative per-layer relative Frobenius cap ``||W_cur,l - W_0,l||_F / ||W_0,l||_F <= max_ratio``
+    (Dai & Xu 2026: ``<= 0.25``, arXiv:2612.35476, issue #1406).
+
+    When ``prev_weights`` (pre-round snapshots ``W_{t-1}``) are provided, solves the exact float64 quadratic for
+    the largest scale ``s in [0, 1]`` on the current round's increment ``delta = W_cur - W_{t-1}`` so that
+    ``||W_{t-1} + s * delta - W_0||_F <= max_ratio * ||W_0||_F`` (with post-cast BF16 verification backoff).
+    When ``prev_weights`` is None, radially rescales ``W_cur - W_0`` directly.
+    """
+    if (
+        isinstance(max_layer_frobenius_ratio, bool)
+        or not isinstance(max_layer_frobenius_ratio, (int, float))
+        or not math.isfinite(float(max_layer_frobenius_ratio))
+        or float(max_layer_frobenius_ratio) <= 0.0
+    ):
+        raise ValueError(
+            f"max_layer_frobenius_ratio must be finite and > 0.0, got {max_layer_frobenius_ratio!r} (issue #1406)"
+        )
+    cap = float(max_layer_frobenius_ratio)
+    before = compute_layer_frobenius_ratios(model, baseline_weights)
+
+    by_layer_names: dict[int, list[str]] = {}
+    for name in baseline_weights:
+        by_layer_names.setdefault(_layer_index(name), []).append(name)
+
+    capped_layers: list[int] = []
+    scale_by_layer: dict[int, float] = {}
+
+    for lyr, names in sorted(by_layer_names.items()):
+        ratio_before = before["by_layer"].get(lyr, 0.0)
+        if ratio_before <= cap:
+            scale_by_layer[lyr] = 1.0
+            continue
+
+        base_sq = 0.0
+        prev_delta_sq = 0.0
+        inc_sq = 0.0
+        cross = 0.0
+        entries: list[tuple[str, torch.Tensor, bool, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+        for name in names:
+            W, is_fused = _resolve_tracked_tensor(model, name)
+            if W is None or W.device.type == "meta":
+                continue
+            w0 = baseline_weights[name].detach().to(device="cpu", dtype=torch.float64)
+            wc = W.detach().to(device="cpu", dtype=torch.float64)
+            wp = (
+                prev_weights[name].detach().to(device="cpu", dtype=torch.float64)
+                if (prev_weights is not None and name in prev_weights)
+                else w0
+            )
+            d_prev = wp - w0
+            d_inc = wc - wp
+            base_sq += float((w0 ** 2).sum().item())
+            prev_delta_sq += float((d_prev ** 2).sum().item())
+            inc_sq += float((d_inc ** 2).sum().item())
+            cross += float((d_prev * d_inc).sum().item())
+            entries.append((name, W, is_fused, w0, wp, d_inc))
+
+        target_sq = (cap * cap) * base_sq
+        c_term = prev_delta_sq - target_sq
+        b_term = 2.0 * cross
+        disc = b_term * b_term - 4.0 * inc_sq * c_term
+        if inc_sq <= 1e-24 or disc < 0.0:
+            s = 0.0
+            s_center = 0.0
+        else:
+            s = max(0.0, min(1.0, (-b_term + math.sqrt(disc)) / (2.0 * inc_sq)))
+            s_center = max(0.0, min(1.0, -b_term / (2.0 * inc_sq)))
+
+        # Apply scaling and verify post-dtype-cast ratio stays <= cap (handles BF16/FP32 rounding cleanly).
+        fused_touched: set[str] = set()
+        accepted_s: float | None = None
+        s_init = s
+        for shrink in (0.0, 1e-6, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 5e-2, 1e-1):
+            s = s_center + (1.0 - shrink) * (s_init - s_center)
+            cast_delta_sq = 0.0
+            written_tensors: list[tuple[str, torch.Tensor, bool, torch.Tensor]] = []
+            for ename, W, is_fused, w0, wp, d_inc in entries:
+                cand = (wp + s * d_inc).to(device=W.device, dtype=W.dtype)
+                cand_cpu = cand.detach().to(device="cpu", dtype=torch.float64)
+                cast_delta_sq += float(((cand_cpu - w0) ** 2).sum().item())
+                written_tensors.append((ename, W, is_fused, cand))
+            cast_ratio = (math.sqrt(cast_delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
+            if cast_ratio <= cap + 1e-12:
+                for ename, W, is_fused, cand in written_tensors:
+                    if undo is not None and hasattr(undo, "hold"):
+                        undo.hold(W)
+                    with torch.no_grad():
+                        W.copy_(cand)
+                    if is_fused and "." in ename:
+                        fused_touched.add(ename.rsplit(".", 1)[0])
+                accepted_s = float(s)
+                break
+            if abs(s - s_center) <= 1e-12:
+                break
+        if accepted_s is None:
+            # Try exact closest point s_center if distinct from 0, else fall back conservatively to wp.
+            s_try = s_center
+            cast_delta_sq = 0.0
+            written_center: list[tuple[str, torch.Tensor, bool, torch.Tensor]] = []
+            for ename, W, is_fused, w0, wp, d_inc in entries:
+                cand = (wp + s_try * d_inc).to(device=W.device, dtype=W.dtype)
+                cand_cpu = cand.detach().to(device="cpu", dtype=torch.float64)
+                cast_delta_sq += float(((cand_cpu - w0) ** 2).sum().item())
+                written_center.append((ename, W, is_fused, cand))
+            center_ratio = (math.sqrt(cast_delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
+            if center_ratio <= cap + 1e-12:
+                accepted_s = float(s_try)
+                for ename, W, is_fused, cand in written_center:
+                    if undo is not None and hasattr(undo, "hold"):
+                        undo.hold(W)
+                    with torch.no_grad():
+                        W.copy_(cand)
+                    if is_fused and "." in ename:
+                        fused_touched.add(ename.rsplit(".", 1)[0])
+            else:
+                accepted_s = 0.0
+                for ename, W, is_fused, _w0, wp, _d_inc in entries:
+                    if undo is not None and hasattr(undo, "hold"):
+                        undo.hold(W)
+                    with torch.no_grad():
+                        W.copy_(wp.to(device=W.device, dtype=W.dtype))
+                    if is_fused and "." in ename:
+                        fused_touched.add(ename.rsplit(".", 1)[0])
+
+        # Scale corresponding layer bias increments by the exact same `accepted_s` so weight and bias
+        # projections never diverge under Frobenius capping (Claude M2, #262, #1406).
+        if prev_biases is not None:
+            for ename in names:
+                if ename not in prev_biases:
+                    continue
+                b_tensor, is_fb = _resolve_tracked_bias(model, ename, hold=True)
+                if b_tensor is None or b_tensor.device.type == "meta":
+                    continue
+                bp = prev_biases[ename].detach().to(device="cpu", dtype=torch.float64)
+                bc = b_tensor.detach().to(device="cpu", dtype=torch.float64)
+                b_scaled = (bp + accepted_s * (bc - bp)).to(device=b_tensor.device, dtype=b_tensor.dtype)
+                if undo is not None and hasattr(undo, "hold"):
+                    undo.hold(b_tensor)
+                with torch.no_grad():
+                    b_tensor.copy_(b_scaled)
+                if is_fb and "." in ename:
+                    fused_touched.add(ename.rsplit(".", 1)[0])
+
+        for mod_name in sorted(fused_touched):
+            _sync_model_hot_experts(model, undo=undo, module=mod_name)
+
+        capped_layers.append(lyr)
+        scale_by_layer[lyr] = round(float(accepted_s), 6)
+
+    after = compute_layer_frobenius_ratios(model, baseline_weights)
+    return {
+        "max_layer_frobenius_ratio": cap,
+        "max_observed_ratio_before": float(before["max_observed_ratio"]),
+        "max_observed_ratio_after": float(after["max_observed_ratio"]),
+        "capped_layers": capped_layers,
+        "scale_by_layer": scale_by_layer,
+        "by_layer_before": {str(k): round(v, 6) for k, v in before["by_layer"].items()},
+        "by_layer_after": {str(k): round(v, 6) for k, v in after["by_layer"].items()},
+    }
+
+
+def find_shared_swiglu_read_modules(
+    model,
+    *,
+    layers: Sequence[int] | None = None,
+) -> list[str]:
+    """Locate non-routed (dense or MoE shared-expert) SwiGLU read-side ``gate_proj`` / ``up_proj`` / ``gate_up_proj``
+    linear modules for opt-in write-side-saturated fallback (Dai & Xu 2026, arXiv:2612.35476; issue #1164, #1406)."""
+    decoder_path, _ = text_decoder_layers(model)
+    decoder_prefix = f"{decoder_path}." if decoder_path else ""
+    layer_filter = None if layers is None else {int(l) for l in layers}
+    found: list[str] = []
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        if decoder_prefix and not name.startswith(decoder_prefix):
+            continue
+        leaf = name.split(".")[-1]
+        if leaf not in EXPERT_GATE_UP_SUFFIXES:
+            continue
+        if is_gate(name) or classify_expert(name) == "routed":
+            continue
+        lyr = _decoder_layer_number(name)
+        if lyr is None:
+            continue
+        if layer_filter is not None and lyr not in layer_filter:
+            continue
+        found.append(name)
+    return found
+
+
+@torch.no_grad()
+def collect_swiglu_input_means(
+    model,
+    tokenizer,
+    prompts: Sequence[str] | Any,
+    *,
+    layers: Sequence[int] | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+    position: str = "last",
+) -> dict[int, torch.Tensor]:
+    """Collect benign SwiGLU MLP input mean vectors ``mu_l`` per layer on non-routed ``up_proj`` / ``gate_proj`` /
+    ``gate_up_proj`` modules so ``gate_up_mode='orthogonalize_gate'`` protects ``W_gate @ mu_l`` (#1164, #1406)."""
+    from ..extract.sparse_columns import collect_writer_inputs
+
+    read_mods = find_shared_swiglu_read_modules(model, layers=layers)
+    # Pick one representative module per layer (gate_proj / up_proj / gate_up_proj share the same MLP input).
+    rep_by_layer: dict[int, str] = {}
+    for name in read_mods:
+        lyr = _decoder_layer_number(name)
+        if lyr is not None and lyr not in rep_by_layer:
+            rep_by_layer[lyr] = name
+    if not rep_by_layer:
+        return {}
+    collected = collect_writer_inputs(
+        model,
+        tokenizer,
+        prompts,
+        list(rep_by_layer.values()),
+        batch_size=batch_size,
+        device=device,
+        position=position,
+    )
+    means: dict[int, torch.Tensor] = {}
+    for lyr, mod_name in sorted(rep_by_layer.items()):
+        acts = collected.get(mod_name)
+        if acts is not None and acts.shape[0] > 0:
+            means[lyr] = acts.to(torch.float64).mean(dim=0).to(torch.float32)
+    return means
+
+
+def apply_shared_swiglu_read_edit(
+    model,
+    direction: torch.Tensor,
+    *,
+    layer_alphas: Mapping[int, float],
+    gate_up_mode: str = "up_only",
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+    norm_mode: str = "none",
+    rows_by_layer: Mapping[int, int] | None = None,
+    undo=None,
+) -> dict[str, Any]:
+    """Opt-in read-side SwiGLU fallback on non-routed (dense/shared) ``gate_proj`` / ``up_proj`` / ``gate_up_proj``
+    when write-side layers saturate their KL/Frobenius budget, preserving `#1164` SwiGLU implicit-bias ``mu_l``
+    protection while keeping all routed MoE experts strictly frozen (arXiv:2612.35476, arXiv:2612.14224, #1406)."""
+    if gate_up_mode not in GATE_UP_MODES:
+        raise ValueError(f"gate_up_mode must be one of {GATE_UP_MODES}, got {gate_up_mode!r} (issue #1164)")
+    r = normalize_direction(direction)
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    if rows_by_layer is None:
+        refuse_not_orthonormal(rows, "apply_shared_swiglu_read_edit")
+    hidden_dim = int(rows.shape[-1])
+
+    def _rows_for(layer: int) -> tuple[torch.Tensor, list[int]]:
+        if rows_by_layer is not None:
+            if layer not in rows_by_layer:
+                return rows[:0], []
+            idx = int(rows_by_layer[layer])
+            row = rows[idx : idx + 1]
+            if float(row.norm().item()) <= 1e-12:
+                return rows[:0], []
+            return row, [idx]
+        return rows, list(range(int(rows.shape[0])))
+
+    def _gate_diag(
+        W_before: torch.Tensor,
+        W_after: torch.Tensor,
+        mu_vec: torch.Tensor | None,
+        cos_val: float | None,
+    ) -> dict[str, Any]:
+        diag: dict[str, Any] = {"cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None}
+        if mu_vec is not None:
+            mu64 = mu_vec.to(device=W_before.device, dtype=torch.float64).reshape(-1)
+            gb = W_before.detach().to(torch.float64) @ mu64
+            ga = W_after.detach().to(torch.float64) @ mu64
+            denom = max(float(gb.norm().item()), 1e-12)
+            diag["gate_mu_preservation_error"] = round(float((ga - gb).norm().item()) / denom, 8)
+        return diag
+
+    active_layers = [int(l) for l, a in layer_alphas.items() if float(a) != 0.0]
+    candidates = find_shared_swiglu_read_modules(model, layers=active_layers)
+    mod_stats: dict[str, Any] = {}
+    layers_edited: set[int] = set()
+    max_mu_err = 0.0
+
+    for name in candidates:
+        lyr = _decoder_layer_number(name)
+        if lyr is None:
+            continue
+        alpha = float(layer_alphas.get(lyr, 0.0))
+        if alpha == 0.0:
+            continue
+        read_rows, row_numbers = _rows_for(lyr)
+        if read_rows.shape[0] == 0:
+            continue
+        leaf = name.split(".")[-1]
+        if leaf == "gate_proj" and gate_up_mode == "up_only":
+            mod_stats[name] = {
+                "layer": lyr,
+                "applied": False,
+                "reason": "gate_proj protected under gate_up_mode='up_only' (SwiGLU implicit bias, issue #1164)",
+            }
+            continue
+        W = edit_tensor(model, name)
+        if W is None or W.device.type == "meta":
+            continue
+        if W.dtype not in EDITABLE_WEIGHT_DTYPES:
+            raise ValueError(f"{name} holds quantized dtype {W.dtype}; pass unquantized BF16/FP32 weights (#965)")
+        if int(W.shape[1]) != hidden_dim:
+            continue
+
+        compute = projection_compute_dtype(W, None)
+        r_read = read_rows.to(device=W.device, dtype=compute)
+        mu_vec = _resolve_swiglu_mean_for_layer(swiglu_input_means, lyr, hidden_dim)
+        W_orig = W.detach()
+        fro_before = float(W_orig.norm().item())
+        diag: dict[str, Any] = {}
+
+        if leaf == "gate_up_proj" and W.dim() == 2 and int(W.shape[0]) % 2 == 0:
+            half = int(W.shape[0]) // 2
+            gate_w = W_orig[:half]
+            up_w = W_orig[half:]
+            up_new, _, _, _ = edit_one_tensor(up_w, r_read, alpha, None, norm_mode, side="in")
+            if gate_up_mode == "up_only":
+                gate_new = gate_w.clone()
+                diag = _gate_diag(gate_w, gate_new, mu_vec, None)
+            elif gate_up_mode == "orthogonalize_gate":
+                if mu_vec is None:
+                    raise ValueError(
+                        f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {lyr} (issue #1164)"
+                    )
+                r_gate, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+                if r_gate is None:
+                    gate_new = gate_w.clone()
+                else:
+                    gate_new, _, _, _ = edit_one_tensor(gate_w, r_gate, alpha, None, norm_mode, side="in")
+                diag = _gate_diag(gate_w, gate_new.to(W.dtype), mu_vec, cos_val)
+            else:
+                gate_new, _, _, _ = edit_one_tensor(gate_w, r_read, alpha, None, norm_mode, side="in")
+                cos_val = (
+                    orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))[1]
+                    if mu_vec is not None
+                    else None
+                )
+                diag = _gate_diag(gate_w, gate_new.to(W.dtype), mu_vec, cos_val)
+            written = torch.cat([gate_new.to(W.dtype), up_new.to(W.dtype)], dim=0)
+            if undo is not None:
+                undo.hold(W)
+            with torch.no_grad():
+                W.copy_(written)
+        elif leaf == "gate_proj" and gate_up_mode == "orthogonalize_gate":
+            if mu_vec is None:
+                raise ValueError(
+                    f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {lyr} (issue #1164)"
+                )
+            r_gate, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+            if r_gate is None:
+                mod_stats[name] = {
+                    "layer": lyr,
+                    "applied": False,
+                    "reason": "direction collinear with swiglu_input_means; gate_proj left untouched (#1164)",
+                    **_gate_diag(W_orig, W_orig, mu_vec, cos_val),
+                }
+                continue
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_gate, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            if undo is not None:
+                written = undo.record(W, written, right=r_gate.reshape(-1, hidden_dim), name=name)
+            with torch.no_grad():
+                W.copy_(written)
+        else:
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            if leaf == "gate_proj" and mu_vec is not None:
+                _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+                diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            if undo is not None:
+                written = undo.record(W, written, right=r_read.reshape(-1, hidden_dim), name=name)
+            with torch.no_grad():
+                W.copy_(written)
+
+        if diag.get("gate_mu_preservation_error") is not None:
+            max_mu_err = max(max_mu_err, float(diag["gate_mu_preservation_error"]))
+        layers_edited.add(lyr)
+        mod_stats[name] = {
+            "layer": lyr,
+            "applied": True,
+            "alpha": alpha,
+            "side": "in",
+            "gate_up_mode": gate_up_mode,
+            "rows": list(row_numbers),
+            "fro_before": round(fro_before, 6),
+            "fro_after": round(float(W.detach().norm().item()), 6),
+            **diag,
+        }
+
+    return {
+        "gate_up_mode": gate_up_mode,
+        "layers_edited": sorted(layers_edited),
+        "modules": mod_stats,
+        "max_gate_mu_preservation_error": round(max_mu_err, 8),
+    }
