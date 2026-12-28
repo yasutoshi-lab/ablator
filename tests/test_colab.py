@@ -1454,7 +1454,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
     # 7d. Positive identity-validated paths with REAL /proc/<pid>/stat starttime:
     #     (i) EXITED driver leaving a sanitized-env (`env -i`, NO nonce!) child in its PGID/SID IS still reaped!
-    #     (ii) LIVE driver + sanitized-env child IS killed by both _build_remote_validated_term_script and reaper!
+    #     (ii) LIVE driver + sanitized-env child IS killed by _build_remote_validated_term_script!
     def _read_real_starttime(pid: int) -> int:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         rp = raw.rfind(")")
@@ -1740,3 +1740,80 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert ("stop_session", "sess-r4") in r_pb_bud.calls
     rec_pb_cut = json.loads((tmp_path / "runs/test/pb-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
     assert rec_pb_cut["phase_b_stop_verified"] is True
+
+    # 9c. Single-phase budget cutoff (--hf-token-all-phases) ALSO runs verified TERM->KILL stop reaper BEFORE pull!
+    class _SinglePhaseBudgetCutoffRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            bal = 930.0 if self.u_calls >= 3 else 1000.0
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_calls += 1
+            self.calls.append(("ssh_run_bytes", session_name))
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:1:\nwork\n", stderr=b"")
+
+    r_sp_bud = _SinglePhaseBudgetCutoffRunner(session_info=good_sess, hw=good_hw)
+    orig_mon_r9 = colab.monitor_remote_job
+
+    def _fast_usage_mon(*args, **kwargs):
+        kwargs["initial_last_usage_check"] = float("-inf")
+        return orig_mon_r9(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "monitor_remote_job", _fast_usage_mon)
+        rc_sp_cut = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/sp-budget-cutoff",
+            session_name="sess-r4",
+            hf_token_all_phases=True,
+            cu_budget=50.0,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_sp_bud,
+        )
+    assert rc_sp_cut == 124
+    assert r_sp_bud.reap_calls == 1, "Single-phase budget cutoff MUST run verified TERM->KILL stop reaper"
+    rec_sp_cut = json.loads((tmp_path / "runs/test/sp-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_cut["driver_stop_verified"] is True
+
+    # 10. Invalid poll-header alive field is retried instead of aborting a running job, AND 12 consecutive
+    #     malformed headers with cu_budget=None fail cleanly with RuntimeError instead of hanging forever!
+    class _BadAliveThenOkRunner:
+        def __init__(self):
+            self.calls = 0
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:garbage:\n", stderr=b"")
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:0\n", stderr=b"")
+
+    bad_alive_r = _BadAliveThenOkRunner()
+    assert colab.monitor_remote_job(
+        bad_alive_r, "sess-ba", local_log_path=tmp_path / "ba.log", poll_seconds=0.0, stream_to_stdout=False
+    ) == (0, False)
+    assert bad_alive_r.calls == 2
+
+    class _AlwaysMalformedHeaderRunner:
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__::1:\n", stderr=b"")
+
+    with pytest.raises(RuntimeError, match="consecutive malformed poll headers"):
+        colab.monitor_remote_job(
+            _AlwaysMalformedHeaderRunner(),
+            "sess-mf",
+            local_log_path=tmp_path / "mf.log",
+            poll_seconds=0.0,
+            stream_to_stdout=False,
+        )
