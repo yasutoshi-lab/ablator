@@ -1421,7 +1421,12 @@ def load_eval_results(run_dir: Path, unreadable: dict[str, str] | None = None) -
         return results
     cut: set[str] = set()
     for path in sorted(eval_dir.rglob("*.json")):
+        if path.name.startswith("."):
+            continue
         rel = path.relative_to(eval_dir)
+        if rel.parts and rel.parts[0] == "capability" and "tasks" in rel.parts:
+            # Per-task resume staging files live under eval/capability/.../tasks/; merged outputs live above.
+            continue
         key = str(rel.with_suffix("")).replace("/", ".")
         try:
             with open(path, encoding="utf-8") as f:

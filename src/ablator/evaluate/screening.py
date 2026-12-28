@@ -242,92 +242,9 @@ def merge_grouped_lm_eval_outputs(
     group_entries: Sequence[tuple[str, Mapping[str, Any]]],
 ) -> dict[str, Any]:
     """Merge multiple per-limit lm-eval group outputs into a single normalized record under ``parent_dir``."""
-    parent_dir.mkdir(parents=True, exist_ok=True)
-    merged_tasks: list[str] = []
-    merged_scores: dict[str, Any] = {}
-    merged_configs: dict[str, Any] = {}
-    merged_task_hashes: dict[str, Any] = {}
-    merged_versions: dict[str, Any] = {}
-    merged_group_subtasks: dict[str, list[str]] = {}
-    merged_groups: dict[str, Any] = {}
-    merged_sample_logs: list[str] = []
-    first_meta: Mapping[str, Any] = {}
+    from .capability_checkpoints import merge_task_lm_eval_outputs
 
-    for rel_sub, res in group_entries:
-        if not first_meta and isinstance(res, Mapping):
-            first_meta = res
-        for t in (res.get("tasks") or ()):
-            if str(t) not in merged_tasks:
-                merged_tasks.append(str(t))
-        if isinstance(res.get("scores"), Mapping):
-            merged_scores.update(dict(res["scores"]))
-        for log_rel in (res.get("sample_logs_written") or ()):
-            prefixed = f"{rel_sub}/{log_rel}" if rel_sub else str(log_rel)
-            if prefixed not in merged_sample_logs:
-                merged_sample_logs.append(prefixed)
-        res_file = res.get("results_file")
-        if isinstance(res_file, str) and res_file:
-            raw_path = parent_dir / rel_sub / res_file
-            if raw_path.is_file():
-                try:
-                    raw = json.loads(raw_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    raw = None
-                if isinstance(raw, dict):
-                    if isinstance(raw.get("configs"), dict):
-                        merged_configs.update(raw["configs"])
-                    if isinstance(raw.get("task_hashes"), dict):
-                        merged_task_hashes.update(raw["task_hashes"])
-                    if isinstance(raw.get("versions"), dict):
-                        merged_versions.update(raw["versions"])
-                    if isinstance(raw.get("group_subtasks"), dict):
-                        for grp, subs in raw["group_subtasks"].items():
-                            if isinstance(subs, list):
-                                bucket = merged_group_subtasks.setdefault(str(grp), [])
-                                for s in subs:
-                                    s_str = str(s)
-                                    if s_str not in bucket:
-                                        bucket.append(s_str)
-                    if isinstance(raw.get("groups"), dict):
-                        merged_groups.update(raw["groups"])
-
-    merged_results_name = "lm_eval_results_merged.json"
-    (parent_dir / merged_results_name).write_text(
-        json.dumps(
-            {
-                "results": merged_scores,
-                "configs": merged_configs,
-                "task_hashes": merged_task_hashes,
-                "versions": merged_versions,
-                "group_subtasks": merged_group_subtasks,
-                "groups": merged_groups,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    normalized: dict[str, Any] = {
-        "lm_eval_version": first_meta.get("lm_eval_version", "unknown"),
-        "tasks": merged_tasks,
-        "model": first_meta.get("model"),
-        "model_backend": first_meta.get("model_backend", "hf"),
-        "model_args": first_meta.get("model_args"),
-        "prompt_format": first_meta.get("prompt_format"),
-        "revision": first_meta.get("revision"),
-        "visible_card": first_meta.get("visible_card"),
-        "scores": merged_scores,
-        "results_file": merged_results_name,
-        "sample_logs_written": sorted(merged_sample_logs),
-    }
-    for opt_key in ("chat_template_kwargs", "reasoning_effort", "system_instruction", "eval_profile", "thinking_mode"):
-        if opt_key in first_meta and first_meta[opt_key] is not None:
-            normalized[opt_key] = first_meta[opt_key]
-    (parent_dir / "normalized.json").write_text(
-        json.dumps(normalized, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return normalized
+    return merge_task_lm_eval_outputs(parent_dir, group_entries)
 
 
 def extract_candidate_refusal_rate(run_dir: Path) -> tuple[float | None, str]:

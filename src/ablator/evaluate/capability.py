@@ -16,12 +16,15 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 import yaml
 
@@ -546,6 +549,266 @@ def _lm_eval_version() -> str:
     return harness_version("lm_eval")
 
 
+def validate_requested_cap(
+    raw: Mapping[str, Any],
+    *,
+    requested_cap: Any,
+    model_backend: str,
+    results_location: str,
+) -> None:
+    """Verify no lm-eval task overrode the requested generation token cap (PR #628 review round 9)."""
+    if requested_cap is None:
+        return
+    other = {
+        task: cap
+        for task, config in (raw.get("configs") or {}).items()
+        # read the way the requested cap was, so `1e3` and `1000` are one cap (issue #817)
+        if (cap := harness_cap((config or {}).get("generation_kwargs") or {}, model_backend)) is not None
+        and str(cap) != str(requested_cap)
+    }
+    if other:
+        raise RuntimeError(
+            f"the cap named for this run is {requested_cap!r}, but under the {model_backend} "
+            f"backend these tasks ran under their own: {other}; the harness's results stay in "
+            f"{results_location} and are not read as a run under the named cap"
+        )
+
+
+def build_normalized_lm_eval_record(
+    *,
+    raw: Mapping[str, Any],
+    out_dir: Path,
+    chosen: Path,
+    sample_logs_written: list[str],
+    tasks: list[str],
+    model_path: str,
+    model_backend: str,
+    model_args: str | None,
+    prompt_format: str,
+    revision: str | None,
+    visible_card: int | str | None,
+    effective_ct_kwargs: dict[str, Any] | None,
+    effective_effort: dict[str, Any] | None,
+    effective_sys: str | None,
+    num_fewshot: int | None,
+    thinking_mode: str | None,
+    requested_cap: Any,
+    provider: str | None,
+    eval_profile: dict[str, Any] | None,
+    vllm_determinism: dict[str, Any] | None,
+    lm_eval_version: str,
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Construct the canonical `normalized.json` dict for one lm-eval execution."""
+    results = raw.get("results", raw)
+    normalized: dict[str, Any] = {
+        "lm_eval_version": lm_eval_version,
+        "tasks": list(tasks),
+        "model": model_path,
+        # The path the harness loaded through is part of the measurement, so the record names it rather than
+        # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
+        "model_backend": model_backend,
+        "model_args": model_args,
+        "prompt_format": prompt_format,
+        # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
+        # the edit was made from (issue #280).
+        "revision": revision,
+        "visible_card": visible_card,
+        # Keep the harness's entries verbatim: metric keys are version-specific
+        # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
+        "scores": results,
+        # The file the scores were read from, relative to the output dir so a reader in another working directory
+        # finds the same file, and the record names which of the harness's outputs it took (issue #175, PR #231
+        # review round 2).
+        "results_file": chosen.relative_to(out_dir).as_posix(),
+        # The per-item logs this call wrote, so a reused dir's earlier logs are not paired with these scores
+        # (issue #175, PR #231 review round 3).
+        "sample_logs_written": sorted(sample_logs_written),
+    }
+    if effective_ct_kwargs is not None:
+        normalized["chat_template_kwargs"] = dict(effective_ct_kwargs)
+    if effective_effort is not None:
+        normalized["reasoning_effort"] = dict(effective_effort)
+    if effective_sys is not None:
+        normalized["system_instruction"] = effective_sys
+    if num_fewshot is not None:
+        normalized["num_fewshot"] = int(num_fewshot)
+    if thinking_mode is not None:
+        normalized["thinking_mode"] = str(thinking_mode)
+    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool) and requested_cap > 0:
+        normalized["generation_budget"] = int(requested_cap)
+    if provider is not None:
+        from ..api_provider import (
+            assert_no_secrets_in_record,
+            classify_api_failures,
+            extract_response_model_id,
+        )
+
+        n_scored = sum(
+            1 for v in (results.values() if isinstance(results, dict) else ())
+            if isinstance(v, dict) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values())
+        )
+        api_fail = classify_api_failures(
+            stderr=stderr,
+            stdout=stdout,
+            returncode=returncode,
+            n_scored=n_scored,
+        )
+        normalized["provider"] = provider
+        normalized["api_failures"] = api_fail
+        resp_model = extract_response_model_id(raw)
+        if resp_model is not None:
+            normalized["response_model"] = resp_model
+        assert_no_secrets_in_record(normalized, environ=env)
+        if api_fail["all_failed"]:
+            raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
+    if eval_profile is not None:
+        normalized["eval_profile"] = copy.deepcopy(eval_profile)
+    if vllm_determinism is not None:
+        normalized["vllm_determinism"] = copy.deepcopy(vllm_determinism)
+    return normalized
+
+
+def _extract_gen_kwargs_for_key(extra: Sequence[str]) -> str | None:
+    """Extract canonical `--gen_kwargs` argument value from normalized extra CLI flags."""
+    if "--gen_kwargs" not in extra:
+        return None
+    start = extra.index("--gen_kwargs") + 1
+    end = next((i for i in range(start, len(extra)) if str(extra[i]).startswith("--")), len(extra))
+    val = " ".join(str(x) for x in extra[start:end]).strip()
+    return val or None
+
+
+def _set_linux_pdeathsig() -> None:
+    """In child process right after fork, request SIGTERM if the parent dies (e.g. OOM/SIGKILL/SIGHUP)."""
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _run_managed_subprocess(
+    cmd: list[str],
+    *,
+    env: Mapping[str, str] | None,
+) -> Any:
+    """Run an external lm-eval or worker subprocess with process-group signal cleanup.
+
+    Falls back directly to `subprocess.run` when tests monkeypatch `capability.subprocess.run`.
+    """
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": env,
+        "start_new_session": True,
+    }
+    if sys.platform.startswith("linux"):
+        popen_kwargs["preexec_fn"] = _set_linux_pdeathsig
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    terminated_by_sig: list[int] = []
+
+    def _kill_group(sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    prev_handlers: dict[int, Any] = {}
+    is_main_thread = False
+    try:
+        import threading
+
+        is_main_thread = threading.current_thread() is threading.main_thread()
+    except Exception:
+        is_main_thread = False
+
+    if is_main_thread:
+        def _forward_signal(signum: int, _frame: Any) -> None:
+            terminated_by_sig.append(signum)
+            _kill_group(signum)
+
+        handled_sigs = [signal.SIGTERM, signal.SIGINT]
+        if hasattr(signal, "SIGHUP"):
+            handled_sigs.append(signal.SIGHUP)
+        for sig in handled_sigs:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _forward_signal)
+            except (OSError, ValueError):
+                pass
+
+    try:
+        stdout, stderr = proc.communicate()
+    except BaseException:
+        _kill_group(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_group(signal.SIGKILL)
+            proc.wait()
+        raise
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        if proc.poll() is None:
+            _kill_group(signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _kill_group(signal.SIGKILL)
+                proc.wait()
+
+    if terminated_by_sig:
+        sig = terminated_by_sig[0]
+        if sig == signal.SIGINT:
+            raise KeyboardInterrupt()
+        raise SystemExit(128 + sig)
+
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def _raise_lm_eval_subprocess_failure(
+    proc: Any,
+    *,
+    provider: str | None,
+    env: Mapping[str, str] | None,
+) -> None:
+    if provider is not None:
+        from ..api_provider import classify_api_failures, sanitize_secret_text
+
+        safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
+        api_fail = classify_api_failures(
+            stderr=getattr(proc, "stderr", "") or "",
+            stdout=getattr(proc, "stdout", "") or "",
+            returncode=proc.returncode,
+        )
+        if api_fail["detected"]:
+            raise RuntimeError(
+                f"lm_eval failed with API provider errors ({', '.join(api_fail['categories'])}, "
+                f"exit {proc.returncode}):\n{safe_stderr}"
+            )
+        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
+    raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+
+
 def run_lm_eval(
     model_path: str,
     out_dir: Path,
@@ -569,6 +832,17 @@ def run_lm_eval(
     prefix_caching_reason: str | None = None,
     num_fewshot: int | None = None,
     thinking_mode: str | None = None,
+    resume: bool = False,
+    task_checkpoints: bool = False,
+    arm: str | None = None,
+    resolved_revision: str | None = None,
+    weights_identity: Mapping[str, Any] | None = None,
+    base_cache_root: Path | None = None,
+    per_task_base_cache: bool = False,
+    base_cache_key_kwargs: Mapping[str, Any] | None = None,
+    api_model_pinned: bool | None = None,
+    precomputed_local_digest: str | None = None,
+    task_resume_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -582,8 +856,15 @@ def run_lm_eval(
     `revision` is the commit the base arm is loaded at: a run that edited weights made from one commit is scored
     against the same commit, not against the head of the branch (issue #280). `device` is handed to the HF path,
     which is the path that reads it; `auto` is handed as automatic placement.
+
+    When `task_checkpoints=True` or `resume=True` (issue #1431), each top-level task is checkpointed atomically
+    under `<out_dir>/tasks/<task_dir>/task_checkpoint.json`. On `--resume`, verified completed tasks are skipped
+    and pending tasks execute in a single-load persistent external worker (`lm_eval_worker`, or directly via
+    `lm_eval` when only one task remains) before being merged into `<out_dir>/lm_eval_results_merged.json` and
+    `<out_dir>/normalized.json`.
     """
-    if _lm_eval_version() == "not-installed":
+    lm_ver = _lm_eval_version()
+    if lm_ver == "not-installed":
         raise RuntimeError(
             "lm-evaluation-harness is not installed. Install it into the same "
             "environment (run.sh --with-capability installs it from vendor/) — capability evaluation runs it "
@@ -598,15 +879,18 @@ def run_lm_eval(
         if msg:
             raise RuntimeError(msg + " (issue #26)")
 
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    results_path = out_dir / "lm_eval_results.json"
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    from .. import manifest as manifest_mod
     from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
     from ..provenance import trust_remote_code_enabled
     from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
-    hf_path = (model_backend or "hf") == "hf"
+    eff_backend = model_backend or "hf"
+    hf_path = eff_backend == "hf"
+    task_list = list(dict.fromkeys(tasks or DEFAULT_TASKS))
     base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
                                      + (f",revision={revision}" if revision else "")
                                      + (",parallelize=True" if hf_path and device == "auto" else ""))
@@ -616,7 +900,7 @@ def run_lm_eval(
             from ..eval_profile import apply_lm_eval_context_length
 
             base_model_args = (
-                apply_lm_eval_context_length(base_model_args, profile_ctx, model_backend or "hf")
+                apply_lm_eval_context_length(base_model_args, profile_ctx, eff_backend)
                 or base_model_args
             )
     effective_effort = (canonical_reasoning_effort(reasoning_effort)
@@ -644,15 +928,15 @@ def run_lm_eval(
                     )
                 effective_sys = str(sys_msg)
     effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
-        base_model_args, effective_ct_kwargs, model_backend or "hf",
+        base_model_args, effective_ct_kwargs, eff_backend,
     )
     vllm_determinism: dict[str, Any] | None = None
-    if (model_backend or "hf") == "vllm":
+    if eff_backend == "vllm":
         from ..vllm_determinism import check_loglikelihood_prefix_caching, inspect_vllm_model_args
 
         vllm_determinism = inspect_vllm_model_args(effective_model_args or base_model_args)
         ll_guard = check_loglikelihood_prefix_caching(
-            vllm_determinism, tasks or DEFAULT_TASKS, reason=prefix_caching_reason,
+            vllm_determinism, task_list, reason=prefix_caching_reason,
         )
         if not ll_guard["allowed"]:
             raise RuntimeError(ll_guard["error"])
@@ -663,30 +947,20 @@ def run_lm_eval(
         ct_cli_flags = [*ct_cli_flags, "--system_instruction", effective_sys]
     if apply_chat_template and "--apply_chat_template" not in ct_cli_flags:
         ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
-    cmd = [
-        sys.executable, "-m", "lm_eval",
-        "--model", model_backend or "hf",
-        "--model_args", effective_model_args or base_model_args,
-        "--tasks", ",".join(tasks or DEFAULT_TASKS),
-        "--batch_size", batch_size,
-        "--output_path", str(results_path),
-        "--log_samples",
-    ]
-    if device and hf_path and device != "auto":
-        cmd += ["--device", device]
+
     requested_cap = None
     extra = list(extra_args) if extra_args else []
     if provider is None and trust_remote_code_enabled() and "--trust_remote_code" not in extra:
-        cmd += ["--trust_remote_code"]
+        extra.append("--trust_remote_code")
     if extra:
         if "--gen_kwargs" in extra:
             # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
             # (ifeval names `max_gen_toks: 1280`) runs under the one this call names (PR #628 review round 4).
             start = extra.index("--gen_kwargs") + 1
             end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
-            extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
+            extra[start:end] = hand_cap_to_backend(extra[start:end], eff_backend)
             # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
-            requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), model_backend or "hf")
+            requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), eff_backend)
             if api_gen_patch:
                 merged_gen = {**harness_gen_kwargs(extra[start:end]), **api_gen_patch}
                 extra[start:end] = [json.dumps(merged_gen, ensure_ascii=False, sort_keys=True)]
@@ -694,145 +968,531 @@ def run_lm_eval(
             extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
     elif api_gen_patch:
         extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
-    for flag in ct_cli_flags:
-        if flag == "--apply_chat_template" and flag in extra:
-            continue
-        cmd.append(flag)
-    cmd += extra
+
     if num_fewshot is not None:
         if isinstance(num_fewshot, bool) or not isinstance(num_fewshot, int) or num_fewshot < 0:
             raise ValueError(f"num_fewshot must be a non-negative integer, got {num_fewshot!r} (issue #918)")
-        cmd += ["--num_fewshot", str(num_fewshot)]
-    if limit is not None:
-        cmd += ["--limit", str(limit)]
 
-    # The results an earlier run left in the same dir are not this call's reading, so the files are read against
-    # what the dir held before the harness ran (issue #175, issue #119).
-    before = results_files(out_dir)
-    logs_before = results_files(out_dir, "samples_*.jsonl")
+    base_argv: list[str] = [
+        "--model", eff_backend,
+        "--model_args", effective_model_args or base_model_args,
+        "--batch_size", str(batch_size),
+    ]
+    if device and hf_path and device != "auto":
+        base_argv += ["--device", device]
+    for flag in ct_cli_flags:
+        if flag == "--apply_chat_template" and flag in extra:
+            continue
+        base_argv.append(flag)
+    base_argv += extra
+    if num_fewshot is not None:
+        base_argv += ["--num_fewshot", str(num_fewshot)]
+    if limit is not None:
+        base_argv += ["--limit", str(limit)]
+
+    prompt_format = "chat_template" if "--apply_chat_template" in base_argv else "raw"
+
     # A plan made on one card is run on that card: the harness sees only the card it was planned on (issue #281).
     env = dict(extra_env) if extra_env is not None else None
     if visible_card is not None:
-        import os
-
         env = {**(os.environ if env is None else env), "CUDA_VISIBLE_DEVICES": str(visible_card)}
-    if provider is not None:
-        from ..api_provider import (
-            assert_no_secrets_in_record,
-            classify_api_failures,
-            extract_response_model_id,
-            sanitize_secret_text,
-        )
 
-        assert_no_secrets_in_record(cmd, environ=env)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
-    if proc.returncode != 0:
+    use_task_checkpoints = bool((task_checkpoints or resume) and (provider is None or resume))
+    if not use_task_checkpoints:
+        results_path = out_dir / "lm_eval_results.json"
+        cmd = [
+            sys.executable, "-m", "lm_eval",
+            *base_argv,
+            "--tasks", ",".join(task_list),
+            "--output_path", str(results_path),
+            "--log_samples",
+        ]
+        # The results an earlier run left in the same dir are not this call's reading, so the files are read against
+        # what the dir held before the harness ran (issue #175, issue #119).
+        before = results_files(out_dir)
+        logs_before = results_files(out_dir, "samples_*.jsonl")
         if provider is not None:
-            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
-            api_fail = classify_api_failures(
-                stderr=getattr(proc, "stderr", "") or "",
-                stdout=getattr(proc, "stdout", "") or "",
-                returncode=proc.returncode,
+            from ..api_provider import assert_no_secrets_in_record
+
+            assert_no_secrets_in_record(cmd, environ=env)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+        if proc.returncode != 0:
+            _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+
+        # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
+        written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
+        if not written:
+            raise FileNotFoundError(
+                f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
+                "run left there are not read as this run's (issue #175)"
             )
-            if api_fail["detected"]:
-                raise RuntimeError(
-                    f"lm_eval failed with API provider errors ({', '.join(api_fail['categories'])}, "
-                    f"exit {proc.returncode}):\n{safe_stderr}"
-                )
-            raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
-        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+        # Among the files this call wrote, the rule `harness_run` reads: the latest by the stamp read as an instant (as
+        # text, an old-style `20261129_163404` sorts after a new-style `2026-12-01T...`), and an unstamped record only
+        # when nothing stamped was written (issue #175, issue #68).
+        chosen = latest_record(written)
+        with open(chosen, encoding="utf-8") as f:
+            raw = json.load(f)
 
-    # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
-    written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
-    if not written:
-        raise FileNotFoundError(f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
-                                "run left there are not read as this run's (issue #175)")
-    # Among the files this call wrote, the rule `harness_run` reads: the latest by the stamp read as an instant (as
-    # text, an old-style `20261129_163404` sorts after a new-style `2026-12-01T...`), and an unstamped record only
-    # when nothing stamped was written (issue #175, issue #68).
-    chosen = latest_record(written)
-    with open(chosen, encoding="utf-8") as f:
-        raw = json.load(f)
-
-    # An API backend reads a task's own `max_tokens` before the `max_gen_toks` the cap is handed under, and handing it
-    # under both keys would send the leftover one to the endpoint, so a task whose merged config still runs under
-    # another cap is named here rather than read as a run under the one this call named (PR #628 review round 9).
-    if requested_cap is not None:
-        other = {task: cap for task, config in (raw.get("configs") or {}).items()
-                 # read the way the requested cap was, so `1e3` and `1000` are one cap (issue #817)
-                 if (cap := harness_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf"))
-                 is not None
-                 and str(cap) != str(requested_cap)}
-        if other:
-            raise RuntimeError(f"the cap named for this run is {requested_cap!r}, but under the {model_backend or 'hf'} "
-                               f"backend these tasks ran under their own: {other}; the harness's results stay in "
-                               f"{chosen} and are not read as a run under the named cap")
-
-    results = raw.get("results", raw)
-    normalized = {
-        "lm_eval_version": _lm_eval_version(),
-        "tasks": tasks or DEFAULT_TASKS,
-        "model": model_path,
-        # The path the harness loaded through is part of the measurement, so the record names it rather than
-        # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
-        "model_backend": model_backend or "hf",
-        "model_args": model_args,
-        "prompt_format": "chat_template" if "--apply_chat_template" in cmd else "raw",
-        # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
-        # the edit was made from (issue #280).
-        "revision": revision,
-        "visible_card": visible_card,
-        # Keep the harness's entries verbatim: metric keys are version-specific
-        # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
-        "scores": results,
-        # The file the scores were read from, relative to the output dir so a reader in another working directory
-        # finds the same file, and the record names which of the harness's outputs it took (issue #175, PR #231
-        # review round 2).
-        "results_file": chosen.relative_to(out_dir).as_posix(),
-        # The per-item logs this call wrote, so a reused dir's earlier logs are not paired with these scores
-        # (issue #175, PR #231 review round 3).
-        "sample_logs_written": sorted(path.relative_to(out_dir).as_posix()
-                                      for path, mtime in results_files(out_dir, "samples_*.jsonl").items()
-                                      if logs_before.get(path) != mtime),
-    }
-    if effective_ct_kwargs is not None:
-        normalized["chat_template_kwargs"] = dict(effective_ct_kwargs)
-    if effective_effort is not None:
-        normalized["reasoning_effort"] = dict(effective_effort)
-    if effective_sys is not None:
-        normalized["system_instruction"] = effective_sys
-    if num_fewshot is not None:
-        normalized["num_fewshot"] = int(num_fewshot)
-    if thinking_mode is not None:
-        normalized["thinking_mode"] = str(thinking_mode)
-    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool) and requested_cap > 0:
-        normalized["generation_budget"] = int(requested_cap)
-    if provider is not None:
-        n_scored = sum(
-            1 for v in (results.values() if isinstance(results, dict) else ())
-            if isinstance(v, dict) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values())
+        validate_requested_cap(
+            raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
         )
-        api_fail = classify_api_failures(
-            stderr=getattr(proc, "stderr", "") or "",
+        sample_logs_written = sorted(
+            path.relative_to(out_dir).as_posix()
+            for path, mtime in results_files(out_dir, "samples_*.jsonl").items()
+            if logs_before.get(path) != mtime
+        )
+        normalized = build_normalized_lm_eval_record(
+            raw=raw,
+            out_dir=out_dir,
+            chosen=chosen,
+            sample_logs_written=sample_logs_written,
+            tasks=task_list,
+            model_path=model_path,
+            model_backend=eff_backend,
+            model_args=model_args,
+            prompt_format=prompt_format,
+            revision=revision,
+            visible_card=visible_card,
+            effective_ct_kwargs=effective_ct_kwargs,
+            effective_effort=effective_effort,
+            effective_sys=effective_sys,
+            num_fewshot=num_fewshot,
+            thinking_mode=thinking_mode,
+            requested_cap=requested_cap,
+            provider=provider,
+            eval_profile=eval_profile,
+            vllm_determinism=vllm_determinism,
+            lm_eval_version=lm_ver,
             stdout=getattr(proc, "stdout", "") or "",
+            stderr=getattr(proc, "stderr", "") or "",
             returncode=proc.returncode,
-            n_scored=n_scored,
+            env=env,
         )
-        normalized["provider"] = provider
-        normalized["api_failures"] = api_fail
-        resp_model = extract_response_model_id(raw)
-        if resp_model is not None:
-            normalized["response_model"] = resp_model
-        assert_no_secrets_in_record(normalized, environ=env)
-        if api_fail["all_failed"]:
-            raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
-    if eval_profile is not None:
-        normalized["eval_profile"] = copy.deepcopy(eval_profile)
-    if vllm_determinism is not None:
-        normalized["vllm_determinism"] = vllm_determinism
-    with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
-        json.dump(normalized, f, ensure_ascii=False, indent=2)
-    return normalized
+        manifest_mod.write_json(out_dir / "normalized.json", normalized, ensure_ascii=False, indent=2)
+        return normalized
+
+    # -- Per-task checkpointing & resume path (issue #1431) -----------------------
+    from .capability_checkpoints import (
+        TASKS_SUBDIR,
+        build_task_checkpoint_key,
+        clean_task_dir,
+        inspect_task_checkpoint,
+        local_dir_checkpoint_fingerprint,
+        lock_capability_arm_dir,
+        merge_task_lm_eval_outputs,
+        safe_task_dir_name,
+        save_task_checkpoint,
+    )
+
+    eff_resolved_rev = resolved_revision if resolved_revision is not None else revision
+    canonical_gen_kw = _extract_gen_kwargs_for_key(extra)
+    eff_ma_str = str(effective_model_args or base_model_args or "")
+    trust_rc = bool(("--trust_remote_code" in extra) or ("trust_remote_code=true" in eff_ma_str.lower()))
+    eff_arm = arm or ("reference" if provider is not None else "unknown")
+
+    # Compute local directory SHA-256 content digest ONCE per arm (or reuse caller's invocation-scoped digest).
+    eff_local_digest: str | None = precomputed_local_digest
+    if eff_local_digest is None and provider is None and (Path(str(model_path)).is_dir() or eff_resolved_rev == "local"):
+        try:
+            eff_local_digest = local_dir_checkpoint_fingerprint(Path(str(model_path)))
+        except OSError:
+            eff_local_digest = None
+
+    with lock_capability_arm_dir(out_dir):
+        keys_by_task: dict[str, dict[str, Any]] = {}
+        dirs_by_task: dict[str, Path] = {}
+        rels_by_task: dict[str, str] = {}
+        for task_name in task_list:
+            sub_name = safe_task_dir_name(task_name)
+            rel_sub = f"{TASKS_SUBDIR}/{sub_name}"
+            dirs_by_task[task_name] = out_dir / TASKS_SUBDIR / sub_name
+            rels_by_task[task_name] = rel_sub
+            try:
+                keys_by_task[task_name] = build_task_checkpoint_key(
+                    arm=eff_arm,
+                    model_path=model_path,
+                    resolved_revision=eff_resolved_rev,
+                    task=task_name,
+                    limit=limit,
+                    num_fewshot=num_fewshot,
+                    gen_kwargs=canonical_gen_kw,
+                    batch_size=batch_size,
+                    model_backend=eff_backend,
+                    model_args=effective_model_args or base_model_args,
+                    device=device,
+                    apply_chat_template=(prompt_format == "chat_template"),
+                    chat_template_kwargs=effective_ct_kwargs,
+                    reasoning_effort=effective_effort,
+                    system_instruction=effective_sys,
+                    eval_profile=eval_profile,
+                    thinking_mode=thinking_mode,
+                    trust_remote_code=trust_rc,
+                    extra_args=extra,
+                    vllm_determinism=vllm_determinism,
+                    prefix_caching_reason=prefix_caching_reason,
+                    weights_identity=weights_identity,
+                    provider=provider,
+                    api_model_pinned=api_model_pinned,
+                    precomputed_local_digest=eff_local_digest,
+                    lm_eval_version=lm_ver,
+                )
+            except OSError as exc:
+                keys_by_task[task_name] = {
+                    "resumable": False,
+                    "fingerprint": None,
+                    "conditions": None,
+                    "reason": f"failed to fingerprint checkpoint conditions ({exc})",
+                }
+
+        tasks_root = out_dir / TASKS_SUBDIR
+        if not resume:
+            clean_task_dir(tasks_root)
+
+        completed_by_task: dict[str, dict[str, Any]] = {}
+        resumed_tasks: list[str] = []
+        computed_tasks: list[str] = []
+        invalidated_tasks: list[dict[str, str]] = []
+        per_task_base_cache_hits: list[str] = []
+        pending_tasks: list[str] = []
+
+        for task_name in task_list:
+            tdir = dirs_by_task[task_name]
+            kinfo = keys_by_task[task_name]
+            if resume:
+                if kinfo["resumable"]:
+                    ckpt_entry, ckpt_norm, miss_reason = inspect_task_checkpoint(
+                        tdir,
+                        task=task_name,
+                        fingerprint=kinfo["fingerprint"],
+                        conditions=kinfo["conditions"],
+                    )
+                    if ckpt_entry is not None and ckpt_norm is not None:
+                        if ckpt_entry.get("from_base_cache") and eff_arm == "base" and base_cache_root is None:
+                            invalidated_tasks.append({
+                                "task": task_name,
+                                "reason": "checkpoint came from shared base cache, which is disabled (--no-base-cache)",
+                            })
+                            clean_task_dir(tdir)
+                        else:
+                            completed_by_task[task_name] = ckpt_norm
+                            resumed_tasks.append(task_name)
+                            if ckpt_entry.get("from_base_cache"):
+                                per_task_base_cache_hits.append(task_name)
+                            continue
+                    elif tdir.exists():
+                        invalidated_tasks.append({
+                            "task": task_name,
+                            "reason": miss_reason or "incomplete or mismatched checkpoint",
+                        })
+                        clean_task_dir(tdir)
+                else:
+                    if tdir.exists():
+                        invalidated_tasks.append({
+                            "task": task_name,
+                            "reason": str(kinfo.get("reason") or "conditions are not resumable"),
+                        })
+                        clean_task_dir(tdir)
+            pending_tasks.append(task_name)
+
+        # Optional per-task shared base cache lookup for multi-task base runs (#918 + #1431).
+        if (
+            per_task_base_cache
+            and base_cache_root is not None
+            and eff_arm == "base"
+            and provider is None
+            and len(task_list) > 1
+            and pending_tasks
+        ):
+            from .. import capability_cache as ccache
+
+            raw_gen_kw = _extract_gen_kwargs_for_key(extra_args or ())
+            still_pending: list[str] = []
+            for task_name in pending_tasks:
+                tdir = dirs_by_task[task_name]
+                kinfo = keys_by_task[task_name]
+                # Never bypass custom YAML / --include_path fingerprints via shared base cache (issue #1431).
+                if isinstance(kinfo.get("conditions"), dict) and kinfo["conditions"].get("task_definition"):
+                    still_pending.append(task_name)
+                    continue
+                try:
+                    if base_cache_key_kwargs is not None:
+                        bkey = ccache.build_base_cache_key(
+                            **{
+                                k: v
+                                for k, v in base_cache_key_kwargs.items()
+                                if k not in ("tasks", "execution_mode", "precomputed_local_digest")
+                            },
+                            tasks=[task_name],
+                            precomputed_local_digest=eff_local_digest,
+                        )
+                    else:
+                        bkey = ccache.build_base_cache_key(
+                            model=model_path,
+                            resolved_revision=eff_resolved_rev,
+                            tasks=[task_name],
+                            limit=limit,
+                            num_fewshot=num_fewshot,
+                            gen_kwargs=raw_gen_kw,
+                            batch_size=batch_size,
+                            model_backend=eff_backend,
+                            model_args=model_args,
+                            device=device,
+                            apply_chat_template=bool(apply_chat_template),
+                            chat_template_kwargs=chat_template_kwargs,
+                            reasoning_effort=reasoning_effort,
+                            system_instruction=system_instruction,
+                            eval_profile=eval_profile,
+                            thinking_mode=thinking_mode,
+                            trust_remote_code=trust_rc,
+                            extra_args=extra_args,
+                            precomputed_local_digest=eff_local_digest,
+                            lm_eval_version=lm_ver,
+                        )
+                except OSError:
+                    bkey = {"cacheable": False}
+                if bkey.get("cacheable"):
+                    try:
+                        hit_entry, hit_norm, _ = ccache.load_base_cache(
+                            base_cache_root,
+                            fingerprint=bkey["fingerprint"],
+                            conditions=bkey["conditions"],
+                            dest_dir=tdir,
+                        )
+                    except OSError:
+                        hit_entry, hit_norm = None, None
+                    if hit_entry is not None and hit_norm is not None:
+                        if kinfo["resumable"]:
+                            save_task_checkpoint(
+                                tdir,
+                                task=task_name,
+                                fingerprint=kinfo["fingerprint"],
+                                conditions=kinfo["conditions"],
+                                normalized=hit_norm,
+                                from_base_cache=True,
+                            )
+                        completed_by_task[task_name] = hit_norm
+                        per_task_base_cache_hits.append(task_name)
+                        continue
+                still_pending.append(task_name)
+            pending_tasks = still_pending
+
+        if resumed_tasks or per_task_base_cache_hits:
+            parts: list[str] = []
+            if resumed_tasks:
+                parts.append(f"resumed {len(resumed_tasks)} task(s) {resumed_tasks}")
+            if per_task_base_cache_hits:
+                parts.append(f"base-cache hit {len(per_task_base_cache_hits)} task(s) {per_task_base_cache_hits}")
+            parts.append(f"running {len(pending_tasks)} pending task(s) {pending_tasks}")
+            print(f"lm-eval ({eff_arm}): " + ", ".join(parts) + " (issue #1431)")
+
+        worker_invocations = 0
+        execution_path = "none"
+        if len(pending_tasks) == 1:
+            # Single pending task: launch `python -m lm_eval` directly (loads the model once with zero wrapper overhead
+            # and keeps full compatibility with single-task subprocess callers).
+            execution_path = "direct"
+            task_name = pending_tasks[0]
+            tdir = dirs_by_task[task_name]
+            clean_task_dir(tdir)
+            tdir.mkdir(parents=True, exist_ok=True)
+            results_path = tdir / "lm_eval_results.json"
+            cmd = [
+                sys.executable, "-m", "lm_eval",
+                *base_argv,
+                "--tasks", task_name,
+                "--output_path", str(results_path),
+                "--log_samples",
+            ]
+            if provider is not None:
+                from ..api_provider import assert_no_secrets_in_record
+
+                assert_no_secrets_in_record(cmd, environ=env)
+            before = results_files(tdir)
+            logs_before = results_files(tdir, "samples_*.jsonl")
+            worker_invocations = 1
+            proc = _run_managed_subprocess(cmd, env=env)
+            if proc.returncode != 0:
+                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+            written = [path for path, mtime in results_files(tdir).items() if before.get(path) != mtime]
+            if not written:
+                raise FileNotFoundError(
+                    f"lm_eval wrote no results JSON under {tdir} for task {task_name!r} (issue #175, #1431)"
+                )
+            chosen = latest_record(written)
+            with open(chosen, encoding="utf-8") as f:
+                raw = json.load(f)
+            validate_requested_cap(
+                raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
+            )
+            sample_logs_written = sorted(
+                path.relative_to(tdir).as_posix()
+                for path, mtime in results_files(tdir, "samples_*.jsonl").items()
+                if logs_before.get(path) != mtime
+            )
+            task_norm = build_normalized_lm_eval_record(
+                raw=raw,
+                out_dir=tdir,
+                chosen=chosen,
+                sample_logs_written=sample_logs_written,
+                tasks=[task_name],
+                model_path=model_path,
+                model_backend=eff_backend,
+                model_args=model_args,
+                prompt_format=prompt_format,
+                revision=revision,
+                visible_card=visible_card,
+                effective_ct_kwargs=effective_ct_kwargs,
+                effective_effort=effective_effort,
+                effective_sys=effective_sys,
+                num_fewshot=num_fewshot,
+                thinking_mode=thinking_mode,
+                requested_cap=requested_cap,
+                provider=provider,
+                eval_profile=eval_profile,
+                vllm_determinism=vllm_determinism,
+                lm_eval_version=lm_ver,
+                stdout=getattr(proc, "stdout", "") or "",
+                stderr=getattr(proc, "stderr", "") or "",
+                returncode=proc.returncode,
+                env=env,
+            )
+            task_norm["execution_path"] = "direct"
+            manifest_mod.write_json(tdir / "normalized.json", task_norm, ensure_ascii=False, indent=2)
+            kinfo = keys_by_task[task_name]
+            api_fail = task_norm.get("api_failures")
+            api_had_errors = isinstance(api_fail, dict) and bool(api_fail.get("detected"))
+            if kinfo["resumable"] and not api_had_errors:
+                save_task_checkpoint(
+                    tdir,
+                    task=task_name,
+                    fingerprint=kinfo["fingerprint"],
+                    conditions=kinfo["conditions"],
+                    normalized=task_norm,
+                )
+            completed_by_task[task_name] = task_norm
+            computed_tasks.append(task_name)
+        elif len(pending_tasks) >= 2:
+            # Two or more pending tasks: run ONE persistent single-load external worker process so the model is
+            # loaded once per arm while every task is atomically checkpointed immediately upon completion.
+            execution_path = "worker"
+            worker_spec: dict[str, Any] = {
+                "schema_version": 1,
+                "model_path": model_path,
+                "model_backend": eff_backend,
+                "model_args": model_args,
+                "effective_model_args": effective_model_args or base_model_args,
+                "batch_size": str(batch_size),
+                "device": device,
+                "limit": limit,
+                "num_fewshot": num_fewshot,
+                "revision": revision,
+                "visible_card": visible_card,
+                "apply_chat_template": prompt_format == "chat_template",
+                "chat_template_kwargs": dict(effective_ct_kwargs) if effective_ct_kwargs is not None else None,
+                "reasoning_effort": dict(effective_effort) if effective_effort is not None else None,
+                "system_instruction": effective_sys,
+                "eval_profile": copy.deepcopy(eval_profile) if eval_profile is not None else None,
+                "thinking_mode": thinking_mode,
+                "provider": provider,
+                "trust_remote_code": trust_rc,
+                "requested_cap": requested_cap,
+                "vllm_determinism": copy.deepcopy(vllm_determinism) if vllm_determinism is not None else None,
+                "lm_eval_version": lm_ver,
+                "lm_eval_base_argv": list(base_argv),
+                "tasks": [
+                    {
+                        "task": t,
+                        "task_dir": str(dirs_by_task[t]),
+                        "fingerprint": keys_by_task[t].get("fingerprint"),
+                        "conditions": keys_by_task[t].get("conditions"),
+                    }
+                    for t in pending_tasks
+                ],
+            }
+            if provider is not None:
+                from ..api_provider import assert_no_secrets_in_record
+
+                assert_no_secrets_in_record(worker_spec, environ=env)
+            # Write temporary worker spec in system temp dir (never inside eval/capability/) so SIGKILL cannot
+            # leave internal spec JSONs inside publishable run directories (issue #1431).
+            with tempfile.NamedTemporaryFile(
+                prefix="ablator_lm_eval_worker_", suffix=".json", delete=False,
+            ) as tmp_spec:
+                spec_path = Path(tmp_spec.name)
+            manifest_mod.write_json(spec_path, worker_spec, ensure_ascii=False, indent=2)
+            worker_cmd = [sys.executable, "-m", "ablator.evaluate.lm_eval_worker", "--spec", str(spec_path)]
+            worker_invocations = 1
+            try:
+                proc = _run_managed_subprocess(worker_cmd, env=env)
+            finally:
+                spec_path.unlink(missing_ok=True)
+            if proc.returncode != 0:
+                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+
+            # Verify every pending task produced a complete, valid on-disk result (fail-closed).
+            for task_name in pending_tasks:
+                tdir = dirs_by_task[task_name]
+                kinfo = keys_by_task[task_name]
+                if kinfo["resumable"]:
+                    ckpt_entry, ckpt_norm, err = inspect_task_checkpoint(
+                        tdir,
+                        task=task_name,
+                        fingerprint=kinfo["fingerprint"],
+                        conditions=kinfo["conditions"],
+                    )
+                    if ckpt_entry is not None and ckpt_norm is not None:
+                        completed_by_task[task_name] = ckpt_norm
+                    elif provider is not None and (tdir / "normalized.json").is_file():
+                        # Provider runs with non-fatal API warnings deliberately skip checkpointing so
+                        # future --resume runs re-measure the degraded task, while preserving this result.
+                        raw_norm = json.loads((tdir / "normalized.json").read_text(encoding="utf-8"))
+                        af = raw_norm.get("api_failures")
+                        if isinstance(af, dict) and af.get("detected") and not af.get("all_failed"):
+                            completed_by_task[task_name] = raw_norm
+                        else:
+                            raise RuntimeError(
+                                f"lm_eval_worker exited 0 but task {task_name!r} failed checkpoint verification "
+                                f"under {tdir}: {err} (issue #1431)"
+                            )
+                    else:
+                        raise RuntimeError(
+                            f"lm_eval_worker exited 0 but task {task_name!r} failed checkpoint verification "
+                            f"under {tdir}: {err} (issue #1431)"
+                        )
+                else:
+                    norm_path = tdir / "normalized.json"
+                    if not norm_path.is_file():
+                        raise FileNotFoundError(
+                            f"lm_eval_worker exited 0 but wrote no normalized.json for task {task_name!r} "
+                            f"under {tdir} (issue #1431)"
+                        )
+                    completed_by_task[task_name] = json.loads(norm_path.read_text(encoding="utf-8"))
+                computed_tasks.append(task_name)
+
+        resume_meta: dict[str, Any] = {
+            "enabled": True,
+            "arm": eff_arm,
+            "resume_requested": bool(resume),
+            "resumed": bool(resumed_tasks),
+            "resumed_tasks": list(resumed_tasks),
+            "computed_tasks": list(computed_tasks),
+            "invalidated_tasks": list(invalidated_tasks),
+            "per_task_base_cache_hits": list(per_task_base_cache_hits),
+            "worker_invocations": worker_invocations,
+            "model_loads": worker_invocations,
+            "execution_path": execution_path,
+        }
+        if task_resume_out is not None:
+            task_resume_out.clear()
+            task_resume_out.update(resume_meta)
+
+        ordered_entries = [(rels_by_task[t], completed_by_task[t]) for t in task_list]
+        return merge_task_lm_eval_outputs(
+            out_dir,
+            ordered_entries,
+            requested_tasks=task_list,
+            task_resume=resume_meta,
+        )
 
 
 def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_size: int | None = None,
