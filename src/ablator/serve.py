@@ -2150,7 +2150,10 @@ def run_vllm_startup_self_test_with_post(
     *,
     endpoint: str,
     model_id: str,
-    prompt: str = "Hello, please answer concisely: 2 + 2 =",
+    prompt: str = (
+        "Determinism self-test probe: verify that a repeated prompt longer than one vLLM prefix-cache block "
+        "produces identical step-0 logits without cache hits. Answer concisely: 2 + 2 ="
+    ),
     warmup_prompt: str = "Warmup",
     warmup_requests: int = 2,
     max_tokens: int = 4,

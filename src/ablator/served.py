@@ -324,7 +324,9 @@ class ServedGeneration:
     visible_lengths_over_qsa_sample: list[int] = field(default_factory=list)
     model_config: dict[str, Any] | None = None
     audit_stage: str = "eval"
+    _audit_model_name: str | None = None
     _audit_server_args: Any = None
+    _audit_server_args_known: bool = False
     _audit_require_audit: bool = False
     _audit_require_ptd: bool | None = None
     _audit_min_max_logprobs: int | None = None
@@ -604,26 +606,52 @@ class ServedGeneration:
         if model_config is not None:
             self.model_config = dict(model_config)
         self.audit_stage = str(stage or "eval")
+        self._audit_model_name = model_name or self._audit_model_name
         self._audit_server_args = server_args
+        self._audit_server_args_known = server_args is not None
         self._audit_require_audit = bool(require_audit)
         self._audit_require_ptd = require_prompt_tokens_details
         self._audit_min_max_logprobs = min_max_logprobs
         self._audit_strict_qsa = bool(strict_qsa_length)
         self._audit_reason = reason
 
+        args_known = server_args is not None
         det = (
             dict(server_args)
             if isinstance(server_args, dict)
-            else vdet.inspect_vllm_cli_args(server_args)
+            else (vdet.inspect_vllm_cli_args(server_args) if args_known else None)
         )
-        preset = vdet.check_vllm_audit_preset(
-            det,
-            stage=stage,
-            require_audit=require_audit,
-            require_prompt_tokens_details=require_prompt_tokens_details,
-            min_max_logprobs=min_max_logprobs,
-            reason=reason,
-        )
+        if det is not None:
+            preset: dict[str, Any] = vdet.check_vllm_audit_preset(
+                det,
+                stage=stage,
+                require_audit=require_audit,
+                require_prompt_tokens_details=require_prompt_tokens_details,
+                min_max_logprobs=min_max_logprobs,
+                reason=reason,
+            )
+        else:
+            # Unknown server launch flags (no server record supplied): do not fabricate vLLM defaults as actual
+            # server settings when non-strict; still refuse if strict audit was explicitly requested (PR #1434 Minor 2).
+            preset = {
+                "stage": str(stage or "eval").strip().lower(),
+                "require_audit": bool(require_audit),
+                "server_args_known": False,
+                "compliant": None,
+                "allowed": not bool(require_audit),
+                "overridden": False,
+                "reason": (reason or "").strip() or None,
+                "checks": {},
+                "violations": (
+                    ["vLLM server launch flags are unknown (supply --*-server-record to audit server flags)"]
+                    if require_audit
+                    else []
+                ),
+                "read_as": "vLLM server launch flags were not provided (no server record); flag preset unverified (issue #1403)",
+            }
+            if require_audit:
+                preset["error"] = preset["violations"][0]
+
         obs_prompt_lengths: list[int] | tuple[int, ...] | int | None = (
             prompt_lengths
             if prompt_lengths is not None
@@ -639,11 +667,12 @@ class ServedGeneration:
             obs_visible_lengths = None
 
         ctx_limit = self.context_length()
+        eff_model_name = model_name or self._audit_model_name or self.model
         qsa_guard = vdet.check_qsa_visible_length_guard(
             obs_visible_lengths,
             max_model_len=ctx_limit,
             config=self.model_config,
-            model_name=model_name or self.model,
+            model_name=eff_model_name,
             strict=strict_qsa_length,
         )
         # Preserve exact over-threshold totals even if >512 prompts ran (PR #1434 Minor 9).
@@ -660,21 +689,23 @@ class ServedGeneration:
                         f"QSA observed visible length >= {qsa_guard['threshold']} tokens (max={self.max_visible_length_seen})"
                     )
 
+        apc_eff = bool(det["prefix_caching"]["effective"]) if det is not None else (not self.expect_zero_apc_hits)
         hybrid_apc = vdet.diagnose_hybrid_apc_granularity(
             config=self.model_config,
-            apc_enabled=bool(det["prefix_caching"]["effective"]),
+            apc_enabled=apc_eff,
             prompt_lengths=obs_prompt_lengths,
             max_model_len=ctx_limit,
-            page_size=det.get("mamba_block_size"),
-            prefix_match_unit=det.get("prefix_match_unit"),
+            page_size=(det.get("mamba_block_size") if det is not None else None),
+            prefix_match_unit=(det.get("prefix_match_unit") if det is not None else None),
         )
         chunk_align = vdet.record_chunked_prefill_alignment(
             obs_prompt_lengths,
-            chunk_size=(det.get("chunked_prefill") or {}).get("max_num_batched_tokens"),
-            chunked_prefill_enabled=(det.get("chunked_prefill") or {}).get("enabled"),
+            chunk_size=((det.get("chunked_prefill") or {}).get("max_num_batched_tokens") if det is not None else None),
+            chunked_prefill_enabled=((det.get("chunked_prefill") or {}).get("enabled") if det is not None else None),
         )
         audit_rec = {
             "stage": preset["stage"],
+            "server_args_known": args_known,
             "determinism": det,
             "preset_check": preset,
             "qsa_length_guard": qsa_guard,
@@ -1119,21 +1150,56 @@ class ServedGeneration:
                 "server still running")
 
     def record(self) -> dict:
+        from . import vllm_determinism as vdet
         from .chat_template import active_chat_template_kwargs
 
-        # Refresh recorded vLLM determinism audit with actual observed prompt/visible lengths and APC counters
-        # whenever an audit was attached (non-blocking at record time; PR #1434 Codex P1 + Claude Major 4/6).
-        if "vllm_determinism_audit" in self.server and (self.prompt_length_count > 0 or self.visible_length_count > 0):
-            self.audit_determinism(
-                self._audit_server_args,
-                stage=self.audit_stage,
-                model_config=self.model_config,
-                require_audit=False,
-                require_prompt_tokens_details=self._audit_require_ptd,
-                min_max_logprobs=self._audit_min_max_logprobs,
-                strict_qsa_length=False,
-                reason=self._audit_reason,
+        # Refresh ONLY the runtime length & APC observations on an attached vLLM audit, preserving the original
+        # strict preset_check (require_audit=True) and _audit_model_name untouched (PR #1434 Codex P2 + Claude Minor 1).
+        existing_audit = self.server.get("vllm_determinism_audit")
+        if isinstance(existing_audit, dict) and (self.prompt_length_count > 0 or self.visible_length_count > 0):
+            det = existing_audit.get("determinism") if isinstance(existing_audit.get("determinism"), dict) else None
+            obs_prompt_lengths = list(self.prompt_lengths_seen) if self.prompt_lengths_seen else None
+            obs_visible_lengths = list(self.visible_lengths_seen) if self.visible_lengths_seen else None
+            ctx_limit = self.context_length()
+            eff_model_name = self._audit_model_name or self.model
+            qsa_guard = vdet.check_qsa_visible_length_guard(
+                obs_visible_lengths,
+                max_model_len=ctx_limit,
+                config=self.model_config,
+                model_name=eff_model_name,
+                strict=False,
             )
+            if self.visible_length_count > len(self.visible_lengths_seen):
+                qsa_guard["lengths_checked"] = int(self.visible_length_count)
+                qsa_guard["max_visible_length"] = self.max_visible_length_seen
+                qsa_guard["violating_count"] = int(self.visible_lengths_over_qsa_count)
+                qsa_guard["violating_lengths_sample"] = list(self.visible_lengths_over_qsa_sample)
+                if qsa_guard["applies"] and self.visible_lengths_over_qsa_count > 0:
+                    qsa_guard["nondeterministic_risk"] = True
+            apc_eff = bool(det["prefix_caching"]["effective"]) if det is not None else (not self.expect_zero_apc_hits)
+            hybrid_apc = vdet.diagnose_hybrid_apc_granularity(
+                config=self.model_config,
+                apc_enabled=apc_eff,
+                prompt_lengths=obs_prompt_lengths,
+                max_model_len=ctx_limit,
+                page_size=(det.get("mamba_block_size") if det is not None else None),
+                prefix_match_unit=(det.get("prefix_match_unit") if det is not None else None),
+            )
+            chunk_align = vdet.record_chunked_prefill_alignment(
+                obs_prompt_lengths,
+                chunk_size=((det.get("chunked_prefill") or {}).get("max_num_batched_tokens") if det is not None else None),
+                chunked_prefill_enabled=((det.get("chunked_prefill") or {}).get("enabled") if det is not None else None),
+            )
+            refreshed = dict(existing_audit)
+            refreshed["qsa_length_guard"] = qsa_guard
+            refreshed["hybrid_apc_diagnostics"] = hybrid_apc
+            refreshed["chunked_prefill_alignment"] = chunk_align
+            refreshed["apc_observed"] = {
+                "prompt_tokens_details_seen": self.prompt_tokens_details_seen,
+                "apc_hit_requests": self.apc_hit_requests,
+                "apc_cached_tokens_total": self.apc_cached_tokens_total,
+            }
+            self.server["vllm_determinism_audit"] = refreshed
 
         ct_kwargs = active_chat_template_kwargs()
         out = {

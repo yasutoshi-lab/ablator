@@ -175,7 +175,6 @@ def vllm_takes_prompt_tokens_details() -> bool | None:
             return True
     except (ImportError, RuntimeError, OSError):
         return None
-    import importlib
     import inspect
 
     inspected_any = False

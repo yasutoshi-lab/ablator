@@ -199,6 +199,10 @@ def test_audit_preset_enforcement_across_extract_edit_eval_and_serve(tmp_path, m
     with pytest.raises(ValueError, match="max_logprobs == -1 or >= 200"):
         backend.vllm_serve_args({}, "org/model", deterministic_audit=True, max_logprobs=50)
 
+    # Calling real (unmocked) vllm_takes_prompt_tokens_details() must never raise UnboundLocalError (PR #1434 Critical)
+    ptd_probe = backend.vllm_takes_prompt_tokens_details()
+    assert ptd_probe in (True, False, None)
+
     # serve.build_plan(..., deterministic_audit=True) injects full audit preset & refuses conflicting flags
     run_dir = _make_run_dir(tmp_path, {"model_type": "qwen3", "torch_dtype": "bfloat16"})
     monkeypatch.setattr(backend, "vllm_takes_flashinfer_autotune", lambda: True)
@@ -731,23 +735,35 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps(qsa_cfg), encoding="utf-8")
 
-    # Write compliant & non-compliant server records
+    # Write full ablator-serve style records (matching read_server_record identity checks: endpoint/host/port/pid/model)
+    def _make_record(path: Path, flags: list[str], *, port: int = 8000, served_name: str | None = None) -> None:
+        sname = served_name or str(model_dir)
+        full_args = [
+            "--dtype", "bfloat16", "--host", "127.0.0.1", "--port", str(port),
+            "--served-model-name", sname, *flags,
+        ]
+        path.write_text(
+            json.dumps({
+                "engine": "vllm",
+                "model": str(model_dir),
+                "served_model_name": sname,
+                "endpoint": f"http://127.0.0.1:{port}/v1",
+                "process": {"pid": 4242, "start_ticks": 99999},
+                "server_args": " ".join(full_args),
+            }),
+            encoding="utf-8",
+        )
+
     good_rec_path = tmp_path / "good_server.json"
-    good_rec_path.write_text(
-        json.dumps({
-            "engine": "vllm",
-            "server_args": " ".join(vdet.vllm_deterministic_audit_flags()),
-        }),
-        encoding="utf-8",
-    )
+    _make_record(good_rec_path, vdet.vllm_deterministic_audit_flags())
     bad_rec_path = tmp_path / "bad_server.json"
-    bad_rec_path.write_text(
-        json.dumps({
-            "engine": "vllm",
-            "server_args": "--dtype bfloat16 --enable-prefix-caching --kv-cache-dtype fp8",
-        }),
-        encoding="utf-8",
-    )
+    _make_record(bad_rec_path, ["--enable-prefix-caching", "--kv-cache-dtype", "fp8"])
+    wrong_port_rec_path = tmp_path / "wrong_port_server.json"
+    _make_record(wrong_port_rec_path, vdet.vllm_deterministic_audit_flags(), port=9999)
+
+    monkeypatch.setattr(cli, "process_started_at", lambda pid: 99999 if pid == 4242 else None)
+    monkeypatch.setattr(cli, "process_owns_endpoint", lambda pid, _ep: pid == 4242)
+    monkeypatch.setattr(serve, "verify_vllm_live", lambda *_a, **_kw: {"ok": True})
 
     def fake_get(url, _timeout, _headers):
         if url.endswith("/v1/models"):
@@ -795,10 +811,16 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
     with pytest.raises(SystemExit, match="deterministic audit preset violation"):
         cli._served_generation(bad_args)
 
+    # 1b. Compliant record belonging to a DIFFERENT server (port 9999 != 8000) MUST be refused (Codex P1 / Claude Major 2)
+    wrong_port_args = SimpleNamespace(**{**vars(bad_args), "generation_server_record": str(wrong_port_rec_path)})
+    with pytest.raises(SystemExit, match="9999"):
+        cli._served_generation(wrong_port_args)
+
     # 2. Strict --generation-server-audit with compliant record passes 4-point self-test & tracks prompt+gen visible length
     good_args = SimpleNamespace(**{**vars(bad_args), "generation_server_record": str(good_rec_path)})
     sg = cli._served_generation(good_args)
     assert sg.server["vllm_determinism_audit"]["preset_check"]["compliant"] is True
+    assert sg.server["vllm_determinism_audit"]["preset_check"]["require_audit"] is True
     assert sg.server["startup_self_test"]["ok"] is True
 
     # Simulate generating 600 tokens from a 1,500-token prompt -> visible length 2,100 triggers QSA >= 2,052 guard!
@@ -810,6 +832,8 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
 
     sg.complete([[1] * 1500], max_new_tokens=600, tokenizer=_DummyTok())
     rec_after = sg.record()
+    # Refreshing runtime lengths in record() MUST preserve strict require_audit=True (Codex P2 / Claude Minor 1)!
+    assert rec_after["server"]["vllm_determinism_audit"]["preset_check"]["require_audit"] is True
     qsa_after = rec_after["server"]["vllm_determinism_audit"]["qsa_length_guard"]
     assert qsa_after["max_visible_length"] == 2100
     assert qsa_after["nondeterministic_risk"] is True
@@ -818,6 +842,14 @@ def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(t
     hybrid_after = rec_after["server"]["vllm_determinism_audit"]["hybrid_apc_diagnostics"]
     assert hybrid_after["max_prompt_len"] == 1500
     assert hybrid_after["prompts_below_match_unit"] == 1
+
+    # 2b. Non-strict vLLM connection without server record reports server_args_known=False & compliant=None (Claude Minor 2)
+    nonstrict_args = SimpleNamespace(
+        **{**vars(bad_args), "generation_server_record": None, "generation_server_audit": False}
+    )
+    sg_ns = cli._served_generation(nonstrict_args)
+    assert sg_ns.server["vllm_determinism_audit"]["server_args_known"] is False
+    assert sg_ns.server["vllm_determinism_audit"]["preset_check"]["compliant"] is None
 
     # 3. _trial_server (edit stage) wires audit & bumps cvec kl_top_logprobs to 200 under --trial-generation-server-audit
     dummy_model = SimpleNamespace(config=SimpleNamespace(to_dict=lambda: qsa_cfg, model_type="qwen4_moe", hidden_size=64))

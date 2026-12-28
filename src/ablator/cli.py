@@ -1400,24 +1400,30 @@ def _load_model_config_for_audit(model_ref: str | None, revision: str | None = N
     return None
 
 
-def _read_server_args_from_record_path(record_path: str | None, *, flag_name: str) -> tuple[list[str] | None, str | None]:
-    """Read ``(server_args, engine)`` from an ``ablator serve`` server-record JSON file (issue #1403)."""
+def _read_and_verify_server_record_for_served(
+    record_path: str | None,
+    *,
+    flag_name: str,
+    served,
+) -> tuple[list[str] | None, str | None]:
+    """Read and verify an ``ablator serve`` server-record JSON against the live connected server via
+    ``read_server_record`` (endpoint, process identity, socket ownership, and live ``/v1/models`` match;
+    PR #1434 Codex P1 + Claude Major 2)."""
     if not record_path:
         return None, None
     try:
-        raw = json.loads(Path(record_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"{flag_name} could not read {record_path!r}: {exc} (issue #1403)") from None
-    if not isinstance(raw, dict):
-        raise SystemExit(f"{flag_name} {record_path!r} must be a JSON object (issue #1403)")
-    raw_args = raw.get("server_args")
-    if isinstance(raw_args, str):
-        args_list: list[str] | None = shlex.split(raw_args)
-    elif isinstance(raw_args, list):
-        args_list = [str(x) for x in raw_args]
-    else:
-        args_list = None
-    engine_name = str(raw.get("engine") or "").strip().lower() or None
+        verified = read_server_record(record_path, endpoint=served.root)
+    except ValueError as exc:
+        raise SystemExit(f"{flag_name}: {exc} (issue #1403)") from None
+    rec_served_model = verified.get("served_model_name")
+    if rec_served_model and served.model and str(rec_served_model) != str(served.model):
+        raise SystemExit(
+            f"{flag_name}: {record_path!r} names served_model_name={rec_served_model!r}, "
+            f"which does not match connected server model {served.model!r} (issue #1403)"
+        )
+    raw_args = verified.get("server_args")
+    args_list = shlex.split(raw_args) if isinstance(raw_args, str) else None
+    engine_name = str(verified.get("engine") or "").strip().lower() or None
     return args_list, engine_name
 
 
@@ -1432,14 +1438,17 @@ def _attach_vllm_served_audit(
     model_name: str | None,
 ) -> None:
     """Wire #1403 vLLM determinism audit preset + 4-point startup self-test into served extract/edit/eval paths."""
-    server_args, rec_engine = _read_server_args_from_record_path(record_path, flag_name=record_flag)
+    server_args, rec_engine = _read_and_verify_server_record_for_served(
+        record_path, flag_name=record_flag, served=served
+    )
     is_vllm = (rec_engine == "vllm") or served.is_vllm_server()
     if require_audit:
         if server_args is None:
             raise SystemExit(
                 f"{record_flag} is required when strict vLLM determinism audit is enabled so server flags "
                 "(--no-enable-flashinfer-autotune, --no-enable-prefix-caching, --kv-cache-dtype bfloat16, "
-                "--enable-prompt-tokens-details, --max-logprobs 200) can be verified (issue #1403)"
+                "--enable-prompt-tokens-details, --max-logprobs 200) can be verified against the live server "
+                "(issue #1403)"
             )
         served.expect_zero_apc_hits = True
         served.require_prompt_tokens_details = True
