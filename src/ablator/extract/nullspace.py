@@ -229,6 +229,7 @@ def collect_combined_nullspace_bases(
     batch_size: int = 8,
     device: str | None = None,
     position: str = "last",
+    strict: bool = True,
 ) -> tuple[dict[str, NullSpaceBasis], dict[str, Any]]:
     """Collect harmless + optional capability (e.g. GSM8K) writer inputs and compute per-module combined SVD
     left null-space bases for online orthogonal peeling (arXiv:2612.35476, issue #1406)."""
@@ -282,12 +283,20 @@ def collect_combined_nullspace_bases(
     source_modes: set[str] = set()
     h_samples = 0
     c_samples = 0
+    require_capability = bool(cap_prompts_list) and float(capability_weight) > 0.0
+    missing_harmless: list[str] = []
+    missing_capability: list[str] = []
 
     for name in mod_list:
         kh = harmless_inputs.get(name)
         if kh is None or kh.shape[0] == 0:
+            missing_harmless.append(name)
             continue
         kc = capability_inputs.get(name)
+        if require_capability and (kc is None or kc.shape[0] == 0):
+            missing_capability.append(name)
+            if strict:
+                continue
         ns = compute_combined_nullspace_basis(
             kh,
             kc if (kc is not None and kc.shape[0] > 0) else None,
@@ -305,6 +314,17 @@ def collect_combined_nullspace_bases(
             harmless_rets.append(float(ns.harmless_retained_energy_ratio))
         if ns.capability_retained_energy_ratio is not None:
             cap_rets.append(float(ns.capability_retained_energy_ratio))
+
+    if strict and missing_harmless:
+        raise ValueError(
+            "null-space calibration captured no harmless inputs for target modules "
+            f"{missing_harmless[:4]}; refusing to leave selected writers unprotected (issue #1406)"
+        )
+    if strict and missing_capability:
+        raise ValueError(
+            "null-space calibration captured no capability inputs for target modules "
+            f"{missing_capability[:4]}; refusing to silently downgrade to harmless-only protection (issue #1406)"
+        )
 
     mode_str = (
         "harmless_plus_capability"

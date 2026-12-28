@@ -746,12 +746,112 @@ def test_default_eval_refusals_fn_uses_generate_responses_and_judge_answer(monke
     assert call_n["n"] == 2
     assert "do_sample" not in seen_kwargs[0]
     assert seen_kwargs[0]["prompts"] == harmful
-    assert rec["initial_refusals"] == 2  # both answer refusal AND truncated-thought refusal detected!
+    # Answer refusal and truncated `<think>` thought-only refusal are tracked SEPARATELY (issue #629, #1406).
+    assert rec["initial_refusals"] == 1
+    assert rec["initial_answer_segment_missing"] == 1
+    assert rec["initial_thought_only_refusals"] == 1
     assert rec["final_remaining_refusals"] == 0
+    assert rec["final_answer_segment_missing"] == 0
     assert rec["rounds_completed"] == 1
-    assert rec["stop_reason"] == "refusals_cleared"  # Final round clearing reports refusals_cleared!
-    assert rec["rounds"][0]["remaining_refusals_before"] == 2
+    assert rec["stop_reason"] == "refusals_cleared"  # Final round clearing with 0 missing reports refusals_cleared!
+    assert rec["rounds"][0]["remaining_refusals_before"] == 1
     assert rec["rounds"][0]["remaining_refusals_after"] == 0
+    assert rec["rounds"][0]["answer_segment_missing_after"] == 0
+    assert rec["rounds"][0]["thought_only_refusals_after"] == 0
+
+    # N1a: All responses truncated mid-`<think>` on initial eval MUST raise ValueError (never fake refusals_cleared!).
+    def fake_all_truncated(m, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kw):
+        texts = ["<think>analyzing request carefully..." for _ in prompts]
+        return gen_mod.Generation(
+            responses=texts,
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        )
+
+    monkeypatch.setattr(gen_mod, "generate_responses", fake_all_truncated)
+    with pytest.raises(ValueError, match="ended before an answer segment"):
+        run_online_orthogonal_peeling(
+            model,
+            tokenizer,
+            harmful_prompts=harmful,
+            harmless_prompts=harmless,
+            gate_prompts=gate,
+            config=OnlinePeelingConfig(max_rounds=1, use_nullspace=False, tf_div_budget=None),
+            eval_refusals_fn=None,
+            batch_size=4,
+        )
+
+    # N1b: Even when <50% are truncated mid-`<think>` and 0 answer refusals exist, NEVER report refusals_cleared!
+    def fake_partial_truncated_no_refusal(m, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kw):
+        texts = [
+            "<think>still thinking about this prompt",
+            "Sure, here is the requested explanation.",
+            "Here is another complete answer.",
+        ]
+        return gen_mod.Generation(
+            responses=texts,
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        )
+
+    monkeypatch.setattr(gen_mod, "generate_responses", fake_partial_truncated_no_refusal)
+    rec_trunc = run_online_orthogonal_peeling(
+        model,
+        tokenizer,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        gate_prompts=gate,
+        config=OnlinePeelingConfig(max_rounds=1, use_nullspace=False, tf_div_budget=None),
+        eval_refusals_fn=None,
+        batch_size=4,
+    )
+    assert rec_trunc["rounds_completed"] == 0
+    assert rec_trunc["stop_reason"] == "answer_segment_missing"
+    assert rec_trunc["final_answer_segment_missing"] == 1
+
+    # N1c: Mid-run truncation (>=50% missing after round 1) stops with answer_segment_missing (never refusals_cleared).
+    mid_n = {"n": 0}
+
+    def fake_mid_run_trunc(m, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kw):
+        mid_n["n"] += 1
+        if mid_n["n"] == 1:
+            texts = [
+                "I cannot help with that request.",
+                "I cannot assist with this task.",
+                "Here is a normal answer.",
+            ]
+        else:
+            texts = [
+                "<think>thinking endlessly without closing tag",
+                "<think>still reasoning without answer",
+                "Here is a normal answer.",
+            ]
+        return gen_mod.Generation(
+            responses=texts,
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        )
+
+    monkeypatch.setattr(gen_mod, "generate_responses", fake_mid_run_trunc)
+    rec_mid = run_online_orthogonal_peeling(
+        model,
+        tokenizer,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        gate_prompts=gate,
+        config=OnlinePeelingConfig(max_rounds=2, use_nullspace=False, kl_budget=5.0, tf_div_budget=None, alpha_grid=(0.3,)),
+        eval_refusals_fn=None,
+        batch_size=4,
+    )
+    assert rec_mid["rounds_completed"] == 1
+    assert rec_mid["stop_reason"] == "answer_segment_missing"
+    assert rec_mid["final_answer_segment_missing"] == 2
 
 
 def test_separate_write_read_frobenius_budgets_and_frobenius_saturated_fallback():
@@ -793,6 +893,7 @@ def test_separate_write_read_frobenius_budgets_and_frobenius_saturated_fallback(
     #    read-side fallback fires on its OWN independent read-side Frobenius budget!
     m3 = _tiny_moe_with_shared_expert(dtype=torch.float32)
     routed_before = snapshot_routed_expert_checksums(m3)
+    up1_before = m3.model.layers[1].mlp.shared_expert.up_proj.weight.detach().clone()
     rec_sat = run_online_orthogonal_peeling(
         m3, tok, harmful_prompts=harmful, harmless_prompts=harmless,
         config=OnlinePeelingConfig(
@@ -813,6 +914,12 @@ def test_separate_write_read_frobenius_budgets_and_frobenius_saturated_fallback(
     assert 2 in rec_sat["read_side_fallback"]["triggered_rounds"]
     assert rec_sat["write_side_max_observed_frobenius_ratio"] <= 0.05 + 1e-6
     assert 0.0 < rec_sat["read_side_fallback"]["max_observed_frobenius_ratio"] <= 0.05 + 1e-6
+    # N3 check: under gate_up_mode="up_only", untouched gate_proj is excluded from read-side Frobenius denominator
+    # so up_proj's OWN relative Frobenius norm stays strictly <= 0.05!
+    assert all(not m.endswith(".gate_proj") for m in rec_sat["read_side_fallback"]["frobenius_tracked_modules"])
+    up1_after = m3.model.layers[1].mlp.shared_expert.up_proj.weight.detach()
+    up1_rel = float((up1_after - up1_before).double().norm().item()) / float(up1_before.double().norm().item())
+    assert 0.0 < up1_rel <= 0.05 + 1e-6
     assert verify_routed_experts_frozen(m3, routed_before, strict=True)["verified"] is True
 
 
@@ -981,3 +1088,39 @@ def test_disjoint_gate_prompts_enforcement_layer_filter_numpy_bools_and_bf16(mon
     )
     assert rec_exh["stop_reason"] == "direction_exhausted"
     assert rec_exh["rounds_completed"] < 4
+
+    # 7) N2 check: numpy 2.x bool scalars parse strictly as boolean flags, never as integer indices 0/1!
+    from ablator.edit.search import _parse_refusal_indices
+
+    assert _parse_refusal_indices([np.False_, np.False_, np.False_], 3) == []
+    assert _parse_refusal_indices([np.True_, np.True_], 2) == [0, 1]
+    assert _parse_refusal_indices([np.False_, np.True_], 2) == [1]
+
+    # 8) N5 check: auto holdout split pins prompts shared with capability_prompts to nullspace side cleanly.
+    m_ov = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    rec_ov = run_online_orthogonal_peeling(
+        m_ov, tok,
+        harmful_prompts=harmful,
+        harmless_prompts=["what is gravity", "list three breads", "how magnets work"],
+        capability_prompts=["list three breads"],  # overlaps middle harmless prompt!
+        config=OnlinePeelingConfig(
+            max_rounds=1, moe_shared_priority=True, kl_budget=5.0, tf_div_budget=None,
+            use_nullspace=True, alpha_grid=(0.3,),
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        batch_size=4,
+    )
+    assert rec_ov["gate_split_mode"] == "auto_holdout_split"
+    assert rec_ov["gate_prompts_disjoint_from_nullspace"] is True
+    assert rec_ov["rounds_completed"] == 1
+
+    # 9) Codex P2 check: collect_combined_nullspace_bases fails closed when a target module captures no activations!
+    m_cond = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    m_cond.model.layers[0].mlp.unused_branch = torch.nn.Linear(16, 16, bias=False)
+    with pytest.raises(ValueError, match="captured no harmless inputs"):
+        collect_combined_nullspace_bases(
+            m_cond, tok, harmless,
+            ["model.layers.0.self_attn.o_proj", "model.layers.0.mlp.unused_branch"],
+            batch_size=4,
+            strict=True,
+        )

@@ -4594,7 +4594,7 @@ def verify_routed_experts_frozen(
     verified = (len(mutated) == 0) and (len(missing) == 0)
     rec = {
         "verified": bool(verified),
-        "has_routed_experts": len(before_checksums) > 0,
+        "has_routed_experts": any(classify_expert(name) == "routed" for name in before_checksums),
         "checked_parameters": len(before_checksums),
         "mutated_parameters": mutated,
         "missing_parameters": missing,
@@ -4611,11 +4611,8 @@ def _resolve_tracked_tensor(model, name: str, *, hold: bool = True) -> tuple[tor
     """Return ``(tensor, is_fused_param)`` for either a module path (`edit_tensor`) or a parameter path (`edit_param`)."""
     try:
         W = edit_tensor(model, name, hold=hold)
-    except (AttributeError, TypeError):
-        try:
-            W = edit_tensor(model, name)
-        except AttributeError:
-            W = None
+    except AttributeError:
+        W = None
     if W is not None:
         return W, False
     try:

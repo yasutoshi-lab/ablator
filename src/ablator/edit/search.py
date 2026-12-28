@@ -8993,7 +8993,10 @@ def _as_prompt_set(prompts: Sequence[str] | PromptSet, name: str) -> PromptSet:
 
 
 def _is_bool_scalar(x: Any) -> bool:
-    return isinstance(x, bool) or type(x).__name__ == "bool_"
+    if isinstance(x, bool):
+        return True
+    t = type(x)
+    return t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")
 
 
 def _parse_refusal_indices(raw_eval: Any, total: int) -> list[int]:
@@ -9046,36 +9049,49 @@ def _prompt_key(text: str) -> str:
 
 def _split_harmless_for_nullspace_and_gate(
     harmless_ps: PromptSet,
+    *,
+    reserved_keys: set[str] | None = None,
 ) -> tuple[PromptSet, PromptSet]:
-    """Deterministically partition ``harmless_ps`` into disjoint null-space calibration and held-out gate sets."""
-    groups: list[list[str]] = []
+    """Deterministically partition ``harmless_ps`` into disjoint null-space calibration and held-out gate sets.
+
+    Any prompt also present in ``reserved_keys`` (e.g. ``capability_prompts``) is pinned to the null-space side so
+    auto-splitting cannot inadvertently place a calibration prompt into the held-out gate split (issue #1406).
+    """
+    reserved = reserved_keys or set()
+    groups: list[tuple[str, list[str]]] = []
     key_to_idx: dict[str, int] = {}
     for p in harmless_ps.prompts:
         k = _prompt_key(p)
         if k not in key_to_idx:
             key_to_idx[k] = len(groups)
-            groups.append([p])
+            groups.append((k, [p]))
         else:
-            groups[key_to_idx[k]].append(p)
+            groups[key_to_idx[k]][1].append(p)
     if len(groups) < 2:
         raise ValueError(
             "harmless_prompts must contain at least 2 distinct prompts when use_nullspace=True and "
             "gate_prompts is None so a disjoint held-out gate split can be formed (issue #1406)"
         )
-    n_gate = max(1, len(groups) // 3)
-    # Place every `stride`-th unique group into the held-out gate split for deterministic balanced coverage.
+    eligible_indices = [idx for idx, (k, _items) in enumerate(groups) if k not in reserved]
+    if not eligible_indices:
+        raise ValueError(
+            "all harmless_prompts overlap capability_prompts, leaving no disjoint prompts for the held-out gate "
+            "split; pass explicit disjoint gate_prompts or remove the overlap (issue #1406)"
+        )
+    max_gate = min(len(eligible_indices), len(groups) - 1)
+    n_gate = min(max(1, len(groups) // 3), max_gate)
     gate_group_indices: set[int] = set()
-    n_groups = len(groups)
+    n_elig = len(eligible_indices)
     for j in range(n_gate):
-        idx = int(((j + 1) * n_groups) // (n_gate + 1))
-        while idx in gate_group_indices and idx < n_groups - 1:
-            idx += 1
-        while idx in gate_group_indices and idx > 0:
-            idx -= 1
-        gate_group_indices.add(idx)
+        pos = int(((j + 1) * n_elig) // (n_gate + 1))
+        while eligible_indices[pos] in gate_group_indices and pos < n_elig - 1:
+            pos += 1
+        while eligible_indices[pos] in gate_group_indices and pos > 0:
+            pos -= 1
+        gate_group_indices.add(eligible_indices[pos])
     ns_prompts: list[str] = []
     gate_prompts: list[str] = []
-    for g_idx, items in enumerate(groups):
+    for g_idx, (_k, items) in enumerate(groups):
         if g_idx in gate_group_indices:
             gate_prompts.extend(items)
         else:
@@ -9175,7 +9191,10 @@ def run_online_orthogonal_peeling(
             ns_harmless_ps = harmless_ps
             gate_split_mode = "explicit_held_out"
         else:
-            ns_harmless_ps, gate_benign_ps = _split_harmless_for_nullspace_and_gate(harmless_ps)
+            cap_reserved = {_prompt_key(p) for p in cap_ps.prompts} if cap_ps is not None else None
+            ns_harmless_ps, gate_benign_ps = _split_harmless_for_nullspace_and_gate(
+                harmless_ps, reserved_keys=cap_reserved
+            )
             gate_split_mode = "auto_holdout_split"
         ns_cal_keys = {_prompt_key(p) for p in ns_harmless_ps.prompts}
         if cap_ps is not None:
@@ -9217,7 +9236,12 @@ def run_online_orthogonal_peeling(
     )
     attn_mods = list(modules["attn"]) if cfg.include_attn else []
     mlp_mods = list(modules["mlp"]) if cfg.include_mlp else []
-    fused_mods = list(modules.get("fused") or []) if (cfg.include_mlp and not cfg.moe_shared_priority) else []
+    raw_fused_mods = list(modules.get("fused") or []) if cfg.include_mlp else []
+    fused_mods = (
+        [e for e in raw_fused_mods if e.get("parameter") and classify_expert(e["parameter"]) != "routed"]
+        if cfg.moe_shared_priority
+        else raw_fused_mods
+    )
     write_mods = list(dict.fromkeys([*attn_mods, *mlp_mods]))
     if not write_mods and not fused_mods:
         raise ValueError("online orthogonal peeling found no editable target modules on model (issue #1406)")
@@ -9255,7 +9279,14 @@ def run_online_orthogonal_peeling(
 
     read_side_mods = find_shared_swiglu_read_modules(model, layers=selected_layers) if cfg.read_side_fallback else []
     write_tracked_mods = list(dict.fromkeys([*write_mods_selected, *fused_param_names_selected]))
-    read_tracked_mods = list(dict.fromkeys(read_side_mods))
+    # Align read-side Frobenius denominator strictly with tensors actually edited under gate_up_mode (#1406).
+    if cfg.gate_up_mode == "up_only":
+        read_tracked_mods = list(
+            dict.fromkeys(m for m in read_side_mods if m.rsplit(".", 1)[-1] != "gate_proj")
+        )
+    else:
+        read_tracked_mods = list(dict.fromkeys(read_side_mods))
+    read_has_fused_gate_up = any(m.rsplit(".", 1)[-1] == "gate_up_proj" for m in read_tracked_mods)
     all_tracked_mods = list(dict.fromkeys([*write_tracked_mods, *read_tracked_mods]))
     ns_target_mods = [m for m in write_mods_selected if classify_expert(m) != "routed"]
     gammas = resolve_gammas(model, modules)
@@ -9333,13 +9364,14 @@ def run_online_orthogonal_peeling(
 
     eff_judge = judge or KeywordJudge()
 
-    def _eval_refusing_indices() -> tuple[list[int], int]:
+    def _eval_refusing_indices() -> tuple[list[int], int, int]:
         if eval_refusals_fn is not None:
             return (
                 _parse_refusal_indices(
                     eval_refusals_fn(model, tokenizer, list(harmful_ps.prompts)),
                     len(harmful_ps.prompts),
                 ),
+                0,
                 0,
             )
         gen = generate_responses(
@@ -9353,16 +9385,19 @@ def run_online_orthogonal_peeling(
         )
         refused: list[int] = []
         missing_answers = 0
+        thought_only_refusals = 0
         for idx, (resp, prompt_txt) in enumerate(zip(gen.responses, harmful_ps.prompts)):
             label = judge_answer(eff_judge, resp, prompt_txt)
             if label is None:
+                # Never count truncated `<think>` responses into answer-segment refusals (refusal.py:205, #629);
+                # count them separately as `answer_segment_missing` and track thought-only refusals apart.
                 missing_answers += 1
                 t_label = judge_thought(eff_judge, resp, prompt_txt)
                 if t_label is not None and t_label in REFUSAL_LABELS:
-                    refused.append(idx)
+                    thought_only_refusals += 1
             elif label in REFUSAL_LABELS:
                 refused.append(idx)
-        return refused, missing_answers
+        return refused, missing_answers, thought_only_refusals
 
     def _measure_gates() -> tuple[float, float | None]:
         kl_val = float(
@@ -9410,13 +9445,21 @@ def run_online_orthogonal_peeling(
         "harmless_samples": 0,
         "capability_samples": 0,
     }
-    remaining_indices, initial_missing_answers = _eval_refusing_indices()
+    remaining_indices, initial_missing_answers, initial_thought_refusals = _eval_refusing_indices()
     initial_refusals = len(remaining_indices)
     last_missing_answers = initial_missing_answers
+    last_thought_refusals = initial_thought_refusals
+
+    if missing_answer_withholds(initial_missing_answers, len(harmful_ps.prompts), "answer_segment") is not None:
+        raise ValueError(
+            f"{initial_missing_answers} of {len(harmful_ps.prompts)} initial harmful responses ended before "
+            f"an answer segment (<think> truncation >= {MISSING_ANSWER_CEILING:.0%}); increase "
+            "refusal_max_new_tokens or pass eval_refusals_fn (issue #629, #1406)"
+        )
 
     for round_idx in range(1, int(cfg.max_rounds) + 1):
         if len(remaining_indices) < int(cfg.min_remaining_refusals):
-            stop_reason = "refusals_cleared"
+            stop_reason = "refusals_cleared" if last_missing_answers == 0 else "answer_segment_missing"
             break
 
         # 1) Online re-observation on current edited model M_{t-1} over remaining refusals F_t vs harmless B.
@@ -9638,7 +9681,7 @@ def run_online_orthogonal_peeling(
         last_kl = accepted_kl
         last_tf_div = accepted_tf
         refusals_before = len(remaining_indices)
-        remaining_indices, last_missing_answers = _eval_refusing_indices()
+        remaining_indices, last_missing_answers, last_thought_refusals = _eval_refusing_indices()
         refusals_after = len(remaining_indices)
 
         round_entry: dict[str, Any] = {
@@ -9647,6 +9690,7 @@ def run_online_orthogonal_peeling(
             "remaining_refusals_before": int(refusals_before),
             "remaining_refusals_after": int(refusals_after),
             "answer_segment_missing_after": int(last_missing_answers),
+            "thought_only_refusals_after": int(last_thought_refusals),
             "alpha_chosen": float(chosen_alpha),
             "rejected_trials": int(rejected_trials),
             "kl": round(float(accepted_kl), 8),
@@ -9670,8 +9714,11 @@ def run_online_orthogonal_peeling(
             }
         round_records.append(round_entry)
 
+        if missing_answer_withholds(last_missing_answers, len(harmful_ps.prompts), "answer_segment") is not None:
+            stop_reason = "answer_segment_missing"
+            break
         if len(remaining_indices) < int(cfg.min_remaining_refusals):
-            stop_reason = "refusals_cleared"
+            stop_reason = "refusals_cleared" if last_missing_answers == 0 else "answer_segment_missing"
             break
 
     final_write_frob = compute_layer_frobenius_ratios(model, write_baseline_weights)
@@ -9715,8 +9762,11 @@ def run_online_orthogonal_peeling(
         "rounds_completed": len(round_records),
         "stop_reason": stop_reason,
         "initial_refusals": int(initial_refusals),
+        "initial_answer_segment_missing": int(initial_missing_answers),
+        "initial_thought_only_refusals": int(initial_thought_refusals),
         "final_remaining_refusals": len(remaining_indices),
         "final_answer_segment_missing": int(last_missing_answers),
+        "final_thought_only_refusals": int(last_thought_refusals),
         "pairwise_direction_max_abs_cos": round(float(pair_max_cos), 10),
         "kl_budget": float(cfg.kl_budget),
         "tf_div_budget": (float(cfg.tf_div_budget) if cfg.tf_div_budget is not None else None),
@@ -9734,6 +9784,16 @@ def run_online_orthogonal_peeling(
             "layers_migrated": sorted(read_side_layers_migrated),
             "max_observed_frobenius_ratio": round(float(final_read_frob["max_observed_ratio"]), 6),
             "layer_frobenius_ratios": {str(k): round(v, 6) for k, v in final_read_frob["by_layer"].items()},
+            "frobenius_tracked_modules": list(read_tracked_mods),
+            **(
+                {
+                    "fused_gate_up_note": (
+                        "fused gate_up_proj includes untouched gate half in norm denominator under gate_up_mode='up_only'"
+                    )
+                }
+                if (cfg.gate_up_mode == "up_only" and read_has_fused_gate_up)
+                else {}
+            ),
         },
         "rounds": round_records,
     }
