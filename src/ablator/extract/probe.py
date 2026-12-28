@@ -311,6 +311,10 @@ def _real_positions(ids_row: list[int], mask_row: list[int] | None) -> list[int]
     return [index for index, keep in enumerate(mask_row) if int(keep) == 1]
 
 
+def _encoded_input_ids(enc: Any) -> list[int]:
+    return list(enc["input_ids"]) if isinstance(enc, dict) or hasattr(enc, "__getitem__") else list(enc.input_ids)
+
+
 def position_indices(tokenizer, prompts: list[str],
                      text_ids: list[list[int]] | None = None) -> dict[str, list[int | None]]:
     """Prompt index -> the token index each probe position landed on, or None when a prompt names no position
@@ -338,13 +342,27 @@ def position_indices(tokenizer, prompts: list[str],
     separately, because the boundary between them is what the positions land on, but a caller that holds the
     generation side's token list does not have to read it a second time (issue #195).
     """
+    from ..chat_template import has_chat_template
+
+    use_rendered_tok = has_chat_template(tokenizer)
     out: dict[str, list[int | None]] = {position: [] for position in PROBE_POSITIONS}
     out["boundary_not_mapped"] = []
     for item, prompt in enumerate(prompts):
         user_turn, generation_side = render_pair(tokenizer, prompt)
-        user_ids = tokenizer(user_turn, add_special_tokens=False).input_ids
-        generation_ids = (text_ids[item] if text_ids is not None
-                          else tokenizer(generation_side, add_special_tokens=False).input_ids)
+        user_ids = (
+            _encoded_input_ids(tokenize_rendered(tokenizer, user_turn))
+            if use_rendered_tok
+            else tokenizer(user_turn, add_special_tokens=False).input_ids
+        )
+        generation_ids = (
+            text_ids[item]
+            if text_ids is not None
+            else (
+                _encoded_input_ids(tokenize_rendered(tokenizer, generation_side))
+                if use_rendered_tok
+                else tokenizer(generation_side, add_special_tokens=False).input_ids
+            )
+        )
         # A render that wrote no token names no position, so this names None instead of reading an index of -1 as
         # the end of the user turn (issue #100).
         if not user_ids or not generation_ids:
@@ -424,7 +442,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
         # state is the one the model reached on the generation the judge read (PR #666 review round 1).
         rows_by_ids = []
         for item, (text, cont, ids) in enumerate(zip(texts, continuations, response_ids)):
-            prompt_ids = list(tokenize_rendered(tokenizer, text)["input_ids"])
+            prompt_ids = _encoded_input_ids(tokenize_rendered(tokenizer, text))
             through = ids_through(tokenizer, list(ids), len(cont)) if cont else []
             if through is None:
                 # The closing tag ends inside a token that also begins the answer, so the item is not read and the
@@ -437,9 +455,20 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
         # moved by the longest row in its batch (PR #666 review round 2).
         batch_size = 1
     # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the
-    # two have to be lined up before any position is read (issue #118).
-    text_ids = (rows_by_ids if rows_by_ids is not None
-                else [tokenizer(text, add_special_tokens=False).input_ids for text in texts])
+    # two have to be lined up before any position is read (issue #118, #1401).
+    from ..chat_template import has_chat_template
+
+    use_rendered_tok = has_chat_template(tokenizer)
+    text_ids = (
+        rows_by_ids
+        if rows_by_ids is not None
+        else [
+            _encoded_input_ids(tokenize_rendered(tokenizer, text))
+            if use_rendered_tok
+            else tokenizer(text, add_special_tokens=False).input_ids
+            for text in texts
+        ]
+    )
     # `final_token` and a count back from the row's end are places the call names, not places the text names, so a
     # run that reads only those has no index to take from the renders and nothing to read them from (issue #143,
     # issue #205, issue #195). The renders are not walked a second time for a position this run cannot name from
@@ -455,96 +484,109 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     no_answer_set = set(no_answer)
     merged_set = set(merged_with_answer)
     only_gen_positions = all(p in GENERATION_POSITIONS for p in positions)
-    for start in range(0, len(texts), batch_size):
-        batch = texts[start:start + batch_size]
-        if rows_by_ids is not None:
-            cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
-            # Skip the expensive model forward when every item in this batch is excluded for all requested
-            # generation positions, while still populating CPU-only mapping diagnostics (PR #1107 review round 2).
-            if only_gen_positions and all(
-                (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
-                for r in range(len(batch))
-            ):
-                for row in range(len(batch)):
-                    item = start + row
-                    ids_row = _row_values(cpu_inputs["input_ids"][row])
-                    real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
-                    real_ids = [ids_row[position] for position in real_positions]
-                    own = text_ids[item]
-                    span, ambiguous = _contiguous_start(real_ids, own)
-                    if span is None:
-                        (ambiguous_matches if ambiguous else unmapped).append(item)
+    from contextlib import nullcontext
+    from .mhc import capture_gated_residual_hidden_states, gated_residual_hc_record, gated_residual_hc_structure
+
+    gated_hc = gated_residual_hc_structure(model)
+    hc_record = gated_residual_hc_record(model) if gated_hc is not None else None
+    hc_cm = capture_gated_residual_hidden_states(model) if gated_hc is not None else nullcontext()
+    with hc_cm as hc_capture:
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            if rows_by_ids is not None:
+                cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
+                # Skip the expensive model forward when every item in this batch is excluded for all requested
+                # generation positions, while still populating CPU-only mapping diagnostics (PR #1107 review round 2).
+                if only_gen_positions and all(
+                    (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
+                    for r in range(len(batch))
+                ):
+                    for row in range(len(batch)):
+                        item = start + row
+                        ids_row = _row_values(cpu_inputs["input_ids"][row])
+                        real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
+                        real_ids = [ids_row[position] for position in real_positions]
+                        own = text_ids[item]
+                        span, ambiguous = _contiguous_start(real_ids, own)
+                        if span is None:
+                            (ambiguous_matches if ambiguous else unmapped).append(item)
+                        else:
+                            added[item] = (span, len(real_ids) - len(own) - span)
+                    if progress is not None:
+                        progress(min(start + len(batch), len(texts)), len(texts))
+                    continue
+            else:
+                cpu_inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
+                                               padding_side="left")
+            inputs = {k: v.to(device) for k, v in cpu_inputs.items()}
+            if hc_capture is not None:
+                hc_capture.clear()
+                model(**inputs, **forward_no_cache_kwargs(model))
+                hidden_states = hc_capture.take()
+            else:
+                outputs = model(**inputs, output_hidden_states=True, **forward_no_cache_kwargs(model))
+                hidden_states = outputs.hidden_states
+            for row, text in enumerate(batch):
+                item = start + row
+                ids_row = _row_values(cpu_inputs["input_ids"][row])
+                real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
+                real_ids = [ids_row[position] for position in real_positions]
+                own = text_ids[item]
+                span, ambiguous = _contiguous_start(real_ids, own)
+                if span is None:
+                    # Nothing here names the position the index intended, so the item contributes no row (issue #118).
+                    (ambiguous_matches if ambiguous else unmapped).append(item)
+                    continue
+                added[item] = (span, len(real_ids) - len(own) - span)
+                for position in positions:
+                    if position in GENERATION_POSITIONS:
+                        if item in no_answer or item in merged_with_answer or not own:
+                            continue
+                        # The text's own last token: the closing tag, or the render's end for a generation that began
+                        # its answer at once (issue #629).
+                        read_at = real_positions[span + len(own) - 1]
+                    elif position == "final_token":
+                        # The place is the row's last carried position, so the call names it and the text cannot
+                        # (issue #143). An item whose text has no token names no position.
+                        if not own:
+                            continue
+                        read_at = real_positions[-1]
+                        # The two places are compared in one coordinate: both are indexes into the positions the mask
+                        # kept. Comparing an index in that coordinate with the position value `read_at` names would put
+                        # a shorter row down as a row that got a token appended after its text, when the call appended
+                        # nothing (issue #143, PR #170 review round 1).
+                        if span + len(own) - 1 != len(real_positions) - 1:
+                            # The row ends on a token the call inserted after the text, so this position is not the
+                            # text's last word. The record names which token the run read instead of calling it the
+                            # end of the prompt.
+                            final_token_after_the_text.append(item)
+                    elif (value := offset_value(position)) is not None and value < 0:
+                        # The place is counted back from the row's last carried position, so it is the call's row that
+                        # names it, not the text (issue #205). A row that carries fewer positions than the offset
+                        # names no place: reading it at the text's start would put the offset on a token the run
+                        # never meant.
+                        # The offset is the source's negative index, so `offset:-1` is the row's last position and a
+                        # row of exactly `-value` positions still carries the place (issue #393).
+                        if len(real_positions) < -value:
+                            rows[position]["shorter_than_the_offset"].append(item)
+                            continue
+                        read_at = real_positions[value]
                     else:
-                        added[item] = (span, len(real_ids) - len(own) - span)
-                if progress is not None:
-                    progress(min(start + len(batch), len(texts)), len(texts))
-                continue
-        else:
-            cpu_inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
-                                           padding_side="left")
-        inputs = {k: v.to(device) for k, v in cpu_inputs.items()}
-        outputs = model(**inputs, output_hidden_states=True, **forward_no_cache_kwargs(model))
-        for row, text in enumerate(batch):
-            item = start + row
-            ids_row = _row_values(cpu_inputs["input_ids"][row])
-            real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
-            real_ids = [ids_row[position] for position in real_positions]
-            own = text_ids[item]
-            span, ambiguous = _contiguous_start(real_ids, own)
-            if span is None:
-                # Nothing here names the position the index intended, so the item contributes no row (issue #118).
-                (ambiguous_matches if ambiguous else unmapped).append(item)
-                continue
-            added[item] = (span, len(real_ids) - len(own) - span)
-            for position in positions:
-                if position in GENERATION_POSITIONS:
-                    if item in no_answer or item in merged_with_answer or not own:
-                        continue
-                    # The text's own last token: the closing tag, or the render's end for a generation that began
-                    # its answer at once (issue #629).
-                    read_at = real_positions[span + len(own) - 1]
-                elif position == "final_token":
-                    # The place is the row's last carried position, so the call names it and the text cannot
-                    # (issue #143). An item whose text has no token names no position.
-                    if not own:
-                        continue
-                    read_at = real_positions[-1]
-                    # The two places are compared in one coordinate: both are indexes into the positions the mask
-                    # kept. Comparing an index in that coordinate with the position value `read_at` names would put
-                    # a shorter row down as a row that got a token appended after its text, when the call appended
-                    # nothing (issue #143, PR #170 review round 1).
-                    if span + len(own) - 1 != len(real_positions) - 1:
-                        # The row ends on a token the call inserted after the text, so this position is not the
-                        # text's last word. The record names which token the run read instead of calling it the
-                        # end of the prompt.
-                        final_token_after_the_text.append(item)
-                elif (value := offset_value(position)) is not None and value < 0:
-                    # The place is counted back from the row's last carried position, so it is the call's row that
-                    # names it, not the text (issue #205). A row that carries fewer positions than the offset
-                    # names no place: reading it at the text's start would put the offset on a token the run
-                    # never meant.
-                    # The offset is the source's negative index, so `offset:-1` is the row's last position and a
-                    # row of exactly `-value` positions still carries the place (issue #393).
-                    if len(real_positions) < -value:
-                        rows[position]["shorter_than_the_offset"].append(item)
-                        continue
-                    read_at = real_positions[value]
-                else:
-                    index = indices[position][item]
-                    if index is None:
-                        continue
-                    read_at = real_positions[span + index]
-                rows[position]["indexes"].append(item)
-                rows[position]["read_at"].append(read_at)
-                # The token at the place the run read, so the record names the token the state was built on, not
-                # only its index (issue #205). A tokenizer that cannot name its tokens contributes no name, and
-                # the record keeps the index it read apart from that.
-                name_at = getattr(tokenizer, "convert_ids_to_tokens", None)
-                rows[position]["tokens"].append(name_at(int(ids_row[read_at])) if name_at else None)
-                rows[position]["states"].append(
-                    torch.stack([hidden[row, read_at].to(torch.float32).cpu() for hidden in outputs.hidden_states]))
-        if progress is not None:
-            progress(min(start + batch_size, len(texts)), len(texts))
+                        index = indices[position][item]
+                        if index is None:
+                            continue
+                        read_at = real_positions[span + index]
+                    rows[position]["indexes"].append(item)
+                    rows[position]["read_at"].append(read_at)
+                    # The token at the place the run read, so the record names the token the state was built on, not
+                    # only its index (issue #205). A tokenizer that cannot name its tokens contributes no name, and
+                    # the record keeps the index it read apart from that.
+                    name_at = getattr(tokenizer, "convert_ids_to_tokens", None)
+                    rows[position]["tokens"].append(name_at(int(ids_row[read_at])) if name_at else None)
+                    rows[position]["states"].append(
+                        torch.stack([hidden[row, read_at].to(torch.float32).cpu() for hidden in hidden_states]))
+            if progress is not None:
+                progress(min(start + batch_size, len(texts)), len(texts))
     out = {position: {"indexes": value["indexes"],
                       "read_at": value["read_at"],
                       "tokens": value["tokens"],
@@ -576,6 +618,8 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                                       "appended a token after the text, the position is that token and not the "
                                       "text's last word, so the run names the item instead of reading the row's end "
                                       "as the end of the prompt (issue #143)")
+    if hc_record is not None:
+        out["hyper_connections"] = hc_record
     return out
 
 

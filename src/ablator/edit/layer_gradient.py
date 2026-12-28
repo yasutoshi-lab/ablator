@@ -34,6 +34,7 @@ from ..evaluate.anchor import ANCHOR_TOKENS, answer_first_token_ids, whole_word
 from ..evaluate.decode import template_opens_think
 from ..extract.residuals import tokenize_rendered
 from ..generation import render_prompts
+from ..provenance import real_device
 
 EMPTY_THINK_CLOSE = "\n</think>\n\n"
 
@@ -74,12 +75,19 @@ def _orthonormal(rows: torch.Tensor) -> torch.Tensor:
 
 
 def _render(tokenizer, prompts: list[str]) -> tuple[list[str], bool]:
+    from ..chat_template import append_control_suffix, has_python_chat_template
+
     texts = render_prompts(tokenizer, prompts)
+    py_ct = has_python_chat_template(tokenizer)
     closed = False
     out = []
     for text in texts:
         if template_opens_think(tokenizer, text):
-            text = text + EMPTY_THINK_CLOSE
+            # Qwen4's Python chat encoder closes off-mode thinking as `<think></think>` directly; Jinja templates use
+            # `EMPTY_THINK_CLOSE` (`\n</think>\n\n`). Preserve attached segment-encoded token IDs via
+            # `append_control_suffix` (issue #1401).
+            suffix = "</think>" if (py_ct and text.endswith("<think>")) else EMPTY_THINK_CLOSE
+            text = append_control_suffix(tokenizer, text, suffix)
             closed = True
         out.append(text)
     return out, closed
@@ -276,7 +284,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         raise ValueError("the run edits experts fused into one parameter, which a hook cannot project one expert at a "
                          "time, and the scope does not edit every expert, so the fit would read another edit than the "
                          "trial writes")
-    device = device or next(model.parameters()).device
+    device = device or real_device(model)
     for name in list(attn_names) + list(mlp_names):
         if not isinstance(model.get_submodule(name), torch.nn.Linear):
             raise ValueError(f"{name} is not a linear module, so a hook on its output is not the weight edit")

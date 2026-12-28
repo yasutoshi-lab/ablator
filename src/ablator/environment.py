@@ -46,12 +46,15 @@ HF_LINEAR_ATTENTION_KERNEL_REPOS = (
 )
 LINEAR_ATTENTION_MODEL_TYPES = (
     "qwen3_next", "qwen3next", "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_6",
+    "qwen4_moe", "qwen4_moe_text",
     "gla", "gdn", "gated_delta", "gated_deltanet", "deltanet", "delta_net",
     "linear_attention", "linear_attn",
 )
 LINEAR_ATTENTION_ARCH_TOKENS = (
-    "qwen3next", "qwen3_5", "qwen3_6", "deltanet", "gateddelta", "gdn",
+    "qwen3next", "qwen3_5", "qwen3_6", "qwen4moe", "deltanet", "gateddelta", "gdn",
 )
+QWEN4_MIN_TRANSFORMERS = "5.26.0"
+QWEN4_TOKENIZER_PACKAGES = ("tiktoken", "xgrammar")
 LINEAR_ATTENTION_LAYER_TOKENS = (
     "linear_attention", "linear_attn", "gated_delta", "gdn", "deltanet", "delta_net", "gla",
 )
@@ -69,6 +72,31 @@ def _package_version(distribution: str) -> str:
         return str(metadata.version(distribution))
     except metadata.PackageNotFoundError:
         return "not-installed"
+
+
+def qwen4_dependency_hint(
+    *,
+    need_transformers: bool = False,
+    missing_packages: tuple[str, ...] | list[str] = (),
+    installed_transformers: str | None = None,
+) -> str:
+    """Actionable setup hint when Qwen4-MoE / Qwen4Tokenizer dependencies are missing (issue #1401)."""
+    parts: list[str] = []
+    if need_transformers:
+        ver = installed_transformers or _package_version("transformers")
+        parts.append(f"qwen4_moe requires transformers>={QWEN4_MIN_TRANSFORMERS} (installed: {ver})")
+    if missing_packages:
+        pkgs = ", ".join(sorted(dict.fromkeys(str(p) for p in missing_packages)))
+        parts.append(
+            f"Qwen4Tokenizer (`tokenization_qwen4.py`) requires {pkgs} at import time "
+            "(transformers' static check_imports() checks both tiktoken and xgrammar)"
+        )
+    detail = "; ".join(parts) if parts else "Qwen4-MoE dependencies are incomplete"
+    return (
+        f"{detail}. Install them on Python>=3.11 with `./run.sh --setup-only --setup dev,qwen4` "
+        f"(or `uv pip install \"transformers>={QWEN4_MIN_TRANSFORMERS}\" \"tiktoken>=0.7\" \"xgrammar>=0.1\"`) "
+        "(issue #1401)."
+    )
 
 
 def _use_kernels_env_disabled() -> bool:

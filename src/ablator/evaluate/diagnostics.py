@@ -173,10 +173,19 @@ def final_norm_not_read(model) -> str | None:
     The quantities rebuild the logits as `W_U G (h / rms(h))`, the RMSNorm the paper reads. A LayerNorm also
     subtracts the mean and can add a bias, so the same arithmetic on its input is not the model's logits.
     """
+    from ..extract.mhc import gated_residual_hc_structure
     from ..extract.residuals import FINAL_NORM_NAMES, final_norm_module
 
     norm = final_norm_module(model)
     if norm is None:
+        gated_hc = gated_residual_hc_structure(model)
+        if gated_hc is not None:
+            return (
+                f"the model contracts {gated_hc['streams']} residual streams through "
+                f"{gated_hc['final_mixer_path']} ({gated_hc['stream_width']} -> {gated_hc['hidden']}) "
+                "rather than a diagonal final RMSNorm on width hidden_size, so the logits the diagnostics "
+                "rebuild with an RMS norm and a diagonal gain are not the model's (issue #1401)"
+            )
         return f"the model puts no final norm under a name the run reads ({', '.join(FINAL_NORM_NAMES)})"
     name = type(norm).__name__
     if isinstance(norm, torch.nn.LayerNorm) or ("layernorm" in name.lower() and "rms" not in name.lower()):

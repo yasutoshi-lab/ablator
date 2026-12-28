@@ -594,23 +594,29 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
     if not edit_check["matched"]:
         return {"read_as": edit_check["read_as"], "path": str(artifacts), "edit_check": edit_check,
                 "passed": False, "could_not_read": edit_check["could_not_read"]}
-    info = verify_artifact(artifacts, expected_sizes(manifest), recorded)
+    info = verify_artifact(artifacts, expected_sizes(manifest), recorded, strict_symlinks=True)
     # The upload takes every file in the directory, so every file is read against the record: one the record did
     # not name is content no save produced, a changed config or a leftover shard, and it is not uploaded under the
     # record's name (issue #288). A record written before the save named every file names the weights alone, and
     # its other files are named here too. The content of a named file is the hash the check above already read,
     # and a file the record did not name stops the gate by its name alone, so no file is read twice (PR #356 review
     # round 1).
+    from .artifacts import _iter_artifact_files
+
     comparison = hash_comparison(recorded, info["hashes"], {"read_from": str(artifacts)})
-    unnamed = sorted(p.name for p in artifacts.iterdir() if p.is_file() and p.name not in recorded)
+    unnamed = sorted(rel for rel, _ in _iter_artifact_files(artifacts) if rel not in recorded)
     comparison["not_named_by_the_record"] = unnamed
     holds = bool(info["ok"] and comparison.get("compared") and not comparison.get("different") and not unnamed)
+    unsafe_symlinks = list(info.get("unsafe_symlinks") or [])
     return {"read_as": ("the content is the content the record says was written" if holds
-                        else ("the directory holds a file the record did not name, and the upload would take it"
-                              if info["ok"] and comparison.get("compared") and not comparison.get("different")
-                              else "the artifact is not complete as this call read it")),
+                        else ("the artifact directory contains an unsafe symlink and cannot be published"
+                              if unsafe_symlinks
+                              else ("the directory holds a file the record did not name, and the upload would take it"
+                                    if info["ok"] and comparison.get("compared") and not comparison.get("different")
+                                    else "the artifact is not complete as this call read it"))),
             "path": str(artifacts), "ok": bool(info["ok"]), "empty": info["empty"],
-            "missing": info["missing"], "malformed": info["malformed"], "short": info["short"],
+            "missing": info["missing"], "malformed": info["malformed"],
+            "unsafe_symlinks": unsafe_symlinks, "short": info["short"],
             "sizes": info["sizes"], "hashes": comparison, "files_the_record_did_not_name": unnamed,
             "edit_check": edit_check, "passed": holds,
             "could_not_read": not comparison.get("compared")}
@@ -2603,7 +2609,9 @@ def generate_run_readme(
         }
     else:
         if artifacts_dir.is_dir():
-            artifact_weights = {p.name: "" for p in sorted(artifacts_dir.iterdir()) if p.is_file()}
+            from .artifacts import _iter_artifact_files
+
+            artifact_weights = {rel: "" for rel, _ in _iter_artifact_files(artifacts_dir)}
     readme_path, _, _ = write_cards(
         run_dir,
         manifest,
@@ -2658,34 +2666,41 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         hub_card.REPORTS_DIR,
         "records",
     )
+    from .artifacts import _iter_artifact_files
+
     exclusions = hub_card.publication_exclusions(manifest)
     clashing = sorted(p.name for p in source_dir.iterdir() if p.is_file() and p.name in taken_names)
     if gguf:
-        all_artifact_files = sorted(
-            p for p in source_dir.iterdir()
-            if p.is_file() and p.suffix.lower() == ".gguf" and p.name not in clashing
+        all_artifact_entries: list[tuple[str, Path]] = sorted(
+            (p.name, p) for p in source_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gguf" and p.name not in clashing
         )
     else:
-        all_artifact_files = sorted(p for p in source_dir.iterdir() if p.is_file() and p.name not in clashing)
-    excluded_artifacts = [
-        p for p in all_artifact_files
-        if any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
+        all_artifact_entries = [
+            (rel, full)
+            for rel, full in _iter_artifact_files(source_dir)
+            if rel not in clashing and rel.split("/", 1)[0] not in (hub_card.REPORTS_DIR, "records")
+        ]
+    excluded_entries = [
+        (rel, full) for rel, full in all_artifact_entries
+        if any(hub_card.matches_publication_exclusion(f"artifacts/{rel}", exc) for exc in exclusions)
     ]
-    files = [p for p in all_artifact_files if p not in excluded_artifacts]
+    excluded_rels = {rel for rel, _ in excluded_entries}
+    file_entries = [(rel, full) for rel, full in all_artifact_entries if rel not in excluded_rels]
     required_excluded = [
-        p.name for p in excluded_artifacts
-        if hub_card.is_standard_model_artifact(p.name)
+        rel for rel, _ in excluded_entries
+        if hub_card.is_standard_model_artifact(rel)
     ]
-    had_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in all_artifact_files)
-    has_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in files)
+    had_weights = any(rel.endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in all_artifact_entries)
+    has_weights = any(rel.endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in file_entries)
     if required_excluded or (had_weights and not has_weights):
-        excluded_names = sorted(set(required_excluded) or {p.name for p in excluded_artifacts})
+        excluded_names = sorted(set(required_excluded) or {rel for rel, _ in excluded_entries})
         return {
             "refused": True,
             "reason": f"publication_exclusions would omit required model artifact(s): {', '.join(excluded_names)}",
             "excluded_required_artifacts": excluded_names,
         }
-    artifact_hashes = {p.name: hash_file(p) for p in files}
+    artifact_hashes = {rel: hash_file(full) for rel, full in file_entries}
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
     records, masked = stage_records(run_dir, manifest, report, gguf=gguf)
     card_out_path = (source_dir / CARD_NAME) if (gguf and dedicated_gguf) else None
@@ -2696,9 +2711,12 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         publication_exclusions_verified=(existing is not None),
         gguf=gguf,
     )
-    handed: list[Path | tuple[Path, str]] = [readme_path, *files, *records]
+    handed_artifact_items: list[Path | tuple[Path, str]] = [
+        (full, rel) if "/" in rel else full for rel, full in file_entries
+    ]
+    handed: list[Path | tuple[Path, str]] = [readme_path, *handed_artifact_items, *records]
     result = hub(repo, handed, public=public)
-    hashes = {repo_path(p): artifact_hashes.get(local_path(p).name) if local_path(p) in files
+    hashes = {repo_path(p): artifact_hashes[repo_path(p)] if repo_path(p) in artifact_hashes
               else hash_file(local_path(p)) for p in handed}
     out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(repo_path(p) for p in handed),

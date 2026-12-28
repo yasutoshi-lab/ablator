@@ -56,8 +56,136 @@ def _hash_files_parallel(items: list[tuple[str, Path]]) -> dict[str, str]:
     return {k: d for (k, _), d in zip(items, digests)}
 
 
-def verify_artifact(path: Path, expected: dict[str, int] | None = None,
-                    expected_hashes: dict[str, str] | None = None) -> dict[str, Any]:
+ALLOWED_ARTIFACT_SUBDIRS: frozenset[str] = frozenset({"tokenizer-compat", "additional_chat_templates"})
+
+
+def _is_qwen4_model_type(model_type: str | None) -> bool:
+    return (model_type or "").lower() in ("qwen4_moe", "qwen4_moe_text")
+
+
+def _hf_snapshot_blobs_dir(root: Path) -> Path | None:
+    """When `root` is a HuggingFace Hub cache snapshot (`.../models--<org>--<repo>/snapshots/<rev>`), return its
+    resolved sibling `blobs/` directory so blob symlinks are allowed while all external symlinks stay rejected."""
+    try:
+        if root.parent.name == "snapshots":
+            blobs = root.parent.parent / "blobs"
+            if blobs.is_dir() and not blobs.is_symlink():
+                return blobs.resolve()
+    except OSError:
+        pass
+    return None
+
+
+def _is_safe_artifact_entry(
+    root: Path,
+    entry: Path,
+    *,
+    allow_hub_blobs: bool = False,
+    allow_file_symlinks: bool = False,
+) -> bool:
+    """Verify `entry` is a regular file inside `root` (or an allowed file symlink).
+
+    Always rejects symlinked parent directories. When `allow_file_symlinks=True` (default for read-side model
+    directory verification), file symlinks resolving to an existing regular file are allowed (e.g. `--local-dir`,
+    cross-disk symlink directories, or symlinked cache blobs). When `allow_file_symlinks=False` (strict mode for
+    publish/export/custom-code/companion copies), only regular files inside `root` or same-repo HF `blobs/` symlinks
+    (when `allow_hub_blobs=True`) are accepted (issue #1401).
+    """
+    root_resolved = root.resolve()
+    rel = entry.relative_to(root)
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    if entry.is_symlink():
+        if allow_file_symlinks:
+            try:
+                target = entry.resolve(strict=True)
+            except OSError:
+                return False
+            return target.is_file()
+        if not allow_hub_blobs:
+            return False
+        blobs_dir = _hf_snapshot_blobs_dir(root)
+        if blobs_dir is None:
+            return False
+        try:
+            target = entry.resolve(strict=True)
+        except OSError:
+            return False
+        return target.is_file() and blobs_dir in target.parents
+    if not entry.is_file():
+        return False
+    try:
+        resolved = entry.resolve(strict=True)
+    except OSError:
+        return False
+    return root_resolved in resolved.parents
+
+
+def _iter_artifact_files(
+    root: Path,
+    *,
+    allow_hub_blobs: bool = False,
+    allow_file_symlinks: bool = False,
+    allowed_subdirs: frozenset[str] | None = None,
+) -> list[tuple[str, Path]]:
+    """Recursively list safe artifact files as `(rel_posix_path, abs_path)`, skipping hidden entries, `__pycache__`,
+    symlinked directories, and disallowed symlinks.
+
+    Top-level files keep their bare filename (identical to `p.name`), while nested directories such as
+    `tokenizer-compat/` use POSIX relative paths (`tokenizer-compat/chat_template.jinja`). When `allowed_subdirs` is
+    provided, only top-level files and subdirectories whose top-level name is in `allowed_subdirs` are descended into
+    (issues #390, #1401).
+    """
+    root = Path(root)
+    out: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        at_root = base == root
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith(".") or d == "__pycache__":
+                continue
+            if at_root and allowed_subdirs is not None and d not in allowed_subdirs:
+                continue
+            sub = base / d
+            if sub.is_symlink():
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            full = base / fname
+            if _is_safe_artifact_entry(
+                root,
+                full,
+                allow_hub_blobs=allow_hub_blobs,
+                allow_file_symlinks=allow_file_symlinks,
+            ):
+                rel = full.relative_to(root).as_posix()
+                out.append((rel, full))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _is_safe_shard_name(name: Any) -> bool:
+    """True when `name` is a safe single-segment filename with no path separators or traversal."""
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    p = Path(name)
+    return not p.is_absolute() and len(p.parts) == 1
+
+
+def verify_artifact(
+    path: Path,
+    expected: dict[str, int] | None = None,
+    expected_hashes: dict[str, str] | None = None,
+    *,
+    strict_symlinks: bool = False,
+) -> dict[str, Any]:
     """Sizes of the files in an artifact directory, plus what the index declares and is not on disk.
 
     `expected` is the sizes a save event recorded for this artifact. A file shorter than what the save
@@ -69,50 +197,159 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
     file that is not on disk is named as missing rather than as a mismatch (issue #150). Hashing reads every
     weight file again, so it happens only when a recorded hash puts it to use.
 
-    A directory that saves a single shard writes no index, so the index is only reconciled when it is
-    there; when it is there but empty, it declares nothing and the 0-byte check names it instead.
+    When `strict_symlinks=False` (default for read-side checks such as loading a local model directory), regular
+    file symlinks are followed (e.g. `--local-dir`, cross-disk symlink trees, or symlinked Hub `blobs/` caches)
+    while symlinked directories are never descended into and index/expected-hash path traversal is always rejected.
+    When `strict_symlinks=True` (used by `publish.artifact_check` before uploading to Hub), any symlink outside a
+    Hub snapshot's `blobs/` dir is rejected in `unsafe_symlinks` without reading its target (issue #1401).
     """
     path = Path(path)
-    files = [p for p in sorted(path.iterdir()) if p.is_file()]
-    sizes = {p.name: p.stat().st_size for p in files}
-    empty = [n for n, s in sizes.items() if s == 0]
+    # In strict mode (publish), reject a symlinked artifact root BEFORE walking or reading any file (#1401).
+    if strict_symlinks and path.is_symlink():
+        root_label = path.name or "."
+        return {"path": str(path),
+                "ok": False,
+                "declared_shards": 0,
+                "empty": [],
+                "missing": [],
+                "malformed": [],
+                "unsafe_symlinks": [root_label],
+                "short": [],
+                "sizes": {},
+                "content_read": bool(expected_hashes),
+                "hashes": {},
+                "hash_mismatch": []}
+    allow_hub_blobs = _hf_snapshot_blobs_dir(path) is not None
+    allow_file_symlinks = not strict_symlinks
+    # On read-side verification (`strict_symlinks=False`), restrict subdirectory descent to explicitly allowed
+    # artifact subdirs plus any subdir named in `expected`/`expected_hashes` so unrelated 0-byte files inside
+    # alternate checkpoint dirs (e.g. `original/params.json`) never break loading a local checkpoint (#1401).
+    read_subdirs: frozenset[str] | None = None
+    if not strict_symlinks:
+        extra_subdirs = {
+            Path(k).parts[0]
+            for k in (*(expected or ()), *(expected_hashes or ()))
+            if "/" in k and not Path(k).is_absolute() and Path(k).parts and Path(k).parts[0] not in (".", "..")
+        }
+        read_subdirs = ALLOWED_ARTIFACT_SUBDIRS | extra_subdirs
+    entries = _iter_artifact_files(
+        path,
+        allow_hub_blobs=allow_hub_blobs,
+        allow_file_symlinks=allow_file_symlinks,
+        allowed_subdirs=read_subdirs,
+    )
+    sizes = {rel: full.stat().st_size for rel, full in entries}
+    # Standard Python package markers (`__init__.py`) are legitimately 0 bytes; every other 0-byte file is truncated.
+    empty = [n for n, s in sizes.items() if s == 0 and Path(n).name != "__init__.py"]
     missing: list[str] = []
     malformed: list[str] = []
+    unsafe_symlinks: list[str] = []
+
+    if strict_symlinks:
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            base = Path(dirpath)
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d.startswith(".") or d == "__pycache__":
+                    continue
+                sub = base / d
+                if sub.is_symlink():
+                    unsafe_symlinks.append(sub.relative_to(path).as_posix())
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                full = base / fname
+                if full.is_symlink() and not _is_safe_artifact_entry(
+                    path, full, allow_hub_blobs=allow_hub_blobs, allow_file_symlinks=False
+                ):
+                    unsafe_symlinks.append(full.relative_to(path).as_posix())
 
     declared: set[str] = set()
-    index = next((path / n for n in INDEX_NAMES if (path / n).exists()), None)
+    index = next((path / n for n in INDEX_NAMES if (path / n).exists() or (path / n).is_symlink()), None)
     if index is not None:
-        text = index.read_text(encoding="utf-8")
-        try:
-            declared = set((json.loads(text).get("weight_map") or {}).values())
-        except json.JSONDecodeError:
-            # A write that stopped mid-index parses to nothing. It cannot be reconciled, so name the
-            # file instead of calling the directory complete. A 0-byte index is already in `empty`.
-            if text.strip():
-                malformed.append(index.name)
-        missing += [n for n in sorted(declared) if not (path / n).exists()]
+        # Validate the index entry BEFORE opening/reading it so an external symlink cannot be read under strict mode.
+        if not _is_safe_artifact_entry(
+            path,
+            index,
+            allow_hub_blobs=allow_hub_blobs,
+            allow_file_symlinks=allow_file_symlinks,
+        ):
+            if strict_symlinks and index.is_symlink():
+                if index.name not in unsafe_symlinks:
+                    unsafe_symlinks.append(index.name)
+            else:
+                missing.append(index.name)
+        else:
+            text = index.read_text(encoding="utf-8")
+            try:
+                parsed_idx = json.loads(text)
+                raw_wmap = parsed_idx.get("weight_map") if isinstance(parsed_idx, dict) else None
+                if isinstance(raw_wmap, dict):
+                    declared = set(raw_wmap.values())
+                elif raw_wmap is not None:
+                    malformed.append(index.name)
+            except json.JSONDecodeError:
+                # A write that stopped mid-index parses to nothing. It cannot be reconciled, so name the
+                # file instead of calling the directory complete. A 0-byte index is already in `empty`.
+                if text.strip():
+                    malformed.append(index.name)
+            for n in sorted(declared, key=str):
+                # Validate shard filenames BEFORE touching the filesystem to prevent index path traversal (#1401).
+                if not _is_safe_shard_name(n):
+                    malformed.append(f"{index.name}:{n}")
+                    continue
+                cand = path / n
+                if not _is_safe_artifact_entry(
+                    path,
+                    cand,
+                    allow_hub_blobs=allow_hub_blobs,
+                    allow_file_symlinks=allow_file_symlinks,
+                ):
+                    if strict_symlinks and cand.is_symlink():
+                        if n not in unsafe_symlinks:
+                            unsafe_symlinks.append(n)
+                    else:
+                        missing.append(n)
 
-    weights = sorted(n for n in sizes if n.endswith(WEIGHT_SUFFIXES))
+    weights = sorted(n for n in sizes if "/" not in n and n.endswith(WEIGHT_SUFFIXES))
     if weights and "config.json" not in sizes:
         missing.append("config.json")
     short = sorted(n for n, s in sizes.items() if expected and n in expected and s < expected[n])
 
     # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
-    # hash (issue #150).
-    to_hash = [(name, path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()]
+    # hash (issue #150). Reject path escapes (and disallowed symlinks in strict mode) when checking expected hashes.
+    safe_expected = {
+        name: path / name
+        for name in sorted(expected_hashes or {})
+        if not Path(name).is_absolute()
+        and ".." not in Path(name).parts
+        and _is_safe_artifact_entry(
+            path,
+            path / name,
+            allow_hub_blobs=allow_hub_blobs,
+            allow_file_symlinks=allow_file_symlinks,
+        )
+    }
+    to_hash = list(safe_expected.items())
     hashes = _hash_files_parallel(to_hash)
     # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
     # does not name it, so the content check names it (issue #150, PR #161 review round 1).
-    missing += sorted(n for n in (expected_hashes or {}) if not (path / n).is_file() and n not in missing)
+    missing += sorted(n for n in (expected_hashes or {}) if n not in safe_expected and n not in missing)
     mismatch = sorted(n for n, got in hashes.items() if got != (expected_hashes or {})[n])
+    unsafe_symlinks_sorted = sorted(set(unsafe_symlinks))
 
     return {"path": str(path),
-            "ok": bool(weights) and "config.json" in sizes and not (empty or missing or malformed or short
-                                                                    or mismatch),
+            "ok": bool(weights) and "config.json" in sizes and not (
+                empty or missing or malformed or short or mismatch or unsafe_symlinks_sorted
+            ),
             "declared_shards": len(declared) or len(weights),
             "empty": sorted(empty),
             "missing": sorted(missing),
             "malformed": sorted(malformed),
+            "unsafe_symlinks": unsafe_symlinks_sorted,
             "short": short,
             "sizes": sizes,
             "content_read": bool(expected_hashes),
@@ -120,7 +357,12 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
             "hash_mismatch": mismatch}
 
 
-def artifact_hashes(path: Path, *, precomputed: dict[str, str] | None = None) -> dict[str, str]:
+def artifact_hashes(
+    path: Path,
+    *,
+    precomputed: dict[str, str] | None = None,
+    strict_symlinks: bool = False,
+) -> dict[str, str]:
     """The content hash of every file the directory holds, read at the moment the check is asked for it.
 
     The weights are not the only files a reader loads: the config, the tokenizer and the chat template change what
@@ -131,11 +373,15 @@ def artifact_hashes(path: Path, *, precomputed: dict[str, str] | None = None) ->
     so unchanged shards are not read a second time from disk (issue #1077).
     """
     path = Path(path)
-    files = [p for p in sorted(path.iterdir()) if p.is_file()]
+    entries = _iter_artifact_files(
+        path,
+        allow_hub_blobs=(_hf_snapshot_blobs_dir(path) is not None),
+        allow_file_symlinks=(not strict_symlinks),
+    )
     known = precomputed or {}
-    missing = [(p.name, p) for p in files if p.name not in known]
+    missing = [(rel, full) for rel, full in entries if rel not in known]
     computed = _hash_files_parallel(missing)
-    return {p.name: known[p.name] if p.name in known else computed[p.name] for p in files}
+    return {rel: known[rel] if rel in known else computed[rel] for rel, _ in entries}
 
 
 def content_digest(hashes: dict[str, str]) -> str:
@@ -294,15 +540,22 @@ def comparison(record: dict[str, Any] | None, produced: dict[str, str], wrote: s
                                                                    "written_by_this_call": wrote})}
 
 
-def check_message(path: Path, expected: dict[str, int] | None = None,
-                  expected_hashes: dict[str, str] | None = None) -> str | None:
+def check_message(
+    path: Path,
+    expected: dict[str, int] | None = None,
+    expected_hashes: dict[str, str] | None = None,
+    *,
+    strict_symlinks: bool = False,
+) -> str | None:
     """The sentence the read side should print for a partial artifact, or None when it is complete."""
-    info = verify_artifact(path, expected, expected_hashes)
+    info = verify_artifact(path, expected, expected_hashes, strict_symlinks=strict_symlinks)
     if info["ok"]:
         return None
     parts = []
     for label, names in (("empty", info["empty"]), ("missing", info["missing"]),
-                         ("unparseable", info["malformed"]), ("shorter than saved", info["short"]),
+                         ("unparseable", info["malformed"]),
+                         ("unsafe symlink", info.get("unsafe_symlinks") or []),
+                         ("shorter than saved", info["short"]),
                          ("content differs from the hash the save recorded", info["hash_mismatch"])):
         if names:
             parts.append(f"{label}: {', '.join(names)}")
@@ -1078,7 +1331,7 @@ def _collect_processor_files(model_obj: Any) -> dict[str, Path]:
         return {}
     loader_cls = getattr(model_obj, "_ablator_loader_class", None)
     model_type = (getattr(getattr(model_obj, "config", None), "model_type", "") or "").lower()
-    is_multimodal = loader_cls == "AutoModelForImageTextToText" or model_type == "muse_glimmer"
+    is_multimodal = loader_cls == "AutoModelForImageTextToText" or model_type in ("muse_glimmer", "qwen4_moe")
     revision = getattr(getattr(model_obj, "config", None), "_commit_hash", None) or getattr(
         model_obj, "_ablator_revision", None
     )
@@ -1099,23 +1352,43 @@ def _copy_processor_files(processor_files: dict[str, Path], staging: Path) -> li
 _SAFE_PY_SEGMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _local_auto_map_modules(config: Any) -> list[str]:
-    """Return relative `.py` filenames referenced by local entries in `config.auto_map` (issue #1387).
+def _extract_auto_map_modules(
+    auto_map: Any,
+    *,
+    strict_types: bool = True,
+    strict_strings: bool = True,
+) -> list[str]:
+    """Extract local relative `.py` filenames referenced by an `auto_map` dict (issue #1387, #1401).
 
-    External Hub references (`org/repo--module.Class`) are skipped because transformers resolves them from the
-    external repo directly. Unsafe paths (`..`, leading slashes, non-identifier segments) are rejected.
+    - When `strict_types=True`, non-dict `auto_map` or unsupported value types (e.g. ints/dicts) raise `ValueError`;
+      when `strict_types=False`, non-string values are skipped individually so valid sibling entries are preserved.
+    - When `strict_strings=True`, malformed or unsafe module paths (e.g. `../evil.Cls`) raise `ValueError`; when
+      `strict_strings=False` (non-Qwen4 side maps), individual malformed entries are skipped while keeping valid ones.
     """
-    auto_map = getattr(config, "auto_map", None)
-    if not isinstance(auto_map, dict) or not auto_map:
+    if auto_map is None:
+        return []
+    if not isinstance(auto_map, dict):
+        if strict_types:
+            raise ValueError(f"invalid auto_map: expected mapping, got {type(auto_map).__name__}")
+        return []
+    if not auto_map:
         return []
     raw_entries: list[str] = []
-    for val in auto_map.values():
+    for key, val in auto_map.items():
+        if val is None:
+            continue
         if isinstance(val, str):
             raw_entries.append(val)
         elif isinstance(val, (list, tuple)):
             for item in val:
+                if item is None:
+                    continue
                 if isinstance(item, str):
                     raw_entries.append(item)
+                elif strict_types:
+                    raise ValueError(f"invalid auto_map[{key!r}] element {item!r}: expected str or None")
+        elif strict_types:
+            raise ValueError(f"invalid auto_map[{key!r}] value {val!r}: expected str, list/tuple of str, or None")
     seen: set[str] = set()
     files: list[str] = []
     for entry in raw_entries:
@@ -1123,15 +1396,76 @@ def _local_auto_map_modules(config: Any) -> list[str]:
         if not entry or "--" in entry:
             continue
         if "." not in entry:
-            raise ValueError(f"invalid auto_map entry {entry!r}: expected 'module.ClassName'")
+            if strict_strings:
+                raise ValueError(f"invalid auto_map entry {entry!r}: expected 'module.ClassName'")
+            continue
         mod_path, _cls_name = entry.rsplit(".", 1)
         segments = mod_path.split(".")
         if not segments or not all(_SAFE_PY_SEGMENT.match(seg) for seg in segments):
-            raise ValueError(f"unsafe auto_map module reference {entry!r}")
+            if strict_strings:
+                raise ValueError(f"unsafe auto_map module reference {entry!r}")
+            continue
         rel = "/".join(segments) + ".py"
         if rel not in seen:
             seen.add(rel)
             files.append(rel)
+    return files
+
+
+def _local_auto_map_modules(
+    config: Any,
+    *,
+    tokenizer: Any = None,
+    processor_files: dict[str, Path] | None = None,
+    source: Path | str | None = None,
+) -> list[str]:
+    """Return relative `.py` filenames referenced by local `auto_map` entries across `config`, `tokenizer_config`,
+    and `processor_config` (issues #1387, #1401).
+
+    External Hub references (`org/repo--module.Class`) are skipped because transformers resolves them from the
+    external repo directly. Unsafe paths (`..`, leading slashes, non-identifier segments) are rejected.
+    """
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    strict_qwen4 = _is_qwen4_model_type(model_type)
+    strict_maps: list[Any] = [getattr(config, "auto_map", None)]
+    side_maps: list[Any] = []
+    if tokenizer is not None:
+        tok_init = getattr(tokenizer, "init_kwargs", None)
+        if isinstance(tok_init, dict):
+            side_maps.append(tok_init.get("auto_map"))
+        side_maps.append(getattr(tokenizer, "auto_map", None))
+    if isinstance(processor_files, dict):
+        for p_path in processor_files.values():
+            try:
+                obj = json.loads(Path(p_path).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(obj, dict) and "auto_map" in obj and obj["auto_map"] is not None:
+                side_maps.append(obj["auto_map"])
+    if source is not None:
+        src_path = Path(str(source))
+        if src_path.is_dir():
+            for cfg_name in ("tokenizer_config.json", "processor_config.json", "preprocessor_config.json"):
+                cfg_file = src_path / cfg_name
+                if cfg_file.is_file():
+                    try:
+                        obj = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if isinstance(obj, dict) and "auto_map" in obj and obj["auto_map"] is not None:
+                        side_maps.append(obj["auto_map"])
+    seen: set[str] = set()
+    files: list[str] = []
+    for am in strict_maps:
+        for rel in _extract_auto_map_modules(am, strict_types=strict_qwen4, strict_strings=True):
+            if rel not in seen:
+                seen.add(rel)
+                files.append(rel)
+    for am in side_maps:
+        for rel in _extract_auto_map_modules(am, strict_types=strict_qwen4, strict_strings=strict_qwen4):
+            if rel not in seen:
+                seen.add(rel)
+                files.append(rel)
     return files
 
 
@@ -1197,11 +1531,19 @@ def resolve_custom_code_files(
     revision: str | None = None,
     *,
     config: Any = None,
+    tokenizer: Any = None,
+    processor_files: dict[str, Path] | None = None,
     allow_hub: bool = False,
 ) -> dict[str, Path]:
-    """Resolve local `.py` custom-code files declared in `config.auto_map` (and their relative imports) so saved
-    artifacts remain self-contained and reloadable with `trust_remote_code=True` (issue #1387)."""
-    required = _local_auto_map_modules(config)
+    """Resolve local `.py` custom-code files declared in `config`/`tokenizer`/`processor` `auto_map` (and their
+    relative imports) so saved artifacts remain self-contained and reloadable with `trust_remote_code=True`
+    (issues #1387, #1401)."""
+    required = _local_auto_map_modules(
+        config,
+        tokenizer=tokenizer,
+        processor_files=processor_files,
+        source=source,
+    )
     if not required:
         return {}
     source_str = str(source)
@@ -1230,9 +1572,14 @@ def resolve_custom_code_files(
             rel_parts = Path(rel_name).parts
             if Path(rel_name).is_absolute() or any(p in ("", ".", "..") for p in rel_parts):
                 raise ValueError(f"custom-code path escapes source directory: {rel_name!r}")
-            # Keep logical path under `source_path` without rejecting HF cache snapshot symlinks into `../../blobs/`.
+            # Reject external symlinks while allowing HF cache snapshot links into `../../blobs/` (issue #1401).
             candidate = source_path.joinpath(*rel_parts)
-            if candidate.is_file():
+            allow_blobs = _hf_snapshot_blobs_dir(source_path) is not None
+            if candidate.exists() or candidate.is_symlink():
+                if not _is_safe_artifact_entry(source_path, candidate, allow_hub_blobs=allow_blobs):
+                    raise ValueError(
+                        f"custom-code file {rel_name!r} is an unsafe symlink escaping {source_str!r} (issue #1401)"
+                    )
                 return candidate
             if optional:
                 return None
@@ -1285,10 +1632,179 @@ def resolve_custom_code_files(
     return resolved
 
 
-def _collect_custom_code_files(model_obj: Any) -> dict[str, Path]:
-    """Return local paths of custom-code `.py` files to copy into a saved artifact (issue #1387)."""
+_COMPANION_FILES: tuple[str, ...] = (
+    "configuration.json",
+    "qwen4_detector.py",
+)
+_COMPANION_DIRS: tuple[str, ...] = (
+    "tokenizer-compat",
+)
+_TOKENIZER_COMPAT_CANDIDATES: tuple[str, ...] = (
+    "tokenizer-compat/chat_template.jinja",
+    "tokenizer-compat/merges.txt",
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+    "tokenizer-compat/vocab.json",
+)
+
+
+def _is_companion_rel(rel: str) -> bool:
+    if rel in _COMPANION_FILES:
+        return True
+    parts = Path(rel).parts
+    return len(parts) >= 2 and parts[0] in _COMPANION_DIRS and not any(
+        p.startswith(".") or p == "__pycache__" or p in ("", "..") for p in parts
+    )
+
+
+def resolve_companion_files(
+    source: Path | str,
+    revision: str | None = None,
+    *,
+    allow_hub: bool = False,
+    model_type: str = "",
+) -> dict[str, Path]:
+    """Resolve companion files/directories (e.g. Qwen4's `tokenizer-compat/`, `qwen4_detector.py`,
+    `configuration.json`) from a local checkpoint or Hub repo (issue #1401).
+
+    - Rejects symlinks outside a local checkpoint (allows only HF cache `blobs/` symlinks on cached Hub snapshots).
+    - For Hub repo IDs with `allow_hub=True`, checks any cached snapshot AND enumerates/downloads missing companion
+      files at the pinned `revision` online so partial snapshots never silently drop `tokenizer-compat/`.
+    """
+    source_str = str(source)
+    source_path = Path(source_str)
+    is_local_dir = source_path.is_dir()
+    resolved: dict[str, Path] = {}
+    strict_qwen4 = (model_type or "").lower() in ("qwen4_moe", "qwen4_moe_text")
+
+    def _collect_from_dir(root: Path, *, allow_hub_blobs: bool) -> None:
+        for name in _COMPANION_FILES:
+            cand = root / name
+            if cand.exists() or cand.is_symlink():
+                if not _is_safe_artifact_entry(root, cand, allow_hub_blobs=allow_hub_blobs):
+                    raise ValueError(f"companion file {name!r} is an unsafe symlink escaping {str(root)!r} (issue #1401)")
+                resolved[name] = cand
+        for dirname in _COMPANION_DIRS:
+            sub = root / dirname
+            if sub.is_symlink():
+                raise ValueError(
+                    f"companion directory {dirname!r} is a symlink escaping {str(root)!r} (issue #1401)"
+                )
+            if sub.is_dir():
+                for dirpath, dirnames, filenames in os.walk(sub, followlinks=False):
+                    base = Path(dirpath)
+                    kept: list[str] = []
+                    for d in sorted(dirnames):
+                        if d.startswith(".") or d == "__pycache__":
+                            continue
+                        child = base / d
+                        if child.is_symlink():
+                            raise ValueError(
+                                f"companion subdirectory {child.relative_to(root).as_posix()!r} is a symlink "
+                                f"escaping {str(root)!r} (issue #1401)"
+                            )
+                        kept.append(d)
+                    dirnames[:] = kept
+                    for fname in sorted(filenames):
+                        if fname.startswith("."):
+                            continue
+                        full = base / fname
+                        if not _is_safe_artifact_entry(root, full, allow_hub_blobs=allow_hub_blobs):
+                            raise ValueError(
+                                f"companion file {full.relative_to(root).as_posix()!r} is an unsafe symlink "
+                                f"escaping {str(root)!r} (issue #1401)"
+                            )
+                        resolved[full.relative_to(root).as_posix()] = full
+
+    if is_local_dir:
+        _collect_from_dir(source_path, allow_hub_blobs=(_hf_snapshot_blobs_dir(source_path) is not None))
+        return resolved
+
+    # Hub repo ID: read any already-cached companion files from the local snapshot first.
+    try:
+        from .provenance import checkpoint_dir
+
+        cached_dir = checkpoint_dir(source_str, revision=revision)
+    except Exception:  # noqa: BLE001
+        cached_dir = None
+    if cached_dir is not None and cached_dir.is_dir():
+        _collect_from_dir(cached_dir, allow_hub_blobs=True)
+
+    if not allow_hub or not _looks_like_hub_repo_id(source_str):
+        return resolved
+
+    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    offline = _hf_offline_enabled()
+    candidates: list[str] = list(_COMPANION_FILES) + list(_TOKENIZER_COMPAT_CANDIDATES)
+    listed_set: set[str] | None = None
+    if not offline:
+        try:
+            repo_files = HfApi().list_repo_files(source_str, revision=revision)
+            listed = sorted(f for f in repo_files if isinstance(f, str) and _is_companion_rel(f))
+            listed_set = set(listed)
+            candidates = listed
+        except Exception as exc:  # noqa: BLE001
+            if strict_qwen4:
+                raise RuntimeError(
+                    f"failed to list companion files for {source_str!r} at revision {revision!r}: {exc} (issue #1401)"
+                ) from exc
+
+    for rel_name in candidates:
+        if rel_name in resolved:
+            continue
+        is_listed = listed_set is not None and rel_name in listed_set
+        try:
+            cached = hf_hub_download(source_str, filename=rel_name, revision=revision, local_files_only=offline)
+        except LocalEntryNotFoundError as exc:
+            if strict_qwen4 and is_listed:
+                raise RuntimeError(
+                    f"cached companion file {rel_name!r} not found offline for {source_str!r}: {exc} (issue #1401)"
+                ) from exc
+            continue
+        except Exception as exc:  # noqa: BLE001
+            # Never silently skip a file that `list_repo_files` confirmed exists at the pinned revision (#1401).
+            if _is_hub_not_found(exc) and not (strict_qwen4 and is_listed):
+                continue
+            if strict_qwen4 or is_listed:
+                raise RuntimeError(
+                    f"failed to fetch companion file {rel_name!r} from {source_str!r}: {exc} (issue #1401)"
+                ) from exc
+            continue
+        if cached and Path(cached).is_file():
+            resolved[rel_name] = Path(cached)
+        elif strict_qwen4 and is_listed:
+            raise RuntimeError(
+                f"companion file {rel_name!r} listed by {source_str!r} resolved to missing local path "
+                f"{cached!r} (issue #1401)"
+            )
+    if offline and strict_qwen4:
+        missing_compat = [f for f in _TOKENIZER_COMPAT_CANDIDATES if f not in resolved]
+        if missing_compat:
+            raise RuntimeError(
+                f"offline Hub cache for {source_str!r} (revision={revision!r}) is missing required Qwen4 "
+                f"`tokenizer-compat/` companion file(s): {', '.join(missing_compat)}; fetch them online or pass a "
+                "complete local snapshot (issue #1401)"
+            )
+    return resolved
+
+
+def _collect_custom_code_files(
+    model_obj: Any,
+    *,
+    tokenizer: Any = None,
+    processor_files: dict[str, Path] | None = None,
+) -> dict[str, Path]:
+    """Return local paths of custom-code `.py` files to copy into a saved artifact (issues #1387, #1401)."""
     config = getattr(model_obj, "config", None)
-    required = _local_auto_map_modules(config)
+    source = getattr(model_obj, "_ablator_source", None) or getattr(config, "_name_or_path", None)
+    required = _local_auto_map_modules(
+        config,
+        tokenizer=tokenizer,
+        processor_files=processor_files,
+        source=source,
+    )
     if not required:
         return {}
     cached = getattr(model_obj, "_ablator_custom_code_files", None)
@@ -1298,15 +1814,45 @@ def _collect_custom_code_files(model_obj: Any) -> dict[str, Path]:
         and all(Path(p).is_file() for p in cached.values())
     ):
         return {str(k): Path(v) for k, v in cached.items()}
-    source = getattr(model_obj, "_ablator_source", None) or getattr(config, "_name_or_path", None)
     if not source:
         return {}
     revision = getattr(config, "_commit_hash", None) or getattr(model_obj, "_ablator_revision", None)
-    return resolve_custom_code_files(source, revision=revision, config=config, allow_hub=True)
+    return resolve_custom_code_files(
+        source,
+        revision=revision,
+        config=config,
+        tokenizer=tokenizer,
+        processor_files=processor_files,
+        allow_hub=True,
+    )
+
+
+def _collect_companion_files(model_obj: Any) -> dict[str, Path]:
+    """Return Qwen4 companion files (`tokenizer-compat/`, `qwen4_detector.py`, `configuration.json`) to preserve in
+    saved artifacts. Scoped strictly to `qwen4_moe` / `qwen4_moe_text` so other models incur zero Hub calls or
+    unintended file copies (issue #1401)."""
+    config = getattr(model_obj, "config", None)
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    if not _is_qwen4_model_type(model_type):
+        return {}
+    cached = getattr(model_obj, "_ablator_companion_files", None)
+    cached_complete = bool(getattr(model_obj, "_ablator_companion_files_complete", False))
+    source = getattr(model_obj, "_ablator_source", None) or getattr(config, "_name_or_path", None)
+    if (
+        isinstance(cached, dict)
+        and cached
+        and cached_complete
+        and all(Path(p).is_file() for p in cached.values())
+    ):
+        return {str(k): Path(v) for k, v in cached.items()}
+    if not source:
+        return {}
+    revision = getattr(config, "_commit_hash", None) or getattr(model_obj, "_ablator_revision", None)
+    return resolve_companion_files(source, revision=revision, allow_hub=True, model_type=model_type)
 
 
 def _copy_custom_code_files(custom_files: dict[str, Path], staging: Path) -> list[str]:
-    """Copy resolved custom-code `.py` files into `staging` without overwriting files already written."""
+    """Copy resolved custom-code / companion files into `staging` without overwriting files already written."""
     copied: list[str] = []
     staging_root = staging.resolve()
     for rel_name, src_file in custom_files.items():
@@ -1318,6 +1864,207 @@ def _copy_custom_code_files(custom_files: dict[str, Path], staging: Path) -> lis
             shutil.copy2(src_file, dst_file)
             copied.append(rel_name)
     return copied
+
+
+def _ensure_tokenizer_auto_map_preserved(
+    tokenizer: Any,
+    staging: Path,
+    *,
+    source: Path | str | None = None,
+    revision: str | None = None,
+) -> None:
+    """Ensure `staging/tokenizer_config.json` keeps every `auto_map` entry from the live tokenizer or source
+    checkpoint `tokenizer_config.json`, merging into empty/partial maps without clobbering existing keys (#1401)."""
+    tok_cfg_path = staging / "tokenizer_config.json"
+    if not tok_cfg_path.is_file():
+        return
+    merged_auto_map: dict[str, Any] = {}
+    if source is not None:
+        src_dir: Path | None = Path(str(source)) if Path(str(source)).is_dir() else None
+        if src_dir is None:
+            try:
+                from .provenance import checkpoint_dir
+
+                src_dir = checkpoint_dir(str(source), revision=revision)
+            except Exception:  # noqa: BLE001
+                src_dir = None
+        if src_dir is not None and (src_dir / "tokenizer_config.json").is_file():
+            try:
+                src_tok = json.loads((src_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+                if isinstance(src_tok, dict) and isinstance(src_tok.get("auto_map"), dict):
+                    merged_auto_map.update(src_tok["auto_map"])
+            except (OSError, json.JSONDecodeError):
+                pass
+    tok_init = getattr(tokenizer, "init_kwargs", None)
+    if isinstance(tok_init, dict) and isinstance(tok_init.get("auto_map"), dict):
+        merged_auto_map.update(tok_init["auto_map"])
+    live_am = getattr(tokenizer, "auto_map", None)
+    if isinstance(live_am, dict):
+        merged_auto_map.update(live_am)
+    if not merged_auto_map:
+        return
+    try:
+        data = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    existing = data.get("auto_map")
+    if isinstance(existing, dict):
+        updated = {**merged_auto_map, **existing}
+        if updated != existing:
+            data["auto_map"] = updated
+            tok_cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    else:
+        data["auto_map"] = merged_auto_map
+        tok_cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+_PRESERVE_IGNORED_MTP_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe", "qwen4_moe_text"})
+
+
+def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[str, Any]:
+    """Preserve `mtp.*` tensors ignored on load by `Qwen4MoeForConditionalGeneration._keys_to_ignore_on_load_unexpected`
+    so saved Qwen4 artifacts retain the base model's unedited Multi-Token Prediction heads for transformers/vLLM/SGLang
+    without altering unrelated model families or loading multi-GB shards into RAM (issue #1401)."""
+    config = getattr(model_obj, "config", None)
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    if model_type not in _PRESERVE_IGNORED_MTP_MODEL_TYPES:
+        return {}
+    ignore_patterns = getattr(model_obj, "_keys_to_ignore_on_load_unexpected", None) or ()
+    ignores_mtp = any(isinstance(p, str) and "mtp" in p.lower() for p in ignore_patterns)
+    if not ignores_mtp:
+        return {}
+    source = getattr(model_obj, "_ablator_source", None) or getattr(config, "_name_or_path", None)
+    if not source:
+        return {}
+    revision = getattr(config, "_commit_hash", None) or getattr(model_obj, "_ablator_revision", None)
+    from .provenance import checkpoint_dir
+    from .shard_export import shard_map
+
+    src_dir = checkpoint_dir(str(source), revision=revision)
+    if src_dir is None or not src_dir.is_dir():
+        return {}
+    src_mapping, _, _ = shard_map(src_dir)
+    if not src_mapping:
+        return {}
+    dst_mapping, dst_index, _ = shard_map(staging)
+    mtp_keys = {k: shard for k, shard in src_mapping.items() if k.startswith("mtp.") and k not in dst_mapping}
+    if not mtp_keys:
+        return {}
+
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    mtp_tensors: dict[str, Any] = {}
+    by_shard: dict[str, list[str]] = {}
+    for k, shard in sorted(mtp_keys.items()):
+        by_shard.setdefault(shard, []).append(k)
+    try:
+        for shard, keys in sorted(by_shard.items()):
+            with safe_open(src_dir / shard, framework="pt") as f:
+                for k in keys:
+                    mtp_tensors[k] = f.get_tensor(k).contiguous()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"failed to read ignored mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} (issue #1401)"
+        ) from exc
+
+    mtp_bytes = sum(int(t.numel()) * int(t.element_size()) for t in mtp_tensors.values())
+    mtp_params = sum(int(t.numel()) for t in mtp_tensors.values())
+    if dst_index is not None and (staging / dst_index).is_file():
+        idx_path = staging / dst_index
+        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+        weight_map: dict[str, str] = dict(idx_data.get("weight_map") or {})
+        existing_shards = sorted(set(weight_map.values()))
+        new_total = len(existing_shards) + 1
+        shard_re = re.compile(r"^(.*-)(\d+)-of-(\d+)(\.safetensors)$")
+        renamed_map: dict[str, str] = {}
+        matched_all = bool(existing_shards) and all(shard_re.match(s) for s in existing_shards)
+        if matched_all:
+            first_m = shard_re.match(existing_shards[0])
+            assert first_m is not None
+            prefix_s, num_s, _, ext_s = first_m.groups()
+            width = max(len(num_s), len(str(new_total)))
+            for old_name in existing_shards:
+                m = shard_re.match(old_name)
+                assert m is not None
+                new_name = f"{m.group(1)}{int(m.group(2)):0{width}d}-of-{new_total:0{width}d}{m.group(4)}"
+                renamed_map[old_name] = new_name
+            temp_names: dict[str, Path] = {}
+            for old_name in existing_shards:
+                if renamed_map[old_name] != old_name:
+                    tmp = staging / f".renum.{old_name}"
+                    (staging / old_name).rename(tmp)
+                    temp_names[old_name] = tmp
+            for old_name, tmp in temp_names.items():
+                tmp.rename(staging / renamed_map[old_name])
+            weight_map = {k: renamed_map.get(v, v) for k, v in weight_map.items()}
+            mtp_shard_name = f"{prefix_s}{new_total:0{width}d}-of-{new_total:0{width}d}{ext_s}"
+        else:
+            mtp_shard_name = "model-mtp.safetensors"
+        save_file(mtp_tensors, staging / mtp_shard_name, metadata={"format": "pt"})
+        for k in sorted(mtp_tensors):
+            weight_map[k] = mtp_shard_name
+        idx_data["weight_map"] = weight_map
+        meta = dict(idx_data.get("metadata") or {})
+        if isinstance(meta.get("total_size"), int):
+            meta["total_size"] = int(meta["total_size"]) + int(mtp_bytes)
+        if isinstance(meta.get("total_parameters"), int):
+            meta["total_parameters"] = int(meta["total_parameters"]) + int(mtp_params)
+        idx_data["metadata"] = meta
+        idx_path.write_text(json.dumps(idx_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif (staging / "model.safetensors").is_file():
+        # Convert single-file `model.safetensors` into a 2-shard layout without loading shard 1 into RAM or
+        # rewriting an mmap-backed file in place (preserves original safetensors header/metadata; issue #1401).
+        single_path = staging / "model.safetensors"
+        shard1_name = "model-00001-of-00002.safetensors"
+        shard2_name = "model-00002-of-00002.safetensors"
+        shard1_keys: list[str] = []
+        shard1_bytes = 0
+        shard1_params = 0
+        _dtype_bytes = {
+            "F64": 8, "I64": 8, "U64": 8, "C64": 8,
+            "F32": 4, "I32": 4, "U32": 4,
+            "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+            "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "BOOL": 1,
+        }
+        with safe_open(single_path, framework="pt") as reader:
+            for k in sorted(reader.keys()):
+                sl = reader.get_slice(k)
+                numel = 1
+                for dim in sl.get_shape():
+                    numel *= int(dim)
+                eb = _dtype_bytes.get(str(sl.get_dtype()).upper(), 2)
+                shard1_keys.append(k)
+                shard1_params += numel
+                shard1_bytes += numel * eb
+        single_path.rename(staging / shard1_name)
+        save_file(mtp_tensors, staging / shard2_name, metadata={"format": "pt"})
+        weight_map = {k: shard1_name for k in shard1_keys}
+        for k in sorted(mtp_tensors):
+            weight_map[k] = shard2_name
+        idx_data = {
+            "metadata": {
+                "total_size": int(shard1_bytes + mtp_bytes),
+                "total_parameters": int(shard1_params + mtp_params),
+            },
+            "weight_map": weight_map,
+        }
+        (staging / "model.safetensors.index.json").write_text(
+            json.dumps(idx_data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    else:
+        raise RuntimeError(
+            f"staging directory {str(staging)!r} has neither a safetensors index nor model.safetensors; "
+            "cannot preserve ignored mtp.* tensors (issue #1401)"
+        )
+    return {
+        "preserved_mtp_tensors": len(mtp_tensors),
+        "preserved_mtp_bytes": int(mtp_bytes),
+        "preserved_mtp_edited": False,
+        "preserved_mtp_note": "copied unedited from base checkpoint (ignored on load by Qwen4MoeForConditionalGeneration)",
+    }
 
 
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
@@ -1355,13 +2102,29 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     save_meta: dict[str, Any] = {}
     try:
         # Resolve side files before writing multi-GB weights so missing/unreachable Hub files
-        # fail fast without wasting time or discarding a freshly written checkpoint (PR #1379, issue #1387).
+        # fail fast without wasting time or discarding a freshly written checkpoint (PR #1379, issues #1387, #1401).
         processor_files = _collect_processor_files(model_obj)
-        custom_code_files = _collect_custom_code_files(model_obj)
+        custom_code_files = _collect_custom_code_files(
+            model_obj,
+            tokenizer=tokenizer,
+            processor_files=processor_files,
+        )
+        companion_files = _collect_companion_files(model_obj)
         save_meta = _save_pretrained_safe(model_obj, staging)
+        mtp_meta = _preserve_ignored_checkpoint_tensors(model_obj, staging)
+        if mtp_meta:
+            save_meta = {**save_meta, **mtp_meta}
         tokenizer.save_pretrained(staging)
+        cfg = getattr(model_obj, "config", None)
+        _ensure_tokenizer_auto_map_preserved(
+            tokenizer,
+            staging,
+            source=getattr(model_obj, "_ablator_source", None) or getattr(cfg, "_name_or_path", None),
+            revision=getattr(cfg, "_commit_hash", None) or getattr(model_obj, "_ablator_revision", None),
+        )
         _copy_processor_files(processor_files, staging)
         _copy_custom_code_files(custom_code_files, staging)
+        _copy_custom_code_files(companion_files, staging)
     except Exception as exc:
         info = verify_artifact(staging)
         info["hashes"] = artifact_hashes(staging)

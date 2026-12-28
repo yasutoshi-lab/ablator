@@ -2131,10 +2131,12 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 counters[side].pending_mask = inputs["attention_mask"]
                 with torch.no_grad():
                     model(**inputs, **fwd_kw)
+            from .chat_template import has_chat_template as _has_ct
+
             sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
                                 "read_as": "the hook counted the selection the router put on these prompts",
                                 "rendered_through": ("the chat template, as the extraction and the generation render "
-                                                     "it" if getattr(tokenizer, "chat_template", None)
+                                                     "it" if _has_ct(tokenizer)
                                                      else "the raw prompt: the tokenizer has no chat template")}
     finally:
         for handle in handles:
@@ -2578,6 +2580,46 @@ def cmd_extract(args: argparse.Namespace) -> int:
         raise
 
 
+def _deferred_cached_hc_layout_ok(local_cp: Path) -> bool:
+    """Pre-check a locally cached checkpoint's safetensors mixer layout before releasing a generation server (#1401).
+
+    - Config/tokenizer-only snapshots (no weight files and no index files yet) return True so deferred extraction
+      can proceed to download and verify the loaded model structure after server release.
+    - Checkpoints carrying weight files or an index file must either be a canonical single-file/indexed pickle
+      checkpoint (verified after load) or expose Qwen4's gated-residual mixer tensor names; unreadable, empty-index,
+      unindexed multi-shard (safetensors or `.bin`), or non-matching layouts fail closed before releasing the server.
+    """
+    from .shard_export import INDEX_NAMES, WEIGHT_SUFFIXES, _index_map, shard_map
+
+    try:
+        entries = list(local_cp.iterdir())
+    except OSError:
+        return False
+    has_weights_or_index = any(
+        (p.is_file() or p.is_symlink())
+        and (p.name.endswith(WEIGHT_SUFFIXES) or p.name in INDEX_NAMES)
+        for p in entries
+    )
+    if not has_weights_or_index:
+        return True
+    try:
+        cp_map, cp_index, cp_pickles = shard_map(local_cp)
+        # When an index is cached before any shard file has finished downloading, read the index directly so a
+        # valid Qwen4 index is accepted and an empty/non-matching index is rejected consistently (#1401).
+        if not cp_map and not cp_pickles:
+            index_name = next((n for n in INDEX_NAMES if (local_cp / n).is_file()), None)
+            if index_name is not None:
+                cp_map, cp_index, cp_pickles = _index_map(local_cp, index_name)
+    except Exception:  # noqa: BLE001
+        return False
+    if cp_map:
+        has_attn_hc = any(".attn_hyper_connection.hc_norm.weight" in k for k in cp_map)
+        has_mlp_hc = any(".mlp_hyper_connection.hc_norm.weight" in k for k in cp_map)
+        has_final_hc = any(k.endswith("hyper_connection_mixer.hc_norm.weight") for k in cp_map)
+        return has_attn_hc and has_mlp_hc and has_final_hc
+    return bool(cp_pickles) and (cp_index is not None or cp_pickles == ["pytorch_model.bin"])
+
+
 def _cmd_extract_body(
     args: argparse.Namespace,
     *,
@@ -2650,15 +2692,40 @@ def _cmd_extract_body(
         pin_offloaded_weights(model)
     gen_model = served if served is not None else model
     # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
-    # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
-    # extract is refused here, before a layer is chosen or a prompt is run, so no direction is written that the edit
-    # would refuse (issue #565, issue #135). The block-input reading of issue #200 is not offered by the CLI.
+    # so a direction estimated on it names no stream. Gated-residual hyper-connection models (Qwen4-MoE; issue #1401)
+    # contract the streams through `attn_hyper_connection` / `hyper_connection_mixer` into width `hidden_size` and are
+    # extracted at those contracted `mixed_input` points; all other multi-stream architectures are refused before a
+    # layer is chosen or a prompt is run (issue #565, issue #135).
+    from .extract.mhc import (
+        gated_residual_hc_record,
+        gated_residual_hc_structure,
+        is_supported_gated_residual_hc_config,
+    )
+
     streams = hyper_connection_streams(model.config)
     if streams:
-        raise ValueError(f"The model puts {streams} residual streams. The extract reads one row per layer, so the "
-                         "direction it would write names no stream the model keeps (issue #135, issue #565). The "
-                         "reading of the row the model mixes the streams into (issue #200) is not offered by the "
-                         "CLI, so this model is not extracted.")
+        hc_allowed = (
+            is_supported_gated_residual_hc_config(model.config)
+            if deferred
+            else gated_residual_hc_structure(model) is not None
+        )
+        # In deferred mode, when the checkpoint is already cached locally with weight or index files, verify its
+        # safetensors mixer layout before starting generation or releasing the external generation server; config-only
+        # snapshots defer structural verification until weights load (issue #1401).
+        if hc_allowed and deferred:
+            from .provenance import checkpoint_dir as _cp_dir
+
+            try:
+                local_cp = _cp_dir(args.model, revision=extract_revision)
+            except Exception:  # noqa: BLE001
+                local_cp = None
+            if local_cp is not None and local_cp.is_dir():
+                hc_allowed = _deferred_cached_hc_layout_ok(local_cp)
+        if not hc_allowed:
+            raise ValueError(f"The model puts {streams} residual streams. The extract reads one row per layer, so the "
+                             "direction it would write names no stream the model keeps (issue #135, issue #565). The "
+                             "reading of the row the model mixes the streams into (issue #200) is not offered by the "
+                             "CLI, so this model is not extracted.")
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -3136,6 +3203,11 @@ def _cmd_extract_body(
             if deferred:
                 model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
                 pin_offloaded_weights(model)
+                if streams and gated_residual_hc_structure(model) is None:
+                    raise ValueError(
+                        f"The model puts {streams} residual streams, and the loaded weights do not match the "
+                        "gated-residual hyper-connection structure required for CLI extraction (issue #135, #1401)."
+                    )
                 fwd_record = resolve_forward_only()
                 batch_records["forward_only"] = fwd_record
                 print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
@@ -3189,6 +3261,9 @@ def _cmd_extract_body(
                                  "definition": position_definition(position),
                                  "harmful": read_record(harmful_read, position, len(kept), kept_positions),
                                  "harmless": read_record(harmless_read, position, len(harmless_contrast))}
+            hc_rec = gated_residual_hc_record(model)
+            if hc_rec is not None:
+                direction_reading["hyper_connections"] = hc_rec
 
             # A method that reads pairs is read on the items both sides contributed. The B-1 filter can leave the harmful
             # side shorter than the harmless side, so an item on one side is not matched with whatever happens to sit at
@@ -7544,6 +7619,9 @@ def _cmd_edit_body(
         orthogonalized_in_edit=orthogonalized_in_edit,
     )
 
+    from .extract.mhc import gated_residual_hc_record
+
+    hc_edit_record = gated_residual_hc_record(model)
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -7828,6 +7906,7 @@ def _cmd_edit_body(
         "tf_divergence_prompts": post_norm_opts["tf_divergence_prompts"],
         "tf_divergence_max_new_tokens": post_norm_opts["tf_divergence_max_new_tokens"],
         "post_norm_tf_divergence_warnings": result.get("post_norm_tf_divergence_warnings", []),
+        **({"hyper_connections": hc_edit_record} if hc_edit_record is not None else {}),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.
         "modules_reached": module_breakdown(model, args.moe_experts, args.edit_targets or "out"),
@@ -16782,7 +16861,57 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         print(f"NOT STREAMED: the base {base} is not a directory of shard files (issue #151)")
         return False
 
-    config = json.loads((base / "config.json").read_text(encoding="utf-8")) if (base / "config.json").exists() else {}
+    from .shard_export import _validate_shard_filename, shard_map
+
+    cfg_file = base / "config.json"
+    if cfg_file.exists() or cfg_file.is_symlink():
+        try:
+            _validate_shard_filename(base, "config.json", strict_symlinks=True)
+        except ValueError as exc:
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                      method="shard by shard", loaded_by_this_call=False,
+                                      reason=str(exc))
+            print(f"REFUSED: {exc}")
+            return False
+    config = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
+    try:
+        hc_streams = hyper_connection_streams(config)
+    except ValueError as exc:
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, reason=str(exc))
+        print(f"REFUSED: {exc}")
+        return False
+    if hc_streams is not None:
+        from .extract.mhc import is_supported_gated_residual_hc_config
+
+        reason = None
+        if not is_supported_gated_residual_hc_config(config):
+            reason = (
+                f"the checkpoint declares {hc_streams} residual streams (hyper-connections) and is not a supported "
+                "gated-residual family, so shard export is refused (issue #1401)"
+            )
+        else:
+            try:
+                sm, _, _ = shard_map(base, strict_symlinks=True)
+            except ValueError as exc:
+                reason = str(exc)
+            else:
+                has_attn_hc = any(".attn_hyper_connection.hc_norm.weight" in k for k in sm)
+                has_mlp_hc = any(".mlp_hyper_connection.hc_norm.weight" in k for k in sm)
+                has_final_hc = any(k.endswith("hyper_connection_mixer.hc_norm.weight") for k in sm)
+                if sm and not (has_attn_hc and has_mlp_hc and has_final_hc):
+                    reason = (
+                        f"the checkpoint declares {hc_streams} residual streams, but its weight names do not match "
+                        "Qwen4's gated-residual mixer layout (attn_hyper_connection / mlp_hyper_connection / "
+                        "hyper_connection_mixer), so shard export is refused (issue #1401)"
+                    )
+        if reason is not None:
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                      method="shard by shard", loaded_by_this_call=False,
+                                      reproduced_recorded_edit=False, reason=reason)
+            print(f"REFUSED: {reason}")
+            return False
     model_type = str(config.get("model_type") or "").lower()
     num_layers, layers_named_by = layer_count_from(config)
     if num_layers is None:
@@ -17259,6 +17388,13 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
                 file=sys.stderr,
             )
             return 2
+    if out.is_symlink():
+        print(
+            f"REFUSED: --from-checkpoint destination {out} is a symlink; "
+            "choose a non-symlink output directory (issue #1401)",
+            file=sys.stderr,
+        )
+        return 2
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         print(
             f"REFUSED: --from-checkpoint destination {out} already exists and is not empty; "
@@ -17577,6 +17713,15 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
     replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
                                                 "named was put back"}
     if args.streaming:
+        if out.is_symlink():
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=manifest.get("edit", {}).get("arm") or getattr(args, "arm", None),
+                                      path=str(out),
+                                      method="shard by shard", loaded_by_this_call=False,
+                                      reason="refusing to write streamed export into a symlink output directory "
+                                             "(issue #1401).")
+            print(f"REFUSED: {out} is a symlink; refusing to write streamed export through a symlink (issue #1401)")
+            return 1
         # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
         # instead of the weights this run wrote, and an old tokenizer file can be read as this run's tokenizer
         # (issue #151, PR #162 review round 1, issue #26).

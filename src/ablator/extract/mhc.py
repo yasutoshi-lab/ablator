@@ -4237,3 +4237,299 @@ def collect_mhc_ballast_diagnostics(
     )
     diag["constraints"] = build_mhc_ballast_constraints(diag, target="writer")
     return diag
+
+
+# ---------------------------------------------------------------------------
+# Gated Residual Hyper-Connections (Qwen4-MoE: `attn_hyper_connection`,
+# `mlp_hyper_connection`, and final `hyper_connection_mixer`; issue #1401).
+# ---------------------------------------------------------------------------
+GATED_RESIDUAL_SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe", "qwen4_moe_text"})
+GATED_RESIDUAL_LAYER_ATTRS: tuple[str, str] = ("attn_hyper_connection", "mlp_hyper_connection")
+GATED_RESIDUAL_FINAL_MIXER_NAME = "hyper_connection_mixer"
+
+
+def is_supported_gated_residual_hc_config(config: Any) -> bool:
+    """Whether `config` declares a supported multi-stream gated-residual HC architecture (issue #1401).
+
+    Used before weights load (e.g. `ConfigOnlyModel` during deferred server release) so known gated-residual
+    architectures proceed to structural verification on the loaded model while unknown multi-stream configs fail fast.
+    """
+    from ..edit.weights import model_types_of
+
+    if hyper_connection_streams(config) is None:
+        return False
+    return any(mt in GATED_RESIDUAL_SUPPORTED_MODEL_TYPES for mt in model_types_of(config))
+
+
+def _gated_residual_final_mixer(model: Any) -> tuple[str | None, nn.Module | None]:
+    """Locate the final `hyper_connection_mixer` (`streams * hidden -> hidden`) before `lm_head`."""
+    decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
+    inner = getattr(model, "model", None)
+    candidates = [
+        ("", model),
+        ("model", inner),
+        ("model.language_model", getattr(inner, "language_model", None)),
+        ("language_model", getattr(model, "language_model", None)),
+        ("transformer", getattr(model, "transformer", None)),
+        ("decoder", decoder),
+    ]
+    seen: set[int] = set()
+    for prefix, holder in candidates:
+        if holder is None or id(holder) in seen:
+            continue
+        seen.add(id(holder))
+        mixer = getattr(holder, GATED_RESIDUAL_FINAL_MIXER_NAME, None)
+        if isinstance(mixer, nn.Module):
+            path = f"{prefix}.{GATED_RESIDUAL_FINAL_MIXER_NAME}" if prefix else GATED_RESIDUAL_FINAL_MIXER_NAME
+            return path, mixer
+    return None, None
+
+
+def _is_gated_residual_module(module: Any, streams: int, hidden: int, *, expect_combine: bool) -> bool:
+    """Verify a module matches `Qwen4MoeTextGatedResidual`'s contraction/injection topology and widths."""
+    if not isinstance(module, nn.Module):
+        return False
+    hc_norm = getattr(module, "hc_norm", None)
+    mix_down = getattr(module, "input_mix_weight_down", None)
+    mix_up = getattr(module, "input_mix_weight_up", None)
+    inject = getattr(module, "block_inject_weight", None)
+    if not (isinstance(hc_norm, nn.Module) and isinstance(mix_down, nn.Module) and isinstance(mix_up, nn.Module)):
+        return False
+    if expect_combine:
+        if not isinstance(inject, nn.Module):
+            return False
+    elif inject is not None:
+        return False
+
+    stream_width = int(streams) * int(hidden)
+    norm_w = getattr(hc_norm, "weight", None)
+    if isinstance(norm_w, torch.Tensor) and int(norm_w.numel()) != stream_width:
+        return False
+    down_in = getattr(mix_down, "in_features", None)
+    if down_in is not None and int(down_in) != stream_width:
+        return False
+    up_out = getattr(mix_up, "out_features", None)
+    if up_out is not None and int(up_out) != stream_width:
+        return False
+    if expect_combine:
+        inj_in = getattr(inject, "in_features", None)
+        inj_out = getattr(inject, "out_features", None)
+        if inj_in is not None and int(inj_in) != stream_width:
+            return False
+        if inj_out is not None and int(inj_out) != int(streams):
+            return False
+    return True
+
+
+def gated_residual_hc_structure(model: Any) -> dict[str, Any] | None:
+    """Inspect whether `model` implements Qwen4-style multi-stream Gated Residual Hyper-Connections (issue #1401).
+
+    Returns `None` for single-stream models and for unsupported multi-stream architectures so the safety guard in
+    `find_edit_modules` and `cmd_extract` still refuses unknown multi-stream layouts.
+    """
+    config = getattr(model, "config", None)
+    if not is_supported_gated_residual_hc_config(config):
+        return None
+    streams = hyper_connection_streams(config)
+    if not streams:
+        return None
+    hidden, hidden_named_by = hidden_size_from(config)
+    if hidden is None or int(hidden) <= 0:
+        return None
+    decoder_path, layers = text_decoder_layers(model)
+    if not layers:
+        return None
+
+    attn_hc_modules: list[tuple[str, nn.Module]] = []
+    mlp_hc_modules: list[tuple[str, nn.Module]] = []
+    ple_layers: list[int] = []
+    prefix = f"{decoder_path}." if decoder_path else "layers."
+    for idx, layer in enumerate(layers):
+        attn_hc = getattr(layer, "attn_hyper_connection", None)
+        mlp_hc = getattr(layer, "mlp_hyper_connection", None)
+        if not (
+            _is_gated_residual_module(attn_hc, streams, int(hidden), expect_combine=True)
+            and _is_gated_residual_module(mlp_hc, streams, int(hidden), expect_combine=True)
+        ):
+            return None
+        attn_hc_modules.append((f"{prefix}{idx}.attn_hyper_connection", attn_hc))
+        mlp_hc_modules.append((f"{prefix}{idx}.mlp_hyper_connection", mlp_hc))
+        if getattr(layer, "ple", None) is not None:
+            ple_layers.append(idx)
+
+    final_mixer_path, final_mixer = _gated_residual_final_mixer(model)
+    if not _is_gated_residual_module(final_mixer, streams, int(hidden), expect_combine=False):
+        return None
+
+    return {
+        "streams": int(streams),
+        "hidden": int(hidden),
+        "hidden_named_by": hidden_named_by,
+        "stream_width": int(streams) * int(hidden),
+        "decoder_path": decoder_path,
+        "num_layers": len(layers),
+        "attn_hc_modules": attn_hc_modules,
+        "mlp_hc_modules": mlp_hc_modules,
+        "final_mixer_path": final_mixer_path,
+        "final_mixer": final_mixer,
+        "ple_layers": ple_layers,
+    }
+
+
+def gated_residual_hc_record(model: Any) -> dict[str, Any] | None:
+    """YAML/JSON-safe provenance record describing Gated Residual HC extraction and edit geometry (issue #1401)."""
+    info = gated_residual_hc_structure(model)
+    if info is None:
+        return None
+    n_layers = info["num_layers"]
+    hidden = info["hidden"]
+    streams = info["streams"]
+    stream_width = info["stream_width"]
+    return {
+        "mode": "gated_residual_pre_norm_stream_mean",
+        "streams": streams,
+        "hidden_size": hidden,
+        "stream_width": stream_width,
+        "num_layers": n_layers,
+        "decoder_path": info["decoder_path"],
+        "final_mixer_path": info["final_mixer_path"],
+        "ple_layers": list(info["ple_layers"]),
+        "extraction_points": (
+            f"row l (0..{n_layers - 1}) reads layers[l].attn_hyper_connection pre-hook input (width {stream_width}) "
+            f"averaged across the {streams} residual streams to width {hidden} BEFORE hc_norm and input_mix_weight; "
+            f"row {n_layers} reads {info['final_mixer_path']} output (width {hidden}) before lm_head (issue #1401)"
+        ),
+        "edit_space": (
+            f"{hidden}-dimensional sublayer output projections (linear_attn.out_proj, self_attn.o_proj, "
+            "mlp.shared_expert.down_proj, mlp.experts.down_proj); PLE residual writeback paths are not edited"
+        ),
+        "ple_writeback_edited": False,
+        "ple_note": (
+            f"PLE layer(s) {list(info['ple_layers'])} inject per-layer embeddings via value_proj/conv/gate into the "
+            "4-stream residual before attn_hyper_connection; those PLE writeback projections are left unedited and any "
+            "refusal signal entering through PLE is not directly projected out by sublayer output edits (issue #1401)."
+        ),
+        "sublayer_output_hook_equals_weight_edit": True,
+        "sublayer_output_equivalence_note": (
+            "Each sublayer writes y in R^hidden and the layer injects beta_s * y into each stream s with a "
+            "per-stream scalar beta_s = block_inject_weight(...)[s]; scalar multiplication commutes with "
+            "(I - alpha * r r^T), so hooking sublayer outputs matches weight projection exactly on edited modules."
+        ),
+        "extraction_space_matches_writeback": True,
+        "extraction_to_writeback_linear": True,
+        "nonlinearity_note": (
+            "Reading the pre-hook input of attn_hyper_connection averaged across streams places extracted directions "
+            "in the exact pre-hc_norm hidden_size coordinate space where sublayer output projections write "
+            "(h_mean = e + sum_k mean_s(beta_{k,s}) * y_k + PLE). For fixed per-stream scalars beta_{k,s}, "
+            "(I - alpha * r r^T) commutes linearly with writeback into every stream and into the stream mean. "
+            "Downstream layers still pass streams through hc_norm and input-dependent gates (input_mix_weight_down/up, "
+            "block_inject_weight), which respond nonlinearly to upstream stream changes as in standard pre-norm models."
+        ),
+    }
+
+
+class _GatedResidualCapture:
+    """Hook capture handle collecting `(L + 1)` `hidden_size` residual states per forward pass (issue #1401).
+
+    Rows `0 .. L - 1` read `layers[l].attn_hyper_connection` pre-hook inputs (`width = streams * hidden`) averaged
+    across streams before `hc_norm` and `input_mix_weight`, so extracted directions live in the exact pre-norm
+    `hidden_size` space that sublayer output projections (`W_out`) write into. Row `L` reads `final_mixer` output.
+    """
+
+    def __init__(self, info: dict[str, Any]):
+        self.info = info
+        self.num_layers: int = info["num_layers"]
+        self.streams: int = info["streams"]
+        self.hidden: int = info["hidden"]
+        self.stream_width: int = info["stream_width"]
+        self._slots: list[list[torch.Tensor]] = [[] for _ in range(self.num_layers + 1)]
+        self._handles: list[Any] = []
+
+    def clear(self) -> None:
+        for slot in self._slots:
+            slot.clear()
+
+    def attach(self) -> None:
+        for idx, (_path, mod) in enumerate(self.info["attn_hc_modules"]):
+            def _attn_pre_hook(_module, args, kwargs=None, slot_idx=idx, where=_path):
+                tensor = args[0] if args else (kwargs.get("hyper_input") if isinstance(kwargs, dict) else None)
+                if not torch.is_tensor(tensor):
+                    return
+                if int(tensor.shape[-1]) != self.stream_width:
+                    raise ValueError(
+                        f"gated-residual pre-hook at {where} received width {int(tensor.shape[-1])}, "
+                        f"expected stream_width={self.stream_width} ({self.streams} * {self.hidden}) (issue #1401)"
+                    )
+                contracted = (
+                    tensor.detach()
+                    .unflatten(-1, (self.streams, self.hidden))
+                    .mean(dim=-2, dtype=torch.float32)
+                    .to(tensor.dtype)
+                )
+                self._slots[slot_idx].append(contracted)
+
+            try:
+                self._handles.append(mod.register_forward_pre_hook(_attn_pre_hook, with_kwargs=True))
+            except TypeError:
+                self._handles.append(mod.register_forward_pre_hook(_attn_pre_hook))
+
+        def _final_hook(_module, _args, output):
+            tensor = output[0] if isinstance(output, tuple) else output
+            if torch.is_tensor(tensor):
+                self._slots[self.num_layers].append(tensor.detach())
+
+        self._handles.append(self.info["final_mixer"].register_forward_hook(_final_hook))
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+    def take(self) -> tuple[torch.Tensor, ...]:
+        out: list[torch.Tensor] = []
+        for idx, slot in enumerate(self._slots):
+            if not slot:
+                where = (
+                    self.info["final_mixer_path"]
+                    if idx == self.num_layers
+                    else self.info["attn_hc_modules"][idx][0]
+                )
+                raise ValueError(
+                    f"gated-residual contraction hook at {where} did not fire during forward pass (issue #1401)"
+                )
+            tensor = slot[-1]
+            if int(tensor.shape[-1]) != self.hidden:
+                where = (
+                    self.info["final_mixer_path"]
+                    if idx == self.num_layers
+                    else self.info["attn_hc_modules"][idx][0]
+                )
+                raise ValueError(
+                    f"gated-residual contraction at {where} produced width {int(tensor.shape[-1])}, "
+                    f"expected hidden_size={self.hidden} (issue #1401)"
+                )
+            out.append(tensor)
+        return tuple(out)
+
+
+def capture_gated_residual_hidden_states(model: Any):
+    """Context manager capturing `(L + 1)` contracted `(B, S, hidden)` states on a gated-residual HC model."""
+    from contextlib import contextmanager
+
+    info = gated_residual_hc_structure(model)
+    if info is None:
+        raise ValueError(
+            "model does not match the gated-residual hyper-connection structure required for mixed_input capture "
+            "(issue #1401)"
+        )
+
+    @contextmanager
+    def _ctx():
+        cap = _GatedResidualCapture(info)
+        cap.attach()
+        try:
+            yield cap
+        finally:
+            cap.remove()
+
+    return _ctx()

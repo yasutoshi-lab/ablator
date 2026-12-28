@@ -235,7 +235,9 @@ def _rendered_token_counts(tokenizer: Any, rendered_texts: list[str]) -> list[in
         encoded = tokenize_rendered(tokenizer, rendered_texts)
         input_ids = encoded["input_ids"]
         return [len(row) for row in input_ids]
-    add_special = not bool(getattr(tokenizer, "chat_template", None))
+    from .chat_template import has_chat_template
+
+    add_special = not has_chat_template(tokenizer)
     counts: list[int] = []
     for text in rendered_texts:
         try:

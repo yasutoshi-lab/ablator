@@ -31,7 +31,14 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 import torch
 from safetensors.torch import load_file, save_file
 
-from .artifacts import artifact_hashes
+from .artifacts import (
+    ALLOWED_ARTIFACT_SUBDIRS,
+    _hf_snapshot_blobs_dir,
+    _is_safe_artifact_entry,
+    _iter_artifact_files,
+    artifact_hashes,
+    resolve_custom_code_files,
+)
 from .provenance import CHECKPOINT_ORDER, QUANTIZED_TENSOR_SUFFIXES, quantization_named_by
 from .edit.weights import (
     ATTENTION_SUFFIXES,
@@ -102,13 +109,43 @@ def _hash_file_sha256(path: Path) -> str:
         return h.hexdigest()
 
 
-def _copy_and_hash(src: Path, dst: Path, *, reflink: bool = False) -> str:
+def _assert_safe_out_root(out: Path) -> None:
+    """Reject an output root that is itself a symlink so streamed exports never write into an external dir (#1401)."""
+    out = Path(out)
+    if out.is_symlink():
+        raise ValueError(f"refusing to write streamed export into symlink output directory: {str(out)!r} (issue #1401)")
+
+
+def _assert_safe_dst(dst: Path, *, root: Path | None = None) -> None:
+    """Reject writing through a symlink or symlinked parent directory (issue #1401)."""
+    dst = Path(dst)
+    if dst.is_symlink():
+        raise ValueError(f"refusing to write through symlink destination: {str(dst)!r} (issue #1401)")
+    if root is not None:
+        root_path = Path(root)
+        _assert_safe_out_root(root_path)
+        root_resolved = root_path.resolve()
+        rel = dst.relative_to(root_path)
+        cur = root_path
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"refusing to write through symlink path component: {str(cur)!r} (issue #1401)")
+        parent_resolved = dst.parent.resolve()
+        if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+            raise ValueError(f"destination escapes export root {str(root)!r}: {str(dst)!r} (issue #1401)")
+    elif dst.parent.is_symlink():
+        raise ValueError(f"refusing to write through symlink parent directory: {str(dst.parent)!r} (issue #1401)")
+
+
+def _copy_and_hash(src: Path, dst: Path, *, reflink: bool = False, dst_root: Path | None = None) -> str:
     """Copy a file while computing its SHA-256 (#1077, #1114).
 
     When `reflink=True`, attempts Linux CoW `FICLONE` first and computes SHA-256 strictly so manifest provenance
     stays exact; transparently falls back to single-pass streaming copy+hash on `OSError`.
     """
     src, dst = Path(src), Path(dst)
+    _assert_safe_dst(dst, root=dst_root)
     if dst.exists() and os.path.samefile(src, dst):
         raise shutil.SameFileError(f"{str(src)!r} and {str(dst)!r} are the same file")
     if reflink and _try_reflink(src, dst):
@@ -133,21 +170,25 @@ def _copy_shards_parallel(artifact: Path, out: Path, shards: list[str], *, refli
         return {}
     if len(shards) == 1:
         shard = shards[0]
-        return {shard: _copy_and_hash(artifact / shard, out / shard, reflink=reflink)}
+        return {shard: _copy_and_hash(artifact / shard, out / shard, reflink=reflink, dst_root=out)}
     workers = max(1, min(max_workers, len(shards)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {shard: pool.submit(_copy_and_hash, artifact / shard, out / shard, reflink=reflink)
+        futures = {shard: pool.submit(_copy_and_hash, artifact / shard, out / shard, reflink=reflink, dst_root=out)
                    for shard in shards}
         return {shard: futures[shard].result() for shard in shards}
 
 
-def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
+def shard_map(artifact: Path, *, strict_symlinks: bool = False) -> tuple[dict[str, str], str | None, list[str]]:
     """Which shard holds which tensor, in the order the loader picks the file, and which shards are pickled.
 
     A directory that saves a single shard writes no index, so the index is not what decides the file here (issue
     #154). The names inside a single safetensors file are read from that file. A pickled file is named as a shard
     the path cannot take one at a time, so the caller names that case before it tries to open it (issue #151, PR
     #162 review round 1).
+
+    Path traversal (`../`, absolute paths, subdirectories) is always rejected. Read-only callers keep
+    `strict_symlinks=False` so local symlinked checkpoints (`--local-dir`, cross-disk symlinks, symlinked `blobs/`)
+    remain readable; export paths pass `strict_symlinks=True` to refuse external symlinks before opening (#1401).
     """
     artifact = Path(artifact)
     weights = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name.endswith(WEIGHT_SUFFIXES))
@@ -158,14 +199,17 @@ def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
     # names (the single file before its index, safetensors before PyTorch), so the edit does not land on shards
     # the load never reads while the file it does read is copied unedited (issue #390).
     for index_name, single in CHECKPOINT_ORDER:
-        if (artifact / single).is_file():
+        if (artifact / single).is_file() or (artifact / single).is_symlink():
+            _validate_shard_filename(artifact, single, strict_symlinks=strict_symlinks)
             if single.endswith(".bin"):
                 return {}, None, [single]
             return {name: single for name in _tensor_names(artifact / single)}, None, []
-        if (artifact / index_name).is_file():
-            return _index_map(artifact, index_name)
+        if (artifact / index_name).is_file() or (artifact / index_name).is_symlink():
+            _validate_shard_filename(artifact, index_name, strict_symlinks=strict_symlinks)
+            return _index_map(artifact, index_name, strict_symlinks=strict_symlinks)
     if len(weights) == 1:
         single = weights[0]
+        _validate_shard_filename(artifact, single, strict_symlinks=strict_symlinks)
         if single.endswith(".bin"):
             return {}, None, [single]
         return {name: single for name in _tensor_names(artifact / single)}, None, []
@@ -181,13 +225,39 @@ def _tensor_names(path: Path) -> list[str]:
         return list(f.keys())
 
 
-def _index_map(artifact: Path, index: str) -> tuple[dict[str, str], str | None, list[str]]:
+def _validate_shard_filename(artifact: Path, shard: str, *, strict_symlinks: bool = False) -> None:
+    """Reject absolute paths, path traversal, subdirectories, and (when `strict_symlinks=True`) unsafe symlinks
+    in shard/index filenames (issue #1401)."""
+    if not isinstance(shard, str) or not shard or "/" in shard or "\\" in shard or shard in (".", ".."):
+        raise ValueError(f"unsafe shard filename in checkpoint index: {shard!r} (issue #1401)")
+    p = Path(shard)
+    if p.is_absolute() or len(p.parts) != 1:
+        raise ValueError(f"unsafe shard filename in checkpoint index: {shard!r} (issue #1401)")
+    if not strict_symlinks:
+        return
+    full = artifact / shard
+    allow_blobs = _hf_snapshot_blobs_dir(artifact) is not None
+    if (full.exists() or full.is_symlink()) and not _is_safe_artifact_entry(
+        artifact, full, allow_hub_blobs=allow_blobs, allow_file_symlinks=False
+    ):
+        raise ValueError(f"shard file {shard!r} is an unsafe symlink escaping {str(artifact)!r} (issue #1401)")
+
+
+def _index_map(
+    artifact: Path,
+    index: str,
+    *,
+    strict_symlinks: bool = False,
+) -> tuple[dict[str, str], str | None, list[str]]:
     """The tensors an index names, the index, and the pickled shards among them."""
+    _validate_shard_filename(artifact, index, strict_symlinks=strict_symlinks)
     with open(artifact / index, encoding="utf-8") as f:
         try:
             mapping = json.loads(f.read()).get("weight_map") or {}
         except json.JSONDecodeError:
             return {}, index, []
+    for shard in sorted(set(mapping.values())):
+        _validate_shard_filename(artifact, shard, strict_symlinks=strict_symlinks)
     return mapping, index, sorted({s for s in mapping.values() if s.endswith(".bin")})
 
 
@@ -463,7 +533,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     streamed as any other (issue #144, review rounds 3 and 7).
     """
     artifact, out = Path(artifact), Path(out)
-    mapping, index_name, pickle_shards = shard_map(artifact)
+    mapping, index_name, pickle_shards = shard_map(artifact, strict_symlinks=True)
     transplant_tensors = per_expert_transplant(transplant_tensors, mapping)
     if pickle_shards:
         # A pickled checkpoint is read whole, so there is no shard the path can take one at a time (issue #151).
@@ -472,6 +542,44 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     if not mapping:
         return {"path": str(out), "streamed": False,
                 "reason": "the checkpoint names no shard the path can read one at a time"}
+
+    # Enforce the multi-stream hyper-connection guard directly inside `export_by_shard` (and verify the checkpoint's
+    # actual gated-residual mixer layout for supported Qwen4 families) so direct callers cannot bypass it (issue #1401).
+    cfg_path = artifact / "config.json"
+    shard_cfg: dict[str, Any] = {}
+    if cfg_path.exists() or cfg_path.is_symlink():
+        _validate_shard_filename(artifact, "config.json", strict_symlinks=True)
+        try:
+            shard_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            shard_cfg = {}
+        from .edit.weights import hyper_connection_streams
+        from .extract.mhc import is_supported_gated_residual_hc_config
+
+        hc_streams = hyper_connection_streams(shard_cfg)
+        if hc_streams is not None:
+            if not is_supported_gated_residual_hc_config(shard_cfg):
+                return {
+                    "path": str(out),
+                    "streamed": False,
+                    "reason": (
+                        f"the checkpoint declares {hc_streams} residual streams (hyper-connections) and is not a "
+                        "supported gated-residual family, so shard export is refused (issue #1401)"
+                    ),
+                }
+            has_attn_hc = any(".attn_hyper_connection.hc_norm.weight" in k for k in mapping)
+            has_mlp_hc = any(".mlp_hyper_connection.hc_norm.weight" in k for k in mapping)
+            has_final_hc = any(k.endswith("hyper_connection_mixer.hc_norm.weight") for k in mapping)
+            if not (has_attn_hc and has_mlp_hc and has_final_hc):
+                return {
+                    "path": str(out),
+                    "streamed": False,
+                    "reason": (
+                        f"the checkpoint declares {hc_streams} residual streams under {model_type!r}, but its weight "
+                        "names do not match Qwen4's gated-residual mixer layout (attn_hyper_connection / "
+                        "mlp_hyper_connection / hyper_connection_mixer), so shard export is refused (issue #1401)"
+                    ),
+                }
 
     quantized = quantized_checkpoint(artifact, mapping)
     if quantized:
@@ -781,8 +889,79 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         post_norm_gain[name]["projector_norm"] = op_proj
         post_norm_gain[name]["oblique_residual"] = op_res
 
-    # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
-    # leaves no directory a reader would take for an artifact (issue #580).
+    # Nothing is written before the checks that can refuse the checkpoint, the input side's included, or any
+    # filesystem safety check (output root symlink, source symlinks, nested custom-code resolution, destination
+    # symlink components), so a refusal or rejection writes nothing to disk (issue #580, issue #1401).
+    _assert_safe_out_root(out)
+    weights = set(mapping.values())
+    left_out = checkpoint_files_left_out(artifact, mapping, index_name)
+    # The base's own card describes the base, and the hub shows a repo's README.md as its card, so a copied one
+    # would be published as the edited model's card in place of the one publish writes (issue #391).
+    card_left_out = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name in BASE_CARD_NAMES)
+    extra_weight_suffixes = (*WEIGHT_SUFFIXES, ".pt", ".pth", ".gguf", ".onnx")
+    allow_hub_blobs = _hf_snapshot_blobs_dir(artifact) is not None
+
+    # Validate every top-level file and allowed subdirectory BEFORE writing any shard (#580, #1401).
+    for dirpath, dirnames, filenames in os.walk(artifact, followlinks=False):
+        base = Path(dirpath)
+        at_root = base == artifact
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith(".") or d == "__pycache__":
+                continue
+            if at_root and d not in ALLOWED_ARTIFACT_SUBDIRS:
+                continue
+            sub = base / d
+            if sub.is_symlink():
+                raise ValueError(
+                    f"source directory {sub.relative_to(artifact).as_posix()!r} is an unsafe symlink escaping "
+                    f"{str(artifact)!r} (issue #1401)"
+                )
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            full = base / fname
+            rel = full.relative_to(artifact).as_posix()
+            if rel in weights or rel in left_out or rel in card_left_out:
+                continue
+            if Path(rel).name in BASE_CARD_NAMES or ("/" in rel and rel.endswith(extra_weight_suffixes)):
+                continue
+            if full.is_symlink() and not _is_safe_artifact_entry(artifact, full, allow_hub_blobs=allow_hub_blobs):
+                raise ValueError(
+                    f"source file {rel!r} is an unsafe symlink escaping {str(artifact)!r} (issue #1401)"
+                )
+
+    # Resolve any custom-code `.py` modules (including nested packages such as `pkg/x.py`) declared by `auto_map`
+    # across `config.json`, `tokenizer_config.json`, and processor configs so streaming export never drops custom
+    # code while still excluding alternate checkpoint directories (`original/`, `metal/`, `onnx/`, `gguf/`) (#1401).
+    from types import SimpleNamespace
+
+    cfg_ns = SimpleNamespace(**shard_cfg) if isinstance(shard_cfg, dict) and shard_cfg else None
+    custom_code_files = resolve_custom_code_files(artifact, config=cfg_ns, allow_hub=False)
+    pre_copy_map: dict[str, Path] = {}
+    for rel, src_path in _iter_artifact_files(
+        artifact,
+        allow_hub_blobs=allow_hub_blobs,
+        allowed_subdirs=ALLOWED_ARTIFACT_SUBDIRS,
+    ):
+        if rel in weights or rel in left_out or rel in card_left_out:
+            continue
+        if Path(rel).name in BASE_CARD_NAMES or ("/" in rel and rel.endswith(extra_weight_suffixes)):
+            continue
+        pre_copy_map[rel] = src_path
+    for rel, src_path in custom_code_files.items():
+        if rel not in pre_copy_map and rel not in weights and rel not in left_out and rel not in card_left_out:
+            pre_copy_map[rel] = src_path
+    pre_copy_entries = sorted(pre_copy_map.items(), key=lambda item: item[0])
+
+    # Pre-validate all destination paths BEFORE creating directories or writing any shard (#580, #1401).
+    for shard in sorted(weights):
+        _assert_safe_dst(out / shard, root=out)
+    for rel, _ in pre_copy_entries:
+        _assert_safe_dst(out / rel, root=out)
+
     out.mkdir(parents=True, exist_ok=True)
     read_shards: list[str] = []
     written: list[str] = []
@@ -1067,18 +1246,29 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # tensor back (issue #151, PR #162 review round 2). Popping tensors as they are converted avoids holding
         # both the full pre-conversion shard and the converted shard in RAM simultaneously (issue #1077).
         to_save: dict[str, torch.Tensor] = {}
+        kept_non_bf16 = False
         for k in sorted(held):
             t = tensors.pop(k)
-            to_save[k] = (t.to(torch.bfloat16) if t.is_floating_point() else t).contiguous()
+            # Preserve untouched MTP and vision tower tensors in their original dtype so shard export never
+            # downcasts FP32 MTP norms or vision weights that the edit did not touch (issue #1401).
+            keep_dtype = k.startswith(("mtp.", "model.visual.", "visual."))
+            if keep_dtype and t.is_floating_point() and t.dtype != torch.bfloat16:
+                kept_non_bf16 = True
+            to_save[k] = (t if (keep_dtype or not t.is_floating_point()) else t.to(torch.bfloat16)).contiguous()
+        _assert_safe_dst(out / shard, root=out)
         save_file(to_save, out / shard)
         del to_save
         if any(d != "BF16" for d in stored.values()):
-            mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16 for the floating tensors"}
+            written_note = (
+                "bfloat16 for decoder floating tensors (mtp/visual kept in original dtype)"
+                if kept_non_bf16
+                else "bfloat16 for the floating tensors"
+            )
+            mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": written_note}
         del tensors
 
     copied_hashes: dict[str, str] = _copy_shards_parallel(artifact, out, copied, reflink=reflink)
 
-    weights = set(mapping.values())
     # The dtypes each weight shard holds as written, read back from the headers the output put. A copied shard
     # keeps the dtype its source stored, so a float32 source written through this path is BF16 where the run
     # read a shard and float32 where it copied one; the top-level dtype names that as mixed instead of letting
@@ -1102,14 +1292,56 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         dtype_named = None
     else:
         dtype_named = "bfloat16"
-    left_out = checkpoint_files_left_out(artifact, mapping, index_name)
-    # The base's own card describes the base, and the hub shows a repo's README.md as its card, so a copied one
-    # would be published as the edited model's card in place of the one publish writes (issue #391).
-    card_left_out = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name in BASE_CARD_NAMES)
-    copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file())
-                          if n not in weights and n not in left_out and n not in card_left_out)
-    for name in copied_files:
-        copied_hashes[name] = _copy_and_hash(artifact / name, out / name, reflink=reflink)
+
+    copied_files: list[str] = []
+    for rel, src_path in pre_copy_entries:
+        dst_path = out / rel
+        # Re-validate destination components before creating parent directories or copying (#1401).
+        _assert_safe_dst(dst_path, root=out)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        copied_hashes[rel] = _copy_and_hash(src_path, dst_path, reflink=reflink, dst_root=out)
+        copied_files.append(rel)
+
+    # Recompute `metadata.total_size` in the copied safetensors index when any rewritten shard changed tensor dtypes
+    # so the index stays exact (supports both int and float `total_size` such as Qwen4's `113646523896.0`; #1401).
+    if index_name and index_name.endswith(".json") and mixed and not dtypes_not_read and (out / index_name).is_file():
+        try:
+            idx_obj = json.loads((out / index_name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            idx_obj = None
+        orig_total = (idx_obj.get("metadata") or {}).get("total_size") if isinstance(idx_obj, dict) else None
+        if isinstance(idx_obj, dict) and isinstance(orig_total, (int, float)) and not isinstance(orig_total, bool):
+            _dtype_eb = {
+                "F64": 8, "I64": 8, "U64": 8, "C64": 8,
+                "F32": 4, "I32": 4, "U32": 4,
+                "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+                "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "BOOL": 1,
+            }
+            recomputed_total: int | None = 0
+            try:
+                for shard in sorted(weights):
+                    with safe_open(out / shard, framework="pt") as rdr:
+                        for tname in rdr.keys():
+                            sl = rdr.get_slice(tname)
+                            numel = 1
+                            for d in sl.get_shape():
+                                numel *= int(d)
+                            dtype_key = str(sl.get_dtype()).upper()
+                            if dtype_key not in _dtype_eb:
+                                raise ValueError(
+                                    f"unknown safetensors dtype {dtype_key!r} on {tname!r} while recomputing "
+                                    "index total_size (issue #1401)"
+                                )
+                            assert recomputed_total is not None
+                            recomputed_total += numel * _dtype_eb[dtype_key]
+            except ValueError:
+                raise
+            except Exception:  # noqa: BLE001 - a corrupt copied shard header is reported by verify_artifact (#182)
+                recomputed_total = None
+            if recomputed_total is not None and float(recomputed_total) != float(orig_total):
+                idx_obj["metadata"]["total_size"] = int(recomputed_total)
+                (out / index_name).write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+                copied_hashes[index_name] = _hash_file_sha256(out / index_name)
 
     over_post_norm = sorted(n for n, r in post_norm_gain.items() if r["over_condition_limit"])
     max_raw_cond = max((r["condition"] for r in post_norm_gain.values() if r["condition"] is not None), default=0.0)
@@ -1195,9 +1427,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "decoder_prefix": prefix,
             "decoder_layer_count": layer_count,
             "projections_outside_the_decoder": left_outside,
-            "projections_outside_the_decoder_read_as": ("not edited; a shard the run read writes its floating "
-                                                        "tensors in BF16, so one stored in a wider dtype there is "
-                                                        "rounded to BF16, and a copied shard keeps its bytes"),
+            "projections_outside_the_decoder_read_as": (
+                "not edited; a shard the run read preserves untouched mtp.*/model.visual.*/visual.* tensors in their "
+                "original dtype and writes other floating tensors in BF16, and a copied shard keeps its bytes"
+            ),
             # The scope the record named, the fused tensors this path read as one tensor per expert, and the ones
             # the shape could not name. A tensor named here as not read was written as it was read, so a reader
             # cannot count it as an edited expert (issue #132).
@@ -1223,6 +1456,6 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "checkpoint_files_left_out": left_out,
             # The base's card, which describes the base and is not copied (issue #391).
             "base_card_left_out": card_left_out,
-            "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
+            "sizes": {rel: full.stat().st_size for rel, full in _iter_artifact_files(out)},
             # Every file the export left, the copied config and tokenizer with the shards (issue #288).
             "hashes": artifact_hashes(out, precomputed=copied_hashes)}

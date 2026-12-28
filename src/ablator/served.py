@@ -832,7 +832,9 @@ class ServedGeneration:
             self.describe()
         # How the ids were made is read off the tokenizer they were made with, for the record (issue #985).
         if tokenizer is not None:
-            self.prompts_rendered_with.add("chat template" if getattr(tokenizer, "chat_template", None)
+            from .chat_template import has_chat_template
+
+            self.prompts_rendered_with.add("chat template" if has_chat_template(tokenizer)
                                            else "raw prompt")
         context = self.context_length()
         if context is not None:

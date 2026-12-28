@@ -99,8 +99,10 @@ POSTNORM_SUM_MARKERS = ("post_feedforward_layernorm_1", "post_feedforward_layern
 # Qwen3-Next and Qwen3.5 store their norm weights as the same offset (`x * (1 + weight)`, read from their forward on
 # transformers 5.24.1, issue #564).
 # MuseGlimmer's `MuseGlimmerTextCenteredRMSNorm` also multiplies by `1 + weight` (transformers 5.24+, issue #1378).
+# Qwen4-MoE's `Qwen4MoeTextRMSNorm` also multiplies by `1 + weight` (transformers 5.26+, issue #1401).
 UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text", "muse_glimmer", "muse_glimmer_text",
-                          "qwen3_next", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
+                          "qwen3_next", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
+                          "qwen4_moe", "qwen4_moe_text"}
 # The smallest gain magnitude a division by the gain reads. The sign is kept: a negative gain flips the update, and
 # flooring it at a positive number would divide that entry by the floor instead (issue #243).
 GAIN_FLOOR = 1e-12
@@ -346,7 +348,7 @@ def layer_count_from(config) -> tuple[int | None, str | None]:
     return None, None
 
 
-HYPER_CONNECTION_KEYS = ("hyper_connections", "num_residual_streams", "n_hyper_connections")
+HYPER_CONNECTION_KEYS = ("hyper_connections", "num_residual_streams", "n_hyper_connections", "hc_count")
 # Families that put the stream count where other models put the maximum sequence length. `n_positions` is a
 # context-length key for the rest of this repository (`backend.py` reads it as the budget the generation needs),
 # so reading it as a stream count for every model rejects an ordinary single-stream model (issue #135,
@@ -354,27 +356,58 @@ HYPER_CONNECTION_KEYS = ("hyper_connections", "num_residual_streams", "n_hyper_c
 HYPER_CONNECTION_FAMILIES = ("deepseek_v4", "glm5", "glm_5_3")
 
 
-def hyper_connection_streams(config) -> int | None:
-    """The number of residual streams the model puts, read from the keys the families use (issue #135).
+def _parse_stream_count(key: str, value: Any) -> int | None:
+    """Parse a hyper-connection stream count. Empty/falsy values mean unset; fractional, non-finite, or
+    non-empty non-integer values fail closed with `ValueError` so structured or malformed multi-stream configs
+    cannot bypass #135/#565 refusal (issue #1401)."""
+    if value is None or value is False or value == 0 or value == "" or value == {} or value == []:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(
+                f"unsupported non-integer hyper-connection config {key}={value!r}; refusing to assume single-stream "
+                "(issue #135, #565, #1401)"
+            )
+        parsed = int(value)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"unsupported non-integer hyper-connection config {key}={value!r}; refusing to assume single-stream "
+                "(issue #135, #565, #1401)"
+            ) from exc
+    return parsed if parsed > 1 else None
 
-    A model that keeps more than one stream per layer is out of ablator's scope: the direction the edit reads is
-    one stream, and the model's residual is the average of several. The path cannot say which stream the direction
-    was decided on, so the run is named as not read instead of averaging the streams behind the edit. A config
-    that put no number names nothing, not one stream, and `n_positions` is read as a stream count only for the
-    families that put it there.
+
+def hyper_connection_streams(config) -> int | None:
+    """The number of residual streams the model puts, read from the keys the families use (issue #135, #1401).
+
+    Searches every block returned by `config_blocks(config)` (both the top-level config and nested `text_config`)
+    so composite VLM configs such as `Qwen4MoeConfig` (`text_config.hc_count = 4`) are detected accurately.
+    Empty/falsy values mean unset; non-empty non-integer values fail closed with `ValueError`; `n_positions` is
+    read as a stream count only for the families that put it there.
     """
     if config is None:
         return None
-    for key in HYPER_CONNECTION_KEYS:
-        value = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
-        if value and int(value) > 1:
-            return int(value)
-    model_type = str((config.get("model_type") if isinstance(config, dict)
-                      else getattr(config, "model_type", "")) or "").lower()
-    if model_type in HYPER_CONNECTION_FAMILIES:
-        value = config.get("n_positions") if isinstance(config, dict) else getattr(config, "n_positions", None)
-        if value and int(value) > 1:
-            return int(value)
+    for _, block in config_blocks(config):
+        for key in HYPER_CONNECTION_KEYS:
+            value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+            parsed = _parse_stream_count(key, value)
+            if parsed is not None:
+                return parsed
+    for _, block in config_blocks(config):
+        model_type = str((block.get("model_type") if isinstance(block, dict)
+                          else getattr(block, "model_type", "")) or "").lower()
+        if model_type in HYPER_CONNECTION_FAMILIES:
+            value = block.get("n_positions") if isinstance(block, dict) else getattr(block, "n_positions", None)
+            parsed = _parse_stream_count("n_positions", value)
+            if parsed is not None:
+                return parsed
     return None
 
 
@@ -408,18 +441,31 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     config = getattr(model, "config", None)
     streams = hyper_connection_streams(config)
     if streams:
-        # The refusal is the reading that the direction was decided on one stream while the model keeps several
-        # (issue #135). A run that named the mode which reads the row the model put the streams into reads one row,
-        # and the name of that position is carried into the record here (issue #200).
-        if not mhc_block_input:
+        from ..extract.mhc import gated_residual_hc_record
+
+        gated_hc = gated_residual_hc_record(model)
+        if gated_hc is not None:
+            multi_stream = {
+                "streams": streams,
+                "mode": gated_hc["mode"],
+                "gated_residual_hc": gated_hc,
+                "read_as": (
+                    f"the model keeps {streams} gated-residual streams extracted via pre-norm stream mean "
+                    f"(width {gated_hc['hidden_size']}) before attn_hyper_connection, and edits sublayer output "
+                    "projections in that hidden_size space where scalar injection_weights commute with output "
+                    "projection (issue #1401)."
+                ),
+            }
+        elif not mhc_block_input:
             raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, "
                              "so the direction this edit reads is not the stream the model keeps (issue #135). "
                              "The mode that reads the row the model mixes the streams into is "
                              "`extract.mhc.collect_block_inputs` (issue #200), a library call the CLI does not "
                              "offer (issue #565).")
-        multi_stream = {"streams": streams,
-                        "read_as": ("the model keeps several streams, and this run read the row the model put them "
-                                    "into, not one stream and not an average of them (issue #200, issue #135).")}
+        else:
+            multi_stream = {"streams": streams,
+                            "read_as": ("the model keeps several streams, and this run read the row the model put them "
+                                        "into, not one stream and not an average of them (issue #200, issue #135).")}
     else:
         multi_stream = {"streams": None,
                         "read_as": ("the config put no stream count, so the model is read as one stream: this is "
