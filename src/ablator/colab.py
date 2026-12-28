@@ -3408,6 +3408,7 @@ def run_colab_pipeline(
                             )
                             job_rc = 124
                             budget_exceeded = True
+                            record.setdefault("cu_budget_exceeded_stage", "pre_publish")
                             # Verify no surviving Phase A child is still writing before recovery pull.
                             _stop_driver_verified(
                                 phase_a_nonce, phase_label="Phase A driver", record_prefix="driver"
@@ -3612,6 +3613,8 @@ def run_colab_pipeline(
 
         record["remote_exit_code"] = job_rc
         record["cu_budget_exceeded"] = budget_exceeded
+        if budget_exceeded:
+            record.setdefault("cu_budget_exceeded_stage", "monitor")
         record["publish_succeeded"] = publish_succeeded
 
         if session_lost_on_server:
@@ -3766,11 +3769,16 @@ def run_colab_pipeline(
             return False, last_exc
 
         pull_recovery_mode = bool(budget_exceeded)
+        initial_bounded_weight_recovery = bool(
+            pull_recovery_mode and has_unpublished_weights and effective_pull_artifacts and not discard_artifacts
+        )
+        if initial_bounded_weight_recovery:
+            record["bounded_weight_recovery_attempted"] = True
         max_pull_attempts = 3 if effective_pull_artifacts else 1
         pull_ok, last_pull_exc = _run_pull_attempts(
             pull_artifacts_flag=effective_pull_artifacts,
             recovery_mode=pull_recovery_mode,
-            stage="pull_run_dir",
+            stage="pull_run_dir_recovery" if initial_bounded_weight_recovery else "pull_run_dir",
         )
         if cu_budget is not None and not budget_exceeded and _check_pipeline_cu_budget(stage="pull_run_dir"):
             _mark_pull_budget_exceeded("pull_run_dir")

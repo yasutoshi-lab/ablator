@@ -2737,8 +2737,37 @@ def test_round18_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_
     )
     rec_kb = json.loads((tmp_path / "runs/test/r18-keep-budget/colab_session.json").read_text(encoding="utf-8"))
     assert rec_kb["cu_budget_exceeded"] is True
+    assert rec_kb["cu_budget_exceeded_stage"] == "monitor"
+    assert rec_kb["bounded_weight_recovery_attempted"] is True
     assert rec_kb["keep_session_overridden_by_budget"] is True
     assert rec_kb["session_stopped"] is True
+
+    # If monitor exceeded budget and the initial bounded recovery pull ALSO hits its recovery cap,
+    # cu_budget_exceeded_stage stays "monitor" while bounded_weight_recovery_budget_exceeded is True!
+    class _KeepBudgetMonitorThenRecoveryAbortRunner(_KeepBudgetHitRunner):
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            raise colab.ColabBudgetExceededError("bounded recovery timeout reached")
+
+    r_kb_ab = _KeepBudgetMonitorThenRecoveryAbortRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-keep-budget-rec-abort",
+        session_name="sess-r18",
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_kb_ab,
+    ) == 124
+    rec_kb_ab = json.loads(
+        (tmp_path / "runs/test/r18-keep-budget-rec-abort/colab_session.json").read_text(encoding="utf-8")
+    )
+    assert rec_kb_ab["cu_budget_exceeded_stage"] == "monitor"
+    assert rec_kb_ab["bounded_weight_recovery_attempted"] is True
+    assert rec_kb_ab["bounded_weight_recovery_budget_exceeded"] is True
+    assert rec_kb_ab["unpublished_weights_lost_on_budget_stop"] is True
 
     # 3a. Real subprocess abort during ColabCliRunner.sync_up and ColabCliRunner.pull_run_dir when budget_check trips.
     real_runner = colab.ColabCliRunner()
