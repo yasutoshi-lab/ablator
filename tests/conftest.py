@@ -156,14 +156,32 @@ def tiny_model_and_tokenizer(tmp_path_factory):
 TINY_GENERATION_TOKEN_LIMIT = 100
 
 
-def _new_tokens_asked(model, kwargs: dict) -> int | None:
-    """The new-token count a transformers generate call asks for: the keyword, else the config it was handed, else
-    the model's own config. None when the call names an absolute length instead."""
-    if kwargs.get("max_new_tokens") is not None:
-        return int(kwargs["max_new_tokens"])
+def _new_tokens_asked(model, args: tuple, kwargs: dict) -> int | None:
+    """The new-token count a transformers generate call asks for.
+
+    Each value is read from the keyword, else the config the call was handed, else the model's own config. A
+    `max_new_tokens` decides when one is set, as it does in transformers; otherwise `max_length` counts the prompt
+    too, so the prompt's length is taken out of it (PR #1427 review round 1). None when the call names neither.
+    """
     config = kwargs.get("generation_config") or getattr(model, "generation_config", None)
-    asked = getattr(config, "max_new_tokens", None)
-    return None if asked is None else int(asked)
+
+    def read(name: str) -> int | None:
+        value = kwargs.get(name)
+        if value is None:
+            value = getattr(config, name, None)
+        return None if value is None else int(value)
+
+    asked = read("max_new_tokens")
+    if asked is not None:
+        return asked
+    length = read("max_length")
+    if length is None:
+        return None
+    prompt = kwargs.get("input_ids", args[0] if args else kwargs.get("inputs"))
+    if prompt is None:
+        prompt = kwargs.get("inputs_embeds")
+    prompt_len = int(prompt.shape[1]) if getattr(prompt, "ndim", 0) >= 2 else 0
+    return length - prompt_len
 
 
 @pytest.fixture(autouse=True)
@@ -188,7 +206,7 @@ def _tiny_generation_token_limit(monkeypatch):
 
     @functools.wraps(real_generate)
     def generate(self, *args, **kwargs):
-        asked = _new_tokens_asked(self, kwargs)
+        asked = _new_tokens_asked(self, args, kwargs)
         if asked is not None and asked > TINY_GENERATION_TOKEN_LIMIT:
             over.append(("generate", asked))
         return real_generate(self, *args, **kwargs)
