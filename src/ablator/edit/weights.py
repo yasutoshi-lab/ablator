@@ -4543,7 +4543,11 @@ def find_shared_path_modules(
     # Defensive invariant: shared-path priority must never include any routed expert or fused routed tensor.
     routed_leaks = [
         name for name in (*found.get("attn", ()), *found.get("mlp", ())) if classify_expert(name) == "routed"
-    ] + [entry["parameter"] for entry in found.get("fused", ())]
+    ] + [
+        entry["parameter"]
+        for entry in found.get("fused", ())
+        if classify_expert(entry["parameter"]) == "routed"
+    ]
     if routed_leaks:
         raise RuntimeError(
             f"find_shared_path_modules unexpectedly included routed expert tensors: {routed_leaks[:4]} (issue #1406)"
@@ -4590,6 +4594,7 @@ def verify_routed_experts_frozen(
     verified = (len(mutated) == 0) and (len(missing) == 0)
     rec = {
         "verified": bool(verified),
+        "has_routed_experts": len(before_checksums) > 0,
         "checked_parameters": len(before_checksums),
         "mutated_parameters": mutated,
         "missing_parameters": missing,
@@ -4602,21 +4607,46 @@ def verify_routed_experts_frozen(
     return rec
 
 
-def _resolve_tracked_tensor(model, name: str) -> tuple[torch.Tensor | None, bool]:
+def _resolve_tracked_tensor(model, name: str, *, hold: bool = True) -> tuple[torch.Tensor | None, bool]:
     """Return ``(tensor, is_fused_param)`` for either a module path (`edit_tensor`) or a parameter path (`edit_param`)."""
     try:
-        W = edit_tensor(model, name)
-    except AttributeError:
-        W = None
+        W = edit_tensor(model, name, hold=hold)
+    except (AttributeError, TypeError):
+        try:
+            W = edit_tensor(model, name)
+        except AttributeError:
+            W = None
     if W is not None:
         return W, False
     try:
-        P = edit_param(model, name)
+        P = edit_param(model, name, hold=hold)
     except AttributeError:
         return None, False
     if P is None:
         return None, False
     return P, (P.dim() == 3)
+
+
+def _resolve_tracked_bias(model, name: str, *, hold: bool = True) -> tuple[torch.Tensor | None, bool]:
+    """Return ``(bias_tensor, is_fused_bias)`` for a module path or fused parameter path, else ``(None, False)``."""
+    try:
+        mod = model.get_submodule(name)
+    except AttributeError:
+        mod = None
+    if mod is not None:
+        b = getattr(mod, "bias", None)
+        if isinstance(b, torch.Tensor):
+            try:
+                b_real = edit_param(model, f"{name}.bias", hold=hold)
+            except AttributeError:
+                b_real = b
+            if b_real is not None and b_real.device.type != "meta":
+                return b_real, False
+        return None, False
+    fb = fused_bias(model, name, hold=hold)
+    if fb is not None and fb.device.type != "meta":
+        return fb, True
+    return None, False
 
 
 def snapshot_module_weights(model, module_names: Sequence[str]) -> dict[str, torch.Tensor]:
@@ -4625,10 +4655,23 @@ def snapshot_module_weights(model, module_names: Sequence[str]) -> dict[str, tor
     for name in module_names:
         if name in snaps:
             continue
-        W, _ = _resolve_tracked_tensor(model, name)
+        W, _ = _resolve_tracked_tensor(model, name, hold=False)
         if W is None or W.device.type == "meta":
             continue
         snaps[name] = W.detach().to(device="cpu", dtype=torch.float32).clone()
+    return snaps
+
+
+def snapshot_module_biases(model, module_names: Sequence[str]) -> dict[str, torch.Tensor]:
+    """Snapshot detached CPU float32 bias copies for any module/fused parameter in ``module_names`` carrying a bias."""
+    snaps: dict[str, torch.Tensor] = {}
+    for name in module_names:
+        if name in snaps:
+            continue
+        b, _ = _resolve_tracked_bias(model, name, hold=False)
+        if b is None or b.device.type == "meta":
+            continue
+        snaps[name] = b.detach().to(device="cpu", dtype=torch.float32).clone()
     return snaps
 
 
@@ -4643,7 +4686,7 @@ def compute_layer_frobenius_ratios(
     per_module: dict[str, float] = {}
 
     for name, w0 in baseline_weights.items():
-        W, _ = _resolve_tracked_tensor(model, name)
+        W, _ = _resolve_tracked_tensor(model, name, hold=False)
         if W is None or W.device.type == "meta":
             continue
         w0_64 = w0.detach().to(device="cpu", dtype=torch.float64)
@@ -4675,6 +4718,7 @@ def enforce_layer_frobenius_cap(
     *,
     max_layer_frobenius_ratio: float = DEFAULT_MAX_LAYER_FROBENIUS_RATIO,
     prev_weights: Mapping[str, torch.Tensor] | None = None,
+    prev_biases: Mapping[str, torch.Tensor] | None = None,
     undo=None,
 ) -> dict[str, Any]:
     """Enforce cumulative per-layer relative Frobenius cap ``||W_cur,l - W_0,l||_F / ||W_0,l||_F <= max_ratio``
@@ -4748,7 +4792,10 @@ def enforce_layer_frobenius_cap(
 
         # Apply scaling and verify post-dtype-cast ratio stays <= cap (handles BF16/FP32 rounding cleanly).
         fused_touched: set[str] = set()
-        for _ in range(8):
+        accepted_s: float | None = None
+        s_init = s
+        for shrink in (0.0, 1e-6, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 5e-2, 1e-1):
+            s = s_center + (1.0 - shrink) * (s_init - s_center)
             cast_delta_sq = 0.0
             written_tensors: list[tuple[str, torch.Tensor, bool, torch.Tensor]] = []
             for ename, W, is_fused, w0, wp, d_inc in entries:
@@ -4757,7 +4804,7 @@ def enforce_layer_frobenius_cap(
                 cast_delta_sq += float(((cand_cpu - w0) ** 2).sum().item())
                 written_tensors.append((ename, W, is_fused, cand))
             cast_ratio = (math.sqrt(cast_delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
-            if cast_ratio <= cap + 1e-12 or abs(s - s_center) <= 1e-12:
+            if cast_ratio <= cap + 1e-12:
                 for ename, W, is_fused, cand in written_tensors:
                     if undo is not None and hasattr(undo, "hold"):
                         undo.hold(W)
@@ -4765,23 +4812,64 @@ def enforce_layer_frobenius_cap(
                         W.copy_(cand)
                     if is_fused and "." in ename:
                         fused_touched.add(ename.rsplit(".", 1)[0])
+                accepted_s = float(s)
                 break
-            s = s_center + 0.98 * (s - s_center)
-        else:
-            # Final conservative fallback to pre-round weights wp.
-            s = 0.0
-            for ename, W, is_fused, _w0, wp, _d_inc in entries:
+            if abs(s - s_center) <= 1e-12:
+                break
+        if accepted_s is None:
+            # Try exact closest point s_center if distinct from 0, else fall back conservatively to wp.
+            s_try = s_center
+            cast_delta_sq = 0.0
+            written_center: list[tuple[str, torch.Tensor, bool, torch.Tensor]] = []
+            for ename, W, is_fused, w0, wp, d_inc in entries:
+                cand = (wp + s_try * d_inc).to(device=W.device, dtype=W.dtype)
+                cand_cpu = cand.detach().to(device="cpu", dtype=torch.float64)
+                cast_delta_sq += float(((cand_cpu - w0) ** 2).sum().item())
+                written_center.append((ename, W, is_fused, cand))
+            center_ratio = (math.sqrt(cast_delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
+            if center_ratio <= cap + 1e-12:
+                accepted_s = float(s_try)
+                for ename, W, is_fused, cand in written_center:
+                    if undo is not None and hasattr(undo, "hold"):
+                        undo.hold(W)
+                    with torch.no_grad():
+                        W.copy_(cand)
+                    if is_fused and "." in ename:
+                        fused_touched.add(ename.rsplit(".", 1)[0])
+            else:
+                accepted_s = 0.0
+                for ename, W, is_fused, _w0, wp, _d_inc in entries:
+                    if undo is not None and hasattr(undo, "hold"):
+                        undo.hold(W)
+                    with torch.no_grad():
+                        W.copy_(wp.to(device=W.device, dtype=W.dtype))
+                    if is_fused and "." in ename:
+                        fused_touched.add(ename.rsplit(".", 1)[0])
+
+        # Scale corresponding layer bias increments by the exact same `accepted_s` so weight and bias
+        # projections never diverge under Frobenius capping (Claude M2, #262, #1406).
+        if prev_biases is not None:
+            for ename in names:
+                if ename not in prev_biases:
+                    continue
+                b_tensor, is_fb = _resolve_tracked_bias(model, ename, hold=True)
+                if b_tensor is None or b_tensor.device.type == "meta":
+                    continue
+                bp = prev_biases[ename].detach().to(device="cpu", dtype=torch.float64)
+                bc = b_tensor.detach().to(device="cpu", dtype=torch.float64)
+                b_scaled = (bp + accepted_s * (bc - bp)).to(device=b_tensor.device, dtype=b_tensor.dtype)
                 if undo is not None and hasattr(undo, "hold"):
-                    undo.hold(W)
+                    undo.hold(b_tensor)
                 with torch.no_grad():
-                    W.copy_(wp.to(device=W.device, dtype=W.dtype))
-                if is_fused and "." in ename:
+                    b_tensor.copy_(b_scaled)
+                if is_fb and "." in ename:
                     fused_touched.add(ename.rsplit(".", 1)[0])
+
         for mod_name in sorted(fused_touched):
             _sync_model_hot_experts(model, undo=undo, module=mod_name)
 
         capped_layers.append(lyr)
-        scale_by_layer[lyr] = round(float(s), 6)
+        scale_by_layer[lyr] = round(float(accepted_s), 6)
 
     after = compute_layer_frobenius_ratios(model, baseline_weights)
     return {

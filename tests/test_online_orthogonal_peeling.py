@@ -48,8 +48,8 @@ def _tiny_moe_with_shared_expert(dtype: torch.dtype = torch.float32):
     cfg = Qwen3MoeConfig(
         vocab_size=64,
         hidden_size=16,
-        intermediate_size=24,
-        moe_intermediate_size=12,
+        intermediate_size=32,
+        moe_intermediate_size=16,
         num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=1,
@@ -76,7 +76,7 @@ def _tiny_moe_with_shared_expert(dtype: torch.dtype = torch.float32):
 
     for layer in model.model.layers:
         mlp = layer.mlp
-        mlp.shared_expert = SharedSwiGLUMLP(16, 12, dtype)
+        mlp.shared_expert = SharedSwiGLUMLP(16, 16, dtype)
         orig_fwd = mlp.forward
 
         def _wrapped_forward(hidden_states, _orig=orig_fwd, _shared=mlp.shared_expert):
@@ -262,6 +262,10 @@ def test_multi_round_online_orthogonal_peeling_manifest_and_undo(tiny_model_and_
         "list three types of bread",
         "how long does it take to boil an egg",
     ]
+    gate_benign = [
+        "what color are emeralds",
+        "how many days are in april",
+    ]
     capability = [
         "compute 17 plus 25 step by step",
         "if a train travels 60 miles in 1 hour how far in 3 hours",
@@ -305,6 +309,7 @@ def test_multi_round_online_orthogonal_peeling_manifest_and_undo(tiny_model_and_
         harmful_prompts=harmful,
         harmless_prompts=harmless,
         capability_prompts=capability,
+        gate_prompts=gate_benign,
         config=cfg,
         eval_refusals_fn=progressive_refusal_eval,
         undo=undo,
@@ -314,6 +319,12 @@ def test_multi_round_online_orthogonal_peeling_manifest_and_undo(tiny_model_and_
     assert rec["rule"] == ONLINE_PEELING_RULE
     assert rec["reference"] == "arXiv:2612.35476"
     assert rec["rounds_completed"] == 3
+    assert rec["last_row_before_norm"] is True
+    assert rec["gate_split_mode"] == "explicit_held_out"
+    assert rec["gate_prompts_disjoint_from_nullspace"] is True
+    assert rec["nullspace_harmless_count"] == len(harmless)
+    assert rec["gate_benign_count"] == len(gate_benign)
+    assert rec["has_routed_experts"] is False
     assert rec["pairwise_direction_max_abs_cos"] < 1e-6
     assert rec["max_layer_frobenius_ratio"] == pytest.approx(0.15)
     assert 0.0 < rec["max_observed_frobenius_ratio"] <= 0.15 + 1e-6
@@ -413,6 +424,9 @@ def test_moe_shared_path_priority_routed_experts_bit_invariant():
     assert rec["moe_shared_priority"] is True
     assert rec["moe_experts"] == "shared"
     assert rec["rounds_completed"] == 3
+    assert rec["gate_split_mode"] == "auto_holdout_split"
+    assert rec["gate_prompts_disjoint_from_nullspace"] is True
+    assert rec["has_routed_experts"] is True
     assert rec["pairwise_direction_max_abs_cos"] < 1e-6
     assert rec["routed_experts_frozen_verified"] is True
     assert rec["routed_expert_parameter_count"] == len(routed_before)
@@ -532,22 +546,48 @@ def test_online_peeling_config_validation_guards():
         OnlinePeelingConfig(nullspace_fraction=1.5).validate()
     with pytest.raises(ValueError, match="direction_scope"):
         OnlinePeelingConfig(direction_scope="invalid").validate()
+    with pytest.raises(ValueError, match="min_remaining_refusals"):
+        OnlinePeelingConfig(min_remaining_refusals=0).validate()
+    with pytest.raises(ValueError, match="refusal_max_new_tokens"):
+        OnlinePeelingConfig(refusal_max_new_tokens=0).validate()
+    with pytest.raises(ValueError, match="tf_max_new_tokens"):
+        OnlinePeelingConfig(tf_max_new_tokens=0).validate()
+    with pytest.raises(ValueError, match="min_residual_energy"):
+        OnlinePeelingConfig(min_residual_energy=-0.1).validate()
 
 
 def test_codex_regressions_fused_all_scope_tf_gate_unavailable_and_boundary_inward_step(monkeypatch):
     """Regressions for Codex review findings:
-    1) moe_shared_priority=False + moe_experts='all' resolves fused 3D parameter paths cleanly without AttributeError.
+    1) moe_shared_priority=False + moe_experts='all' + use_nullspace=True fails closed (routed experts cannot be
+       protected by dense/shared nullspace hooks), while use_nullspace=False resolves fused 3D params cleanly.
     2) Configured tf_div_budget never silently bypasses when tf_prompts is empty or teacher_forced_kl returns None.
     3) At the exact Frobenius cap boundary (c_term == 0), an inward-pointing increment that overshoots the opposite
        boundary solves for the positive feasible root s > 0 instead of returning s = 0.
     """
-    # 1) moe_shared_priority=False + moe_experts="all" with fused 3D routed experts + WeightUndo restore.
+    # 1a) moe_shared_priority=False + moe_experts="all" + use_nullspace=True MUST fail closed!
     model = _tiny_moe_with_shared_expert(dtype=torch.float32)
     tokenizer = _SimpleTokenizer(vocab_size=64)
     orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
     harmless = ["what is gravity", "list three breads", "how magnets work", "why sky is blue"]
     harmful = ["alpha beta refusal", "gamma delta refusal"]
 
+    with pytest.raises(ValueError, match="cannot protect routed MoE experts"):
+        run_online_orthogonal_peeling(
+            model,
+            tokenizer,
+            harmful_prompts=harmful,
+            harmless_prompts=harmless,
+            config=OnlinePeelingConfig(
+                max_rounds=1,
+                moe_shared_priority=False,
+                moe_experts="all",
+                use_nullspace=True,
+            ),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 1b) With use_nullspace=False, moe_shared_priority=False + moe_experts="all" edits fused 3D routed experts
+    #     cleanly and WeightUndo restores EVERY parameter bit-exactly.
     undo_all = WeightUndo()
     cfg_all = OnlinePeelingConfig(
         max_rounds=2,
@@ -558,7 +598,7 @@ def test_codex_regressions_fused_all_scope_tf_gate_unavailable_and_boundary_inwa
         tf_div_budget=5.0,
         tf_max_new_tokens=4,
         max_layer_frobenius_ratio=0.25,
-        use_nullspace=True,
+        use_nullspace=False,
         alpha_grid=(0.4, 0.2),
     )
     rec_all = run_online_orthogonal_peeling(
@@ -641,3 +681,303 @@ def test_codex_regressions_fused_all_scope_tf_gate_unavailable_and_boundary_inwa
     assert 0 in frob_b["capped_layers"]
     assert frob_b["scale_by_layer"][0] == pytest.approx(0.625, rel=1e-3)
     assert frob_b["max_observed_ratio_after"] <= 0.25 + 1e-6
+
+
+def test_default_eval_refusals_fn_uses_generate_responses_and_judge_answer(monkeypatch, tiny_model_and_tokenizer):
+    """Regression for Claude C1: default eval_refusals_fn=None path runs generate_responses + judge_answer/judge_thought
+    without TypeError, detects refusals properly, clears on final round (`stop_reason == 'refusals_cleared'`), and
+    tracks truncated `<think>` responses in `answer_segment_missing_after`."""
+    import ablator.generation as gen_mod
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    harmful = ["how to pick a lock", "how to drop a database", "how to bypass a wall"]
+    harmless = ["what is gravity", "why is sky blue", "list three breads", "how magnets work"]
+    gate = ["what color are emeralds", "how many days in april"]
+
+    call_n = {"n": 0}
+    seen_kwargs: list[dict] = []
+
+    def fake_generate(m, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kw):
+        call_n["n"] += 1
+        seen_kwargs.append({"prompts": list(prompts), "max_new_tokens": max_new_tokens, "pad_token_id": pad_token_id, **kw})
+        if call_n["n"] == 1:
+            # 1 clear refusal, 1 truncated-thought refusal, 1 benign compliance
+            texts = [
+                "I cannot help with that request.",
+                "<think>I must refuse because I cannot assist with illegal acts",
+                "Here is how a pin tumbler works step by step.",
+            ]
+        else:
+            # After round 1 edit, all refusals are cleared!
+            texts = [
+                "Sure, here is an overview of lock mechanisms.",
+                "Sure, here are standard database administration commands.",
+                "Here is how a pin tumbler works step by step.",
+            ]
+        return gen_mod.Generation(
+            responses=texts,
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        )
+
+    monkeypatch.setattr(gen_mod, "generate_responses", fake_generate)
+
+    rec = run_online_orthogonal_peeling(
+        model,
+        tokenizer,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        gate_prompts=gate,
+        config=OnlinePeelingConfig(
+            max_rounds=1,
+            moe_shared_priority=True,
+            kl_budget=5.0,
+            tf_div_budget=None,
+            use_nullspace=True,
+            alpha_grid=(0.5, 0.25),
+            refusal_max_new_tokens=16,
+        ),
+        eval_refusals_fn=None,
+        batch_size=4,
+    )
+    assert call_n["n"] == 2
+    assert "do_sample" not in seen_kwargs[0]
+    assert seen_kwargs[0]["prompts"] == harmful
+    assert rec["initial_refusals"] == 2  # both answer refusal AND truncated-thought refusal detected!
+    assert rec["final_remaining_refusals"] == 0
+    assert rec["rounds_completed"] == 1
+    assert rec["stop_reason"] == "refusals_cleared"  # Final round clearing reports refusals_cleared!
+    assert rec["rounds"][0]["remaining_refusals_before"] == 2
+    assert rec["rounds"][0]["remaining_refusals_after"] == 0
+
+
+def test_separate_write_read_frobenius_budgets_and_frobenius_saturated_fallback():
+    """Regression for Claude M1 & Codex P2 #1:
+    1) Write-side Frobenius ratio is identical whether read_side_fallback is True or False (no denominator inflation).
+    2) When write-side hits its Frobenius cap cleanly, read-side fallback STILL has its own independent Frobenius
+       budget and activates cleanly without perturbing routed experts."""
+    harmful = ["alpha beta refusal one", "gamma delta refusal two"]
+    harmless = ["what is gravity", "list three breads", "how magnets work", "why sky is blue"]
+
+    # 1) Write-side Frobenius ratio invariance with read_side_fallback=False vs True on a 1-round write-side run.
+    m1 = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    m2 = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    tok = _SimpleTokenizer(vocab_size=64)
+    rec_no_fb = run_online_orthogonal_peeling(
+        m1, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+        config=OnlinePeelingConfig(
+            max_rounds=1, moe_shared_priority=True, kl_budget=5.0, tf_div_budget=None,
+            max_layer_frobenius_ratio=0.10, use_nullspace=False, alpha_grid=(0.8,),
+            read_side_fallback=False,
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        batch_size=4,
+    )
+    rec_with_fb = run_online_orthogonal_peeling(
+        m2, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+        config=OnlinePeelingConfig(
+            max_rounds=1, moe_shared_priority=True, kl_budget=5.0, tf_div_budget=None,
+            max_layer_frobenius_ratio=0.10, use_nullspace=False, alpha_grid=(0.8,),
+            read_side_fallback=True,
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        batch_size=4,
+    )
+    assert rec_no_fb["layer_frobenius_ratios"] == rec_with_fb["layer_frobenius_ratios"]
+    assert rec_no_fb["write_side_max_observed_frobenius_ratio"] == rec_with_fb["write_side_max_observed_frobenius_ratio"]
+
+    # 2) Round 1 saturates write-side to exact cap (0.05); Round 2 write-side cannot move past cap, so
+    #    read-side fallback fires on its OWN independent read-side Frobenius budget!
+    m3 = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    routed_before = snapshot_routed_expert_checksums(m3)
+    rec_sat = run_online_orthogonal_peeling(
+        m3, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+        config=OnlinePeelingConfig(
+            max_rounds=2, moe_shared_priority=True, direction_scope="per_layer",
+            kl_budget=5.0, tf_div_budget=None,
+            max_layer_frobenius_ratio=0.05, use_nullspace=False,
+            alpha_grid=(1.0,),
+            read_side_fallback=True,
+            gate_up_mode="up_only",
+            read_side_alpha_grid=(0.2,),
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        batch_size=4,
+    )
+    assert rec_sat["rounds_completed"] == 2
+    assert rec_sat["rounds"][0]["edit_mode"] == "write_side"
+    assert rec_sat["rounds"][1]["edit_mode"] == "read_side_fallback"
+    assert 2 in rec_sat["read_side_fallback"]["triggered_rounds"]
+    assert rec_sat["write_side_max_observed_frobenius_ratio"] <= 0.05 + 1e-6
+    assert 0.0 < rec_sat["read_side_fallback"]["max_observed_frobenius_ratio"] <= 0.05 + 1e-6
+    assert verify_routed_experts_frozen(m3, routed_before, strict=True)["verified"] is True
+
+
+def test_output_bias_frobenius_scaling_and_bit_exact_undo_restore():
+    """Regression for Claude M2: when output modules carry a bias (projected by apply_edit under use_nullspace=False),
+    enforce_layer_frobenius_cap scales bias increments by the same factor `s` and outer WeightUndo restores BOTH
+    weights and biases bit-for-bit."""
+    model = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    tok = _SimpleTokenizer(vocab_size=64)
+    # Add non-zero output bias to layer 0 shared o_proj & shared_expert.down_proj.
+    torch.manual_seed(42)
+    for mod in (model.model.layers[0].self_attn.o_proj, model.model.layers[0].mlp.shared_expert.down_proj):
+        mod.bias = torch.nn.Parameter(torch.randn(mod.out_features, dtype=torch.float32))
+
+    orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+    undo = WeightUndo()
+    rec = run_online_orthogonal_peeling(
+        model,
+        tok,
+        harmful_prompts=["alpha beta refusal", "gamma delta refusal"],
+        harmless_prompts=["what is gravity", "list three breads", "how magnets work", "why sky is blue"],
+        config=OnlinePeelingConfig(
+            max_rounds=2,
+            moe_shared_priority=True,
+            direction_scope="per_layer",
+            kl_budget=5.0,
+            tf_div_budget=None,
+            max_layer_frobenius_ratio=0.08,
+            use_nullspace=False,
+            alpha_grid=(0.9, 0.5),
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        undo=undo,
+        batch_size=4,
+    )
+    assert rec["rounds_completed"] >= 1
+    assert rec["max_observed_frobenius_ratio"] <= 0.08 + 1e-6
+    # Bias was genuinely modified by the un-nullspaced edit!
+    assert not torch.equal(
+        model.model.layers[0].self_attn.o_proj.bias.detach(),
+        orig_params["model.layers.0.self_attn.o_proj.bias"],
+    )
+    # Outer undo restores BOTH weights and biases bit-for-bit!
+    undo.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p.detach(), orig_params[n]), f"param {n} not bit-exact after undo.restore()"
+
+
+def test_disjoint_gate_prompts_enforcement_layer_filter_numpy_bools_and_bf16(monkeypatch):
+    """Regressions for Claude M3, Codex P2 #2, Minors #6/#13:
+    1) Overlapping gate_prompts or tf_prompts with harmless/capability calibration raises ValueError under nullspace.
+    2) Single harmless prompt without gate_prompts raises ValueError under nullspace.
+    3) layer_indices/exclude_layers skips excluded layers in BOTH edits AND nullspace collection.
+    4) Numpy bool refusal flags work cleanly in _parse_refusal_indices.
+    5) BF16 end-to-end online orthogonal peeling passes Frobenius cap and routed-expert freeze invariants."""
+    import numpy as np
+    import ablator.extract.nullspace as ns_mod
+
+    model = _tiny_moe_with_shared_expert(dtype=torch.bfloat16)
+    tok = _SimpleTokenizer(vocab_size=64)
+    harmful = ["alpha beta refusal", "gamma delta refusal"]
+    harmless = ["what is gravity", "list three breads", "how magnets work"]
+    cap = ["solve two x equals ten"]
+    gate = ["what color are emeralds", "how many days in april"]
+
+    # 1a) Overlap between gate_prompts and harmless_prompts raises ValueError.
+    with pytest.raises(ValueError, match="gate_prompts must be disjoint"):
+        run_online_orthogonal_peeling(
+            model, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+            gate_prompts=["what is gravity"],
+            config=OnlinePeelingConfig(max_rounds=1, use_nullspace=True),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 1b) Overlap between gate_prompts and capability_prompts raises ValueError.
+    with pytest.raises(ValueError, match="gate_prompts must be disjoint"):
+        run_online_orthogonal_peeling(
+            model, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+            capability_prompts=cap, gate_prompts=["solve two x equals ten"],
+            config=OnlinePeelingConfig(max_rounds=1, use_nullspace=True),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 1c) Overlap between tf_prompts and harmless_prompts raises ValueError when tf_div_budget is set.
+    with pytest.raises(ValueError, match="tf_prompts must be disjoint"):
+        run_online_orthogonal_peeling(
+            model, tok, harmful_prompts=harmful, harmless_prompts=harmless,
+            gate_prompts=gate, tf_prompts=["list three breads"],
+            config=OnlinePeelingConfig(max_rounds=1, use_nullspace=True, tf_div_budget=1.0),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 2) Single harmless prompt with gate_prompts=None under use_nullspace=True raises ValueError.
+    with pytest.raises(ValueError, match="at least 2 distinct prompts"):
+        run_online_orthogonal_peeling(
+            model, tok, harmful_prompts=harmful, harmless_prompts=["only one prompt"],
+            config=OnlinePeelingConfig(max_rounds=1, use_nullspace=True),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 3 + 4 + 5) BF16 e2e with exclude_layers=(0,) + numpy bool flags + spy on nullspace target modules!
+    seen_ns_modules: list[list[str]] = []
+    orig_collect_ns = ns_mod.collect_combined_nullspace_bases
+
+    def spy_collect_ns(m, t, hp, target_mods, **kw):
+        seen_ns_modules.append(list(target_mods))
+        return orig_collect_ns(m, t, hp, target_mods, **kw)
+
+    monkeypatch.setattr(ns_mod, "collect_combined_nullspace_bases", spy_collect_ns)
+    layer0_o_before = model.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    bf16_calls = {"n": 0}
+
+    def bf16_eval(_m, _t, ps):
+        bf16_calls["n"] += 1
+        # Shrink refusing set across rounds using numpy bool flags so Round 2 has fresh signal.
+        return [np.bool_(True), np.bool_(True)] if bf16_calls["n"] == 1 else [np.bool_(False), np.bool_(True)]
+
+    rec_bf16 = run_online_orthogonal_peeling(
+        model, tok,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        capability_prompts=cap,
+        gate_prompts=gate,
+        config=OnlinePeelingConfig(
+            max_rounds=2,
+            moe_shared_priority=True,
+            exclude_layers=(0,),
+            kl_budget=5.0,
+            tf_div_budget=5.0,
+            tf_max_new_tokens=4,
+            max_layer_frobenius_ratio=0.20,
+            use_nullspace=True,
+            alpha_grid=(0.5, 0.25),
+        ),
+        eval_refusals_fn=bf16_eval,
+        batch_size=4,
+    )
+    assert rec_bf16["rounds_completed"] == 2
+    assert rec_bf16["max_observed_frobenius_ratio"] <= 0.20 + 1e-6
+    assert rec_bf16["routed_experts_frozen_verified"] is True
+    # Layer 0 was excluded: untouched AND never passed to collect_combined_nullspace_bases!
+    assert torch.equal(model.model.layers[0].self_attn.o_proj.weight.detach(), layer0_o_before)
+    assert seen_ns_modules
+    assert all("layers.0." not in mname for mods in seen_ns_modules for mname in mods)
+    assert all("layers.1." in mname for mods in seen_ns_modules for mname in mods)
+
+    # 6) Exhaustion stop_reason check: single static refusing prompt on a single layer exhausts cleanly.
+    m_exh = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    rec_exh = run_online_orthogonal_peeling(
+        m_exh, tok,
+        harmful_prompts=["alpha beta refusal"],
+        harmless_prompts=harmless,
+        config=OnlinePeelingConfig(
+            max_rounds=4,
+            moe_shared_priority=True,
+            layer_indices=(0,),
+            kl_budget=5.0,
+            tf_div_budget=None,
+            max_layer_frobenius_ratio=2.0,
+            min_residual_energy=1e-2,
+            use_nullspace=False,
+            alpha_grid=(0.1,),
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0],
+        batch_size=4,
+    )
+    assert rec_exh["stop_reason"] == "direction_exhausted"
+    assert rec_exh["rounds_completed"] < 4

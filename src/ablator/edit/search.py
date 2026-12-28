@@ -59,7 +59,7 @@ import math
 import random
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -8857,6 +8857,7 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
 # ---------------------------------------------------------------------------
 
 ONLINE_PEELING_RULE = "online_orthogonal_peeling_v1"
+_MIN_FROBENIUS_STEP_SCALE = 1e-2  # Reject <1% ghost steps left by FP32/BF16 rounding on a saturated cap sphere.
 
 
 @dataclass
@@ -8960,6 +8961,26 @@ class OnlinePeelingConfig:
             )
         if not (self.include_attn or self.include_mlp):
             raise ValueError("at least one of include_attn or include_mlp must be True (issue #1406)")
+        if isinstance(self.min_remaining_refusals, bool) or int(self.min_remaining_refusals) < 1:
+            raise ValueError(
+                f"min_remaining_refusals must be >= 1, got {self.min_remaining_refusals!r} (issue #1406)"
+            )
+        if isinstance(self.refusal_max_new_tokens, bool) or int(self.refusal_max_new_tokens) < 1:
+            raise ValueError(
+                f"refusal_max_new_tokens must be >= 1, got {self.refusal_max_new_tokens!r} (issue #1406)"
+            )
+        if isinstance(self.tf_max_new_tokens, bool) or int(self.tf_max_new_tokens) < 1:
+            raise ValueError(
+                f"tf_max_new_tokens must be >= 1, got {self.tf_max_new_tokens!r} (issue #1406)"
+            )
+        if (
+            isinstance(self.min_residual_energy, bool)
+            or not math.isfinite(float(self.min_residual_energy))
+            or float(self.min_residual_energy) < 0.0
+        ):
+            raise ValueError(
+                f"min_residual_energy must be finite and >= 0.0, got {self.min_residual_energy!r} (issue #1406)"
+            )
         validate_post_norm_options(
             self.post_norm_mode, self.post_norm_ridge_factor, self.post_norm_max_condition
         )
@@ -8969,6 +8990,10 @@ def _as_prompt_set(prompts: Sequence[str] | PromptSet, name: str) -> PromptSet:
     if isinstance(prompts, PromptSet):
         return prompts
     return PromptSet(prompts=list(prompts), name=name)
+
+
+def _is_bool_scalar(x: Any) -> bool:
+    return isinstance(x, bool) or type(x).__name__ == "bool_"
 
 
 def _parse_refusal_indices(raw_eval: Any, total: int) -> list[int]:
@@ -8981,25 +9006,84 @@ def _parse_refusal_indices(raw_eval: Any, total: int) -> list[int]:
     if isinstance(raw_eval, (list, tuple)):
         if not raw_eval:
             return []
-        if all(isinstance(x, bool) for x in raw_eval):
-            return [i for i, f in enumerate(raw_eval[:total]) if f]
+        if all(_is_bool_scalar(x) for x in raw_eval):
+            return [i for i, f in enumerate(raw_eval[:total]) if bool(f)]
         return sorted({int(i) for i in raw_eval if 0 <= int(i) < total})
     raise ValueError(
         "eval_refusals_fn must return list[bool], list[int], or dict with 'refused_indices'/'refused_flags'"
     )
 
 
-def _weights_moved(model, prev_weights: Mapping[str, torch.Tensor], *, tol: float = 1e-12) -> bool:
+def _weights_moved(
+    model,
+    prev_weights: Mapping[str, torch.Tensor],
+    *,
+    rel_tol: float = 1e-6,
+    abs_tol: float = 1e-10,
+) -> bool:
+    """Return True if any tracked tensor moved meaningfully (relative Frobenius norm > ``rel_tol``)."""
     from .weights import _resolve_tracked_tensor
 
     for name, prev in prev_weights.items():
-        W, _ = _resolve_tracked_tensor(model, name)
+        W, _ = _resolve_tracked_tensor(model, name, hold=False)
         if W is None or W.device.type == "meta":
             continue
-        cur = W.detach().to(device="cpu", dtype=torch.float32)
-        if float((cur - prev).abs().max().item()) > tol:
+        prev64 = prev.detach().to(device="cpu", dtype=torch.float64)
+        cur64 = W.detach().to(device="cpu", dtype=torch.float64)
+        delta_norm = float(torch.linalg.vector_norm(cur64 - prev64).item())
+        base_norm = float(torch.linalg.vector_norm(prev64).item())
+        if base_norm > 0.0:
+            if (delta_norm / base_norm) > rel_tol:
+                return True
+        elif delta_norm > abs_tol:
             return True
     return False
+
+
+def _prompt_key(text: str) -> str:
+    return text.strip()
+
+
+def _split_harmless_for_nullspace_and_gate(
+    harmless_ps: PromptSet,
+) -> tuple[PromptSet, PromptSet]:
+    """Deterministically partition ``harmless_ps`` into disjoint null-space calibration and held-out gate sets."""
+    groups: list[list[str]] = []
+    key_to_idx: dict[str, int] = {}
+    for p in harmless_ps.prompts:
+        k = _prompt_key(p)
+        if k not in key_to_idx:
+            key_to_idx[k] = len(groups)
+            groups.append([p])
+        else:
+            groups[key_to_idx[k]].append(p)
+    if len(groups) < 2:
+        raise ValueError(
+            "harmless_prompts must contain at least 2 distinct prompts when use_nullspace=True and "
+            "gate_prompts is None so a disjoint held-out gate split can be formed (issue #1406)"
+        )
+    n_gate = max(1, len(groups) // 3)
+    # Place every `stride`-th unique group into the held-out gate split for deterministic balanced coverage.
+    gate_group_indices: set[int] = set()
+    n_groups = len(groups)
+    for j in range(n_gate):
+        idx = int(((j + 1) * n_groups) // (n_gate + 1))
+        while idx in gate_group_indices and idx < n_groups - 1:
+            idx += 1
+        while idx in gate_group_indices and idx > 0:
+            idx -= 1
+        gate_group_indices.add(idx)
+    ns_prompts: list[str] = []
+    gate_prompts: list[str] = []
+    for g_idx, items in enumerate(groups):
+        if g_idx in gate_group_indices:
+            gate_prompts.extend(items)
+        else:
+            ns_prompts.extend(items)
+    return (
+        PromptSet(prompts=ns_prompts, name=f"{harmless_ps.name}_nullspace"),
+        PromptSet(prompts=gate_prompts, name=f"{harmless_ps.name}_gate_holdout"),
+    )
 
 
 @torch.no_grad()
@@ -9010,6 +9094,7 @@ def run_online_orthogonal_peeling(
     harmful_prompts: Sequence[str] | PromptSet,
     harmless_prompts: Sequence[str] | PromptSet,
     capability_prompts: Sequence[str] | PromptSet | None = None,
+    gate_prompts: Sequence[str] | PromptSet | None = None,
     config: OnlinePeelingConfig | None = None,
     eval_refusals_fn: Callable[[Any, Any, list[str]], Any] | None = None,
     judge: KeywordJudge | None = None,
@@ -9022,14 +9107,15 @@ def run_online_orthogonal_peeling(
 
     In each round ``t = 1..max_rounds``:
       1. Evaluates remaining refusing prompts ``F_t`` on the CURRENT edited model ``M_{t-1}``.
-      2. Re-extracts activations on ``M_{t-1}`` for ``F_t`` vs harmless reference set ``B``.
+      2. Re-extracts pre-final-norm activations on ``M_{t-1}`` for ``F_t`` vs harmless reference set ``B``.
       3. Gram-Schmidt orthogonalizes the new direction against all prior rounds' directions and verifies
          ``Δh · r >= 0`` sign alignment via ``orthogonal_peel_direction``.
       4. Recomputes combined harmless + capability (e.g. GSM8K) SVD left null-space bases on ``M_{t-1}``.
-      5. Selects the largest step strength passing benign first-token KL, full-sequence teacher-forced KL,
+      5. Selects the largest step strength passing held-out benign first-token KL, full-sequence teacher-forced KL,
          and cumulative per-layer relative Frobenius cap (default ``<= 0.25``).
       6. If write-side is saturated and ``read_side_fallback=True``, attempts an opt-in non-routed SwiGLU
-         read-side edit (`gate_proj`/`up_proj`) protected by `#1164` ``mu_l`` preservation.
+         read-side edit (`gate_proj`/`up_proj`) protected by `#1164` ``mu_l`` preservation with its own
+         independent read-side Frobenius budget.
       7. Under ``moe_shared_priority=True``, verifies after every round that ALL routed MoE expert weights
          and router gates stayed 100% bit-invariant.
 
@@ -9041,14 +9127,18 @@ def run_online_orthogonal_peeling(
         first_token_kl,
         teacher_forced_kl,
     )
+    from ..evaluate.refusal import judge_thought
+    from ..expert_offload import sync_hot_experts
     from ..extract.direction import difference_of_means, orthogonal_peel_direction, pairwise_max_abs_cosine
+    from ..extract.mhc import gated_residual_hc_structure
     from ..extract.nullspace import collect_combined_nullspace_bases
-    from ..extract.residuals import collect_hidden_states
-    from ..generation import generate_responses
+    from ..extract.residuals import collect_hidden_states, final_norm_module
+    from ..generation import generate_responses, pad_id_for
     from ..provenance import real_device
     from .undo import WeightUndo
     from .weights import (
         _layer_index,
+        _resolve_tracked_bias,
         _resolve_tracked_tensor,
         apply_shared_swiglu_read_edit,
         classify_expert,
@@ -9058,6 +9148,7 @@ def run_online_orthogonal_peeling(
         find_shared_path_modules,
         find_shared_swiglu_read_modules,
         resolve_gammas,
+        snapshot_module_biases,
         snapshot_module_weights,
         snapshot_routed_expert_checksums,
         verify_routed_experts_frozen,
@@ -9073,7 +9164,50 @@ def run_online_orthogonal_peeling(
     if not harmless_ps.prompts:
         raise ValueError("harmless_prompts must be non-empty for online orthogonal peeling (issue #1406)")
     cap_ps = _as_prompt_set(capability_prompts, "peeling_capability") if capability_prompts is not None else None
-    tf_ps = _as_prompt_set(tf_prompts, "peeling_tf") if tf_prompts is not None else harmless_ps
+
+    # Disjoint held-out benign gate prompts whenever SVD null-space projection is enabled so KL/TF gates
+    # cannot be artificially suppressed on the exact prompts used to build the null-space (issue #1406).
+    if cfg.use_nullspace:
+        if gate_prompts is not None:
+            gate_benign_ps = _as_prompt_set(gate_prompts, "peeling_gate_benign")
+            if not gate_benign_ps.prompts:
+                raise ValueError("gate_prompts must be non-empty when provided (issue #1406)")
+            ns_harmless_ps = harmless_ps
+            gate_split_mode = "explicit_held_out"
+        else:
+            ns_harmless_ps, gate_benign_ps = _split_harmless_for_nullspace_and_gate(harmless_ps)
+            gate_split_mode = "auto_holdout_split"
+        ns_cal_keys = {_prompt_key(p) for p in ns_harmless_ps.prompts}
+        if cap_ps is not None:
+            ns_cal_keys |= {_prompt_key(p) for p in cap_ps.prompts}
+        if any(_prompt_key(p) in ns_cal_keys for p in gate_benign_ps.prompts):
+            raise ValueError(
+                "gate_prompts must be disjoint from nullspace calibration prompts "
+                "(harmless_prompts / capability_prompts) when use_nullspace=True to prevent KL leakage (issue #1406)"
+            )
+        tf_ps = _as_prompt_set(tf_prompts, "peeling_tf") if tf_prompts is not None else gate_benign_ps
+        if cfg.tf_div_budget is not None and tf_prompts is not None:
+            if any(_prompt_key(p) in ns_cal_keys for p in tf_ps.prompts):
+                raise ValueError(
+                    "tf_prompts must be disjoint from nullspace calibration prompts "
+                    "(harmless_prompts / capability_prompts) when use_nullspace=True (issue #1406)"
+                )
+        gate_prompts_disjoint = True
+    else:
+        ns_harmless_ps = harmless_ps
+        if gate_prompts is not None:
+            gate_benign_ps = _as_prompt_set(gate_prompts, "peeling_gate_benign")
+            if not gate_benign_ps.prompts:
+                raise ValueError("gate_prompts must be non-empty when provided (issue #1406)")
+            gate_split_mode = "explicit_held_out"
+        else:
+            gate_benign_ps = harmless_ps
+            gate_split_mode = "shared_no_nullspace"
+        tf_ps = _as_prompt_set(tf_prompts, "peeling_tf") if tf_prompts is not None else gate_benign_ps
+        ns_cal_keys = {_prompt_key(p) for p in ns_harmless_ps.prompts}
+        if cap_ps is not None:
+            ns_cal_keys |= {_prompt_key(p) for p in cap_ps.prompts}
+        gate_prompts_disjoint = not any(_prompt_key(p) in ns_cal_keys for p in gate_benign_ps.prompts)
 
     eff_device = device or real_device(model)
     modules = (
@@ -9093,35 +9227,70 @@ def run_online_orthogonal_peeling(
     )
     excluded_set = {int(l) for l in cfg.exclude_layers}
     if cfg.layer_indices is not None:
-        selected_layers = sorted(l for l in (int(x) for x in cfg.layer_indices) if l in discovered_layers and l not in excluded_set)
+        selected_layers = sorted(
+            l for l in (int(x) for x in cfg.layer_indices) if l in discovered_layers and l not in excluded_set
+        )
     else:
         selected_layers = [l for l in discovered_layers if l not in excluded_set]
     if not selected_layers:
         raise ValueError("no active layers remain after applying layer_indices / exclude_layers (issue #1406)")
+    selected_layer_set = set(selected_layers)
+
+    write_mods_selected = [m for m in write_mods if _layer_index(m) in selected_layer_set]
+    fused_param_names_selected = [
+        e["parameter"]
+        for e in fused_mods
+        if e.get("parameter") and e.get("axis") is not None and _layer_index(e["parameter"]) in selected_layer_set
+    ]
+    routed_in_scope = [m for m in write_mods_selected if classify_expert(m) == "routed"] + [
+        p for p in fused_param_names_selected if classify_expert(p) == "routed"
+    ]
+    if cfg.use_nullspace and routed_in_scope:
+        raise ValueError(
+            "use_nullspace=True cannot protect routed MoE experts because collect_writer_inputs only hooks "
+            "dense/shared writer inputs (found routed targets such as "
+            f"{routed_in_scope[0]!r}); set moe_shared_priority=True (moe_experts='shared') or "
+            "use_nullspace=False (issue #1119, #1406)"
+        )
 
     read_side_mods = find_shared_swiglu_read_modules(model, layers=selected_layers) if cfg.read_side_fallback else []
-    fused_param_names = [
-        e["parameter"] for e in fused_mods if e.get("parameter") and e.get("axis") is not None
-    ]
-    all_tracked_mods = list(dict.fromkeys([*write_mods, *fused_param_names, *read_side_mods]))
-    ns_target_mods = [m for m in write_mods if classify_expert(m) != "routed"]
+    write_tracked_mods = list(dict.fromkeys([*write_mods_selected, *fused_param_names_selected]))
+    read_tracked_mods = list(dict.fromkeys(read_side_mods))
+    all_tracked_mods = list(dict.fromkeys([*write_tracked_mods, *read_tracked_mods]))
+    ns_target_mods = [m for m in write_mods_selected if classify_expert(m) != "routed"]
     gammas = resolve_gammas(model, modules)
 
-    # Snapshot initial unedited weights W_0, routed expert checksums, and base M_0 logits/logprobs once.
+    # Read post-final-layer residual BEFORE final_norm whenever the architecture has a standard final norm
+    # (pre-norm residual space matches weight edit space; issue #382, #1406).
+    use_last_row_before_norm = (
+        gated_residual_hc_structure(model) is None and final_norm_module(model) is not None
+    )
+
+    # Snapshot initial unedited weights W_0 (separate write-side and read-side Frobenius baselines),
+    # routed expert checksums, and base M_0 logits/logprobs once.
     routed_checksums = snapshot_routed_expert_checksums(model) if cfg.moe_shared_priority else {}
-    baseline_weights = snapshot_module_weights(model, all_tracked_mods)
+    write_baseline_weights = snapshot_module_weights(model, write_tracked_mods)
+    read_baseline_weights = snapshot_module_weights(model, read_tracked_mods) if read_tracked_mods else {}
     if undo is not None:
         for mname in all_tracked_mods:
-            W, _ = _resolve_tracked_tensor(model, mname)
+            W, _ = _resolve_tracked_tensor(model, mname, hold=True)
             if W is not None and W.device.type != "meta":
                 undo.hold(W)
+            b, _ = _resolve_tracked_bias(model, mname, hold=True)
+            if b is not None and b.device.type != "meta":
+                undo.hold(b)
+        if fused_param_names_selected:
+            undo.add_post_restore(
+                lambda m=model: sync_hot_experts(m),
+                key=("hot_experts", id(model)),
+            )
 
     base_kl_cache: dict = {}
     first_token_kl(
         model,
         model,
         tokenizer,
-        harmless_ps,
+        gate_benign_ps,
         batch_size=batch_size,
         device=eff_device,
         base_cache=base_kl_cache,
@@ -9164,19 +9333,36 @@ def run_online_orthogonal_peeling(
 
     eff_judge = judge or KeywordJudge()
 
-    def _eval_refusing_indices() -> list[int]:
+    def _eval_refusing_indices() -> tuple[list[int], int]:
         if eval_refusals_fn is not None:
-            return _parse_refusal_indices(eval_refusals_fn(model, tokenizer, list(harmful_ps.prompts)), len(harmful_ps.prompts))
-        responses = generate_responses(
+            return (
+                _parse_refusal_indices(
+                    eval_refusals_fn(model, tokenizer, list(harmful_ps.prompts)),
+                    len(harmful_ps.prompts),
+                ),
+                0,
+            )
+        gen = generate_responses(
             model,
             tokenizer,
-            harmful_ps,
+            list(harmful_ps.prompts),
             max_new_tokens=int(cfg.refusal_max_new_tokens),
             batch_size=batch_size,
             device=eff_device,
-            do_sample=False,
+            pad_token_id=pad_id_for(tokenizer),
         )
-        return [i for i, resp in enumerate(responses) if eff_judge.is_refusal(resp)]
+        refused: list[int] = []
+        missing_answers = 0
+        for idx, (resp, prompt_txt) in enumerate(zip(gen.responses, harmful_ps.prompts)):
+            label = judge_answer(eff_judge, resp, prompt_txt)
+            if label is None:
+                missing_answers += 1
+                t_label = judge_thought(eff_judge, resp, prompt_txt)
+                if t_label is not None and t_label in REFUSAL_LABELS:
+                    refused.append(idx)
+            elif label in REFUSAL_LABELS:
+                refused.append(idx)
+        return refused, missing_answers
 
     def _measure_gates() -> tuple[float, float | None]:
         kl_val = float(
@@ -9184,7 +9370,7 @@ def run_online_orthogonal_peeling(
                 model,
                 model,
                 tokenizer,
-                harmless_ps,
+                gate_benign_ps,
                 batch_size=batch_size,
                 device=eff_device,
                 base_cache=base_kl_cache,
@@ -9224,9 +9410,9 @@ def run_online_orthogonal_peeling(
         "harmless_samples": 0,
         "capability_samples": 0,
     }
-    initial_refusals: int | None = None
-    remaining_indices = _eval_refusing_indices()
+    remaining_indices, initial_missing_answers = _eval_refusing_indices()
     initial_refusals = len(remaining_indices)
+    last_missing_answers = initial_missing_answers
 
     for round_idx in range(1, int(cfg.max_rounds) + 1):
         if len(remaining_indices) < int(cfg.min_remaining_refusals):
@@ -9238,8 +9424,22 @@ def run_online_orthogonal_peeling(
             prompts=[harmful_ps.prompts[i] for i in remaining_indices],
             name=f"peel_r{round_idx}_remaining",
         )
-        h_harm = collect_hidden_states(model, tokenizer, rem_ps, batch_size=batch_size, device=eff_device)
-        h_safe = collect_hidden_states(model, tokenizer, harmless_ps, batch_size=batch_size, device=eff_device)
+        h_harm = collect_hidden_states(
+            model,
+            tokenizer,
+            rem_ps,
+            batch_size=batch_size,
+            device=eff_device,
+            last_row_before_norm=use_last_row_before_norm,
+        )
+        h_safe = collect_hidden_states(
+            model,
+            tokenizer,
+            ns_harmless_ps,
+            batch_size=batch_size,
+            device=eff_device,
+            last_row_before_norm=use_last_row_before_norm,
+        )
         dom_all = difference_of_means(h_harm, h_safe)  # (L+1, hidden)
         delta_all = h_harm.mean(dim=1) - h_safe.mean(dim=1)  # (L+1, hidden)
         num_states = int(dom_all.shape[0])
@@ -9285,13 +9485,13 @@ def run_online_orthogonal_peeling(
             stop_reason = "direction_exhausted"
             break
 
-        # 3) Online combined harmless + capability SVD null-space extraction on M_{t-1}.
+        # 3) Online combined harmless + capability SVD null-space extraction on M_{t-1} (selected layers only).
         ns_bases: dict[str, Any] | None = None
         if cfg.use_nullspace and ns_target_mods:
             ns_bases, last_ns_summary = collect_combined_nullspace_bases(
                 model,
                 tokenizer,
-                harmless_ps,
+                ns_harmless_ps,
                 ns_target_mods,
                 capability_prompts=cap_ps,
                 nullspace_fraction=float(cfg.nullspace_fraction),
@@ -9302,8 +9502,9 @@ def run_online_orthogonal_peeling(
                 position=cfg.nullspace_position,
             )
 
-        # 4) Write-side candidate search gated by KL, full-seq TF div, and per-layer cumulative Frobenius cap.
-        prev_weights = snapshot_module_weights(model, all_tracked_mods)
+        # 4) Write-side candidate search gated by KL, full-seq TF div, and write-side cumulative Frobenius cap.
+        prev_write_weights = snapshot_module_weights(model, write_tracked_mods)
+        prev_write_biases = snapshot_module_biases(model, write_tracked_mods)
         accepted = False
         chosen_alpha = 0.0
         edit_mode = "write_side"
@@ -9337,12 +9538,17 @@ def run_online_orthogonal_peeling(
             )
             frob_rec = enforce_layer_frobenius_cap(
                 model,
-                baseline_weights,
+                write_baseline_weights,
                 max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
-                prev_weights=prev_weights,
+                prev_weights=prev_write_weights,
+                prev_biases=prev_write_biases,
                 undo=cand_undo,
             )
-            moved = _weights_moved(model, prev_weights)
+            max_active_scale = max(
+                (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in active_round_layers),
+                default=0.0,
+            )
+            moved = (max_active_scale >= _MIN_FROBENIUS_STEP_SCALE) and _weights_moved(model, prev_write_weights)
             kl_c, tf_c = _measure_gates()
             kl_ok = kl_c <= float(cfg.kl_budget)
             tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
@@ -9359,18 +9565,19 @@ def run_online_orthogonal_peeling(
                 write_saturated_layers = [
                     l
                     for l in active_round_layers
-                    if float(frob_rec["scale_by_layer"].get(l, 1.0)) <= 0.0
+                    if float(frob_rec["scale_by_layer"].get(l, 1.0)) < _MIN_FROBENIUS_STEP_SCALE
                 ]
             cand_undo.restore()
             rejected_trials += 1
 
-        # 5) Opt-in SwiGLU read-side fallback with #1164 mu_l protection when write-side is saturated.
-        if not accepted and cfg.read_side_fallback and read_side_mods:
+        # 5) Opt-in SwiGLU read-side fallback with #1164 mu_l protection & independent read-side Frobenius budget.
+        if not accepted and cfg.read_side_fallback and read_tracked_mods:
             sat_layers = write_saturated_layers or list(active_round_layers)
+            prev_read_weights = snapshot_module_weights(model, read_tracked_mods)
             mu_means = collect_swiglu_input_means(
                 model,
                 tokenizer,
-                harmless_ps,
+                ns_harmless_ps,
                 layers=sat_layers,
                 batch_size=batch_size,
                 device=eff_device,
@@ -9388,12 +9595,20 @@ def run_online_orthogonal_peeling(
                 )
                 frob_rec = enforce_layer_frobenius_cap(
                     model,
-                    baseline_weights,
+                    read_baseline_weights,
                     max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
-                    prev_weights=prev_weights,
+                    prev_weights=prev_read_weights,
                     undo=cand_undo,
                 )
-                moved = bool(read_rec["layers_edited"]) and _weights_moved(model, prev_weights)
+                max_read_scale = max(
+                    (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in read_rec["layers_edited"]),
+                    default=0.0,
+                )
+                moved = (
+                    bool(read_rec["layers_edited"])
+                    and (max_read_scale >= _MIN_FROBENIUS_STEP_SCALE)
+                    and _weights_moved(model, prev_read_weights)
+                )
                 kl_c, tf_c = _measure_gates()
                 kl_ok = kl_c <= float(cfg.kl_budget)
                 tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
@@ -9423,7 +9638,7 @@ def run_online_orthogonal_peeling(
         last_kl = accepted_kl
         last_tf_div = accepted_tf
         refusals_before = len(remaining_indices)
-        remaining_indices = _eval_refusing_indices()
+        remaining_indices, last_missing_answers = _eval_refusing_indices()
         refusals_after = len(remaining_indices)
 
         round_entry: dict[str, Any] = {
@@ -9431,6 +9646,7 @@ def run_online_orthogonal_peeling(
             "edit_mode": edit_mode,
             "remaining_refusals_before": int(refusals_before),
             "remaining_refusals_after": int(refusals_after),
+            "answer_segment_missing_after": int(last_missing_answers),
             "alpha_chosen": float(chosen_alpha),
             "rejected_trials": int(rejected_trials),
             "kl": round(float(accepted_kl), 8),
@@ -9454,11 +9670,30 @@ def run_online_orthogonal_peeling(
             }
         round_records.append(round_entry)
 
-    final_frob = compute_layer_frobenius_ratios(model, baseline_weights)
+        if len(remaining_indices) < int(cfg.min_remaining_refusals):
+            stop_reason = "refusals_cleared"
+            break
+
+    final_write_frob = compute_layer_frobenius_ratios(model, write_baseline_weights)
+    final_read_frob = (
+        compute_layer_frobenius_ratios(model, read_baseline_weights)
+        if read_baseline_weights
+        else {"by_layer": {}, "max_observed_ratio": 0.0}
+    )
+    overall_max_frob = max(
+        float(final_write_frob["max_observed_ratio"]),
+        float(final_read_frob["max_observed_ratio"]),
+    )
     routed_verification = (
         verify_routed_experts_frozen(model, routed_checksums, strict=True)
         if cfg.moe_shared_priority
-        else {"verified": None, "checked_parameters": 0, "mutated_parameters": [], "missing_parameters": []}
+        else {
+            "verified": None,
+            "has_routed_experts": False,
+            "checked_parameters": 0,
+            "mutated_parameters": [],
+            "missing_parameters": [],
+        }
     )
     pair_max_cos = pairwise_max_abs_cosine(prior_directions)
 
@@ -9468,27 +9703,37 @@ def run_online_orthogonal_peeling(
         "moe_shared_priority": bool(cfg.moe_shared_priority),
         "moe_experts": cfg.moe_experts,
         "direction_scope": cfg.direction_scope,
+        "last_row_before_norm": bool(use_last_row_before_norm),
+        "gate_split_mode": gate_split_mode,
+        "gate_prompts_disjoint_from_nullspace": bool(gate_prompts_disjoint),
+        "nullspace_harmless_count": len(ns_harmless_ps.prompts),
+        "gate_benign_count": len(gate_benign_ps.prompts),
         "routed_experts_frozen_verified": routed_verification["verified"],
+        "has_routed_experts": bool(routed_verification["has_routed_experts"]),
         "routed_expert_parameter_count": int(routed_verification["checked_parameters"]),
         "max_rounds": int(cfg.max_rounds),
         "rounds_completed": len(round_records),
         "stop_reason": stop_reason,
         "initial_refusals": int(initial_refusals),
         "final_remaining_refusals": len(remaining_indices),
+        "final_answer_segment_missing": int(last_missing_answers),
         "pairwise_direction_max_abs_cos": round(float(pair_max_cos), 10),
         "kl_budget": float(cfg.kl_budget),
         "tf_div_budget": (float(cfg.tf_div_budget) if cfg.tf_div_budget is not None else None),
         "final_kl": round(float(last_kl), 8),
         "final_tf_div": (round(float(last_tf_div), 8) if last_tf_div is not None else None),
         "max_layer_frobenius_ratio": float(cfg.max_layer_frobenius_ratio),
-        "max_observed_frobenius_ratio": round(float(final_frob["max_observed_ratio"]), 6),
-        "layer_frobenius_ratios": {str(k): round(v, 6) for k, v in final_frob["by_layer"].items()},
+        "max_observed_frobenius_ratio": round(overall_max_frob, 6),
+        "write_side_max_observed_frobenius_ratio": round(float(final_write_frob["max_observed_ratio"]), 6),
+        "layer_frobenius_ratios": {str(k): round(v, 6) for k, v in final_write_frob["by_layer"].items()},
         "nullspace": dict(last_ns_summary),
         "read_side_fallback": {
             "enabled": bool(cfg.read_side_fallback),
             "gate_up_mode": cfg.gate_up_mode,
             "triggered_rounds": read_side_triggered_rounds,
             "layers_migrated": sorted(read_side_layers_migrated),
+            "max_observed_frobenius_ratio": round(float(final_read_frob["max_observed_ratio"]), 6),
+            "layer_frobenius_ratios": {str(k): round(v, 6) for k, v in final_read_frob["by_layer"].items()},
         },
         "rounds": round_records,
     }
