@@ -2397,3 +2397,113 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     assert rec_os["session_stopped"] is False
     assert "colab binary disappeared" in rec_os["session_stop_error"]
     assert rec_os["env_scrub_verified"] is True
+
+    # 12. Successful publish (job_rc == 0) on a RETAINED (--keep-session) VM or failed stop_session MUST STILL
+    #     run the descendant reaper for token-bearing stages and warn if a descendant could not be reaped!
+    for tag, keep_flag, stop_ok, single_phase in (
+        ("pub-ok-keep-survivor", True, True, False),
+        ("pub-ok-stopfail-survivor", False, False, False),
+        ("sp-ok-keep-survivor", True, True, True),
+    ):
+        class _SurvivorAfterSuccessRunner(_FakeRunner):
+            def __init__(self, *, _stop_ok: bool = stop_ok, _single: bool = single_phase, **kw):
+                super().__init__(**kw)
+                self._stop_ok = _stop_ok
+                self._single = _single
+                self.reap_calls = 0
+
+            def stop_session(self, session_name: str) -> bool:
+                self.calls.append(("stop_session", session_name))
+                return self._stop_ok
+
+            def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+                if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                    self.reap_calls += 1
+                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail post-publish teardown reap!
+                    if self._single or self.reap_calls >= 2:
+                        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="bg token child")
+                return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        capsys.readouterr()
+        r_surv = _SurvivorAfterSuccessRunner(session_info=good_sess, hw=good_hw)
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            keep_session=keep_flag,
+            hf_token_all_phases=single_phase,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_surv,
+        ) == 0
+        rec_sv = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_sv["token_possibly_resident"] is True
+        assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # 13. Real flock + per-nonce cancel linearization: when the reaper runs BEFORE an in-flight launcher acquires
+    #     the launch lock, the launcher MUST see the cancel marker and abort WITHOUT spawning the driver!
+    import shlex
+    import sys
+
+    lock_f = tmp_path / "launch.lock"
+    cancel_d = tmp_path / "cancel.d"
+    marker_ran = tmp_path / "driver_spawned.flag"
+    drv_sh = tmp_path / "fake_driver.sh"
+    drv_sh.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(marker_ran))}\n", encoding="utf-8")
+    drv_sh.chmod(0o700)
+    nonce_cancel = "canceltestnonce123456"
+
+    reap_cancel_py = colab._build_remote_phase_a_reap_script(
+        driver_nonce=nonce_cancel,
+        pid_file=str(tmp_path / "c.pid"),
+        pid_meta_file=str(tmp_path / "c.pid.json"),
+        baseline_file=None,
+        allow_missing_pid=True,
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_reap_c = subprocess.run([sys.executable, "-"], input=reap_cancel_py, capture_output=True, text=True, check=False)
+    assert p_reap_c.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in p_reap_c.stdout
+    assert (cancel_d / nonce_cancel).is_file()
+
+    launch_cancel_py = colab._build_remote_driver_launch_script(
+        driver_script_path=str(drv_sh),
+        log_file=str(tmp_path / "c.log"),
+        rc_file=str(tmp_path / "c.rc"),
+        pid_file=str(tmp_path / "c.pid"),
+        pid_meta_file=str(tmp_path / "c.pid.json"),
+        extra_env={colab.REMOTE_DRIVER_NONCE_ENV: nonce_cancel},
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_launch_c = subprocess.run([sys.executable, "-"], input=launch_cancel_py, capture_output=True, text=True, check=False)
+    assert p_launch_c.returncode == 1 and "__ABLATOR_LAUNCH_CANCELLED__" in p_launch_c.stderr
+    assert not marker_ran.exists(), "Cancelled in-flight launcher MUST NOT spawn driver"
+
+    # Also verify non-cancelled launcher (with snapshot_procs_file) executes cleanly and spawns driver!
+    snap_f = tmp_path / "base_procs.json"
+    launch_ok_py = colab._build_remote_driver_launch_script(
+        driver_script_path=str(drv_sh),
+        log_file=str(tmp_path / "ok.log"),
+        rc_file=str(tmp_path / "ok.rc"),
+        pid_file=str(tmp_path / "ok.pid"),
+        pid_meta_file=str(tmp_path / "ok.pid.json"),
+        snapshot_procs_file=str(snap_f),
+        extra_env={colab.REMOTE_DRIVER_NONCE_ENV: "oknonce1234567890"},
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_launch_ok = subprocess.run([sys.executable, "-"], input=launch_ok_py, capture_output=True, text=True, check=False)
+    assert p_launch_ok.returncode == 0, p_launch_ok.stderr
+    assert snap_f.is_file() and (tmp_path / "ok.pid").is_file() and (tmp_path / "ok.pid.json").is_file()
+
+    # 14. Unreadable parent directory on _probe_remote_exported_artifacts returns None (NOT False)!
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_parent = tmp_path / "probe_unreadable_parent"
+        nested_run = unreadable_parent / "run1"
+        (nested_run / "artifacts").mkdir(parents=True)
+        unreadable_parent.chmod(0o000)
+        try:
+            assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(nested_run)) is None
+        finally:
+            unreadable_parent.chmod(0o755)

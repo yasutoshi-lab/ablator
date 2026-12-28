@@ -48,6 +48,8 @@ REMOTE_PID_FILE = "/content/ablator_job.pid"
 REMOTE_PID_META_FILE = "/content/.ablator_job_identity.json"
 REMOTE_PRE_PHASE_A_PROCS_FILE = "/content/.ablator_pre_phase_a_procs.json"
 REMOTE_DRIVER_NONCE_ENV = "ABLATOR_DRIVER_NONCE"
+REMOTE_LAUNCH_LOCK_FILE = "/content/.ablator_colab_launch.lock"
+REMOTE_LAUNCH_CANCEL_DIR = "/content/.ablator_colab_launch_cancel.d"
 
 DEFAULT_GPU_PROFILE = "a100-highmem"
 DEFAULT_REMOTE_POLL_SECONDS = 15.0
@@ -1400,6 +1402,92 @@ def _format_env_file(env_vars: dict[str, str]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _build_remote_driver_launch_script(
+    *,
+    driver_script_path: str = REMOTE_DRIVER_SCRIPT,
+    log_file: str = REMOTE_LOG_FILE,
+    rc_file: str = REMOTE_RC_FILE,
+    pid_file: str = REMOTE_PID_FILE,
+    pid_meta_file: str = REMOTE_PID_META_FILE,
+    snapshot_procs_file: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    launch_lock_file: str = REMOTE_LAUNCH_LOCK_FILE,
+    launch_cancel_dir: str = REMOTE_LAUNCH_CANCEL_DIR,
+) -> str:
+    """Build remote driver launcher serialized via flock + per-nonce cancel marker with the reaper."""
+    driver_nonce_val = extra_env.get(REMOTE_DRIVER_NONCE_ENV) if extra_env else None
+    snapshot_snippet = ""
+    if snapshot_procs_file:
+        snapshot_snippet = (
+            "    base_procs = []\n"
+            "    for ent in os.listdir('/proc'):\n"
+            "        if not ent.isdigit():\n"
+            "            continue\n"
+            "        try:\n"
+            "            raw = Path(f'/proc/{ent}/stat').read_text(encoding='utf-8', errors='replace')\n"
+            "            rp = raw.rfind(')')\n"
+            "            rest = raw[rp + 2:].split() if rp != -1 else []\n"
+            "            if len(rest) >= 20:\n"
+            "                base_procs.append([int(ent), int(rest[19])])\n"
+            "        except OSError:\n"
+            "            continue\n"
+            f"    Path({snapshot_procs_file!r}).write_text(json.dumps(base_procs), encoding='utf-8')\n"
+        )
+    env_snippet = (
+        "    child_env = os.environ.copy()\n"
+        f"    child_env.pop({REMOTE_DRIVER_NONCE_ENV!r}, None)\n"
+        + (f"    child_env.update({dict(extra_env)!r})\n" if extra_env else "")
+    )
+    cancel_check = ""
+    if driver_nonce_val:
+        cancel_check = (
+            f"        cancel_path = Path({launch_cancel_dir!r}) / {driver_nonce_val!r}\n"
+            "        if cancel_path.exists():\n"
+            "            print('__ABLATOR_LAUNCH_CANCELLED__', file=sys.stderr)\n"
+            "            sys.exit(1)\n"
+        )
+    return (
+        "import fcntl, json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"lock_path = Path({launch_lock_file!r})\n"
+        "lock_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "with open(lock_path, 'a+', encoding='utf-8') as _lf:\n"
+        "    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)\n"
+        "    try:\n"
+        + cancel_check
+        + f"        for p in ({log_file!r}, {rc_file!r}, {pid_file!r}, {pid_meta_file!r}):\n"
+        "            try:\n"
+        "                os.remove(p)\n"
+        "            except FileNotFoundError:\n"
+        "                pass\n"
+        + snapshot_snippet.replace("\n    ", "\n        ").replace("    ", "        ", 1)
+        + env_snippet.replace("\n    ", "\n        ").replace("    ", "        ", 1)
+        + f"        log_fp = open({log_file!r}, 'wb')\n"
+        f"        proc = subprocess.Popen(['bash', {driver_script_path!r}], "
+        "stdin=subprocess.DEVNULL, stdout=log_fp, stderr=subprocess.STDOUT, "
+        "env=child_env, start_new_session=True, close_fds=True)\n"
+        "        log_fp.close()\n"
+        "        proc_st = None\n"
+        "        try:\n"
+        "            raw_st = Path(f'/proc/{proc.pid}/stat').read_text(encoding='utf-8', errors='replace')\n"
+        "            rp_st = raw_st.rfind(')')\n"
+        "            rest_st = raw_st[rp_st + 2:].split() if rp_st != -1 else []\n"
+        "            if len(rest_st) >= 20:\n"
+        "                proc_st = int(rest_st[19])\n"
+        "        except OSError:\n"
+        "            pass\n"
+        f"        Path({pid_meta_file!r}).write_text(\n"
+        f"            json.dumps({{'pid': proc.pid, 'starttime': proc_st, 'driver_nonce': {driver_nonce_val!r}}}),\n"
+        "            encoding='utf-8',\n"
+        "        )\n"
+        f"        with open({pid_file!r}, 'w', encoding='utf-8') as pf:\n"
+        "            pf.write(f'{proc.pid}\\n')\n"
+        "        print(proc.pid)\n"
+        "    finally:\n"
+        "        fcntl.flock(_lf.fileno(), fcntl.LOCK_UN)\n"
+    )
+
+
 def _build_remote_phase_a_reap_script(
     *,
     driver_nonce: str,
@@ -1410,6 +1498,8 @@ def _build_remote_phase_a_reap_script(
     term_wait_seconds: float = 5.0,
     kill_wait_seconds: float = 5.0,
     proc_root: str = "/proc",
+    launch_lock_file: str | None = None,
+    launch_cancel_dir: str | None = None,
 ) -> str:
     """Build a fail-closed pure-Python ``/proc`` reaper for processes attributable to a driver phase.
 
@@ -1435,7 +1525,7 @@ def _build_remote_phase_a_reap_script(
     """
     if not driver_nonce or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", driver_nonce):
         raise ValueError(f"invalid driver_nonce: {driver_nonce!r}")
-    return f"""import json, os, signal, sys, time
+    return f"""import fcntl, json, os, signal, sys, time
 from pathlib import Path
 
 PID_FILE = Path({pid_file!r})
@@ -1445,6 +1535,21 @@ PROC_ROOT = Path({proc_root!r})
 ALLOW_MISSING_PID = {bool(allow_missing_pid)!r}
 DRIVER_NONCE = {driver_nonce!r}
 NONCE_ENTRY = {f"{REMOTE_DRIVER_NONCE_ENV}={driver_nonce}".encode("ascii")!r}
+LAUNCH_LOCK_FILE = Path({launch_lock_file!r}) if {launch_lock_file is not None!r} else None
+LAUNCH_CANCEL_DIR = Path({launch_cancel_dir!r}) if {launch_cancel_dir is not None!r} else None
+
+# Linearize with any in-flight driver launcher: acquire the launch lock and write the per-nonce
+# cancel marker BEFORE reading PID files or /proc, so a stalled launch script either already finished
+# spawning & recording its PID before we scan, or will observe the cancel marker and abort without Popen.
+if LAUNCH_LOCK_FILE is not None and LAUNCH_CANCEL_DIR is not None:
+    LAUNCH_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCH_CANCEL_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LAUNCH_LOCK_FILE, "a+", encoding="utf-8") as _lf:
+        fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
+        try:
+            (LAUNCH_CANCEL_DIR / DRIVER_NONCE).write_text("1", encoding="utf-8")
+        finally:
+            fcntl.flock(_lf.fileno(), fcntl.LOCK_UN)
 
 def _read_proc():
     out = []
@@ -1802,19 +1907,31 @@ def _probe_remote_exported_artifacts(
     confirmed neither exists, or ``None`` if the remote probe could not be completed.
     """
     q_run = shlex.quote(remote_run_dir.rstrip("/"))
-    cmd = (
-        f"if [ -e {q_run} ] && [ ! -x {q_run} ]; then echo __ABLATOR_PROBE_ERROR__ >&2; exit 1; fi; "
-        f"found=0; err=0; for d in {q_run}/artifacts {q_run}/artifacts-gguf; do "
-        f"  if [ -d \"$d\" ]; then "
-        f"    out=$(ls -A \"$d\" 2>/dev/null) || {{ err=1; continue; }}; "
-        f"    if [ -n \"$out\" ]; then found=1; break; fi; "
-        f"  elif [ -e \"$d\" ]; then err=1; "
-        f"  fi; "
-        f"done; "
-        f"if [ \"$found\" -eq 1 ]; then echo __ABLATOR_HAS_ARTIFACTS__; "
-        f"elif [ \"$err\" -ne 0 ]; then echo __ABLATOR_PROBE_ERROR__ >&2; exit 1; "
-        f"else echo __ABLATOR_NO_ARTIFACTS__; fi"
+    probe_code = (
+        "import os, sys\n"
+        "run_dir = sys.argv[1]\n"
+        "found = False\n"
+        "err = False\n"
+        "for sub in ('artifacts', 'artifacts-gguf'):\n"
+        "    p = os.path.join(run_dir, sub)\n"
+        "    try:\n"
+        "        with os.scandir(p) as it:\n"
+        "            if any(True for _ in it):\n"
+        "                found = True\n"
+        "                break\n"
+        "    except FileNotFoundError:\n"
+        "        continue\n"
+        "    except OSError:\n"
+        "        err = True\n"
+        "if found:\n"
+        "    print('__ABLATOR_HAS_ARTIFACTS__')\n"
+        "elif err:\n"
+        "    print('__ABLATOR_PROBE_ERROR__', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "else:\n"
+        "    print('__ABLATOR_NO_ARTIFACTS__')\n"
     )
+    cmd = f"python3 -c {shlex.quote(probe_code)} {q_run}"
     try:
         proc = runner.ssh_run(session_name, cmd, timeout=20)
     except Exception:  # noqa: BLE001
@@ -2426,6 +2543,8 @@ def run_colab_pipeline(
             driver_nonce=driver_nonce,
             baseline_file=None,
             allow_missing_pid=True,
+            launch_lock_file=REMOTE_LAUNCH_LOCK_FILE,
+            launch_cancel_dir=REMOTE_LAUNCH_CANCEL_DIR,
         )
         try:
             stop_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_py, timeout=35)
@@ -2529,62 +2648,17 @@ def run_colab_pipeline(
         extra_env: dict[str, str] | None = None,
     ) -> tuple[int, bool]:
         _write_remote_file_via_ssh(runner, sess, REMOTE_DRIVER_SCRIPT, script_text, mode="700")
-        snapshot_snippet = ""
-        if snapshot_procs_file:
-            snapshot_snippet = (
-                "import json\n"
-                "from pathlib import Path\n"
-                "base_procs = []\n"
-                "for ent in os.listdir('/proc'):\n"
-                "    if not ent.isdigit():\n"
-                "        continue\n"
-                "    try:\n"
-                "        raw = Path(f'/proc/{ent}/stat').read_text(encoding='utf-8', errors='replace')\n"
-                "        rp = raw.rfind(')')\n"
-                "        rest = raw[rp + 2:].split() if rp != -1 else []\n"
-                "        if len(rest) >= 20:\n"
-                "            base_procs.append([int(ent), int(rest[19])])\n"
-                "    except OSError:\n"
-                "        continue\n"
-                f"Path({snapshot_procs_file!r}).write_text(json.dumps(base_procs), encoding='utf-8')\n"
-            )
-        env_snippet = (
-            "child_env = os.environ.copy()\n"
-            f"child_env.pop({REMOTE_DRIVER_NONCE_ENV!r}, None)\n"
-            + (f"child_env.update({dict(extra_env)!r})\n" if extra_env else "")
-        )
         driver_nonce_val = extra_env.get(REMOTE_DRIVER_NONCE_ENV) if extra_env else None
-        launch_py = (
-            "import json, os, subprocess\n"
-            "from pathlib import Path\n"
-            f"for p in ({REMOTE_LOG_FILE!r}, {REMOTE_RC_FILE!r}, {REMOTE_PID_FILE!r}, {REMOTE_PID_META_FILE!r}):\n"
-            "    try:\n"
-            "        os.remove(p)\n"
-            "    except FileNotFoundError:\n"
-            "        pass\n"
-            + snapshot_snippet
-            + env_snippet
-            + f"log_fp = open({REMOTE_LOG_FILE!r}, 'wb')\n"
-            f"proc = subprocess.Popen(['bash', {REMOTE_DRIVER_SCRIPT!r}], "
-            "stdin=subprocess.DEVNULL, stdout=log_fp, stderr=subprocess.STDOUT, "
-            "env=child_env, start_new_session=True, close_fds=True)\n"
-            "log_fp.close()\n"
-            "proc_st = None\n"
-            "try:\n"
-            "    raw_st = Path(f'/proc/{proc.pid}/stat').read_text(encoding='utf-8', errors='replace')\n"
-            "    rp_st = raw_st.rfind(')')\n"
-            "    rest_st = raw_st[rp_st + 2:].split() if rp_st != -1 else []\n"
-            "    if len(rest_st) >= 20:\n"
-            "        proc_st = int(rest_st[19])\n"
-            "except OSError:\n"
-            "    pass\n"
-            f"Path({REMOTE_PID_META_FILE!r}).write_text(\n"
-            f"    json.dumps({{'pid': proc.pid, 'starttime': proc_st, 'driver_nonce': {driver_nonce_val!r}}}),\n"
-            "    encoding='utf-8',\n"
-            ")\n"
-            f"with open({REMOTE_PID_FILE!r}, 'w', encoding='utf-8') as pf:\n"
-            "    pf.write(f'{proc.pid}\\n')\n"
-            "print(proc.pid)\n"
+        launch_py = _build_remote_driver_launch_script(
+            driver_script_path=REMOTE_DRIVER_SCRIPT,
+            log_file=REMOTE_LOG_FILE,
+            rc_file=REMOTE_RC_FILE,
+            pid_file=REMOTE_PID_FILE,
+            pid_meta_file=REMOTE_PID_META_FILE,
+            snapshot_procs_file=snapshot_procs_file,
+            extra_env=extra_env,
+            launch_lock_file=REMOTE_LAUNCH_LOCK_FILE,
+            launch_cancel_dir=REMOTE_LAUNCH_CANCEL_DIR,
         )
         launch = runner.ssh_run(sess, "python3 -", stdin_text=launch_py, timeout=60)
         if launch.returncode != 0:
@@ -2760,7 +2834,11 @@ def run_colab_pipeline(
                         # exit of processes attributable to Phase A (validated PID/starttime tree OR unique
                         # launch nonce in /proc/<pid>/environ) BEFORE uploading HF_TOKEN, without touching
                         # unrelated Colab services, reused PIDs, or interactive user shells.
-                        reap_py = _build_remote_phase_a_reap_script(driver_nonce=phase_a_nonce)
+                        reap_py = _build_remote_phase_a_reap_script(
+                            driver_nonce=phase_a_nonce,
+                            launch_lock_file=REMOTE_LAUNCH_LOCK_FILE,
+                            launch_cancel_dir=REMOTE_LAUNCH_CANCEL_DIR,
+                        )
                         try:
                             reap_proc = runner.ssh_run(sess, "python3 -", stdin_text=reap_py, timeout=45)
                         except Exception as reap_exc:
@@ -2836,11 +2914,11 @@ def run_colab_pipeline(
                             source_checkout_state=source_checkout_state,
                         )
                         print("[ablator-colab] Delivering HF_TOKEN for isolated [7] publish stage...")
-                        phase_b_launched = True
-                        token_driver_launched = True
                         active_token_driver_nonce = phase_b_nonce
                         active_token_driver_label = "Phase B publish driver"
                         active_token_driver_prefix = "phase_b"
+                        phase_b_launched = True
+                        token_driver_launched = True
                         # Pass initial_last_usage_check=-inf so Phase B immediately checks combined CU budget using
                         # the original job_started_mono even on hosts with uptime < usage_poll_seconds.
                         job_rc, budget_exceeded = _launch_and_monitor_driver(
@@ -2851,10 +2929,11 @@ def run_colab_pipeline(
                         )
                         # If [7] publish itself exited 0, the upload already succeeded on Hub even if the
                         # completion budget check noticed the cap was reached — do NOT waste CU re-pulling weights.
+                        # Note: do NOT mark token_driver_stop_verified=True on exit code alone, so if the VM is
+                        # retained (--keep-session) or stop_session fails, teardown still verifies no token-bearing
+                        # descendant survived!
                         publish_succeeded = job_rc == 0
-                        if publish_succeeded:
-                            token_driver_stop_verified = True
-                        else:
+                        if not publish_succeeded:
                             # Verify Phase B publish driver has fully exited (TERM -> KILL) before any local
                             # recovery pull (critical after budget cutoff where monitor only sent SIGTERM).
                             _stop_phase_b_verified()
@@ -2898,10 +2977,10 @@ def run_colab_pipeline(
                     raise
             single_nonce = secrets.token_hex(16)
             if need_remote_token:
-                token_driver_launched = True
                 active_token_driver_nonce = single_nonce
                 active_token_driver_label = "remote driver"
                 active_token_driver_prefix = "driver"
+                token_driver_launched = True
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
             try:
                 job_rc, budget_exceeded = _launch_and_monitor_driver(
@@ -2930,8 +3009,6 @@ def run_colab_pipeline(
                 _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
                 if need_remote_token:
                     _scrub_remote_env_file(retry_on_failure=True)
-            elif need_remote_token:
-                token_driver_stop_verified = True
 
         record["remote_exit_code"] = job_rc
         record["cu_budget_exceeded"] = budget_exceeded
