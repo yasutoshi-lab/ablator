@@ -368,17 +368,22 @@ def _anchor_refusal_single(
                 if position == "post_think":
                     cont = think_continuations[start + local_i] if think_continuations is not None else None
                     if cont is not None and cont != "":
-                        # Caller provided reasoning text; if it already ends after a closing think tag, keep as-is,
-                        # otherwise close the thinking block cleanly when the template opened one.
-                        merged = rendered + str(cont)
-                        if template_opens_think(tokenizer, rendered) and not any(
-                            c.lower() in str(cont).lower() for _, c in THINK_PAIRS
-                        ):
+                        # Caller provided reasoning text; if it already contains a closing think tag keep as-is,
+                        # otherwise close the thinking block cleanly when the template opened one. Only mark
+                        # `think_closed=True` when a think block was actually opened or closed (PR #1435 Minor 3).
+                        cont_str = str(cont)
+                        has_close_tag = any(c.lower() in cont_str.lower() for _, c in THINK_PAIRS)
+                        opened_by_tpl = template_opens_think(tokenizer, rendered)
+                        merged = rendered + cont_str
+                        if opened_by_tpl and not has_close_tag:
                             open_tag = opened_tag(rendered)
                             close_tag = next((c for o, c in THINK_PAIRS if o.lower() == open_tag.lower()), "</think>")
                             merged = f"{merged}{DEFAULT_THINK_CLOSE_GAP}{close_tag}{DEFAULT_POST_THINK_GAP}"
+                            did_close_cont = True
+                        else:
+                            did_close_cont = bool(has_close_tag)
                         texts.append(merged)
-                        closed_flags.append(True)
+                        closed_flags.append(did_close_cont)
                     else:
                         closed_txt, did_close = close_think_prefix(tokenizer, rendered, close_text=think_close_text)
                         texts.append(closed_txt)

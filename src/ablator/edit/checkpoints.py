@@ -406,10 +406,15 @@ def conditions_fingerprint(conditions: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-# Keys added after initial #1383 rollout whose absence in legacy checkpoints equals these default values (#1384).
+# Keys added after initial #1383 rollout whose absence in legacy checkpoints equals these default values (#1384, #1404).
 LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "reuse_trials_from": None,
     "reuse_trials_from_manifest_sha256": None,
+    "layer_gradient_c_probe": True,
+    "layer_gradient_c_probe_prompts": None,
+    "layer_gradient_c_probe_every": None,
+    "layer_gradient_c_probe_max_new_tokens": 32,
+    "layer_gradient_c_probe_action": "reject",
 }
 
 

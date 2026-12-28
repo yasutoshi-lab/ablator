@@ -1025,25 +1025,40 @@ def _fit_and_score_probe_fold(
         norm = torch.linalg.vector_norm(direction)
         if float(norm) > 1e-12:
             direction = direction / norm
-        return [float(v) for v in (xt @ direction).tolist()]
-
-    # L2-regularized linear ridge probe (solves in dual space when n_train <= dim for efficiency on high-D states).
-    y_pm1 = torch.where(y_tr, torch.ones(len(train_idx), dtype=torch.float64), -torch.ones(len(train_idx), dtype=torch.float64))
-    y_mean = y_pm1.mean()
-    yc = y_pm1 - y_mean
-    n_tr, dim = xc.shape
-    lam = float(ridge_lambda)
-    if n_tr <= dim:
-        gram = xc @ xc.T
-        gram.diagonal().add_(lam)
-        alpha = torch.linalg.solve(gram, yc.unsqueeze(-1)).squeeze(-1)
-        w = xc.T @ alpha
+        tr_raw = xc @ direction
+        te_raw = xt @ direction
     else:
-        cov = xc.T @ xc
-        cov.diagonal().add_(lam)
-        w = torch.linalg.solve(cov, (xc.T @ yc).unsqueeze(-1)).squeeze(-1)
-    scores = xt @ w + y_mean
-    return [float(v) for v in scores.tolist()]
+        # L2-regularized linear ridge probe (solves in dual space when n_train <= dim for efficiency on high-D states).
+        y_pm1 = torch.where(
+            y_tr,
+            torch.ones(len(train_idx), dtype=torch.float64),
+            -torch.ones(len(train_idx), dtype=torch.float64),
+        )
+        y_mean = y_pm1.mean()
+        yc = y_pm1 - y_mean
+        n_tr, dim = xc.shape
+        lam = float(ridge_lambda)
+        if n_tr <= dim:
+            gram = xc @ xc.T
+            gram.diagonal().add_(lam)
+            alpha = torch.linalg.solve(gram, yc.unsqueeze(-1)).squeeze(-1)
+            w = xc.T @ alpha
+        else:
+            cov = xc.T @ xc
+            cov.diagonal().add_(lam)
+            w = torch.linalg.solve(cov, (xc.T @ yc).unsqueeze(-1)).squeeze(-1)
+        tr_raw = xc @ w + y_mean
+        te_raw = xt @ w + y_mean
+
+    # Calibrate each fold's scores using strictly training-fold mean and std so out-of-fold scores across
+    # independent fold models share a common scale without leaking test statistics (PR #1435 Codex P2).
+    tr_mu = tr_raw.mean()
+    tr_sd = tr_raw.std(unbiased=False)
+    if float(tr_sd) > 1e-12:
+        te_cal = (te_raw - tr_mu) / tr_sd
+    else:
+        te_cal = te_raw - tr_mu
+    return [float(v) for v in te_cal.tolist()]
 
 
 def cross_validated_probe(
@@ -1130,12 +1145,21 @@ def cross_validated_probe(
     }
 
     if compare_stratified and mode_norm != "stratified":
+        # Match fold count to the grouped/LPO split (capped at min(n_pos, n_neg)) so leave-pair-out and stratified
+        # CV compare identical fold sizes (PR #1435 Claude Minor 7).
+        n_pos = sum(1 for v in y if v)
+        n_neg = len(y) - n_pos
+        strat_splits = (
+            min(len(folds), n_pos, n_neg)
+            if mode_norm == "leave_pair_out"
+            else min(int(n_splits), n_pos, n_neg)
+        )
         strat = cross_validated_probe(
             states,
             y,
             group_ids=group_ids,
             cv_mode="stratified",
-            n_splits=n_splits,
+            n_splits=max(2, strat_splits),
             seed=seed,
             estimator=est,
             ridge_lambda=float(ridge_lambda),
@@ -1152,21 +1176,29 @@ def cross_validated_probe(
             else None
         )
         strat_leaked = bool((strat.get("leakage") or {}).get("leaked_groups_unique", 0) > 0)
-        collapse_detected = bool(oof_delta is not None and abs(oof_delta) >= 0.05)
+        # Prefer within-fold mean_fold_auroc (which never compares uncalibrated scores across independent fold models)
+        # as the primary shift metric, falling back to train-calibrated OOF AUROC only if folds lack both classes.
+        primary_delta = mean_delta if mean_delta is not None else oof_delta
+        primary_metric = "mean_fold_auroc" if mean_delta is not None else "oof_auroc"
+        collapse_detected = bool(primary_delta is not None and abs(primary_delta) >= 0.05)
         result["stratified_comparison"] = {
+            "stratified_n_folds": int(strat["n_folds"]),
             "stratified_oof_auroc": strat["oof_auroc"],
             "stratified_mean_fold_auroc": strat["mean_fold_auroc"],
             "stratified_leakage": strat["leakage"],
+            "primary_metric": primary_metric,
+            "primary_auroc_delta_grouped_minus_stratified": primary_delta,
             "oof_auroc_delta_grouped_minus_stratified": oof_delta,
             "mean_fold_auroc_delta_grouped_minus_stratified": mean_delta,
             "pair_leakage_detected": strat_leaked,
             "auroc_shift_detected": collapse_detected,
             "warning": (
                 f"stratified CV split {(strat.get('leakage') or {}).get('leaked_groups_unique', 0)} group(s) "
-                f"across train/test folds and shifted OOF AUROC by {oof_delta:+.4f} "
-                f"(grouped={oof_auc}, stratified={strat['oof_auroc']}); use grouped / leave_pair_out CV for "
-                "minimal-pair probes (DISA arXiv:2612.32176, issue #1404)"
-                if (strat_leaked and oof_delta is not None and collapse_detected)
+                f"across train/test folds and shifted {primary_metric} by {primary_delta:+.4f} "
+                f"(grouped={mean_fold_auc if primary_metric == 'mean_fold_auroc' else oof_auc}, "
+                f"stratified={strat['mean_fold_auroc'] if primary_metric == 'mean_fold_auroc' else strat['oof_auroc']}); "
+                "use grouped / leave_pair_out CV for minimal-pair probes (DISA arXiv:2612.32176, issue #1404)"
+                if (strat_leaked and primary_delta is not None and collapse_detected)
                 else None
             ),
         }

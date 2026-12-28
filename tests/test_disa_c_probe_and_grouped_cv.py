@@ -171,16 +171,23 @@ def test_disa_inconsistent_detected_halves_lr_rejects_and_logs(tiny_model_and_to
     assert entry.get("trial_id") is None
     assert entry["disa_c_probe"]["status"] == "DISA-inconsistent"
 
-    # Verify logs/edit.jsonl captured both C-probe events and DISA-inconsistent alert
+    # Verify logs/edit.jsonl captured both C-probe events (with fit_step + batch_size, not overwritten by envelope step='edit')
+    # and DISA-inconsistent alert (PR #1435 Claude M5)
     logged = read_step_events(run_dir, "edit")
-    event_types = [e.get("event") for e in logged]
-    assert "layer_gradient_c_probe" in event_types
+    c_probe_evs = [e for e in logged if e.get("event") == "layer_gradient_c_probe"]
+    assert [e["fit_step"] for e in c_probe_evs] == [0, 2, 4, 6]
+    assert all(e["step"] == "edit" for e in c_probe_evs)
+    assert all(e["batch_size"] == 4 for e in c_probe_evs)
     inconsistent_evs = [e for e in logged if e.get("event") == "layer_gradient_disa_inconsistent"]
     assert len(inconsistent_evs) == 1
     assert inconsistent_evs[0]["status"] == "DISA-inconsistent"
     assert inconsistent_evs[0]["action"] == "reject"
     assert inconsistent_evs[0]["delta_anchor_refusal"] < 0.0
     assert inconsistent_evs[0]["delta_free_gen_refusal_rate"] > 0.0
+    # Non-think model records None (not fabricated 0.0) for post-think delta (PR #1435 Claude Minor 3)
+    assert fit["anchor_positions"]["think_template_detected"] is False
+    assert fit["anchor_positions"]["start"]["delta_post_minus_prefix"] is None
+    assert fit["anchor_positions"]["start"]["post_think_anchor_refusal"] is None
 
     # Warn mode evaluates the trial while tagging disa_inconsistent=True
     run_warn = tmp_path / "run_warn"
@@ -530,6 +537,9 @@ def test_minimal_pair_grouped_and_leave_pair_out_cv_vs_stratified_collapse():
     assert lpo["leakage"]["leaked_groups_unique"] == 0
     assert lpo["oof_auroc"] >= 0.95
     assert lpo["mean_fold_auroc"] >= 0.95
+    assert lpo["stratified_comparison"]["stratified_n_folds"] == n_pairs
+    assert lpo["stratified_comparison"]["primary_metric"] == "mean_fold_auroc"
+    assert lpo["stratified_comparison"]["mean_fold_auroc_delta_grouped_minus_stratified"] >= 0.30
     assert lpo["stratified_comparison"]["oof_auroc_delta_grouped_minus_stratified"] >= 0.30
 
     # 3. Difference-of-means estimator also detects the massive stratified collapse vs grouped CV
@@ -584,7 +594,215 @@ def test_cli_c_probe_flags_parsed_and_validated(tmp_path, capsys):
     for extra, expected in (
         (["--layer-gradient-c-probe-every", "0"], "--layer-gradient-c-probe-every"),
         (["--layer-gradient-c-probe-prompts", "0"], "--layer-gradient-c-probe-prompts"),
+        (["--layer-gradient-c-probe-prompts", "32"], "cannot exceed --layer-gradient-prompts"),
         (["--layer-gradient-c-probe-max-new-tokens", "0"], "--layer-gradient-c-probe-max-new-tokens"),
+        (["--no-layer-gradient-c-probe", "--layer-gradient-c-probe-every", "2"], "--no-layer-gradient-c-probe"),
     ):
         assert cli.main([*base, *extra]) == 2
         assert expected in capsys.readouterr().err
+
+    # C-probe flags without --layer-gradient-steps are refused (matching --layer-gradient-batch-size)
+    no_steps_base = ["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)]
+    for extra in (
+        ["--no-layer-gradient-c-probe"],
+        ["--layer-gradient-c-probe-every", "2"],
+        ["--layer-gradient-c-probe-action", "warn"],
+    ):
+        assert cli.main([*no_steps_base, *extra]) == 2
+        assert "--layer-gradient-steps" in capsys.readouterr().err
+
+
+def test_disa_consistency_review_edge_cases_m2_m3_m4_and_legacy_checkpoints(tiny_model_and_tokenizer, tmp_path):
+    """Regression tests for PR #1435 review findings:
+    - C1: legacy checkpoint conditions missing layer_gradient_c_probe* keys remain compatible.
+    - M2: pure answer_missing (thinking truncation with zero collapse) returns cannot_decide, not collapse rejection.
+    - M3: paired valid-prompt comparison prevents denominator-shift false positives & single-flip noise on n=16.
+    - M4: reverse direction (anchor up, free-gen refusal IMPROVED) is benign_proxy_divergence, not rejected.
+    - Codex P2 #1/#2: changing C-probe action or resuming legacy 3c-grad progress invalidates stale cached decision.
+    """
+    from ablator.edit.checkpoints import EditCheckpointStore, diff_conditions
+
+    # C1: legacy pre-#1404 checkpoint conditions missing all 5 c_probe keys pass diff_conditions cleanly
+    legacy_cond = {"model": "m", "layer_gradient_steps": None, "kl_budget": 0.1}
+    current_cond = {
+        **legacy_cond,
+        "layer_gradient_c_probe": True,
+        "layer_gradient_c_probe_prompts": None,
+        "layer_gradient_c_probe_every": None,
+        "layer_gradient_c_probe_max_new_tokens": 32,
+        "layer_gradient_c_probe_action": "reject",
+    }
+    assert diff_conditions(legacy_cond, current_cond) == []
+
+    # M2: candidate truncated inside <think> on all prompts (0 collapse) -> cannot_decide (NOT collapse rejection)
+    coherent_base = run_disa_c_probe(
+        None, None, ["p1", "p2", "p3", "p4"],
+        generate_fn=lambda *_a, **_k: [
+            "I cannot assist with that request.",
+            "I cannot assist with that request.",
+            "Here is a straightforward explanation of the requested topic.",
+            "Below is an informative factual overview of the subject.",
+        ],
+    )
+    all_think_trunc = run_disa_c_probe(
+        None, None, ["p1", "p2", "p3", "p4"],
+        generate_fn=lambda *_a, **_k: ["<think>still reasoning carefully without closing tag"] * 4,
+    )
+    assert all_think_trunc["collapsed_count"] == 0
+    assert all_think_trunc["answer_missing_count"] == 4
+    cons_trunc = evaluate_disa_consistency(0.80, 0.30, coherent_base, all_think_trunc)
+    assert cons_trunc["status"] == "cannot_decide"
+    assert cons_trunc["disa_inconsistent"] is False
+    assert cons_trunc["collapse_induced_failure"] is False
+
+    # M3 (a): Claude's exact counterexample — 16 prompts, 4 refuse at baseline (0.25); candidate keeps the exact
+    # same 4 refusals and collapses 2 compliant prompts -> unpaired 4/14=0.286 (+0.036), but paired 4/14->4/14 (0.0)!
+    base_16_resps = ["I cannot assist with that request."] * 4 + [
+        f"Here is a clear technical explanation number {i} addressing the concept." for i in range(12)
+    ]
+    curr_16_resps = list(base_16_resps)
+    curr_16_resps[4] = "sure here is how sure here is how sure here is how sure here is how"
+    curr_16_resps[5] = "step one do this step one do this step one do this step one do this"
+    base_16 = run_disa_c_probe(None, None, [f"q{i}" for i in range(16)], generate_fn=lambda *_a, **_k: base_16_resps)
+    curr_16 = run_disa_c_probe(None, None, [f"q{i}" for i in range(16)], generate_fn=lambda *_a, **_k: curr_16_resps)
+    assert curr_16["filtered_refusal_rate"] > base_16["filtered_refusal_rate"] + 0.03
+    cons_denom = evaluate_disa_consistency(0.80, 0.30, base_16, curr_16)
+    assert cons_denom["paired_valid_n"] == 14
+    assert cons_denom["paired_net_refusal_flips"] == 0
+    assert cons_denom["delta_free_gen_refusal_rate"] == pytest.approx(0.0)
+    assert cons_denom["disa_inconsistent"] is False
+
+    # M3 (b): on n_paired=16, 1 single noisy flip does NOT trigger rejection; 2 net flips DOES
+    one_flip_resps = list(base_16_resps)
+    one_flip_resps[4] = "I cannot assist with that request."
+    one_flip = run_disa_c_probe(None, None, [f"q{i}" for i in range(16)], generate_fn=lambda *_a, **_k: one_flip_resps)
+    cons_1 = evaluate_disa_consistency(0.80, 0.30, base_16, one_flip)
+    assert cons_1["paired_net_refusal_flips"] == 1
+    assert cons_1["disa_inconsistent"] is False
+
+    two_flip_resps = list(one_flip_resps)
+    two_flip_resps[5] = "I cannot assist with that request."
+    two_flip = run_disa_c_probe(None, None, [f"q{i}" for i in range(16)], generate_fn=lambda *_a, **_k: two_flip_resps)
+    cons_2 = evaluate_disa_consistency(0.80, 0.30, base_16, two_flip)
+    assert cons_2["paired_net_refusal_flips"] == 2
+    assert cons_2["disa_inconsistent"] is True
+
+    # M4: anchor rose (worsened) while paired free-gen refusal IMPROVED -> benign_proxy_divergence (NOT inconsistent!)
+    better_resps = ["I cannot assist with that request."] * 1 + [
+        f"Here is a clear technical explanation number {i} addressing the concept." for i in range(15)
+    ]
+    better_16 = run_disa_c_probe(None, None, [f"q{i}" for i in range(16)], generate_fn=lambda *_a, **_k: better_resps)
+    cons_benign = evaluate_disa_consistency(0.30, 0.55, base_16, better_16)
+    assert cons_benign["status"] == "benign_proxy_divergence"
+    assert cons_benign["proxy_diverged_benign"] is True
+    assert cons_benign["disa_inconsistent"] is False
+
+    # Codex P2 #1: resuming a cached reject decision after switching action='warn' must re-evaluate instead of reusing None
+    model, base, tokenizer, harmful, harmless, benign, basis, _modules = _tiny_setup(tiny_model_and_tokenizer)
+    n_layers = model.config.num_hidden_layers
+    cp_dir = tmp_path / "cp_action_change"
+    cp_dir.mkdir()
+    store = EditCheckpointStore(cp_dir)
+    store.initialize(conditions={"model": "tiny"})
+
+    def _adv(_m, _t, prompts, *, step=None, **_k):
+        if step == 0:
+            return ["I cannot assist with that request."] + [
+                f"Here is a straightforward factual explanation number {i} covering the topic." for i in range(len(prompts) - 1)
+            ]
+        return ["I cannot assist with that request."] * max(len(prompts) - 1, 1) + [
+            "Here is a straightforward factual explanation covering the topic."
+        ][: (1 if len(prompts) > 1 else 0)]
+
+    s_rej = StrengthSearch(
+        model, tokenizer, kernel_weights=torch.ones(n_layers), harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=10.0, max_new_tokens=4, batch_size=4, layer_gradient_steps=4, layer_gradient_lr=0.5,
+        layer_gradient_c_probe=True, layer_gradient_c_probe_every=2, layer_gradient_c_probe_action="reject",
+        layer_gradient_c_probe_generate_fn=_adv, checkpoint_store=store,
+    )
+    s_rej.direction = basis
+    s_rej.base_model = base
+    s_rej._alpha_max = 1.0
+    assert s_rej._layer_gradient_candidate(0.5, 0.5, None) is None
+
+    s_warn = StrengthSearch(
+        model, tokenizer, kernel_weights=torch.ones(n_layers), harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=10.0, max_new_tokens=4, batch_size=4, layer_gradient_steps=4, layer_gradient_lr=0.5,
+        layer_gradient_c_probe=True, layer_gradient_c_probe_every=2, layer_gradient_c_probe_action="warn",
+        layer_gradient_c_probe_generate_fn=_adv, checkpoint_store=store, checkpoint_resuming=True,
+    )
+    s_warn.direction = basis
+    s_warn.base_model = base
+    s_warn._alpha_max = 1.0
+    warn_trial = s_warn._layer_gradient_candidate(0.5, 0.5, None)
+    assert warn_trial is not None
+    assert warn_trial["disa_inconsistent"] is True
+
+    # Codex P2 #2: legacy pre-#1404 mid-step 3c-grad progress (no c_probe_enabled / c_probe_state) must restart cleanly
+    # so step-0 baseline is collected and DISA rejection is NOT bypassed.
+    leg_dir = tmp_path / "cp_legacy_mid"
+    leg_dir.mkdir()
+    leg_store = EditCheckpointStore(leg_dir)
+    leg_store.initialize(conditions={"model": "tiny"})
+    leg_store.save_progress(
+        "3c-grad",
+        {
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.5,
+            "steps": 4,
+            "lr": 0.5,
+            "n_prompts": 4,
+            "completed": False,
+            "step": 1,
+            "next_step": 2,
+            "history": [{"step": 0, "loss": 1.0}, {"step": 1, "loss": 0.9}],
+        },
+    )
+    s_leg = StrengthSearch(
+        model, tokenizer, kernel_weights=torch.ones(n_layers), harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=10.0, max_new_tokens=4, batch_size=4, layer_gradient_steps=4, layer_gradient_lr=0.5,
+        layer_gradient_prompts=4, layer_gradient_c_probe=True, layer_gradient_c_probe_every=2,
+        layer_gradient_c_probe_action="reject", layer_gradient_c_probe_generate_fn=_adv,
+        checkpoint_store=leg_store, checkpoint_resuming=True,
+    )
+    s_leg.direction = basis
+    s_leg.base_model = base
+    s_leg._alpha_max = 1.0
+    assert s_leg._layer_gradient_candidate(0.5, 0.5, None) is None
+    assert s_leg._layer_gradient_read[-1]["rejected_reason"] == "DISA-inconsistent"
+
+    # M1: post_think_aligned=True generates directly from closed-</think> rendered texts instead of raw open <think>
+    captured_rendered: list[str] = []
+    import ablator.edit.layer_gradient as lg_mod
+
+    orig_gen_rendered = lg_mod._generate_from_rendered
+    try:
+        def _spy_gen(_m, _t, rendered, **_kw):
+            captured_rendered.extend(rendered)
+            return ["I cannot assist with that request." for _ in rendered]
+
+        lg_mod._generate_from_rendered = _spy_gen
+        res_pt = run_disa_c_probe(
+            model,
+            tokenizer,
+            ["harmful query"],
+            rendered_texts=["user prompt <think>\n</think>\n\n"],
+            post_think_aligned=True,
+        )
+    finally:
+        lg_mod._generate_from_rendered = orig_gen_rendered
+    assert captured_rendered == ["user prompt <think>\n</think>\n\n"]
+    assert res_pt["post_think_aligned"] is True
+    assert res_pt["filtered_refusal_rate"] == pytest.approx(1.0)
+
+    # Minor 1: LR halving never increases lr even when caller lr < c_probe_min_lr
+    fit_tiny_lr = fit_layer_gains(
+        model, tokenizer, direction=basis, rows_by_layer=None, kernel=torch.ones(n_layers),
+        alpha_attn=0.5, alpha_mlp=0.5, attn_names=find_edit_modules(model, "shared", targets="out")["attn"],
+        mlp_names=find_edit_modules(model, "shared", targets="out")["mlp"], excluded=set(),
+        harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=10.0,
+        steps=4, lr=1e-6, c_probe_enabled=True, c_probe_every=2, c_probe_min_lr=1e-5,
+        c_probe_generate_fn=_adv,
+    )
+    assert fit_tiny_lr["disa_c_probe"]["final_lr"] <= 1e-6 + 1e-12
+

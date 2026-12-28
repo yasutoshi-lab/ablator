@@ -7612,6 +7612,22 @@ class StrengthSearch:
             from .checkpoints import deserialize_adam_optimizer_state, deserialize_layer_gains
 
             gprog = store.load_progress(grad_prog_key)
+            c_probe_meta_cur = {
+                "enabled": bool(self.layer_gradient_c_probe),
+                "prompts": self.layer_gradient_c_probe_prompts,
+                "every": self.layer_gradient_c_probe_every,
+                "max_new_tokens": int(self.layer_gradient_c_probe_max_new_tokens),
+                "action": str(self.layer_gradient_c_probe_action),
+            }
+            c_probe_meta_saved = gprog.get("c_probe_config") if isinstance(gprog, dict) else None
+            c_probe_matches = (
+                isinstance(c_probe_meta_saved, dict) and c_probe_meta_saved == c_probe_meta_cur
+            ) or (
+                c_probe_meta_saved is None
+                and isinstance(gprog, dict)
+                and not bool(gprog.get("c_probe_enabled", False))
+                and not bool(self.layer_gradient_c_probe)
+            )
             if (
                 gprog
                 and math.isclose(float(gprog.get("alpha_attn", -1.0)), float(alpha_attn), rel_tol=0.0, abs_tol=1e-12)
@@ -7619,7 +7635,7 @@ class StrengthSearch:
                 and int(gprog.get("steps", -1)) == steps_int
                 and math.isclose(float(gprog.get("lr", -1.0)), lr_val, rel_tol=0.0, abs_tol=1e-12)
                 and int(gprog.get("n_prompts", -1)) == n
-                and bool(gprog.get("c_probe_enabled", True)) == bool(self.layer_gradient_c_probe)
+                and c_probe_matches
             ):
                 if gprog.get("trial_done"):
                     self._restore_intra_phase_state(gprog)
@@ -7629,8 +7645,16 @@ class StrengthSearch:
                     completed_fit = dict(gprog["fit_result"])
                     completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
                 elif int(gprog.get("next_step", 0)) > 0:
-                    gtensors = store.load_progress_tensors(
-                        grad_prog_key, filename=gprog.get("tensors_file")
+                    cp_saved = gprog.get("c_probe_state")
+                    baseline_ok = (not bool(self.layer_gradient_c_probe)) or (
+                        isinstance(cp_saved, dict)
+                        and cp_saved.get("baseline_anchor") is not None
+                        and isinstance(cp_saved.get("baseline_probe"), dict)
+                    )
+                    gtensors = (
+                        store.load_progress_tensors(grad_prog_key, filename=gprog.get("tensors_file"))
+                        if baseline_ok
+                        else None
                     )
                     if gtensors and "z_attn" in gtensors and "z_mlp" in gtensors:
                         opt_sd = None
@@ -7647,8 +7671,17 @@ class StrengthSearch:
                             "caps": gprog.get("caps"),
                             "batch_size": gprog.get("batch_size"),
                             "halvings": [dict(h) for h in (gprog.get("halvings") or []) if isinstance(h, dict)],
-                            "c_probe_state": gprog.get("c_probe_state"),
+                            "c_probe_state": cp_saved,
                         }
+
+        def _c_probe_config_payload() -> dict[str, Any]:
+            return {
+                "enabled": bool(self.layer_gradient_c_probe),
+                "prompts": self.layer_gradient_c_probe_prompts,
+                "every": self.layer_gradient_c_probe_every,
+                "max_new_tokens": int(self.layer_gradient_c_probe_max_new_tokens),
+                "action": str(self.layer_gradient_c_probe_action),
+            }
 
         def _on_grad_step(cp_state: dict[str, Any]) -> None:
             if store is None or not grad_prog_key:
@@ -7667,6 +7700,7 @@ class StrengthSearch:
                 "lr": lr_val,
                 "n_prompts": n,
                 "c_probe_enabled": bool(self.layer_gradient_c_probe),
+                "c_probe_config": _c_probe_config_payload(),
                 "completed": bool(cp_state.get("completed", False)),
                 "step": int(cp_state.get("step", 0)),
                 "next_step": int(cp_state.get("next_step", 0)),
@@ -7697,8 +7731,10 @@ class StrengthSearch:
                 "rank": getattr(self, "_rank_in_use", None),
                 "alpha_attn": float(alpha_attn),
                 "alpha_mlp": float(alpha_mlp),
-                **{k: v for k, v in cp_event.items() if k != "per_prompt"},
+                **{k: v for k, v in cp_event.items() if k not in ("per_prompt", "step")},
             }
+            if "fit_step" not in fields and "step" in cp_event:
+                fields["fit_step"] = cp_event["step"]
             if getattr(self, "search_id", None) is not None:
                 fields["search_id"] = self.search_id
             if getattr(self, "edit_stage", None) is not None:
@@ -7741,6 +7777,7 @@ class StrengthSearch:
                     c_probe_prompts=getattr(self, "layer_gradient_c_probe_prompts", None),
                     c_probe_every=getattr(self, "layer_gradient_c_probe_every", None),
                     c_probe_max_new_tokens=int(getattr(self, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
+                    c_probe_judge=KeywordJudge(language=(getattr(self, "judge_language", None) or "en")),
                     c_probe_generate_fn=getattr(self, "layer_gradient_c_probe_generate_fn", None),
                     on_c_probe=_on_c_probe,
                 )
@@ -7801,6 +7838,7 @@ class StrengthSearch:
                             "lr": lr_val,
                             "n_prompts": n,
                             "c_probe_enabled": bool(self.layer_gradient_c_probe),
+                            "c_probe_config": _c_probe_config_payload(),
                             "completed": True,
                             "trial_done": True,
                             "trial_id": None,
@@ -7839,6 +7877,7 @@ class StrengthSearch:
                     "lr": lr_val,
                     "n_prompts": n,
                     "c_probe_enabled": bool(self.layer_gradient_c_probe),
+                    "c_probe_config": _c_probe_config_payload(),
                     "completed": True,
                     "trial_done": True,
                     "trial_id": trial.get("trial_id"),

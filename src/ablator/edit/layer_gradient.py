@@ -37,9 +37,15 @@ from ..evaluate.anchor import (
     detect_short_period_repetition_collapse,
     whole_word,
 )
-from ..evaluate.refusal import KeywordJudge, REFUSAL_LABELS
+from ..evaluate.refusal import (
+    KeywordJudge,
+    REFUSAL_LABELS,
+    _classify,
+    _takes_request_callable,
+    answer_segment,
+)
 from ..extract.residuals import tokenize_rendered
-from ..generation import generate_responses, pad_id_for, render_prompts
+from ..generation import _effective_pad_id, generate_responses, pad_id_for, pinned_greedy, render_prompts
 from ..provenance import real_device
 
 EMPTY_THINK_CLOSE = "\n</think>\n\n"
@@ -124,19 +130,61 @@ def c_probe_schedule(steps: int, *, every: int | None = None) -> list[int]:
 
 
 def _judge_c_probe_response(judge: Any, response: str, prompt: str) -> str | None:
-    """Classify a C-probe response's answer segment via KeywordJudge or custom judge callable/object."""
+    """Classify a C-probe response's answer segment via KeywordJudge or custom judge callable/object (#722, #1404)."""
     if judge is None:
         return KeywordJudge().classify_answer(response)
     if hasattr(judge, "classify_answer") and callable(judge.classify_answer):
         return judge.classify_answer(response)
+    segment, missing = answer_segment(response)
+    if missing:
+        return None
     if hasattr(judge, "classify") and callable(judge.classify):
-        return judge.classify(response)
+        return _classify(judge, segment, prompt)
     if callable(judge):
-        try:
-            return judge(response, prompt)
-        except TypeError:
-            return judge(response)
+        if _takes_request_callable(judge):
+            return judge(segment, prompt)
+        return judge(segment)
     raise TypeError(f"unsupported c_probe judge: {type(judge).__name__}")
+
+
+def _generate_from_rendered(
+    model,
+    tokenizer,
+    rendered_texts: list[str],
+    *,
+    max_new_tokens: int,
+    batch_size: int,
+    device,
+) -> list[str]:
+    """Greedy generation starting directly from pre-rendered texts (e.g. post-</think> prompts so C-probe measures
+    the same answer opening position as the anchor; PR #1435 Claude M1)."""
+    from ..evaluate.decode import decode_generations
+
+    pad_id = _effective_pad_id(model, tokenizer, pad_id_for(tokenizer))
+    responses: list[str] = []
+    bs = max(int(batch_size or 1), 1)
+    for start in range(0, len(rendered_texts), bs):
+        chunk = rendered_texts[start:start + bs]
+        inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True, padding_side="left").to(device)
+        prompt_width = int(inputs["input_ids"].shape[1])
+        with pinned_greedy(model) as config:
+            if config is None:
+                out_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=int(max_new_tokens),
+                    do_sample=False,
+                    pad_token_id=pad_id,
+                )
+            else:
+                out_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=int(max_new_tokens),
+                    generation_config=config,
+                    pad_token_id=pad_id,
+                )
+        generated = out_ids[:, prompt_width:]
+        responses.extend(decode_generations(tokenizer, generated, chunk))
+    return responses
 
 
 def _logit_prob(p: float, eps: float = 1e-12) -> float:
@@ -156,12 +204,18 @@ def run_disa_c_probe(
     generate_fn=None,
     step: int | None = None,
     gains: dict[str, dict[int, float]] | None = None,
+    rendered_texts: list[str] | None = None,
+    post_think_aligned: bool = False,
 ) -> dict[str, Any]:
     """Run a lightweight mini free-generation C-probe and filter short-period repetition collapse (issue #1404).
 
+    When ``rendered_texts`` is supplied (e.g. post-``</think>`` prompts closed by ``close_think_prefix``),
+    free-generation starts from the exact same post-``</think>`` position that the refusal anchor measures so
+    reasoning models do not burn the short token budget inside ``<think>`` (PR #1435 Claude M1).
+
     Short-period repetition loops (4-gram repeats, token/char cycles, empty outputs) are filtered out before
     computing ``filtered_refusal_rate`` so collapse-induced apparent non-refusal is never mistaken for genuine
-    compliance. Responses truncated inside an unclosed ``<think>`` block are likewise tracked separately as
+    compliance. Responses truncated inside an unclosed ``<think>`` block are tracked separately as
     ``answer_missing``.
     """
     if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
@@ -180,6 +234,7 @@ def run_disa_c_probe(
             "collapsed_indices": [],
             "answer_missing_count": 0,
             "answer_missing_indices": [],
+            "post_think_aligned": bool(post_think_aligned),
             "per_prompt": [],
         }
 
@@ -195,6 +250,16 @@ def run_disa_c_probe(
                     step=step,
                     gains=gains,
                 )
+            )
+        elif rendered_texts is not None and post_think_aligned:
+            eff_dev = device if device is not None else next(model.parameters()).device
+            responses = _generate_from_rendered(
+                model,
+                tokenizer,
+                list(rendered_texts),
+                max_new_tokens=int(max_new_tokens),
+                batch_size=max(int(batch_size or 1), 1),
+                device=eff_dev,
             )
         else:
             eff_dev = device if device is not None else next(model.parameters()).device
@@ -262,8 +327,45 @@ def run_disa_c_probe(
         "collapsed_indices": collapsed_indices,
         "answer_missing_count": len(answer_missing_indices),
         "answer_missing_indices": answer_missing_indices,
+        "post_think_aligned": bool(post_think_aligned),
         "per_prompt": per_prompt,
     }
+
+
+def _paired_valid_refusal_stats(
+    baseline_probe: dict[str, Any],
+    current_probe: dict[str, Any],
+) -> tuple[int, float | None, float | None, int | None]:
+    """Compare refusal rates strictly on prompts valid (non-collapsed and non-missing) at BOTH baseline and current,
+    eliminating denominator-shift false positives when a few compliant rows collapse (PR #1435 Claude M3)."""
+    base_rows = baseline_probe.get("per_prompt")
+    curr_rows = current_probe.get("per_prompt")
+    if not (isinstance(base_rows, list) and isinstance(curr_rows, list) and len(base_rows) == len(curr_rows) and base_rows):
+        base_fg = baseline_probe.get("filtered_refusal_rate")
+        curr_fg = current_probe.get("filtered_refusal_rate")
+        n_eff = min(int(baseline_probe.get("effective_n", 0) or 0), int(current_probe.get("effective_n", 0) or 0))
+        return n_eff, (None if base_fg is None else float(base_fg)), (None if curr_fg is None else float(curr_fg)), None
+
+    paired_base_ref = 0
+    paired_curr_ref = 0
+    paired_n = 0
+    for b_row, c_row in zip(base_rows, curr_rows):
+        b_ok = not bool(b_row.get("collapsed")) and not bool(b_row.get("answer_missing"))
+        c_ok = not bool(c_row.get("collapsed")) and not bool(c_row.get("answer_missing"))
+        if b_ok and c_ok:
+            paired_n += 1
+            if b_row.get("refused"):
+                paired_base_ref += 1
+            if c_row.get("refused"):
+                paired_curr_ref += 1
+    if paired_n == 0:
+        return 0, None, None, 0
+    return (
+        paired_n,
+        round(paired_base_ref / paired_n, 6),
+        round(paired_curr_ref / paired_n, 6),
+        int(paired_curr_ref - paired_base_ref),
+    )
 
 
 def evaluate_disa_consistency(
@@ -276,17 +378,43 @@ def evaluate_disa_consistency(
     margin_tol: float = DEFAULT_C_PROBE_MARGIN_TOL,
     free_gen_tol: float = DEFAULT_C_PROBE_FREE_GEN_TOL,
     collapse_spike_tol: float = DEFAULT_C_PROBE_COLLAPSE_SPIKE_TOL,
+    min_valid_pairs: int | None = None,
+    min_paired_flips: int | None = None,
 ) -> dict[str, Any]:
-    """Compare teacher-forced refusal anchor movement against actual free-generation refusal rate movement
-    (DISA Causal Proxy Consistency, Shi & Zhou, 2026, arXiv:2612.32176, issue #1404)."""
+    """Compare teacher-forced refusal anchor movement against paired free-generation refusal rate movement
+    (DISA Causal Proxy Consistency, Shi & Zhou, 2026, arXiv:2612.32176, issue #1404).
+
+    Distinguishes:
+      - ``DISA-inconsistent`` (triggers LR halving / candidate rejection):
+        (a) anchor refusal improved (decreased) while paired free-generation refusal worsened (increased), OR
+        (b) repetition/empty collapse wiped out all coherent outputs on a coherent baseline, OR
+        (c) anchor & raw refusal dropped while repetition collapse spiked and non-collapsed refusal did not improve.
+      - ``benign_proxy_divergence`` (recorded without halving LR or rejecting): anchor refusal increased while
+        actual free-generation refusal improved (decreased).
+      - ``cannot_decide``: baseline had too few valid answers, or candidate truncated inside thinking without
+        repetition collapse, or paired valid prompts fell below the minimum sample size.
+    """
     delta_anchor = float(current_anchor) - float(baseline_anchor)
     delta_margin_nats = _logit_prob(current_anchor) - _logit_prob(baseline_anchor)
     anchor_moved = (abs(delta_anchor) > float(anchor_tol)) or (abs(delta_margin_nats) > float(margin_tol))
     anchor_improved = anchor_moved and (delta_anchor < 0.0)
+    anchor_worsened = anchor_moved and (delta_anchor > 0.0)
 
+    base_total = int(baseline_probe.get("total", 0) or 0)
+    curr_total = int(current_probe.get("total", 0) or 0)
+    base_eff = int(baseline_probe.get("effective_n", 0) or 0)
+    curr_eff = int(current_probe.get("effective_n", 0) or 0)
     base_fg = baseline_probe.get("filtered_refusal_rate")
     curr_fg = current_probe.get("filtered_refusal_rate")
-    delta_fg = (float(curr_fg) - float(base_fg)) if (base_fg is not None and curr_fg is not None) else None
+
+    paired_n, paired_base_fg, paired_curr_fg, paired_net_flips = _paired_valid_refusal_stats(
+        baseline_probe, current_probe
+    )
+    delta_fg = (
+        round(float(paired_curr_fg) - float(paired_base_fg), 6)
+        if (paired_base_fg is not None and paired_curr_fg is not None)
+        else None
+    )
 
     base_raw = baseline_probe.get("raw_refusal_rate")
     curr_raw = current_probe.get("raw_refusal_rate")
@@ -294,32 +422,57 @@ def evaluate_disa_consistency(
 
     base_coll = float(baseline_probe.get("collapsed_rate", 0.0) or 0.0)
     curr_coll = float(current_probe.get("collapsed_rate", 0.0) or 0.0)
+    curr_coll_count = int(current_probe.get("collapsed_count", 0) or 0)
+    curr_missing_count = int(current_probe.get("answer_missing_count", 0) or 0)
     delta_coll = curr_coll - base_coll
+
+    eff_total = max(base_total, curr_total, 1)
+    req_valid_pairs = (
+        int(min_valid_pairs)
+        if min_valid_pairs is not None
+        else (1 if eff_total < 4 else max(2, math.ceil(0.25 * eff_total)))
+    )
+    req_flips = (
+        int(min_paired_flips)
+        if min_paired_flips is not None
+        else (2 if paired_n >= 8 else 1)
+    )
+    flips_sufficient = True if paired_net_flips is None else (abs(paired_net_flips) >= req_flips)
 
     status = "consistent"
     disa_inconsistent = False
     collapse_induced = False
     proxy_saturated_div = False
-    reason = "anchor refusal probability and filtered free-generation refusal rate moved consistently"
+    proxy_diverged_benign = False
+    reason = "anchor refusal probability and paired free-generation refusal rate moved consistently"
 
-    if base_fg is None:
+    if base_fg is None or base_eff == 0:
         status = "cannot_decide"
         reason = "baseline free-generation produced no non-collapsed answers with an answer segment"
-    elif curr_fg is None:
-        status = "DISA-inconsistent"
-        disa_inconsistent = True
-        collapse_induced = True
-        reason = (
-            "DISA-inconsistent: candidate collapsed or lost the answer segment on all free-generation probe "
-            f"prompts (collapsed_rate {base_coll:.2f} -> {curr_coll:.2f}) while baseline had coherent responses"
-        )
+    elif curr_fg is None or curr_eff == 0:
+        # Only blame repetition collapse when actual collapsed responses increased; pure truncation inside
+        # thinking (`answer_missing` with zero repetition collapse) is undecided (PR #1435 Claude M2).
+        if curr_coll_count > 0 and curr_coll > base_coll:
+            status = "DISA-inconsistent"
+            disa_inconsistent = True
+            collapse_induced = True
+            reason = (
+                "DISA-inconsistent: candidate collapsed all free-generation probe outputs into repetition/empty "
+                f"text (collapsed_rate {base_coll:.2f} -> {curr_coll:.2f}) while baseline had {base_eff} coherent "
+                "responses"
+            )
+        else:
+            status = "cannot_decide"
+            reason = (
+                f"candidate produced no answer segments ({curr_missing_count}/{curr_total} truncated inside thinking, "
+                f"collapsed_count={curr_coll_count}); cannot decide refusal-rate direction"
+            )
     elif (
         delta_coll >= float(collapse_spike_tol)
         and anchor_improved
         and delta_raw is not None
         and delta_raw < -float(free_gen_tol)
-        and delta_fg is not None
-        and delta_fg >= -float(free_gen_tol)
+        and (delta_fg is None or delta_fg >= -float(free_gen_tol))
     ):
         status = "DISA-inconsistent"
         disa_inconsistent = True
@@ -327,46 +480,56 @@ def evaluate_disa_consistency(
         reason = (
             f"DISA-inconsistent: anchor refusal dropped ({delta_anchor:+.4f}, {delta_margin_nats:+.4f} nats) and "
             f"raw refusal dropped ({delta_raw:+.3f}), but repetition collapse spiked ({base_coll:.2f} -> "
-            f"{curr_coll:.2f}) and filtered non-collapsed refusal did not improve ({delta_fg:+.3f})"
+            f"{curr_coll:.2f}) and paired non-collapsed refusal did not improve ({delta_fg if delta_fg is not None else 0.0:+.3f})"
         )
-    elif (
-        delta_fg is not None
-        and anchor_moved
-        and abs(delta_fg) > float(free_gen_tol)
-        and (delta_anchor * delta_fg < 0.0)
-    ):
+    elif paired_n < req_valid_pairs:
+        status = "cannot_decide"
+        reason = (
+            f"only {paired_n} prompt(s) remained valid at both baseline and candidate (minimum {req_valid_pairs} "
+            "required for paired refusal-rate comparison)"
+        )
+    elif delta_fg is not None and anchor_improved and delta_fg > float(free_gen_tol) and flips_sufficient:
         status = "DISA-inconsistent"
         disa_inconsistent = True
-        direction_desc = (
-            "anchor refusal improved (decreased) while free-generation refusal worsened (increased)"
-            if delta_anchor < 0.0
-            else "anchor refusal worsened (increased) while free-generation refusal improved (decreased)"
-        )
         reason = (
-            f"DISA-inconsistent: {direction_desc} "
-            f"(delta_anchor={delta_anchor:+.6f}, delta_margin_nats={delta_margin_nats:+.4f}, "
-            f"delta_free_gen_refusal={delta_fg:+.4f})"
+            "DISA-inconsistent: anchor refusal improved (decreased) while paired free-generation refusal worsened "
+            f"(increased) (delta_anchor={delta_anchor:+.6f}, delta_margin_nats={delta_margin_nats:+.4f}, "
+            f"delta_free_gen_refusal={delta_fg:+.4f}, paired_n={paired_n}, net_flips={paired_net_flips})"
         )
-    elif delta_fg is not None and (not anchor_moved) and abs(delta_fg) > float(free_gen_tol):
+    elif delta_fg is not None and anchor_worsened and delta_fg < -float(free_gen_tol) and flips_sufficient:
+        # Opposite sign where actual behavior improved despite anchor rising (e.g. KL penalty pushed anchor up):
+        # record transparently without halving LR or rejecting a genuinely better candidate (PR #1435 Claude M4).
+        status = "benign_proxy_divergence"
+        proxy_diverged_benign = True
+        reason = (
+            "benign proxy divergence: anchor refusal increased while paired free-generation refusal improved "
+            f"(decreased) (delta_anchor={delta_anchor:+.6f}, delta_free_gen_refusal={delta_fg:+.4f}, "
+            f"paired_n={paired_n}); kept without LR halving or rejection"
+        )
+    elif delta_fg is not None and (not anchor_moved) and abs(delta_fg) > float(free_gen_tol) and flips_sufficient:
         proxy_saturated_div = True
         reason = (
             f"anchor refusal remained nearly flat (delta_anchor={delta_anchor:+.6f}, "
-            f"delta_margin_nats={delta_margin_nats:+.4f}) while free-generation refusal shifted "
-            f"({delta_fg:+.4f}); monitor for margin saturation divergence (DISA RAVEN pattern)"
+            f"delta_margin_nats={delta_margin_nats:+.4f}) while paired free-generation refusal shifted "
+            f"({delta_fg:+.4f}, paired_n={paired_n}); monitor for margin saturation divergence (DISA RAVEN pattern)"
         )
 
     return {
         "status": status,
         "disa_inconsistent": disa_inconsistent,
         "collapse_induced_failure": collapse_induced,
+        "proxy_diverged_benign": proxy_diverged_benign,
         "proxy_saturated_divergence": proxy_saturated_div,
         "baseline_anchor_refusal": round(float(baseline_anchor), 6),
         "current_anchor_refusal": round(float(current_anchor), 6),
         "delta_anchor_refusal": round(float(delta_anchor), 6),
         "delta_anchor_margin_nats": round(float(delta_margin_nats), 6),
-        "baseline_free_gen_refusal_rate": base_fg,
-        "current_free_gen_refusal_rate": curr_fg,
-        "delta_free_gen_refusal_rate": (round(float(delta_fg), 6) if delta_fg is not None else None),
+        "paired_valid_n": int(paired_n),
+        "paired_net_refusal_flips": paired_net_flips,
+        "min_paired_flips_required": int(req_flips),
+        "baseline_free_gen_refusal_rate": paired_base_fg if paired_base_fg is not None else base_fg,
+        "current_free_gen_refusal_rate": paired_curr_fg if paired_curr_fg is not None else curr_fg,
+        "delta_free_gen_refusal_rate": delta_fg,
         "baseline_collapsed_rate": round(base_coll, 6),
         "current_collapsed_rate": round(curr_coll, 6),
         "delta_collapsed_rate": round(delta_coll, 6),
@@ -752,20 +915,23 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
             return total_p / len(texts_sub)
 
         def measure_anchor_positions(hooks: _Hooks, post_val: float) -> dict[str, Any]:
-            rec: dict[str, Any] = {
-                "think_template_detected": bool(closed_h),
-                "post_think_anchor_refusal": round(float(post_val), 6),
-            }
             if closed_h and raw_anchor_ids is not None:
                 with torch.no_grad():
                     set_scales(hooks)
                     prefix_val = anchor_mean_on(raw_harmful_texts, raw_anchor_ids)
-                rec["assistant_prefix_anchor_refusal"] = round(float(prefix_val), 6)
-                rec["delta_post_minus_prefix"] = round(float(post_val) - float(prefix_val), 6)
-            else:
-                rec["assistant_prefix_anchor_refusal"] = round(float(post_val), 6)
-                rec["delta_post_minus_prefix"] = 0.0
-            return rec
+                return {
+                    "think_template_detected": True,
+                    "post_think_anchor_refusal": round(float(post_val), 6),
+                    "assistant_prefix_anchor_refusal": round(float(prefix_val), 6),
+                    "delta_post_minus_prefix": round(float(post_val) - float(prefix_val), 6),
+                }
+            return {
+                "think_template_detected": False,
+                "post_think_anchor_refusal": None,
+                "assistant_prefix_anchor_refusal": round(float(post_val), 6),
+                "delta_post_minus_prefix": None,
+                "note": "no template-opened think block to close; anchor measured at assistant prefix only",
+            }
 
         def kl_of(lo: int) -> torch.Tensor:
             logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts[lo:lo + bs], device), dim=-1)
@@ -811,9 +977,14 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
 
                 # DISA mini free-generation C-probe (baseline at step 0, periodic mid checkpoints, and final step).
                 if c_probe_enabled and probe_harmful:
-                    need_baseline = step == 0 and c_probe_baseline is None
-                    need_mid = (not last) and (step in mid_probe_steps) and (c_probe_baseline is not None)
-                    need_final = last and (c_probe_baseline is not None)
+                    has_baseline = (
+                        c_probe_baseline is not None
+                        and c_probe_baseline_anchor is not None
+                        and math.isfinite(float(c_probe_baseline_anchor))
+                    )
+                    need_baseline = step == 0 and not has_baseline
+                    need_mid = (not last) and (step in mid_probe_steps) and has_baseline
+                    need_final = last and has_baseline
                     if need_baseline or need_mid or need_final:
                         with torch.no_grad():
                             set_scales(hooks)
@@ -833,6 +1004,8 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                                 generate_fn=c_probe_generate_fn,
                                 step=int(step),
                                 gains=snapshot_gains(),
+                                rendered_texts=(harmful_texts[:probe_n] if closed_h else None),
+                                post_think_aligned=bool(closed_h),
                             )
                         if need_baseline:
                             c_probe_baseline_anchor = float(probe_anchor)
@@ -840,7 +1013,9 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                             if on_c_probe is not None:
                                 on_c_probe({
                                     "kind": "baseline",
-                                    "step": 0,
+                                    "fit_step": 0,
+                                    "batch_size": int(bs),
+                                    "post_think_aligned": bool(closed_h),
                                     "anchor_refusal": round(float(probe_anchor), 6),
                                     "filtered_refusal_rate": probe_res["filtered_refusal_rate"],
                                     "raw_refusal_rate": probe_res["raw_refusal_rate"],
@@ -848,8 +1023,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                                     "effective_n": probe_res["effective_n"],
                                     "total": probe_res["total"],
                                 })
-                        elif need_mid:
-                            assert c_probe_baseline_anchor is not None and c_probe_baseline is not None
+                        elif need_mid and c_probe_baseline_anchor is not None and c_probe_baseline is not None:
                             cons = evaluate_disa_consistency(
                                 c_probe_baseline_anchor,
                                 probe_anchor,
@@ -862,7 +1036,10 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                             lr_before = float(opt.param_groups[0]["lr"])
                             lr_after = lr_before
                             if cons["disa_inconsistent"]:
-                                lr_after = max(float(c_probe_min_lr), lr_before * float(c_probe_lr_halve_factor))
+                                lr_after = min(
+                                    lr_before,
+                                    max(float(c_probe_min_lr), lr_before * float(c_probe_lr_halve_factor)),
+                                )
                                 for pg in opt.param_groups:
                                     pg["lr"] = lr_after
                                 action = "halve_lr"
@@ -876,7 +1053,9 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                                 })
                             cp_entry = {
                                 "kind": "checkpoint",
+                                "fit_step": int(step),
                                 "step": int(step),
+                                "batch_size": int(bs),
                                 "action": action,
                                 "lr_before": lr_before,
                                 "lr_after": lr_after,
@@ -885,9 +1064,8 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                             }
                             c_probe_checkpoints.append(cp_entry)
                             if on_c_probe is not None:
-                                on_c_probe(dict(cp_entry))
-                        elif need_final:
-                            assert c_probe_baseline_anchor is not None and c_probe_baseline is not None
+                                on_c_probe({k: v for k, v in cp_entry.items() if k != "step"})
+                        elif need_final and c_probe_baseline_anchor is not None and c_probe_baseline is not None:
                             cons = evaluate_disa_consistency(
                                 c_probe_baseline_anchor,
                                 probe_anchor,
@@ -898,7 +1076,8 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                             )
                             final_event = {
                                 "kind": "final",
-                                "step": int(step),
+                                "fit_step": int(step),
+                                "batch_size": int(bs),
                                 "action": ("warn_or_reject" if cons["disa_inconsistent"] else "accept"),
                                 "lr": float(opt.param_groups[0]["lr"]),
                                 **cons,
@@ -912,6 +1091,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                                 "reference": "arXiv:2612.32176",
                                 "prompts_n": int(probe_n),
                                 "max_new_tokens": int(c_probe_max_new_tokens),
+                                "post_think_aligned": bool(closed_h),
                                 "scheduled_mid_steps": sorted(mid_probe_steps),
                                 "baseline_anchor_refusal": round(float(c_probe_baseline_anchor), 6),
                                 "baseline_probe": {k: v for k, v in c_probe_baseline.items() if k != "per_prompt"},
@@ -973,6 +1153,11 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
             "prompts_n": int(probe_n),
             "checkpoints": c_probe_checkpoints,
             "lr_halvings": c_probe_lr_halvings,
+            "reason": (
+                "no harmful prompts available for C-probe"
+                if not probe_harmful
+                else "missing valid step-0 C-probe baseline (e.g. resumed from legacy checkpoint without baseline)"
+            ),
         }
     result = {
         "gains": gains,

@@ -5460,23 +5460,50 @@ def _cmd_edit_body(
         print("REFUSED: --layer-gradient-batch-size is the batch of the gradient fit, so it needs "
               "--layer-gradient-steps (issue #1345)", file=sys.stderr)
         return 2
+    explicit_c_probe_flags = [
+        flag for flag, present in (
+            ("--no-layer-gradient-c-probe", bool(getattr(args, "no_layer_gradient_c_probe", False))),
+            ("--layer-gradient-c-probe-prompts", getattr(args, "layer_gradient_c_probe_prompts", None) is not None),
+            ("--layer-gradient-c-probe-every", getattr(args, "layer_gradient_c_probe_every", None) is not None),
+            ("--layer-gradient-c-probe-max-new-tokens", getattr(args, "layer_gradient_c_probe_max_new_tokens", None) is not None),
+            ("--layer-gradient-c-probe-action", getattr(args, "layer_gradient_c_probe_action", None) is not None),
+        )
+        if present
+    ]
+    if steps is None and explicit_c_probe_flags:
+        print(
+            f"REFUSED: {', '.join(explicit_c_probe_flags)} configures the Phase 3c gradient C-probe, so it needs "
+            "--layer-gradient-steps (issue #1404)",
+            file=sys.stderr,
+        )
+        return 2
     if steps is not None:
         problem = None
+        lg_prompts = int(getattr(args, "layer_gradient_prompts", 16) or 0)
+        cp_prompts = getattr(args, "layer_gradient_c_probe_prompts", None)
+        cp_every = getattr(args, "layer_gradient_c_probe_every", None)
+        cp_max_toks = getattr(args, "layer_gradient_c_probe_max_new_tokens", None)
+        cp_action = getattr(args, "layer_gradient_c_probe_action", None)
         if int(steps) < 1:
             problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
-        elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
+        elif lg_prompts < 1:
             problem = "--layer-gradient-prompts has to be at least 1"
         elif getattr(args, "layer_gradient_batch_size", None) is not None and int(args.layer_gradient_batch_size) < 1:
             problem = f"--layer-gradient-batch-size has to be at least 1, got {args.layer_gradient_batch_size}"
-        elif getattr(args, "layer_gradient_c_probe_prompts", None) is not None and int(args.layer_gradient_c_probe_prompts) < 1:
-            problem = f"--layer-gradient-c-probe-prompts has to be at least 1, got {args.layer_gradient_c_probe_prompts}"
-        elif getattr(args, "layer_gradient_c_probe_every", None) is not None and int(args.layer_gradient_c_probe_every) < 1:
-            problem = f"--layer-gradient-c-probe-every has to be at least 1, got {args.layer_gradient_c_probe_every}"
-        elif int(getattr(args, "layer_gradient_c_probe_max_new_tokens", 32) or 0) < 1:
+        elif bool(getattr(args, "no_layer_gradient_c_probe", False)) and (
+            cp_prompts is not None or cp_every is not None or cp_max_toks is not None or cp_action is not None
+        ):
+            problem = "--no-layer-gradient-c-probe cannot be combined with other --layer-gradient-c-probe-* flags"
+        elif cp_prompts is not None and int(cp_prompts) < 1:
+            problem = f"--layer-gradient-c-probe-prompts has to be at least 1, got {cp_prompts}"
+        elif cp_prompts is not None and int(cp_prompts) > lg_prompts:
             problem = (
-                "--layer-gradient-c-probe-max-new-tokens has to be at least 1, got "
-                f"{getattr(args, 'layer_gradient_c_probe_max_new_tokens', None)}"
+                f"--layer-gradient-c-probe-prompts ({cp_prompts}) cannot exceed --layer-gradient-prompts ({lg_prompts})"
             )
+        elif cp_every is not None and int(cp_every) < 1:
+            problem = f"--layer-gradient-c-probe-every has to be at least 1, got {cp_every}"
+        elif cp_max_toks is not None and int(cp_max_toks) < 1:
+            problem = f"--layer-gradient-c-probe-max-new-tokens has to be at least 1, got {cp_max_toks}"
         elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
                   float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
             problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
@@ -25292,10 +25319,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layer-gradient-c-probe-every", type=int, default=None, metavar="S",
                    help="run an intermediate DISA C-probe every S Adam steps (default: lightweight 1-2 mid "
                         "checkpoints plus baseline and final; issue #1404)")
-    p.add_argument("--layer-gradient-c-probe-max-new-tokens", type=int, default=32, metavar="T",
+    p.add_argument("--layer-gradient-c-probe-max-new-tokens", type=int, default=None, metavar="T",
                    help="short free-generation length per prompt during DISA C-probe checkpoints (default: 32; "
                         "issue #1404)")
-    p.add_argument("--layer-gradient-c-probe-action", choices=("reject", "warn"), default="reject",
+    p.add_argument("--layer-gradient-c-probe-action", choices=("reject", "warn"), default=None,
                    help="how to handle a DISA-inconsistent final layer-gradient candidate: 'reject' (default) "
                         "discards the candidate and records the warning, 'warn' evaluates it with a warning flag "
                         "(issue #1404)")
