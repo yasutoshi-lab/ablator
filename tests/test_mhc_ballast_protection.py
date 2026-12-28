@@ -601,6 +601,17 @@ def test_validation_guards_missing_layers_basis_merge_postnorm_conflict_and_coll
     with pytest.raises(ValueError, match="missing stream constants for requested layer 99"):
         project_mhc_protected_direction(r, diag_2hc, layer=99, target="writer")
 
+    # Pooled layer=None projection ALSO rejects diagnostics containing any non-final layer with missing next-block gw.
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        project_mhc_protected_direction(r, diag_missing_next, layer=None, target="writer")
+
+    # Nested raw nn.Parameter gate/write weights inside an eligible HC sub-container are discovered (Codex P1a).
+    sub_hc = nn.Module()
+    sub_hc.phi_pre = nn.Parameter(torch.randn(2, 4 * 64))
+    model.model.layers[0].attn_hyper_connection = sub_hc
+    found_with_param = block_gate_write_matrices(model.model.layers[0], hidden_size=64)
+    assert "attn_hyper_connection.phi_pre" in found_with_param
+
     # diagnose_stream_constants rejects num_layers smaller than observed layer indices.
     with pytest.raises(ValueError, match=">= num_layers"):
         diagnose_stream_constants({0: torch.randn(2, 4, 8), 2: torch.randn(2, 4, 8)}, num_layers=2)
@@ -805,3 +816,13 @@ def test_block_input_hook_respects_ballast_protection_and_layer_exclusions():
         assert 3 in rec["mhc_ballast_protection"]["excluded_negligible_write_layers"]
     finally:
         hook.remove()
+
+    # block_input_hook with protect_gate_write=True rejects active layer missing gate/write matrices (Codex P2).
+    bad_bi_constraints = {
+        "target": "block_input",
+        "constants_by_layer": {1: diag["input_constants_by_layer"][1]},
+        "gate_write_by_layer": {},
+        "require_gate_write": True,
+    }
+    with pytest.raises(ValueError, match="missing gate/write matrices"):
+        block_input_hook(model, direction, alphas={1: 1.0}, ballast_protection=bad_bi_constraints)

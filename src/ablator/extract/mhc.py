@@ -2945,6 +2945,9 @@ def _apply_ballast_protection_to_block_rows(
     projected_rows = dict(rows_by_block)
     by_block_meta: dict[int, dict[str, Any]] = {}
     unprotected_active: list[int] = []
+    missing_gw_active: list[int] = []
+    require_gw = bool(ballast_protection.get("require_gate_write", False))
+    final_layers = {int(l) for l in (ballast_protection.get("final_layers") or ())}
     for entry in blocks:
         idx = int(entry["index"])
         alpha = eff_alphas.get(idx)
@@ -2956,6 +2959,8 @@ def _apply_ballast_protection_to_block_rows(
         if l_const is None and not l_gw and l_basis is None:
             unprotected_active.append(idx)
             continue
+        if require_gw and not l_gw and l_basis is None and idx not in final_layers:
+            missing_gw_active.append(idx)
         proj, rep = project_direction_to_protected_nullspace(
             projected_rows[idx],
             constants=l_const,
@@ -2972,6 +2977,12 @@ def _apply_ballast_protection_to_block_rows(
             f"ballast_protection missing protection data for active block(s) {unprotected_active}; "
             "exclude those blocks, supply full diagnostics, or pass allow_unprotected_layers=True (issue #1405)"
         )
+    if missing_gw_active and not allow_unprotected:
+        raise ValueError(
+            f"ballast_protection missing gate/write matrices for active block(s) {missing_gw_active} with "
+            "require_gate_write=True; supply gate/write diagnostics or pass require_gate_write=False / "
+            "allow_unprotected_layers=True (issue #1405)"
+        )
 
     meta = {
         "active": True,
@@ -2980,6 +2991,7 @@ def _apply_ballast_protection_to_block_rows(
         "excluded_negligible_write_layers": sorted(negligible_excl),
         "excluded_layers": combined_excl,
         "unprotected_active_layers": unprotected_active,
+        "missing_gate_write_layers": missing_gw_active,
         "by_layer": by_block_meta,
         "min_retention": min((r["retention_min"] for r in by_block_meta.values()), default=1.0),
         "max_constant_dot": max((r["max_constant_dot"] for r in by_block_meta.values()), default=0.0),
@@ -3034,7 +3046,8 @@ def block_gate_write_matrices(
     for name in GATE_DOWN_WEIGHT_NAMES + WRITE_WEIGHT_NAMES:
         _consider(name, getattr(block, name, None))
 
-    # Inspect direct HC/mHC sub-containers only (skipping self_attn / mlp / experts so unrelated gates are ignored).
+    # Inspect direct HC/mHC sub-containers only (skipping self_attn / mlp / experts so unrelated gates are ignored),
+    # covering both nn.Linear submodules and raw nn.Parameter gate/write weights stored on eligible sub-containers.
     for sub_name, sub_mod in block.named_modules():
         if not sub_name or not isinstance(sub_mod, nn.Linear):
             continue
@@ -3044,6 +3057,16 @@ def block_gate_write_matrices(
         leaf = sub_name.split(".")[-1]
         if leaf in GATE_DOWN_WEIGHT_NAMES or leaf in WRITE_WEIGHT_NAMES:
             _consider(sub_name, sub_mod)
+
+    for p_name, param in block.named_parameters():
+        if not p_name:
+            continue
+        top = p_name.split(".", 1)[0]
+        if top in _SUBLAYER_CONTAINER_PREFIXES:
+            continue
+        leaf = p_name.split(".")[-1]
+        if leaf in GATE_DOWN_WEIGHT_NAMES or leaf in WRITE_WEIGHT_NAMES:
+            _consider(p_name, param)
 
     if return_skipped:
         return found, skipped
@@ -3587,11 +3610,47 @@ def project_mhc_protected_direction(
                     "(issue #1405)"
                 )
     else:
-        consts = [consts_by_layer[k] for k in sorted(consts_by_layer)] if protect_constants else None
-        gw = [m for k in sorted(gw_by_layer) for m in _normalize_gw_seq(gw_by_layer.get(k))] if protect_gate_write else []
+        pooled_layers = sorted(
+            set(int(k) for k in consts_by_layer)
+            | set(int(k) for k in gw_by_layer)
+            | set(int(k) for k in summary_by_layer)
+        )
+        if not pooled_layers:
+            raise ValueError("diagnostics contain no layers for pooled protection (issue #1405)")
+        consts_list = []
+        gw_list = []
+        for lyr_int in pooled_layers:
+            c_l = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
+            g_l = _normalize_gw_seq(_lookup_layer_key(gw_by_layer, lyr_int)) if protect_gate_write else []
+            if protect_constants and c_l is None:
+                raise ValueError(
+                    f"diagnostics missing stream constants for layer {lyr_int} in pooled protection (issue #1405)"
+                )
+            if protect_gate_write:
+                layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
+                is_final = isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True
+                missing_next = (
+                    target == "writer"
+                    and isinstance(layer_summary, Mapping)
+                    and layer_summary.get("has_next_block_gate_write") is False
+                )
+                if not is_final and (not g_l or missing_next):
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
+                        "in pooled protection (issue #1405)"
+                    )
+            if c_l is not None:
+                consts_list.append(c_l)
+            gw_list.extend(g_l)
+        consts = consts_list if protect_constants else None
+        gw = gw_list
         if protect_constants and not consts:
             raise ValueError("diagnostics contain no stream constants for pooled protection (issue #1405)")
-        if protect_gate_write and not gw:
+        if protect_gate_write and not gw and not all(
+            isinstance(_lookup_layer_key(summary_by_layer, l), Mapping)
+            and _lookup_layer_key(summary_by_layer, l).get("is_final_layer") is True
+            for l in pooled_layers
+        ):
             raise ValueError("diagnostics contain no gate/write matrices for pooled protection (issue #1405)")
     return project_direction_to_protected_nullspace(
         direction,
@@ -3970,8 +4029,14 @@ def collect_mhc_ballast_diagnostics(
                         in_primary = cand
                         break
                 if in_primary is None:
-                    for cand in kwargs.values():
-                        if isinstance(cand, torch.Tensor):
+                    _skip_kw = {
+                        "attention_mask", "causal_mask", "position_ids", "cache_position",
+                        "past_key_values", "position_embeddings", "cu_seqlens",
+                    }
+                    for k_name, cand in kwargs.items():
+                        if k_name in _skip_kw or "mask" in str(k_name).lower():
+                            continue
+                        if isinstance(cand, torch.Tensor) and cand.is_floating_point() and _to_streams_4d(cand) is not None:
                             in_primary = cand
                             break
             out_primary = output[0] if isinstance(output, tuple) else output
