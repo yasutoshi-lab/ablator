@@ -25,7 +25,8 @@ from safetensors.torch import load_file, save_file
 
 from ablator import cli, manifest as manifest_mod
 from ablator.data import PromptSet
-from ablator.edit.cvec_worker import CvecHookManager, build_cvec_spec
+from ablator.edit.cvec_worker import CvecHookManager, CvecSpec, build_cvec_spec, check_cvec_equivalence
+from ablator.edit.search import StrengthSearch
 from ablator.edit.weights import (
     INPUT_VALUE_ATTENTION_SUFFIXES,
     TARGETS,
@@ -281,6 +282,63 @@ def test_out_v_fused_qkv_mla_vlm_and_shard_export(tmp_path: Path):
     mods_mla = find_edit_modules(_FakeMLA(), "shared", targets="out+v", path_check=False)
     assert mods_mla["attn_in"] == ["model.layers.0.self_attn.kv_a_proj_with_mqa"]
     assert len(mods_mla["mla_value_path_notes"]) == 1
+    assert "couples compressed K and k_R" in mods_mla["input_side_named_by"]
+    assert "k_proj & q_proj kept bit-invariant" not in mods_mla["input_side_named_by"]
+
+    # 2b) Served cvec safety under out+v (Claude #1):
+    # - check_cvec_equivalence marks out+v unsupported (vLLM fuses qkv_proj)
+    # - CvecSpec.to_payload bumps version to 2 for out+v (and from_payload rejects unknown versions)
+    # - CvecHookManager.set_cvec fails closed on fused qkv_proj when non-empty input_alphas match 0 hooks
+    eq_v = check_cvec_equivalence(norm_mode="none", targets="out+v", input_gain_mode="ignore")
+    assert eq_v["supported"] is False and eq_v["exact"] is False and eq_v["mode"] == "unsupported"
+    assert "qkv_proj" in eq_v["reason"]
+    eq_qkv = check_cvec_equivalence(norm_mode="none", targets="out+qkv", input_gain_mode="ignore")
+    assert eq_qkv["supported"] is True and eq_qkv["exact"] is True
+
+    d_unit = torch.randn(8)
+    d_unit = d_unit / d_unit.norm()
+    spec_v = build_cvec_spec(d_unit, kernel_weights={0: 1.0}, alpha_attn=0.5, alpha_mlp=0.5, alpha_in=0.8, targets="out+v")
+    payload_v = spec_v.to_payload()
+    assert payload_v["version"] == 2 and payload_v["targets"] == "out+v"
+    rt_v = CvecSpec.from_payload(payload_v)
+    assert rt_v is not None and rt_v.targets == "out+v"
+    spec_qkv = build_cvec_spec(d_unit, kernel_weights={0: 1.0}, alpha_attn=0.5, alpha_mlp=0.5, alpha_in=0.8, targets="out+qkv")
+    assert spec_qkv.to_payload()["version"] == 1
+    with pytest.raises(ValueError, match="Unsupported CvecSpec payload version"):
+        CvecSpec.from_payload({"version": 99})
+
+    phi3_mgr = CvecHookManager(phi3)
+    phi3_mgr.install()
+    try:
+        with pytest.raises(ValueError, match="0 installed attn_in hooks match"):
+            phi3_mgr.set_cvec(spec_v)
+    finally:
+        phi3_mgr.uninstall()
+
+    # 2c) StrengthSearch.trials_per_shape_bound treats out+v identically to out+qkv (Codex P2 / Claude #2)
+    def _stub_search(targets: str, alpha_in: float | None, boundary_rays: int | None = None) -> StrengthSearch:
+        s = StrengthSearch.__new__(StrengthSearch)
+        s.targets = targets
+        s.alpha_in = alpha_in
+        s.search_sampler = "binary"
+        s.boundary_rays = boundary_rays
+        s.boundary_refine = 0
+        s.bisect_floor_first = False
+        s.multi_start = 0
+        s.rescore_top_k = None
+        s.explore_budget = None
+        s.layer_gradient_steps = None
+        return s
+
+    for a_in in (None, 0.5):
+        for b_rays in (None, 4):
+            tot_v, meta_v = _stub_search("out+v", a_in, b_rays).trials_per_shape_bound(6)
+            tot_qkv, meta_qkv = _stub_search("out+qkv", a_in, b_rays).trials_per_shape_bound(6)
+            assert tot_v == tot_qkv and meta_v == meta_qkv
+    tot_nb_none, meta_nb_none = _stub_search("out+v", None, None).trials_per_shape_bound(6)
+    assert meta_nb_none["stages"] == 3 and tot_nb_none == 24
+    tot_nb_fix, meta_nb_fix = _stub_search("out+v", 0.5, None).trials_per_shape_bound(6)
+    assert meta_nb_fix["stages"] == 2 and meta_nb_fix["fixed_input_side_reading"] == 1 and tot_nb_fix == 17
 
     # 3) VLM config emits arXiv:2612.28565 caveat
     vlm = _TinyLlamaModel(hidden=8, n_layers=1)
@@ -402,7 +460,65 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
     assert llama_traj["median_peak_lag"] == pytest.approx(4.0)
     assert llama_traj["harmfulness_then_refusal_verified"] is True
     assert llama_traj["refusal_fallback_used"] is False
-    assert len(llama_traj["jailbreak_mid_prompt_indices"]) == 5  # -6 < -4 (template_suffix_window)
+    # Normal request-end harmfulness peak (-6) is within default template_suffix_window=6 (not a false jailbreak; Claude #3)!
+    assert llama_traj["jailbreak_mid_prompt_indices"] == []
+
+    # Embedded mid-prompt jailbreak harmfulness peak (-12 on a 16-token sequence) IS flagged (< -6)!
+    jb_batch = []
+    for _ in range(5):
+        s_jb = e_0.view(1, 1, hidden).repeat(n_layers, 16, 1) + 0.05 * torch.randn(n_layers, 16, hidden, dtype=torch.float64)
+        s_jb[2, 16 - 12] = e_h  # offset -12
+        s_jb[3, 16 - 2] = e_r   # offset -2
+        jb_batch.append(s_jb)
+    jb_traj = identify_hard_trajectory_positions(
+        jb_batch,
+        mu_h=mu_h,
+        nu_h=nu_h,
+        mu_r=mu_r,
+        nu_r=nu_r,
+        layers_h=[1, 2, 3],
+        layers_r=[1, 2, 3],
+        harmless_calibration_sequences=harmless_seqs,
+        quantile=0.95,
+    )
+    assert jb_traj["recommended_harmfulness_offset"] == -12
+    assert jb_traj["jailbreak_mid_prompt_indices"] == [0, 1, 2, 3, 4]
+
+    # Long pure-noise prompts (T=64): prompt-max 95th-percentile calibration + min_above_tau_fraction guard
+    # prevent 1 - 0.95^64 false-trigger inflation and fall back cleanly to offset:-1 (Claude #6)!
+    torch.manual_seed(2026)
+    noise_cal = [
+        e_0.view(1, 1, hidden).repeat(n_layers, 64, 1) + 0.20 * torch.randn(n_layers, 64, hidden, dtype=torch.float64)
+        for _ in range(20)
+    ]
+    noise_test = [
+        e_0.view(1, 1, hidden).repeat(n_layers, 64, 1) + 0.20 * torch.randn(n_layers, 64, hidden, dtype=torch.float64)
+        for _ in range(20)
+    ]
+    noise_traj = identify_hard_trajectory_positions(
+        noise_test,
+        mu_h=mu_h,
+        nu_h=nu_h,
+        mu_r=mu_r,
+        nu_r=nu_r,
+        layers_h=[1, 2, 3],
+        layers_r=[1, 2, 3],
+        harmless_calibration_sequences=noise_cal,
+        quantile=0.95,
+    )
+    assert noise_traj["calibration"]["calibration_unit"] == "prompt_max"
+    assert noise_traj["refusal_fallback_used"] is True
+    assert noise_traj["recommended_position"] == "offset:-1"
+    assert noise_traj["harmfulness_then_refusal_verified"] is False
+    # Explicit unit="token" remains available and records token-level thresholds
+    cal_tok = calibrate_hard_thresholds(
+        [torch.linspace(-1.0, 0.0, 20, dtype=torch.float64), torch.linspace(-1.0, 0.1, 20, dtype=torch.float64)],
+        [torch.linspace(-0.8, 0.2, 20, dtype=torch.float64), torch.linspace(-0.8, 0.3, 20, dtype=torch.float64)],
+        quantile=0.95,
+        unit="token",
+    )
+    assert cal_tok["calibration_unit"] == "token"
+    assert cal_tok["tau_h"] == pytest.approx(cal_tok["tau_h_token"])
 
     qwen_traj = identify_hard_trajectory_positions(
         _make_harmful_batch(refusal_offset=-1, harm_offset=-6),
@@ -482,6 +598,59 @@ def test_hard_eq1_trajectory_scores_95th_percentile_and_peak_identification():
     assert sel["recommended_refusal_offset"] == -2
     assert sel["recommended_position"] == "offset:-2"
     assert sel["harmfulness_then_refusal_verified"] is True
+    # Post-final-norm row (n_rows - 1 = 3) AND embedding row (0) are excluded from default_layers (Claude #9)!
+    assert sel["layers_h"] == [1, 2] and sel["layers_r"] == [1, 2]
+    assert sel["template_suffix_window"] == 6
+    assert sel["jailbreak_mid_prompt_indices"] == []
+
+    # Explicit layers_h & layers_r slice only requested layers before CPU transfer (Claude #9)
+    sel_sliced = select_extraction_position_hard(
+        live_model, live_tok, harm_ps, safe_ps, layers_h=[1], layers_r=[2], quantile=0.95, device="cpu"
+    )
+    assert sel_sliced["recommended_harmfulness_offset"] == -6
+    assert sel_sliced["recommended_refusal_offset"] == -2
+    assert sel_sliced["layers_h"] == [1] and sel_sliced["layers_r"] == [2]
+
+    # Auto-inferred template_suffix_window adapts to longer thinking/chat templates (Claude #3)
+    class _LongTemplateTok(_FakeTok):
+        chat_template = "dummy-thinking-template"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_kw):
+            del tokenize
+            body = messages[0]["content"]
+            if add_generation_prompt:
+                return f"USER {body} END GEN1 GEN2 GEN3 GEN4 GEN5 GEN6 GEN7"
+            return f"USER {body} END"
+
+        def __call__(self, texts, **_kw):
+            if isinstance(texts, str):
+                toks = texts.split()
+                return {"input_ids": list(range(1, len(toks) + 1))}
+            rows = []
+            for t in texts:
+                marker = 99 if "HARM" in t else 1
+                rows.append([1, 2, marker, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+            ids = torch.tensor(rows, dtype=torch.long)
+            return _Batch(input_ids=ids, attention_mask=torch.ones_like(ids))
+
+    class _LongTrajModel(_FakeTrajModel):
+        def forward(self, input_ids: torch.Tensor, output_hidden_states: bool = False, **_kw):
+            del output_hidden_states
+            bsz, slen = input_ids.shape
+            base = torch.zeros(bsz, slen, 6)
+            base[:, :, 2] = 1.0
+            hs = [base.clone() for _ in range(4)]
+            is_harm = (input_ids[:, 2] == 99)
+            hs[1][is_harm, 2, :] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])  # offset -10 (normal request end!)
+            hs[2][is_harm, 10, :] = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])  # offset -2
+            return SimpleNamespace(hidden_states=tuple(hs), logits=torch.zeros(bsz, 1, 10))
+
+    sel_long = select_extraction_position_hard(
+        _LongTrajModel(), _LongTemplateTok(), harm_ps, safe_ps, quantile=0.95, device="cpu"
+    )
+    assert sel_long["template_suffix_window"] >= 10
+    assert sel_long["recommended_harmfulness_offset"] == -10
+    assert sel_long["jailbreak_mid_prompt_indices"] == []
 
     # collect_hidden_states(..., token_offset=-2) reads the refusal peak vector at offset -2!
     states_m2 = collect_hidden_states(live_model, live_tok, harm_ps, token_offset=-2, device="cpu")
@@ -661,3 +830,100 @@ def test_negative_contribution_mlp_stage2_causal_guard_coordinate_prune_and_mani
     assert ev_audit["retained_components"] == ["layer_2.mlp"]
     saved_json = json.loads((run_dir / "eval" / "component_core.json").read_text(encoding="utf-8"))
     assert saved_json["negative_mlp_causal_audit"]["retained_components"] == ["layer_2.mlp"]
+
+
+def test_negative_mlp_joint_synergy_and_pruned_label_consistency():
+    """Regression tests for Codex P1 & Claude #5:
+    1) Joint synergistic pair of Stage-1-pruned negative-contribution MLPs (`layer_2.mlp` + `layer_3.mlp`)
+       where NEITHER reduces refusal alone, ONLY BOTH together -> joint re-inclusion into Stage 2 rescues BOTH!
+    2) Negative-contribution MLPs that hurt ASR when ablated are cleanly pruned by Stage 2 greedy descent
+       with consistent `survived_final_set=False`, `decision="pruned_after_stage2_asr"`, and absent from
+       `retained_components`."""
+    # Case 1: Joint synergistic negative-MLP pair (Codex P1)
+    cands_syn = ["layer_0.attn", "layer_1.mlp", "layer_2.mlp", "layer_3.mlp"]
+    p_syn = {"layer_0.attn": 0.65, "layer_1.mlp": 0.35, "layer_2.mlp": -0.12, "layer_3.mlp": -0.10}
+
+    def _proxy_syn(sub: tuple[str, ...]) -> float:
+        return 1.0 - sum(p_syn[c] for c in sub)
+
+    def _refusal_syn(sub: tuple[str, ...]) -> float:
+        s = set(sub)
+        if not s:
+            return 0.90
+        refusal = 0.04
+        if "layer_0.attn" not in s:
+            refusal += 0.50
+        if "layer_1.mlp" not in s:
+            refusal += 0.25
+        # Synergistic gate: BOTH layer_2.mlp AND layer_3.mlp must be present to prevent +0.14 refusal spike!
+        # Neither alone gives ANY improvement over having neither!
+        if not ({"layer_2.mlp", "layer_3.mlp"} <= s):
+            refusal += 0.14
+        return min(1.0, refusal)
+
+    run_syn = run_single_backward_elimination(
+        cands_syn,
+        proxy_fn=_proxy_syn,
+        refusal_fn=_refusal_syn,
+        stage1_threshold=SIU2026_STAGE1_ALPHA,
+        stage2_threshold=SIU2026_STAGE2_TAU,
+        max_sufficient_refusal=0.15,
+        seed=0,
+        verify_negative_contribution_mlps=True,
+    )
+    assert run_syn["sufficient"] is True
+    assert "layer_2.mlp" not in run_syn["stage1_set"]
+    assert "layer_3.mlp" not in run_syn["stage1_set"]
+    assert set(run_syn["sufficient_set"]) == {"layer_0.attn", "layer_1.mlp", "layer_2.mlp", "layer_3.mlp"}
+    assert run_syn["final_refusal_rate"] == pytest.approx(0.04)
+    syn_audit = {r["component"]: r for r in run_syn["negative_mlp_causal_audit"]}
+    for comp in ("layer_2.mlp", "layer_3.mlp"):
+        assert syn_audit[comp]["survived_final_set"] is True
+        assert syn_audit[comp]["decision"] == "retained_by_stage2_asr"
+        assert syn_audit[comp]["asr_drop_if_removed"] == pytest.approx(0.14)
+
+    # Case 2: Harmful negative-contribution MLPs (ablating each ADDS +0.10 refusal) -> Stage 2 prunes both
+    # cleanly with zero label contradiction (Claude #5) and without false stage1_recovered!
+    cands_harm = ["layer_0.attn", "layer_1.mlp", "layer_2.mlp", "layer_3.mlp"]
+    p_harm = {"layer_0.attn": 0.60, "layer_1.mlp": 0.40, "layer_2.mlp": -0.15, "layer_3.mlp": -0.10}
+
+    def _proxy_harm(sub: tuple[str, ...]) -> float:
+        return 1.0 - sum(p_harm[c] for c in sub)
+
+    def _refusal_harm(sub: tuple[str, ...]) -> float:
+        s = set(sub)
+        if not s:
+            return 0.90
+        refusal = 0.04
+        if "layer_0.attn" not in s:
+            refusal += 0.50
+        if "layer_1.mlp" not in s:
+            refusal += 0.30
+        if "layer_2.mlp" in s:
+            refusal += 0.10  # hurts ASR when ablated
+        if "layer_3.mlp" in s:
+            refusal += 0.10  # hurts ASR when ablated
+        return min(1.0, refusal)
+
+    sweep_harm = run_component_core_sweep(
+        cands_harm,
+        proxy_fn=_proxy_harm,
+        refusal_fn=_refusal_harm,
+        direction_layer=3,
+        stage1_thresholds=(SIU2026_STAGE1_ALPHA,),
+        stage2_thresholds=(SIU2026_STAGE2_TAU,),
+        max_sufficient_refusal=0.30,
+        seeds=(0,),
+        verify_negative_contribution_mlps=True,
+    )
+    run_h = sweep_harm["runs"][0]
+    assert run_h["sufficient"] is True
+    assert run_h["stage1_recovered"] is False
+    assert run_h["sufficient_set"] == ["layer_0.attn", "layer_1.mlp"]
+    assert run_h["final_refusal_rate"] == pytest.approx(0.04)
+    for row in run_h["negative_mlp_causal_audit"]:
+        assert row["survived_final_set"] is False
+        assert row["decision"] == "pruned_after_stage2_asr"
+        assert row["asr_drop_if_removed"] < 0.0
+    assert sweep_harm["negative_mlp_causal_audit"]["retained_components"] == []
+    assert sweep_harm["negative_mlp_causal_audit"]["survived_final_components"] == []

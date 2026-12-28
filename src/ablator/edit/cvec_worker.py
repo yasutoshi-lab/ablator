@@ -154,9 +154,24 @@ def check_cvec_equivalence(
                 "commutes with row-side projection (issue #258); verify the final chosen candidate with apply_edit"
             ),
         }
-    from .weights import target_has_input_side
-
-    if norm_mode == "none" and target_has_input_side(targets) and input_gain_mode == "ignore":
+    if targets == "out+v":
+        return {
+            "supported": False,
+            "exact": False,
+            "mode": "unsupported",
+            "norm_mode": norm_mode,
+            "targets": targets,
+            "moe_experts": moe_experts,
+            "has_post_norm_gammas": False,
+            "projection_mode": projection_mode,
+            "reason": (
+                "served cvec hooks are unsupported under targets='out+v': vLLM fuses Q/K/V into `qkv_proj`, "
+                "where an input pre-hook cannot isolate Value without mutating Q/K (and skipping `qkv_proj` "
+                "would silently drop alpha_in). Use LoRA adapter or weight-edit mode for targets='out+v' "
+                "(HaRD arXiv:2612.37759, issue #1407)."
+            ),
+        }
+    if norm_mode == "none" and targets == "out+qkv" and input_gain_mode == "ignore":
         return {
             "supported": True,
             "exact": True,
@@ -167,8 +182,8 @@ def check_cvec_equivalence(
             "has_post_norm_gammas": False,
             "projection_mode": projection_mode,
             "reason": (
-                f"exact equivalence: under norm_mode='none', targets={targets!r}, and input_gain='ignore', output hooks "
-                "plus input pre-hooks before targeted attention input projections equal apply_edit"
+                "exact equivalence: under norm_mode='none', targets='out+qkv', and input_gain='ignore', output hooks "
+                "plus input pre-hooks before q/k/v projections equal apply_edit"
             ),
         }
     return {
@@ -278,8 +293,10 @@ class CvecSpec:
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize to a compact JSON-safe dict for HTTP / vLLM collective_rpc transport."""
+        # Bump payload version to 2 whenever non-legacy targets (e.g. out+v) are specified so older v1 workers
+        # cannot silently ignore `targets` and project Q/K inside fused qkv_proj (issue #1407).
         payload: dict[str, Any] = {
-            "version": 1,
+            "version": (2 if self.targets != "out+qkv" else 1),
             "moe_experts": self.moe_experts,
             "targets": self.targets,
             "rank": int(self.rank),
@@ -300,6 +317,9 @@ class CvecSpec:
     def from_payload(cls, payload: Mapping[str, Any] | None) -> CvecSpec | None:
         if payload is None or not payload:
             return None
+        ver = int(payload.get("version", 1))
+        if ver not in (1, 2):
+            raise ValueError(f"Unsupported CvecSpec payload version {ver!r}; expected 1 or 2 (issue #1407)")
         direction = _decode_f32_tensor(payload["direction"]) if payload.get("direction") is not None else None
         by_layer_raw = payload.get("directions_by_layer") or {}
         by_layer = {int(k): _decode_f32_tensor(v) for k, v in by_layer_raw.items()}
@@ -607,6 +627,21 @@ class CvecHookManager:
         """Switch active control vector in-memory (0 s disk/adapter overhead)."""
         if not self._installed:
             self.install()
+        if spec is not None and not spec.is_noop() and spec.input_alphas:
+            from .weights import input_attention_suffixes_for_target
+
+            allowed = set(input_attention_suffixes_for_target(spec.targets))
+            active_in_hooks = sum(
+                1
+                for layer, name, _mod in self._targets["attn_in"]
+                if layer in spec.input_alphas and name.rsplit(".", 1)[-1] in allowed
+            )
+            if active_in_hooks == 0:
+                raise ValueError(
+                    f"CvecSpec requested non-zero input_alphas on layers {sorted(spec.input_alphas)} with "
+                    f"targets={spec.targets!r}, but 0 installed attn_in hooks match {sorted(allowed)} "
+                    "(e.g. fused qkv_proj cannot isolate Value under out+v; issue #1407)"
+                )
         self._basis_cache.clear()
         self._spec = None if (spec is None or spec.is_noop()) else spec
         self.switches += 1

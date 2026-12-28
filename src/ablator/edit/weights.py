@@ -757,10 +757,21 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                                  "the run read the output side only; this is the rule every recorded run used, not "
                                  "a value the call named (issue #144)"),
             "input_side_named_by": (
-                ("the Value (OV) input projections (`v_proj` / MLA Value path; k_proj & q_proj kept bit-invariant; "
-                 "HaRD arXiv:2612.37759, issue #1407)" if targets == "out+v" else
-                 "the names the model put on the projections that read the residual (explicit opt-in QKV mode)")
-                if attn_in else "no input-side module was named by the target the run chose"
+                (
+                    (
+                        "the Value (OV) input projections including MLA shared-KV path `kv_a_proj_with_mqa` "
+                        "(q_a_proj kept bit-invariant; NOTE: MLA `kv_a_proj_with_mqa` couples compressed K and k_R "
+                        "with the Value latent so Keys are also altered on MLA layers; see `mla_value_path_notes`; "
+                        "issue #1407)"
+                        if mla_value_path_notes
+                        else "the Value (OV) input projections (`v_proj`; k_proj & q_proj kept bit-invariant; "
+                             "HaRD arXiv:2612.37759, issue #1407)"
+                    )
+                    if targets == "out+v"
+                    else "the names the model put on the projections that read the residual (explicit opt-in QKV mode)"
+                )
+                if attn_in
+                else "no input-side module was named by the target the run chose"
             ),
             # A hybrid model edits the input side only on the layers whose projections carry a name it reads for
             # this target, so the layers whose output side is edited and whose input side is not are named (#485).

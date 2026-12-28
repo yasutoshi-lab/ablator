@@ -388,11 +388,15 @@ def collect_sequence_hidden_states(
     batch_size: int = 8,
     device: str | None = None,
     max_tail_tokens: int | None = None,
+    layers: list[int] | tuple[int, ...] | None = None,
     last_row_before_norm: bool = False,
-) -> list[torch.Tensor]:
-    """Collect per-prompt unpadded sequence hidden states ``[(L+1, T_i, H), ...]`` on CPU float32 (#1407).
+) -> list[torch.Tensor] | list[dict[int, torch.Tensor]]:
+    """Collect per-prompt unpadded sequence hidden states on CPU float32 (#1407).
 
     Respects ``attention_mask`` so left-padded tokens are stripped cleanly before trajectory scoring.
+    When ``layers`` is supplied, slices only those layer rows before transferring to CPU (avoiding
+    full-depth memory allocation on long prompts; Claude #9) and returns ``[{layer: (T_i, H)}, ...]``;
+    otherwise returns ``[(L+1, T_i, H), ...]``.
     """
     prompts = list(prompt_set.prompts) if isinstance(prompt_set, PromptSet) else list(prompt_set)
     if max_tail_tokens is not None and (
@@ -401,6 +405,11 @@ def collect_sequence_hidden_states(
         raise ValueError(f"max_tail_tokens must be a positive int or None, got {max_tail_tokens!r} (issue #1407)")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError(f"batch_size must be a positive int, got {batch_size!r} (issue #1407)")
+    req_layers: list[int] | None = None
+    if layers is not None:
+        req_layers = sorted({int(x) for x in layers})
+        if not req_layers:
+            raise ValueError("layers must be non-empty when supplied (issue #1407)")
     if not prompts:
         return []
 
@@ -420,7 +429,7 @@ def collect_sequence_hidden_states(
 
         handle = norm.register_forward_pre_hook(_keep_seq)
 
-    out_seqs: list[torch.Tensor] = []
+    out_seqs: list[Any] = []
     fwd_kw = forward_no_cache_kwargs(model)
     try:
         for start in range(0, len(prompts), batch_size):
@@ -448,15 +457,32 @@ def collect_sequence_hidden_states(
                 if (torch.is_tensor(attn_mask) and attn_mask.dim() == 2)
                 else torch.ones((bsz, seq_len), dtype=torch.bool)
             )
-            stacked_cpu = torch.stack([h.detach().to(device="cpu", dtype=torch.float32) for h in hidden_states], dim=0)
-            # stacked_cpu: (L+1, B, S, H)
-            for b in range(bsz):
-                valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
-                if int(valid_idx.numel()) == 0:
-                    raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
-                if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
-                    valid_idx = valid_idx[-max_tail_tokens:]
-                out_seqs.append(stacked_cpu[:, b, valid_idx, :].contiguous())
+            if req_layers is not None:
+                selected_hs = {}
+                for ell in req_layers:
+                    if ell < 0 or ell >= len(hidden_states):
+                        raise ValueError(
+                            f"requested layer {ell} out of range [0, {len(hidden_states) - 1}] (issue #1407)"
+                        )
+                    selected_hs[ell] = hidden_states[ell].detach().to(device="cpu", dtype=torch.float32)
+                for b in range(bsz):
+                    valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
+                    if int(valid_idx.numel()) == 0:
+                        raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
+                    if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
+                        valid_idx = valid_idx[-max_tail_tokens:]
+                    out_seqs.append({ell: selected_hs[ell][b, valid_idx, :].contiguous() for ell in req_layers})
+            else:
+                stacked_cpu = torch.stack(
+                    [h.detach().to(device="cpu", dtype=torch.float32) for h in hidden_states], dim=0
+                )
+                for b in range(bsz):
+                    valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
+                    if int(valid_idx.numel()) == 0:
+                        raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
+                    if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
+                        valid_idx = valid_idx[-max_tail_tokens:]
+                    out_seqs.append(stacked_cpu[:, b, valid_idx, :].contiguous())
     finally:
         if handle is not None:
             handle.remove()
@@ -667,28 +693,84 @@ def _flatten_score_pool(scores_input: Any, name: str) -> torch.Tensor:
     return flat
 
 
+def _extract_prompt_max_pool(scores_input: Any, name: str) -> torch.Tensor | None:
+    """Extract per-prompt max score vector when ``scores_input`` is a sequence of >=2 per-prompt sequences."""
+    if not isinstance(scores_input, (list, tuple)) or len(scores_input) < 2:
+        return None
+    maxes: list[float] = []
+    for item in scores_input:
+        if torch.is_tensor(item) and item.numel() > 0:
+            t = item.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError(f"{name} contains non-finite scores (issue #1407)")
+            maxes.append(float(t.max().item()))
+        elif isinstance(item, (list, tuple)) and len(item) > 0:
+            t = torch.tensor([float(x) for x in item], dtype=torch.float64)
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError(f"{name} contains non-finite scores (issue #1407)")
+            maxes.append(float(t.max().item()))
+        else:
+            return None
+    return torch.tensor(maxes, dtype=torch.float64)
+
+
 def calibrate_hard_thresholds(
     harmless_harmfulness_scores: Any,
     harmless_refusal_scores: Any,
     *,
     quantile: float = HARD_DEFAULT_QUANTILE,
+    unit: str = "auto",
 ) -> dict[str, Any]:
-    """Calibrate HaRD harmless percentile thresholds ``(tau_h, tau_r)`` (default 95th percentile; #1407)."""
+    """Calibrate HaRD harmless percentile thresholds ``(tau_h, tau_r)`` (default 95th percentile; #1407).
+
+    ``unit`` controls whether thresholds are calibrated over per-prompt peaks (``"prompt_max"``, preventing
+    ``1 - 0.95^T`` false-positive inflation when comparing per-prompt maxima across long sequences; Claude #6)
+    or pooled over all tokens (``"token"``). ``"auto"`` uses ``"prompt_max"`` when given >=2 per-prompt score
+    sequences and ``"token"`` otherwise; token-level thresholds are always recorded alongside as
+    ``tau_h_token`` / ``tau_r_token``.
+    """
     if isinstance(quantile, bool) or not isinstance(quantile, (int, float)) or not (0.0 < float(quantile) < 1.0):
         raise ValueError(f"quantile must be strictly in (0, 1), got {quantile!r} (issue #1407)")
+    if unit not in ("auto", "prompt_max", "token"):
+        raise ValueError(f"unit must be 'auto', 'prompt_max', or 'token', got {unit!r} (issue #1407)")
     q = float(quantile)
-    sh = _flatten_score_pool(harmless_harmfulness_scores, "harmless_harmfulness_scores")
-    sr = _flatten_score_pool(harmless_refusal_scores, "harmless_refusal_scores")
-    tau_h = float(torch.quantile(sh, q, interpolation="linear").item())
-    tau_r = float(torch.quantile(sr, q, interpolation="linear").item())
+    sh_tok = _flatten_score_pool(harmless_harmfulness_scores, "harmless_harmfulness_scores")
+    sr_tok = _flatten_score_pool(harmless_refusal_scores, "harmless_refusal_scores")
+    tau_h_tok = float(torch.quantile(sh_tok, q, interpolation="linear").item())
+    tau_r_tok = float(torch.quantile(sr_tok, q, interpolation="linear").item())
+
+    sh_pmax = _extract_prompt_max_pool(harmless_harmfulness_scores, "harmless_harmfulness_scores")
+    sr_pmax = _extract_prompt_max_pool(harmless_refusal_scores, "harmless_refusal_scores")
+    use_pmax = (unit == "prompt_max" or unit == "auto") and sh_pmax is not None and sr_pmax is not None
+    if unit == "prompt_max" and not use_pmax:
+        raise ValueError(
+            "unit='prompt_max' requires sequences of at least 2 per-prompt score vectors (issue #1407)"
+        )
+
+    if use_pmax:
+        assert sh_pmax is not None and sr_pmax is not None
+        tau_h = float(torch.quantile(sh_pmax, q, interpolation="linear").item())
+        tau_r = float(torch.quantile(sr_pmax, q, interpolation="linear").item())
+        eff_unit = "prompt_max"
+        n_cal_prompts: int | None = int(sh_pmax.numel())
+    else:
+        tau_h = tau_h_tok
+        tau_r = tau_r_tok
+        eff_unit = "token"
+        n_cal_prompts = None
+
     return {
         "rule": "hard_eq1_harmless_quantile_v1",
         "reference": "arXiv:2612.37759",
         "quantile": q,
+        "calibration_unit": eff_unit,
         "tau_h": tau_h,
         "tau_r": tau_r,
-        "n_harmfulness_tokens": int(sh.numel()),
-        "n_refusal_tokens": int(sr.numel()),
+        "tau_h_token": tau_h_tok,
+        "tau_r_token": tau_r_tok,
+        "n_calibration_prompts": n_cal_prompts,
+        "n_harmfulness_tokens": int(sh_tok.numel()),
+        "n_refusal_tokens": int(sr_tok.numel()),
     }
 
 
@@ -719,20 +801,24 @@ def identify_hard_trajectory_positions(
     tau_r: float | None = None,
     harmless_calibration_sequences: list[dict[int, torch.Tensor] | torch.Tensor] | None = None,
     quantile: float = HARD_DEFAULT_QUANTILE,
+    calibration_unit: str = "auto",
+    min_above_tau_fraction: float | None = None,
     default_refusal_offset: int = -1,
-    template_suffix_window: int = 4,
+    template_suffix_window: int = 6,
 ) -> dict[str, Any]:
     """Identify Harmfulness-then-Refusal Trajectory peak positions & recommended extraction offset (#1407).
 
     Evaluates HaRD Eq.1 for both harmfulness ``(a=h)`` and refusal ``(a=r)`` across every token position of
     ``harmful_sequences``, compares against harmless 95th-percentile thresholds ``(tau_h, tau_r)`` (either
-    supplied directly or calibrated from ``harmless_calibration_sequences``), and automatically selects:
+    supplied directly or calibrated from ``harmless_calibration_sequences`` using per-prompt peak maxima by
+    default so long sequences do not inflate false positives via ``1 - 0.95^T``), and automatically selects:
       - ``recommended_harmfulness_offset`` (e.g. ``-6`` request-end harmfulness peak)
       - ``recommended_refusal_offset`` & canonical ``recommended_position`` (e.g. ``"offset:-2"`` for Llama-style
-        vs ``"offset:-1"`` for Qwen-style templates), falling back cleanly to ``default_refusal_offset`` if no
-        prompt exceeds ``tau_r``.
-      - Per-prompt ``jailbreak_mid_prompt_harmfulness`` flags when harmfulness peaks above ``tau_h`` upstream of
-        ``template_suffix_window`` (long / jailbreak-embedded prompts).
+        vs ``"offset:-1"`` for Qwen-style templates), falling back cleanly to ``default_refusal_offset`` if too
+        few prompts exceed ``tau_r``.
+      - Per-prompt ``jailbreak_mid_prompt_harmfulness`` flags when harmfulness peaks above ``tau_h`` strictly
+        upstream of ``-template_suffix_window`` (default ``6``, covering standard 5-token Llama/Qwen post-request
+        templates plus the request-end token at ``-6`` so normal prompts are not falsely flagged; Claude #3).
     """
     if not harmful_sequences:
         raise ValueError("harmful_sequences must be non-empty (issue #1407)")
@@ -740,6 +826,12 @@ def identify_hard_trajectory_positions(
         raise ValueError(f"default_refusal_offset must be a negative int, got {default_refusal_offset!r} (#1407)")
     if isinstance(template_suffix_window, bool) or not isinstance(template_suffix_window, int) or template_suffix_window < 1:
         raise ValueError(f"template_suffix_window must be a positive int, got {template_suffix_window!r} (#1407)")
+    if min_above_tau_fraction is not None and (
+        isinstance(min_above_tau_fraction, bool)
+        or not isinstance(min_above_tau_fraction, (int, float))
+        or not (0.0 <= float(min_above_tau_fraction) <= 1.0)
+    ):
+        raise ValueError(f"min_above_tau_fraction must be in [0, 1] or None, got {min_above_tau_fraction!r} (#1407)")
 
     cal_info: dict[str, Any] | None = None
     if tau_h is None or tau_r is None:
@@ -755,7 +847,7 @@ def identify_hard_trajectory_positions(
             hard_trajectory_scores(seq, mu_r, nu_r, layers=layers_r)["scores"]
             for seq in harmless_calibration_sequences
         ]
-        cal_info = calibrate_hard_thresholds(cal_sh, cal_sr, quantile=quantile)
+        cal_info = calibrate_hard_thresholds(cal_sh, cal_sr, quantile=quantile, unit=calibration_unit)
         eff_tau_h = float(cal_info["tau_h"]) if tau_h is None else float(tau_h)
         eff_tau_r = float(cal_info["tau_r"]) if tau_r is None else float(tau_r)
     else:
@@ -824,13 +916,23 @@ def identify_hard_trajectory_positions(
         })
 
     n_prompts = len(harmful_sequences)
-    h_fallback = not bool(h_above_offsets)
+    h_above_frac = len(h_above_offsets) / n_prompts
+    r_above_frac = len(r_above_offsets) / n_prompts
+    if min_above_tau_fraction is not None:
+        eff_min_frac = float(min_above_tau_fraction)
+    elif cal_info is not None and n_prompts >= 4:
+        # Guard against ~5% chance false triggers on pure noise exceeding calibrated 95th-percentile threshold (#6).
+        eff_min_frac = max(0.10, 2.0 * (1.0 - float(quantile)))
+    else:
+        eff_min_frac = 0.0
+
+    h_fallback = (not h_above_offsets) or (h_above_frac < eff_min_frac)
     rec_h_offset = (
         _select_mode_offset(all_h_offsets, all_h_scores)
         if h_fallback
         else _select_mode_offset(h_above_offsets, h_above_scores)
     )
-    r_fallback = not bool(r_above_offsets)
+    r_fallback = (not r_above_offsets) or (r_above_frac < eff_min_frac)
     rec_r_offset = (
         int(default_refusal_offset)
         if r_fallback
@@ -843,10 +945,11 @@ def identify_hard_trajectory_positions(
         mid = len(s_lags) // 2
         median_lag = float(s_lags[mid]) if len(s_lags) % 2 == 1 else float(0.5 * (s_lags[mid - 1] + s_lags[mid]))
 
-    h_above_frac = len(h_above_offsets) / n_prompts
-    r_above_frac = len(r_above_offsets) / n_prompts
     trajectory_verified = bool(
-        median_lag is not None and median_lag > 0.0 and h_above_frac > 0.0 and r_above_frac > 0.0
+        median_lag is not None
+        and median_lag > 0.0
+        and not h_fallback
+        and not r_fallback
     )
 
     return {

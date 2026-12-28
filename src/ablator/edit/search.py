@@ -7727,7 +7727,7 @@ class StrengthSearch:
         sampled = int(getattr(self, "tpe_trials", 0) or 0) if tpe else 1 + int(iterations) + floor_probe
         grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
         per_stage = sampled + grid + 1
-        input_side = getattr(self, "targets", "out") == "out+qkv"
+        input_side = target_has_input_side(getattr(self, "targets", "out"))
         alpha_in = getattr(self, "alpha_in", None)
         searched_stages = 3 if (input_side and alpha_in is None) else 2
         fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0

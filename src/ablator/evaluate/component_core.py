@@ -643,12 +643,14 @@ def run_single_backward_elimination(
         # Mandatory Stage-2 actual-ASR causal check for negative-contribution MLPs (alpha_c < 0;
         # Siu et al., COLM 2026, arXiv:2610.06903; issue #1407):
         # Naively dropping negative-contribution MLPs by proxy sign alone can drop actual ASR by ~0.10 due to
-        # nonlinear downstream interactions. Every Stage-1-pruned negative-contribution MLP is explicitly checked
-        # against the real behavioral Stage-2 evaluator and restored whenever removing it hurts actual ASR past
-        # the behavioral ceiling / tau budget.
+        # nonlinear downstream interactions (including synergistic pairs of negative MLPs; Codex P1).
+        # Every Stage-1-pruned negative-contribution MLP is therefore re-included together into Stage 2 so
+        # ALL negative-contribution MLPs are decided strictly by Stage-2 joint behavioral ASR elimination,
+        # never dropped by Stage-1 proxy sign alone.
         if verify_negative_contribution_mlps:
             current_set = set(current)
             mlp_cands = [c for c in cand_list if _is_mlp_component_id(c)]
+            pruned_neg_mlps: list[tuple[str, float, str]] = []
             for comp in mlp_cands:
                 if component_contributions is not None and comp in component_contributions:
                     alpha_c = float(component_contributions[comp])
@@ -664,7 +666,6 @@ def run_single_backward_elimination(
                     continue
 
                 if comp in current_set:
-                    # Still present entering Stage 2: will be evaluated strictly by Stage-2 behavioral elimination.
                     negative_mlp_audit.append(
                         {
                             "component": comp,
@@ -679,37 +680,31 @@ def run_single_backward_elimination(
                             "survived_final_set": False,
                         }
                     )
-                    continue
-
-                r_without = _eval_refusal(current)
-                with_comp = [c for c in cand_list if c in current_set or c == comp]
-                r_with = _eval_refusal(with_comp)
-                asr_drop = float(r_without - r_with)  # positive => removing comp increases refusal / drops ASR
-                must_retain = bool(
-                    asr_drop > _ZERO_EPS
-                    and (r_without > behavioral_ceiling + _TIE_EPS or asr_drop > t2 + _TIE_EPS)
-                )
-                if must_retain:
-                    current_set.add(comp)
-                    current = with_comp
-                    stage2_start_refusal = r_with
-                    decision = "retained_by_stage2_asr"
                 else:
-                    decision = "pruned_after_stage2_asr"
-                negative_mlp_audit.append(
-                    {
-                        "component": comp,
-                        "alpha_c": alpha_c,
-                        "alpha_source": alpha_source,
-                        "pruned_in_stage1_by_proxy": True,
-                        "stage2_causal_checked": True,
-                        "refusal_without": r_without,
-                        "refusal_with": r_with,
-                        "asr_drop_if_removed": asr_drop,
-                        "decision": decision,
-                        "survived_final_set": False,
-                    }
-                )
+                    pruned_neg_mlps.append((comp, alpha_c, alpha_source))
+
+            if pruned_neg_mlps:
+                # Re-include ALL Stage-1-pruned negative MLPs together so interacting/synergistic pairs are
+                # verified jointly in Stage 2 rather than tested in isolation without each other (Codex P1).
+                for comp, _alpha_c, _src in pruned_neg_mlps:
+                    current_set.add(comp)
+                current = [c for c in cand_list if c in current_set]
+                stage2_start_refusal = _eval_refusal(current)
+                for comp, alpha_c, alpha_source in pruned_neg_mlps:
+                    negative_mlp_audit.append(
+                        {
+                            "component": comp,
+                            "alpha_c": alpha_c,
+                            "alpha_source": alpha_source,
+                            "pruned_in_stage1_by_proxy": True,
+                            "stage2_causal_checked": True,
+                            "refusal_without": None,
+                            "refusal_with": stage2_start_refusal,
+                            "asr_drop_if_removed": None,
+                            "decision": "carried_into_stage2",
+                            "survived_final_set": False,
+                        }
+                    )
 
         def _is_behaviorally_sufficient(rate: float, subset: Sequence[str]) -> bool:
             return (
@@ -718,7 +713,11 @@ def run_single_backward_elimination(
                 and rate < base_refusal_rate - _ZERO_EPS
             )
 
-        if not _is_behaviorally_sufficient(stage2_start_refusal, current) and stage1_history:
+        if (
+            not _is_behaviorally_sufficient(stage2_start_refusal, current)
+            and not _is_behaviorally_sufficient(stage1_refusal_rate, stage1_set)
+            and stage1_history
+        ):
             # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
             # until the behavioral sufficiency criterion holds.
             stage1_recovered = True
@@ -741,7 +740,8 @@ def run_single_backward_elimination(
                 if _is_behaviorally_sufficient(r_rec, current):
                     break
 
-        max_allowed_refusal = min(min(stage2_start_refusal, full_refusal_rate) + t2, max_suff)
+        best_start_refusal = min(stage2_start_refusal, stage1_refusal_rate, full_refusal_rate)
+        max_allowed_refusal = min(best_start_refusal + t2, max_suff)
         stage2_history = []
         final_refusal = stage2_start_refusal
 
@@ -757,7 +757,12 @@ def run_single_backward_elimination(
             tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
             chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
 
-            if chosen_refusal <= max_allowed_refusal + _TIE_EPS and chosen_refusal < base_refusal_rate - _ZERO_EPS:
+            improves_excess = (
+                final_refusal > max_allowed_refusal + _TIE_EPS and chosen_refusal < final_refusal - _ZERO_EPS
+            )
+            if (
+                chosen_refusal <= max_allowed_refusal + _TIE_EPS and chosen_refusal < base_refusal_rate - _ZERO_EPS
+            ) or improves_excess:
                 step2 += 1
                 current.remove(chosen_comp_s2)
                 final_refusal = chosen_refusal
@@ -780,20 +785,27 @@ def run_single_backward_elimination(
             sufficiency_status = "final_set_did_not_suppress_refusal"
             sufficient_set = []
         final_lookup = set(sufficient_set)
+        refusal_of_final_set = final_refusal if sufficient else base_refusal_rate
         for row in negative_mlp_audit:
-            survived = row["component"] in final_lookup
+            comp = str(row["component"])
+            survived = comp in final_lookup
             row["survived_final_set"] = survived
-            if row["decision"] == "carried_into_stage2":
-                row["decision"] = "retained_by_stage2_asr" if survived else "pruned_after_stage2_asr"
-            elif survived and row["decision"] == "pruned_after_stage2_asr":
-                # Restored during reverse recovery (e.g. synergy with another recovered component) and kept by Stage 2.
+            # Final decision & leave-one-out / add-back causal ASR delta strictly reflect the Stage-2 outcome
+            # (fixes Claude #5 so a pruned MLP can never be labeled retained_by_stage2_asr).
+            if survived:
                 row["decision"] = "retained_by_stage2_asr"
-                if sufficient_set:
-                    loo_sub = [c for c in sufficient_set if c != row["component"]]
-                    r_without_final = _eval_refusal(loo_sub)
-                    row["refusal_without"] = r_without_final
-                    row["refusal_with"] = final_refusal
-                    row["asr_drop_if_removed"] = float(r_without_final - final_refusal)
+                loo_sub = [c for c in sufficient_set if c != comp]
+                r_without_final = _eval_refusal(loo_sub)
+                row["refusal_without"] = r_without_final
+                row["refusal_with"] = refusal_of_final_set
+                row["asr_drop_if_removed"] = float(r_without_final - refusal_of_final_set)
+            else:
+                row["decision"] = "pruned_after_stage2_asr"
+                with_sub = [c for c in cand_list if c in final_lookup or c == comp]
+                r_with_final = _eval_refusal(with_sub)
+                row["refusal_without"] = refusal_of_final_set
+                row["refusal_with"] = r_with_final
+                row["asr_drop_if_removed"] = float(refusal_of_final_set - r_with_final)
 
     elapsed_seconds = time.perf_counter() - t_start
 
@@ -1615,7 +1627,8 @@ def prune_coordinate_dimensions(
     """Two-stage backward greedy coordinate-axis dimension pruning (Siu et al., COLM 2026, arXiv:2610.06903; #1407).
 
     - **Stage 1 (projection retention ``alpha=0.95``)**: Prunes least-impactful coordinate axes (or blocks of
-      size ``block_size``) while retained directional energy ``sum_{j in S} r_hat_j^2 >= stage1_alpha`` (or
+      size ``block_size``) while retained directional squared-energy ``sum_{j in S} r_hat_j^2 = cos^2(r_S, r_hat)
+      >= stage1_alpha`` (which strictly implies ``cos(r_S, r_hat) >= sqrt(stage1_alpha) >= stage1_alpha``; or
       custom ``proxy_fn`` retained reduction ``>= stage1_alpha``).
     - **Stage 2 (validation ASR drop cap ``tau=0.05``)**: Using ``asr_fn(kept_dims)`` (or ``1 - refusal_fn``),
       recovers Stage-1-pruned dimensions in reverse order if Stage-1 dropped ASR by ``> stage2_tau``, then

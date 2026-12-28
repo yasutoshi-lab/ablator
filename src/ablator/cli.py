@@ -7964,6 +7964,11 @@ def _cmd_edit_body(
             else {}
         ),
         **(
+            {"mla_value_path_notes": (search.modules or {}).get("mla_value_path_notes")}
+            if (search.modules or {}).get("mla_value_path_notes")
+            else {}
+        ),
+        **(
             {"vlm_key_caveat": (search.modules or {}).get("vlm_key_caveat")}
             if (search.modules or {}).get("vlm_key_caveat")
             else {}
