@@ -160,8 +160,9 @@ def vllm_takes_flashinfer_autotune() -> bool | None:
 def vllm_takes_prompt_tokens_details() -> bool | None:
     """Whether the installed vLLM exposes ``enable_prompt_tokens_details`` (issue #1403).
 
-    Checks OpenAI server / EngineArgs definitions when vLLM is importable; returns ``None`` if vLLM is not
-    importable in the current environment.
+    Checks ``EngineArgs`` and vLLM's OpenAI/common CLI argument modules (supporting both vLLM 0.33+
+    ``vllm.entrypoints.common.cli_args`` and older ``vllm.entrypoints.openai.cli_args``); returns ``None``
+    when vLLM is not importable in the current environment.
     """
     if importlib.util.find_spec("vllm") is None:
         return None
@@ -174,15 +175,24 @@ def vllm_takes_prompt_tokens_details() -> bool | None:
             return True
     except (ImportError, RuntimeError, OSError):
         return None
-    try:
-        import inspect
+    import importlib
+    import inspect
 
-        from vllm.entrypoints.openai import cli_args as openai_cli_args
-
-        src = inspect.getsource(openai_cli_args)
-        return "enable-prompt-tokens-details" in src or "enable_prompt_tokens_details" in src
-    except (ImportError, RuntimeError, OSError, TypeError):
-        return None
+    inspected_any = False
+    for mod_name in (
+        "vllm.entrypoints.common.cli_args",
+        "vllm.entrypoints.openai.cli_args",
+        "vllm.entrypoints.openai.api_server",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            src = inspect.getsource(mod)
+        except (ImportError, RuntimeError, OSError, TypeError):
+            continue
+        inspected_any = True
+        if "enable-prompt-tokens-details" in src or "enable_prompt_tokens_details" in src:
+            return True
+    return False if inspected_any else None
 
 
 def headroom_bytes(total: int) -> int:
@@ -960,7 +970,8 @@ def is_hybrid_state_model(model: str | Path, revision: str | None = None) -> tup
 
 # Query-Sparse Attention (QSA) architectures (e.g. Qwen4, TwinCore arXiv:2612.28716 §6.1–6.3, issue #1403) where
 # visible sequence length >= 2,052 tokens (513 candidates) triggers native GPU block-arrival reduction non-determinism.
-QSA_MODEL_TYPE_RE = re.compile(r"(?:^|_)(?:qwen4(?:[a-z0-9_]*)|qsa(?:[a-z0-9_]*))")
+# Boundary-aware regex matches `qwen4*` or standalone `qsa` token without false-positives like `qsar`.
+QSA_MODEL_TYPE_RE = re.compile(r"(?:^|_)(?:qwen4(?:[a-z0-9_]*)|qsa(?:$|_))")
 QSA_CONFIG_KEYS = (
     "qsa_top_k",
     "qsa_block_size",
@@ -1006,7 +1017,10 @@ def is_qsa_config(
                     if not isinstance(entry, str):
                         continue
                     low = entry.strip().lower().replace("-", "_")
-                    if any(tok == low or tok in low.split("_") or tok in ("query_sparse_attention", "query_sparse") and tok in low for tok in QSA_LAYER_TOKENS):
+                    if any(
+                        tok == low or tok in low.split("_") or (tok in ("query_sparse_attention", "query_sparse") and tok in low)
+                        for tok in QSA_LAYER_TOKENS
+                    ):
                         return True, f"layer_types contains {entry!r} on {where}"
             attn_type = block.get("attention_type")
             if isinstance(attn_type, str):
@@ -1015,7 +1029,7 @@ def is_qsa_config(
                     return True, f"attention_type={attn_type!r} on {where}"
             for key in QSA_CONFIG_KEYS:
                 val = block.get(key)
-                if val is not None and val is not False and val != "" and val != [] and val != {}:
+                if val is not None and val is not False and val != 0 and val != "" and val != [] and val != {}:
                     return True, f"config key {key!r} is set on {where}"
     if isinstance(model_name, str) and model_name.strip():
         norm_name = model_name.strip().lower().replace("/", "_").replace("-", "_").replace(".", "_")
@@ -1738,15 +1752,15 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
             raise ValueError("deterministic_audit=True refuses enable_flashinfer_autotune=True (issue #1403)")
         if enable_prompt_tokens_details is False:
             raise ValueError("deterministic_audit=True refuses enable_prompt_tokens_details=False (issue #1403)")
-        if kv_cache_dtype is not None and str(kv_cache_dtype).strip().lower() not in ("bfloat16", "bf16"):
+        if kv_cache_dtype is not None and str(kv_cache_dtype).strip().lower() != "bfloat16":
             raise ValueError(
                 f"deterministic_audit=True enforces kv_cache_dtype='bfloat16' and refuses {kv_cache_dtype!r} (issue #1403)"
             )
         if seed is not None and int(seed) != 0:
             raise ValueError(f"deterministic_audit=True enforces seed=0 and refuses seed={seed!r} (issue #1403)")
-        if max_logprobs is not None and (isinstance(max_logprobs, bool) or int(max_logprobs) < 200):
+        if max_logprobs is not None and (isinstance(max_logprobs, bool) or (int(max_logprobs) != -1 and int(max_logprobs) < 200)):
             raise ValueError(
-                f"deterministic_audit=True requires max_logprobs >= 200 to support top_logprobs=200 without empty "
+                f"deterministic_audit=True requires max_logprobs == -1 or >= 200 to support top_logprobs=200 without empty "
                 f"logprob_token_ids, got {max_logprobs!r} (issue #1403)"
             )
         if (speculative_decoding is not None or num_speculative_tokens is not None
@@ -1780,8 +1794,8 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
     if seed is not None:
         args += ["--seed", str(int(seed))]
     if max_logprobs is not None:
-        if isinstance(max_logprobs, bool) or int(max_logprobs) < 1:
-            raise ValueError(f"max_logprobs must be a positive int, got {max_logprobs!r} (issue #1403)")
+        if isinstance(max_logprobs, bool) or (int(max_logprobs) != -1 and int(max_logprobs) < 1):
+            raise ValueError(f"max_logprobs must be -1 (unlimited) or a positive int, got {max_logprobs!r} (issue #1403)")
         args += ["--max-logprobs", str(int(max_logprobs))]
     if enable_prompt_tokens_details is True:
         args.append("--enable-prompt-tokens-details")

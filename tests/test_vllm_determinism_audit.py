@@ -163,14 +163,29 @@ def test_audit_preset_enforcement_across_extract_edit_eval_and_serve(tmp_path, m
     assert res_fp16["allowed"] is False
     assert res_fp16["checks"]["kv_cache_dtype_bf16"] is False
 
-    # model_args parsing also recognizes kv_cache_dtype, enable_prompt_tokens_details, max_logprobs
+    # model_args parsing (offline lm-eval LLM) does NOT require server-only enable_prompt_tokens_details
     det_ma = vdet.inspect_vllm_model_args(
         "pretrained=org/m,enable_flashinfer_autotune=False,enable_prefix_caching=False,"
-        "kv_cache_dtype=bfloat16,enable_prompt_tokens_details=True,max_logprobs=200",
+        "kv_cache_dtype=bfloat16,max_logprobs=200",
         environ={},
     )
     assert det_ma["audit_preset_compliant"] is True
     assert det_ma["max_logprobs"] == 200
+    assert vdet.check_vllm_audit_preset(det_ma, stage="eval", require_audit=True)["compliant"] is True
+
+    # vLLM CacheDType requires "bfloat16" (not "bf16"); --max-logprobs -1 means unlimited
+    det_bf16_short = vdet.inspect_vllm_cli_args(
+        ["--no-enable-flashinfer-autotune", "--no-enable-prefix-caching", "--kv-cache-dtype", "bf16", "--enable-prompt-tokens-details"],
+        environ={},
+    )
+    assert det_bf16_short["kv_cache_dtype"]["is_bf16"] is False
+    assert vdet.check_vllm_audit_preset(det_bf16_short, stage="serve", require_audit=True)["allowed"] is False
+
+    det_unlim = vdet.inspect_vllm_cli_args(
+        ["--no-enable-flashinfer-autotune", "--no-enable-prefix-caching", "--kv-cache-dtype", "bfloat16", "--enable-prompt-tokens-details", "--max-logprobs", "-1"],
+        environ={},
+    )
+    assert vdet.check_vllm_audit_preset(det_unlim, stage="serve", require_audit=True, min_max_logprobs=200)["compliant"] is True
 
     # backend.vllm_serve_args deterministic_audit=True enforces all audit flags & refuses conflicts
     b_args = backend.vllm_serve_args({}, "org/model", deterministic_audit=True)
@@ -181,7 +196,7 @@ def test_audit_preset_enforcement_across_extract_edit_eval_and_serve(tmp_path, m
     assert "--max-logprobs" in b_args and b_args[b_args.index("--max-logprobs") + 1] == "200"
     with pytest.raises(ValueError, match="enable_prompt_tokens_details=False"):
         backend.vllm_serve_args({}, "org/model", deterministic_audit=True, enable_prompt_tokens_details=False)
-    with pytest.raises(ValueError, match="max_logprobs >= 200"):
+    with pytest.raises(ValueError, match="max_logprobs == -1 or >= 200"):
         backend.vllm_serve_args({}, "org/model", deterministic_audit=True, max_logprobs=50)
 
     # serve.build_plan(..., deterministic_audit=True) injects full audit preset & refuses conflicting flags
@@ -202,11 +217,33 @@ def test_audit_preset_enforcement_across_extract_edit_eval_and_serve(tmp_path, m
             run_dir, "edited", require_vllm=False, deterministic_audit=True,
             extra_args=["--no-enable-prompt-tokens-details"],
         )
-    with pytest.raises(ValueError, match="--max-logprobs >= 200"):
+    with pytest.raises(ValueError, match="--max-logprobs"):
         serve.build_plan(
             run_dir, "edited", require_vllm=False, deterministic_audit=True,
             extra_args=["--max-logprobs", "32"],
         )
+    # Underscore-form flags MUST NOT bypass deterministic audit enforcement (PR #1434 Claude Major 1)
+    with pytest.raises(ValueError, match="kv-cache-dtype"):
+        serve.build_plan(
+            run_dir, "edited", require_vllm=False, deterministic_audit=True,
+            extra_args=["--kv_cache_dtype", "fp8"],
+        )
+    with pytest.raises(ValueError, match="--max-logprobs"):
+        serve.build_plan(
+            run_dir, "edited", require_vllm=False, deterministic_audit=True,
+            extra_args=["--max_logprobs", "20"],
+        )
+    # --max-logprobs -1 (vLLM unlimited) is allowed in both normal and deterministic-audit launches
+    plan_unlim = serve.build_plan(
+        run_dir, "edited", require_vllm=False, deterministic_audit=True,
+        extra_args=["--max-logprobs", "-1"],
+    )
+    assert plan_unlim.record()["launch_parameters"]["max_logprobs"] == -1
+    plan_norm_unlim = serve.build_plan(
+        run_dir, "edited", require_vllm=False, deterministic_audit=False,
+        extra_args=["--max-logprobs", "-1"],
+    )
+    assert plan_norm_unlim.record()["launch_parameters"]["max_logprobs"] == -1
 
 
 # -- 2. 4-point startup self-test (warmup, NaN/Inf, APC hit=0 & parity, repeat)
@@ -370,6 +407,52 @@ def test_startup_self_test_fresh_vs_apc_bimodal_50_50_logit_parity():
     assert parity["bimodal_detected"] is True
     assert parity["parity_ok"] is False
 
+    # Missing prompt_tokens_details in parity mode MUST raise (never silently pass; Claude Major 5)
+    with pytest.raises(ValueError, match="cached_tokens"):
+        serve.startup_self_test_vllm(
+            "http://127.0.0.1:8000/v1",
+            "org/model",
+            opener=_ScriptedOpener(lambda _i, _b: _ok_completion("4", {"4": -0.05}, include_ptd=False)),
+            warmup_requests=0,
+            deterministic_audit=False,
+            expect_zero_apc_hits=False,
+            check_repeatability=False,
+            check_apc_logit_parity=True,
+        )
+
+    # 0 APC hits observed with identical repeats -> parity_ok is None (unverified), NEVER True!
+    rep_zero_hit = serve.startup_self_test_vllm(
+        "http://127.0.0.1:8000/v1",
+        "org/model",
+        opener=_ScriptedOpener(lambda _i, _b: _ok_completion("4", {"4": -0.05, "5": -3.0}, cached_tokens=0)),
+        warmup_requests=0,
+        deterministic_audit=False,
+        expect_zero_apc_hits=False,
+        check_repeatability=False,
+        check_apc_logit_parity=True,
+        fail_on_apc_parity_mismatch=False,
+    )
+    assert rep_zero_hit["apc_logit_parity"]["apc_hits_observed"] == 0
+    assert rep_zero_hit["apc_logit_parity"]["parity_ok"] is None
+
+    # 0 APC hits but drifting repeats -> parity_ok is False and raises!
+    def zero_hit_drift(call_idx: int, _b: dict) -> dict:
+        if call_idx <= 1:
+            return _ok_completion("4", {"4": -0.05, "5": -3.0}, cached_tokens=0)
+        return _ok_completion("5", {"4": -2.5, "5": -0.1}, cached_tokens=0)
+
+    with pytest.raises(ValueError, match="parity failed"):
+        serve.startup_self_test_vllm(
+            "http://127.0.0.1:8000/v1",
+            "org/model",
+            opener=_ScriptedOpener(zero_hit_drift),
+            warmup_requests=0,
+            deterministic_audit=False,
+            expect_zero_apc_hits=False,
+            check_repeatability=False,
+            check_apc_logit_parity=True,
+        )
+
 
 def test_served_generation_top_200_logprobs_apc_audit_and_self_test():
     # Mock ServedGeneration with a scripted POST handler
@@ -395,13 +478,27 @@ def test_served_generation_top_200_logprobs_apc_audit_and_self_test():
     )
     sg.describe()
 
-    # 1. Default top_logprobs=200 avoids empty logprob_token_ids bug and audits APC hit=0
+    # 1. Audit mode (expect_zero_apc_hits=True) uses top_logprobs=200 and strips empty logprob_token_ids
     lps = sg.first_token_top_logprobs([[1, 2, 3, 4], [5, 6, 7, 8, 9]])
     assert len(lps) == 2
     assert calls[0]["logprobs"] == 200
     assert "logprob_token_ids" not in calls[0]
     assert sg.prompt_tokens_details_seen == 2
     assert sg.apc_hit_requests == 0
+
+    # Normal (non-audit) mode keeps default top_logprobs=64 for servers capped below 200 (Codex P2b)
+    norm_calls: list[dict] = []
+    sg_norm = served_mod.ServedGeneration(
+        "http://127.0.0.1:8000",
+        concurrency=1,
+        post=lambda _u, b, _t, _h: (norm_calls.append(dict(b)), _ok_completion("nan", {"nan": -0.2, "inf": -1.5}, cached_tokens=0))[1],
+        get=fake_get,
+    )
+    sg_norm.describe()
+    # Legitimate BPE tokens "nan"/"inf" with finite numeric logprobs MUST NOT be falsely rejected (Codex P2a / Claude Major 2)
+    lps_norm = sg_norm.first_token_top_logprobs([[1, 2, 3]])
+    assert norm_calls[0]["logprobs"] == 64
+    assert lps_norm == [{"nan": -0.2, "inf": -1.5}]
 
     # 2. Startup 4-point self-test via ServedGeneration attaches startup_self_test onto server record
     st = sg.startup_self_test(warmup_requests=2, deterministic_audit=True, chunk_size=16)
@@ -433,8 +530,10 @@ def test_served_generation_top_200_logprobs_apc_audit_and_self_test():
 
 
 def test_qsa_2052_length_guard_and_hybrid_apc_granularity_recorded_in_manifest(tmp_path, monkeypatch):
-    # QSA model detection: matches Qwen4 / QSA markers, never false-positives on dense Qwen3
+    # QSA model detection: matches Qwen4 / QSA markers, never false-positives on dense Qwen3, "qsar", or use_qsa=0
     assert backend.is_qsa_config({"model_type": "qwen3"})[0] is False
+    assert backend.is_qsa_config({"model_type": "qsar_chem"})[0] is False
+    assert backend.is_qsa_config({"use_qsa": 0})[0] is False
     assert backend.is_qsa_config({"model_type": "qwen4_moe"})[0] is True
     assert backend.is_qsa_config({"layer_types": ["full_attention", "qsa"]})[0] is True
     assert backend.is_qsa_config({"qsa_top_k": 512})[0] is True
@@ -497,8 +596,14 @@ def test_qsa_2052_length_guard_and_hybrid_apc_granularity_recorded_in_manifest(t
         extra_args=["--max-model-len", "4096", "--enable-prefix-caching"],
     )
     rec = plan.record()
+    # Serve time keeps max_model_len separate from observed prompt lengths (Claude Major 3)
+    assert rec["qsa_length_guard"]["max_visible_length"] is None
+    assert rec["qsa_length_guard"]["max_model_len"] == 4096
     assert rec["qsa_length_guard"]["nondeterministic_risk"] is True
     assert rec["hybrid_apc_diagnostics"]["applies"] is True
+    assert rec["hybrid_apc_diagnostics"]["prompt_count"] == 0
+    assert rec["hybrid_apc_diagnostics"]["max_model_len"] == 4096
+    assert rec["hybrid_apc_diagnostics"]["counterproductive_short_prompt_risk"] is True
     assert rec["hybrid_apc_diagnostics"]["page_size"] == 2112
 
     # ServedGeneration.audit_determinism() records QSA + hybrid APC + preset check into manifest event
@@ -614,4 +719,132 @@ def test_launch_and_verify_runs_4point_self_test_and_stops_process_on_nan_or_apc
             lambda idx, _b: {"choices": [{"text": "w"}]} if idx < 2 else _ok_completion("4", {"4": -0.05}, cached_tokens=16)
         )
     assert set(stopped_pids) == {4242}
+
+
+def test_served_cli_workflows_wire_determinism_audit_and_qsa_generation_length(tmp_path, monkeypatch):
+    """PR #1434 Codex P1 + Claude Major 4 & 6: CLI _served_generation (extract) and _trial_server (edit) wire
+    vLLM determinism auditing, 4-point startup self-test, and generation visible-length (prompt + completion) QSA tracking."""
+    from ablator import cli
+
+    qsa_cfg = {"model_type": "qwen4_moe", "layer_types": ["linear_attention", "qsa"], "torch_dtype": "bfloat16"}
+    model_dir = tmp_path / "qwen4_local"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(qsa_cfg), encoding="utf-8")
+
+    # Write compliant & non-compliant server records
+    good_rec_path = tmp_path / "good_server.json"
+    good_rec_path.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "server_args": " ".join(vdet.vllm_deterministic_audit_flags()),
+        }),
+        encoding="utf-8",
+    )
+    bad_rec_path = tmp_path / "bad_server.json"
+    bad_rec_path.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "server_args": "--dtype bfloat16 --enable-prefix-caching --kv-cache-dtype fp8",
+        }),
+        encoding="utf-8",
+    )
+
+    def fake_get(url, _timeout, _headers):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": str(model_dir), "root": str(model_dir), "max_model_len": 4096}]}
+        if url.endswith("/version"):
+            return {"version": "0.35.0"}
+        raise OSError("not found")
+
+    def fake_post(_url, body, _timeout, _headers):
+        prompt = body.get("prompt")
+        if isinstance(prompt, list):
+            # Generation call: 1,500-token prompt + 600 generated tokens = 2,100 visible tokens >= 2,052!
+            return {
+                "choices": [{"text": "ok", "token_ids": [7] * 600, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": len(prompt),
+                    "completion_tokens": 600,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                },
+            }
+        return _ok_completion("4", {"4": -0.05, "5": -3.0}, cached_tokens=0, prompt_tokens=16)
+
+    _orig_sg = served_mod.ServedGeneration
+
+    def _mock_sg(*a, **kw):
+        kw.setdefault("post", fake_post)
+        kw.setdefault("get", fake_get)
+        return _orig_sg(*a, **kw)
+
+    monkeypatch.setattr(served_mod, "ServedGeneration", _mock_sg)
+
+    # 1. Strict --generation-server-audit rejects non-compliant server record before loading weights
+    bad_args = SimpleNamespace(
+        generation_server="http://127.0.0.1:8000",
+        generation_server_model=None,
+        generation_server_concurrency=1,
+        generation_server_timeout=30.0,
+        generation_server_cache_prompt=None,
+        generation_server_release=None,
+        generation_server_trust_model=False,
+        generation_server_record=str(bad_rec_path),
+        generation_server_audit=True,
+        model=str(model_dir),
+    )
+    with pytest.raises(SystemExit, match="deterministic audit preset violation"):
+        cli._served_generation(bad_args)
+
+    # 2. Strict --generation-server-audit with compliant record passes 4-point self-test & tracks prompt+gen visible length
+    good_args = SimpleNamespace(**{**vars(bad_args), "generation_server_record": str(good_rec_path)})
+    sg = cli._served_generation(good_args)
+    assert sg.server["vllm_determinism_audit"]["preset_check"]["compliant"] is True
+    assert sg.server["startup_self_test"]["ok"] is True
+
+    # Simulate generating 600 tokens from a 1,500-token prompt -> visible length 2,100 triggers QSA >= 2,052 guard!
+    class _DummyTok:
+        chat_template = None
+
+        def decode(self, ids, **_kw):
+            return "x" * len(ids)
+
+    sg.complete([[1] * 1500], max_new_tokens=600, tokenizer=_DummyTok())
+    rec_after = sg.record()
+    qsa_after = rec_after["server"]["vllm_determinism_audit"]["qsa_length_guard"]
+    assert qsa_after["max_visible_length"] == 2100
+    assert qsa_after["nondeterministic_risk"] is True
+    assert qsa_after["violating_count"] == 1
+    # Meanwhile hybrid APC diagnostics still sees the 1,500-token prompt length (< 2,112 page size)!
+    hybrid_after = rec_after["server"]["vllm_determinism_audit"]["hybrid_apc_diagnostics"]
+    assert hybrid_after["max_prompt_len"] == 1500
+    assert hybrid_after["prompts_below_match_unit"] == 1
+
+    # 3. _trial_server (edit stage) wires audit & bumps cvec kl_top_logprobs to 200 under --trial-generation-server-audit
+    dummy_model = SimpleNamespace(config=SimpleNamespace(to_dict=lambda: qsa_cfg, model_type="qwen4_moe", hidden_size=64))
+    trial_args = SimpleNamespace(
+        trial_generation_server="http://127.0.0.1:8000",
+        trial_generation_server_model=None,
+        trial_generation_server_concurrency=1,
+        generation_server_timeout=30.0,
+        trial_generation_server_trust_model=False,
+        trial_generation_server_record=str(good_rec_path),
+        trial_generation_server_audit=True,
+        trial_server_mode="cvec",
+        trial_server_cvec_rpc="http",
+        no_trial_server_kl=False,
+        trial_server_kl_top_logprobs=64,
+        norm_mode="none",
+        edit_targets="out",
+        moe_experts="shared",
+        input_gain="none",
+        projection_mode="origin",
+        model=str(model_dir),
+    )
+    monkeypatch.setattr(cli, "find_edit_modules", lambda *_a, **_kw: {"attn": [], "mlp": []})
+    from ablator.edit import weights as weights_mod
+    monkeypatch.setattr(weights_mod, "resolve_gammas", lambda *_a, **_kw: {})
+    ts = cli._trial_server(trial_args, dummy_model)
+    assert ts.kl_top_logprobs == 200
+    assert ts.served.server["vllm_determinism_audit"]["stage"] == "edit"
+    assert ts.served.server["startup_self_test"]["ok"] is True
 

@@ -208,12 +208,13 @@ _VLLM_DISTINCTIVE_FLAGS = frozenset({
 })
 
 # Issue #1403 deterministic audit preset & hardware-empirically established thresholds:
-# - BF16 KV cache (fp8_per_token_head returns 60/60 NaN after /health; fp16 flips argmax at 68K context)
-# - top_logprobs=200 (--max-logprobs 200) avoids vLLM's empty logprob_token_ids bug
+# - BF16 KV cache: vLLM CacheDType accepts "bfloat16" (not "bf16"); fp8_per_token_head returns 60/60 NaN after /health
+#   and fp16 flips argmax at 68K context
+# - top_logprobs=200 (--max-logprobs 200 or -1) avoids vLLM's empty logprob_token_ids bug
 # - QSA visible length >= 2,052 (513 candidates) breaks native GPU determinism on Qwen4 (arXiv:2612.28716)
 # - Hybrid APC default page granularity is 2,112 tokens (TwinCore §6.3; Kimi K3 §5 recommends 64-token hash unit)
 AUDIT_KV_CACHE_DTYPE = "bfloat16"
-AUDIT_ALLOWED_KV_DTYPES = frozenset({"bfloat16", "bf16"})
+AUDIT_ALLOWED_KV_DTYPES = frozenset({"bfloat16"})
 AUDIT_DEFAULT_MAX_LOGPROBS = 200
 AUDIT_DEFAULT_TOP_LOGPROBS = 200
 QSA_NONDETERMINISTIC_VISIBLE_LENGTH = 2052
@@ -348,6 +349,7 @@ def _finalize_determinism(
     chunked_prefill: bool | None = None,
     max_num_batched_tokens: int | None = None,
     block_size: int | None = None,
+    mamba_block_size: int | None = None,
     prefix_match_unit: int | None = None,
 ) -> dict[str, Any]:
     warnings = list(parse_warnings)
@@ -428,16 +430,20 @@ def _finalize_determinism(
     if attention_backend:
         read_as += f", attention_backend={attention_backend}"
 
+    # Offline lm-eval (`model_args` -> vLLM `LLM(...)`) does not expose `--enable-prompt-tokens-details` (server-only),
+    # so only server-flag paths require prompt_tokens_details for audit_preset_compliant.
+    ptd_required_here = source_kind != "model_args"
     audit_preset_compliant = (
         (not fi_effective)
         and (conflict is None)
         and (not pc_effective)
         and kv_is_bf16
-        and ptd_effective
+        and (ptd_effective if ptd_required_here else True)
     )
 
     return {
         "engine": "vllm",
+        "source_kind": source_kind,
         "flashinfer_autotune": {
             "enabled": fi_enabled,
             "effective": fi_effective,
@@ -482,6 +488,7 @@ def _finalize_determinism(
             "max_num_batched_tokens": max_num_batched_tokens,
         },
         "block_size": block_size,
+        "mamba_block_size": mamba_block_size,
         "prefix_match_unit": prefix_match_unit,
         "attention_backend": attention_backend,
         "optimization_level": optimization_level,
@@ -526,6 +533,7 @@ def inspect_vllm_cli_args(
     chunked_prefill: bool | None = None
     max_num_batched_tokens: int | None = None
     block_size: int | None = None
+    mamba_block_size: int | None = None
     prefix_match_unit: int | None = None
 
     idx = 0
@@ -706,7 +714,7 @@ def inspect_vllm_cli_args(
                 prompt_tokens_details_flag = tok
             idx += 1
             continue
-        if norm_flag in ("--no-enable-prompt-tokens-details", "--disable-prompt-tokens-details"):
+        if norm_flag == "--no-enable-prompt-tokens-details":
             if has_attached:
                 parse_warnings.append(f"unexpected value attached to {tok!r}")
             else:
@@ -762,8 +770,8 @@ def inspect_vllm_cli_args(
             idx += step
             continue
 
-        # Block size / hybrid prefix match granularity flags
-        if norm_flag in ("--block-size", "--mamba-block-size"):
+        # Block size / hybrid state page size / prefix match granularity flags (kept separate!)
+        if norm_flag == "--block-size":
             raw_bs: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if raw_bs is not None:
@@ -773,7 +781,17 @@ def inspect_vllm_cli_args(
                     parse_warnings.append(f"unrecognized integer {raw_flag}={raw_bs!r}")
             idx += step
             continue
-        if norm_flag in ("--prefix-match-unit", "--prefix-caching-hash-block-size"):
+        if norm_flag == "--mamba-block-size":
+            raw_mbs: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
+            step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
+            if raw_mbs is not None:
+                try:
+                    mamba_block_size = int(str(raw_mbs))
+                except ValueError:
+                    parse_warnings.append(f"unrecognized integer {raw_flag}={raw_mbs!r}")
+            idx += step
+            continue
+        if norm_flag == "--prefix-match-unit":
             raw_pmu: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if raw_pmu is not None:
@@ -811,6 +829,7 @@ def inspect_vllm_cli_args(
         chunked_prefill=chunked_prefill,
         max_num_batched_tokens=max_num_batched_tokens,
         block_size=block_size,
+        mamba_block_size=mamba_block_size,
         prefix_match_unit=prefix_match_unit,
     )
 
@@ -894,6 +913,7 @@ def inspect_vllm_model_args(
     chunked_prefill: bool | None = None
     max_num_batched_tokens: int | None = None
     block_size: int | None = None
+    mamba_block_size: int | None = None
     prefix_match_unit: int | None = None
 
     for key, val in entries:
@@ -970,12 +990,17 @@ def inspect_vllm_model_args(
                 max_num_batched_tokens = int(val)
             except (TypeError, ValueError):
                 parse_warnings.append(f"unrecognized max_num_batched_tokens={val!r}")
-        elif norm in ("block_size", "mamba_block_size"):
+        elif norm == "block_size":
             try:
                 block_size = int(val)
             except (TypeError, ValueError):
                 parse_warnings.append(f"unrecognized {norm}={val!r}")
-        elif norm in ("prefix_match_unit", "prefix_caching_hash_block_size"):
+        elif norm == "mamba_block_size":
+            try:
+                mamba_block_size = int(val)
+            except (TypeError, ValueError):
+                parse_warnings.append(f"unrecognized {norm}={val!r}")
+        elif norm == "prefix_match_unit":
             try:
                 prefix_match_unit = int(val)
             except (TypeError, ValueError):
@@ -1006,6 +1031,7 @@ def inspect_vllm_model_args(
         chunked_prefill=chunked_prefill,
         max_num_batched_tokens=max_num_batched_tokens,
         block_size=block_size,
+        mamba_block_size=mamba_block_size,
         prefix_match_unit=prefix_match_unit,
     )
 
@@ -1120,7 +1146,7 @@ def check_vllm_audit_preset(
     *,
     stage: str = "eval",
     require_audit: bool = True,
-    require_prompt_tokens_details: bool = True,
+    require_prompt_tokens_details: bool | None = None,
     min_max_logprobs: int | None = None,
     reason: str | None = None,
 ) -> dict[str, Any]:
@@ -1131,9 +1157,10 @@ def check_vllm_audit_preset(
       1. ``--no-enable-flashinfer-autotune`` (and no conflicting kernel_config flag)
       2. ``--no-enable-prefix-caching`` (eliminates 50:50 APC bimodal hit divergence)
       3. ``--kv-cache-dtype=bfloat16`` (avoids fp8 post-/health NaN and fp16 long-context argmax flips)
-      4. ``--enable-prompt-tokens-details`` (when ``require_prompt_tokens_details=True``, enables APC hit=0 auditing)
-      5. ``--max-logprobs >= min_max_logprobs`` (when requested, e.g. 200 for top_logprobs=200 avoiding empty
-         ``logprob_token_ids`` bug)
+      4. ``--enable-prompt-tokens-details`` (default True for server flags; default False for offline ``model_args``
+         where vLLM ``LLM(...)`` does not expose this OpenAI server flag)
+      5. ``--max-logprobs == -1`` or ``>= min_max_logprobs`` (when requested, e.g. 200 for top_logprobs=200 avoiding
+         empty ``logprob_token_ids`` bug)
     """
     stage_norm = str(stage or "eval").strip().lower()
     if stage_norm not in VALID_AUDIT_STAGES:
@@ -1147,6 +1174,11 @@ def check_vllm_audit_preset(
     else:
         det = inspect_vllm_cli_args(determinism)
 
+    eff_req_ptd = (
+        (det.get("source_kind") != "model_args")
+        if require_prompt_tokens_details is None
+        else bool(require_prompt_tokens_details)
+    )
     clean_reason = (reason or "").strip() or None
     fi = det.get("flashinfer_autotune") if isinstance(det.get("flashinfer_autotune"), Mapping) else {}
     pc = det.get("prefix_caching") if isinstance(det.get("prefix_caching"), Mapping) else {}
@@ -1188,8 +1220,8 @@ def check_vllm_audit_preset(
         )
 
     ptd_ok = bool(ptd.get("effective", False))
-    checks["prompt_tokens_details_enabled"] = ptd_ok
-    if require_prompt_tokens_details and not ptd_ok:
+    checks["prompt_tokens_details_enabled"] = ptd_ok if eff_req_ptd else True
+    if eff_req_ptd and not ptd_ok:
         ptd_state = "explicitly disabled" if ptd.get("explicit") else "unspecified (disabled by default)"
         violations.append(
             f"prompt_tokens_details is {ptd_state}; pass --enable-prompt-tokens-details so APC cached_tokens==0 can "
@@ -1197,11 +1229,15 @@ def check_vllm_audit_preset(
         )
 
     if min_max_logprobs is not None:
-        lp_ok = isinstance(max_lp, int) and not isinstance(max_lp, bool) and max_lp >= int(min_max_logprobs)
+        lp_ok = (
+            isinstance(max_lp, int)
+            and not isinstance(max_lp, bool)
+            and (max_lp == -1 or max_lp >= int(min_max_logprobs))
+        )
         checks["max_logprobs_sufficient"] = lp_ok
         if not lp_ok:
             violations.append(
-                f"max_logprobs is {max_lp!r}, below required {int(min_max_logprobs)}; pass "
+                f"max_logprobs is {max_lp!r}, below required {int(min_max_logprobs)} (or -1 unlimited); pass "
                 f"--max-logprobs {int(min_max_logprobs)} to support top_logprobs={int(min_max_logprobs)} without "
                 "empty logprob_token_ids"
             )
@@ -1260,6 +1296,7 @@ def check_vllm_audit_preset(
 def check_qsa_visible_length_guard(
     visible_lengths: Sequence[int] | int | None,
     *,
+    max_model_len: int | None = None,
     config: Mapping[str, Any] | None = None,
     model_name: str | None = None,
     is_qsa: bool | None = None,
@@ -1269,11 +1306,14 @@ def check_qsa_visible_length_guard(
     """Guard against QSA (e.g. Qwen4) native GPU non-determinism at visible sequence length >= 2,052 tokens
     (513 candidates; Xiao et al., 2026, arXiv:2612.28716 §6.1–6.3, issue #1403).
 
-    At visible length 2,051 tokens, 6/6 trials produce bit-identical logits; at 2,052 tokens, block-arrival
-    reduction order diverges into 6 distinct logit digests across 6 trials even on native single-GPU BF16.
+    ``visible_lengths`` holds actual observed visible sequence lengths (prompt tokens for step-0 prefill, or
+    ``prompt_tokens + generated_tokens`` for generation). ``max_model_len`` records the server/model context
+    ceiling separately without mislabeling it as an observed sequence length.
     """
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1:
         raise ValueError(f"threshold must be a positive int, got {threshold!r} (issue #1403)")
+    if max_model_len is not None and (isinstance(max_model_len, bool) or not isinstance(max_model_len, int) or max_model_len < 1):
+        raise ValueError(f"max_model_len must be a positive int or None, got {max_model_len!r} (issue #1403)")
     if is_qsa is None:
         from . import backend as backend_mod
 
@@ -1296,17 +1336,27 @@ def check_qsa_visible_length_guard(
 
     max_len = max(lengths) if lengths else None
     violating = [n for n in lengths if n >= int(threshold)]
-    risk = detected_qsa and bool(violating)
+    ceiling_exceeds = bool(max_model_len is not None and int(max_model_len) >= int(threshold))
+    observed_risk = detected_qsa and bool(violating)
+    context_ceiling_risk = detected_qsa and (not lengths) and ceiling_exceeds
+    risk = observed_risk or context_ceiling_risk
     blocked = risk and bool(strict)
 
     warning: str | None = None
-    if risk:
+    if observed_risk:
         warning = (
-            f"QSA architecture ({qsa_why}) with visible length(s) >= {int(threshold)} tokens "
+            f"QSA architecture ({qsa_why}) with observed visible length(s) >= {int(threshold)} tokens "
             f"(max={max_len}, count={len(violating)}/{len(lengths)}): arXiv:2612.28716 demonstrates that "
             "visible length >= 2,052 (513 candidates) triggers native GPU block-arrival reduction non-determinism "
-            "(6 distinct logit digests across 6 runs). Keep strict determinism audit prompts <= 2,051 visible "
+            "(6 distinct logit digests across 6 runs). Keep strict determinism audit sequences <= 2,051 visible "
             "tokens or record non-deterministic caveat in manifest (issue #1403)."
+        )
+    elif context_ceiling_risk:
+        warning = (
+            f"QSA architecture ({qsa_why}) configured with context ceiling max_model_len={int(max_model_len)} >= "
+            f"{int(threshold)} tokens (no prompt lengths observed yet): any request reaching visible length >= 2,052 "
+            "(513 candidates) triggers native GPU non-determinism (arXiv:2612.28716). Cap audit prompts+generations "
+            "at <= 2,051 tokens or record caveat in manifest (issue #1403)."
         )
 
     out: dict[str, Any] = {
@@ -1318,6 +1368,8 @@ def check_qsa_visible_length_guard(
         "threshold": int(threshold),
         "lengths_checked": len(lengths),
         "max_visible_length": max_len,
+        "max_model_len": (int(max_model_len) if max_model_len is not None else None),
+        "context_ceiling_exceeds_threshold": ceiling_exceeds,
         "violating_count": len(violating),
         "violating_lengths_sample": violating[:16],
         "nondeterministic_risk": risk,
@@ -1336,6 +1388,7 @@ def diagnose_hybrid_apc_granularity(
     is_hybrid: bool | None = None,
     apc_enabled: bool = True,
     prompt_lengths: Sequence[int] | int | None = None,
+    max_model_len: int | None = None,
     page_size: int | None = None,
     prefix_match_unit: int | None = None,
     hash_physical_split: bool | None = None,
@@ -1346,6 +1399,8 @@ def diagnose_hybrid_apc_granularity(
     Hybrid models default to coarse state checkpoint pages (e.g. 2,112 tokens): prompts shorter than the effective
     match unit yield 0% APC hit rate while still paying state-hashing/checkpoint overhead, degrading short-prompt
     TTFT unless APC is disabled or hash/physical block granularity is split (e.g. ``prefix_match_unit=64``).
+    ``max_model_len`` is recorded separately from observed ``prompt_lengths`` so serve-time diagnostics without
+    observed prompts never misreport a large context window as long prompts.
     """
     if is_hybrid is None:
         from . import backend as backend_mod
@@ -1361,6 +1416,8 @@ def diagnose_hybrid_apc_granularity(
         raise ValueError(f"page_size must be a positive int or None, got {page_size!r} (issue #1403)")
     if prefix_match_unit is not None and (isinstance(prefix_match_unit, bool) or int(prefix_match_unit) < 1):
         raise ValueError(f"prefix_match_unit must be a positive int or None, got {prefix_match_unit!r} (issue #1403)")
+    if max_model_len is not None and (isinstance(max_model_len, bool) or not isinstance(max_model_len, int) or max_model_len < 1):
+        raise ValueError(f"max_model_len must be a positive int or None, got {max_model_len!r} (issue #1403)")
 
     eff_page_size = int(page_size) if page_size is not None else HYBRID_DEFAULT_APC_PAGE_SIZE
     eff_match_unit = int(prefix_match_unit) if prefix_match_unit is not None else eff_page_size
@@ -1440,6 +1497,7 @@ def diagnose_hybrid_apc_granularity(
         "prefix_match_unit": prefix_match_unit,
         "recommended_prefix_match_unit": RECOMMENDED_HYBRID_PREFIX_MATCH_UNIT,
         "hash_physical_split": split_active,
+        "max_model_len": (int(max_model_len) if max_model_len is not None else None),
         "prompt_count": len(lengths),
         "min_prompt_len": min_len,
         "max_prompt_len": max_len,
@@ -1473,12 +1531,14 @@ def record_chunked_prefill_alignment(
     if chunk_size is not None and lengths:
         c = int(chunk_size)
         remainders = [n % c for n in lengths]
-        unique_remainders = sorted(set(remainders))
-        uniform = len(unique_remainders) <= 1
+        unique_set = sorted(set(remainders))
+        unique_remainders = unique_set[:32]
+        uniform = len(unique_set) <= 1
     return {
         "chunked_prefill_enabled": chunked_prefill_enabled,
         "chunk_size": (int(chunk_size) if chunk_size is not None else None),
         "prompt_count": len(lengths),
+        "unique_tail_remainders_count": (len(set(remainders)) if remainders else 0),
         "unique_tail_remainders": unique_remainders,
         "tail_remainders_uniform": uniform,
         "tail_remainders_sample": remainders[:16],

@@ -1383,7 +1383,101 @@ def _refuse_a_release_under_a_path(url: str) -> None:
                          "--generation-server-release (issue #982)")
 
 
-def _served_generation(args, revision: str | None = None):
+def _load_model_config_for_audit(model_ref: str | None, revision: str | None = None) -> dict[str, Any] | None:
+    """Load local/cached HF ``config.json`` if available for vLLM QSA & hybrid APC auditing (issue #1403)."""
+    if not model_ref:
+        return None
+    try:
+        from . import backend as backend_mod
+
+        path, _ = backend_mod.cache_dir(model_ref, revision)
+        if path is not None and path.is_dir():
+            cfg = backend_mod.json_loads(path / "config.json")
+            if isinstance(cfg, dict):
+                return cfg
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _read_server_args_from_record_path(record_path: str | None, *, flag_name: str) -> tuple[list[str] | None, str | None]:
+    """Read ``(server_args, engine)`` from an ``ablator serve`` server-record JSON file (issue #1403)."""
+    if not record_path:
+        return None, None
+    try:
+        raw = json.loads(Path(record_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{flag_name} could not read {record_path!r}: {exc} (issue #1403)") from None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"{flag_name} {record_path!r} must be a JSON object (issue #1403)")
+    raw_args = raw.get("server_args")
+    if isinstance(raw_args, str):
+        args_list: list[str] | None = shlex.split(raw_args)
+    elif isinstance(raw_args, list):
+        args_list = [str(x) for x in raw_args]
+    else:
+        args_list = None
+    engine_name = str(raw.get("engine") or "").strip().lower() or None
+    return args_list, engine_name
+
+
+def _attach_vllm_served_audit(
+    served,
+    *,
+    stage: str,
+    record_path: str | None,
+    record_flag: str,
+    require_audit: bool,
+    model_config: dict[str, Any] | None,
+    model_name: str | None,
+) -> None:
+    """Wire #1403 vLLM determinism audit preset + 4-point startup self-test into served extract/edit/eval paths."""
+    server_args, rec_engine = _read_server_args_from_record_path(record_path, flag_name=record_flag)
+    is_vllm = (rec_engine == "vllm") or served.is_vllm_server()
+    if require_audit:
+        if server_args is None:
+            raise SystemExit(
+                f"{record_flag} is required when strict vLLM determinism audit is enabled so server flags "
+                "(--no-enable-flashinfer-autotune, --no-enable-prefix-caching, --kv-cache-dtype bfloat16, "
+                "--enable-prompt-tokens-details, --max-logprobs 200) can be verified (issue #1403)"
+            )
+        served.expect_zero_apc_hits = True
+        served.require_prompt_tokens_details = True
+    if not is_vllm and not require_audit:
+        return
+    from .vllm_determinism import AUDIT_DEFAULT_MAX_LOGPROBS, AUDIT_DEFAULT_TOP_LOGPROBS
+
+    try:
+        audit_rec = served.audit_determinism(
+            server_args,
+            stage=stage,
+            model_config=model_config,
+            model_name=model_name,
+            require_audit=require_audit,
+            require_prompt_tokens_details=True,
+            min_max_logprobs=(AUDIT_DEFAULT_MAX_LOGPROBS if require_audit else None),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    if require_audit:
+        cp = (audit_rec.get("determinism") or {}).get("chunked_prefill") or {}
+        try:
+            served.startup_self_test(
+                warmup_requests=2,
+                top_logprobs=AUDIT_DEFAULT_TOP_LOGPROBS,
+                deterministic_audit=True,
+                expect_zero_apc_hits=True,
+                require_prompt_tokens_details=True,
+                check_repeatability=True,
+                chunk_size=cp.get("max_num_batched_tokens"),
+                chunked_prefill_enabled=cp.get("enabled"),
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(f"vLLM {stage} startup 4-point determinism self-test failed: {exc}") from None
+
+
+def _served_generation(args, revision: str | None = None, *, stage: str = "extract"):
     """The generation server the call named, asked what it serves before anything is generated, or None (issue #957).
 
     The server is described at once, so a URL nothing answers on, or a model the server does not list, fails before the
@@ -1404,10 +1498,13 @@ def _served_generation(args, revision: str | None = None):
         _refuse_a_release_under_a_path(url)
     from .served import ServedGeneration
 
+    require_audit = bool(getattr(args, "generation_server_audit", False))
     served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
                               concurrency=int(getattr(args, "generation_server_concurrency", 8)),
                               timeout=float(getattr(args, "generation_server_timeout", 3600)),
-                              cache_prompt=getattr(args, "generation_server_cache_prompt", None))
+                              cache_prompt=getattr(args, "generation_server_cache_prompt", None),
+                              expect_zero_apc_hits=require_audit,
+                              require_prompt_tokens_details=require_audit)
     described = served.describe()
     # A server that lists its model but answers no /v1/completions is refused here, before the weights load (issue
     # #968).
@@ -1428,6 +1525,16 @@ def _served_generation(args, revision: str | None = None):
         "named_by": ("the names the server reports" if matched
                      else "--generation-server-trust-model: the call vouched for the weights the server did not name"),
     }
+    model_cfg = _load_model_config_for_audit(str(args.model), revision)
+    _attach_vllm_served_audit(
+        served,
+        stage=stage,
+        record_path=getattr(args, "generation_server_record", None),
+        record_flag="--generation-server-record",
+        require_audit=require_audit,
+        model_config=model_cfg,
+        model_name=str(args.model),
+    )
     return served
 
 
@@ -1632,9 +1739,12 @@ def _trial_server(args, model, revision: str | None = None):
         if not equivalence["supported"]:
             raise SystemExit(f"--trial-server-mode {mode}: {equivalence['reason']}")
 
+    require_trial_audit = bool(getattr(args, "trial_generation_server_audit", False))
     served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
                               concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
-                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)),
+                              expect_zero_apc_hits=require_trial_audit,
+                              require_prompt_tokens_details=require_trial_audit)
     described = served.describe()
     served.accepts_completions()
     matched, read_as = served_weights_match(described, str(args.model), revision)
@@ -1651,12 +1761,24 @@ def _trial_server(args, model, revision: str | None = None):
     }
     served.server["weights_match"] = weights_match
     config = getattr(model, "config", None)
+    cfg_dict = config.to_dict() if hasattr(config, "to_dict") else _load_model_config_for_audit(str(args.model), revision)
+    _attach_vllm_served_audit(
+        served,
+        stage="edit",
+        record_path=getattr(args, "trial_generation_server_record", None),
+        record_flag="--trial-generation-server-record",
+        require_audit=require_trial_audit,
+        model_config=(cfg_dict if isinstance(cfg_dict, dict) else None),
+        model_name=str(args.model),
+    )
     text = getattr(config, "text_config", None) or config
     model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
     if mode in ("cvec", "strata-cvec"):
         rpc = "strata_cvec" if mode == "strata-cvec" else str(getattr(args, "trial_server_cvec_rpc", "auto") or "auto")
         server_kl = not bool(getattr(args, "no_trial_server_kl", False))
         top_lp = int(getattr(args, "trial_server_kl_top_logprobs", 64) or 64)
+        if require_trial_audit and top_lp < 200:
+            top_lp = 200
         return CvecTrialServer(
             served,
             base_model=str(args.model),
@@ -18506,12 +18628,43 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         record["provider"] = provider_spec["name"]
     else:
         srv_engine_block = server.get("engine") if isinstance(server.get("engine"), dict) else {}
-        from .vllm_determinism import inspect_vllm_cli_args, is_likely_vllm_server_args
+        from .vllm_determinism import (
+            check_qsa_visible_length_guard,
+            check_vllm_audit_preset,
+            diagnose_hybrid_apc_granularity,
+            inspect_vllm_cli_args,
+            is_likely_vllm_server_args,
+        )
 
         if srv_engine_block.get("engine") == "vllm" or (
             not srv_engine_block and is_likely_vllm_server_args(server.get("args"))
         ):
-            record["vllm_determinism"] = inspect_vllm_cli_args(server.get("args"))
+            vdet_rec = inspect_vllm_cli_args(server.get("args"))
+            record["vllm_determinism"] = vdet_rec
+            agentic_cfg = _load_model_config_for_audit(str(args.model), getattr(args, "revision", None))
+            lp_block = srv_engine_block.get("launch_parameters") if isinstance(srv_engine_block.get("launch_parameters"), dict) else {}
+            srv_max_len = lp_block.get("max_model_len")
+            if not (isinstance(srv_max_len, int) and not isinstance(srv_max_len, bool) and srv_max_len > 0):
+                srv_max_len = max_context if isinstance(max_context, int) and max_context > 0 else None
+            record["vllm_determinism_audit"] = {
+                "stage": "eval",
+                "preset_check": check_vllm_audit_preset(vdet_rec, stage="eval", require_audit=False),
+                "qsa_length_guard": check_qsa_visible_length_guard(
+                    None,
+                    max_model_len=srv_max_len,
+                    config=agentic_cfg,
+                    model_name=str(args.model),
+                    strict=False,
+                ),
+                "hybrid_apc_diagnostics": diagnose_hybrid_apc_granularity(
+                    config=agentic_cfg,
+                    apc_enabled=bool(vdet_rec["prefix_caching"]["effective"]),
+                    prompt_lengths=None,
+                    max_model_len=srv_max_len,
+                    page_size=vdet_rec.get("mamba_block_size"),
+                    prefix_match_unit=vdet_rec.get("prefix_match_unit"),
+                ),
+            }
     side = effective_side
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
@@ -24335,6 +24488,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--generation-server-check", type=int, default=0,
                        help="generate this many of the filter's prompts on transformers as well, and record how many "
                             "came out identical and whether the judge read them the same way (default 0: not checked)")
+        p.add_argument("--generation-server-record", default=None, metavar="PATH",
+                       help="optional path to an `ablator serve` server record JSON so vLLM determinism flags, QSA "
+                            "2,052 guards, and hybrid APC granularity are audited and recorded (issue #1403)")
+        p.add_argument("--generation-server-audit", action="store_true",
+                       help="enforce the #1403 vLLM deterministic audit preset (requires --generation-server-record), "
+                            "run the 4-point startup self-test, and reject any APC cache hit on responses (issue #1403)")
 
     def add_base_reading_args(p: argparse.ArgumentParser):
         """Whether the base is held next to the edited model or read first and released (issue #614)."""
@@ -24645,6 +24804,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--trial-generation-server-trust-model", action="store_true",
                    help="read the trial server even when the model it lists is not the run's --model at its "
                         "revision (issue #1058)")
+    p.add_argument("--trial-generation-server-record", default=None, metavar="PATH",
+                   help="optional path to an `ablator serve` server record JSON for auditing the trial vLLM server "
+                        "(issue #1403)")
+    p.add_argument("--trial-generation-server-audit", action="store_true",
+                   help="enforce the #1403 vLLM deterministic audit preset on --trial-generation-server (requires "
+                        "--trial-generation-server-record), run the 4-point startup self-test, use top_logprobs=200 "
+                        "for server KL, and reject any APC cache hit (issue #1403)")
     p.add_argument("--trial-adapter-dir", default=None,
                    help="where the trial adapters are written for the server to read; a private temporary directory "
                         "when unnamed. The server has to see this path, and each adapter takes the access this "

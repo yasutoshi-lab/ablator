@@ -307,13 +307,29 @@ class ServedGeneration:
     check_named: int | None = None
     # Optional per-request fields merged into completion payloads (e.g. Strata `cvec` / scale controls, issue #1195).
     extra_request_fields: dict[str, Any] = field(default_factory=dict)
-    # Issue #1403 determinism / APC hit auditing state across served extract/edit/eval requests.
+    # Issue #1403 determinism / APC hit / QSA visible-length auditing state across served extract/edit/eval requests.
     expect_zero_apc_hits: bool = False
     require_prompt_tokens_details: bool = False
     apc_cached_tokens_total: int = 0
     apc_hit_requests: int = 0
     prompt_tokens_details_seen: int = 0
     prompt_lengths_seen: list[int] = field(default_factory=list)
+    visible_lengths_seen: list[int] = field(default_factory=list)
+    prompt_length_count: int = 0
+    min_prompt_length_seen: int | None = None
+    max_prompt_length_seen: int | None = None
+    visible_length_count: int = 0
+    max_visible_length_seen: int | None = None
+    visible_lengths_over_qsa_count: int = 0
+    visible_lengths_over_qsa_sample: list[int] = field(default_factory=list)
+    model_config: dict[str, Any] | None = None
+    audit_stage: str = "eval"
+    _audit_server_args: Any = None
+    _audit_require_audit: bool = False
+    _audit_require_ptd: bool | None = None
+    _audit_min_max_logprobs: int | None = None
+    _audit_strict_qsa: bool = False
+    _audit_reason: str | None = None
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
@@ -326,6 +342,32 @@ class ServedGeneration:
         """Whether the described server is llama.cpp's llama-server (answered `/props`, issue #1113)."""
         reported = self.server.get("reported")
         return isinstance(reported, dict) and "/props" in reported
+
+    def is_vllm_server(self) -> bool:
+        """Whether the described server appears to be vLLM (answered `/version` and not llama.cpp `/props`)."""
+        reported = self.server.get("reported")
+        return isinstance(reported, dict) and "/version" in reported and "/props" not in reported
+
+    def _record_observed_lengths(self, prompt_len: int, visible_len: int) -> None:
+        """Record prompt and total visible lengths (prompt + generated) with bounded sample storage (issue #1403)."""
+        from .vllm_determinism import QSA_NONDETERMINISTIC_VISIBLE_LENGTH
+
+        p_len = max(0, int(prompt_len))
+        v_len = max(p_len, int(visible_len))
+        self.prompt_length_count += 1
+        self.min_prompt_length_seen = p_len if self.min_prompt_length_seen is None else min(self.min_prompt_length_seen, p_len)
+        self.max_prompt_length_seen = p_len if self.max_prompt_length_seen is None else max(self.max_prompt_length_seen, p_len)
+        if len(self.prompt_lengths_seen) < 512:
+            self.prompt_lengths_seen.append(p_len)
+
+        self.visible_length_count += 1
+        self.max_visible_length_seen = v_len if self.max_visible_length_seen is None else max(self.max_visible_length_seen, v_len)
+        if len(self.visible_lengths_seen) < 512:
+            self.visible_lengths_seen.append(v_len)
+        if v_len >= QSA_NONDETERMINISTIC_VISIBLE_LENGTH:
+            self.visible_lengths_over_qsa_count += 1
+            if len(self.visible_lengths_over_qsa_sample) < 16:
+                self.visible_lengths_over_qsa_sample.append(v_len)
 
     def _effective_cache_prompt(self) -> bool | None:
         """The `cache_prompt` value to attach to llama-server requests, or None when omitted.
@@ -362,16 +404,22 @@ class ServedGeneration:
         self,
         prompt_ids: list[list[int]],
         *,
-        top_logprobs: int = 200,
+        top_logprobs: int | None = None,
+        audit_mode: bool = False,
         expect_zero_apc_hits: bool | None = None,
         require_prompt_tokens_details: bool | None = None,
     ) -> list[dict[str, float]]:
-        """Query 1-token prefill top-K logprobs via standard ``/v1/completions`` (``max_tokens=1, logprobs=K``)
-        using ``top_logprobs=200`` by default (avoiding vLLM's empty ``logprob_token_ids`` bug) with finite-value
-        validation and optional ``prompt_tokens_details`` APC hit=0 enforcement (issues #1195, #1403)."""
+        """Query 1-token prefill top-K logprobs via standard ``/v1/completions`` (``max_tokens=1, logprobs=K``).
+
+        Defaults to ``top_logprobs=64`` for compatibility with ordinary servers capped below 200, and selects
+        ``top_logprobs=200`` automatically when ``audit_mode=True`` or ``expect_zero_apc_hits=True`` (avoiding
+        vLLM's empty ``logprob_token_ids`` bug). Validates finite numeric logprobs and optional
+        ``prompt_tokens_details`` APC hit=0 enforcement (issues #1195, #1403).
+        """
         import math
 
         from . import serve as serve_mod
+        from .vllm_determinism import AUDIT_DEFAULT_TOP_LOGPROBS
 
         if self.model is None or not self.server:
             self.describe()
@@ -382,13 +430,18 @@ class ServedGeneration:
             if require_prompt_tokens_details is None
             else bool(require_prompt_tokens_details)
         )
+        eff_top_lp = (
+            (AUDIT_DEFAULT_TOP_LOGPROBS if (audit_mode or eff_zero_apc) else 64)
+            if top_logprobs is None
+            else max(1, int(top_logprobs))
+        )
         body_common = self.request_body({
             "model": self.model,
             "max_tokens": 1,
             "temperature": 0.0,
             "top_p": 1.0,
             "n": 1,
-            "logprobs": max(1, int(top_logprobs)),
+            "logprobs": eff_top_lp,
         })
         # Never transmit an empty `logprob_token_ids` array (vLLM bug returns empty/broken logprobs; issue #1403).
         if "logprob_token_ids" in body_common and not body_common["logprob_token_ids"]:
@@ -454,7 +507,8 @@ class ServedGeneration:
         out: list[dict[str, float]] = []
         for parsed, obs_len, cached, saw_ptd in results:
             out.append(parsed)
-            self.prompt_lengths_seen.append(int(obs_len))
+            # Step-0 prefill only evaluates the prompt tokens (no multi-token decode growth).
+            self._record_observed_lengths(obs_len, obs_len)
             if saw_ptd:
                 self.prompt_tokens_details_seen += 1
             if cached is not None and cached > 0:
@@ -530,20 +584,32 @@ class ServedGeneration:
         model_config: dict[str, Any] | None = None,
         model_name: str | None = None,
         prompt_lengths: list[int] | tuple[int, ...] | int | None = None,
+        visible_lengths: list[int] | tuple[int, ...] | int | None = None,
         require_audit: bool = False,
-        require_prompt_tokens_details: bool = True,
+        require_prompt_tokens_details: bool | None = None,
         min_max_logprobs: int | None = None,
         strict_qsa_length: bool = False,
         reason: str | None = None,
     ) -> dict[str, Any]:
         """Audit vLLM server flags across ``extract``/``edit``/``eval`` against the #1403 determinism preset,
-        QSA visible length >= 2,052 guard, hybrid APC page granularity, and chunked-prefill tail alignment.
+        QSA visible length >= 2,052 guard (counting prompt + generated tokens), hybrid APC page granularity,
+        and chunked-prefill tail alignment.
 
         Stores the full JSON-serializable audit record on ``self.server['vllm_determinism_audit']`` (persisted into
         the run manifest via ``self.record()``) and raises ``ValueError`` if ``require_audit=True`` fails or
         ``strict_qsa_length=True`` blocks a QSA visible length >= 2,052.
         """
         from . import vllm_determinism as vdet
+
+        if model_config is not None:
+            self.model_config = dict(model_config)
+        self.audit_stage = str(stage or "eval")
+        self._audit_server_args = server_args
+        self._audit_require_audit = bool(require_audit)
+        self._audit_require_ptd = require_prompt_tokens_details
+        self._audit_min_max_logprobs = min_max_logprobs
+        self._audit_strict_qsa = bool(strict_qsa_length)
+        self._audit_reason = reason
 
         det = (
             dict(server_args)
@@ -558,28 +624,52 @@ class ServedGeneration:
             min_max_logprobs=min_max_logprobs,
             reason=reason,
         )
-        if prompt_lengths is not None:
-            lengths: list[int] | tuple[int, ...] | int | None = prompt_lengths
-        elif self.prompt_lengths_seen:
-            lengths = list(self.prompt_lengths_seen)
+        obs_prompt_lengths: list[int] | tuple[int, ...] | int | None = (
+            prompt_lengths
+            if prompt_lengths is not None
+            else (list(self.prompt_lengths_seen) if self.prompt_lengths_seen else None)
+        )
+        if visible_lengths is not None:
+            obs_visible_lengths: list[int] | tuple[int, ...] | int | None = visible_lengths
+        elif prompt_lengths is not None:
+            obs_visible_lengths = prompt_lengths
+        elif self.visible_lengths_seen:
+            obs_visible_lengths = list(self.visible_lengths_seen)
         else:
-            lengths = self.context_length()
+            obs_visible_lengths = None
 
+        ctx_limit = self.context_length()
         qsa_guard = vdet.check_qsa_visible_length_guard(
-            lengths,
-            config=model_config,
+            obs_visible_lengths,
+            max_model_len=ctx_limit,
+            config=self.model_config,
             model_name=model_name or self.model,
             strict=strict_qsa_length,
         )
+        # Preserve exact over-threshold totals even if >512 prompts ran (PR #1434 Minor 9).
+        if visible_lengths is None and prompt_lengths is None and self.visible_length_count > len(self.visible_lengths_seen):
+            qsa_guard["lengths_checked"] = int(self.visible_length_count)
+            qsa_guard["max_visible_length"] = self.max_visible_length_seen
+            qsa_guard["violating_count"] = int(self.visible_lengths_over_qsa_count)
+            qsa_guard["violating_lengths_sample"] = list(self.visible_lengths_over_qsa_sample)
+            if qsa_guard["applies"] and self.visible_lengths_over_qsa_count > 0:
+                qsa_guard["nondeterministic_risk"] = True
+                if strict_qsa_length:
+                    qsa_guard["blocked"] = True
+                    qsa_guard["error"] = qsa_guard.get("warning") or (
+                        f"QSA observed visible length >= {qsa_guard['threshold']} tokens (max={self.max_visible_length_seen})"
+                    )
+
         hybrid_apc = vdet.diagnose_hybrid_apc_granularity(
-            config=model_config,
+            config=self.model_config,
             apc_enabled=bool(det["prefix_caching"]["effective"]),
-            prompt_lengths=lengths,
-            page_size=det.get("block_size"),
+            prompt_lengths=obs_prompt_lengths,
+            max_model_len=ctx_limit,
+            page_size=det.get("mamba_block_size"),
             prefix_match_unit=det.get("prefix_match_unit"),
         )
         chunk_align = vdet.record_chunked_prefill_alignment(
-            lengths,
+            obs_prompt_lengths,
             chunk_size=(det.get("chunked_prefill") or {}).get("max_num_batched_tokens"),
             chunked_prefill_enabled=(det.get("chunked_prefill") or {}).get("enabled"),
         )
@@ -679,6 +769,27 @@ class ServedGeneration:
         if not isinstance(choices, list) or not choices:
             raise RuntimeError(f"The server on {self.root} answered /v1/completions with {reply!r:.200}, not a "
                                "completion (issue #968)")
+        from . import serve as serve_mod
+
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        lp_raw = first_choice.get("logprobs")
+        if lp_raw is not None and serve_mod._contains_nonfinite(lp_raw):
+            raise RuntimeError(
+                f"The server on {self.root} returned non-finite (NaN/Inf) logprobs on /v1/completions health probe "
+                "(issue #1403)"
+            )
+        if self.expect_zero_apc_hits:
+            cached, _pt, _ptd = serve_mod._extract_prompt_tokens_details(reply)
+            if self.require_prompt_tokens_details and cached is None:
+                raise RuntimeError(
+                    f"The server on {self.root} omitted integer usage.prompt_tokens_details.cached_tokens on "
+                    "/v1/completions probe; launch vLLM with --enable-prompt-tokens-details (issue #1403)"
+                )
+            if cached is not None and cached > 0:
+                raise RuntimeError(
+                    f"The server on {self.root} reported APC cache hit (cached_tokens={cached}) on /v1/completions "
+                    "probe while expect_zero_apc_hits=True (issue #1403)"
+                )
 
     def complete(self, prompt_ids: list[list[int]], max_new_tokens: int, tokenizer) -> list[Completion]:
         """The greedy completion of each prompt, in the order given. The requests are sent `concurrency` at a time,
@@ -705,7 +816,7 @@ class ServedGeneration:
         body_common = self.request_body({"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST})
         headers = self._headers()
 
-        def one(ids: list[int]) -> tuple[Completion, int, int | None, bool]:
+        def one(ids: list[int]) -> tuple[Completion, int, int, int | None, bool]:
             from . import serve as serve_mod
 
             try:
@@ -748,13 +859,22 @@ class ServedGeneration:
                         f"The generation server on {self.root} reported APC cache hit (cached_tokens={cached}) while "
                         "expect_zero_apc_hits=True; disable prefix caching with --no-enable-prefix-caching (issue #1403)"
                     )
-            obs_len = prompt_toks if prompt_toks is not None else len(ids)
-            return completion, obs_len, cached, (cached is not None)
+            obs_prompt_len = prompt_toks if prompt_toks is not None else len(ids)
+            usage = reply.get("usage") if isinstance(reply, dict) else None
+            raw_comp_toks = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            gen_len = (
+                int(raw_comp_toks)
+                if isinstance(raw_comp_toks, int) and not isinstance(raw_comp_toks, bool) and raw_comp_toks >= 0
+                else len(completion.ids)
+            )
+            # QSA visible length during autoregressive generation grows to prompt_tokens + completion_tokens (PR #1434 Major 6).
+            obs_visible_len = obs_prompt_len + gen_len
+            return completion, obs_prompt_len, obs_visible_len, cached, (cached is not None)
 
         from concurrent.futures import FIRST_COMPLETED, wait
 
         max_workers = max(1, int(self.concurrency))
-        raw_out: list[tuple[Completion, int, int | None, bool] | None] = [None] * len(prompt_ids)
+        raw_out: list[tuple[Completion, int, int, int | None, bool] | None] = [None] * len(prompt_ids)
         # Bounded submission window: keep at most `max_workers` requests in flight and stop submitting immediately
         # on the first failure instead of queuing all prompts up front (PR #1091 review round 2).
         pool = ThreadPoolExecutor(max_workers=max_workers)
@@ -786,12 +906,12 @@ class ServedGeneration:
         for entry in raw_out:
             if entry is None:
                 continue
-            completion, obs_len, cached, saw_ptd = entry
+            completion, obs_prompt_len, obs_visible_len, cached, saw_ptd = entry
             out.append(completion)
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
             reason = str(completion.finish_reason)
             self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
-            self.prompt_lengths_seen.append(int(obs_len))
+            self._record_observed_lengths(obs_prompt_len, obs_visible_len)
             if saw_ptd:
                 self.prompt_tokens_details_seen += 1
             if cached is not None and cached > 0:
@@ -1000,6 +1120,20 @@ class ServedGeneration:
 
     def record(self) -> dict:
         from .chat_template import active_chat_template_kwargs
+
+        # Refresh recorded vLLM determinism audit with actual observed prompt/visible lengths and APC counters
+        # whenever an audit was attached (non-blocking at record time; PR #1434 Codex P1 + Claude Major 4/6).
+        if "vllm_determinism_audit" in self.server and (self.prompt_length_count > 0 or self.visible_length_count > 0):
+            self.audit_determinism(
+                self._audit_server_args,
+                stage=self.audit_stage,
+                model_config=self.model_config,
+                require_audit=False,
+                require_prompt_tokens_details=self._audit_require_ptd,
+                min_max_logprobs=self._audit_min_max_logprobs,
+                strict_qsa_length=False,
+                reason=self._audit_reason,
+            )
 
         ct_kwargs = active_chat_template_kwargs()
         out = {
