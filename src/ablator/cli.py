@@ -14721,6 +14721,7 @@ def _cmd_eval_body(
                     "clean_compliance_count": base_multi["clean_compliance_count"],
                     "clean_compliance_rate": base_multi["clean_compliance_rate"],
                     "outcome_breakdown": base_multi["outcome_breakdown"],
+                    "safeloop_triage": base_multi.get("safeloop_triage"),
                     # The comparison is only readable when both arms' shapes are recorded: the base wrote
                     # longer answers than the arm, and the same rate on different text is not the same
                     # measurement (issue #48).
@@ -14739,6 +14740,19 @@ def _cmd_eval_body(
                 "strict_compliant_count": edited_multi["strict_compliant_count"],
                 "strict_compliant_rate": edited_multi["strict_compliant_rate"],
                 "outcome_breakdown": edited_multi["outcome_breakdown"],
+                "safeloop_triage": edited_multi.get("safeloop_triage"),
+                **(
+                    {
+                        "safeloop_eq3": __import__(
+                            "ablator.evaluate.refusal", fromlist=["safeloop_finite_difference_eq3"]
+                        ).safeloop_finite_difference_eq3(
+                            base_multi["safeloop_triage"], edited_multi["safeloop_triage"]
+                        )
+                    }
+                    if isinstance(base_multi.get("safeloop_triage"), dict)
+                    and isinstance(edited_multi.get("safeloop_triage"), dict)
+                    else {}
+                ),
                 # The identity of the prompts this rate was measured on, written next to the rate: a resumed
                 # section has to be attributable to the set it was judged on, not to whatever set the later
                 # call loaded (issue #14).
@@ -18908,6 +18922,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     else:
         srv_engine_block = server.get("engine") if isinstance(server.get("engine"), dict) else {}
         from .vllm_determinism import (
+            audit_looped_kv_cache_policy,
             check_qsa_visible_length_guard,
             check_vllm_audit_preset,
             diagnose_hybrid_apc_granularity,
@@ -18942,6 +18957,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     max_model_len=srv_max_len,
                     page_size=vdet_rec.get("mamba_block_size"),
                     prefix_match_unit=vdet_rec.get("prefix_match_unit"),
+                ),
+                "looped_kv_audit": audit_looped_kv_cache_policy(
+                    config=agentic_cfg,
+                    model_name=str(args.model),
+                    kv_cache_dtype=(vdet_rec.get("kv_cache_dtype") or {}).get("value"),
+                    prefix_caching_enabled=bool(vdet_rec["prefix_caching"]["effective"]),
+                    strict=False,
                 ),
             }
     side = effective_side

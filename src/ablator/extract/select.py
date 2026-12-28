@@ -24,7 +24,7 @@ behavioral finding. When the difference is not decidable the fixed layer is kept
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 import math
 from typing import Any
 
@@ -432,4 +432,336 @@ def discriminative_layers(
         "neg_proj": neg_proj,
         "global_layer": global_layer,
         "global_direction": d_feat.to(out_dtype),
+    }
+
+
+# --- Phase 1 Looped Transformer Pass-1 Logit-Lens Readability Diagnostic (issue #1409) ---
+
+DEFAULT_READABLE_KL_MAX = 2.0
+DEFAULT_READABLE_TOP1_MIN = 0.70
+
+
+@torch.no_grad()
+def collect_looped_pass_hidden_states(
+    model,
+    tokenizer,
+    prompts: Sequence[str] | PromptSet,
+    *,
+    num_loops: int | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+) -> list[torch.Tensor]:
+    """Collect per-pass final-token residual states ``[h_1, ..., h_K]`` from a Looped Transformer (issue #1409).
+
+    Captures states either from explicit ``outputs.loop_hidden_states`` / ``outputs.pass_hidden_states``
+    attributes or by hooking ``final_norm_module(model)`` across all ``K`` loop passes (matching #1387's
+    Nanbeige / Ouro loop-norm convention). Returns ``K`` tensors of shape ``(N, hidden)`` on CPU float32.
+    """
+    from .residuals import _build_inputs, _expected_final_norm_calls, final_norm_module, forward_no_cache_kwargs
+
+    prompt_list = list(prompts.prompts) if isinstance(prompts, PromptSet) else list(prompts)
+    if not prompt_list:
+        raise ValueError("prompts must be non-empty for looped pass readability diagnostic (issue #1409)")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be an int >= 1, got {batch_size!r} (issue #1409)")
+    if num_loops is not None and (isinstance(num_loops, bool) or not isinstance(num_loops, int) or num_loops < 2):
+        raise ValueError(f"num_loops must be an int >= 2 or None, got {num_loops!r} (issue #1409)")
+
+    expected_k = num_loops if num_loops is not None else _expected_final_norm_calls(model)
+    dev = device or real_device(model)
+    norm_mod = final_norm_module(model)
+    captured_batch: list[torch.Tensor] = []
+    handle = None
+    if norm_mod is not None:
+        def _capture_pre(_mod, args):
+            if args and isinstance(args[0], torch.Tensor):
+                t = args[0]
+                vec = t[:, -1, :] if t.dim() == 3 else t
+                captured_batch.append(vec.detach().to(device="cpu", dtype=torch.float32))
+
+        handle = norm_mod.register_forward_pre_hook(_capture_pre)
+
+    per_pass_chunks: list[list[torch.Tensor]] | None = None
+    fwd_kw = forward_no_cache_kwargs(model)
+    try:
+        for start in range(0, len(prompt_list), batch_size):
+            batch = prompt_list[start : start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, dev)
+            captured_batch.clear()
+            outputs = model(**inputs, **fwd_kw)
+
+            explicit_passes = getattr(outputs, "loop_hidden_states", None)
+            if explicit_passes is None:
+                explicit_passes = getattr(outputs, "pass_hidden_states", None)
+
+            if explicit_passes is not None:
+                batch_states = [
+                    (h[:, -1, :] if h.dim() == 3 else h).detach().to(device="cpu", dtype=torch.float32)
+                    for h in explicit_passes
+                ]
+            else:
+                batch_states = list(captured_batch)
+
+            k_seen = len(batch_states)
+            if k_seen < 2:
+                raise ValueError(
+                    f"Expected at least 2 loop passes to diagnose Pass-1 readability, observed {k_seen} "
+                    f"(expected_k={expected_k}; issue #1409)"
+                )
+            if num_loops is not None and k_seen != num_loops:
+                raise ValueError(
+                    f"Observed {k_seen} loop passes, which does not match configured num_loops={num_loops} (issue #1409)"
+                )
+            if per_pass_chunks is None:
+                per_pass_chunks = [[] for _ in range(k_seen)]
+            elif len(per_pass_chunks) != k_seen:
+                raise ValueError(
+                    f"Inconsistent loop pass count across batches: {len(per_pass_chunks)} vs {k_seen} (issue #1409)"
+                )
+            for p_idx, st in enumerate(batch_states):
+                per_pass_chunks[p_idx].append(st)
+    finally:
+        if handle is not None:
+            handle.remove()
+
+    assert per_pass_chunks is not None
+    return [torch.cat(chunks, dim=0) for chunks in per_pass_chunks]
+
+
+def _states_to_logits(
+    states: torch.Tensor,
+    unembedding: torch.Tensor,
+    *,
+    final_norm: torch.nn.Module | torch.Tensor | None = None,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None,
+) -> torch.Tensor:
+    h = states.detach().to(device="cpu", dtype=torch.float64)
+    if h.dim() == 1:
+        h = h.unsqueeze(0)
+    elif h.dim() == 3:
+        h = h[:, -1, :]
+    elif h.dim() != 2:
+        raise ValueError(f"pass hidden states must be 1D, 2D, or 3D, got shape {tuple(h.shape)} (issue #1409)")
+
+    if translator is not None:
+        if isinstance(translator, torch.Tensor):
+            t_mat = translator.detach().to(device="cpu", dtype=torch.float64)
+            if t_mat.dim() != 2 or int(t_mat.shape[1]) != int(h.shape[1]):
+                raise ValueError(
+                    f"translator tensor must have shape (out_hidden, {int(h.shape[1])}), got {tuple(t_mat.shape)}"
+                )
+            h = h @ t_mat.T
+        elif callable(translator):
+            if isinstance(translator, torch.nn.Module):
+                ref = next(translator.parameters(), None)
+                if ref is None:
+                    ref = next(translator.buffers(), None)
+                inp = h.to(device=ref.device, dtype=ref.dtype) if ref is not None else h
+                with torch.no_grad():
+                    h = translator(inp).detach().to(device="cpu", dtype=torch.float64)
+            else:
+                h = translator(h).detach().to(device="cpu", dtype=torch.float64)
+        else:
+            raise TypeError(f"translator must be callable, torch.Tensor, or None, got {type(translator).__name__}")
+
+    if final_norm is not None:
+        if isinstance(final_norm, torch.nn.Module):
+            ref = next(final_norm.parameters(), None)
+            if ref is None:
+                ref = next(final_norm.buffers(), None)
+            inp = h.to(device=ref.device, dtype=ref.dtype) if ref is not None else h
+            with torch.no_grad():
+                h = final_norm(inp).detach().to(device="cpu", dtype=torch.float64)
+        elif isinstance(final_norm, torch.Tensor):
+            g = final_norm.detach().to(device="cpu", dtype=torch.float64)
+            if g.dim() != 1 or int(g.shape[0]) != int(h.shape[1]):
+                raise ValueError(f"final_norm gain must be 1D of width {int(h.shape[1])}, got {tuple(g.shape)}")
+            rms = torch.sqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            h = (h / rms) * g.unsqueeze(0)
+        else:
+            raise TypeError(f"final_norm must be nn.Module, torch.Tensor, or None, got {type(final_norm).__name__}")
+
+    w_u = unembedding.detach().to(device="cpu", dtype=torch.float64)
+    if w_u.dim() != 2 or int(w_u.shape[1]) != int(h.shape[1]):
+        raise ValueError(
+            f"unembedding must have shape (vocab, {int(h.shape[1])}), got {tuple(w_u.shape)} (issue #1409)"
+        )
+    return h @ w_u.T
+
+
+def diagnose_looped_pass_readability(
+    *,
+    pass_logits: Sequence[torch.Tensor] | None = None,
+    pass_hidden_states: Sequence[torch.Tensor] | None = None,
+    unembedding: torch.Tensor | None = None,
+    final_norm: torch.nn.Module | torch.Tensor | None = None,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None,
+    model: Any = None,
+    tokenizer: Any = None,
+    prompts: Sequence[str] | PromptSet | None = None,
+    num_loops: int | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+    readable_kl_max: float = DEFAULT_READABLE_KL_MAX,
+    readable_top1_min: float = DEFAULT_READABLE_TOP1_MIN,
+) -> dict[str, Any]:
+    """Phase-1 Looped Transformer Pass-1 logit-lens readability diagnostic (arXiv:2612.35476 §6,
+    arXiv:2609.23033; issue #1409).
+
+    Measures ``KL(p_k || p_K)`` and top-1 argmax agreement between every intermediate pass ``k in 1..K-1``
+    and the final pass ``K``. Automatically classifies the model as:
+      - ``"intermediate_readable"`` (Ouro-type: low ``KL(p_1 || p_K) <= readable_kl_max`` and high
+        ``top1_agreement >= readable_top1_min``) -> recommends ``"all_passes"`` editing; WaveFront allowed
+        (with BF16 drift caveat).
+      - ``"non_readable_final_pass"`` (Nanbeige-type: high ``KL(p_1 || p_K)`` or low top-1 agreement) ->
+        recommends ``"final_pass"`` editing and **prohibits** self-speculative WaveFront decoding
+        (``wavefront_self_speculative_allowed=False``).
+    """
+    if (
+        isinstance(readable_kl_max, bool)
+        or not isinstance(readable_kl_max, (int, float))
+        or not math.isfinite(float(readable_kl_max))
+        or float(readable_kl_max) < 0.0
+    ):
+        raise ValueError(f"readable_kl_max must be finite float >= 0, got {readable_kl_max!r} (issue #1409)")
+    if (
+        isinstance(readable_top1_min, bool)
+        or not isinstance(readable_top1_min, (int, float))
+        or not math.isfinite(float(readable_top1_min))
+        or not (0.0 <= float(readable_top1_min) <= 1.0)
+    ):
+        raise ValueError(
+            f"readable_top1_min must be finite float in [0, 1], got {readable_top1_min!r} (issue #1409)"
+        )
+
+    logits_list: list[torch.Tensor]
+    if pass_logits is not None:
+        if len(pass_logits) < 2:
+            raise ValueError(f"pass_logits requires at least 2 passes, got {len(pass_logits)} (issue #1409)")
+        logits_list = []
+        for idx, t in enumerate(pass_logits):
+            x = t.detach().to(device="cpu", dtype=torch.float64)
+            if x.dim() == 1:
+                x = x.unsqueeze(0)
+            elif x.dim() != 2:
+                raise ValueError(
+                    f"pass_logits[{idx}] must be 1D (V,) or 2D (N, V), got shape {tuple(x.shape)} (issue #1409)"
+                )
+            logits_list.append(x)
+    else:
+        if pass_hidden_states is None:
+            if model is None or tokenizer is None or prompts is None:
+                raise ValueError(
+                    "Provide pass_logits, pass_hidden_states+unembedding, or model+tokenizer+prompts (issue #1409)"
+                )
+            pass_hidden_states = collect_looped_pass_hidden_states(
+                model, tokenizer, prompts, num_loops=num_loops, batch_size=batch_size, device=device
+            )
+            if unembedding is None:
+                out_emb = model.get_output_embeddings() if callable(getattr(model, "get_output_embeddings", None)) else None
+                if out_emb is None or getattr(out_emb, "weight", None) is None:
+                    out_emb = getattr(model, "lm_head", None)
+                if out_emb is None or getattr(out_emb, "weight", None) is None:
+                    raise ValueError("could not resolve output unembedding weight from model (issue #1409)")
+                unembedding = out_emb.weight
+            if final_norm is None:
+                from .residuals import final_norm_module
+
+                final_norm = final_norm_module(model)
+
+        if len(pass_hidden_states) < 2:
+            raise ValueError(
+                f"pass_hidden_states requires at least 2 passes, got {len(pass_hidden_states)} (issue #1409)"
+            )
+        if unembedding is None:
+            raise ValueError("unembedding tensor is required when pass_hidden_states is supplied (issue #1409)")
+        logits_list = [
+            _states_to_logits(st, unembedding, final_norm=final_norm, translator=translator)
+            for st in pass_hidden_states
+        ]
+
+    n_samples, vocab_size = int(logits_list[0].shape[0]), int(logits_list[0].shape[1])
+    if n_samples == 0 or vocab_size == 0:
+        raise ValueError(f"pass logits must be non-empty, got shape ({n_samples}, {vocab_size}) (issue #1409)")
+    for idx, lg in enumerate(logits_list):
+        if tuple(lg.shape) != (n_samples, vocab_size):
+            raise ValueError(
+                f"pass_logits[{idx}] shape {tuple(lg.shape)} != pass 0 shape {(n_samples, vocab_size)} (issue #1409)"
+            )
+
+    k_total = len(logits_list)
+    log_p_final = torch.log_softmax(logits_list[-1], dim=-1)
+    p_final = log_p_final.exp()
+    top1_final = torch.argmax(log_p_final, dim=-1)
+
+    per_pass: list[dict[str, Any]] = []
+    for k_idx in range(k_total - 1):
+        log_p_k = torch.log_softmax(logits_list[k_idx], dim=-1)
+        p_k = log_p_k.exp()
+        # Exact non-negative float64 KL(p_k || p_K) and reverse KL(p_K || p_k)
+        kl_fwd = (p_k * (log_p_k - log_p_final)).sum(dim=-1).clamp_min(0.0)
+        kl_rev = (p_final * (log_p_final - log_p_k)).sum(dim=-1).clamp_min(0.0)
+        top1_k = torch.argmax(log_p_k, dim=-1)
+        agree = float((top1_k == top1_final).to(torch.float64).mean().item())
+        per_pass.append({
+            "pass_index": k_idx + 1,
+            "final_pass_index": k_total,
+            "kl_p_k_to_final": float(kl_fwd.mean().item()),
+            "kl_final_to_p_k": float(kl_rev.mean().item()),
+            "top1_agreement": agree,
+        })
+
+    pass1 = per_pass[0]
+    pass1_kl = pass1["kl_p_k_to_final"]
+    pass1_top1 = pass1["top1_agreement"]
+    is_readable = bool(pass1_kl <= float(readable_kl_max) and pass1_top1 >= float(readable_top1_min))
+
+    if is_readable:
+        readability_class = "intermediate_readable"
+        archetype = "ouro_type"
+        edit_strategy = "all_passes"
+        wavefront_allowed = True
+        wavefront_block_reason = None
+        caveat = (
+            "Intermediate passes are token-aligned (Ouro-type): shared-weight edits compound across K passes "
+            "and require all-pass consideration. WaveFront self-speculative decoding is permitted only when "
+            "BF16 heterogeneous-depth precision drift (up to +2.00 pt) is acceptable; disable under strict FP32/audit."
+        )
+    else:
+        readability_class = "non_readable_final_pass"
+        archetype = "nanbeige_type"
+        edit_strategy = "final_pass"
+        wavefront_allowed = False
+        wavefront_block_reason = (
+            f"Pass-1 logit-lens is non-token-aligned (KL(p_1||p_{k_total})={pass1_kl:.4f} vs max "
+            f"{float(readable_kl_max):.2f}, top-1 agreement={pass1_top1:.3f} vs min {float(readable_top1_min):.2f}): "
+            "prohibiting self-speculative WaveFront decoding (~0.47x slowdown at alpha~0.38 plus BF16 drift; "
+            "arXiv:2612.35476 §6, arXiv:2609.23033, issue #1409)."
+        )
+        caveat = (
+            "Intermediate Pass-1 is non-readable (Nanbeige-type): Final Pass is decisive and self-speculative "
+            "WaveFront decoding is prohibited. Note: Nanbeige4.3-3B readability must be calibrated directly on "
+            "target hardware (arXiv:2612.35476 measured up to Nanbeige4.2-3B)."
+        )
+
+    return {
+        "rule": "looped_pass_readability_v1",
+        "references": ["arXiv:2612.35476", "arXiv:2609.23033"],
+        "num_passes": k_total,
+        "n_samples": n_samples,
+        "vocab_size": vocab_size,
+        "pass1_kl": pass1_kl,
+        "pass1_kl_reverse": pass1["kl_final_to_p_k"],
+        "pass1_top1_agreement": pass1_top1,
+        "per_pass": per_pass,
+        "readability_class": readability_class,
+        "archetype": archetype,
+        "recommended_edit_strategy": edit_strategy,
+        "wavefront_self_speculative_allowed": wavefront_allowed,
+        "wavefront_block_reason": wavefront_block_reason,
+        "thresholds": {
+            "readable_kl_max": float(readable_kl_max),
+            "readable_top1_min": float(readable_top1_min),
+        },
+        "caveat": caveat,
     }

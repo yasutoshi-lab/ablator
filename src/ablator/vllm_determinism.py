@@ -18,6 +18,7 @@ This module provides deterministic, zero-GPU helpers to:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -1711,3 +1712,202 @@ def record_chunked_prefill_alignment(
         "tail_remainders_uniform": uniform,
         "tail_remainders_sample": remainders[:16],
     }
+
+
+# --- Looped Transformer KV Cache Prefix-Class (j, s_j) Separation & RTR-RO BF16 Audit (issue #1409) ---
+
+_LOOPED_MODEL_TYPES = frozenset({"nanbeige", "ouro", "huginn", "raven", "looped_llama", "ut_llama"})
+_VALID_LOOPED_KV_MODES = frozenset({
+    "none",
+    "per_pass_isolated",
+    "last_loop",
+    "shared_2slot",
+    "rtr_ro",
+    "cross_depth_reuse",
+    "wavefront",
+})
+_PASS_KEY_ALIASES = frozenset({"j", "pass_index", "pass_id", "loop_step", "loop_index", "depth"})
+_SLOT_KEY_ALIASES = frozenset({
+    "s_j",
+    "prefix_class",
+    "prefix_slot",
+    "slot_id",
+    "kv_policy_class",
+    "writer_pass",
+    "cache_slot",
+})
+_FP32_DTYPES = frozenset({"float32", "fp32", "f32"})
+
+
+def is_looped_config(
+    config: Mapping[str, Any] | None,
+    *,
+    model_name: str | None = None,
+) -> tuple[bool, str]:
+    """Detect whether a model config/name belongs to a Looped Transformer family (issue #1409)."""
+    if isinstance(config, Mapping):
+        text_cfg = config.get("text_config") if isinstance(config.get("text_config"), Mapping) else config
+        for attr in ("num_loops", "total_ut_steps", "recurrent_depth", "max_recurrent_steps"):
+            val = text_cfg.get(attr, config.get(attr))
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True, f"config.{attr}={val} > 1"
+        lw = text_cfg.get("loop_loss_weights", config.get("loop_loss_weights"))
+        if isinstance(lw, (list, tuple)) and len(lw) > 0:
+            return True, f"config.loop_loss_weights has {len(lw)} intermediate pass weight(s)"
+        mtype = str(text_cfg.get("model_type") or config.get("model_type") or "").strip().lower()
+        if mtype in _LOOPED_MODEL_TYPES:
+            return True, f"config.model_type={mtype!r}"
+    if model_name:
+        low = str(model_name).lower()
+        for tok in ("nanbeige", "ouro", "huginn", "raven"):
+            if tok in low:
+                return True, f"model_name contains {tok!r}"
+    return False, "no looped transformer indicators detected"
+
+
+def looped_kv_cache_key(
+    token_ids: Sequence[int],
+    pass_index: int,
+    prefix_slot: int | str,
+) -> tuple[int, str, str]:
+    """Construct a collision-free Looped Transformer KV prefix-cache key incorporating ``(j, s_j)``
+    (Li & Li, 2026, Good Readers Can Be Poor Writers, arXiv:2612.41143; issue #1409).
+
+    Returns ``(pass_index, str(prefix_slot), sha256_of_length_framed_token_ids)`` so two requests with
+    identical prompt tokens but distinct pass index ``j`` or 2-slot policy prefix class ``s_j`` can never
+    alias and contaminate downstream writer KV entries.
+    """
+    if isinstance(pass_index, bool) or not isinstance(pass_index, int) or pass_index < 0:
+        raise ValueError(f"pass_index (j) must be a non-negative int, got {pass_index!r} (issue #1409)")
+    if isinstance(prefix_slot, bool) or prefix_slot is None or str(prefix_slot).strip() == "":
+        raise ValueError(f"prefix_slot (s_j) must be a non-empty int or str, got {prefix_slot!r} (issue #1409)")
+    h = hashlib.sha256()
+    h.update(f"n={len(token_ids)}:".encode("ascii"))
+    for tid in token_ids:
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            raise ValueError(f"token_ids entries must be ints, got {tid!r} (issue #1409)")
+        h.update(f"{tid},".encode("ascii"))
+    return (int(pass_index), str(prefix_slot).strip(), h.hexdigest())
+
+
+def audit_looped_kv_cache_policy(
+    *,
+    config: Mapping[str, Any] | None = None,
+    model_name: str | None = None,
+    is_looped: bool | None = None,
+    kv_reuse_mode: str = "none",
+    cache_key_fields: Sequence[str] | None = None,
+    kv_cache_dtype: str | None = None,
+    prefix_caching_enabled: bool = True,
+    pass_readability: Mapping[str, Any] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Audit Looped Transformer KV cache prefix-class ``(j, s_j)`` separation, cross-depth RTR-RO BF16
+    instability, WaveFront self-speculative prohibition on non-readable passes, and ``last_loop`` J-lens
+    hidden-computation advisory (Li & Li, arXiv:2612.41143; arXiv:2612.32448; arXiv:2609.23033; issue #1409).
+    """
+    mode = str(kv_reuse_mode or "none").strip().lower()
+    if mode not in _VALID_LOOPED_KV_MODES:
+        raise ValueError(
+            f"kv_reuse_mode must be one of {sorted(_VALID_LOOPED_KV_MODES)}, got {kv_reuse_mode!r} (issue #1409)"
+        )
+
+    if is_looped is None:
+        detected_looped, looped_reason = is_looped_config(config, model_name=model_name)
+    else:
+        detected_looped = bool(is_looped)
+        looped_reason = "explicitly marked is_looped=True" if detected_looped else "explicitly marked is_looped=False"
+
+    key_fields_norm = [str(f).strip().lower() for f in (cache_key_fields or ()) if str(f).strip()]
+    key_field_set = set(key_fields_norm)
+    has_j = bool(key_field_set & _PASS_KEY_ALIASES)
+    has_sj = bool(key_field_set & _SLOT_KEY_ALIASES)
+
+    dtype_norm = str(kv_cache_dtype).strip().lower() if isinstance(kv_cache_dtype, str) and kv_cache_dtype.strip() else None
+    is_fp32 = dtype_norm in _FP32_DTYPES
+
+    violations: list[str] = []
+    warnings_list: list[str] = []
+
+    needs_key_sep = detected_looped and (
+        mode in ("shared_2slot", "rtr_ro", "cross_depth_reuse", "wavefront")
+        or (prefix_caching_enabled and mode != "per_pass_isolated")
+    )
+    cache_key_separation_ok = (not needs_key_sep) or (has_j and has_sj)
+    if needs_key_sep and not cache_key_separation_ok:
+        missing_parts = []
+        if not has_j:
+            missing_parts.append("pass index j (e.g. 'pass_index' / 'j')")
+        if not has_sj:
+            missing_parts.append("prefix policy slot s_j (e.g. 'prefix_class' / 's_j')")
+        msg = (
+            f"Looped KV cache key missing {' and '.join(missing_parts)} under kv_reuse_mode={mode!r}, "
+            f"prefix_caching_enabled={prefix_caching_enabled}: reusing discarded-pass KV alters subsequent "
+            "writer-pass KV and can invert external vs self-generated rankings (+4.4 -> -8.0 pt; "
+            "Li & Li 2026, arXiv:2612.41143, issue #1409)."
+        )
+        violations.append(msg)
+        warnings_list.append(msg)
+
+    rtr_ro_bf16_unsafe = bool(detected_looped and mode in ("rtr_ro", "cross_depth_reuse") and not is_fp32)
+    if rtr_ro_bf16_unsafe:
+        msg = (
+            f"Cross-depth RTR-RO / KV reuse ({mode!r}) with non-FP32 kv_cache_dtype={dtype_norm or 'unspecified/bf16'} "
+            "is prohibited for deterministic audits: arXiv:2612.41143 documents BF16 cross-depth RTR-RO degrading "
+            "to 610/935 exact matches. Disable cross-depth RTR-RO or run FP32 (issue #1409)."
+        )
+        violations.append(msg)
+        warnings_list.append(msg)
+
+    wavefront_prohibited = False
+    if detected_looped and mode == "wavefront":
+        if isinstance(pass_readability, Mapping) and pass_readability.get("wavefront_self_speculative_allowed") is False:
+            wavefront_prohibited = True
+            msg = str(
+                pass_readability.get("wavefront_block_reason")
+                or "WaveFront self-speculative decoding is prohibited on non-readable (Nanbeige-type) looped models "
+                "(~0.47x slowdown + BF16 drift; arXiv:2612.35476, arXiv:2609.23033, issue #1409)."
+            )
+            violations.append(msg)
+            warnings_list.append(msg)
+        if not is_fp32:
+            warnings_list.append(
+                f"WaveFront decoding under non-FP32 dtype ({dtype_norm or 'unspecified/bf16'}) exhibits up to "
+                "+2.00 pt accuracy drift from heterogeneous-depth batching (exact only in FP32; arXiv:2609.23033, "
+                "issue #1409)."
+            )
+
+    requires_jlens_audit = bool(detected_looped and mode == "last_loop")
+    if requires_jlens_audit:
+        warnings_list.append(
+            "Looped model uses last_loop KV memory: surface CoT/cover text can conceal 10-40 steps of hidden "
+            "computation; pair text monitoring with extract.lens.audit_last_loop_hidden_computation (J-lens, "
+            "99-100% readout; arXiv:2612.32448, issue #1409)."
+        )
+
+    allowed = (not violations) or (not strict)
+    out: dict[str, Any] = {
+        "rule": "looped_kv_cache_audit_v1",
+        "references": ["arXiv:2612.41143", "arXiv:2612.32448", "arXiv:2609.23033"],
+        "applies": detected_looped,
+        "is_looped": detected_looped,
+        "looped_reason": looped_reason,
+        "kv_reuse_mode": mode,
+        "kv_cache_dtype": dtype_norm,
+        "prefix_caching_enabled": bool(prefix_caching_enabled),
+        "cache_key_fields": key_fields_norm,
+        "has_pass_key_j": has_j,
+        "has_slot_key_sj": has_sj,
+        "cache_key_separation_ok": cache_key_separation_ok,
+        "rtr_ro_bf16_unsafe": rtr_ro_bf16_unsafe,
+        "wavefront_prohibited": wavefront_prohibited,
+        "requires_jlens_audit": requires_jlens_audit,
+        "strict": bool(strict),
+        "allowed": allowed,
+        "compliant": len(violations) == 0,
+        "violations": violations,
+        "warnings": warnings_list,
+    }
+    if not allowed:
+        out["error"] = "; ".join(violations)
+    return out
