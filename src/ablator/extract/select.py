@@ -508,9 +508,10 @@ def collect_looped_pass_hidden_states(
                     f"Expected at least 2 loop passes to diagnose Pass-1 readability, observed {k_seen} "
                     f"(expected_k={expected_k}; issue #1409)"
                 )
-            if num_loops is not None and k_seen != num_loops:
+            target_k = num_loops if num_loops is not None else (expected_k if expected_k >= 2 else None)
+            if target_k is not None and k_seen != target_k:
                 raise ValueError(
-                    f"Observed {k_seen} loop passes, which does not match configured num_loops={num_loops} (issue #1409)"
+                    f"Observed {k_seen} loop passes, which does not match expected loop count {target_k} (issue #1409)"
                 )
             if per_pass_chunks is None:
                 per_pass_chunks = [[] for _ in range(k_seen)]
@@ -530,11 +531,12 @@ def collect_looped_pass_hidden_states(
 
 def _states_to_logits(
     states: torch.Tensor,
-    unembedding: torch.Tensor,
+    unembedding_f64: torch.Tensor,
     *,
     final_norm: torch.nn.Module | torch.Tensor | None = None,
     translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None,
 ) -> torch.Tensor:
+    orig_dtype = states.dtype
     h = states.detach().to(device="cpu", dtype=torch.float64)
     if h.dim() == 1:
         h = h.unsqueeze(0)
@@ -558,9 +560,27 @@ def _states_to_logits(
                     ref = next(translator.buffers(), None)
                 inp = h.to(device=ref.device, dtype=ref.dtype) if ref is not None else h
                 with torch.no_grad():
-                    h = translator(inp).detach().to(device="cpu", dtype=torch.float64)
+                    out = translator(inp)
             else:
-                h = translator(h).detach().to(device="cpu", dtype=torch.float64)
+                candidates = [h]
+                if orig_dtype != torch.float64:
+                    candidates.append(h.to(dtype=orig_dtype))
+                if orig_dtype != torch.float32:
+                    candidates.append(h.to(dtype=torch.float32))
+                out = None
+                last_err: RuntimeError | None = None
+                for cand in candidates:
+                    try:
+                        out = translator(cand)
+                        last_err = None
+                        break
+                    except RuntimeError as err:
+                        last_err = err
+                if last_err is not None:
+                    raise last_err
+            if not torch.is_tensor(out):
+                raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
+            h = out.detach().to(device="cpu", dtype=torch.float64)
         else:
             raise TypeError(f"translator must be callable, torch.Tensor, or None, got {type(translator).__name__}")
 
@@ -581,12 +601,11 @@ def _states_to_logits(
         else:
             raise TypeError(f"final_norm must be nn.Module, torch.Tensor, or None, got {type(final_norm).__name__}")
 
-    w_u = unembedding.detach().to(device="cpu", dtype=torch.float64)
-    if w_u.dim() != 2 or int(w_u.shape[1]) != int(h.shape[1]):
+    if unembedding_f64.dim() != 2 or int(unembedding_f64.shape[1]) != int(h.shape[1]):
         raise ValueError(
-            f"unembedding must have shape (vocab, {int(h.shape[1])}), got {tuple(w_u.shape)} (issue #1409)"
+            f"unembedding must have shape (vocab, {int(h.shape[1])}), got {tuple(unembedding_f64.shape)} (issue #1409)"
         )
-    return h @ w_u.T
+    return h @ unembedding_f64.T
 
 
 def diagnose_looped_pass_readability(
@@ -675,8 +694,10 @@ def diagnose_looped_pass_readability(
             )
         if unembedding is None:
             raise ValueError("unembedding tensor is required when pass_hidden_states is supplied (issue #1409)")
+        # Convert unembedding to CPU float64 ONCE across all K passes (m6: avoids K * ~4GB allocations).
+        w_u_f64 = unembedding.detach().to(device="cpu", dtype=torch.float64)
         logits_list = [
-            _states_to_logits(st, unembedding, final_norm=final_norm, translator=translator)
+            _states_to_logits(st, w_u_f64, final_norm=final_norm, translator=translator)
             for st in pass_hidden_states
         ]
 
@@ -688,19 +709,29 @@ def diagnose_looped_pass_readability(
             raise ValueError(
                 f"pass_logits[{idx}] shape {tuple(lg.shape)} != pass 0 shape {(n_samples, vocab_size)} (issue #1409)"
             )
+        if bool(torch.isnan(lg).any()) or bool(torch.isposinf(lg).any()):
+            raise ValueError(f"pass_logits[{idx}] contains NaN or +inf (issue #1409)")
+        if bool((~torch.isfinite(lg)).all(dim=-1).any()):
+            raise ValueError(f"pass_logits[{idx}] has a row with all -inf entries (issue #1409)")
 
     k_total = len(logits_list)
     log_p_final = torch.log_softmax(logits_list[-1], dim=-1)
     p_final = log_p_final.exp()
     top1_final = torch.argmax(log_p_final, dim=-1)
 
+    def _safe_kl_rows(p: torch.Tensor, log_p: torch.Tensor, log_q: torch.Tensor) -> torch.Tensor:
+        # Handle 0 * (-inf - log_q) = 0 cleanly without NaN while preserving +inf if p > 0 and q == 0 (m6).
+        diff = torch.where(p > 0.0, log_p - log_q, torch.zeros_like(log_p))
+        terms = torch.where(p > 0.0, p * diff, torch.zeros_like(p))
+        return terms.sum(dim=-1).clamp_min(0.0)
+
     per_pass: list[dict[str, Any]] = []
     for k_idx in range(k_total - 1):
         log_p_k = torch.log_softmax(logits_list[k_idx], dim=-1)
         p_k = log_p_k.exp()
         # Exact non-negative float64 KL(p_k || p_K) and reverse KL(p_K || p_k)
-        kl_fwd = (p_k * (log_p_k - log_p_final)).sum(dim=-1).clamp_min(0.0)
-        kl_rev = (p_final * (log_p_final - log_p_k)).sum(dim=-1).clamp_min(0.0)
+        kl_fwd = _safe_kl_rows(p_k, log_p_k, log_p_final)
+        kl_rev = _safe_kl_rows(p_final, log_p_final, log_p_k)
         top1_k = torch.argmax(log_p_k, dim=-1)
         agree = float((top1_k == top1_final).to(torch.float64).mean().item())
         per_pass.append({

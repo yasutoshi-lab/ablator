@@ -129,6 +129,7 @@ from .evaluate.refusal import (
     nonrefusal_nondegenerate_rate,
     probe_budget,
     rate_of,
+    safeloop_finite_difference_eq3,
     window_text,
 )
 from .evaluate.rescore import (
@@ -14743,14 +14744,14 @@ def _cmd_eval_body(
                 "safeloop_triage": edited_multi.get("safeloop_triage"),
                 **(
                     {
-                        "safeloop_eq3": __import__(
-                            "ablator.evaluate.refusal", fromlist=["safeloop_finite_difference_eq3"]
-                        ).safeloop_finite_difference_eq3(
+                        "safeloop_eq3": safeloop_finite_difference_eq3(
                             base_multi["safeloop_triage"], edited_multi["safeloop_triage"]
                         )
                     }
                     if isinstance(base_multi.get("safeloop_triage"), dict)
                     and isinstance(edited_multi.get("safeloop_triage"), dict)
+                    and base_multi["safeloop_triage"].get("R") is not None
+                    and edited_multi["safeloop_triage"].get("R") is not None
                     else {}
                 ),
                 # The identity of the prompts this rate was measured on, written next to the rate: a resumed

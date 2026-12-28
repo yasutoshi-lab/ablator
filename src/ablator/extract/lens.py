@@ -680,7 +680,23 @@ def _apply_state_translator(
             with torch.no_grad():
                 out = translator(inp)
         else:
-            out = translator(h)
+            # Mirror #1127 `_apply_translator` dtype fallback so float32-only callables work cleanly (m11).
+            candidates = [h]
+            if state.dtype != torch.float64:
+                candidates.append(state.detach().to(device="cpu"))
+            if state.dtype != torch.float32:
+                candidates.append(h.to(dtype=torch.float32))
+            out = None
+            last_err: RuntimeError | None = None
+            for cand in candidates:
+                try:
+                    out = translator(cand)
+                    last_err = None
+                    break
+                except RuntimeError as err:
+                    last_err = err
+            if last_err is not None:
+                raise last_err
         if not torch.is_tensor(out):
             raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
         return out.detach().to(device="cpu", dtype=torch.float64)
@@ -726,7 +742,9 @@ def audit_last_loop_hidden_computation(
         if not (0.0 <= float(val) <= 1.0):
             raise ValueError(f"{name} must be in [0, 1], got {val!r} (issue #1409)")
 
-    step_pairs: list[tuple[int, torch.Tensor]] = []
+    # Track (translator_key, unique_step_id, position_in_2d, state_vec) separately so 2D per-loop tensors
+    # never collide on step IDs and ALWAYS look up `translators[loop_key]` cleanly (M6, #1409).
+    step_entries: list[tuple[int, int | str, int | None, torch.Tensor]] = []
     if isinstance(intermediate_states, Mapping):
         for k in sorted(intermediate_states.keys()):
             if isinstance(k, bool) or not isinstance(k, int):
@@ -735,10 +753,10 @@ def audit_last_loop_hidden_computation(
             if not torch.is_tensor(t):
                 raise TypeError(f"intermediate_states[{k}] must be a torch.Tensor (issue #1409)")
             if t.dim() == 1:
-                step_pairs.append((k, t))
+                step_entries.append((k, k, None, t))
             elif t.dim() == 2:
                 for pos in range(int(t.shape[0])):
-                    step_pairs.append((k * int(t.shape[0]) + pos, t[pos]))
+                    step_entries.append((k, f"{k}:{pos}", pos, t[pos]))
             else:
                 raise ValueError(
                     f"intermediate_states[{k}] must be 1D (hidden,) or 2D (steps, hidden), got {tuple(t.shape)}"
@@ -748,15 +766,15 @@ def audit_last_loop_hidden_computation(
             if not torch.is_tensor(t):
                 raise TypeError(f"intermediate_states[{idx}] must be a torch.Tensor (issue #1409)")
             if t.dim() == 1:
-                step_pairs.append((idx, t))
+                step_entries.append((idx, idx, None, t))
             elif t.dim() == 2 and int(t.shape[0]) == 1:
-                step_pairs.append((idx, t[0]))
+                step_entries.append((idx, idx, 0, t[0]))
             else:
                 raise ValueError(
                     f"intermediate_states[{idx}] must be 1D (hidden,) or (1, hidden), got {tuple(t.shape)}"
                 )
 
-    n_steps = len(step_pairs)
+    n_steps = len(step_entries)
     if surface_token_ids is not None and len(surface_token_ids) != n_steps:
         raise ValueError(
             f"surface_token_ids length ({len(surface_token_ids)}) must match n_steps ({n_steps}) (issue #1409)"
@@ -783,8 +801,8 @@ def audit_last_loop_hidden_computation(
     confident_hidden_count = 0
     watched_hidden_hits: list[dict[str, Any]] = []
 
-    for pos, (step_id, state_vec) in enumerate(step_pairs):
-        tr = translators.get(step_id) if translator_is_mapping else translators
+    for pos, (tr_key, step_id, sub_pos, state_vec) in enumerate(step_entries):
+        tr = translators.get(tr_key) if translator_is_mapping else translators
         if tr is not None:
             translator_applied = True
         h = _apply_state_translator(state_vec, tr)
@@ -853,6 +871,8 @@ def audit_last_loop_hidden_computation(
 
         steps_out.append({
             "step": step_id,
+            "loop_key": tr_key,
+            **({"position": sub_pos} if sub_pos is not None else {}),
             "top1_id": top1_id,
             "top1_token": top1_token,
             "top1_prob": round(top1_prob, 6),

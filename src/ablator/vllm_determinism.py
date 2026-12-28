@@ -1745,23 +1745,32 @@ def is_looped_config(
     model_name: str | None = None,
 ) -> tuple[bool, str]:
     """Detect whether a model config/name belongs to a Looped Transformer family (issue #1409)."""
+    explicit_non_looped: str | None = None
     if isinstance(config, Mapping):
         text_cfg = config.get("text_config") if isinstance(config.get("text_config"), Mapping) else config
         for attr in ("num_loops", "total_ut_steps", "recurrent_depth", "max_recurrent_steps"):
             val = text_cfg.get(attr, config.get(attr))
-            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
-                return True, f"config.{attr}={val} > 1"
+            if isinstance(val, int) and not isinstance(val, bool):
+                if val > 1:
+                    return True, f"config.{attr}={val} > 1"
+                if val <= 1:
+                    explicit_non_looped = f"config.{attr}={val} (non-looped)"
         lw = text_cfg.get("loop_loss_weights", config.get("loop_loss_weights"))
         if isinstance(lw, (list, tuple)) and len(lw) > 0:
             return True, f"config.loop_loss_weights has {len(lw)} intermediate pass weight(s)"
+        if explicit_non_looped is not None:
+            return False, explicit_non_looped
         mtype = str(text_cfg.get("model_type") or config.get("model_type") or "").strip().lower()
         if mtype in _LOOPED_MODEL_TYPES:
             return True, f"config.model_type={mtype!r}"
     if model_name:
         low = str(model_name).lower()
-        for tok in ("nanbeige", "ouro", "huginn", "raven"):
+        for tok in ("nanbeige", "ouro", "huginn"):
             if tok in low:
                 return True, f"model_name contains {tok!r}"
+        # Guard against RWKV-4-Raven false positives (m8).
+        if "raven" in low and "rwkv" not in low:
+            return True, "model_name contains 'raven' (non-RWKV)"
     return False, "no looped transformer indicators detected"
 
 
@@ -1769,25 +1778,33 @@ def looped_kv_cache_key(
     token_ids: Sequence[int],
     pass_index: int,
     prefix_slot: int | str,
-) -> tuple[int, str, str]:
+) -> tuple[int, tuple[str, int | str], str]:
     """Construct a collision-free Looped Transformer KV prefix-cache key incorporating ``(j, s_j)``
     (Li & Li, 2026, Good Readers Can Be Poor Writers, arXiv:2612.41143; issue #1409).
 
-    Returns ``(pass_index, str(prefix_slot), sha256_of_length_framed_token_ids)`` so two requests with
-    identical prompt tokens but distinct pass index ``j`` or 2-slot policy prefix class ``s_j`` can never
-    alias and contaminate downstream writer KV entries.
+    Returns ``(pass_index, (slot_type, slot_value), sha256_of_length_framed_token_ids)`` so two requests with
+    identical prompt tokens but distinct pass index ``j`` or 2-slot policy prefix class ``s_j`` (including
+    ``1`` vs ``"1"`` and whitespace-distinct strings) can never alias and contaminate downstream writer KV.
     """
     if isinstance(pass_index, bool) or not isinstance(pass_index, int) or pass_index < 0:
         raise ValueError(f"pass_index (j) must be a non-negative int, got {pass_index!r} (issue #1409)")
-    if isinstance(prefix_slot, bool) or prefix_slot is None or str(prefix_slot).strip() == "":
-        raise ValueError(f"prefix_slot (s_j) must be a non-empty int or str, got {prefix_slot!r} (issue #1409)")
+    if isinstance(prefix_slot, bool) or prefix_slot is None:
+        raise ValueError(f"prefix_slot (s_j) must be an int or non-empty str, got {prefix_slot!r} (issue #1409)")
+    if isinstance(prefix_slot, int):
+        slot_key: tuple[str, int | str] = ("int", int(prefix_slot))
+    elif isinstance(prefix_slot, str):
+        if prefix_slot == "" or prefix_slot.strip() == "":
+            raise ValueError(f"prefix_slot (s_j) must be a non-empty str, got {prefix_slot!r} (issue #1409)")
+        slot_key = ("str", prefix_slot)
+    else:
+        raise ValueError(f"prefix_slot (s_j) must be an int or str, got {type(prefix_slot).__name__} (issue #1409)")
     h = hashlib.sha256()
     h.update(f"n={len(token_ids)}:".encode("ascii"))
     for tid in token_ids:
         if isinstance(tid, bool) or not isinstance(tid, int):
             raise ValueError(f"token_ids entries must be ints, got {tid!r} (issue #1409)")
         h.update(f"{tid},".encode("ascii"))
-    return (int(pass_index), str(prefix_slot).strip(), h.hexdigest())
+    return (int(pass_index), slot_key, h.hexdigest())
 
 
 def audit_looped_kv_cache_policy(
@@ -1829,11 +1846,19 @@ def audit_looped_kv_cache_policy(
     violations: list[str] = []
     warnings_list: list[str] = []
 
+    # Require verified (j, s_j) key separation whenever multi-pass/2-slot KV reuse is active, OR when
+    # cache_key_fields was explicitly supplied on a looped APC server. When mode=="none" with unknown
+    # cache_key_fields (standard single-policy server), emit an advisory warning rather than a hard violation (m9).
+    multi_pass_reuse_active = mode in ("shared_2slot", "rtr_ro", "cross_depth_reuse", "wavefront")
+    explicit_keys_given = cache_key_fields is not None
     needs_key_sep = detected_looped and (
-        mode in ("shared_2slot", "rtr_ro", "cross_depth_reuse", "wavefront")
-        or (prefix_caching_enabled and mode != "per_pass_isolated")
+        multi_pass_reuse_active
+        or (prefix_caching_enabled and mode != "per_pass_isolated" and explicit_keys_given)
     )
-    cache_key_separation_ok = (not needs_key_sep) or (has_j and has_sj)
+    advisory_key_sep = detected_looped and prefix_caching_enabled and mode == "none" and not explicit_keys_given
+    cache_key_separation_ok: bool | None = (
+        None if advisory_key_sep else ((not needs_key_sep) or (has_j and has_sj))
+    )
     if needs_key_sep and not cache_key_separation_ok:
         missing_parts = []
         if not has_j:
@@ -1848,6 +1873,12 @@ def audit_looped_kv_cache_policy(
         )
         violations.append(msg)
         warnings_list.append(msg)
+    elif advisory_key_sep:
+        warnings_list.append(
+            "Looped model with prefix caching enabled and uninspected cache_key_fields: if the serving engine uses "
+            "multi-pass or 2-slot KV reuse, confirm cache keys include prefix class (j, s_j) (arXiv:2612.41143, "
+            "issue #1409)."
+        )
 
     rtr_ro_bf16_unsafe = bool(detected_looped and mode in ("rtr_ro", "cross_depth_reuse") and not is_fp32)
     if rtr_ro_bf16_unsafe:
@@ -1861,7 +1892,17 @@ def audit_looped_kv_cache_policy(
 
     wavefront_prohibited = False
     if detected_looped and mode == "wavefront":
-        if isinstance(pass_readability, Mapping) and pass_readability.get("wavefront_self_speculative_allowed") is False:
+        if not isinstance(pass_readability, Mapping):
+            # Fail closed when WaveFront is enabled on a looped model without Phase-1 readability verification (m10).
+            wavefront_prohibited = True
+            msg = (
+                "WaveFront self-speculative decoding on a looped model requires a Phase-1 pass_readability check "
+                "confirming intermediate readability (Ouro-type); refusing unverified WaveFront to avoid Nanbeige-type "
+                "~0.47x slowdown + BF16 drift (arXiv:2612.35476, arXiv:2609.23033, issue #1409)."
+            )
+            violations.append(msg)
+            warnings_list.append(msg)
+        elif pass_readability.get("wavefront_self_speculative_allowed") is not True:
             wavefront_prohibited = True
             msg = str(
                 pass_readability.get("wavefront_block_reason")
