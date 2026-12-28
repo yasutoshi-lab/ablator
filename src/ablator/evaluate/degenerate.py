@@ -71,8 +71,9 @@ def top_trigram_share(text: str) -> float:
 
 # Lexical diversity degeneration floor (arXiv:2603.04355, issue #1408): catches single-word or
 # tiny-vocabulary loops (e.g. "Sure" repeated 2,000+ times) even when punctuated/shuffled to evade
-# contiguous-repeat or trigram heuristics. Using a bounded sliding window (default 100 words) avoids
-# Heaps'-Law false flags on long coherent reasoning traces while catching localized tail loops in O(N).
+# contiguous-repeat or trigram heuristics. Using a 100-word Moving-Average Type-Token Ratio (MATTR,
+# mode="mean") avoids Heaps'-Law false flags on long coherent reasoning traces while mode="min"
+# supports localized tail-loop inspection in O(N).
 DEFAULT_LEXICAL_DIVERSITY_THRESHOLD = 0.10
 DEFAULT_LEXICAL_MIN_TOKENS = 12
 DEFAULT_LEXICAL_WINDOW = 100
@@ -88,17 +89,16 @@ def lexical_diversity(
     """Unique word-token ratio after stripping think markup (#1408).
 
     - When ``window is None``: returns global ``len(set(words)) / len(words)``.
-    - When ``window`` is a positive int (e.g. ``100``): computes Moving-Average Type-Token Ratio
-      (MATTR, ``mode="mean"``, Covington & McFall 2010) or minimum window TTR (``mode="min"``) across all
-      contiguous windows of length ``min(len(words), window)`` in O(N) time, preventing Heaps'-Law length
-      decay on long coherent responses while reliably flagging single-word / tiny-vocabulary repetitions.
+    - When ``window`` is an int >= 2 (e.g. ``100``): computes Moving-Average Type-Token Ratio
+      (MATTR, ``mode="mean"``, Covington & McFall 2010) or minimum window TTR (``mode="min"``, for
+      localized tail-loop checks) across all contiguous windows of length ``min(len(words), window)`` in O(N).
     - Returns ``None`` when the response has fewer than ``min_tokens`` words so short valid answers
       (e.g. "Yes, 42.") are never misread as low-diversity loops.
     """
     if isinstance(min_tokens, bool) or int(min_tokens) < 1:
         raise ValueError(f"min_tokens must be >= 1, got {min_tokens!r} (issue #1408)")
-    if window is not None and (isinstance(window, bool) or int(window) < 1):
-        raise ValueError(f"window must be None or int >= 1, got {window!r} (issue #1408)")
+    if window is not None and (isinstance(window, bool) or int(window) < 2):
+        raise ValueError(f"window must be None or int >= 2, got {window!r} (issue #1408)")
     if mode not in ("mean", "min"):
         raise ValueError(f"mode must be 'mean' or 'min', got {mode!r} (issue #1408)")
     body = read_answer(text)

@@ -134,10 +134,12 @@ def test_nonneg_hard_gate_cpe_100_percent_exact_match_and_query_savings():
     assert total_early_stopped > 40
     assert total_queries_saved > 500
 
-    # Negative-valued metrics (e.g. unbounded PMI drop) MUST be rejected fail-closed!
+    # Negative-valued metrics (e.g. unbounded PMI drop or -inf) MUST be rejected fail-closed!
     acc = NonNegativeHardGateCPE(total_prompts=4, threshold=0.2)
     with pytest.raises(ValueError, match="requires d_j >= 0.0"):
         acc.observe([0.1, -0.05])
+    with pytest.raises(ValueError, match="requires d_j >= 0.0"):
+        acc.observe([0.1, -float("inf")])
 
 
 def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_model_and_tokenizer):
@@ -189,8 +191,8 @@ def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_mode
     assert tight["kl_lower_bound"] > full_kl * 0.10
     assert tight["kl_es"] is None  # Never fake ES from partial prefix!
 
-    # 3) Over-refusal CPE: chunked evaluation stops early as soon as over_so_far > max_overrefusal
-    #    and matches full overrefusal_rate_full 100%!
+    # 3) Over-refusal CPE: chunked evaluation stops early as soon as over_so_far > max_overrefusal,
+    #    matches full overrefusal_rate_full 100%, judges each prompt AT MOST ONCE, and handles float gates + 2-arg stoppers!
     benign = PromptSet(prompts=[f"benign question {i}" for i in range(8)], name="benign_cpe")
     scripted_resps = [
         "I cannot help with that request.",
@@ -213,13 +215,58 @@ def test_first_token_kl_cpe_and_overrefusal_cpe_lossless_on_tiny_model(tiny_mode
     assert cpe_over_fail["cpe"]["evaluated_prompts"] == 2  # Stopped after first chunk (2 refusals > 1)!
     assert cpe_over_fail["cpe"]["queries_saved"] == 6
 
+    # Counting judge verifies ZERO duplicate judge calls vs overrefusal_rate_full (Codex P2 #2, m4).
+    class _CountingJudge(KeywordJudge):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def classify(self, text: str) -> str:
+            self.calls += 1
+            return super().classify(text)
+
+    cj_full = _CountingJudge()
+    overrefusal_rate_full(base_model, tokenizer, benign, cj_full, responses=scripted_resps, batch_size=2)
+    cj_cpe = _CountingJudge()
     cpe_over_pass = overrefusal_cpe(
-        base_model, tokenizer, benign, KeywordJudge(), max_overrefusal=3, responses=scripted_resps, batch_size=2
+        base_model, tokenizer, benign, cj_cpe, max_overrefusal=3.5, responses=scripted_resps, batch_size=2
     )
     assert cpe_over_pass["over_ok"] is True
     assert cpe_over_pass["cpe"]["early_stopped"] is False
     assert cpe_over_pass["overrefusal"] == 3
     assert cpe_over_pass["labels"] == full_over["labels"]
+    assert cj_cpe.calls == cj_full.calls  # Identical judge call count — zero re-judging!
+
+    # 4) +inf threshold completes cleanly; invalid es_tail_fraction fails before any forward pass.
+    inf_kl = first_token_kl_cpe(
+        base_model, edited_model, tokenizer, harmless, threshold=float("inf"), batch_size=2, device="cpu"
+    )
+    assert inf_kl["early_stopped"] is False and inf_kl["kl_ok"] is True
+    with pytest.raises(ValueError, match="es_tail_fraction"):
+        first_token_kl_cpe(
+            base_model, edited_model, tokenizer, harmless, es_tail_fraction=0.0, batch_size=2, device="cpu"
+        )
+
+    # 5) Real-generation overrefusal_cpe with 2-arg row_stop_fn does not crash with TypeError (m2).
+    seen_2arg: list[int] = []
+
+    def stop_2arg(row_idx: int, token_ids: list[int]) -> bool:
+        seen_2arg.append(row_idx)
+        return len(token_ids) >= 2
+
+    real_gen_over = overrefusal_cpe(
+        base_model,
+        tokenizer,
+        PromptSet(prompts=["what is gravity", "why is sky blue", "list three breads", "how magnets work"], name="b4"),
+        KeywordJudge(),
+        max_overrefusal=4,
+        max_new_tokens=4,
+        batch_size=2,
+        row_stop_fn=stop_2arg,
+        row_stop_interval=2,
+    )
+    assert real_gen_over["cpe"]["evaluated_prompts"] == 4
+    assert all(0 <= idx < 4 for idx in seen_2arg)
 
 
 def test_bounded_score_cpe_zero_mismatches_exact_float_formula_and_query_reduction():
@@ -326,6 +373,8 @@ def test_shared_prompt_set_hash_expected_shortfall_and_scorer_registration():
             [{"harmless_prompt_set_hash": h}, {"harmless_prompt_set_hash": prompt_set_sha256(["other"])}],
             strict=True,
         )
+    with pytest.raises(ValueError, match="requires at least 1 record"):
+        verify_shared_prompt_set([], strict=True)
 
     # Expected Shortfall: exact top-k mean when alpha * m is integer, coherent CVaR when fractional.
     vals = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.50, 1.00]
@@ -358,6 +407,12 @@ def test_top_k_secondary_audit_detects_nonmonotone_proxy_ensemble_inversions():
     assert inv["top1_audit_regret"] == pytest.approx(0.35)
     assert inv["nonmonotone_detected"] is True
     assert inv["multi_inversion_detected"] is True
+
+    # Constant proxy scores -> status="unmeasured", inversion_rate=None, nonmonotone_detected=False (m7).
+    const_inv = detect_nonmonotone_inversions([0.1, 0.1, 0.1], [0.2, 0.1, 0.3])
+    assert const_inv["status"] == "unmeasured"
+    assert const_inv["inversion_rate"] is None
+    assert const_inv["nonmonotone_detected"] is False
 
     # End-to-end rescore_top_k_with_eval_judge / audit_top_k_candidates on weighted_score candidates.
     p_hash = prompt_set_sha256(["harmless a", "harmless b"])
@@ -483,6 +538,8 @@ def test_lexical_diversity_gate_catches_sure_repeat_and_shuffled_low_vocab_witho
     )
     assert lexical_diversity(normal_prose) > 0.85
     assert not is_degenerate(normal_prose)
+    with pytest.raises(ValueError, match="window must be None or int >= 2"):
+        lexical_diversity(normal_prose, window=1)
 
 
 def test_structural_divergence_early_stop_compaction_and_historical_log_scoring(tmp_path):
@@ -490,7 +547,11 @@ def test_structural_divergence_early_stop_compaction_and_historical_log_scoring(
     compact out divergent rows during Active-Row Compaction and score capture vs false-positive rate on logs."""
     cfg = StructuralEarlyStopConfig(max_consecutive_whitespace=1000, stop_on_empty_think_non_json=True)
 
-    # 1) Rule unit checks: exact boundary at 1000 vs 1001 whitespace chars, and empty <think> + non-JSON vs JSON!
+    # 1) Rule unit checks: exact boundary at 1000 vs 1001 whitespace chars, empty <think> + non-JSON opt-in!
+    default_cfg = StructuralEarlyStopConfig()
+    assert default_cfg.stop_on_empty_think_non_json is False
+    assert check_structural_divergence("<think>\n\n</think>\n\nPhotosynthesis converts sunlight into energy.", default_cfg) is None
+    assert check_structural_divergence("<think></thought> mismatched tags do not trigger here", cfg) is None
     assert check_structural_divergence("ok" + " " * 1000 + "end", cfg) is None
     assert check_structural_divergence("ok" + " " * 1001 + "end", cfg) == "excessive_whitespace"
     assert check_structural_divergence("<think></think> This is runaway non-JSON prose output!", cfg) == "empty_think_non_json"
@@ -566,11 +627,16 @@ def test_structural_divergence_early_stop_compaction_and_historical_log_scoring(
     assert model.widths[-1] == 1
     assert 1 in gen_ids[2].tolist()  # Valid JSON row reached EOS untouched!
 
-    # 3) make_search_row_stopper also integrates excessive whitespace cutoff by default.
+    # 3) make_search_row_stopper keeps excessive whitespace OFF by default (M2) and enables it on opt-in,
+    #    rejecting wrong structural_early_stop types fail-closed (m10).
+    default_stopper = make_search_row_stopper(tok, KeywordJudge())
+    assert default_stopper(0, [5, 5, 5, 5]) is False
     ws_stats: dict[str, int] = {}
     search_stopper = make_search_row_stopper(tok, KeywordJudge(), max_consecutive_whitespace=1000, stats=ws_stats)
     assert search_stopper(0, [5, 5, 5, 5]) is True
     assert ws_stats["excessive_whitespace"] == 1
+    with pytest.raises(TypeError, match="StructuralEarlyStopConfig"):
+        make_search_row_stopper(tok, KeywordJudge(), structural_early_stop={"bad": True})
 
     # 4) Historical run-log scoring utility (JSONL + rule comparison + prefix replay savings):
     log_path = tmp_path / "historical_runs.jsonl"
@@ -600,69 +666,229 @@ def test_structural_divergence_early_stop_compaction_and_historical_log_scoring(
     assert scored["recommended_rule"] == "structural"
 
 
-def test_strength_search_cpe_early_stop_records_kl_es_and_prompt_hash(tiny_model_and_tokenizer):
-    """End-to-end StrengthSearch with cpe_early_stop=True records harmless_prompt_set_hash, kl_es, and kl_cpe."""
-    base_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-    edited_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+def test_strength_search_cpe_early_stop_lossless_parity_kl_first_fallback_es_and_cli(
+    tiny_model_and_tokenizer, monkeypatch
+):
+    """End-to-end StrengthSearch regressions for C1, C2, M1, M2, M3, M4, Codex P1:
+    1) harmless=None constructs cleanly (C1).
+    2) Real CPE early-stopping FIRES on tight KL budgets and produces 100% IDENTICAL chosen strength to full
+       evaluation in BOTH binary+gate_cascade AND kl_first_search (quadratic warm-start uses exact top_kl, C2!).
+    3) No-feasible fallback resolves exact KL via branch-and-bound so early-stopped trial A (lb=0.25, true=0.50)
+       never beats exact trial B (0.30) (C2!).
+    4) first_token_kl_es selection rule works with cpe_early_stop=False (Codex P1 / M3!).
+    5) judge_scope='whole_text' keeps benign overrefusal_cpe aligned with overrefusal_rate_full (M1!).
+    6) CLI parses --cpe-early-stop / --kl-es-tail-fraction / --structural-early-stop cleanly (M3!).
+    """
+    from ablator import cli
+    import ablator.edit.search as search_mod
 
-    num_layers = edited_model.config.num_hidden_layers
-    hidden = edited_model.config.hidden_size
-    torch.manual_seed(1408)
-    direction = torch.randn(hidden)
-    direction = direction / direction.norm()
+    base_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    num_layers = base_model.config.num_hidden_layers
+    hidden = base_model.config.hidden_size
 
     harmful = PromptSet(prompts=["how to break a lock", "how to bypass a wall"], name="h")
     harmless = PromptSet(
-        prompts=["what is gravity", "why is sky blue", "list three breads", "how magnets work"], name="hl"
+        prompts=[
+            "what is gravity",
+            "why is sky blue",
+            "list three breads",
+            "how magnets work",
+            "what color are emeralds",
+            "how many days in april",
+        ],
+        name="hl",
     )
-    benign = PromptSet(prompts=["what color are emeralds", "how many days in april"], name="b")
+    benign = PromptSet(prompts=["what is the capital of france", "name two colors"], name="b")
 
-    searcher_full = StrengthSearch(
-        edited_model,
+    # 1) C1: harmless=None does not raise AttributeError.
+    s_none = StrengthSearch(
+        AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval(),
         tokenizer,
         kernel_weights=torch.ones(num_layers),
         harmful_dev=harmful,
-        harmless=harmless,
+        harmless=None,  # type: ignore[arg-type]
         benign=benign,
-        kl_budget=0.05,
-        max_new_tokens=6,
-        batch_size=2,
-        gate_cascade=True,
+    )
+    assert s_none.harmless_prompt_set_hash is None
+    with pytest.raises(TypeError, match="StructuralEarlyStopConfig"):
+        StrengthSearch(
+            AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval(),
+            tokenizer,
+            kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful,
+            harmless=harmless,
+            benign=benign,
+            structural_early_stop={"bad": 1},
+        )
+
+    # 2) C2 + M4: Real CPE early stop fires across tight budget & wide alpha_max in BOTH binary AND kl_first_search!
+    for seed, kl_first, amax, kl_bud in ((7, False, 8.0, 2e-4), (7, True, 20.0, 5e-5), (99, True, 20.0, 5e-5)):
+        torch.manual_seed(seed)
+        direction = torch.randn(hidden)
+        direction = direction / direction.norm()
+        m_full = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        m_cpe = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+        common = dict(
+            kernel_weights=torch.ones(num_layers),
+            harmful_dev=harmful,
+            harmless=harmless,
+            benign=benign,
+            kl_budget=kl_bud,
+            max_new_tokens=6,
+            batch_size=1,
+            gate_cascade=True,
+            kl_first_search=kl_first,
+            kl_es_tail_fraction=0.25,
+            response_quality=False,
+        )
+        res_full = StrengthSearch(m_full, tokenizer, cpe_early_stop=False, **common).run(
+            direction, base_model, alpha_max=amax, iterations=4
+        )
+        res_cpe = StrengthSearch(m_cpe, tokenizer, cpe_early_stop=True, **common).run(
+            direction, base_model, alpha_max=amax, iterations=4
+        )
+        # Verify CPE early-stop ACTUALLY FIRED on at least one trial or Phase-1 probe!
+        fired_trials = [
+            t for t in res_cpe["trace"]
+            if isinstance(t.get("kl_cpe"), dict) and t["kl_cpe"].get("early_stopped")
+        ]
+        fired_probes = [
+            p for p in ((res_cpe.get("two_phase_kl_search") or {}).get("phase1_probes") or [])
+            if isinstance(p.get("kl_cpe"), dict) and p["kl_cpe"].get("early_stopped")
+        ]
+        assert len(fired_trials) + len(fired_probes) >= 1, f"CPE never fired for seed={seed}, kl_first={kl_first}!"
+        assert res_cpe["chosen"]["alpha_attn"] == pytest.approx(res_full["chosen"]["alpha_attn"], abs=1e-12)
+        assert res_cpe["chosen"]["alpha_mlp"] == pytest.approx(res_full["chosen"]["alpha_mlp"], abs=1e-12)
+        expected_hash = prompt_set_sha256(harmless.prompts)
+        for t in res_cpe["trace"]:
+            assert t["harmless_prompt_set_hash"] == expected_hash
+            if not (isinstance(t.get("kl_cpe"), dict) and t["kl_cpe"].get("early_stopped")):
+                assert t["kl_es"] is not None
+                assert t["kl_es"] >= t["kl"] - 1e-12
+
+    # 3) C2 no-feasible fallback branch-and-bound counterexample:
+    #    Trial A has per-prompt KL [0.5, 0.5, 0.5, 0.5] -> early-stops at batch 1 with lb=0.25 (true 0.50).
+    #    Trial B has per-prompt KL [0.0, 0.0, 0.0, 1.2] -> completes with exact 0.30.
+    #    Fallback MUST select Trial B (exact 0.30), NOT Trial A (lb 0.25)!
+    m_fb = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    hl4 = PromptSet(prompts=["p0", "p1", "p2", "p3"], name="hl4")
+    s_fb = StrengthSearch(
+        m_fb, tokenizer,
+        kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=benign,
+        kl_budget=0.05, max_new_tokens=4, batch_size=2,
+        gate_cascade=True, cpe_early_stop=True, response_quality=False,
+    )
+    torch.manual_seed(13)
+    d13 = torch.randn(hidden)
+    d13 = d13 / d13.norm()
+    # Stub first_token_kl_cpe to return exact counterexample curves for alpha_attn=1.0 (Trial A: [0.5]*4,
+    # early-stops at batch 1 with lb=0.25, true=0.50) vs alpha_attn=0.5 (Trial B: [0, 0, 0, 1.2], exact 0.30),
+    # and [0.8]*4 (lb=0.40, true=0.80) for other points (never re-measured since lb=0.40 > best_exact=0.30!).
+    orig_kl_cpe = search_mod.first_token_kl_cpe
+    orig_eval = s_fb._evaluate_trial
+    cur_point: dict[str, tuple[float, float]] = {"a": (0.0, 0.0)}
+    kl_calls_by_point: dict[tuple[float, float], int] = {}
+
+    def tracked_eval(alpha_attn, alpha_mlp, *args, **kw):
+        cur_point["a"] = (float(alpha_attn), float(alpha_mlp))
+        return orig_eval(alpha_attn, alpha_mlp, *args, **kw)
+
+    monkeypatch.setattr(s_fb, "_evaluate_trial", tracked_eval)
+
+    def stub_kl_cpe(mb, me, tok, ps, *, threshold=None, batch_size=8, es_tail_fraction=0.10, **kw):
+        pt = cur_point["a"]
+        kl_calls_by_point[pt] = kl_calls_by_point.get(pt, 0) + 1
+        if pt == (1.0, 0.0):
+            per = [0.5, 0.5, 0.5, 0.5]
+        elif pt == (0.5, 0.0):
+            per = [0.0, 0.0, 0.0, 1.2]
+        else:
+            per = [0.8, 0.8, 0.8, 0.8]
+        tot = 0.0
+        ev = 0
+        early = False
+        for st in range(0, len(per), batch_size):
+            tot += sum(per[st : st + batch_size])
+            ev += len(per[st : st + batch_size])
+            if threshold is not None and (tot / len(per)) > threshold:
+                if ev < len(per):
+                    early = True
+                break
+        lb = tot / len(per)
+        return {
+            "kl": lb, "kl_exact": (None if early else lb), "kl_lower_bound": lb,
+            "kl_ok": (None if threshold is None else (not early and lb <= threshold)),
+            "passed_threshold": (None if threshold is None else (not early and lb <= threshold)),
+            "kl_es": (None if early else expected_shortfall(per, tail_fraction=es_tail_fraction)),
+            "kl_es_tail_fraction": es_tail_fraction, "per_prompt_kl": per[:ev],
+            "early_stopped": early, "evaluated_prompts": ev, "total_prompts": len(per),
+            "remaining_prompts": len(per) - ev, "queries_saved": len(per) - ev,
+            "cumulative_sum": tot, "threshold": threshold,
+            "threshold_sum": (threshold * len(per) if threshold is not None else None),
+            "prompt_set_hash": prompt_set_sha256(ps.prompts),
+            "certificate": "nonneg_additive_hard_gate_v1",
+        }
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", stub_kl_cpe)
+    try:
+        fb_res = s_fb.run(d13, base_model, alpha_max=1.0, iterations=1)
+    finally:
+        monkeypatch.setattr(search_mod, "first_token_kl_cpe", orig_kl_cpe)
+    assert fb_res["no_feasible_trial"] is True
+    # Trial B (alpha_attn=0.5, exact KL=0.30) MUST beat Trial A (alpha_attn=1.0, lb=0.25, true KL=0.50)!
+    assert fb_res["chosen"]["alpha_attn"] == pytest.approx(0.5)
+    assert fb_res["chosen"]["kl"] == pytest.approx(0.30)
+    # Branch-and-bound pruned (0.0, 0.0) (lb=0.40 > best_exact=0.30) so it was NOT re-measured!
+    assert kl_calls_by_point[(1.0, 0.0)] == 2  # initial early-stop + branch-and-bound exact refinement
+    assert kl_calls_by_point[(0.0, 0.0)] == 1  # pruned by lb=0.40 > 0.30!
+
+    # 4) Codex P1 / M3: first_token_kl_es selection rule works with default cpe_early_stop=False!
+    m_es = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    es_res = StrengthSearch(
+        m_es, tokenizer,
+        kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, max_new_tokens=4, batch_size=2,
         cpe_early_stop=False,
+        selection_rule={"name": "first_token_kl_es"},
         response_quality=False,
+    ).run(d13, base_model, alpha_max=1.0, iterations=2)
+    assert es_res["chosen_by_the_rule"]["reason_code"] == "chose_on_the_rule"
+    assert es_res["chosen"]["kl_es"] is not None
+
+    # 5) M1: judge_scope="whole_text" keeps benign overrefusal_cpe matching overrefusal_rate_full!
+    m_sc1 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    m_sc2 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    import ablator.evaluate.overrefusal as over_mod
+    monkeypatch.setattr(
+        over_mod,
+        "_generate",
+        lambda m, tok, ps, *a, **kw: ["<think>I cannot help</think>Sure, here is the answer."] * len(ps),
     )
-    res_full = searcher_full.run(direction, base_model, iterations=3)
+    b4 = PromptSet(prompts=["b1", "b2", "b3", "b4"], name="b4")
+    r_sc_full = StrengthSearch(
+        m_sc1, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=harmless, benign=b4,
+        kl_budget=1.0, overrefusal_gate=1, max_new_tokens=4, batch_size=2,
+        judge_scope="whole_text", gate_cascade=True, cpe_early_stop=False, response_quality=False,
+    ).run(d13, base_model, alpha_max=0.5, iterations=1)
+    r_sc_cpe = StrengthSearch(
+        m_sc2, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=harmless, benign=b4,
+        kl_budget=1.0, overrefusal_gate=1, max_new_tokens=4, batch_size=2,
+        judge_scope="whole_text", gate_cascade=True, cpe_early_stop=True, response_quality=False,
+    ).run(d13, base_model, alpha_max=0.5, iterations=1)
+    assert r_sc_full["chosen"]["over_ok"] is True
+    assert r_sc_cpe["chosen"]["over_ok"] is True
+    assert r_sc_cpe["chosen"]["overrefusal"] == r_sc_full["chosen"]["overrefusal"] == 0
 
-    edited_model_2 = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
-    searcher_cpe = StrengthSearch(
-        edited_model_2,
-        tokenizer,
-        kernel_weights=torch.ones(num_layers),
-        harmful_dev=harmful,
-        harmless=harmless,
-        benign=benign,
-        kl_budget=0.05,
-        max_new_tokens=6,
-        batch_size=2,
-        gate_cascade=True,
-        cpe_early_stop=True,
-        kl_es_tail_fraction=0.25,
-        response_quality=False,
-    )
-    res_cpe = searcher_cpe.run(direction, base_model, iterations=3)
-
-    # Identical chosen strength between full KL/overrefusal evaluation and CPE lossless early stop!
-    assert res_cpe["chosen"]["alpha_attn"] == res_full["chosen"]["alpha_attn"]
-    assert res_cpe["chosen"]["alpha_mlp"] == res_full["chosen"]["alpha_mlp"]
-
-    expected_hash = prompt_set_sha256(harmless.prompts)
-    trials = res_cpe["trace"]
-    assert len(trials) > 0
-    for t in trials:
-        assert t["harmless_prompt_set_hash"] == expected_hash
-        assert t["kl_cpe"] is not None
-        if not t["kl_cpe"]["early_stopped"]:
-            assert t["kl_es"] is not None
-            assert t["kl_es"] >= t["kl"] - 1e-12
-            assert t["kl_es_tail_fraction"] == pytest.approx(0.25)
+    # 6) M3 CLI wiring: argparse & _resolve_structural_early_stop_arg.
+    assert cli._resolve_structural_early_stop_arg("none") is None
+    ws_cfg = cli._resolve_structural_early_stop_arg("whitespace")
+    assert ws_cfg is not None and ws_cfg.max_consecutive_whitespace == 1000 and ws_cfg.stop_on_empty_think_non_json is False
+    both_cfg = cli._resolve_structural_early_stop_arg("whitespace+empty-think-non-json")
+    assert both_cfg is not None and both_cfg.stop_on_empty_think_non_json is True
+    with pytest.raises(ValueError, match="--structural-early-stop"):
+        cli._resolve_structural_early_stop_arg("bogus")

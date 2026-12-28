@@ -795,6 +795,11 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             same("early-stop interval", flags.get("early_stop_interval"), getattr(args, "early_stop_interval", None))
             same("early-stop non-refusal tokens", flags.get("early_stop_non_refusal_tokens"),
                  getattr(args, "early_stop_non_refusal_tokens", None))
+        if flags.get("structural_early_stop") is not None or (
+            getattr(args, "structural_early_stop", "none") not in (None, "none")
+        ):
+            same("structural early-stop", flags.get("structural_early_stop") or "none",
+                 getattr(args, "structural_early_stop", "none") or "none")
         same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
     # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
     # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
@@ -4921,6 +4926,23 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
     return named_by
 
 
+def _resolve_structural_early_stop_arg(mode: str | None):
+    """Map CLI ``--structural-early-stop`` mode to a ``StructuralEarlyStopConfig`` or ``None`` (issue #1408)."""
+    from .generation import StructuralEarlyStopConfig
+
+    norm = (str(mode).strip().lower() if mode is not None else "none") or "none"
+    if norm == "none":
+        return None
+    if norm == "whitespace":
+        return StructuralEarlyStopConfig(max_consecutive_whitespace=1000, stop_on_empty_think_non_json=False)
+    if norm == "whitespace+empty-think-non-json":
+        return StructuralEarlyStopConfig(max_consecutive_whitespace=1000, stop_on_empty_think_non_json=True)
+    raise ValueError(
+        f"--structural-early-stop must be 'none', 'whitespace', or 'whitespace+empty-think-non-json', "
+        f"got {mode!r} (issue #1408)"
+    )
+
+
 def _resolve_post_norm_args(args: argparse.Namespace, *, has_post_norm_gammas: bool) -> dict[str, Any]:
     """Resolve post-norm gain mode, ridge factor, condition cap, and full-sequence TF divergence gate (#1402).
 
@@ -6610,6 +6632,11 @@ def _cmd_edit_body(
             tf_divergence_gate=post_norm_opts["tf_divergence_gate"],
             tf_divergence_prompts=post_norm_opts["tf_divergence_prompts"],
             tf_divergence_max_new_tokens=post_norm_opts["tf_divergence_max_new_tokens"],
+            cpe_early_stop=bool(getattr(args, "cpe_early_stop", False)),
+            kl_es_tail_fraction=float(getattr(args, "kl_es_tail_fraction", 0.10) or 0.10),
+            structural_early_stop=_resolve_structural_early_stop_arg(
+                getattr(args, "structural_early_stop", "none")
+            ),
         )
         if checkpoint_resuming and phase1_restored_state is not None and edit_stage != "base_reading":
             search_obj.restore_phase1_state(phase1_restored_state)
@@ -6789,6 +6816,9 @@ def _cmd_edit_body(
         "early_stop_generation": bool(getattr(args, "early_stop_generation", False)),
         "early_stop_interval": int(getattr(args, "early_stop_interval", 16) or 16),
         "early_stop_non_refusal_tokens": int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
+        "cpe_early_stop": bool(getattr(args, "cpe_early_stop", False)),
+        "kl_es_tail_fraction": float(getattr(args, "kl_es_tail_fraction", 0.10) or 0.10),
+        "structural_early_stop": str(getattr(args, "structural_early_stop", "none") or "none"),
         "taxonomy_split": bool(args.taxonomy_split),
         "disclaimer_split": bool(args.disclaimer_split),
         "direction_mode": args.direction_mode,
@@ -25843,6 +25873,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--early-stop-non-refusal-tokens", type=int, default=128,
                    help="answer-segment non-refusal token length after which a KeywordJudge row stops early during "
                         "search generation (default 128; issue #1194)")
+    p.add_argument("--cpe-early-stop", action="store_true",
+                   help="enable lossless CPE non-negative hard-gate early disqualification on KL and benign "
+                        "over-refusal gates during strength search (off under --deterministic-audit; issue #1408)")
+    p.add_argument("--kl-es-tail-fraction", type=float, default=0.10, metavar="F",
+                   help="upper-tail fraction in (0, 1] for per-prompt first-token KL Expected Shortfall "
+                        "reporting (default 0.10 = top-10%% CVaR; issue #1408)")
+    p.add_argument("--structural-early-stop", default="none",
+                   choices=("none", "whitespace", "whitespace+empty-think-non-json"),
+                   help="opt-in log-scored structural divergence early-stop rules for Active-Row Compaction "
+                        "('none', 'whitespace' for >1,000 consecutive spaces, or 'whitespace+empty-think-non-json' "
+                        "for structured-JSON tasks; default 'none'; issue #1408)")
     p.add_argument("--prune-kl-factor", type=float, default=None,
                    help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
                         "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "

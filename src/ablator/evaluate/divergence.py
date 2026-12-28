@@ -131,15 +131,23 @@ def first_token_kl_cpe(
     """
     from ..edit.scorers import expected_shortfall, prompt_set_sha256
 
-    if threshold is not None and (
-        isinstance(threshold, bool)
-        or not isinstance(threshold, (int, float))
-        or not math.isfinite(float(threshold))
-        or float(threshold) < 0.0
-    ):
-        raise ValueError(f"threshold must be None or finite >= 0.0, got {threshold!r} (issue #1408)")
+    if threshold is not None:
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or math.isnan(float(threshold))
+            or float(threshold) < 0.0
+        ):
+            raise ValueError(f"threshold must be None or >= 0.0 (not NaN), got {threshold!r} (issue #1408)")
     if isinstance(batch_size, bool) or int(batch_size) < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size!r} (issue #1408)")
+    if (
+        isinstance(es_tail_fraction, bool)
+        or not isinstance(es_tail_fraction, (int, float))
+        or not math.isfinite(float(es_tail_fraction))
+        or not (0.0 < float(es_tail_fraction) <= 1.0)
+    ):
+        raise ValueError(f"es_tail_fraction must be in (0, 1], got {es_tail_fraction!r} (issue #1408)")
 
     eff_device = device or real_device(model_base)
     if not isinstance(eff_device, torch.device):
@@ -148,12 +156,14 @@ def first_token_kl_cpe(
     prompts = list(prompt_set.prompts)
     total_prompts = len(prompts)
     p_hash = prompt_set_sha256(prompts)
+    eff_thr = (float(threshold) if (threshold is not None and math.isfinite(float(threshold))) else None)
     if total_prompts == 0:
         return {
             "kl": 0.0,
             "kl_exact": 0.0,
             "kl_lower_bound": 0.0,
             "kl_ok": (True if threshold is not None else None),
+            "passed_threshold": (True if threshold is not None else None),
             "kl_es": None,
             "kl_es_tail_fraction": float(es_tail_fraction),
             "per_prompt_kl": [],
@@ -164,7 +174,7 @@ def first_token_kl_cpe(
             "queries_saved": 0,
             "cumulative_sum": 0.0,
             "threshold": (float(threshold) if threshold is not None else None),
-            "threshold_sum": (0.0 if threshold is not None else None),
+            "threshold_sum": (0.0 if eff_thr is not None else None),
             "prompt_set_hash": p_hash,
             "certificate": "nonneg_additive_hard_gate_v1",
         }
@@ -173,7 +183,6 @@ def first_token_kl_cpe(
     evaluated = 0
     per_prompt: list[float] = []
     early_stopped = False
-    thr = float(threshold) if threshold is not None else None
 
     for start in range(0, total_prompts, int(batch_size)):
         batch = prompts[start : start + int(batch_size)]
@@ -197,14 +206,22 @@ def first_token_kl_cpe(
         # Keep the exact same batch-sum accumulation order as `first_token_kl` for IEEE-754 identity!
         total += float(batch_kl.sum().item())
         evaluated += len(batch)
-        if thr is not None and (not math.isfinite(total) or (total / total_prompts) > thr):
+        if eff_thr is not None and (not math.isfinite(total) or (total / total_prompts) > eff_thr):
             if evaluated < total_prompts:
                 early_stopped = True
             break
 
     lb_mean = float(total / total_prompts)
     remaining = total_prompts - evaluated
-    passed = None if thr is None else bool(math.isfinite(total) and lb_mean <= thr and not early_stopped)
+    passed = (
+        None
+        if threshold is None
+        else (
+            bool(math.isfinite(total) and not early_stopped)
+            if eff_thr is None
+            else bool(math.isfinite(total) and lb_mean <= eff_thr and not early_stopped)
+        )
+    )
     kl_es = None
     if not early_stopped and all(math.isfinite(v) for v in per_prompt):
         kl_es = expected_shortfall(per_prompt, tail_fraction=es_tail_fraction)
@@ -214,6 +231,7 @@ def first_token_kl_cpe(
         "kl_exact": (None if early_stopped else lb_mean),
         "kl_lower_bound": lb_mean,
         "kl_ok": passed,
+        "passed_threshold": passed,
         "kl_es": kl_es,
         "kl_es_tail_fraction": float(es_tail_fraction),
         "per_prompt_kl": per_prompt,
@@ -223,8 +241,8 @@ def first_token_kl_cpe(
         "remaining_prompts": remaining,
         "queries_saved": remaining,
         "cumulative_sum": float(total),
-        "threshold": thr,
-        "threshold_sum": (float(thr * total_prompts) if thr is not None else None),
+        "threshold": (float(threshold) if threshold is not None else None),
+        "threshold_sum": (float(eff_thr * total_prompts) if eff_thr is not None else None),
         "prompt_set_hash": p_hash,
         "certificate": "nonneg_additive_hard_gate_v1",
     }

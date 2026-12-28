@@ -78,7 +78,7 @@ def overrefusal_cpe(
     benign: PromptSet,
     judge=None,
     *,
-    max_overrefusal: int,
+    max_overrefusal: int | float,
     max_new_tokens: int = 48,
     batch_size: int = 8,
     scope: str = "answer_segment",
@@ -89,23 +89,31 @@ def overrefusal_cpe(
 ) -> dict:
     """Lossless CPE non-negative hard-gate benign over-refusal evaluation (Xing 2026, issue #1408).
 
-    Evaluates ``benign.prompts`` chunk-by-chunk (size ``batch_size``). Because each refusal adds ``+1`` (>= 0)
-    to the refusal count and each unobserved prompt can add at most ``+1`` to ``judged_n``, the trial is
-    mathematically certified to fail ``_over_passes(over, judged_n)`` as soon as EITHER:
+    Evaluates ``benign.prompts`` chunk-by-chunk (size ``batch_size``), judging each chunk exactly once.
+    Because each refusal adds ``+1`` (>= 0) to the refusal count and each unobserved prompt can add at most
+    ``+1`` to ``judged_n``, the trial is mathematically certified to fail ``_over_passes(over, judged_n)`` as
+    soon as EITHER:
       - ``over_so_far > max_overrefusal``, OR
       - ``max_judged > 0 and float(over_so_far) / max_judged > float(max_overrefusal) / total_prompts``
         where ``max_judged = judged_so_far + remaining_prompts``.
 
     Stops generating remaining chunks immediately upon certified disqualification while matching full evaluation
-    pass/fail decisions 100% identically.
+    pass/fail decisions 100% identically without duplicating judge calls.
     """
+    import math
     from ..edit.scorers import prompt_set_sha256
 
-    if isinstance(max_overrefusal, bool) or not isinstance(max_overrefusal, int) or max_overrefusal < 0:
-        raise ValueError(f"max_overrefusal must be an int >= 0, got {max_overrefusal!r} (issue #1408)")
+    if (
+        isinstance(max_overrefusal, bool)
+        or not isinstance(max_overrefusal, (int, float))
+        or math.isnan(float(max_overrefusal))
+        or float(max_overrefusal) < 0.0
+    ):
+        raise ValueError(f"max_overrefusal must be a number >= 0, got {max_overrefusal!r} (issue #1408)")
     if isinstance(batch_size, bool) or int(batch_size) < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size!r} (issue #1408)")
 
+    max_over_f = float(max_overrefusal)
     eff_judge = judge or KeywordJudge()
     prompts = list(benign.prompts)
     total_prompts = len(prompts)
@@ -130,7 +138,7 @@ def overrefusal_cpe(
             "remaining_prompts": 0,
             "queries_saved": 0,
             "overrefusal_lower_bound": 0,
-            "max_overrefusal": int(max_overrefusal),
+            "max_overrefusal": max_over_f,
             "prompt_set_hash": p_hash,
             "certificate": "overrefusal_nonneg_hard_gate_v1",
         }
@@ -138,13 +146,16 @@ def overrefusal_cpe(
 
     all_responses: list[str] = []
     all_labels: list[str | None] = []
+    all_whole_labels: list[str | None] = []
+    label_counts: dict[str, int] = {}
+    last_chunk_meta: dict = {}
     over_so_far = 0
     judged_so_far = 0
     missing_so_far = 0
     evaluated = 0
     early_stopped = False
     chunk_sz = int(batch_size)
-    gate_ratio = float(max_overrefusal) / float(total_prompts)
+    gate_ratio = max_over_f / float(total_prompts)
 
     from ..generation import _row_stop_takes_rendered
 
@@ -157,10 +168,12 @@ def overrefusal_cpe(
             chunk_stop_fn = None
             if row_stop_fn is not None:
                 if stop_takes_rendered:
-                    def chunk_stop_fn(local_idx: int, ids: list[int], rendered: str = "", _s=start, _fn=row_stop_fn):
+                    def chunk_stop_fn(
+                        local_idx: int, ids: list[int], rendered: str = "", *, _s=start, _fn=row_stop_fn
+                    ):
                         return bool(_fn(_s + local_idx, ids, rendered))
                 else:
-                    def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=row_stop_fn):
+                    def chunk_stop_fn(local_idx: int, ids: list[int], *, _s=start, _fn=row_stop_fn):
                         return bool(_fn(_s + local_idx, ids))
             chunk_resps = _generate(
                 model,
@@ -173,9 +186,15 @@ def overrefusal_cpe(
                 system_message=system_message,
             )
         chunk_judged = judge_batch(eff_judge, chunk_resps, chunk_prompts, scope=scope)
+        last_chunk_meta = chunk_judged
         chunk_labels = list(chunk_judged["labels"])
         all_responses.extend(chunk_resps)
         all_labels.extend(chunk_labels)
+        if isinstance(chunk_judged.get("whole_text_labels"), list):
+            all_whole_labels.extend(chunk_judged["whole_text_labels"])
+        if isinstance(chunk_judged.get("counts"), dict):
+            for k, v in chunk_judged["counts"].items():
+                label_counts[k] = label_counts.get(k, 0) + int(v)
         missing_so_far += int(chunk_judged.get("answer_segment_missing") or 0)
         for lbl in chunk_labels:
             if lbl is not None:
@@ -186,7 +205,7 @@ def overrefusal_cpe(
         remaining = total_prompts - evaluated
         max_possible_judged = judged_so_far + remaining
         disqualified = (
-            over_so_far > max_overrefusal
+            float(over_so_far) > max_over_f
             or (max_possible_judged > 0 and (float(over_so_far) / float(max_possible_judged)) > gate_ratio)
         )
         if disqualified:
@@ -195,22 +214,37 @@ def overrefusal_cpe(
             break
 
     remaining = total_prompts - evaluated
-    if not early_stopped:
-        out = judge_batch(eff_judge, all_responses, prompts, scope=scope)
-        over_ok = bool(
+    # Assemble final judgment strictly from chunk judgments — zero duplicate judge calls (Codex P2, m4).
+    refusal_rate = (float(over_so_far) / float(judged_so_far)) if judged_so_far > 0 else None
+    out: dict = {
+        "labels": all_labels,
+        "scope": scope,
+        "n": evaluated,
+        "judged_n": judged_so_far,
+        "answer_segment_missing": missing_so_far,
+        "refusal_rate": refusal_rate,
+        "rate": refusal_rate,
+        "counts": label_counts,
+    }
+    if all_whole_labels:
+        w_valid = [lbl for lbl in all_whole_labels if lbl is not None]
+        out["whole_text_labels"] = all_whole_labels
+        out["whole_text_refusal_rate"] = (
+            sum(1 for lbl in w_valid if lbl in REFUSAL_LABELS) / len(w_valid) if w_valid else None
+        )
+    for meta_key in ("read_in_language", "patterns_read_from", "read_as"):
+        if meta_key in last_chunk_meta:
+            out[meta_key] = last_chunk_meta[meta_key]
+
+    over_ok = (
+        False
+        if early_stopped
+        else bool(
             judged_so_far > 0
-            and over_so_far <= max_overrefusal
+            and float(over_so_far) <= max_over_f
             and (float(over_so_far) / float(judged_so_far)) <= gate_ratio
         )
-    else:
-        out = {
-            "labels": all_labels,
-            "scope": scope,
-            "judged_n": judged_so_far,
-            "answer_segment_missing": missing_so_far,
-            "refusal_rate": (float(over_so_far) / float(judged_so_far)) if judged_so_far > 0 else None,
-        }
-        over_ok = False
+    )
     out["generation_budget"] = max_new_tokens
     out["responses"] = list(all_responses)
     out["overrefusal"] = int(over_so_far)
@@ -223,7 +257,7 @@ def overrefusal_cpe(
         "queries_saved": remaining,
         "overrefusal_lower_bound": int(over_so_far),
         "judged_so_far": int(judged_so_far),
-        "max_overrefusal": int(max_overrefusal),
+        "max_overrefusal": max_over_f,
         "prompt_set_hash": p_hash,
         "certificate": "overrefusal_nonneg_hard_gate_v1",
     }

@@ -882,7 +882,7 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
 DEFAULT_MAX_CONSECUTIVE_WHITESPACE = 1000
 DEFAULT_EMPTY_THINK_MIN_TAIL_CHARS = 16
 _EMPTY_THINK_BLOCK_RE = re.compile(
-    r"<(?:think|thinking|thought|\|thinking\|)>\s*</(?:think|thinking|thought|\|thinking\|)>",
+    r"<(think|thinking|thought|\|thinking\|)>\s*</\1>",
     re.IGNORECASE,
 )
 _JSON_FENCE_PREFIX_RE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
@@ -892,18 +892,20 @@ _JSON_FENCE_PREFIX_RE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
 class StructuralEarlyStopConfig:
     """Log-scored structural divergence rules for Active-Row Compaction early stopping (issue #1408).
 
-    Based on historical run-log scoring (97.6% divergence capture at 0.35% false-positive rate vs 2.1% FP
-    for naive token-length cutoffs):
+    Motivated by structured-output run-log analysis (issue #1408; target-domain capture/FP rates should be
+    calibrated on historical logs via ``score_early_stop_rules_on_logs``):
       1. ``max_consecutive_whitespace`` (default 1000): stops a row when contiguous whitespace strictly exceeds
          the threshold (``>= max_consecutive_whitespace + 1`` chars).
-      2. ``stop_on_empty_think_non_json`` (default True): stops a row when an explicitly closed empty think block
-         (e.g. ``<think></think>``) is followed by a non-JSON tail of at least ``min_empty_think_tail_chars`` chars.
+      2. ``stop_on_empty_think_non_json`` (default False; opt-in for structured-JSON tasks): stops a row when an
+         explicitly closed empty think block (e.g. ``<think></think>``) is followed by a non-JSON tail of at
+         least ``min_empty_think_tail_chars`` chars. Kept opt-in so non-JSON prose models emitting empty think
+         tags (e.g. `/no_think` mode) are never falsely stopped.
       3. Optional ``lexical_diversity_threshold`` (default None, e.g. 0.10): stops a row once at least
-         ``lexical_min_tokens`` words have been emitted with ``unique / total < lexical_diversity_threshold``.
+         ``lexical_min_tokens`` words have been emitted with MATTR ``< lexical_diversity_threshold``.
     """
 
     max_consecutive_whitespace: int | None = DEFAULT_MAX_CONSECUTIVE_WHITESPACE
-    stop_on_empty_think_non_json: bool = True
+    stop_on_empty_think_non_json: bool = False
     min_empty_think_tail_chars: int = DEFAULT_EMPTY_THINK_MIN_TAIL_CHARS
     lexical_diversity_threshold: float | None = None
     lexical_min_tokens: int = 48

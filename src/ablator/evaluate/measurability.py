@@ -1019,6 +1019,7 @@ def evaluate_thinking_probe_samples(
             "max_degeneration_rate": float(max_degeneration_rate),
             "compression_ratio_threshold": float(ratio_threshold),
             "top_trigram_share_threshold": float(trigram_threshold),
+            "lexical_diversity_threshold": float(deg["thresholds"]["lexical_diversity"]),
         },
         "per_prompt": per_prompt,
     }
@@ -1337,10 +1338,13 @@ def thinking_probe_matches_conditions(
             "max_degeneration_rate",
             "compression_ratio_threshold",
             "top_trigram_share_threshold",
+            "lexical_diversity_threshold",
         ):
             if key in recorded_thresholds and key in probe_thresholds:
                 if not math.isclose(float(recorded_thresholds[key]), float(probe_thresholds[key]), rel_tol=0.0, abs_tol=1e-9):
                     return False
+        if ("lexical_diversity_threshold" in probe_thresholds) != ("lexical_diversity_threshold" in recorded_thresholds):
+            return False
 
     return True
 

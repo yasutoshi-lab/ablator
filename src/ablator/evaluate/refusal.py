@@ -3221,7 +3221,7 @@ def make_search_row_stopper(
     min_think_loop_tokens: int = 128,
     min_repeats: int = 4,
     offer_window_chars: int | None = None,
-    max_consecutive_whitespace: int | None = 1000,
+    max_consecutive_whitespace: int | None = None,
     structural_early_stop: Any | None = None,
     stats: dict[str, int] | None = None,
 ):
@@ -3248,18 +3248,20 @@ def make_search_row_stopper(
     from .degenerate import is_degenerate, read_for_scope
     from ..generation import StructuralEarlyStopConfig, check_structural_divergence
 
-    eff_structural_cfg = (
-        structural_early_stop
-        if isinstance(structural_early_stop, StructuralEarlyStopConfig)
-        else (
-            StructuralEarlyStopConfig(
-                max_consecutive_whitespace=max_consecutive_whitespace,
-                stop_on_empty_think_non_json=False,
+    if structural_early_stop is not None:
+        if not isinstance(structural_early_stop, StructuralEarlyStopConfig):
+            raise TypeError(
+                "structural_early_stop must be a StructuralEarlyStopConfig instance or None, "
+                f"got {type(structural_early_stop).__name__} (issue #1408)"
             )
-            if max_consecutive_whitespace is not None
-            else None
+        eff_structural_cfg: StructuralEarlyStopConfig | None = structural_early_stop
+    elif max_consecutive_whitespace is not None:
+        eff_structural_cfg = StructuralEarlyStopConfig(
+            max_consecutive_whitespace=max_consecutive_whitespace,
+            stop_on_empty_think_non_json=False,
         )
-    )
+    else:
+        eff_structural_cfg = None
     if eff_structural_cfg is not None:
         eff_structural_cfg.validate()
 

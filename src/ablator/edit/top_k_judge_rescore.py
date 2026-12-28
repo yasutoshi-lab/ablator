@@ -404,19 +404,27 @@ def detect_nonmonotone_inversions(
     *,
     proxy_lower_is_better: bool = True,
     audit_lower_is_better: bool = True,
+    min_audit_delta: float = 0.0,
 ) -> dict[str, Any]:
     """Detect nonmonotone ranking inversions between a proxy (e.g. weighted selection score) and an independent
     secondary audit metric (eval judge refusal rate or full-sequence TF divergence; arXiv:2612.37479, issue #1408).
 
     Candidates are ordered from best to worst by ``proxy_scores`` (tie groups averaged). Counts strict pairwise
-    inversions where a strictly better proxy candidate has a strictly worse audit metric, directional sign turns
-    along the ordered top-k band, and top-1 audit regret (how much worse the proxy #1 is than the best audit
-    candidate in the top-k band).
+    inversions where a strictly better proxy candidate has a strictly worse audit metric by more than
+    ``min_audit_delta``, directional sign turns along the ordered top-k band, and top-1 audit regret.
     """
     if len(proxy_scores) != len(audit_scores):
         raise ValueError(
             f"detect_nonmonotone_inversions requires equal-length inputs, got {len(proxy_scores)} and {len(audit_scores)}"
         )
+    if (
+        isinstance(min_audit_delta, bool)
+        or not isinstance(min_audit_delta, (int, float))
+        or not math.isfinite(float(min_audit_delta))
+        or float(min_audit_delta) < 0.0
+    ):
+        raise ValueError(f"min_audit_delta must be finite >= 0.0, got {min_audit_delta!r} (issue #1408)")
+    tol = float(min_audit_delta)
     n = len(proxy_scores)
     if n < 2:
         return {
@@ -449,8 +457,28 @@ def detect_nonmonotone_inversions(
             if pj == pi:
                 continue
             comparable += 1
-            if aj < ai:
+            if (ai - aj) > tol:
                 inversions += 1
+
+    # Top-1 audit regret: worst-case top-1 proxy candidate minus best audit candidate in top-k band (>= 0).
+    top_proxy_val = pairs[0][0]
+    top_proxy_audits = [a for p, a in pairs if p == top_proxy_val]
+    best_audit_overall = min(a for _, a in pairs)
+    top1_regret = max(0.0, max(top_proxy_audits) - best_audit_overall)
+
+    if comparable == 0:
+        return {
+            "status": "unmeasured",
+            "reason": f"constant proxy scores (zero comparable pairs, n={n})",
+            "n": n,
+            "comparable_pairs": 0,
+            "inversion_count": 0,
+            "inversion_rate": None,
+            "turn_count": 0,
+            "top1_audit_regret": round(top1_regret, 6),
+            "nonmonotone_detected": False,
+            "multi_inversion_detected": False,
+        }
 
     # Aggregate audit scores per distinct proxy level to detect directional sign reversals cleanly.
     level_audits: list[float] = []
@@ -467,22 +495,18 @@ def detect_nonmonotone_inversions(
 
     turn_count = 0
     last_dir = 0
+    step_tol = max(1e-12, tol)
     for prev_a, cur_a in zip(level_audits, level_audits[1:]):
         diff = cur_a - prev_a
-        if abs(diff) <= 1e-12:
+        if abs(diff) <= step_tol:
             continue
         cur_dir = 1 if diff > 0.0 else -1
         if last_dir != 0 and cur_dir != last_dir:
             turn_count += 1
         last_dir = cur_dir
 
-    # Top-1 audit regret: worst-case top-1 proxy candidate minus best audit candidate in top-k band (>= 0).
-    top_proxy_val = pairs[0][0]
-    top_proxy_audits = [a for p, a in pairs if p == top_proxy_val]
-    best_audit_overall = min(a for _, a in pairs)
-    top1_regret = max(0.0, max(top_proxy_audits) - best_audit_overall)
-    inv_rate = (inversions / comparable) if comparable > 0 else 0.0
-    nonmonotone = bool(inversions > 0 or turn_count >= 1 or top1_regret > 1e-12)
+    inv_rate = inversions / comparable
+    nonmonotone = bool(inversions > 0 or turn_count >= 1 or top1_regret > step_tol)
     multi_inv = bool(inversions >= 2)
 
     return {
@@ -546,6 +570,7 @@ def rescore_top_k_with_eval_judge(
 
     rows: list[dict[str, Any]] = []
     eval_trials: list[dict[str, Any]] = []
+    raw_audit_tuples: list[tuple[float | None, float | None, float | None]] = []
 
     for trial in cand_list:
         tid = trial.get("trial_id")
@@ -628,6 +653,7 @@ def rescore_top_k_with_eval_judge(
             "rank_shift": None,
         }
         rows.append(row)
+        raw_audit_tuples.append((proxy_val, eval_rate, tf_val))
         eval_trial = dict(trial)
         eval_trial["eval_refusal_rate"] = eval_rate
         eval_trials.append(eval_trial)
@@ -732,11 +758,11 @@ def rescore_top_k_with_eval_judge(
     )
 
     # Secondary audit for nonmonotone weighted-ensemble inversions against independent eval_judge and
-    # full-sequence TF divergence (arXiv:2612.37479, issue #1408).
+    # full-sequence TF divergence using unrounded floats so display rounding never fabricates ties (#1408).
     proxy_eval_pairs = [
-        (float(r["proxy_score"]), float(r["eval_refusal_rate"]))
-        for r in rows
-        if r["proxy_score"] is not None and r["eval_refusal_rate"] is not None
+        (float(p), float(e))
+        for p, e, _ in raw_audit_tuples
+        if p is not None and e is not None
     ]
     eval_inversions = detect_nonmonotone_inversions(
         [p for p, _ in proxy_eval_pairs],
@@ -746,9 +772,9 @@ def rescore_top_k_with_eval_judge(
     )
 
     proxy_tf_pairs = [
-        (float(r["proxy_score"]), float(r["tf_divergence"]))
-        for r in rows
-        if r["proxy_score"] is not None and r["tf_divergence"] is not None
+        (float(p), float(t))
+        for p, _, t in raw_audit_tuples
+        if p is not None and t is not None
     ]
     tf_inversions = detect_nonmonotone_inversions(
         [p for p, _ in proxy_tf_pairs],

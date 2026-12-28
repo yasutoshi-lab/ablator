@@ -550,8 +550,8 @@ def expected_shortfall(
 
     For losses sorted descending ``d_(1) >= d_(2) >= ... >= d_(m)``, computes the coherent continuous CVaR:
       ``ES_alpha = (sum_{r=1}^{floor(alpha*m)} d_(r) + frac(alpha*m) * d_(floor(alpha*m)+1)) / (alpha*m)``
-    which equals the exact top-k mean whenever ``alpha * m`` is an integer, equals ``mean(values)`` at
-    ``tail_fraction=1.0``, and satisfies ``mean(values) <= ES_alpha <= max(values)`` for every finite input.
+    which equals the top-k mean when ``alpha * m`` is an exact integer (up to float64 rounding of ``alpha * m``),
+    equals ``mean(values)`` at ``tail_fraction=1.0``, and satisfies ``mean(values) <= ES_alpha <= max(values)``.
     """
     if (
         isinstance(tail_fraction, bool)
@@ -599,7 +599,12 @@ def verify_shared_prompt_set(
     unique_hashes = list(dict.fromkeys(seen))
     n = len(records)
     verified = (n > 0) and (missing == 0) and (len(unique_hashes) == 1)
-    if strict and n > 0 and not verified:
+    if strict and not verified:
+        if n == 0:
+            raise ValueError(
+                f"shared fixed prompt set verification requires at least 1 record on {hash_field!r} "
+                "(arXiv:2612.30107, issue #1408)"
+            )
         raise ValueError(
             f"shared fixed prompt set invariant violated on {hash_field!r}: "
             f"unique_hashes={unique_hashes}, missing={missing}/{n} (arXiv:2612.30107, issue #1408)"
