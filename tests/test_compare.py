@@ -33,7 +33,7 @@ def test_prepare_eval_run_manifest(tmp_path):
     assert manifest["tool"] == {"method": "full"}
 
 
-def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, tmp_path):
+def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch):
     """tools=[ablator] exercises the full orchestration: edit -> eval ->
     markdown table + summary JSON in reports/, all on the tiny fixture.
 
@@ -41,7 +41,20 @@ def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, t
     KL pass plus two generation passes per trial, so the real pools made this test take
     two minutes on its own (the suite has to stay runnable interactively).
     """
+    from ablator import cli
     from ablator.compare import cross_compare
+
+    # The comparison names no probe budget for the extract it runs, so the probe would read under its 256-token
+    # default, past the fixture's token limit; the test names a short one the way the other extract tests do
+    # (issue #1426).
+    real_main = cli.main
+
+    def main(argv=None):
+        if argv and argv[0] == "extract":
+            argv = [*argv, "--probe-budget-tokens", "4"]
+        return real_main(argv)
+
+    monkeypatch.setattr(cli, "main", main)
 
     summary = cross_compare(
         model=str(tiny_model_and_tokenizer),

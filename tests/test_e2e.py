@@ -424,9 +424,14 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
     assert main(["provenance", *common]) == 0
     assert (run_dir / "manifest.yaml").exists()
 
+    # The layer selection judges the pool's candidates until enough of them are refused, and the fixture refuses
+    # almost none, so it generates every candidate: the default pool (7,881 prompts) made this one test take two
+    # minutes. A 104-prompt pool keeps the selection's path, and the probe is held to the fixture's token limit
+    # (issue #1426).
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
+                 "--harmful-pool", "heldout_en",
                  "--heldout-pool", "pool_seed40_en", "--select-layer", "--select-candidates", "4",
-                 "--max-new-tokens", "8"]) == 0
+                 "--max-new-tokens", "8", "--probe-budget-tokens", "4"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()
 
     # The decision the selection used is in the manifest, not only in geometry.json (issue #19).
@@ -560,7 +565,7 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                 "--n-contrast", "4", "--seed", "0"]) == 0
+                 "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0"]) == 0
 
     # Two arms of the same settings, differing only in whether the gate is on. The criteria the
     # two calls searched against also differ, so the read-back can be told apart.
@@ -781,7 +786,8 @@ def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                 "--n-contrast", "5", "--seed", "0", "--rank", "auto", "--rank-cap", "2"]) == 0
+                 "--probe-budget-tokens", "4", "--n-contrast", "5", "--seed", "0", "--rank", "auto",
+                 "--rank-cap", "2"]) == 0
 
     geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
     assert geo["rank_requested"] == "auto"
@@ -823,7 +829,7 @@ def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path,
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
-                 "--heldout-pool", "pool_seed40_en"]) == 0
+                 "--heldout-pool", "pool_seed40_en", "--no-probe-budget"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--iterations", "2"]) == 0
     eval_args = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]

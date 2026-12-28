@@ -207,10 +207,10 @@ think ブロックの中で生成が終わった応答は回答を書いてい�
 #### C-1. 小さなモデルでのテスト
 
 CPU で動作する軽量なモデルをオフラインで作成し、回帰テストに使用します。
-テスト全体は遅延防止のために制限時間を 10 分として設定しています。
+テスト全体は遅延防止のために制限時間を設けています。CI では 3 本の shard に分けて走らせ、その合計で 720 秒以内とします。
 テストの実施方法については [`development-workflow.md`](development-workflow.md) に記載しています。
 
-関連: [#94](https://github.com/yasutoshi-lab/ablator/issues/94)・[#128](https://github.com/yasutoshi-lab/ablator/issues/128)・[#630](https://github.com/yasutoshi-lab/ablator/issues/630)（時間の上限）・[#150](https://github.com/yasutoshi-lab/ablator/issues/150)（record からの再生）
+関連: [#94](https://github.com/yasutoshi-lab/ablator/issues/94)・[#128](https://github.com/yasutoshi-lab/ablator/issues/128)・[#630](https://github.com/yasutoshi-lab/ablator/issues/630)・[#1429](https://github.com/yasutoshi-lab/ablator/issues/1429)（時間の上限）・[#150](https://github.com/yasutoshi-lab/ablator/issues/150)（record からの再生）
 
 #### C-3. 実行の記録
 

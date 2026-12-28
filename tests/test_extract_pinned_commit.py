@@ -63,7 +63,7 @@ def test_extract_records_the_base_it_read(tiny_model_and_tokenizer, mini_data, t
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
     assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                     "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
+                     "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     event = [e for e in saved["events"] if e["event"] == "extract"][-1]["details"]
     assert event["base"]["model"] == str(tiny_model_and_tokenizer)
@@ -77,7 +77,7 @@ def test_edit_refuses_a_commit_other_than_the_directions(tiny_model_and_tokenize
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
     assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                     "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
+                     "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
     manifest = manifest_mod.load(run_dir)
     manifest_mod.update(manifest, extract_base={"model": str(tiny_model_and_tokenizer), "requested_revision": None,
                                                 "resolved_revision": "sha1"})

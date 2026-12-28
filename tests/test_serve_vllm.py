@@ -1582,7 +1582,9 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
     )
     child_pid: int | None = None
     try:
-        deadline = time.monotonic() + 30.0
+        # The launcher imports the CLI before it starts the child, which took past thirty seconds on a loaded
+        # four-core CI runner; the loop ends as soon as the child writes its pid (issue #1426).
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             if pid_file.is_file():
                 text = pid_file.read_text(encoding="utf-8").strip()
@@ -1596,12 +1598,12 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
         assert child_ticks is not None
 
         launcher.send_signal(signal.SIGTERM)
-        code = launcher.wait(timeout=15)
+        code = launcher.wait(timeout=60)
         assert code == 143
         assert not rec.exists()
 
         # Detached child vLLM process must also have exited cleanly.
-        exit_deadline = time.monotonic() + 10.0
+        exit_deadline = time.monotonic() + 30.0
         while time.monotonic() < exit_deadline:
             if serve.process_started_at(child_pid) != child_ticks:
                 break

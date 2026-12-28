@@ -30,7 +30,21 @@ uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 
 ### 2-1. 時間の上限
 
-テスト全体は遅延を防ぐために 10 分以内（600 秒）で完了することを条件としていますが、cache がなければ 10 分でおさまらない場合があるので、適宜調整してください。
+CI はテストを 3 本の shard に分け、それぞれ別の runner で走らせます（`.github/workflows/tests.yml`）。時間の上限は 720 秒で、3 本の shard がテストにかけた時間の合計で判定します。分けても合計で見るので、上限がゆるくなるわけではありません。判定は集約 job の `test` が行い、テストの失敗と時間の超過は別々に報告します。
+
+- CI が走るのは、pull request の commit（`pull_request`）と、merge 後の main（`push`）です。同じ commit を 2 回は走らせません。pull request のない branch は、Actions の画面から手動で走らせます（`workflow_dispatch`）。
+- 同じ pull request に新しい commit を push すると、古い commit の実行は取り消されます。1 回の実行で同時に runner を使う shard は 3 本までです。
+- shard への割り振りは pytest-split が、リポジトリ直下の `.test_durations`（テストごとの所要時間の記録）をもとに行います。記録にないテストは平均の時間として扱われるので、テストを大きく足したり重くしたりしたときは、次のコマンドで記録を更新してください。
+
+```bash
+uv run --no-sync python -m pytest tests/ plugin/tests/ -q --store-durations
+```
+
+- 1 本の shard だけを手元で走らせるときは、`--splits 3 --group <1〜3> --splitting-algorithm least_duration` を付けます。
+
+cache がない runner では準備だけで時間がかかる場合があるので、適宜調整してください。
+
+テスト用の小規模モデルは乱数の重みで答えるので、長く生成しても確かめられることは増えず、時間だけがかかります。そのため、テスト中の生成は 1 回あたり 100 トークンまでとし、超えたテストは `tests/conftest.py` の `_tiny_generation_token_limit` で失敗します。`extract` を呼ぶテストでは、`--max-new-tokens` に加えて、生成予算の確認の上限（`--probe-budget-tokens`、既定 256）も短く指定してください。確認自体が不要なら `--no-probe-budget` を使います。また、層選択（`--select-layer`）は拒否される候補がそろうまでプールを生成し続けるため、実データを読むテストでは小さいプールを `--harmful-pool` で指定してください（issue #1426）。
 
 ### 2-2. 並列 worktree / エージェント実行時の直列・省リソース実行
 

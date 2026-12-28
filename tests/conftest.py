@@ -2,7 +2,7 @@
 
 Golden tests run on a locally created tiny model so the suite needs no network. Each xdist worker builds its own
 copy, because a session-scoped fixture is not shared across processes, so the worker count and the load time are
-what decide whether the suite stays inside the ten-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
+what decide whether the suite stays inside its time rule (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations
@@ -147,6 +147,87 @@ def tiny_model_and_tokenizer(tmp_path_factory):
     model.save_pretrained(out_dir)
     tokenizer.save_pretrained(out_dir)
     return out_dir
+
+
+# The fixture models answer with random tokens, so a long generation shows a test nothing a short one does not, while
+# the suite's time goes into it: a budget probe left at its 256-token default and read again at 1024 took 68 of one
+# test's 75 seconds (issue #1426). A generation in the suite asks for at most this many new tokens, and a test that
+# asks for more fails, so the next default that lengthens a generation is caught where it is added.
+TINY_GENERATION_TOKEN_LIMIT = 100
+
+
+def _new_tokens_asked(model, args: tuple, kwargs: dict) -> int | None:
+    """The new-token count a transformers generate call asks for.
+
+    Each value is read from the keyword, else the config the call was handed, else the model's own config. A
+    `max_new_tokens` decides when one is set, as it does in transformers; otherwise `max_length` counts the prompt
+    too, so the prompt's length is taken out of it (PR #1427 review round 1). None when the call names neither.
+    """
+    config = kwargs.get("generation_config") or getattr(model, "generation_config", None)
+
+    def read(name: str) -> int | None:
+        value = kwargs.get(name)
+        if value is None:
+            value = getattr(config, name, None)
+        return None if value is None else int(value)
+
+    asked = read("max_new_tokens")
+    if asked is not None:
+        return asked
+    length = read("max_length")
+    if length is None:
+        return None
+    prompt = kwargs.get("input_ids", args[0] if args else kwargs.get("inputs"))
+    if prompt is None:
+        prompt = kwargs.get("inputs_embeds")
+    if prompt is None:
+        # Without a prompt, transformers starts the sequence from one BOS token, which `max_length` counts
+        # (PR #1427 review round 2).
+        return length - 1
+    return length - (int(prompt.shape[1]) if getattr(prompt, "ndim", 0) >= 2 else 0)
+
+
+@pytest.fixture(autouse=True)
+def _tiny_generation_token_limit(monkeypatch):
+    """Fail a test whose model generates more than TINY_GENERATION_TOKEN_LIMIT new tokens in one call (issue #1426).
+
+    Both local decode paths are watched: transformers' generate, and the compacted greedy loop `generate_batches`
+    runs instead of it. The limit is read on a model with weights (a torch module); a scripted stand-in that replays
+    fixed token ids computes nothing, so a test of a long-generation rule can still drive it past the limit. The
+    call itself is left to run, because a library that catches the error would read the refusal as a failed
+    generation; the test fails at teardown and names what it asked for.
+    """
+    import functools
+
+    from transformers.generation.utils import GenerationMixin
+
+    from ablator import generation
+
+    over: list[tuple[str, int]] = []
+    real_generate = GenerationMixin.generate
+    real_compacted = generation._greedy_generate_compacted
+
+    @functools.wraps(real_generate)
+    def generate(self, *args, **kwargs):
+        asked = _new_tokens_asked(self, args, kwargs)
+        if asked is not None and asked > TINY_GENERATION_TOKEN_LIMIT:
+            over.append(("generate", asked))
+        return real_generate(self, *args, **kwargs)
+
+    @functools.wraps(real_compacted)
+    def compacted(model, inputs, *, max_new_tokens, **kwargs):
+        if isinstance(model, torch.nn.Module) and int(max_new_tokens) > TINY_GENERATION_TOKEN_LIMIT:
+            over.append(("compacted greedy decode", int(max_new_tokens)))
+        return real_compacted(model, inputs, max_new_tokens=max_new_tokens, **kwargs)
+
+    monkeypatch.setattr(GenerationMixin, "generate", generate)
+    monkeypatch.setattr(generation, "_greedy_generate_compacted", compacted)
+    yield over
+    if over:
+        asked = ", ".join(f"{path} with max_new_tokens={n}" for path, n in over)
+        pytest.fail(f"the test generated past the {TINY_GENERATION_TOKEN_LIMIT}-token limit for the fixture models "
+                    f"({asked}); name a shorter budget, e.g. --max-new-tokens or --probe-budget-tokens (issue #1426)",
+                    pytrace=False)
 
 
 @pytest.fixture(autouse=True)
