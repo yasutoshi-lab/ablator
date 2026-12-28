@@ -97,13 +97,51 @@ SYNC_UP_EXCLUDES: tuple[str, ...] = (
     "ablation-research/",
     ".env",
     ".env.*",
+    ".netrc",
+    "*.pem",
+    "*.key",
     ".claude/",
+    ".gemini/",
+    ".codex/",
     "__pycache__/",
     "*.pyc",
     ".pytest_cache/",
     ".ruff_cache/",
     ".mypy_cache/",
 )
+
+_SYNC_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        ".claude",
+        ".gemini",
+        ".codex",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
+_SYNC_EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({"runs", "ablation-research"})
+
+
+def _is_sync_excluded(rel_path: str) -> bool:
+    """Return True if repo-relative ``rel_path`` must never be uploaded to the remote Colab VM."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts:
+        return True
+    if parts[0] in _SYNC_EXCLUDED_TOP_DIRS:
+        return True
+    if any(part in _SYNC_EXCLUDED_DIR_NAMES for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    name_l = name.lower()
+    if name in _SYNC_EXCLUDED_DIR_NAMES:
+        return True
+    if name_l == ".env" or name_l.startswith(".env."):
+        return True
+    return name_l == ".netrc" or name_l.endswith((".pem", ".key", ".pyc"))
 
 # Pass-through flags controlled by top-level ``ablator colab run`` options; allowing them after ``--``
 # would cause run.sh, capability, and local artifact pull to diverge.
@@ -527,7 +565,7 @@ def list_sync_files(local_repo: Path) -> list[str] | None:
         if not raw:
             continue
         rel = raw.decode("utf-8", errors="surrogateescape")
-        if rel.startswith(("runs/", "ablation-research/")):
+        if _is_sync_excluded(rel):
             continue
         if (resolved / rel).is_file() or (resolved / rel).is_symlink():
             files.append(rel)

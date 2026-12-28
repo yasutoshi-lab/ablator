@@ -463,6 +463,14 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".env.local").write_text("HF_TOKEN=hf_untracked_secret\n", encoding="utf-8")
+    (repo / "apps" / "api").mkdir(parents=True)
+    (repo / "apps" / "api" / ".env.production").write_text("HF_TOKEN=hf_nested_secret\n", encoding="utf-8")
+    (repo / ".netrc").write_text("machine huggingface.co password secret\n", encoding="utf-8")
+    (repo / "private.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (repo / "deploy.key").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
     (repo / ".venv").mkdir()
     (repo / ".venv" / "bin.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", ".gitignore", "vendor/manifest.yaml", "vendor/comparison_manifest.yaml", "reports/sample.json", "src/app.py"], cwd=str(repo), check=True)
@@ -476,6 +484,12 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     assert "src/app.py" in synth_set
     assert "vendor/transformers/huge.py" not in synth_set
     assert ".env" not in synth_set
+    assert ".env.local" not in synth_set
+    assert "apps/api/.env.production" not in synth_set
+    assert ".netrc" not in synth_set
+    assert "private.pem" not in synth_set
+    assert "deploy.key" not in synth_set
+    assert ".claude/settings.json" not in synth_set
     assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in synth_set)
 
     # Also verify against the live repository checkout when .git is present.
@@ -1273,8 +1287,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
 
         def usage(self):
             self.usage_calls += 1
-            # 1st (pre-run): 1000 CU; 2nd (post-alloc): 999 CU; 3rd (post-sync_up): 999 CU; 4th (pre-Phase-B): 940 CU (spent=60 >= budget=50).
-            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 3 else 940.0)
+            # 1=pre-run(1000), 2=post-alloc(999), 3=post-sync_up(999), 4=Phase A completion(999), 5=pre-Phase-B(940 >= 50).
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 4 else 940.0)
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
@@ -1300,6 +1314,9 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     bud_pull_idx = next(i for i, c in enumerate(r_bud.calls) if c[0] == "pull_run_dir" and c[3] is True)
     assert bud_reap_idx < bud_pull_idx, "Verified Phase A stop MUST run before recovery pull on pre-publish budget cutoff"
     assert ("stop_session", "sess-r4") in r_bud.calls
+    rec_bud = json.loads((tmp_path / "runs/test/bud-after-a/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_bud["cu_budget_exceeded_stage"] == "pre_publish"
+    assert rec_bud["bounded_weight_recovery_attempted"] is True
 
     r_bud_unv = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
     rc_bud_unv = colab.run_colab_pipeline(
