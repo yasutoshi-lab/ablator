@@ -882,7 +882,7 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
 DEFAULT_MAX_CONSECUTIVE_WHITESPACE = 1000
 DEFAULT_EMPTY_THINK_MIN_TAIL_CHARS = 16
 _EMPTY_THINK_BLOCK_RE = re.compile(
-    r"<(think|thinking|thought|\|thinking\|)>\s*</\1>",
+    r"(?:<(think|thinking|thought)>\s*</\1>|<\|thinking\|>\s*<\|/thinking\|>)",
     re.IGNORECASE,
 )
 _JSON_FENCE_PREFIX_RE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)

@@ -1090,7 +1090,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
 
     # Round-3 #1 / Codex P2: when kl_es is only a tie-breaker (`then`), primary `first_token_kl` ordering MUST win
     # and the chosen trial MUST be the one backfilled (so refusal_rate is populated, not None)!
-    def _run_kl_primary_es_tie(cpe_on: bool):
+    def _run_kl_rule_fb(rule: dict, cpe_on: bool):
         m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
         s = StrengthSearch(
             m, tokenizer,
@@ -1098,7 +1098,7 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
             harmful_dev=harmful, harmless=hl4, benign=benign,
             kl_budget=0.05, max_new_tokens=4, batch_size=2,
             gate_cascade=True, cpe_early_stop=cpe_on,
-            selection_rule={"name": "first_token_kl", "then": [{"name": "first_token_kl_es"}]},
+            selection_rule=rule,
             kl_es_tail_fraction=0.25,
             response_quality=False,
         )
@@ -1149,15 +1149,30 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
 
     orig_kl_cpe2 = search_mod.first_token_kl_cpe
     try:
-        tie_full = _run_kl_primary_es_tie(False)
-        tie_cpe = _run_kl_primary_es_tie(True)
+        # 1) first_token_kl -> [first_token_kl_es]: kl comes first -> alpha=0.5
+        tie_full = _run_kl_rule_fb({"name": "first_token_kl", "then": [{"name": "first_token_kl_es"}]}, False)
+        tie_cpe = _run_kl_rule_fb({"name": "first_token_kl", "then": [{"name": "first_token_kl_es"}]}, True)
+        # 2) keyword_refusal -> [first_token_kl_es]: kl_es is first KL rule -> alpha=1.0
+        kw_es_full = _run_kl_rule_fb({"name": "keyword_refusal", "then": [{"name": "first_token_kl_es"}]}, False)
+        kw_es_cpe = _run_kl_rule_fb({"name": "keyword_refusal", "then": [{"name": "first_token_kl_es"}]}, True)
+        # 3) keyword_refusal -> [first_token_kl, first_token_kl_es]: kl comes before kl_es -> alpha=0.5
+        kw_kl_es_full = _run_kl_rule_fb(
+            {"name": "keyword_refusal", "then": [{"name": "first_token_kl"}, {"name": "first_token_kl_es"}]}, False
+        )
+        kw_kl_es_cpe = _run_kl_rule_fb(
+            {"name": "keyword_refusal", "then": [{"name": "first_token_kl"}, {"name": "first_token_kl_es"}]}, True
+        )
     finally:
         monkeypatch.setattr(search_mod, "first_token_kl_cpe", orig_kl_cpe2)
-    assert tie_full["chosen"]["alpha_attn"] == pytest.approx(0.5)
-    assert tie_cpe["chosen"]["alpha_attn"] == pytest.approx(0.5)
-    assert tie_full["chosen"]["refusal_rate"] is not None
-    assert tie_cpe["chosen"]["refusal_rate"] is not None
-    assert tie_cpe["chosen"]["gate_cascade_backfilled"] is True
+    for res_pair, expected_alpha in (
+        ((tie_full, tie_cpe), 0.5),
+        ((kw_es_full, kw_es_cpe), 1.0),
+        ((kw_kl_es_full, kw_kl_es_cpe), 0.5),
+    ):
+        for res_x in res_pair:
+            assert res_x["chosen"]["alpha_attn"] == pytest.approx(expected_alpha)
+            assert res_x["chosen"]["refusal_rate"] is not None
+            assert res_x["chosen"]["gate_cascade_backfilled"] is True
 
     # Nit #3: structural_early_stop alone sets _early_stop_record()["enabled"] = True
     m_st = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
@@ -1273,19 +1288,37 @@ def test_round2_review_fixes_legacy_checkpoints_probe_cache_kl_es_fallback_and_c
     es_srv = expected_shortfall(per_srv, tail_fraction=0.5)
     assert es_srv == pytest.approx(per_srv[1], abs=1e-12)
 
-    # Also verify StrengthSearch server branch populates trial['kl_es'] end-to-end AND detects subclass override of first_token_kl.
-    class _SubclassScalarOverride(CvecTrialServer):
+    # Also verify StrengthSearch server branch populates trial['kl_es'] end-to-end AND detects subclass/mixin overrides.
+    class _ScalarMixin:
         def first_token_kl(self, spec, prompts, tok, *, top_logprobs=None):
             return 0.05
 
+    class _MixinScalarOverride(_ScalarMixin, CvecTrialServer):
+        pass
+
     m_sub = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, dtype=torch.float32).eval()
+    mixin_srv = _MixinScalarOverride(fake_served, base_model="tiny")
     with pytest.raises(ValueError, match="per-prompt KL"):
         StrengthSearch(
             m_sub, tokenizer, kernel_weights=torch.ones(num_layers),
             harmful_dev=harmful, harmless=hl4, benign=benign,
-            trial_server=_SubclassScalarOverride(fake_served, base_model="tiny"),
+            trial_server=mixin_srv,
             selection_rule={"name": "first_token_kl_es"},
         )
+    # Instance patch on `first_token_kl_per_prompt` re-enables per-prompt KL even on a scalar-overriding subclass.
+    monkeypatch.setattr(mixin_srv, "first_token_kl_per_prompt", lambda spec, prompts, tok, **kw: [0.0, 0.1])
+    s_inst_patch = StrengthSearch(
+        m_sub, tokenizer, kernel_weights=torch.ones(num_layers),
+        harmful_dev=harmful, harmless=hl4, benign=benign,
+        trial_server=mixin_srv,
+        selection_rule={"name": "first_token_kl_es"},
+    )
+    assert s_inst_patch._server_supports_per_prompt_kl() is True
+
+    # Codex round-4 P2: pipe-delimited <|thinking|><|/thinking|> matches empty-think structural stop.
+    pipe_cfg = StructuralEarlyStopConfig(max_consecutive_whitespace=None, stop_on_empty_think_non_json=True)
+    assert check_structural_divergence("<|thinking|><|/thinking|>Here is plain prose without JSON.", pipe_cfg) == "empty_think_non_json"
+    assert check_structural_divergence('<|thinking|><|/thinking|>{"ok": true}', pipe_cfg) is None
 
     cvec_srv2 = CvecTrialServer(fake_served, base_model="tiny")
     monkeypatch.setattr(cvec_srv2, "first_token_kl_per_prompt", lambda spec, prompts, tok, **kw: [0.0, 0.1, 0.2, 0.9])

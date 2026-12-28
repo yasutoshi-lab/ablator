@@ -1405,20 +1405,17 @@ class StrengthSearch:
         srv = getattr(self, "trial_server", None)
         if srv is None or not hasattr(srv, "first_token_kl_per_prompt"):
             return False
-        # Respect instance-level monkeypatches and subclass overrides of `first_token_kl` unless
+        # Respect instance-level monkeypatches and subclass/mixin overrides of `first_token_kl` unless
         # `first_token_kl_per_prompt` is overridden at the same or more-derived level.
         inst = getattr(srv, "__dict__", {})
-        if "first_token_kl" in inst and "first_token_kl_per_prompt" not in inst:
+        if "first_token_kl_per_prompt" in inst:
+            return True
+        if "first_token_kl" in inst:
             return False
-        cls = type(srv)
-        kl_owner = next((c for c in cls.__mro__ if "first_token_kl" in c.__dict__), None)
-        pp_owner = next((c for c in cls.__mro__ if "first_token_kl_per_prompt" in c.__dict__), None)
-        if (
-            kl_owner is not None
-            and pp_owner is not None
-            and kl_owner is not pp_owner
-            and issubclass(kl_owner, pp_owner)
-        ):
+        mro = type(srv).__mro__
+        kl_idx = next((i for i, c in enumerate(mro) if "first_token_kl" in c.__dict__), None)
+        pp_idx = next((i for i, c in enumerate(mro) if "first_token_kl_per_prompt" in c.__dict__), None)
+        if kl_idx is not None and pp_idx is not None and kl_idx < pp_idx:
             return False
         return True
 
@@ -5786,13 +5783,15 @@ class StrengthSearch:
                 kc = t.get("kl_cpe")
                 return isinstance(kc, dict) and bool(kc.get("early_stopped"))
 
-            primary_reads_kl_es = self.selection_rule.get("reads") == "kl_es"
-            tie_reads_kl_es = any(
-                isinstance(e, dict) and e.get("reads") == "kl_es"
-                for e in (self.selection_rule.get("then") or ())
-            )
+            kl_reads = [
+                e.get("reads")
+                for e in (self.selection_rule, *(self.selection_rule.get("then") or ()))
+                if isinstance(e, dict) and e.get("reads") in ("kl", "kl_es")
+            ]
+            es_first = bool(kl_reads) and kl_reads[0] == "kl_es"
+            es_tie = (not es_first) and ("kl_es" in kl_reads)
             while True:
-                if primary_reads_kl_es:
+                if es_first:
                     exact_vals = [
                         float(t["kl_es"])
                         for t in selectable
@@ -5846,7 +5845,7 @@ class StrengthSearch:
                     choice_over = [refined if t.get("trial_id") == cand["trial_id"] else t for t in choice_over]
                 selectable = [refined if t.get("trial_id") == cand["trial_id"] else t for t in selectable]
 
-            if primary_reads_kl_es:
+            if es_first:
                 fb = min(
                     selectable,
                     key=lambda t: (
@@ -5858,7 +5857,7 @@ class StrengthSearch:
                         int(t.get("trial_id", 0)),
                     ),
                 )
-            elif tie_reads_kl_es:
+            elif es_tie:
                 fb = min(
                     selectable,
                     key=lambda t: (
