@@ -19999,11 +19999,43 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
     try:
         child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
         eval_dir = run_dir / "eval" / "capability"
+        resume_flag = bool(getattr(args, "resume", False))
+        if resume_flag and not pinned_info.get("pinned"):
+            print(
+                f"INPUT ERROR: --resume requires a pinned commercial API model snapshot; refusing to resume "
+                f"mutable alias {args.model!r} (issue #1431)",
+                file=sys.stderr,
+            )
+            return 2
         record_id = os.urandom(8).hex()
-        ref_out_dir = eval_dir / "reference" / record_id
-        ref_out_dir.mkdir(parents=True, exist_ok=True)
         model_args_json = json.dumps(model_args_dict, ensure_ascii=False, sort_keys=True)
         gen_kwargs_json = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+        if resume_flag:
+            import hashlib as _hashlib
+
+            ref_cond_payload = json.dumps(
+                {
+                    "provider": spec["name"],
+                    "model": args.model,
+                    "backend": selected_backend,
+                    "limit": args.limit,
+                    "num_fewshot": ref_num_fewshot,
+                    "gen_kwargs": gen_kwargs_json,
+                    "batch_size": str(args.batch_size),
+                    "model_args": model_args_json,
+                    "reasoning_effort": effort_spec,
+                    "thinking_budget": thinking_budget,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            ref_cond_digest = _hashlib.sha256(ref_cond_payload.encode("utf-8")).hexdigest()[:16]
+            ref_out_dir = eval_dir / "reference" / f"resume_{ref_cond_digest}"
+        else:
+            ref_out_dir = eval_dir / "reference" / record_id
+        ref_out_dir.mkdir(parents=True, exist_ok=True)
+        ref_task_resume: dict[str, Any] = {}
         print(f"lm-eval (reference {spec['name']}/{args.model}): tasks={runnable_tasks} limit={args.limit}")
         ref_results = run_lm_eval(
             args.model, ref_out_dir,
@@ -20015,6 +20047,11 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             provider=spec["name"],
             reasoning_effort=effort_spec,
             num_fewshot=ref_num_fewshot,
+            task_checkpoints=resume_flag,
+            resume=resume_flag,
+            arm="reference",
+            api_model_pinned=bool(pinned_info.get("pinned")),
+            task_resume_out=ref_task_resume if resume_flag else None,
         )
     except RuntimeError as exc:
         safe_err = sanitize_secret_text(str(exc))
@@ -20033,6 +20070,30 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         return 1
 
     resp_identity = verify_response_model_id(args.model, ref_results.get("response_model"))
+    per_task_rm = ref_results.get("response_models_by_task")
+    if isinstance(per_task_rm, dict) and per_task_rm:
+        mismatched_tasks: list[str] = []
+        missing_tasks: list[str] = []
+        for t_label, t_rm in per_task_rm.items():
+            if not isinstance(t_rm, str) or not t_rm.strip():
+                missing_tasks.append(str(t_label))
+                continue
+            t_check = verify_response_model_id(args.model, t_rm)
+            if t_check.get("matched") is False:
+                mismatched_tasks.append(f"{t_label}={t_rm!r}")
+        distinct_rm = sorted({str(v) for v in per_task_rm.values() if isinstance(v, str) and v.strip()})
+        if mismatched_tasks or missing_tasks or len(distinct_rm) > 1 or ref_results.get("response_model_mismatch"):
+            resp_identity = {
+                **resp_identity,
+                "matched": False,
+                "response_models_by_task": dict(per_task_rm),
+                "read_as": (
+                    f"provider response model drifted, disagreed, or was missing across tasks ({per_task_rm}) "
+                    f"vs requested {args.model!r} (issue #914, #1431)"
+                ),
+            }
+        else:
+            resp_identity = {**resp_identity, "response_models_by_task": dict(per_task_rm)}
     endpoint_used = model_args_dict.get("base_url") or spec["default_base_url"]
     provider_record = make_reference_provider_record(
         provider=spec["name"],
@@ -20081,6 +20142,8 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         payload["reasoning_effort"] = dict(effort_spec)
     if thinking_budget is not None:
         payload["thinking_budget"] = int(thinking_budget)
+    if resume_flag and ref_task_resume:
+        payload["task_resume"] = dict(ref_task_resume)
     assert_no_secrets_in_record(payload, environ=child_env)
 
     if resp_identity.get("matched") is False:
@@ -20113,6 +20176,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         api_failures=payload["api_failures"], config_read_from=config_read_from,
         **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
         **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
+        **({"task_resume": dict(ref_task_resume)} if (resume_flag and ref_task_resume) else {}),
     )
     for task, row in task_scores.items():
         val = row.get("score")
@@ -21415,10 +21479,108 @@ def cmd_capability(args: argparse.Namespace) -> int:
         save_base_cache,
     )
     from .evaluate.capability import _lm_eval_version
+    from .evaluate.capability_checkpoints import (
+        TASKS_SUBDIR,
+        local_dir_checkpoint_fingerprint,
+        lock_capability_arm_dir,
+        safe_task_dir_name,
+    )
 
     no_base_cache = bool(getattr(args, "no_base_cache", False))
     base_cache_dir_arg = getattr(args, "base_cache_dir", None)
     base_cache_root = default_base_cache_dir(base_cache_dir_arg)
+    resume_flag = bool(getattr(args, "resume", False))
+    edited_resolved_revision = "local" if Path(edited_path).is_dir() else None
+    if resume_flag and edited_resolved_revision is None:
+        print(
+            f"NOTE: --edited-path {edited_path!r} is not a local directory with verifiable weights; "
+            "edited-arm checkpoints will not be resumed and will be measured fresh (issue #1431)",
+            file=sys.stderr,
+        )
+    edited_weights_identity: dict[str, Any] | None = (
+        {
+            "own_artifacts": True,
+            "producer_event": producer.get("event"),
+            "producer_hashes": producer.get("hashes"),
+            "producer_resolved_revision": producer.get("resolved_revision"),
+        }
+        if (own_artifacts and producer)
+        else None
+    )
+    _memo_base_local_digest: dict[str, str | None] = {}
+    _memo_edited_local_digest: dict[str, str | None] = {}
+
+    def _get_base_local_digest() -> str | None:
+        """Compute local base model SHA-256 content digest at most once per CLI invocation (issue #1431)."""
+        if "value" not in _memo_base_local_digest:
+            m_path = Path(str(args.model))
+            if m_path.is_dir() or load_revision == "local":
+                try:
+                    _memo_base_local_digest["value"] = local_dir_checkpoint_fingerprint(m_path)
+                except OSError:
+                    _memo_base_local_digest["value"] = None
+            else:
+                _memo_base_local_digest["value"] = None
+        return _memo_base_local_digest["value"]
+
+    def _get_edited_local_digest() -> str | None:
+        """Compute local edited artifact SHA-256 content digest at most once per CLI invocation (issue #1431)."""
+        if "value" not in _memo_edited_local_digest:
+            e_path = Path(str(edited_path))
+            if e_path.is_dir():
+                try:
+                    _memo_edited_local_digest["value"] = local_dir_checkpoint_fingerprint(e_path)
+                except OSError:
+                    _memo_edited_local_digest["value"] = None
+            else:
+                _memo_edited_local_digest["value"] = None
+        return _memo_edited_local_digest["value"]
+
+    def _summarize_pair_task_resume(
+        base_metas: list[dict[str, Any]],
+        edited_metas: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        def _collect(items: list[dict[str, Any]], key: str) -> list[Any]:
+            out: list[Any] = []
+            for it in items:
+                vals = it.get(key)
+                if isinstance(vals, list):
+                    for v in vals:
+                        if v not in out:
+                            out.append(v)
+            return out
+
+        base_resumed = _collect(base_metas, "resumed_tasks")
+        base_computed = _collect(base_metas, "computed_tasks")
+        base_invalidated = _collect(base_metas, "invalidated_tasks")
+        base_cache_hits = _collect(base_metas, "per_task_base_cache_hits")
+        base_workers = sum(int(it.get("worker_invocations") or 0) for it in base_metas)
+        edited_resumed = _collect(edited_metas, "resumed_tasks")
+        edited_computed = _collect(edited_metas, "computed_tasks")
+        edited_invalidated = _collect(edited_metas, "invalidated_tasks")
+        edited_workers = sum(int(it.get("worker_invocations") or 0) for it in edited_metas)
+        return {
+            "resume_requested": resume_flag,
+            "resumed": bool(base_resumed or edited_resumed),
+            "base_resumed_tasks": base_resumed,
+            "base_computed_tasks": base_computed,
+            "base_invalidated_tasks": base_invalidated,
+            "per_task_base_cache_hits": base_cache_hits,
+            "base_worker_invocations": base_workers,
+            "edited_resumed_tasks": edited_resumed,
+            "edited_computed_tasks": edited_computed,
+            "edited_invalidated_tasks": edited_invalidated,
+            "edited_worker_invocations": edited_workers,
+        }
+
+    def _should_record_task_resume(summary: dict[str, Any] | None) -> bool:
+        if not isinstance(summary, dict):
+            return False
+        return bool(
+            summary.get("resume_requested")
+            or summary.get("resumed")
+            or summary.get("per_task_base_cache_hits")
+        )
 
     def _run_or_reuse_base(
         *,
@@ -21431,11 +21593,29 @@ def cmd_capability(args: argparse.Namespace) -> int:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         run_tasks = list(run_common.get("tasks") or tasks)
         run_limit = run_common.get("limit", effective_limit)
+        base_task_resume: dict[str, Any] = {}
         if no_base_cache:
             print(f"lm-eval ({label}): tasks={run_tasks} limit={run_limit} revision={load_revision} (base cache disabled)")
-            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            res = run_lm_eval(
+                args.model,
+                base_out_dir,
+                **run_common,
+                revision=load_revision,
+                task_checkpoints=True,
+                resume=resume_flag,
+                arm="base",
+                resolved_revision=load_revision,
+                base_cache_root=None,
+                per_task_base_cache=False,
+                precomputed_local_digest=_get_base_local_digest(),
+                task_resume_out=base_task_resume,
+            )
             return res, {
                 "should_store": False,
+                "base_out_dir": base_out_dir,
+                "run_common": dict(run_common),
+                "run_tasks": list(run_tasks),
+                "task_resume": base_task_resume,
                 "record": {
                     "status": "disabled",
                     "reused": False,
@@ -21443,28 +21623,34 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     "read_as": "base cache disabled via --no-base-cache; base measured fresh (issue #918)",
                 },
             }
-        try:
-            from .provenance import trust_remote_code_enabled
+        base_local_digest = _get_base_local_digest()
+        from .provenance import trust_remote_code_enabled
 
+        per_task_cache_key_kwargs = {
+            "model": args.model,
+            "resolved_revision": load_revision,
+            "limit": run_limit,
+            "num_fewshot": num_fewshot,
+            "gen_kwargs": run_gen_kwargs,
+            "batch_size": args.batch_size,
+            "model_backend": run_common.get("model_backend") or "hf",
+            "model_args": run_common.get("model_args"),
+            "device": args.device,
+            "apply_chat_template": bool(run_common.get("apply_chat_template", False)),
+            "chat_template_kwargs": run_ct_kwargs,
+            "reasoning_effort": run_effort_spec,
+            "eval_profile": run_common.get("eval_profile"),
+            "thinking_mode": run_common.get("thinking_mode"),
+            "trust_remote_code": trust_remote_code_enabled(),
+            "extra_args": run_common.get("extra_args"),
+            "precomputed_local_digest": base_local_digest,
+            "lm_eval_version": _lm_eval_version(),
+        }
+        try:
             key_info = build_base_cache_key(
-                model=args.model,
-                resolved_revision=load_revision,
                 tasks=run_tasks,
-                limit=run_limit,
-                num_fewshot=num_fewshot,
-                gen_kwargs=run_gen_kwargs,
-                batch_size=args.batch_size,
-                model_backend=run_common.get("model_backend") or "hf",
-                model_args=run_common.get("model_args"),
-                device=args.device,
-                apply_chat_template=bool(run_common.get("apply_chat_template", False)),
-                chat_template_kwargs=run_ct_kwargs,
-                reasoning_effort=run_effort_spec,
-                eval_profile=run_common.get("eval_profile"),
-                thinking_mode=run_common.get("thinking_mode"),
-                trust_remote_code=trust_remote_code_enabled(),
-                extra_args=run_common.get("extra_args"),
-                lm_eval_version=_lm_eval_version(),
+                execution_mode=("per_task" if len(run_tasks) > 1 else None),
+                **per_task_cache_key_kwargs,
             )
         except OSError as exc:
             key_info = {
@@ -21475,9 +21661,26 @@ def cmd_capability(args: argparse.Namespace) -> int:
             }
         if not key_info["cacheable"]:
             print(f"lm-eval ({label}): tasks={run_tasks} limit={args.limit} revision={load_revision}")
-            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            res = run_lm_eval(
+                args.model,
+                base_out_dir,
+                **run_common,
+                revision=load_revision,
+                task_checkpoints=True,
+                resume=resume_flag,
+                arm="base",
+                resolved_revision=load_revision,
+                base_cache_root=None,
+                per_task_base_cache=False,
+                precomputed_local_digest=base_local_digest,
+                task_resume_out=base_task_resume,
+            )
             return res, {
                 "should_store": False,
+                "base_out_dir": base_out_dir,
+                "run_common": dict(run_common),
+                "run_tasks": list(run_tasks),
+                "task_resume": base_task_resume,
                 "record": {
                     "status": "skipped",
                     "reused": False,
@@ -21490,9 +21693,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
         fp = key_info["fingerprint"]
         conds = key_info["conditions"]
         try:
-            hit_entry, hit_res, miss_reason = load_base_cache(
-                base_cache_root, fingerprint=fp, conditions=conds, dest_dir=base_out_dir,
-            )
+            with lock_capability_arm_dir(base_out_dir):
+                hit_entry, hit_res, miss_reason = load_base_cache(
+                    base_cache_root, fingerprint=fp, conditions=conds, dest_dir=base_out_dir,
+                )
         except OSError as exc:
             hit_entry, hit_res, miss_reason = None, None, f"cache read error: {exc}"
         if hit_entry is not None and hit_res is not None:
@@ -21507,7 +21711,21 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "conditions": conds,
                 "base_out_dir": base_out_dir,
                 "run_common": dict(run_common),
+                "run_tasks": list(run_tasks),
+                "per_task_cache_key_kwargs": per_task_cache_key_kwargs,
                 "label": label,
+                "task_resume": {
+                    "enabled": True,
+                    "arm": "base",
+                    "resume_requested": resume_flag,
+                    "resumed": False,
+                    "resumed_tasks": [],
+                    "computed_tasks": [],
+                    "invalidated_tasks": [],
+                    "per_task_base_cache_hits": [],
+                    "whole_base_cache_hit": True,
+                    "worker_invocations": 0,
+                },
                 "record": {
                     "status": "hit",
                     "reused": True,
@@ -21523,56 +21741,185 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 },
             }
 
-        print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision} (cache miss)")
-        res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+        print(f"lm-eval ({label}): tasks={run_tasks} limit={run_limit} revision={load_revision} (cache miss)")
+        res = run_lm_eval(
+            args.model,
+            base_out_dir,
+            **run_common,
+            revision=load_revision,
+            task_checkpoints=True,
+            resume=resume_flag,
+            arm="base",
+            resolved_revision=load_revision,
+            base_cache_root=base_cache_root,
+            per_task_base_cache=(len(run_tasks) > 1),
+            base_cache_key_kwargs=per_task_cache_key_kwargs,
+            precomputed_local_digest=base_local_digest,
+            task_resume_out=base_task_resume,
+        )
         return res, {
             "should_store": True,
             "was_hit": False,
+            "used_per_task_base_cache": bool(base_task_resume.get("per_task_base_cache_hits")),
             "fingerprint": fp,
             "conditions": conds,
             "base_out_dir": base_out_dir,
+            "run_common": dict(run_common),
+            "run_tasks": list(run_tasks),
+            "per_task_cache_key_kwargs": per_task_cache_key_kwargs,
+            "label": label,
             "base_results": res,
             "miss_reason": miss_reason,
+            "task_resume": base_task_resume,
             "record": None,
         }
 
-    def _verify_cached_base_against_edited(
+    def _verify_reused_pair_datasets(
         base_res: dict[str, Any],
+        edited_res: dict[str, Any],
         cache_state: dict[str, Any],
         *,
+        base_out_dir: Path,
         edited_out_dir: Path,
-        edited_res: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if not cache_state.get("was_hit"):
-            return base_res, cache_state
-        ok, why = dataset_signatures_match(
-            cache_state["base_out_dir"], base_res, edited_out_dir, edited_res,
-        )
+        edited_run_common: dict[str, Any],
+        edited_task_resume: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Verify base and edited evaluated identical datasets whenever EITHER arm reused cached or checkpointed tasks."""
+        base_tr = cache_state.get("task_resume")
+        base_resumed = bool(isinstance(base_tr, dict) and base_tr.get("resumed"))
+        edited_resumed = bool(edited_task_resume.get("resumed"))
+        base_cached = bool(cache_state.get("was_hit") or cache_state.get("used_per_task_base_cache"))
+        base_reused = base_cached or base_resumed
+        if not (base_reused or edited_resumed):
+            return base_res, edited_res, cache_state
+
+        ok, why = dataset_signatures_match(base_out_dir, base_res, edited_out_dir, edited_res)
         if ok:
-            return base_res, cache_state
-        print(
-            f"WARNING: cached base dataset does not match current edited run ({why}); "
-            "re-measuring base fresh (issue #918)",
-            file=sys.stderr,
+            return base_res, edited_res, cache_state
+
+        new_base_res = base_res
+        new_edited_res = edited_res
+        new_cache_state = dict(cache_state)
+
+        if base_reused:
+            print(
+                f"WARNING: cached/resumed base dataset does not match current edited run ({why}); "
+                "re-measuring base fresh (issues #918, #1431)",
+                file=sys.stderr,
+            )
+            base_out = Path(base_out_dir)
+            fresh_base_tr: dict[str, Any] = {}
+            with lock_capability_arm_dir(base_out):
+                if base_out.exists():
+                    shutil.rmtree(base_out, ignore_errors=True)
+                new_base_res = run_lm_eval(
+                    args.model,
+                    base_out,
+                    **cache_state["run_common"],
+                    revision=load_revision,
+                    task_checkpoints=True,
+                    resume=False,
+                    arm="base",
+                    resolved_revision=load_revision,
+                    base_cache_root=None,
+                    per_task_base_cache=False,
+                    precomputed_local_digest=_get_base_local_digest(),
+                    task_resume_out=fresh_base_tr,
+                )
+            if cache_state.get("fingerprint") is not None and cache_state.get("conditions") is not None:
+                new_cache_state = {
+                    "should_store": True,
+                    "was_hit": False,
+                    "used_per_task_base_cache": False,
+                    "invalidated_reason": why,
+                    "fingerprint": cache_state["fingerprint"],
+                    "conditions": cache_state["conditions"],
+                    "base_out_dir": base_out,
+                    "run_common": cache_state["run_common"],
+                    "run_tasks": cache_state.get("run_tasks"),
+                    "per_task_cache_key_kwargs": cache_state.get("per_task_cache_key_kwargs"),
+                    "base_results": new_base_res,
+                    "miss_reason": why,
+                    "task_resume": fresh_base_tr,
+                    "record": None,
+                }
+            else:
+                new_cache_state["task_resume"] = fresh_base_tr
+                new_cache_state["was_hit"] = False
+                new_cache_state["used_per_task_base_cache"] = False
+
+        if edited_resumed:
+            print(
+                f"WARNING: resumed edited dataset does not match base run ({why}); "
+                "re-measuring edited fresh (issue #1431)",
+                file=sys.stderr,
+            )
+            ed_out = Path(edited_out_dir)
+            fresh_edited_tr: dict[str, Any] = {}
+            with lock_capability_arm_dir(ed_out):
+                if ed_out.exists():
+                    shutil.rmtree(ed_out, ignore_errors=True)
+                new_edited_res = run_lm_eval(
+                    edited_path,
+                    ed_out,
+                    **edited_run_common,
+                    task_checkpoints=True,
+                    resume=False,
+                    arm="edited",
+                    resolved_revision=edited_resolved_revision,
+                    weights_identity=edited_weights_identity,
+                    precomputed_local_digest=_get_edited_local_digest(),
+                    task_resume_out=fresh_edited_tr,
+                )
+            edited_task_resume.clear()
+            edited_task_resume.update(fresh_edited_tr)
+
+        ok_after, why_after = dataset_signatures_match(
+            base_out_dir, new_base_res, edited_out_dir, new_edited_res,
         )
-        # Remove materialized stale cache files so old results/samples cannot linger alongside the fresh run.
-        base_out = Path(cache_state["base_out_dir"])
-        if base_out.exists():
-            shutil.rmtree(base_out, ignore_errors=True)
-        fresh_res = run_lm_eval(
-            args.model, base_out, **cache_state["run_common"], revision=load_revision,
-        )
-        return fresh_res, {
-            "should_store": True,
-            "was_hit": False,
-            "invalidated_reason": why,
-            "fingerprint": cache_state["fingerprint"],
-            "conditions": cache_state["conditions"],
-            "base_out_dir": cache_state["base_out_dir"],
-            "base_results": fresh_res,
-            "miss_reason": why,
-            "record": None,
-        }
+        if not ok_after:
+            raise RuntimeError(
+                f"dataset signatures still disagree between base and edited after fresh re-measurement "
+                f"({why_after}); refusing to pair mismatched items (issues #918, #1431)"
+            )
+        return new_base_res, new_edited_res, new_cache_state
+
+    def _store_per_task_base_caches(
+        cache_state: dict[str, Any],
+        *,
+        origin_record_id: str,
+        force_replace: bool,
+    ) -> None:
+        """Best-effort store individual verified task dirs so different task subsets can reuse them (#918, #1431)."""
+        run_tasks_list = cache_state.get("run_tasks") or []
+        key_kw = cache_state.get("per_task_cache_key_kwargs")
+        if len(run_tasks_list) <= 1 or not isinstance(key_kw, dict):
+            return
+        base_dir = Path(cache_state["base_out_dir"])
+        for t_name in run_tasks_list:
+            t_dir = base_dir / TASKS_SUBDIR / safe_task_dir_name(t_name)
+            t_norm_path = t_dir / "normalized.json"
+            if not t_norm_path.is_file():
+                continue
+            try:
+                t_norm = json.loads(t_norm_path.read_text(encoding="utf-8"))
+                if not isinstance(t_norm, dict):
+                    continue
+                t_key = build_base_cache_key(tasks=[t_name], **key_kw)
+                if not t_key.get("cacheable"):
+                    continue
+                save_base_cache(
+                    base_cache_root,
+                    fingerprint=t_key["fingerprint"],
+                    conditions=t_key["conditions"],
+                    base_dir=t_dir,
+                    base_results=t_norm,
+                    origin_record_id=origin_record_id,
+                    origin_run_dir=run_dir,
+                    force_replace=force_replace,
+                )
+            except (OSError, ValueError):
+                continue
 
     def _finalize_base_cache(cache_state: dict[str, Any], *, origin_record_id: str) -> dict[str, Any]:
         if cache_state.get("grouped"):
@@ -21615,6 +21962,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "read_as": f"measured base fresh; base cache write failed ({exc}; issue #918)",
             }
         if stored is not None:
+            _store_per_task_base_caches(
+                cache_state,
+                origin_record_id=origin_record_id,
+                force_replace=bool(inv_reason),
+            )
             status = "invalidated_recomputed" if inv_reason else "miss_stored"
             read_as = (
                 f"invalidated stale base cache ({inv_reason}), re-measured base fresh, and updated cache "
@@ -21689,18 +22041,40 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 label=base_label,
             )
             print(f"lm-eval ({edited_label}): tasks={active_tasks} limit={grp_limit}")
+            edited_task_resume: dict[str, Any] = {}
+            edited_single_common = dict(single_common, model_args=edited_model_args, model_backend=edited_model_backend)
             e_res = run_lm_eval(
                 edited_path, edited_out_dir,
-                **dict(single_common, model_args=edited_model_args, model_backend=edited_model_backend),
+                **edited_single_common,
+                task_checkpoints=True,
+                resume=resume_flag,
+                arm="edited",
+                resolved_revision=edited_resolved_revision,
+                weights_identity=edited_weights_identity,
+                precomputed_local_digest=_get_edited_local_digest(),
+                task_resume_out=edited_task_resume,
             )
-            b_res, b_cache = _verify_cached_base_against_edited(
-                b_res, b_cache, edited_out_dir=edited_out_dir, edited_res=e_res,
+            b_res, e_res, b_cache = _verify_reused_pair_datasets(
+                b_res,
+                e_res,
+                b_cache,
+                base_out_dir=base_out_dir,
+                edited_out_dir=edited_out_dir,
+                edited_run_common=edited_single_common,
+                edited_task_resume=edited_task_resume,
+            )
+            b_meta = b_cache.get("task_resume")
+            b_cache["pair_task_resume"] = _summarize_pair_task_resume(
+                [b_meta] if isinstance(b_meta, dict) and b_meta else [],
+                [edited_task_resume] if edited_task_resume else [],
             )
             return b_res, e_res, b_cache
 
         base_entries: list[tuple[str, dict[str, Any]]] = []
         edited_entries: list[tuple[str, dict[str, Any]]] = []
         group_cache_states: list[dict[str, Any]] = []
+        base_metas: list[dict[str, Any]] = []
+        edited_metas: list[dict[str, Any]] = []
         for idx, grp in enumerate(groups):
             grp_tasks = list(grp["tasks"])
             grp_limit = grp["limit"]
@@ -21715,20 +22089,44 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 label=f"{base_label}, limit={grp_limit}",
             )
             print(f"lm-eval ({edited_label}): tasks={grp_tasks} limit={grp_limit}")
+            e_task_resume: dict[str, Any] = {}
+            edited_grp_common = dict(grp_common, model_args=edited_model_args, model_backend=edited_model_backend)
             e_grp = run_lm_eval(
                 edited_path, edited_out_dir / sub_name,
-                **dict(grp_common, model_args=edited_model_args, model_backend=edited_model_backend),
+                **edited_grp_common,
+                task_checkpoints=True,
+                resume=resume_flag,
+                arm="edited",
+                resolved_revision=edited_resolved_revision,
+                weights_identity=edited_weights_identity,
+                precomputed_local_digest=_get_edited_local_digest(),
+                task_resume_out=e_task_resume,
             )
-            b_grp, b_state = _verify_cached_base_against_edited(
-                b_grp, b_state, edited_out_dir=edited_out_dir / sub_name, edited_res=e_grp,
+            b_grp, e_grp, b_state = _verify_reused_pair_datasets(
+                b_grp,
+                e_grp,
+                b_state,
+                base_out_dir=base_out_dir / sub_name,
+                edited_out_dir=edited_out_dir / sub_name,
+                edited_run_common=edited_grp_common,
+                edited_task_resume=e_task_resume,
             )
             base_entries.append((sub_name, b_grp))
             edited_entries.append((sub_name, e_grp))
             group_cache_states.append(b_state)
+            b_meta = b_state.get("task_resume")
+            if isinstance(b_meta, dict) and b_meta:
+                base_metas.append(b_meta)
+            if e_task_resume:
+                edited_metas.append(e_task_resume)
 
         merged_base = merge_grouped_lm_eval_outputs(base_out_dir, base_entries)
         merged_edited = merge_grouped_lm_eval_outputs(edited_out_dir, edited_entries)
-        return merged_base, merged_edited, {"grouped": True, "group_states": group_cache_states}
+        return merged_base, merged_edited, {
+            "grouped": True,
+            "group_states": group_cache_states,
+            "pair_task_resume": _summarize_pair_task_resume(base_metas, edited_metas),
+        }
 
     thinking_on_probe: dict[str, Any] | None = (
         dict(preloaded_meas["thinking_on"])
@@ -22059,6 +22457,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
             }
             if ll_meas is not None:
                 ll_record["measurability"] = ll_meas
+            if _should_record_task_resume(ll_cache_state.get("pair_task_resume")):
+                ll_record["task_resume"] = dict(ll_cache_state["pair_task_resume"])
             if ll_model_backend == "vllm":
                 ll_record["vllm_determinism"] = _cap_vllm_determinism(
                     ll_base_res, ll_model_args, check_tasks=ll_tasks_part,
@@ -22501,6 +22901,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 mode_rec["reasoning_effort"] = dict(effort_spec)
             if mode_profile_record is not None:
                 mode_rec["eval_profile"] = mode_profile_record
+            if _should_record_task_resume(mode_cache_state.get("pair_task_resume")):
+                mode_rec["task_resume"] = dict(mode_cache_state["pair_task_resume"])
             if mode_model_backend == "vllm":
                 mode_rec["vllm_determinism"] = _cap_vllm_determinism(
                     base_res, mode_model_args, check_tasks=gen_tasks,
@@ -22575,6 +22977,24 @@ def cmd_capability(args: argparse.Namespace) -> int:
         }
         if ll_record is not None:
             modes_payload["loglikelihood"] = ll_record
+        modes_task_resume: dict[str, Any] | None = None
+        ll_tr = ll_record.get("task_resume") if isinstance(ll_record, dict) else None
+        by_mode_tr = {
+            m_name: m_rec["task_resume"]
+            for m_name, m_rec in by_mode.items()
+            if isinstance(m_rec, dict) and isinstance(m_rec.get("task_resume"), dict)
+        }
+        if resume_flag or ll_tr is not None or by_mode_tr:
+            modes_task_resume = {
+                "resume_requested": resume_flag,
+                "resumed": bool(
+                    (isinstance(ll_tr, dict) and ll_tr.get("resumed"))
+                    or any(bool(v.get("resumed")) for v in by_mode_tr.values())
+                ),
+                **({"loglikelihood": ll_tr} if isinstance(ll_tr, dict) else {}),
+                **({"by_mode": by_mode_tr} if by_mode_tr else {}),
+            }
+            modes_payload["task_resume"] = modes_task_resume
         if on_skipped:
             modes_payload["thinking_on_skipped"] = True
             modes_payload["thinking_on_skip_reason"] = on_skip_reason
@@ -22625,6 +23045,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             **({"num_fewshot": num_fewshot} if num_fewshot is not None else {}),
             **({"thinking_on_skipped": True, "thinking_on_skip_reason": on_skip_reason} if on_skipped else {}),
             **({"thinking_on_probe": mode_thinking_on_probe} if (meas_active and mode_thinking_on_probe is not None) else {}),
+            **({"task_resume": modes_task_resume} if modes_task_resume is not None else {}),
             **loaded,
         )
         print(f"  combined gate ({', '.join(requested_thinking_modes)}): {format_capability_gate_summary(combined_gate)}")
@@ -22909,6 +23330,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 lvl_record["chat_template_kwargs"] = dict(spec.get("template_kwargs") or {})
             if eff_profile_record is not None:
                 lvl_record["eval_profile"] = eff_profile_record
+            if _should_record_task_resume(eff_cache_state.get("pair_task_resume")):
+                lvl_record["task_resume"] = dict(eff_cache_state["pair_task_resume"])
             if eff_model_backend == "vllm":
                 lvl_record["vllm_determinism"] = _cap_vllm_determinism(base_res, eff_model_args)
             manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
@@ -22961,6 +23384,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 sweep_payload["thinking_on_probe"] = thinking_on_probe
         if eval_profile_record is not None:
             sweep_payload["eval_profile"] = eval_profile_record
+        sweep_task_resume: dict[str, Any] | None = None
+        by_effort_tr = {
+            e_lvl: e_rec["task_resume"]
+            for e_lvl, e_rec in by_effort.items()
+            if isinstance(e_rec, dict) and isinstance(e_rec.get("task_resume"), dict)
+        }
+        if resume_flag or by_effort_tr:
+            sweep_task_resume = {
+                "resume_requested": resume_flag,
+                "resumed": any(bool(v.get("resumed")) for v in by_effort_tr.values()),
+                **({"by_effort": by_effort_tr} if by_effort_tr else {}),
+            }
+            sweep_payload["task_resume"] = sweep_task_resume
         if _cap_pinned_decl is not None:
             from .report import load_eval_results as _cap_load_all_evals
 
@@ -22993,6 +23429,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             **({"thinking_on_probes_by_effort": thinking_on_probes_by_effort} if thinking_on_probes_by_effort else {}),
             **({"thinking_on_probe": thinking_on_probe} if thinking_on_probe is not None else {}),
             **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+            **({"task_resume": sweep_task_resume} if sweep_task_resume is not None else {}),
             **loaded,
         )
         return 0
@@ -23302,6 +23739,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
         payload["reasoning_effort"] = dict(effort_spec)
     if eval_profile_record is not None:
         payload["eval_profile"] = eval_profile_record
+    single_task_resume = (
+        dict(base_cache_state["pair_task_resume"])
+        if _should_record_task_resume(base_cache_state.get("pair_task_resume"))
+        else None
+    )
+    if single_task_resume is not None:
+        payload["task_resume"] = single_task_resume
     cap_vllm_det = _cap_vllm_determinism(base_results, model_args) if model_backend == "vllm" else None
     if cap_vllm_det is not None:
         payload["vllm_determinism"] = cap_vllm_det
@@ -23351,6 +23795,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         cap_event_extra["eval_profile"] = eval_profile_record
     if cap_vllm_det is not None:
         cap_event_extra["vllm_determinism"] = cap_vllm_det
+    if single_task_resume is not None:
+        cap_event_extra["task_resume"] = single_task_resume
     if meas_record is not None:
         cap_event_extra["requested_tasks"] = requested_tasks
         cap_event_extra["measurability"] = meas_record
@@ -23611,6 +24057,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
             code_execution_location=getattr(args, "code_execution_location", None),
             output_subdir=out_subdir,
+            resume=bool(getattr(args, "resume", False)),
             overwrite_cited=bool(getattr(args, "overwrite_cited", False)),
             reports_dir=getattr(args, "reports_dir", "reports"),
             data_root=getattr(args, "data_root", "data"),
@@ -26603,6 +27050,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "issue #923)")
     p.add_argument("--probe-thinking", action="store_true",
                    help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
+    p.add_argument("--resume", action="store_true", default=False,
+                   help="resume an interrupted capability evaluation by reusing verified completed per-task "
+                        "checkpoints under the run's capability directory and restarting from the beginning of "
+                        "any incomplete or invalidated task (for commercial --provider runs, pass --resume from "
+                        "the start with a pinned model snapshot; issue #1431)")
     add_preregistration_args(p)
     p.set_defaults(fn=cmd_capability, config="capability")
 
@@ -26682,6 +27134,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bfcl-endpoint", default=None,
                    help="single-candidate BFCL server endpoint (refused when screening multiple candidates)")
     p.add_argument("--overwrite-cited", action="store_true")
+    p.add_argument("--resume", action="store_true", default=False,
+                   help="resume an interrupted two-stage capability screening run, reusing verified completed "
+                        "per-task checkpoints for each candidate stage (issue #1431)")
     p.add_argument("--reports-dir", default="reports")
     p.set_defaults(fn=cmd_capability_screen, config="capability-screen")
 

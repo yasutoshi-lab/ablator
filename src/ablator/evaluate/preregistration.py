@@ -463,7 +463,7 @@ def has_prior_evaluation(
     eval_dir = Path(run_dir) / "eval"
     if eval_dir.is_dir():
         for path in eval_dir.rglob("*.json"):
-            if path.name != DECLARATION_FILENAME:
+            if path.name != DECLARATION_FILENAME and not path.name.startswith("."):
                 return True
     return False
 

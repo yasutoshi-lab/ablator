@@ -79,9 +79,17 @@ def _vendor_commits() -> dict[str, str]:
     return commits
 
 
-def _split_model_args(raw: str | None) -> dict[str, str]:
+def _split_model_args(raw: str | None) -> dict[str, Any]:
     if not raw or not str(raw).strip():
         return {}
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            parsed_json = json.loads(text)
+        except ValueError:
+            parsed_json = None
+        if isinstance(parsed_json, dict):
+            return {str(k): parsed_json[k] for k in sorted(parsed_json)}
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -255,6 +263,8 @@ def build_base_cache_key(
     thinking_mode: str | None = None,
     trust_remote_code: bool = False,
     extra_args: Sequence[str] | None = None,
+    execution_mode: str | None = None,
+    precomputed_local_digest: str | None = None,
     lm_eval_version: str | None = None,
     transformers_version: str | None = None,
     torch_version: str | None = None,
@@ -284,6 +294,28 @@ def build_base_cache_key(
             "reason": "no tasks specified",
         }
 
+    # Refuse shared base caching for custom local YAML/directory tasks or `--include_path` runs because
+    # base cache keys do not fingerprint arbitrary external task YAML/Python definitions (issue #1431).
+    for raw_tok in (extra_args or ()):
+        tok_s = str(raw_tok)
+        if tok_s == "--include_path" or tok_s.startswith("--include_path="):
+            return {
+                "cacheable": False,
+                "fingerprint": None,
+                "conditions": None,
+                "reason": "--include_path custom task definitions are excluded from shared base cache",
+            }
+    for raw_task in tasks:
+        t_str = str(raw_task)
+        t_path = Path(t_str)
+        if t_str.endswith((".yaml", ".yml")) or (os.sep in t_str) or t_path.is_file() or t_path.is_dir():
+            return {
+                "cacheable": False,
+                "fingerprint": None,
+                "conditions": None,
+                "reason": f"custom local task definition {t_str!r} is excluded from shared base cache",
+            }
+
     # Resolve model identity: local directory content digest OR pinned 40-char Hub commit SHA.
     model_path = Path(str(model))
     is_local = model_path.is_dir() or resolved_revision == "local"
@@ -298,7 +330,12 @@ def build_base_cache_key(
                 "conditions": None,
                 "reason": f"local base model directory {model!r} does not exist",
             }
-        local_digest = _local_model_content_digest(model_path)
+        local_digest = (
+            precomputed_local_digest
+            if isinstance(precomputed_local_digest, str)
+            and (_SHA256_RE.fullmatch(precomputed_local_digest.removeprefix("sha256:")))
+            else _local_model_content_digest(model_path)
+        )
         if local_digest is None:
             return {
                 "cacheable": False,
@@ -412,6 +449,7 @@ def build_base_cache_key(
         ),
         **({"thinking_mode": str(thinking_mode)} if thinking_mode is not None else {}),
         **({"trust_remote_code": True} if trust_remote_code else {}),
+        **({"execution_mode": str(execution_mode)} if execution_mode is not None else {}),
         "backend": eff_backend,
         "dtype": dtype,
         "device_mode": _normalize_device_mode(device, eff_backend),
@@ -667,7 +705,22 @@ def save_base_cache(
             dst_file = _safe_relpath(stage_base, rel)
             assert dst_file is not None
             dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dst_file)
+            if rel == "normalized.json":
+                # Strip run-local resume history before publishing into the shared cache (issue #1431).
+                try:
+                    norm_obj = json.loads(src_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    norm_obj = None
+                if isinstance(norm_obj, dict) and "task_resume" in norm_obj:
+                    sanitized = {k: v for k, v in norm_obj.items() if k != "task_resume"}
+                    dst_file.write_text(
+                        json.dumps(sanitized, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                else:
+                    shutil.copy2(src_file, dst_file)
+            else:
+                shutil.copy2(src_file, dst_file)
             sha, size = _file_sha256_and_size(dst_file)
             file_manifest[rel] = {"sha256": sha, "size": size}
 

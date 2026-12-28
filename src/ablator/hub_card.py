@@ -2473,11 +2473,20 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
     # record is rewritten to points at the file the scores were read from (PR #556 review round 29).
     referenced = set()
     for side in ("base", "edited"):
-        named = (read_json(eval_dir / "capability" / side / "normalized.json") or {}).get("results_file")
+        top_norm = eval_dir / "capability" / side / "normalized.json"
+        if top_norm.is_file():
+            referenced.add(top_norm.resolve())
+        named = (read_json(top_norm) or {}).get("results_file")
         if isinstance(named, str) and named:
             referenced.add((eval_dir / "capability" / side / named).resolve())
     for path in sorted(eval_dir.rglob("*.json")):
+        if path.name.startswith("."):
+            continue
         parts = path.relative_to(eval_dir).parts
+        if parts[0] == "capability" and "tasks" in parts:
+            # Per-task resume checkpoints live under tasks/ at any capability stage/mode depth;
+            # merged results & normalized.json sit directly in each arm directory (issue #1431).
+            continue
         if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):
             rel = f"capability/{parts[1]}/{path.name}"
         else:
