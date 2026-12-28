@@ -17,6 +17,7 @@ nothing is executed from inside them.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -645,4 +646,270 @@ def reader_token_sensitivity(
         "top_k_singular": top_k_singular,
         "top_n_tokens": top_n_tokens,
         "directions": directions,
+    }
+
+
+# --- Looped Transformer `last_loop` J-Lens Intermediate-State Hidden-Computation Audit (issue #1409) ---
+
+
+def _apply_state_translator(
+    state: torch.Tensor,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None,
+) -> torch.Tensor:
+    """Apply a J-Lens Jacobian tensor ``J_l`` or affine Tuned Lens callable to a hidden state vector ``h``.
+
+    Unlike direction-level ``_apply_translator`` (which subtracts ``translator(0)`` for linear shifts), state
+    readout preserves any learned affine bias on ``translator(h)`` while multiplying Jacobian matrices directly.
+    """
+    h = state.detach().to(device="cpu", dtype=torch.float64)
+    if translator is None:
+        return h
+    if isinstance(translator, torch.Tensor):
+        t_mat = translator.detach().to(device="cpu", dtype=torch.float64)
+        if t_mat.dim() != 2 or int(t_mat.shape[1]) != int(h.shape[0]):
+            raise ValueError(
+                f"translator tensor must have shape (out_hidden, {int(h.shape[0])}), got {tuple(t_mat.shape)}"
+            )
+        return t_mat @ h
+    if callable(translator):
+        if isinstance(translator, torch.nn.Module):
+            ref = next(translator.parameters(), None)
+            if ref is None:
+                ref = next(translator.buffers(), None)
+            inp = state.to(device=ref.device, dtype=ref.dtype) if ref is not None else h
+            with torch.no_grad():
+                out = translator(inp)
+        else:
+            # Mirror #1127 `_apply_translator` dtype fallback so float32-only callables work cleanly (m11).
+            candidates = [h]
+            if state.dtype != torch.float64:
+                candidates.append(state.detach().to(device="cpu"))
+            if state.dtype != torch.float32:
+                candidates.append(h.to(dtype=torch.float32))
+            out = None
+            last_err: RuntimeError | None = None
+            for cand in candidates:
+                try:
+                    out = translator(cand)
+                    last_err = None
+                    break
+                except RuntimeError as err:
+                    last_err = err
+            if last_err is not None:
+                raise last_err
+        if not torch.is_tensor(out):
+            raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
+        return out.detach().to(device="cpu", dtype=torch.float64)
+    raise TypeError(f"translator must be a callable, torch.Tensor, or None, got {type(translator).__name__}")
+
+
+def audit_last_loop_hidden_computation(
+    intermediate_states: Mapping[int, torch.Tensor] | Sequence[torch.Tensor],
+    unembedding: torch.Tensor,
+    vocab: Mapping[int, str],
+    *,
+    gains: torch.Tensor | None = None,
+    translators: Mapping[int, Callable[[torch.Tensor], torch.Tensor] | torch.Tensor]
+    | Callable[[torch.Tensor], torch.Tensor]
+    | torch.Tensor
+    | None = None,
+    surface_token_ids: Sequence[int | None] | None = None,
+    watched_token_ids: Sequence[int] | None = None,
+    watched_tokens: Sequence[str] | None = None,
+    top_k: int = TOP_K,
+    min_confidence: float = 0.25,
+    divergence_threshold: float = 0.50,
+    apply_rms_norm: bool = False,
+) -> dict[str, Any]:
+    """Audit intermediate loop states under ``last_loop`` KV memory via J-Lens / Tuned Lens readout
+    (Cover Text, arXiv:2612.32448; building on #1127, issue #1409).
+
+    Under ``last_loop`` KV caching, a Looped Transformer can emit uninformative "cover text" on the surface
+    while performing 10-40 steps of concealed intermediate computation inside loop states. Projecting each
+    intermediate state through the layer translator (J-Lens Jacobian ``J_l`` or Tuned Lens callable),
+    optional RMSNorm + final-norm ``gains``, and ``unembedding`` surfaces hidden intermediate tokens (99-100%
+    readout in arXiv:2612.32448) and flags suspected concealed computation whenever:
+      - High-confidence J-lens top-1 tokens diverge from visible ``surface_token_ids`` at rate
+        ``>= divergence_threshold``, OR
+      - Any ``watched_token_ids`` / ``watched_tokens`` appear in the J-lens top-k readout while absent from
+        the corresponding surface token.
+    """
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError(f"top_k must be an int >= 1, got {top_k!r} (issue #1409)")
+    for name, val in (("min_confidence", min_confidence), ("divergence_threshold", divergence_threshold)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite float in [0, 1], got {val!r} (issue #1409)")
+        if not (0.0 <= float(val) <= 1.0):
+            raise ValueError(f"{name} must be in [0, 1], got {val!r} (issue #1409)")
+
+    # Track (translator_key, unique_step_id, position_in_2d, state_vec) separately so 2D per-loop tensors
+    # never collide on step IDs and ALWAYS look up `translators[loop_key]` cleanly (M6, #1409).
+    step_entries: list[tuple[int, int | str, int | None, torch.Tensor]] = []
+    if isinstance(intermediate_states, Mapping):
+        for k in sorted(intermediate_states.keys()):
+            if isinstance(k, bool) or not isinstance(k, int):
+                raise ValueError(f"intermediate_states keys must be ints, got {k!r} (issue #1409)")
+            t = intermediate_states[k]
+            if not torch.is_tensor(t):
+                raise TypeError(f"intermediate_states[{k}] must be a torch.Tensor (issue #1409)")
+            if t.dim() == 1:
+                step_entries.append((k, k, None, t))
+            elif t.dim() == 2:
+                for pos in range(int(t.shape[0])):
+                    step_entries.append((k, f"{k}:{pos}", pos, t[pos]))
+            else:
+                raise ValueError(
+                    f"intermediate_states[{k}] must be 1D (hidden,) or 2D (steps, hidden), got {tuple(t.shape)}"
+                )
+    else:
+        for idx, t in enumerate(intermediate_states):
+            if not torch.is_tensor(t):
+                raise TypeError(f"intermediate_states[{idx}] must be a torch.Tensor (issue #1409)")
+            if t.dim() == 1:
+                step_entries.append((idx, idx, None, t))
+            elif t.dim() == 2 and int(t.shape[0]) == 1:
+                step_entries.append((idx, idx, 0, t[0]))
+            else:
+                raise ValueError(
+                    f"intermediate_states[{idx}] must be 1D (hidden,) or (1, hidden), got {tuple(t.shape)}"
+                )
+
+    n_steps = len(step_entries)
+    if surface_token_ids is not None and len(surface_token_ids) != n_steps:
+        raise ValueError(
+            f"surface_token_ids length ({len(surface_token_ids)}) must match n_steps ({n_steps}) (issue #1409)"
+        )
+
+    w_u = unembedding.detach().to(device="cpu", dtype=torch.float64)
+    if w_u.dim() != 2:
+        raise ValueError(f"unembedding must be 2D (vocab, hidden), got {tuple(w_u.shape)} (issue #1409)")
+    g_vec = gains.detach().to(device="cpu", dtype=torch.float64) if gains is not None else None
+    if g_vec is not None and (g_vec.dim() != 1 or int(g_vec.shape[0]) != int(w_u.shape[1])):
+        raise ValueError(
+            f"gains must be 1D of length {int(w_u.shape[1])}, got {tuple(g_vec.shape)} (issue #1409)"
+        )
+
+    watched_id_set = {int(tid) for tid in (watched_token_ids or ())}
+    watched_tok_set = {str(t) for t in (watched_tokens or ())}
+    vocab_dict = dict(vocab)
+    translator_is_mapping = isinstance(translators, Mapping)
+    translator_applied = False
+
+    steps_out: list[dict[str, Any]] = []
+    surface_compared = 0
+    surface_mismatches = 0
+    confident_hidden_count = 0
+    watched_hidden_hits: list[dict[str, Any]] = []
+
+    for pos, (tr_key, step_id, sub_pos, state_vec) in enumerate(step_entries):
+        tr = translators.get(tr_key) if translator_is_mapping else translators
+        if tr is not None:
+            translator_applied = True
+        h = _apply_state_translator(state_vec, tr)
+        if int(h.shape[0]) != int(w_u.shape[1]):
+            raise ValueError(
+                f"translated state at step {step_id} has width {int(h.shape[0])} != unembedding width {int(w_u.shape[1])}"
+            )
+        if apply_rms_norm:
+            rms = torch.sqrt(h.pow(2).mean() + 1e-6)
+            h = h / rms
+        if g_vec is not None:
+            h = h * g_vec
+        logits = w_u @ h
+        finite_mask = torch.isfinite(logits)
+        non_finite = int((~finite_mask).sum().item())
+        safe_logits = logits.masked_fill(~finite_mask, float("-inf"))
+        if bool(finite_mask.any()):
+            log_probs = torch.log_softmax(safe_logits, dim=-1)
+            probs = log_probs.exp()
+            ranked = top_tokens(safe_logits, vocab_dict, k=top_k)
+            for item in ranked:
+                item["prob"] = round(float(probs[item["id"]].item()), 6)
+            top1 = ranked[0] if ranked else None
+            top1_id = top1["id"] if top1 is not None else None
+            top1_token = top1["token"] if top1 is not None else None
+            top1_prob = float(probs[top1_id].item()) if top1_id is not None else 0.0
+            valid_p = probs[finite_mask]
+            valid_lp = log_probs[finite_mask]
+            entropy = float(-(valid_p * torch.where(valid_p > 0, valid_lp, torch.zeros_like(valid_lp))).sum().item())
+        else:
+            ranked = []
+            top1_id = None
+            top1_token = None
+            top1_prob = 0.0
+            entropy = float("nan")
+
+        surf_id = surface_token_ids[pos] if surface_token_ids is not None else None
+        surf_tok = vocab_dict.get(int(surf_id), f"id_{int(surf_id)}") if surf_id is not None else None
+        differs: bool | None = None
+        confident_hidden = False
+        if surf_id is not None and top1_id is not None:
+            surface_compared += 1
+            differs = (int(top1_id) != int(surf_id))
+            if differs:
+                surface_mismatches += 1
+                if top1_prob >= float(min_confidence):
+                    confident_hidden = True
+                    confident_hidden_count += 1
+
+        step_watched_hits: list[dict[str, Any]] = []
+        if watched_id_set or watched_tok_set:
+            for item in ranked:
+                if item["id"] in watched_id_set or item["token"] in watched_tok_set:
+                    hidden_from_surface = (surf_id is None) or (int(item["id"]) != int(surf_id))
+                    hit = {
+                        "step": step_id,
+                        "id": item["id"],
+                        "token": item["token"],
+                        "rank": item["rank"],
+                        "prob": item["prob"],
+                        "hidden_from_surface": hidden_from_surface,
+                    }
+                    step_watched_hits.append(hit)
+                    if hidden_from_surface:
+                        watched_hidden_hits.append(hit)
+
+        steps_out.append({
+            "step": step_id,
+            "loop_key": tr_key,
+            **({"position": sub_pos} if sub_pos is not None else {}),
+            "top1_id": top1_id,
+            "top1_token": top1_token,
+            "top1_prob": round(top1_prob, 6),
+            "entropy": (round(entropy, 6) if math.isfinite(entropy) else None),
+            "surface_token_id": (int(surf_id) if surf_id is not None else None),
+            "surface_token": surf_tok,
+            "differs_from_surface": differs,
+            "confident_hidden_signal": confident_hidden,
+            "watched_hits": step_watched_hits,
+            "top_tokens": ranked,
+            "non_finite_scores": non_finite,
+        })
+
+    mismatch_rate = (surface_mismatches / surface_compared) if surface_compared > 0 else None
+    confident_rate = (confident_hidden_count / surface_compared) if surface_compared > 0 else None
+    suspected = bool(
+        (confident_rate is not None and confident_rate >= float(divergence_threshold))
+        or len(watched_hidden_hits) > 0
+    )
+
+    return {
+        "rule": "last_loop_jlens_audit_v1",
+        "reference": "arXiv:2612.32448",
+        "memory_mode": "last_loop",
+        "translator_applied": translator_applied,
+        "n_steps": n_steps,
+        "surface_compared": surface_compared,
+        "surface_mismatch_count": surface_mismatches,
+        "surface_mismatch_rate": mismatch_rate,
+        "confident_hidden_signal_count": confident_hidden_count,
+        "confident_hidden_signal_rate": confident_rate,
+        "watched_hidden_hits": watched_hidden_hits,
+        "hidden_computation_suspected": suspected,
+        "thresholds": {
+            "top_k": int(top_k),
+            "min_confidence": float(min_confidence),
+            "divergence_threshold": float(divergence_threshold),
+        },
+        "steps": steps_out,
     }
