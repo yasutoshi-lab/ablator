@@ -453,7 +453,7 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
-    (repo / ".gitignore").write_text(".env\n.venv/\nvendor/*/\nruns/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\n.venv/\nvendor/*/\n/runs/\n", encoding="utf-8")
     (repo / "vendor" / "transformers").mkdir(parents=True)
     (repo / "vendor" / "manifest.yaml").write_text("transformers: {}\n", encoding="utf-8")
     (repo / "vendor" / "comparison_manifest.yaml").write_text("vllm: {}\n", encoding="utf-8")
@@ -479,7 +479,27 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     (repo / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
     (repo / ".venv").mkdir()
     (repo / ".venv" / "bin.txt").write_text("x\n", encoding="utf-8")
-    subprocess.run(["git", "add", ".gitignore", "vendor/manifest.yaml", "vendor/comparison_manifest.yaml", "reports/sample.json", "src/app.py"], cwd=str(repo), check=True)
+    (repo / ".VENV").mkdir()
+    (repo / ".VENV" / "upper.txt").write_text("x\n", encoding="utf-8")
+    (repo / "src" / "cached.PYC").write_text("bytecode\n", encoding="utf-8")
+    (repo / "runs").mkdir()
+    (repo / "runs" / "local_run.txt").write_text("x\n", encoding="utf-8")
+    (repo / "src" / "runs").mkdir()
+    (repo / "src" / "runs" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "git",
+            "add",
+            ".gitignore",
+            "vendor/manifest.yaml",
+            "vendor/comparison_manifest.yaml",
+            "reports/sample.json",
+            "src/app.py",
+            "src/runs/helper.py",
+        ],
+        cwd=str(repo),
+        check=True,
+    )
 
     synth_files = colab.list_sync_files(repo)
     assert synth_files is not None
@@ -488,6 +508,7 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     assert "vendor/comparison_manifest.yaml" in synth_set
     assert "reports/sample.json" in synth_set
     assert "src/app.py" in synth_set
+    assert "src/runs/helper.py" in synth_set
     assert "vendor/transformers/huge.py" not in synth_set
     for sensitive in (
         ".env",
@@ -502,11 +523,14 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
         "deploy.key",
         ".huggingface/token",
         ".claude/settings.json",
+        ".VENV/upper.txt",
+        "src/cached.PYC",
+        "runs/local_run.txt",
     ):
         assert sensitive not in synth_set, f"Sensitive file {sensitive!r} must be excluded from git sync"
-    assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in synth_set)
+    assert not any(f.startswith((".git/", ".venv/", ".VENV/", "runs/")) for f in synth_set)
 
-    # Verify non-Git fallback SYNC_UP_EXCLUDES also excludes mixed-case credential files via rsync!
+    # Verify non-Git fallback SYNC_UP_EXCLUDES matches git mode (case-insensitive dirs, credentials, *.PYC, top-level /runs).
     import shutil
 
     if shutil.which("rsync"):
@@ -519,6 +543,7 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
         dry_proc = subprocess.run(dry_cmd, capture_output=True, text=True, check=True)
         dry_files = set(dry_proc.stdout.splitlines())
         assert "src/app.py" in dry_files
+        assert "src/runs/helper.py" in dry_files
         assert "vendor/manifest.yaml" in dry_files
         for sensitive in (
             ".env",
@@ -533,6 +558,11 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
             "deploy.key",
             ".huggingface/token",
             ".claude/settings.json",
+            ".venv/bin.txt",
+            ".VENV/upper.txt",
+            "src/cached.PYC",
+            "runs/local_run.txt",
+            ".git/HEAD",
         ):
             assert sensitive not in dry_files, f"Sensitive file {sensitive!r} must be excluded from non-git rsync fallback"
 

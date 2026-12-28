@@ -128,13 +128,9 @@ def _ci_rsync_pattern(pattern: str) -> str:
 # files like ``vendor/manifest.yaml`` and ``reports/*.json`` are always preserved while gitignored checkouts,
 # ``.git/``, credential files (case-insensitively), and local tool state are excluded in both modes.
 SYNC_UP_EXCLUDES: tuple[str, ...] = (
-    ".git/",
-    ".venv/",
-    "runs/",
+    *(f"/{d}" for d in sorted(_SYNC_EXCLUDED_TOP_DIRS)),
     "/vendor/*/",
-    "ablation-research/",
     ".env",
-    ".env.*",
     *(
         _ci_rsync_pattern(name)
         for name in sorted(_SYNC_EXCLUDED_SENSITIVE_NAMES)
@@ -142,17 +138,12 @@ SYNC_UP_EXCLUDES: tuple[str, ...] = (
     _ci_rsync_pattern(".env.*"),
     *(
         _ci_rsync_pattern(f"*{suffix}")
-        for suffix in _SYNC_EXCLUDED_SENSITIVE_SUFFIXES
+        for suffix in (*_SYNC_EXCLUDED_SENSITIVE_SUFFIXES, ".pyc")
     ),
     *(
-        f"{_ci_rsync_pattern(d)}/"
-        for d in sorted(_SYNC_EXCLUDED_DIR_NAMES - {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+        _ci_rsync_pattern(d)
+        for d in sorted(_SYNC_EXCLUDED_DIR_NAMES)
     ),
-    "__pycache__/",
-    "*.pyc",
-    ".pytest_cache/",
-    ".ruff_cache/",
-    ".mypy_cache/",
 )
 
 _SYNC_EXCLUDED_DIR_NAMES_LOWER: frozenset[str] = frozenset(d.lower() for d in _SYNC_EXCLUDED_DIR_NAMES)
