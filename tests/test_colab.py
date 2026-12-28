@@ -1332,6 +1332,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
             time.sleep(0.05)
 
     pid_f = tmp_path / "reap.pid"
+    pid_meta_f = tmp_path / "reap_meta.json"
     base_f = tmp_path / "reap_base.json"
     fake_proc = tmp_path / "proc_view"
     fake_proc.mkdir()
@@ -1339,6 +1340,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     reap_script = colab._build_remote_phase_a_reap_script(
         driver_nonce=test_nonce,
         pid_file=str(pid_f),
+        pid_meta_file=str(pid_meta_f),
         baseline_file=str(base_f),
         term_wait_seconds=0.6,
         kill_wait_seconds=1.0,
@@ -1348,6 +1350,12 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     p_miss = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
     assert p_miss.returncode == 1
     assert "__ABLATOR_REAP_MISSING_PID__" in p_miss.stderr
+
+    # Missing PID identity metadata file -> fails closed (exit 1).
+    pid_f.write_text("999999\n", encoding="utf-8")
+    p_miss_meta = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
+    assert p_miss_meta.returncode == 1
+    assert "__ABLATOR_REAP_MISSING_PID_META__" in p_miss_meta.stderr
 
     # Spawn a Phase-A-like child WITH ABLATOR_DRIVER_NONCE that creates a setsid()-escaped grandchild
     # ignoring SIGTERM (proving SIGTERM -> SIGKILL escalation too!), AND an unrelated process WITHOUT the nonce.
@@ -1370,6 +1378,10 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         start_new_session=True,
     )
     pid_f.write_text(f"{launcher.pid}\n", encoding="utf-8")
+    pid_meta_f.write_text(
+        json.dumps({"pid": launcher.pid, "starttime": 12345, "driver_nonce": test_nonce}),
+        encoding="utf-8",
+    )
     launcher.wait(timeout=5)
     escaped_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
 
@@ -1400,6 +1412,21 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
         # Unrelated process WITHOUT nonce MUST STILL BE ALIVE!
         assert unrelated_proc.poll() is None
         os.kill(unrelated_proc.pid, 0)
+
+        # 7b. PID reuse safety: even if PID_FILE points directly at unrelated_proc.pid, a mismatched starttime
+        #     in PID_META_FILE disables tree matching so unrelated_proc is NOT killed!
+        pid_f.write_text(f"{unrelated_proc.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": unrelated_proc.pid, "starttime": 1, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        p_reuse = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_reuse.returncode == 0, p_reuse.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_reuse.stdout
+        reuse_payload = json.loads(p_reuse.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert reuse_payload["reaped"] == []
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
     finally:
         for proc_pid in (escaped_pid, unrelated_proc.pid):
             try:
@@ -1412,11 +1439,12 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
             unrelated_proc.kill()
 
     # 8. monitor_remote_job preserves real exit code (0, True) when draining a large (>256 KiB) completed log
-    # even if CU budget is exceeded mid-drain!
+    # even if CU budget is exceeded mid-drain OR if a subsequent drain poll fails with SSH rc=255!
     class _LargeLogCompletedOverBudgetRunner:
-        def __init__(self):
+        def __init__(self, *, fail_second_poll: bool = False):
             self.chunk_calls = 0
             self.term_sent = False
+            self.fail_second_poll = fail_second_poll
 
         def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
             self.chunk_calls += 1
@@ -1425,6 +1453,8 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
                 return subprocess.CompletedProcess(
                     args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"A" * 300), stderr=b""
                 )
+            if self.fail_second_poll:
+                return subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"ssh connection reset")
             return subprocess.CompletedProcess(
                 args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"B" * 300), stderr=b""
             )
@@ -1454,7 +1484,24 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert large_log_runner.term_sent is False
     assert large_log_path.read_bytes() == (b"A" * 300) + (b"B" * 300)
 
-    # 9. Phase B monitoring error verifies stop via the TERM->KILL reap script and records warning if unverified.
+    # 8b. SSH failure during post-rc trailing drain MUST STILL preserve observed rc=0 without sending SIGTERM!
+    large_log_ssh_fail = _LargeLogCompletedOverBudgetRunner(fail_second_poll=True)
+    rc_lg_f, exc_lg_f = colab.monitor_remote_job(
+        large_log_ssh_fail,
+        "sess-lg-f",
+        local_log_path=tmp_path / "large_fail.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg_f, exc_lg_f) == (0, True)
+    assert large_log_ssh_fail.term_sent is False
+
+    # 9a. Phase B monitoring error where stop verification FAILS must NOT pull concurrently and MUST preserve
+    #     the session for manual intervention!
     class _PhaseBMonitorFailStopUnverifiedRunner(_FakeRunner):
         def __init__(self, **kw):
             super().__init__(**kw)
@@ -1488,8 +1535,56 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     )
     assert rc_pb_stop == 1
     assert r_pb_stop.reap_calls == 2
-    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb_stop.calls)
+    assert not any(c[0] == "pull_run_dir" for c in r_pb_stop.calls), "Must not pull concurrently when Phase B stop is unverified"
+    assert ("stop_session", "sess-r4") not in r_pb_stop.calls, "Session must be preserved for manual intervention"
     rec_pb_stop = json.loads((tmp_path / "runs/test/pb-stop-unverified/colab_session.json").read_text(encoding="utf-8"))
     assert rec_pb_stop["phase_b_stop_verified"] is False
+    assert rec_pb_stop["recovery_skipped_unverified_phase_b_stop"] is True
+    assert rec_pb_stop["session_preserved_for_pull_recovery"] is True
     assert "__ABLATOR_REAP_SURVIVORS__" in rec_pb_stop["phase_b_stop_error"]
-    assert "failed to verify that Phase B publish driver stopped" in capsys.readouterr().err
+    assert "skipping concurrent artifact pull" in capsys.readouterr().err
+
+    # 9b. Phase B budget cutoff (monitor returns (124, True) without raising) MUST also run the verified
+    #     TERM->KILL stop reaper BEFORE recovery pull!
+    class _PhaseBBudgetCutoffRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            # 1=pre-run(1000), 2=post-alloc(999), 3=Phase A completion(990), 4=pre-Phase-B(990), 5=Phase B in-flight(930 >= 50)
+            bal = 930.0 if self.u_calls >= 5 else (1000.0 if self.u_calls == 1 else 990.0)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_calls += 1
+            self.calls.append(("ssh_run_bytes", session_name))
+            if self.poll_calls == 1:
+                # Phase A completes cleanly.
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:0:0\ndone\n", stderr=b"")
+            # Phase B is still running when budget check triggers (124, True).
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:1:\nwork\n", stderr=b"")
+
+    r_pb_bud = _PhaseBBudgetCutoffRunner(session_info=good_sess, hw=good_hw)
+    rc_pb_cut = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-budget-cutoff",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb_bud,
+    )
+    assert rc_pb_cut == 124
+    assert r_pb_bud.reap_calls == 2, "Phase B budget cutoff MUST run verified TERM->KILL stop reaper"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb_bud.calls)
+    assert ("stop_session", "sess-r4") in r_pb_bud.calls
+    rec_pb_cut = json.loads((tmp_path / "runs/test/pb-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_cut["phase_b_stop_verified"] is True
