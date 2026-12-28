@@ -2243,3 +2243,157 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
         runner=r_spf,
     ) == 2
     assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_spf.calls)
+
+    # 8. Real bash execution of _probe_remote_exported_artifacts: unreadable dir (`ls -A` failure) returns None
+    #    (NOT False!), empty dir returns False, non-empty dir returns True, missing-marker stdout returns None!
+    class _LocalBashProbeRunner:
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.run(["bash", "-c", remote_cmd], capture_output=True, text=True, check=False)
+
+    bash_probe = _LocalBashProbeRunner()
+    empty_run = tmp_path / "probe_empty"
+    (empty_run / "artifacts").mkdir(parents=True)
+    assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(empty_run)) is False
+
+    nonempty_run = tmp_path / "probe_nonempty"
+    (nonempty_run / "artifacts").mkdir(parents=True)
+    (nonempty_run / "artifacts" / "weights.safetensors").write_text("w", encoding="utf-8")
+    assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(nonempty_run)) is True
+
+    import os
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_run = tmp_path / "probe_unreadable"
+        art_dir = unreadable_run / "artifacts"
+        art_dir.mkdir(parents=True)
+        art_dir.chmod(0o000)
+        try:
+            assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(unreadable_run)) is None
+        finally:
+            art_dir.chmod(0o755)
+
+    class _NoMarkerProbeRunner:
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    assert colab._probe_remote_exported_artifacts(_NoMarkerProbeRunner(), "s", "/x") is None
+
+    # 9. Explicit --session with failed post-timeout sessions() lookup OR empty inflight sessions() MUST NOT call stop_session!
+    for tag, fail_after in (("explicit-lookup-err", True), ("explicit-inflight-empty", False)):
+        class _ExplicitTimeoutRunner(_FakeRunner):
+            def __init__(self, *, _fail_after: bool = fail_after):
+                super().__init__()
+                self._started = False
+                self._fail_after = _fail_after
+
+            def new_session(self, profile, session_name):
+                self._started = True
+                raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+            def sessions(self):
+                if self._started and self._fail_after:
+                    raise RuntimeError("sessions transient failure")
+                return []
+
+        r_exp = _ExplicitTimeoutRunner()
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_exp,
+        ) == 1
+        assert not any(c[0] == "stop_session" for c in r_exp.calls)
+        rec_exp = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_exp["ambiguous_orphan_manual_stop_required"] is True
+
+    # 10. Single-phase token-bearing driver with unverified stop AND Ctrl-C interruption with --keep-session
+    #     both verify driver stop and record token_possibly_resident + CRITICAL SECURITY WARNING when stop fails!
+    class _SinglePhaseUnverifiedStopRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="survivor")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_sp_unv = _SinglePhaseUnverifiedStopRunner(session_info=good_sess, hw=good_hw, remote_rc=2)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-tok-unv",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_unv,
+    ) == 2
+    rec_sp_u = json.loads((tmp_path / "runs/test/sp-tok-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_u["session_preserved_for_pull_recovery"] is True
+    assert rec_sp_u["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    class _InterruptDuringPublishRunner(_FakeRunner):
+        def __init__(self, *, reap_fail: bool = True, **kw):
+            super().__init__(**kw)
+            self.reap_fail = reap_fail
+            self.poll_n = 0
+            self.reap_attempts = 0
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_n += 1
+            if self.poll_n == 2:
+                raise KeyboardInterrupt("user Ctrl-C during Phase B publish")
+            return super().ssh_run_bytes(session_name, remote_cmd, force=force, timeout=timeout)
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text and self.poll_n >= 2:
+                self.reap_attempts += 1
+                if self.reap_fail:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="still alive")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_int_pb = _InterruptDuringPublishRunner(reap_fail=True, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/int-pb-keep",
+        session_name="sess-r12",
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_int_pb,
+    ) == 130
+    assert r_int_pb.reap_attempts == 1
+    rec_ipb = json.loads((tmp_path / "runs/test/int-pb-keep/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ipb["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # 11. stop_session() raising OSError MUST NOT abort teardown: still scrubs credentials, warns, and writes record!
+    class _StopRaisesOSErrorRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.scrub_called = False
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            raise OSError("colab binary disappeared")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_called = True
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_os = _StopRaisesOSErrorRunner(session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-oserror",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_os,
+    ) == 0
+    assert r_os.scrub_called is True
+    rec_os = json.loads((tmp_path / "runs/test/stop-oserror/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_os["session_stopped"] is False
+    assert "colab binary disappeared" in rec_os["session_stop_error"]
+    assert rec_os["env_scrub_verified"] is True

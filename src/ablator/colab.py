@@ -1803,12 +1803,17 @@ def _probe_remote_exported_artifacts(
     """
     q_run = shlex.quote(remote_run_dir.rstrip("/"))
     cmd = (
-        f"found=0; for d in {q_run}/artifacts {q_run}/artifacts-gguf; do "
-        f"  if [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>/dev/null)\" ]; then "
-        f"    found=1; break; "
+        f"if [ -e {q_run} ] && [ ! -x {q_run} ]; then echo __ABLATOR_PROBE_ERROR__ >&2; exit 1; fi; "
+        f"found=0; err=0; for d in {q_run}/artifacts {q_run}/artifacts-gguf; do "
+        f"  if [ -d \"$d\" ]; then "
+        f"    out=$(ls -A \"$d\" 2>/dev/null) || {{ err=1; continue; }}; "
+        f"    if [ -n \"$out\" ]; then found=1; break; fi; "
+        f"  elif [ -e \"$d\" ]; then err=1; "
         f"  fi; "
         f"done; "
-        f"if [ \"$found\" -eq 1 ]; then echo __ABLATOR_HAS_ARTIFACTS__; else echo __ABLATOR_NO_ARTIFACTS__; fi"
+        f"if [ \"$found\" -eq 1 ]; then echo __ABLATOR_HAS_ARTIFACTS__; "
+        f"elif [ \"$err\" -ne 0 ]; then echo __ABLATOR_PROBE_ERROR__ >&2; exit 1; "
+        f"else echo __ABLATOR_NO_ARTIFACTS__; fi"
     )
     try:
         proc = runner.ssh_run(session_name, cmd, timeout=20)
@@ -2392,12 +2397,65 @@ def run_colab_pipeline(
     session_lost_on_server = False
     driver_stop_unverified = False
     phase_b_stop_unverified = False
+    unverified_stop_label = "remote driver"
+    token_driver_launched = False
+    token_driver_stop_verified = False
+    active_token_driver_nonce: str | None = None
+    active_token_driver_label = "remote driver"
+    active_token_driver_prefix = "driver"
     env_scrub_verified: bool | None = None
     usage_during: ColabUsage | None = None
     job_rc = 1
     budget_exceeded = False
     received_signal: int | None = None
     in_teardown = False
+
+    def _stop_driver_verified(
+        driver_nonce: str,
+        *,
+        phase_label: str = "remote driver",
+        record_prefix: str = "driver",
+    ) -> bool:
+        nonlocal session_lost_on_server, driver_stop_unverified, phase_b_stop_unverified
+        nonlocal unverified_stop_label, token_driver_stop_verified
+        if session_lost_on_server:
+            if driver_nonce == active_token_driver_nonce:
+                token_driver_stop_verified = True
+            return True
+        stop_py = _build_remote_phase_a_reap_script(
+            driver_nonce=driver_nonce,
+            baseline_file=None,
+            allow_missing_pid=True,
+        )
+        try:
+            stop_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_py, timeout=35)
+            stop_out = stop_proc.stdout or ""
+            if stop_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_out:
+                record[f"{record_prefix}_stop_verified"] = True
+                if driver_nonce == active_token_driver_nonce:
+                    token_driver_stop_verified = True
+                return True
+            stop_detail = (stop_proc.stderr or stop_out or f"rc={stop_proc.returncode}").strip()
+        except Exception as stop_exc:  # noqa: BLE001
+            stop_detail = str(stop_exc)
+        if "no longer active on the server" in stop_detail:
+            session_lost_on_server = True
+            if driver_nonce == active_token_driver_nonce:
+                token_driver_stop_verified = True
+            return True
+        driver_stop_unverified = True
+        if record_prefix == "phase_b":
+            phase_b_stop_unverified = True
+        unverified_stop_label = phase_label
+        record[f"{record_prefix}_stop_verified"] = False
+        record[f"{record_prefix}_stop_error"] = stop_detail[:200]
+        print(
+            f"[ablator-colab] WARNING: failed to verify that {phase_label} "
+            f"stopped before recovery ({stop_detail[:200]}); remote process may "
+            f"still be running on {sess!r}.",
+            file=sys.stderr,
+        )
+        return False
 
     def _scrub_remote_env_file(*, retry_on_failure: bool = False) -> bool:
         nonlocal session_lost_on_server, env_scrub_verified
@@ -2597,47 +2655,6 @@ def run_colab_pipeline(
 
         phase_a_succeeded = False
         publish_succeeded = False
-        unverified_stop_label = "remote driver"
-
-        def _stop_driver_verified(
-            driver_nonce: str,
-            *,
-            phase_label: str = "remote driver",
-            record_prefix: str = "driver",
-        ) -> bool:
-            nonlocal session_lost_on_server, driver_stop_unverified, phase_b_stop_unverified, unverified_stop_label
-            if session_lost_on_server:
-                return True
-            stop_py = _build_remote_phase_a_reap_script(
-                driver_nonce=driver_nonce,
-                baseline_file=None,
-                allow_missing_pid=True,
-            )
-            try:
-                stop_proc = runner.ssh_run(sess, "python3 -", stdin_text=stop_py, timeout=35)
-                stop_out = stop_proc.stdout or ""
-                if stop_proc.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in stop_out:
-                    record[f"{record_prefix}_stop_verified"] = True
-                    return True
-                stop_detail = (stop_proc.stderr or stop_out or f"rc={stop_proc.returncode}").strip()
-            except Exception as stop_exc:  # noqa: BLE001
-                stop_detail = str(stop_exc)
-            if "no longer active on the server" in stop_detail:
-                session_lost_on_server = True
-                return True
-            driver_stop_unverified = True
-            if record_prefix == "phase_b":
-                phase_b_stop_unverified = True
-            unverified_stop_label = phase_label
-            record[f"{record_prefix}_stop_verified"] = False
-            record[f"{record_prefix}_stop_error"] = stop_detail[:200]
-            print(
-                f"[ablator-colab] WARNING: failed to verify that {phase_label} "
-                f"stopped before recovery ({stop_detail[:200]}); remote process may "
-                f"still be running on {sess!r}.",
-                file=sys.stderr,
-            )
-            return False
 
         if two_phase_token_isolation and hf_token:
             # Phase A: run all model / trust_remote_code / eval / report phases WITHOUT HF_TOKEN on the VM.
@@ -2820,6 +2837,10 @@ def run_colab_pipeline(
                         )
                         print("[ablator-colab] Delivering HF_TOKEN for isolated [7] publish stage...")
                         phase_b_launched = True
+                        token_driver_launched = True
+                        active_token_driver_nonce = phase_b_nonce
+                        active_token_driver_label = "Phase B publish driver"
+                        active_token_driver_prefix = "phase_b"
                         # Pass initial_last_usage_check=-inf so Phase B immediately checks combined CU budget using
                         # the original job_started_mono even on hosts with uptime < usage_poll_seconds.
                         job_rc, budget_exceeded = _launch_and_monitor_driver(
@@ -2831,7 +2852,9 @@ def run_colab_pipeline(
                         # If [7] publish itself exited 0, the upload already succeeded on Hub even if the
                         # completion budget check noticed the cap was reached — do NOT waste CU re-pulling weights.
                         publish_succeeded = job_rc == 0
-                        if not publish_succeeded:
+                        if publish_succeeded:
+                            token_driver_stop_verified = True
+                        else:
                             # Verify Phase B publish driver has fully exited (TERM -> KILL) before any local
                             # recovery pull (critical after budget cutoff where monitor only sent SIGTERM).
                             _stop_phase_b_verified()
@@ -2874,6 +2897,11 @@ def run_colab_pipeline(
                     _scrub_remote_env_file(retry_on_failure=True)
                     raise
             single_nonce = secrets.token_hex(16)
+            if need_remote_token:
+                token_driver_launched = True
+                active_token_driver_nonce = single_nonce
+                active_token_driver_label = "remote driver"
+                active_token_driver_prefix = "driver"
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
             try:
                 job_rc, budget_exceeded = _launch_and_monitor_driver(
@@ -2902,6 +2930,8 @@ def run_colab_pipeline(
                 _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
                 if need_remote_token:
                     _scrub_remote_env_file(retry_on_failure=True)
+            elif need_remote_token:
+                token_driver_stop_verified = True
 
         record["remote_exit_code"] = job_rc
         record["cu_budget_exceeded"] = budget_exceeded
@@ -3120,15 +3150,28 @@ def run_colab_pipeline(
 
             if should_stop_sess:
                 if keep_session or preserve_for_pull_recovery:
-                    # Verify any uploaded credential file is removed before leaving the session running.
+                    # Verify any uploaded credential file is removed AND any interrupted token-bearing
+                    # driver has stopped before leaving the session running.
                     if remote_env_upload_attempted and env_scrub_verified is not True:
                         _scrub_remote_env_file(retry_on_failure=True)
-                    if remote_env_upload_attempted and (env_scrub_verified is not True or phase_b_stop_unverified):
+                    if (
+                        token_driver_launched
+                        and not token_driver_stop_verified
+                        and active_token_driver_nonce is not None
+                        and not driver_stop_unverified
+                    ):
+                        _stop_driver_verified(
+                            active_token_driver_nonce,
+                            phase_label=active_token_driver_label,
+                            record_prefix=active_token_driver_prefix,
+                        )
+                    token_driver_unverified = bool(token_driver_launched and not token_driver_stop_verified)
+                    if remote_env_upload_attempted and (env_scrub_verified is not True or token_driver_unverified):
                         record["token_possibly_resident"] = True
                         print(
                             f"[ablator-colab] CRITICAL SECURITY WARNING: HF_TOKEN may still be resident on "
                             f"retained session {sess!r} (env_scrub_verified={env_scrub_verified}, "
-                            f"phase_b_stop_unverified={phase_b_stop_unverified}). Scrub {REMOTE_ENV_FILE}, "
+                            f"token_driver_stop_verified={not token_driver_unverified}). Scrub {REMOTE_ENV_FILE}, "
                             f"rotate the token if compromised, and stop with: colab stop -s {sess}",
                             file=sys.stderr,
                         )
@@ -3148,7 +3191,15 @@ def run_colab_pipeline(
                     ):
                         _scrub_remote_env_file(retry_on_failure=True)
                     print(f"[ablator-colab] Stopping Colab session {sess!r}...")
-                    stopped = runner.stop_session(sess)
+                    try:
+                        stopped = runner.stop_session(sess)
+                    except Exception as stop_exc:  # noqa: BLE001
+                        stopped = False
+                        record["session_stop_error"] = str(stop_exc)[:200]
+                        print(
+                            f"[ablator-colab] WARNING: `colab stop` raised an exception for {sess!r}: {stop_exc}",
+                            file=sys.stderr,
+                        )
                     record["session_stopped"] = stopped
                     if not stopped:
                         if indeterminate_orphan:
@@ -3166,11 +3217,24 @@ def run_colab_pipeline(
                             )
                         if remote_env_upload_attempted and env_scrub_verified is not True:
                             _scrub_remote_env_file(retry_on_failure=True)
-                        if remote_env_upload_attempted and (env_scrub_verified is not True or phase_b_stop_unverified):
+                        if (
+                            token_driver_launched
+                            and not token_driver_stop_verified
+                            and active_token_driver_nonce is not None
+                            and not driver_stop_unverified
+                        ):
+                            _stop_driver_verified(
+                                active_token_driver_nonce,
+                                phase_label=active_token_driver_label,
+                                record_prefix=active_token_driver_prefix,
+                            )
+                        token_driver_unverified = bool(token_driver_launched and not token_driver_stop_verified)
+                        if remote_env_upload_attempted and (env_scrub_verified is not True or token_driver_unverified):
                             record["token_possibly_resident"] = True
                             print(
                                 f"[ablator-colab] CRITICAL SECURITY WARNING: VM stop of {sess!r} was NOT confirmed "
-                                f"and HF_TOKEN removal could not be verified (env_scrub_verified={env_scrub_verified}). "
+                                f"and HF_TOKEN removal could not be verified (env_scrub_verified={env_scrub_verified}, "
+                                f"token_driver_stop_verified={not token_driver_unverified}). "
                                 f"Verify with `colab sessions`, scrub {REMOTE_ENV_FILE}, and stop with: colab stop -s {sess}",
                                 file=sys.stderr,
                             )
