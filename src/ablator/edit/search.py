@@ -9128,7 +9128,12 @@ def run_online_orthogonal_peeling(
     )
     base_tf_items = None
     base_tf_logprobs = None
-    if cfg.tf_div_budget is not None and tf_ps.prompts:
+    if cfg.tf_div_budget is not None:
+        if not tf_ps.prompts:
+            raise ValueError(
+                "tf_div_budget is configured, but tf_prompts is empty; provide non-empty tf_prompts or set "
+                "tf_div_budget=None (issue #1406)"
+            )
         base_conts = base_greedy_continuations(
             model,
             tokenizer,
@@ -9145,6 +9150,17 @@ def run_online_orthogonal_peeling(
             batch_size=batch_size,
             device=eff_device,
         )
+        has_scoreable_tf = bool(
+            base_tf_items
+            and base_tf_logprobs is not None
+            and any(lp.numel() > 0 for lp in base_tf_logprobs)
+        )
+        if not has_scoreable_tf:
+            raise ValueError(
+                "tf_div_budget is configured, but base greedy continuations produced no scoreable tokens for "
+                "teacher-forced divergence; check tf_prompts/tf_max_new_tokens or set tf_div_budget=None "
+                "(issue #1406)"
+            )
 
     eff_judge = judge or KeywordJudge()
 
@@ -9329,7 +9345,7 @@ def run_online_orthogonal_peeling(
             moved = _weights_moved(model, prev_weights)
             kl_c, tf_c = _measure_gates()
             kl_ok = kl_c <= float(cfg.kl_budget)
-            tf_ok = (cfg.tf_div_budget is None) or (tf_c is None) or (tf_c <= float(cfg.tf_div_budget))
+            tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
 
             if moved and kl_ok and tf_ok:
                 accepted = True
@@ -9380,7 +9396,7 @@ def run_online_orthogonal_peeling(
                 moved = bool(read_rec["layers_edited"]) and _weights_moved(model, prev_weights)
                 kl_c, tf_c = _measure_gates()
                 kl_ok = kl_c <= float(cfg.kl_budget)
-                tf_ok = (cfg.tf_div_budget is None) or (tf_c is None) or (tf_c <= float(cfg.tf_div_budget))
+                tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
                 if moved and kl_ok and tf_ok:
                     accepted = True
                     chosen_alpha = cand_alpha

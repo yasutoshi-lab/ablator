@@ -4604,7 +4604,10 @@ def verify_routed_experts_frozen(
 
 def _resolve_tracked_tensor(model, name: str) -> tuple[torch.Tensor | None, bool]:
     """Return ``(tensor, is_fused_param)`` for either a module path (`edit_tensor`) or a parameter path (`edit_param`)."""
-    W = edit_tensor(model, name)
+    try:
+        W = edit_tensor(model, name)
+    except AttributeError:
+        W = None
     if W is not None:
         return W, False
     try:
@@ -4734,14 +4737,16 @@ def enforce_layer_frobenius_cap(
 
         target_sq = (cap * cap) * base_sq
         c_term = prev_delta_sq - target_sq
-        if c_term >= 0.0 or inc_sq <= 1e-24:
+        b_term = 2.0 * cross
+        disc = b_term * b_term - 4.0 * inc_sq * c_term
+        if inc_sq <= 1e-24 or disc < 0.0:
             s = 0.0
+            s_center = 0.0
         else:
-            b_term = 2.0 * cross
-            disc = max(0.0, b_term * b_term - 4.0 * inc_sq * c_term)
             s = max(0.0, min(1.0, (-b_term + math.sqrt(disc)) / (2.0 * inc_sq)))
+            s_center = max(0.0, min(1.0, -b_term / (2.0 * inc_sq)))
 
-        # Apply scaling and verify post-dtype-cast ratio stays <= cap (handles BF16 rounding cleanly).
+        # Apply scaling and verify post-dtype-cast ratio stays <= cap (handles BF16/FP32 rounding cleanly).
         fused_touched: set[str] = set()
         for _ in range(8):
             cast_delta_sq = 0.0
@@ -4752,7 +4757,7 @@ def enforce_layer_frobenius_cap(
                 cast_delta_sq += float(((cand_cpu - w0) ** 2).sum().item())
                 written_tensors.append((ename, W, is_fused, cand))
             cast_ratio = (math.sqrt(cast_delta_sq) / math.sqrt(base_sq)) if base_sq > 0.0 else 0.0
-            if cast_ratio <= cap + 1e-12 or s <= 0.0:
+            if cast_ratio <= cap + 1e-12 or abs(s - s_center) <= 1e-12:
                 for ename, W, is_fused, cand in written_tensors:
                     if undo is not None and hasattr(undo, "hold"):
                         undo.hold(W)
@@ -4761,7 +4766,7 @@ def enforce_layer_frobenius_cap(
                     if is_fused and "." in ename:
                         fused_touched.add(ename.rsplit(".", 1)[0])
                 break
-            s = max(0.0, s * 0.98)
+            s = s_center + 0.98 * (s - s_center)
         else:
             # Final conservative fallback to pre-round weights wp.
             s = 0.0

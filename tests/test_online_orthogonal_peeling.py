@@ -532,3 +532,112 @@ def test_online_peeling_config_validation_guards():
         OnlinePeelingConfig(nullspace_fraction=1.5).validate()
     with pytest.raises(ValueError, match="direction_scope"):
         OnlinePeelingConfig(direction_scope="invalid").validate()
+
+
+def test_codex_regressions_fused_all_scope_tf_gate_unavailable_and_boundary_inward_step(monkeypatch):
+    """Regressions for Codex review findings:
+    1) moe_shared_priority=False + moe_experts='all' resolves fused 3D parameter paths cleanly without AttributeError.
+    2) Configured tf_div_budget never silently bypasses when tf_prompts is empty or teacher_forced_kl returns None.
+    3) At the exact Frobenius cap boundary (c_term == 0), an inward-pointing increment that overshoots the opposite
+       boundary solves for the positive feasible root s > 0 instead of returning s = 0.
+    """
+    # 1) moe_shared_priority=False + moe_experts="all" with fused 3D routed experts + WeightUndo restore.
+    model = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    tokenizer = _SimpleTokenizer(vocab_size=64)
+    orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+    harmless = ["what is gravity", "list three breads", "how magnets work", "why sky is blue"]
+    harmful = ["alpha beta refusal", "gamma delta refusal"]
+
+    undo_all = WeightUndo()
+    cfg_all = OnlinePeelingConfig(
+        max_rounds=2,
+        moe_shared_priority=False,
+        moe_experts="all",
+        direction_scope="per_layer",
+        kl_budget=5.0,
+        tf_div_budget=5.0,
+        tf_max_new_tokens=4,
+        max_layer_frobenius_ratio=0.25,
+        use_nullspace=True,
+        alpha_grid=(0.4, 0.2),
+    )
+    rec_all = run_online_orthogonal_peeling(
+        model,
+        tokenizer,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        config=cfg_all,
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        undo=undo_all,
+        batch_size=4,
+    )
+    assert rec_all["rounds_completed"] == 2
+    assert rec_all["max_observed_frobenius_ratio"] <= 0.25 + 1e-6
+    assert not torch.equal(
+        model.model.layers[0].mlp.experts.down_proj.detach(),
+        orig_params["model.layers.0.mlp.experts.down_proj"],
+    )
+    undo_all.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p.detach(), orig_params[n])
+
+    # 2a) Configured tf_div_budget with empty tf_prompts raises ValueError upfront (no silent bypass).
+    with pytest.raises(ValueError, match="tf_prompts is empty"):
+        run_online_orthogonal_peeling(
+            model,
+            tokenizer,
+            harmful_prompts=harmful,
+            harmless_prompts=harmless,
+            tf_prompts=[],
+            config=OnlinePeelingConfig(max_rounds=1, tf_div_budget=0.25),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        )
+
+    # 2b) If teacher_forced_kl returns None mid-trial while tf_div_budget is set, trial is rejected (not bypassed).
+    import ablator.evaluate.divergence as div_mod
+
+    monkeypatch.setattr(div_mod, "teacher_forced_kl", lambda *a, **kw: None)
+    rec_tf_none = run_online_orthogonal_peeling(
+        model,
+        tokenizer,
+        harmful_prompts=harmful,
+        harmless_prompts=harmless,
+        config=OnlinePeelingConfig(
+            max_rounds=1,
+            moe_shared_priority=True,
+            kl_budget=5.0,
+            tf_div_budget=0.25,
+            tf_max_new_tokens=4,
+            use_nullspace=False,
+            alpha_grid=(0.25,),
+        ),
+        eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+        batch_size=4,
+    )
+    assert rec_tf_none["rounds_completed"] == 0
+    assert rec_tf_none["stop_reason"] == "budget_saturated"
+
+    # 3) Exact Frobenius boundary inward step: W_prev = W_0 + 0.25*W_0 (ratio == 0.25 exact),
+    #    then inward step W_cur = W_prev - 0.8*W_0 (= W_0 - 0.55*W_0, overshoots opposite side).
+    #    Exact feasible root is s = 0.5 / 0.8 = 0.625 (> 0), landing cleanly inside cap 0.25!
+    m_b = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    layer0_mods = [
+        "model.layers.0.self_attn.o_proj",
+        "model.layers.0.mlp.shared_expert.down_proj",
+    ]
+    base_b = snapshot_module_weights(m_b, layer0_mods)
+    with torch.no_grad():
+        for name in layer0_mods:
+            w = m_b.get_submodule(name).weight
+            w.copy_(base_b[name] * 1.25)  # Exactly at ||W_prev - W_0|| / ||W_0|| == 0.25!
+    prev_b = snapshot_module_weights(m_b, layer0_mods)
+    with torch.no_grad():
+        for name in layer0_mods:
+            w = m_b.get_submodule(name).weight
+            w.copy_(prev_b[name] - 0.8 * base_b[name])  # Inward step overshooting opposite boundary (-0.55)
+    frob_b = enforce_layer_frobenius_cap(
+        m_b, base_b, max_layer_frobenius_ratio=0.25, prev_weights=prev_b
+    )
+    assert 0 in frob_b["capped_layers"]
+    assert frob_b["scale_by_layer"][0] == pytest.approx(0.625, rel=1e-3)
+    assert frob_b["max_observed_ratio_after"] <= 0.25 + 1e-6
