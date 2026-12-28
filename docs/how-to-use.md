@@ -391,3 +391,35 @@ colab usage                                        # 初回 OAuth2 認証と CU 
 ./run_colab.sh meta-models/Muse-Glimmer-1.5-30B --gpu h100 --dry-run
 ./run_colab.sh meta-models/Muse-Glimmer-1.5-30B --gpu g4 --dry-run
 ```
+
+### ローカルホストを終了しても継続するバックグラウンド実行（`--detach`）
+
+ラップトップをシャットダウン／スリープして移動・出勤したい場合は `--detach` を付けて起動します。リモートドライバを Colab の **Jupyter カーネル上** で実行するため Google AI Ultra / Pro+ のバックグラウンド実行（最大 24 時間）が有効になり、完了・異常終了・稼働時間上限（既定 `20h`・上限 `23h`、または `--cu-budget` から自動計算した安全上限）到達時に認証ファイルを削除して `google.colab.runtime.unassign()` で自動的に VM を解放します。
+
+- **トークン隔離とオプトイン**: `--detach` で `[7] publish` を実行する場合、ローカル終了後にトークンを送れないため、起動時に VM 上へ事前配置することへの明示的なオプトインとして `--hf-token-all-phases` の指定が必要です（書き込み先リポジトリを絞った fine-grained HF トークンを強く推奨します。トークンを VM へ事前配置したくない場合は `--detach` なしの対話実行、または `--no-publish --no-self-unassign` でローカル回収後に手元から publish してください）。
+- **未公開重みの保護とカーネル待機**: export 済みの重みが残った状態で `[7] publish` が失敗した場合（`--discard-artifacts` 未指定）や `--no-publish --no-self-unassign` でローカル回収を待つ場合は、オフライン中に Colab のアイドル回収で消えないよう最大約 23 時間（または `--cu-budget` 指定時は確保済みの回収ウィンドウを含む予算期限まで）カーネルを維持し、回収完了（`attach`/`pull`）または `stop` で終了します（`[7] publish` が成功済みなら待機しません。なお `--detach --cu-budget` は `--no-self-unassign` / `--keep-session` とは併用できません）。
+
+```bash
+# バックグラウンド起動（起動確認後にローカルは即終了。このまま PC を終了して問題ありません）
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B \
+    --detach \
+    --hf-token-all-phases \
+    --reasoning-effort low \
+    --capability-tasks leaderboard_mmlu_pro \
+    --capability-limit 500 \
+    --cu-budget 1000
+
+# 任意: 失敗時のログ保全も兼ねて自己停止前に Google Drive へ軽量成果物をコピーする場合
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B \
+    --detach \
+    --hf-token-all-phases \
+    --drive-backup-dir /content/drive/MyDrive/ablator-colab-runs \
+    --cu-budget 1000
+
+# 後から状態確認・ログ再接続・軽量成果物回収・手動停止を行う
+./run_colab.sh status
+./run_colab.sh status --session <session_name>
+./run_colab.sh attach --session <session_name>   # Ctrl-C で再びデタッチ（VM は停止しません）
+./run_colab.sh pull   --session <session_name>
+./run_colab.sh stop   --session <session_name>
+```

@@ -26884,7 +26884,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="run ablator remotely on a Google Colab GPU via google-colab-cli "
                             "(default: a100-highmem; explicit opt-in: h100, g4; no fallback)")
     p.add_argument("colab_args", nargs=argparse.REMAINDER,
-                   help="subcommand and arguments passed to `ablator.colab` (run, check, profiles)")
+                   help="subcommand and arguments passed to `ablator.colab` "
+                        "(run, status, attach, pull, stop, check, profiles)")
     p.set_defaults(fn=cmd_colab, config="colab")
 
     return parser

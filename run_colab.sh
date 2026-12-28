@@ -28,7 +28,7 @@ if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
 fi
 
 case "$1" in
-  run | check | profiles)
+  run | check | profiles | status | attach | pull | stop)
     exec "$PY" -m ablator.colab "$@"
     ;;
   *)
