@@ -2320,6 +2320,19 @@ def run_colab_pipeline(
     if usage_before.balance_cu is not None and usage_before.balance_cu <= 0:
         raise RuntimeError("Colab Compute Unit balance is 0; refusing to start paid GPU session")
 
+    try:
+        preexisting_sessions = runner.sessions()
+    except Exception as pre_sess_exc:
+        raise RuntimeError(
+            f"Failed to list existing Colab sessions before allocating {sess!r} ({pre_sess_exc}); "
+            "refusing to proceed without verifying session name uniqueness"
+        ) from pre_sess_exc
+    if any(s.name == sess for s in preexisting_sessions):
+        raise RuntimeError(
+            f"Colab session {sess!r} already exists on the server; refusing to allocate a duplicate name. "
+            f"Choose a different --session name or inspect/stop the existing session (`colab sessions` / `colab stop -s {sess}`)."
+        )
+
     local_run_dir = (repo_root / run_rel_dir).resolve()
     local_run_dir.mkdir(parents=True, exist_ok=True)
     local_log_path = local_run_dir / "colab_job.log"
@@ -2351,13 +2364,60 @@ def run_colab_pipeline(
 
     allocation_attempted = False
     alloc_may_still_be_inflight = False
+    preexisting_session_conflict = False
     allocated = False
     preserve_for_pull_recovery = False
+    remote_env_upload_attempted = False
+    session_lost_on_server = False
+    env_scrub_verified: bool | None = None
     usage_during: ColabUsage | None = None
     job_rc = 1
     budget_exceeded = False
     received_signal: int | None = None
     in_teardown = False
+
+    def _scrub_remote_env_file(*, retry_on_failure: bool = False) -> bool:
+        nonlocal session_lost_on_server, env_scrub_verified
+        if session_lost_on_server:
+            env_scrub_verified = True
+            return True
+        q_env = shlex.quote(REMOTE_ENV_FILE)
+        scrub_cmd = f"rm -f {q_env} && [ ! -e {q_env} ]"
+        attempts = 2 if retry_on_failure else 1
+        last_detail = ""
+        for attempt in range(attempts):
+            try:
+                proc = runner.ssh_run(sess, scrub_cmd, force=(attempt > 0), timeout=15)
+                if proc.returncode == 0:
+                    env_scrub_verified = True
+                    record["env_scrub_verified"] = True
+                    record.pop("env_scrub_error", None)
+                    return True
+                last_detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+            except Exception as scrub_exc:  # noqa: BLE001
+                last_detail = str(scrub_exc).strip()
+            if "no longer active on the server" in last_detail:
+                session_lost_on_server = True
+                env_scrub_verified = True
+                return True
+            if attempt + 1 < attempts:
+                try:
+                    runner.sessions()
+                except Exception as refresh_exc:  # noqa: BLE001
+                    print(
+                        f"[ablator-colab] Note: session refresh before credential scrub retry failed: {refresh_exc}",
+                        file=sys.stderr,
+                    )
+        env_scrub_verified = False
+        record["env_scrub_verified"] = False
+        record["env_scrub_error"] = (last_detail or "unverified scrub failure")[:200]
+        print(
+            f"[ablator-colab] CRITICAL: failed to verify removal of credential file {REMOTE_ENV_FILE} "
+            f"on session {sess!r} ({record['env_scrub_error']}); HF_TOKEN may still be present on the VM! "
+            f"Remove manually (`colab ssh -s {sess} -- 'rm -f {REMOTE_ENV_FILE}'`) or stop the VM (`colab stop -s {sess}`).",
+            file=sys.stderr,
+        )
+        return False
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         nonlocal received_signal
@@ -2473,8 +2533,12 @@ def run_colab_pipeline(
         try:
             runner.new_session(profile, sess)
         except BaseException as alloc_exc:
-            if isinstance(alloc_exc, (subprocess.TimeoutExpired, KeyboardInterrupt)) or any(
-                tok in str(alloc_exc).lower() for tok in ("timeout", "timed out")
+            alloc_err_l = str(alloc_exc).lower()
+            if "already exists" in alloc_err_l or "already in use" in alloc_err_l:
+                preexisting_session_conflict = True
+                record["preexisting_session_conflict"] = True
+            elif isinstance(alloc_exc, (subprocess.TimeoutExpired, KeyboardInterrupt)) or any(
+                tok in alloc_err_l for tok in ("timeout", "timed out")
             ):
                 alloc_may_still_be_inflight = True
             raise
@@ -2505,7 +2569,6 @@ def run_colab_pipeline(
 
         phase_a_succeeded = False
         publish_succeeded = False
-        session_lost_on_server = False
         driver_stop_unverified = False
         phase_b_stop_unverified = False
         unverified_stop_label = "remote driver"
@@ -2549,13 +2612,6 @@ def run_colab_pipeline(
                 file=sys.stderr,
             )
             return False
-
-        def _scrub_remote_env_file() -> None:
-            if not session_lost_on_server:
-                try:
-                    runner.ssh_run(sess, f"rm -f {shlex.quote(REMOTE_ENV_FILE)} 2>/dev/null || true", timeout=15)
-                except Exception as scrub_exc:  # noqa: BLE001
-                    record["env_scrub_error"] = str(scrub_exc)
 
         if two_phase_token_isolation and hf_token:
             # Phase A: run all model / trust_remote_code / eval / report phases WITHOUT HF_TOKEN on the VM.
@@ -2625,7 +2681,7 @@ def run_colab_pipeline(
 
                 def _scrub_phase_b_env() -> None:
                     if phase_b_env_uploaded:
-                        _scrub_remote_env_file()
+                        _scrub_remote_env_file(retry_on_failure=True)
 
                 try:
                     # Enforce --cu-budget BEFORE uploading HF_TOKEN or launching Phase B so a run that
@@ -2718,6 +2774,7 @@ def run_colab_pipeline(
                         # Mark uploaded BEFORE writing so any timeout/failure after partial creation still scrubs
                         # REMOTE_ENV_FILE on the VM (critical if the session is later retained for recovery).
                         remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
+                        remote_env_upload_attempted = True
                         phase_b_env_uploaded = True
                         _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
                         pub_driver = build_remote_driver_script(
@@ -2784,10 +2841,11 @@ def run_colab_pipeline(
             need_remote_token = bool(hf_token and (will_publish or hf_token_all_phases))
             if need_remote_token and hf_token:
                 remote_env = {"HF_TOKEN": hf_token, "HUGGING_FACE_HUB_TOKEN": hf_token}
+                remote_env_upload_attempted = True
                 try:
                     _write_remote_file_via_ssh(runner, sess, REMOTE_ENV_FILE, _format_env_file(remote_env), mode="600")
                 except Exception:
-                    _scrub_remote_env_file()
+                    _scrub_remote_env_file(retry_on_failure=True)
                     raise
             single_nonce = secrets.token_hex(16)
             print(f"[ablator-colab] Remote job started; streaming log to {local_log_path}...")
@@ -2817,7 +2875,7 @@ def run_colab_pipeline(
                 # (critical after budget cutoff or monitor failure) and scrub REMOTE_ENV_FILE.
                 _stop_driver_verified(single_nonce, phase_label="remote driver", record_prefix="driver")
                 if need_remote_token:
-                    _scrub_remote_env_file()
+                    _scrub_remote_env_file(retry_on_failure=True)
 
         record["remote_exit_code"] = job_rc
         record["cu_budget_exceeded"] = budget_exceeded
@@ -2949,7 +3007,7 @@ def run_colab_pipeline(
         try:
             should_stop_sess = allocated
             indeterminate_orphan = False
-            if not should_stop_sess and allocation_attempted:
+            if not should_stop_sess and allocation_attempted and not preexisting_session_conflict:
                 # Reconcile server-side state in case `colab new` timed out or was interrupted after creating the VM.
                 lookup_ok = False
                 found_orphan = False
@@ -3004,12 +3062,9 @@ def run_colab_pipeline(
 
             if should_stop_sess:
                 if keep_session or preserve_for_pull_recovery:
-                    # Scrub any uploaded secret file if launch failed while session is left running.
-                    if record.get("remote_exit_code") is None:
-                        try:
-                            runner.ssh_run(sess, f"rm -f {shlex.quote(REMOTE_ENV_FILE)} 2>/dev/null || true", timeout=15)
-                        except Exception as exc:  # noqa: BLE001
-                            record["env_scrub_error"] = str(exc)
+                    # Verify any uploaded credential file is removed before leaving the session running.
+                    if remote_env_upload_attempted and env_scrub_verified is not True:
+                        _scrub_remote_env_file(retry_on_failure=True)
                     if keep_session:
                         print(
                             f"[ablator-colab] --keep-session set; session {sess!r} left running. "

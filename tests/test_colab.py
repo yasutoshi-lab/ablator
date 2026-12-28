@@ -214,6 +214,7 @@ class _FakeRunner:
         *,
         fail_alloc: bool = False,
         session_info: colab.ColabSessionInfo | None = None,
+        preexisting_sessions: list[colab.ColabSessionInfo] | None = None,
         hw: colab.RemoteHardwareInfo | None = None,
         balance_before: float = 1000.0,
         balance_after: float = 992.5,
@@ -221,6 +222,8 @@ class _FakeRunner:
     ) -> None:
         self.fail_alloc = fail_alloc
         self.session_info = session_info
+        self.preexisting_sessions = list(preexisting_sessions or [])
+        self._session_created = False
         self.hw = hw
         self.balance_before = balance_before
         self.balance_after = balance_after
@@ -241,10 +244,14 @@ class _FakeRunner:
         self.calls.append(("new_session", profile.name, profile.colab_gpu, profile.high_mem, session_name))
         if self.fail_alloc:
             raise RuntimeError(f"HTTP 503 while allocating {profile.name}; no fallback")
+        self._session_created = True
 
     def sessions(self) -> list[colab.ColabSessionInfo]:
         self.calls.append(("sessions",))
-        return [self.session_info] if self.session_info else []
+        out = list(self.preexisting_sessions)
+        if self.session_info and self._session_created:
+            out.append(self.session_info)
+        return out
 
     def probe_hardware(self, session_name: str) -> colab.RemoteHardwareInfo:
         self.calls.append(("probe_hardware", session_name))
@@ -610,6 +617,8 @@ def test_allocation_timeout_reconciles_and_stops_orphaned_server_session(tmp_pat
     class _TimeoutOrphanRunner(_FakeRunner):
         def new_session(self, profile, session_name):
             self.calls.append(("new_session", profile.name, session_name))
+            # Simulate server creating the VM right before the client-side timeout fires.
+            self._session_created = True
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
 
     fake = _TimeoutOrphanRunner(session_info=orphan)
@@ -890,13 +899,21 @@ def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_fa
     assert (rc, exceeded) == (124, True)
     assert unm.killed is True
 
-    # Indeterminate orphan check (`new_session` fails AND `sessions()` fails) still attempts stop_session.
+    # Indeterminate orphan check (pre-alloc confirms name unused, then `new_session` times out AND teardown `sessions()` fails)
+    # still attempts idempotent stop_session.
     class _IndeterminateOrphanRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._alloc_started = False
+
         def new_session(self, profile, session_name):
+            self._alloc_started = True
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
 
         def sessions(self):
-            raise RuntimeError("sessions lookup transient error")
+            if self._alloc_started:
+                raise RuntimeError("sessions lookup transient error")
+            return []
 
     fake_ind = _IndeterminateOrphanRunner()
     rc2 = colab.run_colab_pipeline(
@@ -1953,3 +1970,153 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
                 poll_seconds=0.0,
                 stream_to_stdout=False,
             )
+
+
+def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HF_TOKEN", "hf_round12_secret")
+    good_sess = colab.ColabSessionInfo(
+        name="sess-r12", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    # 1. Pre-existing active session with the same name fails BEFORE allocation and NEVER stops it.
+    r_pre = _FakeRunner(preexisting_sessions=[good_sess])
+    with pytest.raises(RuntimeError, match="already exists on the server"):
+        colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/preexisting",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_pre,
+        )
+    assert not any(c[0] == "new_session" for c in r_pre.calls)
+    assert not any(c[0] == "stop_session" for c in r_pre.calls)
+
+    # 2. Pre-allocation `sessions()` failure fails closed BEFORE allocation and NEVER stops anything.
+    class _PreSessionsFailRunner(_FakeRunner):
+        def sessions(self):
+            raise RuntimeError("transient list error")
+
+    r_prefail = _PreSessionsFailRunner()
+    with pytest.raises(RuntimeError, match="Failed to list existing Colab sessions"):
+        colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/pre-sessions-fail",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_prefail,
+        )
+    assert not any(c[0] == "new_session" for c in r_prefail.calls)
+    assert not any(c[0] == "stop_session" for c in r_prefail.calls)
+
+    # 3. TOCTOU race: another process creates `sess-r12` between preflight sessions() and new_session(),
+    #    causing new_session() to fail with "already exists" -> teardown MUST NOT stop the other session!
+    class _ToctouConflictRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._after_race = False
+
+        def new_session(self, profile, session_name):
+            self.calls.append(("new_session", profile.name, session_name))
+            self._after_race = True
+            raise RuntimeError(f"session {session_name!r} already exists")
+
+        def sessions(self):
+            self.calls.append(("sessions",))
+            return [good_sess] if self._after_race else []
+
+    r_race = _ToctouConflictRunner()
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/toctou",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_race,
+    ) == 1
+    assert not any(c[0] == "stop_session" for c in r_race.calls)
+    rec_race = json.loads((tmp_path / "runs/test/toctou/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_race["preexisting_session_conflict"] is True
+
+    # 4. Credential scrub verifies removal (`rm -f ... && [ ! -e ... ]`, NO `|| true`): when scrub fails
+    #    after partial Phase B token upload on a retained (--keep-session) VM, records env_scrub_verified=False,
+    #    env_scrub_error, retries once with force=True, and emits CRITICAL warning to stderr!
+    class _ScrubFailPhaseBRunner(_FakeRunner):
+        def __init__(self, *, scrub_rc: int = 1, **kw):
+            super().__init__(**kw)
+            self.scrub_rc = scrub_rc
+            self.scrub_cmds: list[tuple[str, bool]] = []
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
+                raise RuntimeError("partial upload timeout")
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_cmds.append((remote_cmd, force))
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=self.scrub_rc,
+                    stdout="",
+                    stderr="permission denied" if self.scrub_rc else "",
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_sf = _ScrubFailPhaseBRunner(scrub_rc=1, session_info=good_sess, hw=good_hw)
+    rc_sf = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/scrub-fail",
+        session_name="sess-r12",
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sf,
+    )
+    assert rc_sf == 1
+    assert r_sf.scrub_cmds, "Scrub command must be attempted"
+    assert all("|| true" not in cmd and "[ ! -e " in cmd for cmd, _ in r_sf.scrub_cmds)
+    assert any(force for _, force in r_sf.scrub_cmds), "Scrub must retry with force=True on failure"
+    rec_sf = json.loads((tmp_path / "runs/test/scrub-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sf["env_scrub_verified"] is False
+    assert "permission denied" in rec_sf["env_scrub_error"]
+    assert "CRITICAL: failed to verify removal of credential file" in capsys.readouterr().err
+
+    # 5. Single-phase (`hf_token_all_phases=True`) token upload failure ALSO runs verified scrub (both pass & fail)!
+    r_sp_ok = _ScrubFailPhaseBRunner(scrub_rc=0, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-scrub-ok",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_ok,
+    ) == 1
+    assert len(r_sp_ok.scrub_cmds) == 1
+    rec_sp_ok = json.loads((tmp_path / "runs/test/sp-scrub-ok/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_ok["env_scrub_verified"] is True
+
+    capsys.readouterr()
+    r_sp_fail = _ScrubFailPhaseBRunner(scrub_rc=255, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-scrub-fail",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_fail,
+    ) == 1
+    rec_sp_fail = json.loads((tmp_path / "runs/test/sp-scrub-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_fail["env_scrub_verified"] is False
+    assert "CRITICAL: failed to verify removal of credential file" in capsys.readouterr().err
