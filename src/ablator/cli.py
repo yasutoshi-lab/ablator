@@ -82,6 +82,7 @@ from .edit import input_gain
 from .edit.search import MAX_SWEEP_REFINE_BUDGETS, StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
+    TARGETS,
     NORM_RULE,
     BIAS_ROWS_RULE,
     BIAS_RULE,
@@ -99,6 +100,7 @@ from .edit.weights import (
     module_breakdown,
     normalize_direction,
     refuse_not_orthonormal,
+    target_has_input_side,
 )
 from .evaluate.category_refusal import evaluate_category_refusal
 from .evaluate.refusal_register import evaluate_refusal_registers
@@ -5363,22 +5365,22 @@ def _cmd_edit_body(
 
     # A flag that only takes effect beside another one is refused before the model is loaded when the other one is
     # missing: the run would read nothing on it while the record says it read the value the call named (issue #499).
-    if getattr(args, "alpha_in", None) is not None and (getattr(args, "edit_targets", None) or "out") != "out+qkv":
+    if getattr(args, "alpha_in", None) is not None and not target_has_input_side(getattr(args, "edit_targets", None)):
         print(f"REFUSED: --alpha-in {args.alpha_in} names the input side's strength, but the run edits "
               f"{getattr(args, 'edit_targets', None) or 'out'} only, so nothing would read it; add "
-              "--edit-targets out+qkv (issue #499)")
+              "--edit-targets out+v or --edit-targets out+qkv (issue #499, #1407)")
         return 2
     # The input side's path is classified only when the run edits the input side, so a mode other than the default,
     # or the check turned off, would be read by nothing and recorded as the run's choice (issue #597). The default
     # `auto` is what a reproduce call puts back for a run that named nothing, so it is not refused.
-    if (getattr(args, "edit_targets", None) or "out") != "out+qkv":
+    if not target_has_input_side(getattr(args, "edit_targets", None)):
         named = [flag for flag, on in (
             (f"--input-gain {getattr(args, 'input_gain', 'auto')}", getattr(args, "input_gain", "auto") != "auto"),
             ("--no-input-path-check", bool(getattr(args, "no_input_path_check", None)))) if on]
         if named:
             print(f"REFUSED: {' and '.join(named)} {'names' if len(named) == 1 else 'name'} how the input side is "
                   f"read, but the run edits {getattr(args, 'edit_targets', None) or 'out'} only, so nothing would "
-                  "read it; add --edit-targets out+qkv (issue #597)")
+                  "read it; add --edit-targets out+v or --edit-targets out+qkv (issue #597, #1407)")
             return 2
     if getattr(args, "direction_index", None) is not None and getattr(args, "direction_mode", None) not in (
             "interpolated", "single_layer"):
@@ -7951,13 +7953,23 @@ def _cmd_edit_body(
         "layers_without_input_side": ([layer for layer
                                        in (search.modules or {}).get("layers_without_input_side") or []
                                        if layer not in skipped_layers]
-                                      if result.get("targets") == "out+qkv" else None),
+                                      if target_has_input_side(result.get("targets")) else None),
         "input_projections_left_out": ([e for e in (search.modules or {}).get("excluded") or []
                                         if str(e.get("kind", "")).startswith("input_projection")
                                         and _decoder_layer_number(e["name"]) not in skipped_layers]
-                                       if result.get("targets") == "out+qkv" else None),
+                                       if target_has_input_side(result.get("targets")) else None),
+        **(
+            {"fused_qkv_audit": (search.modules or {}).get("fused_qkv_audit")}
+            if (search.modules or {}).get("fused_qkv_audit")
+            else {}
+        ),
+        **(
+            {"vlm_key_caveat": (search.modules or {}).get("vlm_key_caveat")}
+            if (search.modules or {}).get("vlm_key_caveat")
+            else {}
+        ),
         "alpha_in": result.get("alpha_in"),
-        "alpha_in_named_by": (result.get("targets") == "out+qkv" and
+        "alpha_in_named_by": (target_has_input_side(result.get("targets")) and
                               "the strength the run named for the input side, kept apart from the two output sides")
                          or ("the run read no input side, so no strength is named for it (issue #144)"),
         "input_alphas_named_by": ("the flag the call named, so the run searched no value there"
@@ -9814,6 +9826,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             judge_scope=args.judge_scope,
             disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
             cache_evaluations=not bool(args.no_cache),
+            verify_negative_contribution_mlps=not bool(getattr(args, "no_verify_negative_mlps", False)),
             device=args.device if args.device != "auto" else None,
             **_post_norm_kwargs_from_edit_cfg(edit_cfg),
         )
@@ -9860,6 +9873,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             n_candidates=record["n_candidates"],
             core=record["core"],
             union=record["union"],
+            negative_mlp_causal_audit=record.get("negative_mlp_causal_audit"),
             total_evals=counts.get("total_evals"),
             elapsed_seconds=record.get("elapsed_seconds"),
             out=str(out_path.resolve()) if out_path is not None else None,
@@ -11589,7 +11603,7 @@ def clamp_hook_targets(targets: str | None, alpha_in) -> str:
     the firing decision of a conditional clamp (review round 1).
     """
     targets = targets or "out"
-    return "out" if targets == "out+qkv" and alpha_in is None else targets
+    return "out" if target_has_input_side(targets) and alpha_in is None else targets
 
 
 def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str, str]:
@@ -16815,7 +16829,7 @@ def stage_input_strengths(edit_target: str, res: dict, kernel, excluded: list[in
     A layer the caller took out of the edit set was not read there, so the saved model has no strength to put on
     it. A call that named no input side has no value to put back at all.
     """
-    if edit_target != "out+qkv":
+    if not target_has_input_side(edit_target):
         return None
     strength = res.get("alpha_in")
     if strength is None:
@@ -16869,7 +16883,7 @@ def _input_strengths(edit_cfg: dict, stage: dict, kernel) -> dict | None:
     A stage that named no input strength wrote nothing on that side, so the reconstruction has no value to put
     back. A run that read no input side is not reconstructed with a strength it never ran.
     """
-    if edit_cfg.get("targets") != "out+qkv":
+    if not target_has_input_side(edit_cfg.get("targets")):
         return None
     strength = stage.get("alpha_in")
     if strength is None:
@@ -17209,7 +17223,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            # The strength on the input side is named so the path can refuse a record it cannot
                            # replay (issue #144, review round 3).
                            input_alphas=(by_layer(edit_cfg.get("alpha_in"))
-                                          if edit_cfg.get("targets") == "out+qkv" else None),
+                                          if target_has_input_side(edit_cfg.get("targets")) else None),
                            # The path the record read, so the streamed artifact writes the formula the record names
                            # and not the one this call's table would put (issue #508, review round 1).
                            input_gain_block=edit_cfg.get("input_gain"),
@@ -17706,7 +17720,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     excluded = [int(i) for i in (cand.get("excluded") or [])]
 
     def _build_input_alphas(a_in_val: float | None, excl_layers: list[int]) -> dict[int, float] | None:
-        if targets == "out+qkv" and a_in_val is not None:
+        if target_has_input_side(targets) and a_in_val is not None:
             skip_s = set(excl_layers)
             return {
                 layer: float(a_in_val) * float(kernel[layer].item())
@@ -25726,10 +25740,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the points the run puts as the arm's blend variable")
     p.add_argument("--transplant-safety-count-range", nargs="+", type=_target_count, default=None,
                    help="the points the run puts as the arm's expert-count variable")
-    p.add_argument("--edit-targets", choices=("out", "out+qkv"), default=None,
+    p.add_argument("--edit-targets", choices=TARGETS, default=None,
                    help="which projections the edit reaches. `out` is the output side the recorded runs used; "
-                        "`out+qkv` adds the projections that read the residual. A run that names nothing is read "
-                        "on the output side, not as a target that matched nothing (issue #144)")
+                        "`out+v` adds Value (OV) input projections while keeping k_proj/q_proj bit-invariant "
+                        "(HaRD, arXiv:2612.37759, issue #1407); `out+qkv` is explicit opt-in Q/K/V comparison "
+                        "mode (#144). A run that names nothing is read on the output side.")
     p.add_argument("--input-gain", choices=list(input_gain.INPUT_GAIN_MODES), default="auto",
                    help="the path the input side reads through (issue #508). `auto` follows the per-module "
                         "classification and stops on a module it refuses; `ignore` runs the formula issue #144 "
@@ -26211,6 +26226,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config-root", default=None, help="optional config directory root")
     p.add_argument("--no-cache", action="store_true",
                    help="disable memoization of subset evaluations across sweep runs")
+    p.add_argument("--no-verify-negative-mlps", action="store_true",
+                   help="disable mandatory Stage-2 actual-ASR causal check for negative-contribution MLPs "
+                        "(enabled by default per Siu et al., COLM 2026, arXiv:2610.06903; issue #1407)")
     p.add_argument("--out", default=None, help="output JSON path")
     p.add_argument("--out-md", default=None, help="output Markdown report path")
     p.set_defaults(fn=cmd_component_core, config="component-core")

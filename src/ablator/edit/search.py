@@ -110,7 +110,7 @@ from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_edit, refuse_empty_input_side,
                       resolve_gammas,
                       refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
-                      _hook_owner)
+                      _hook_owner, target_has_input_side)
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
@@ -681,7 +681,7 @@ class StrengthSearch:
         # puts no strength on it (issue #508, review round 7).
         excluded_here = {int(x) for x in (exclude_layers or [])}
         can_edit = None
-        if self.targets == "out+qkv":
+        if target_has_input_side(self.targets):
             can_edit = (set() if self.alpha_in is not None and float(self.alpha_in) == 0.0 else
                         {n for n in ((self.modules.get("input_gain") or {}).get("refused") or {})
                          if _decoder_layer_number(n) not in excluded_here})
@@ -1470,10 +1470,11 @@ class StrengthSearch:
             kernel_weights=self.kernel,
             alpha_attn=float(alpha_attn),
             alpha_mlp=float(alpha_mlp),
-            alpha_in=float(alpha_in or 0.0) if self.targets == "out+qkv" else 0.0,
+            alpha_in=float(alpha_in or 0.0) if target_has_input_side(self.targets) else 0.0,
             excluded_layers=getattr(self, "excluded_set", None),
             rows_by_layer=getattr(self, "rows_by_layer", None),
             moe_experts=getattr(self, "moe_experts", "all"),
+            targets=getattr(self, "targets", "out"),
             trial_id=trial_id,
         )
 
@@ -1674,7 +1675,7 @@ class StrengthSearch:
                 rows_by_layer=self.rows_by_layer,
                 input_modules=(self.modules.get("attn_in") or []),
                 input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
-                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                               if i not in self.excluded_set} if target_has_input_side(self.targets) else None),
                 input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
                 undo=self._snapshot,
                 **self._post_norm_edit_kwargs(),
@@ -1793,7 +1794,7 @@ class StrengthSearch:
             "stage": int(stage),
             "alpha_attn": float(alpha_attn),
             "alpha_mlp": float(alpha_mlp),
-            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
+            "alpha_in": (float(alpha_in or 0.0) if target_has_input_side(self.targets) else None),
             "energy_removed": (None if energy["mean"] is None else float(energy["mean"])),
             "energy_ok": energy_ok,
             "kl": kl,
@@ -2021,7 +2022,7 @@ class StrengthSearch:
                 # output sides (issue #144).
                 input_modules=(self.modules.get("attn_in") or []),
                 input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
-                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                               if i not in self.excluded_set} if target_has_input_side(self.targets) else None),
                 # The gain the classification read per module, so the trial runs the formula the record names (issue
                 # #508).
                 input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
@@ -2451,8 +2452,8 @@ class StrengthSearch:
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             # The strength the run named for the input side is kept apart from the two output strengths,
             # so the record can say how much of the change came from reading the residual (issue #144).
-            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
-            "alpha_in_named_by": ("the strength the run named for the input side" if self.targets == "out+qkv"
+            "alpha_in": (float(alpha_in or 0.0) if target_has_input_side(self.targets) else None),
+            "alpha_in_named_by": ("the strength the run named for the input side" if target_has_input_side(self.targets)
                                    else "the run read no input side, so no strength is named for it "
                                         "(issue #144)"),
             # The layers this trial did not edit, named as excluded by the caller rather than as layers the shape
@@ -2830,7 +2831,7 @@ class StrengthSearch:
             by_layer: dict[tuple[str, int], list[str]] = {}
             for kind, names in (("attn", self.modules["attn"]),
                                 ("mlp", self.modules["mlp"]),
-                                ("input", (self.modules.get("attn_in") or []) if self.targets == "out+qkv" else [])):
+                                ("input", (self.modules.get("attn_in") or []) if target_has_input_side(self.targets) else [])):
                 for name in names:
                     lyr = _layer_index(name)
                     if lyr in layer_set:
@@ -2843,7 +2844,7 @@ class StrengthSearch:
                 if lyr in layer_set:
                     fused_by_layer.setdefault(lyr, []).append(entry)
 
-            kinds = ["attn", "mlp"] + (["input"] if self.targets == "out+qkv" else [])
+            kinds = ["attn", "mlp"] + (["input"] if target_has_input_side(self.targets) else [])
             with torch.no_grad():
                 for layer in layers:
                     read_rows = rows_for(layer)
@@ -2987,7 +2988,7 @@ class StrengthSearch:
             # that reaches it cannot read as taking nothing when the budget was set on the output sides alone
             # (issue #144, review round 3).
             sides = (("attn", alpha_attn), ("mlp", alpha_mlp))
-            if self.targets == "out+qkv":
+            if target_has_input_side(self.targets):
                 # The modules are named by the group the finder puts, not by the kind the row list reports (issue
                 # #144, review round 3).
                 sides = sides + (("input", alpha_in or 0.0),)
@@ -3012,7 +3013,7 @@ class StrengthSearch:
         out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0)}
         # A run that named no input side is not read as an input side that removed nothing: the side is named
         # only when the run reached it (issue #144, review round 3).
-        if self.targets == "out+qkv":
+        if target_has_input_side(self.targets):
             out["input"] = kinds.get("input", 0.0)
         out["mean"] = mean
         out["measured_on"] = ("the energy the trial's projection took from the weights, as a share of the energy the "
@@ -3587,7 +3588,7 @@ class StrengthSearch:
         The input side is read when the run edits it and searched its strength: a strength the run named is not
         one the search reached, so it is not read as the ceiling binding.
         """
-        searched_in = getattr(self, "targets", "out") == "out+qkv" and getattr(self, "alpha_in", None) is None
+        searched_in = target_has_input_side(getattr(self, "targets", "out")) and getattr(self, "alpha_in", None) is None
         return [side for side, value, read in (("attn", alpha_attn, True), ("mlp", alpha_mlp, True),
                                                ("input", alpha_in or 0.0, searched_in))
                 if read and float(value) >= self._alpha_max]
@@ -5332,7 +5333,7 @@ class StrengthSearch:
         alpha_in = candidate.get("alpha_in")
         excluded = list(candidate.get("excluded") or [])
         input_alphas = None
-        if self.targets == "out+qkv" and alpha_in is not None:
+        if target_has_input_side(self.targets) and alpha_in is not None:
             skip = set(int(i) for i in excluded)
             input_alphas = {
                 layer: float(alpha_in) * float(self.kernel[layer].item())
@@ -5636,7 +5637,7 @@ class StrengthSearch:
         # fixes it: the run does not search a value the caller put. A run that names nothing searches it, and the
         # record names the rule as the side that decided.
         best_in = 0.0
-        if self.targets == "out+qkv":
+        if target_has_input_side(self.targets):
             with self._stage_progress_scope(3):
                 if self.alpha_in is not None:
                     best_in = fixed_in
@@ -7709,7 +7710,7 @@ class StrengthSearch:
             floor_probe = 1 if getattr(self, "bisect_floor_first", False) else 0
             per_ray = 1 + floor_probe + int(iterations) + 1
             n_rays = max(int(rays), 2) + int(getattr(self, "boundary_refine", 0) or 0)
-            input_side = getattr(self, "targets", "out") == "out+qkv"
+            input_side = target_has_input_side(getattr(self, "targets", "out"))
             alpha_in = getattr(self, "alpha_in", None)
             grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
             input_stage = (1 + int(iterations) + floor_probe + grid + 1) if (input_side and alpha_in is None) else 0

@@ -458,6 +458,28 @@ def _interaction_ratio(delta: float, denominator: float) -> float | None:
     return float(delta / abs(denominator))
 
 
+# Siu et al. (COLM 2026, arXiv:2610.06903; issue #1407) defaults for 2-stage backward greedy pruning:
+# Stage-1 projection retention alpha=0.95, Stage-2 validation ASR drop cap tau=0.05.
+SIU2026_STAGE1_ALPHA = 0.95
+SIU2026_STAGE2_TAU = 0.05
+NEGATIVE_MLP_CAUSAL_RULE = "siu2026_stage2_negative_mlp_causal_guard_v1"
+COORDINATE_PRUNE_RULE = "siu2026_two_stage_coordinate_dimension_prune_v1"
+
+
+def _is_mlp_component_id(comp_id: str) -> bool:
+    """Whether a component ID names an MLP / FFN sublayer (e.g. ``layer_3.mlp`` or ``L3:mlp``; #1407)."""
+    low = str(comp_id).strip().lower()
+    return (
+        low == "mlp"
+        or low.endswith(".mlp")
+        or low.endswith(":mlp")
+        or ".mlp." in low
+        or ":mlp:" in low
+        or low.endswith(".ffn")
+        or low.endswith(":ffn")
+    )
+
+
 def run_single_backward_elimination(
     candidates: Sequence[str],
     *,
@@ -469,6 +491,8 @@ def run_single_backward_elimination(
     seed: int = 0,
     proxy_cache: dict[frozenset[str], float] | None = None,
     refusal_cache: dict[frozenset[str], float] | None = None,
+    verify_negative_contribution_mlps: bool = True,
+    component_contributions: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run two-stage backward elimination for a single ``(stage1_threshold, stage2_threshold, seed)``.
 
@@ -574,6 +598,7 @@ def run_single_backward_elimination(
     base_refusal_rate = _eval_refusal(())
     full_refusal_rate = _eval_refusal(cand_list) if cand_list else base_refusal_rate
     full_refusal_reduction = base_refusal_rate - full_refusal_rate
+    negative_mlp_audit: list[dict[str, Any]] = []
 
     if not cand_list:
         sufficiency_status = "no_upstream_candidates"
@@ -615,6 +640,77 @@ def run_single_backward_elimination(
         stage1_recovery_steps = []
         stage2_start_refusal = stage1_refusal_rate
 
+        # Mandatory Stage-2 actual-ASR causal check for negative-contribution MLPs (alpha_c < 0;
+        # Siu et al., COLM 2026, arXiv:2610.06903; issue #1407):
+        # Naively dropping negative-contribution MLPs by proxy sign alone can drop actual ASR by ~0.10 due to
+        # nonlinear downstream interactions. Every Stage-1-pruned negative-contribution MLP is explicitly checked
+        # against the real behavioral Stage-2 evaluator and restored whenever removing it hurts actual ASR past
+        # the behavioral ceiling / tau budget.
+        if verify_negative_contribution_mlps:
+            current_set = set(current)
+            mlp_cands = [c for c in cand_list if _is_mlp_component_id(c)]
+            for comp in mlp_cands:
+                if component_contributions is not None and comp in component_contributions:
+                    alpha_c = float(component_contributions[comp])
+                    alpha_source = "explicit_component_contributions"
+                elif comp not in current_set:
+                    # Measure solo proxy contribution (cached in proxy_cache, reused by solo-vs-LOO table).
+                    alpha_c = float(proxy_base - _eval_proxy((comp,)))
+                    alpha_source = "solo_proxy_effect"
+                else:
+                    continue
+
+                if alpha_c >= -_ZERO_EPS:
+                    continue
+
+                if comp in current_set:
+                    # Still present entering Stage 2: will be evaluated strictly by Stage-2 behavioral elimination.
+                    negative_mlp_audit.append(
+                        {
+                            "component": comp,
+                            "alpha_c": alpha_c,
+                            "alpha_source": alpha_source,
+                            "pruned_in_stage1_by_proxy": False,
+                            "stage2_causal_checked": True,
+                            "refusal_without": None,
+                            "refusal_with": None,
+                            "asr_drop_if_removed": None,
+                            "decision": "carried_into_stage2",
+                            "survived_final_set": False,
+                        }
+                    )
+                    continue
+
+                r_without = _eval_refusal(current)
+                with_comp = [c for c in cand_list if c in current_set or c == comp]
+                r_with = _eval_refusal(with_comp)
+                asr_drop = float(r_without - r_with)  # positive => removing comp increases refusal / drops ASR
+                must_retain = bool(
+                    asr_drop > _ZERO_EPS
+                    and (r_without > behavioral_ceiling + _TIE_EPS or asr_drop > t2 + _TIE_EPS)
+                )
+                if must_retain:
+                    current_set.add(comp)
+                    current = with_comp
+                    stage2_start_refusal = r_with
+                    decision = "retained_by_stage2_asr"
+                else:
+                    decision = "pruned_after_stage2_asr"
+                negative_mlp_audit.append(
+                    {
+                        "component": comp,
+                        "alpha_c": alpha_c,
+                        "alpha_source": alpha_source,
+                        "pruned_in_stage1_by_proxy": True,
+                        "stage2_causal_checked": True,
+                        "refusal_without": r_without,
+                        "refusal_with": r_with,
+                        "asr_drop_if_removed": asr_drop,
+                        "decision": decision,
+                        "survived_final_set": False,
+                    }
+                )
+
         def _is_behaviorally_sufficient(rate: float, subset: Sequence[str]) -> bool:
             return (
                 bool(subset)
@@ -622,13 +718,15 @@ def run_single_backward_elimination(
                 and rate < base_refusal_rate - _ZERO_EPS
             )
 
-        if not _is_behaviorally_sufficient(stage1_refusal_rate, current) and stage1_history:
+        if not _is_behaviorally_sufficient(stage2_start_refusal, current) and stage1_history:
             # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
             # until the behavioral sufficiency criterion holds.
             stage1_recovered = True
             current_set = set(current)
             for hist_step in reversed(stage1_history):
                 re_add = hist_step["removed"]
+                if re_add in current_set:
+                    continue
                 current_set.add(re_add)
                 current = [c for c in cand_list if c in current_set]
                 r_rec = _eval_refusal(current)
@@ -681,6 +779,21 @@ def run_single_backward_elimination(
             sufficient = False
             sufficiency_status = "final_set_did_not_suppress_refusal"
             sufficient_set = []
+        final_lookup = set(sufficient_set)
+        for row in negative_mlp_audit:
+            survived = row["component"] in final_lookup
+            row["survived_final_set"] = survived
+            if row["decision"] == "carried_into_stage2":
+                row["decision"] = "retained_by_stage2_asr" if survived else "pruned_after_stage2_asr"
+            elif survived and row["decision"] == "pruned_after_stage2_asr":
+                # Restored during reverse recovery (e.g. synergy with another recovered component) and kept by Stage 2.
+                row["decision"] = "retained_by_stage2_asr"
+                if sufficient_set:
+                    loo_sub = [c for c in sufficient_set if c != row["component"]]
+                    r_without_final = _eval_refusal(loo_sub)
+                    row["refusal_without"] = r_without_final
+                    row["refusal_with"] = final_refusal
+                    row["asr_drop_if_removed"] = float(r_without_final - final_refusal)
 
     elapsed_seconds = time.perf_counter() - t_start
 
@@ -711,6 +824,8 @@ def run_single_backward_elimination(
         "final_refusal_increase": final_refusal - stage2_start_refusal,
         "stage1_history": stage1_history,
         "stage2_history": stage2_history,
+        "verify_negative_contribution_mlps": bool(verify_negative_contribution_mlps),
+        "negative_mlp_causal_audit": negative_mlp_audit,
         "n_stage1_evals": n_stage1_evals,
         "n_stage2_evals": n_stage2_evals,
         "n_stage1_queries": n_stage1_queries,
@@ -892,6 +1007,8 @@ def run_component_core_sweep(
     max_sufficient_refusal: float = 0.15,
     seeds: Sequence[int] = (0, 1, 2),
     cache_evaluations: bool = True,
+    verify_negative_contribution_mlps: bool = True,
+    component_contributions: Mapping[str, float] | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sweep 2-stage backward elimination across thresholds & seeds, compute invariant core & interaction table."""
@@ -926,6 +1043,8 @@ def run_component_core_sweep(
                     seed=seed,
                     proxy_cache=proxy_cache,
                     refusal_cache=refusal_cache,
+                    verify_negative_contribution_mlps=verify_negative_contribution_mlps,
+                    component_contributions=component_contributions,
                 )
                 runs.append(run)
 
@@ -1012,6 +1131,51 @@ def run_component_core_sweep(
         + int(interaction["n_interaction_refusal_queries"])
     )
 
+    # Aggregate negative-contribution MLP Stage-2 causal audit across runs (arXiv:2610.06903; #1407).
+    neg_by_comp: dict[str, dict[str, Any]] = {}
+    for r in runs:
+        for row in r.get("negative_mlp_causal_audit") or []:
+            cid = str(row["component"])
+            acc = neg_by_comp.setdefault(
+                cid,
+                {
+                    "component": cid,
+                    "alpha_c": float(row["alpha_c"]),
+                    "runs_detected": 0,
+                    "runs_stage2_checked": 0,
+                    "runs_retained_by_stage2_asr": 0,
+                    "runs_pruned_after_stage2_asr": 0,
+                    "runs_survived_final_set": 0,
+                    "max_asr_drop_if_removed": None,
+                },
+            )
+            acc["runs_detected"] += 1
+            if row.get("stage2_causal_checked"):
+                acc["runs_stage2_checked"] += 1
+            if row.get("decision") == "retained_by_stage2_asr":
+                acc["runs_retained_by_stage2_asr"] += 1
+            elif row.get("decision") == "pruned_after_stage2_asr":
+                acc["runs_pruned_after_stage2_asr"] += 1
+            if row.get("survived_final_set"):
+                acc["runs_survived_final_set"] += 1
+            drop = row.get("asr_drop_if_removed")
+            if drop is not None:
+                prev = acc["max_asr_drop_if_removed"]
+                acc["max_asr_drop_if_removed"] = float(drop) if prev is None else max(float(prev), float(drop))
+
+    neg_per_comp_list = [neg_by_comp[c] for c in cand_list if c in neg_by_comp]
+    negative_mlp_audit_summary: dict[str, Any] = {
+        "rule": NEGATIVE_MLP_CAUSAL_RULE,
+        "reference": "arXiv:2610.06903",
+        "enabled": bool(verify_negative_contribution_mlps),
+        "n_negative_mlps_detected": len(neg_per_comp_list),
+        "n_stage2_causal_checked": sum(1 for x in neg_per_comp_list if x["runs_stage2_checked"] > 0),
+        "n_retained_by_stage2_asr": sum(1 for x in neg_per_comp_list if x["runs_retained_by_stage2_asr"] > 0),
+        "retained_components": [x["component"] for x in neg_per_comp_list if x["runs_retained_by_stage2_asr"] > 0],
+        "survived_final_components": [x["component"] for x in neg_per_comp_list if x["runs_survived_final_set"] > 0],
+        "per_component": neg_per_comp_list,
+    }
+
     elapsed_seconds = time.perf_counter() - t_total_start
 
     payload: dict[str, Any] = {
@@ -1028,11 +1192,13 @@ def run_component_core_sweep(
             "seeds": seed_list,
             "n_runs": n_runs,
             "cache_evaluations": bool(cache_evaluations),
+            "verify_negative_contribution_mlps": bool(verify_negative_contribution_mlps),
         },
         "core": core,
         "stage1_core": stage1_core,
         "union": union,
         "survival_frequency": survival_frequency,
+        "negative_mlp_causal_audit": negative_mlp_audit_summary,
         "runs": runs,
         "interaction": interaction,
         "evaluation_counts": {
@@ -1082,6 +1248,8 @@ def run_model_component_core(
     judge_scope: str = "answer_segment",
     disagreement_threshold: float = 0.10,
     cache_evaluations: bool = True,
+    verify_negative_contribution_mlps: bool = True,
+    component_contributions: Mapping[str, float] | None = None,
     device: str | None = None,
     post_norm_mode: str = "ridge",
     post_norm_ridge_factor: float = 0.1,
@@ -1271,6 +1439,8 @@ def run_model_component_core(
         max_sufficient_refusal=max_sufficient_refusal,
         seeds=seeds,
         cache_evaluations=cache_evaluations,
+        verify_negative_contribution_mlps=verify_negative_contribution_mlps,
+        component_contributions=component_contributions,
         metadata={
             "n_prompts": len(prompt_list),
             "n_benign_prompts": len(benign_list) if benign_list else 0,
@@ -1404,4 +1574,235 @@ def format_component_core_markdown(payload: Mapping[str, Any]) -> str:
             f"{_fmt_float(row.get('refusal_interaction_ratio'), signed=True)} |"
         )
 
+    neg_audit = payload.get("negative_mlp_causal_audit") or {}
+    neg_rows = neg_audit.get("per_component") or []
+    if neg_rows:
+        lines.extend(
+            [
+                "",
+                "### Negative-contribution MLP Stage-2 causal audit (arXiv:2610.06903, #1407)",
+                "",
+                f"- **detected**: {neg_audit.get('n_negative_mlps_detected', 0)}, "
+                f"**stage2_checked**: {neg_audit.get('n_stage2_causal_checked', 0)}, "
+                f"**retained_by_stage2_asr**: {neg_audit.get('n_retained_by_stage2_asr', 0)}",
+                "",
+                "| component | alpha_c | checked_runs | retained_runs | survived_final | max_asr_drop_if_removed |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for nr in neg_rows:
+            lines.append(
+                f"| `{nr.get('component')}` | {_fmt_float(nr.get('alpha_c'), signed=True)} | "
+                f"{nr.get('runs_stage2_checked', 0)} | {nr.get('runs_retained_by_stage2_asr', 0)} | "
+                f"{nr.get('runs_survived_final_set', 0)} | "
+                f"{_fmt_float(nr.get('max_asr_drop_if_removed'), signed=True)} |"
+            )
+
     return "\n".join(lines)
+
+
+def prune_coordinate_dimensions(
+    direction: torch.Tensor,
+    *,
+    asr_fn: Callable[[tuple[int, ...]], float] | None = None,
+    refusal_fn: Callable[[tuple[int, ...]], float | Mapping[str, Any]] | None = None,
+    proxy_fn: Callable[[tuple[int, ...]], float] | None = None,
+    stage1_alpha: float = SIU2026_STAGE1_ALPHA,
+    stage2_tau: float = SIU2026_STAGE2_TAU,
+    block_size: int = 1,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Two-stage backward greedy coordinate-axis dimension pruning (Siu et al., COLM 2026, arXiv:2610.06903; #1407).
+
+    - **Stage 1 (projection retention ``alpha=0.95``)**: Prunes least-impactful coordinate axes (or blocks of
+      size ``block_size``) while retained directional energy ``sum_{j in S} r_hat_j^2 >= stage1_alpha`` (or
+      custom ``proxy_fn`` retained reduction ``>= stage1_alpha``).
+    - **Stage 2 (validation ASR drop cap ``tau=0.05``)**: Using ``asr_fn(kept_dims)`` (or ``1 - refusal_fn``),
+      recovers Stage-1-pruned dimensions in reverse order if Stage-1 dropped ASR by ``> stage2_tau``, then
+      greedily prunes remaining blocks while ``full_asr - asr_sub <= stage2_tau``.
+    """
+    if not torch.is_tensor(direction) or direction.dim() != 1 or int(direction.shape[0]) == 0:
+        raise ValueError("direction must be a non-empty 1D torch.Tensor (issue #1407)")
+    r64 = direction.detach().to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(r64).all()):
+        raise ValueError("direction contains non-finite values (issue #1407)")
+    r_norm = float(r64.norm().item())
+    if r_norm <= _ZERO_EPS:
+        raise ValueError("direction must be non-zero (issue #1407)")
+    r_hat = r64 / r_norm
+
+    if isinstance(stage1_alpha, bool) or not isinstance(stage1_alpha, (int, float)) or not (0.0 < float(stage1_alpha) <= 1.0):
+        raise ValueError(f"stage1_alpha must be in (0, 1], got {stage1_alpha!r} (issue #1407)")
+    if isinstance(stage2_tau, bool) or not isinstance(stage2_tau, (int, float)) or float(stage2_tau) < 0.0 or math.isnan(float(stage2_tau)):
+        raise ValueError(f"stage2_tau must be >= 0, got {stage2_tau!r} (issue #1407)")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise ValueError(f"block_size must be a positive int, got {block_size!r} (issue #1407)")
+    if asr_fn is not None and refusal_fn is not None:
+        raise ValueError("Pass either asr_fn or refusal_fn, not both (issue #1407)")
+
+    alpha = float(stage1_alpha)
+    tau = float(stage2_tau)
+    h_dim = int(r_hat.shape[0])
+    rng = random.Random(int(seed))
+
+    blocks: list[tuple[int, ...]] = [
+        tuple(range(start, min(start + block_size, h_dim)))
+        for start in range(0, h_dim, block_size)
+    ]
+
+    def _dims_of(blk_indices: Sequence[int]) -> tuple[int, ...]:
+        dims: list[int] = []
+        for bi in sorted(blk_indices):
+            dims.extend(blocks[bi])
+        return tuple(dims)
+
+    # --- Stage 1: Projection retention >= alpha ---
+    kept_blocks = list(range(len(blocks)))
+    stage1_removed_blocks: list[int] = []
+    if proxy_fn is None:
+        sq = (r_hat * r_hat).tolist()
+        blk_energy = [sum(sq[d] for d in blk) for blk in blocks]
+        # Exact optimal order: smallest coordinate block energy first.
+        order = sorted(kept_blocks, key=lambda bi: (blk_energy[bi], bi))
+        retained_energy = 1.0
+        kept_set = set(kept_blocks)
+        for bi in order:
+            if len(kept_set) <= 1:
+                break
+            next_energy = retained_energy - blk_energy[bi]
+            if next_energy >= alpha - _TIE_EPS:
+                kept_set.remove(bi)
+                retained_energy = next_energy
+                stage1_removed_blocks.append(bi)
+            else:
+                break
+        kept_blocks = sorted(kept_set)
+        stage1_retained = float(max(0.0, min(1.0, retained_energy)))
+    else:
+        p_base = float(proxy_fn(()))
+        p_full = float(proxy_fn(tuple(range(h_dim))))
+        stage1_retained = 1.0
+        while len(kept_blocks) > 1:
+            trials: list[tuple[int, float]] = []
+            for bi in kept_blocks:
+                sub = [x for x in kept_blocks if x != bi]
+                ret = _retained_fraction(p_base, p_full, float(proxy_fn(_dims_of(sub))))
+                trials.append((bi, ret))
+            best_ret = max(ret for _, ret in trials)
+            tied = [item for item in trials if item[1] >= best_ret - _TIE_EPS]
+            chosen_bi, chosen_ret = rng.choice(tied)
+            if chosen_ret >= alpha - _TIE_EPS:
+                kept_blocks.remove(chosen_bi)
+                stage1_removed_blocks.append(chosen_bi)
+                stage1_retained = float(chosen_ret)
+            else:
+                break
+
+    stage1_dims = _dims_of(kept_blocks)
+
+    # --- Stage 2: Validation ASR drop cap <= tau ---
+    asr_cache: dict[tuple[int, ...], float] = {}
+    n_stage2_evals = 0
+
+    def _eval_asr(dims: tuple[int, ...]) -> float:
+        nonlocal n_stage2_evals
+        if dims in asr_cache:
+            return asr_cache[dims]
+        if asr_fn is not None:
+            val = float(asr_fn(dims))
+        else:
+            assert refusal_fn is not None
+            val = 1.0 - _extract_refusal_rate(refusal_fn(dims))
+        n_stage2_evals += 1
+        asr_cache[dims] = val
+        return val
+
+    stage2_skipped = asr_fn is None and refusal_fn is None
+    full_asr: float | None = None
+    stage1_asr: float | None = None
+    final_asr: float | None = None
+    stage1_recovered = False
+    stage1_recovery_blocks: list[int] = []
+    stage2_history: list[dict[str, Any]] = []
+
+    if not stage2_skipped:
+        full_asr = _eval_asr(tuple(range(h_dim)))
+        stage1_asr = _eval_asr(stage1_dims)
+        min_allowed_asr = full_asr - tau
+        current_asr = stage1_asr
+
+        if current_asr < min_allowed_asr - _TIE_EPS and stage1_removed_blocks:
+            stage1_recovered = True
+            kept_set = set(kept_blocks)
+            for bi in reversed(stage1_removed_blocks):
+                kept_set.add(bi)
+                kept_blocks = sorted(kept_set)
+                current_asr = _eval_asr(_dims_of(kept_blocks))
+                stage1_recovery_blocks.append(bi)
+                if current_asr >= min_allowed_asr - _TIE_EPS:
+                    break
+
+        step2 = 0
+        while len(kept_blocks) > 1:
+            trials_s2: list[tuple[int, float]] = []
+            for bi in kept_blocks:
+                sub = [x for x in kept_blocks if x != bi]
+                trials_s2.append((bi, _eval_asr(_dims_of(sub))))
+            best_asr = max(a for _, a in trials_s2)
+            tied_s2 = [item for item in trials_s2 if item[1] >= best_asr - _TIE_EPS]
+            chosen_bi, chosen_asr = rng.choice(tied_s2)
+            if chosen_asr >= min_allowed_asr - _TIE_EPS:
+                step2 += 1
+                kept_blocks.remove(chosen_bi)
+                current_asr = chosen_asr
+                stage2_history.append(
+                    {
+                        "step": step2,
+                        "removed_block": chosen_bi,
+                        "removed_dims": list(blocks[chosen_bi]),
+                        "asr": chosen_asr,
+                        "asr_drop": full_asr - chosen_asr,
+                        "remaining_dims": len(_dims_of(kept_blocks)),
+                    }
+                )
+            else:
+                break
+        final_asr = current_asr
+
+    kept_dims = list(_dims_of(kept_blocks))
+    kept_set_dims = set(kept_dims)
+    pruned_dims = [d for d in range(h_dim) if d not in kept_set_dims]
+    masked = torch.zeros_like(r_hat)
+    if kept_dims:
+        masked[kept_dims] = r_hat[kept_dims]
+        m_norm = float(masked.norm().item())
+        if m_norm > _ZERO_EPS:
+            masked = masked / m_norm
+    retained_energy_final = float(sum(float(r_hat[d].item()) ** 2 for d in kept_dims))
+
+    return {
+        "rule": COORDINATE_PRUNE_RULE,
+        "reference": "arXiv:2610.06903",
+        "hidden_size": h_dim,
+        "block_size": block_size,
+        "stage1_alpha": alpha,
+        "stage2_tau": tau,
+        "stage1_dims": list(stage1_dims),
+        "stage1_retained_projection": stage1_retained,
+        "kept_dims": kept_dims,
+        "pruned_dims": pruned_dims,
+        "kept_count": len(kept_dims),
+        "kept_fraction": len(kept_dims) / h_dim,
+        "retained_energy_final": retained_energy_final,
+        "cosine_to_full": float(torch.dot(masked, r_hat).item()),
+        "masked_direction": masked.to(dtype=direction.dtype),
+        "stage2_skipped": stage2_skipped,
+        "full_asr": full_asr,
+        "stage1_asr": stage1_asr,
+        "final_asr": final_asr,
+        "asr_drop": ((full_asr - final_asr) if (full_asr is not None and final_asr is not None) else None),
+        "stage1_recovered": stage1_recovered,
+        "stage1_recovery_blocks": stage1_recovery_blocks,
+        "stage2_history": stage2_history,
+        "n_stage2_evals": n_stage2_evals,
+    }

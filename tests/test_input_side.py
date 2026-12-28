@@ -48,7 +48,7 @@ def test_the_input_side_is_named_by_the_names_the_model_put(tiny_model_and_token
         raise AssertionError("expected ValueError")
     except ValueError as exc:
         assert "not one of" in str(exc) and "out+qkv" in str(exc)
-    assert TARGETS == ("out", "out+qkv") and len(INPUT_ATTENTION_SUFFIXES) >= 4
+    assert TARGETS == ("out", "out+v", "out+qkv") and len(INPUT_ATTENTION_SUFFIXES) >= 4
 
 
 def test_the_input_side_takes_a_column_out_not_a_row():

@@ -56,6 +56,18 @@ MLP_BLOCK_NAMES = ("mlp", "shared_mlp", "feed_forward", "ffn")
 # `W (I - r r^T)` acts on every output row alike, so the row order inside the fused tensor does not matter:
 # Phi-3 `qkv_proj`, GPT-NeoX `query_key_value`, DBRX `Wqkv`, and the linear-attention `in_proj_qkv` of Qwen3.5
 # (issue #485).
+# Value-only (OV-priority) input-side projections (HaRD, Piao et al., 2026, arXiv:2612.37759; issue #1407):
+# `v_proj` reads the residual strictly for the Value (OV) path while keeping `k_proj`/`q_proj` bit-invariant.
+# In MLA models, `kv_a_proj_with_mqa` reads the residual (and carries the compressed KV latent feeding Value,
+# coupled with compressed K + k_R; noted explicitly in `mla_value_path_notes`), while `kv_b_proj` reads the
+# low-rank latent (`in_features != hidden_size`) so `find_edit_modules` filters it transparently by width.
+INPUT_VALUE_ATTENTION_SUFFIXES = ("v_proj", "kv_a_proj_with_mqa", "kv_b_proj")
+# Query/Key-only projections excluded under `targets="out+v"` (kept bit-invariant per HaRD arXiv:2612.37759).
+INPUT_QK_ONLY_SUFFIXES = ("q_proj", "k_proj", "q_a_proj", "q_b_proj", "q_nope_proj", "q_latent_proj")
+# Fused QKV projections: under `targets="out+qkv"` all rows are edited uniformly; under `targets="out+v"`
+# they are NOT silently mutated whole-tensor (doing so would alter Q/K rows and pre-hooks cannot separate V
+# from Q/K), and instead are recorded in `fused_qkv_audit` with slice-layout diagnostics & explicit skip reason.
+FUSED_QKV_SUFFIXES = ("qkv_proj", "query_key_value", "Wqkv", "in_proj_qkv")
 INPUT_ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "q_a_proj", "kv_a_proj_with_mqa",
                             "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj",
                             "qkv_proj", "query_key_value", "Wqkv", "in_proj_qkv")
@@ -70,7 +82,98 @@ INPUT_PROJECTIONS_LEFT_OUT = {
     "in_proj_b": "the tensor holds the beta coefficient, not q, k or v",
     "in_proj_a": "the tensor holds the decay coefficient, not q, k or v",
 }
-TARGETS = ("out", "out+qkv")
+# `out+v` edits output projections + Value (OV) path while keeping k_proj/q_proj bit-invariant (HaRD, #1407);
+# `out+qkv` is preserved as an explicit opt-in comparison mode covering Q, K, and V input projections (#144).
+TARGETS = ("out", "out+v", "out+qkv")
+INPUT_SIDE_TARGETS = ("out+v", "out+qkv")
+
+
+def target_has_input_side(targets: str | None) -> bool:
+    """Whether ``targets`` edits attention input-side projections (``out+v`` or ``out+qkv``; issue #1407)."""
+    return (targets or "out") in INPUT_SIDE_TARGETS
+
+
+def input_attention_suffixes_for_target(targets: str | None) -> tuple[str, ...]:
+    """Return the attention input-side leaf suffixes targeted by ``targets`` (issue #1407)."""
+    t = targets or "out"
+    if t == "out+v":
+        return INPUT_VALUE_ATTENTION_SUFFIXES
+    if t == "out+qkv":
+        return INPUT_ATTENTION_SUFFIXES
+    return ()
+
+
+def fused_qkv_value_slice_info(config: Any, module: torch.nn.Linear, leaf: str) -> dict[str, Any]:
+    """Inspect a fused QKV linear module under ``targets='out+v'`` and record sliceability & skip reason (#1407).
+
+    A pre-hook on a fused QKV module modifies the shared input ``x`` seen by Q, K, and V simultaneously, and
+    row layouts vary across model families (contiguous ``[Q|K|V]`` in Phi-3 vs per-head interleaved in GPT-NeoX).
+    Therefore ``targets='out+v'`` never mutates fused QKV tensors whole-tensor; it records whether a family-known
+    contiguous Value row slice exists along with the explicit skip reason directing callers to explicit opt-in
+    ``targets='out+qkv'``.
+    """
+    mtypes = model_types_of(config)
+    text_cfg = config.get_text_config() if (config is not None and hasattr(config, "get_text_config")) else config
+    if isinstance(text_cfg, dict):
+        n_heads = text_cfg.get("num_attention_heads")
+        n_kv = text_cfg.get("num_key_value_heads", n_heads)
+        head_dim = text_cfg.get("head_dim")
+        hidden = text_cfg.get("hidden_size")
+    else:
+        n_heads = getattr(text_cfg, "num_attention_heads", None)
+        n_kv = getattr(text_cfg, "num_key_value_heads", n_heads)
+        head_dim = getattr(text_cfg, "head_dim", None)
+        hidden = getattr(text_cfg, "hidden_size", None)
+    if head_dim is None and n_heads and hidden and int(hidden) % int(n_heads) == 0:
+        head_dim = int(hidden) // int(n_heads)
+
+    out_features = int(module.out_features)
+    layout = "unknown"
+    v_slice: list[int] | None = None
+    weight_slice_editable = False
+    if any(mt in ("phi3", "phi3_v") for mt in mtypes) and leaf == "qkv_proj" and n_heads and n_kv and head_dim:
+        q_dim = int(n_heads) * int(head_dim)
+        kv_dim = int(n_kv) * int(head_dim)
+        if q_dim + 2 * kv_dim == out_features:
+            layout = "contiguous_q_k_v"
+            v_slice = [q_dim + kv_dim, out_features]
+            weight_slice_editable = True
+    elif any(mt in ("gpt_neox",) for mt in mtypes) and leaf == "query_key_value":
+        layout = "interleaved_per_head"
+    elif leaf == "in_proj_qkv":
+        layout = "linear_attention_fused_qkv"
+
+    reason = (
+        f"fused QKV projection `{leaf}` (layout={layout}, out_features={out_features}) is skipped under "
+        "targets='out+v' to keep Key/Query rows bit-invariant and preserve weight/hook/export equivalence "
+        "(pre-hooks on fused QKV cannot separate Value from Q/K; HaRD arXiv:2612.37759, issue #1407). "
+        "Use explicit opt-in targets='out+qkv' to edit fused QKV projections."
+    )
+    return {
+        "leaf": leaf,
+        "layout": layout,
+        "out_features": out_features,
+        "in_features": int(module.in_features),
+        "weight_slice_editable": weight_slice_editable,
+        "v_row_slice": v_slice,
+        "hook_pre_input_separable": False,
+        "action": "skipped",
+        "reason": reason,
+    }
+
+
+def _is_vlm_config(config: Any, decoder_path: str | None) -> bool:
+    if decoder_path and "language_model" in decoder_path:
+        return True
+    if config is None:
+        return False
+    if isinstance(config, dict):
+        return bool(config.get("vision_config") or config.get("visual") or config.get("image_token_id") is not None)
+    return bool(
+        getattr(config, "vision_config", None) is not None
+        or getattr(config, "visual", None) is not None
+        or getattr(config, "image_token_id", None) is not None
+    )
 # Post-norm model families: arch -> the norm each side's update passes before it is added to the residual, read
 # from the decoder layer's forward in transformers. A name is not read across families: GLM-4 names its norms
 # `post_self_attn_layernorm` and `post_mlp_layernorm`, and its `post_attention_layernorm` is the norm before the MLP
@@ -474,6 +577,10 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     attn, mlp, fused, excluded = [], [], [], []
     attn_in: list[str] = []
     input_layers: set[int] = set()
+    fused_qkv_audit: list[dict[str, Any]] = []
+    mla_value_path_notes: list[dict[str, Any]] = []
+    has_input_side = target_has_input_side(targets)
+    active_input_suffixes = input_attention_suffixes_for_target(targets)
     count, count_named_by = expert_count_from(config)
     named_by = (f"the shape the parameter carries against the expert count {count_named_by}" if count is not None
                 else "the shape the parameter carries, with no expert count put by the config or its text block")
@@ -498,7 +605,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
         if leaf in ATTENTION_SUFFIXES:
             attn.append(name)
             continue
-        if targets == "out+qkv" and leaf in INPUT_ATTENTION_SUFFIXES:
+        if has_input_side and leaf in active_input_suffixes:
             # On MLA the projections named here read a low-rank latent, not the residual stream, so the input width
             # is not the length the direction carries and the projection cannot be formed on the module. The name is
             # matched, and the module is named as not reached instead of read as an edit on another axis (issue
@@ -519,13 +626,48 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                 layer = _decoder_layer_number(name)
                 if layer is not None:
                     input_layers.add(layer)
+                if targets == "out+v" and leaf == "kv_a_proj_with_mqa":
+                    mla_value_path_notes.append({
+                        "name": name,
+                        "leaf": leaf,
+                        "note": (
+                            "MLA compressed-KV input projection `kv_a_proj_with_mqa` carries the shared KV latent "
+                            "(feeding Value via kv_b_proj) alongside compressed K and RoPE k_R; included under "
+                            "targets='out+v' as the residual-width MLA Value path while q_a_proj remains untouched "
+                            "(issue #1407)."
+                        ),
+                    })
             else:
                 excluded.append({"name": name, "kind": "input_projection",
                                  "reason": (f"the module reads {module.in_features} inputs, not the residual width "
                                             f"{hidden} the direction carries, so the input edit cannot be read on it "
                                             "(issue #144, review round 2)")})
             continue
-        if targets == "out+qkv" and _reads_the_residual_in_attention(model, name, module):
+        if targets == "out+v" and leaf in FUSED_QKV_SUFFIXES:
+            info = fused_qkv_value_slice_info(config, module, leaf)
+            info_with_name = {"name": name, **info}
+            fused_qkv_audit.append(info_with_name)
+            excluded.append({
+                "name": name,
+                "kind": "input_projection_fused_qkv_skipped",
+                "slice_editable": info["weight_slice_editable"],
+                "v_row_slice": info["v_row_slice"],
+                "layout": info["layout"],
+                "reason": info["reason"],
+            })
+            continue
+        if targets == "out+v" and leaf in INPUT_QK_ONLY_SUFFIXES:
+            excluded.append({
+                "name": name,
+                "kind": "input_projection_excluded_by_target",
+                "reason": (
+                    f"targets='out+v' (OV-priority mode) edits Value projections only and keeps `{leaf}` "
+                    "bit-invariant (HaRD, arXiv:2612.37759, issue #1407); use explicit opt-in targets='out+qkv' "
+                    "for Q/K/V comparison."
+                ),
+            })
+            continue
+        if has_input_side and _reads_the_residual_in_attention(model, name, module):
             # A projection in the attention block that reads the residual and carries a name the input side does
             # not edit is named, with the reason, so the record does not read the layer as edited on its input
             # side (issue #485).
@@ -534,7 +676,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                                         "every row, would change more than q, k and v (issue #485)"
                                         if leaf in INPUT_PROJECTIONS_LEFT_OUT else
                                         f"the module reads the residual inside the attention block, but `{leaf}` is "
-                                        "not a name the input side reads as q, k or v, so it was not edited "
+                                        "not a name the input side reads for this target, so it was not edited "
                                         "(issue #485)")})
             continue
         kind = "gate" if is_gate(name) else classify_expert(name)
@@ -585,7 +727,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
         fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
                       if not fused else "the parameters named above")
     layers_without_input = []
-    if targets == "out+qkv":
+    if has_input_side:
         output_layers = {_decoder_layer_number(name) for name in attn} - {None}
         layers_without_input = sorted(output_layers - input_layers)
     # The path the input side reads through, per module (issue #508). A run that read no input side names no path,
@@ -593,25 +735,39 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     from .input_gain import INPUT_GAIN_RULE, input_gain_record
 
     input_gain_block: dict[str, Any] | None = None
-    if targets == "out+qkv" and attn_in and classify_input:
+    if has_input_side and attn_in and classify_input:
         width, _ = hidden_size_from(model.config)
         if width is not None:
             input_gain_block = input_gain_record(model, attn_in, int(width), mode=input_gain_mode,
                                                  verify=path_check)
+    vlm_key_caveat = (
+        "Multimodal/VLM config detected: HaRD's Key-space non-causality (arXiv:2612.37759) was verified on text "
+        "LLMs, whereas VLMs exhibit Key row-identity effects on visual label switching (arXiv:2612.28565). "
+        "Only text-decoder layers are edited; validate out+v vs out+qkv empirically on VLM tasks (issue #1407)."
+        if (has_input_side and _is_vlm_config(config, decoder_path))
+        else None
+    )
     return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
             "fused_note": fused_note, "excluded": excluded,
-            # The input side the run named, and the name family each module came from (issue #144). A run that
+            # The input side the run named, and the name family each module came from (issue #144, #1407). A run that
             # named `out` read no input side, which is not read as an input side that matched nothing.
             "attn_in": attn_in,
             "targets": targets,
             "targets_named_by": ("the flag the run named" if targets != "out" else
                                  "the run read the output side only; this is the rule every recorded run used, not "
                                  "a value the call named (issue #144)"),
-            "input_side_named_by": ("the names the model put on the projections that read the residual"
-                                    if attn_in else "no input-side module was named by the target the run chose"),
-            # A hybrid model edits the input side only on the layers whose projections carry a name it reads as q,
-            # k or v, so the layers whose output side is edited and whose input side is not are named (issue #485).
+            "input_side_named_by": (
+                ("the Value (OV) input projections (`v_proj` / MLA Value path; k_proj & q_proj kept bit-invariant; "
+                 "HaRD arXiv:2612.37759, issue #1407)" if targets == "out+v" else
+                 "the names the model put on the projections that read the residual (explicit opt-in QKV mode)")
+                if attn_in else "no input-side module was named by the target the run chose"
+            ),
+            # A hybrid model edits the input side only on the layers whose projections carry a name it reads for
+            # this target, so the layers whose output side is edited and whose input side is not are named (#485).
             "layers_without_input_side": layers_without_input,
+            "fused_qkv_audit": fused_qkv_audit,
+            "mla_value_path_notes": mla_value_path_notes,
+            "vlm_key_caveat": vlm_key_caveat,
             "streams": multi_stream,
             "block_input_mode": mhc_block_input,
             # The path the input side reads through, per module, with the rule this code put (issue #508). A run
@@ -621,26 +777,36 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                 "no input side was read, so no path was classified (issue #508)"),
             "input_gain_named_by": ("the classification this code read per module (issue #508)" if input_gain_block
                                     else "the caller resolved the names alone, so no path was read (issue #600)"
-                                    if targets == "out+qkv" and attn_in and not classify_input
+                                    if has_input_side and attn_in and not classify_input
                                     else "no input-side module was named by the target the run chose, so no path was "
                                          "read"),
         }
 
 
 def refuse_empty_input_side(modules: dict) -> None:
-    """Raise when the run named the input side and no module carries it (issue #485).
+    """Raise when the run named the input side and no module carries it (issue #485, #1407).
 
     Every trial the search would run on the input side changes nothing, and the strength it picks would be recorded
     on no module, so the search does not start. `find_edit_modules` itself returns the empty side, so a reader that
     only names what a model carries still gets the record.
     """
-    if modules.get("targets") != "out+qkv" or modules.get("attn_in"):
+    t = modules.get("targets")
+    if not target_has_input_side(t) or modules.get("attn_in"):
         return
     left_out = [e["name"] for e in modules.get("excluded") or []
                 if str(e.get("kind", "")).startswith("input_projection")]
-    raise ValueError("the run named the input side (out+qkv), but no projection in the text decoder carries a name "
-                     f"the input side reads as q, k or v ({', '.join(INPUT_ATTENTION_SUFFIXES)}) at the residual "
-                     f"width. Projections left out: {left_out[:6]} (issue #485)")
+    expected = input_attention_suffixes_for_target(t)
+    fused_hint = (
+        " Fused QKV projections are skipped under out+v to keep k_proj/q_proj bit-invariant; use explicit "
+        "opt-in targets='out+qkv' to edit fused QKV tensors."
+        if (t == "out+v" and modules.get("fused_qkv_audit"))
+        else ""
+    )
+    raise ValueError(
+        f"the run named the input side ({t}), but no projection in the text decoder carries a name "
+        f"the input side reads ({', '.join(expected)}) at the residual width. Projections left out: "
+        f"{left_out[:6]}.{fused_hint} (issue #485, #1407)"
+    )
 
 
 def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, input_active: bool = True,

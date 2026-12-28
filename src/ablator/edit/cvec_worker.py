@@ -154,7 +154,9 @@ def check_cvec_equivalence(
                 "commutes with row-side projection (issue #258); verify the final chosen candidate with apply_edit"
             ),
         }
-    if norm_mode == "none" and targets == "out+qkv" and input_gain_mode == "ignore":
+    from .weights import target_has_input_side
+
+    if norm_mode == "none" and target_has_input_side(targets) and input_gain_mode == "ignore":
         return {
             "supported": True,
             "exact": True,
@@ -165,8 +167,8 @@ def check_cvec_equivalence(
             "has_post_norm_gammas": False,
             "projection_mode": projection_mode,
             "reason": (
-                "exact equivalence: under norm_mode='none', targets='out+qkv', and input_gain='ignore', output hooks "
-                "plus input pre-hooks before q/k/v projections equal apply_edit"
+                f"exact equivalence: under norm_mode='none', targets={targets!r}, and input_gain='ignore', output hooks "
+                "plus input pre-hooks before targeted attention input projections equal apply_edit"
             ),
         }
     return {
@@ -244,6 +246,7 @@ class CvecSpec:
     mlp_alphas: dict[int, float] = field(default_factory=dict)
     input_alphas: dict[int, float] = field(default_factory=dict)
     moe_experts: str = "all"
+    targets: str = "out+qkv"
     rank: int = 1
     trial_id: str | None = None
 
@@ -278,6 +281,7 @@ class CvecSpec:
         payload: dict[str, Any] = {
             "version": 1,
             "moe_experts": self.moe_experts,
+            "targets": self.targets,
             "rank": int(self.rank),
             "attn_alphas": {str(k): float(v) for k, v in self.attn_alphas.items()},
             "mlp_alphas": {str(k): float(v) for k, v in self.mlp_alphas.items()},
@@ -309,6 +313,7 @@ class CvecSpec:
             mlp_alphas=mlp,
             input_alphas=inp,
             moe_experts=str(payload.get("moe_experts") or "all"),
+            targets=str(payload.get("targets") or "out+qkv"),
             rank=int(payload.get("rank") or 1),
             trial_id=payload.get("trial_id"),
         )
@@ -324,6 +329,7 @@ def build_cvec_spec(
     excluded_layers: set[int] | list[int] | None = None,
     rows_by_layer: Mapping[int, int] | None = None,
     moe_experts: str = "all",
+    targets: str = "out+qkv",
     trial_id: str | None = None,
 ) -> CvecSpec:
     """Construct a `CvecSpec` from `StrengthSearch` parameters (`direction`, kernel weights, strengths, exclusions)."""
@@ -360,6 +366,7 @@ def build_cvec_spec(
             mlp_alphas=mlp_alphas,
             input_alphas=input_alphas,
             moe_experts=moe_experts,
+            targets=targets,
             rank=1,
             trial_id=trial_id,
         )
@@ -371,6 +378,7 @@ def build_cvec_spec(
         mlp_alphas=mlp_alphas,
         input_alphas=input_alphas,
         moe_experts=moe_experts,
+        targets=targets,
         rank=rank,
         trial_id=trial_id,
     )
@@ -559,16 +567,20 @@ class CvecHookManager:
                 return self._apply_output(output, layer, alpha) if alpha != 0.0 else output
             return _hook
 
-        def _make_attn_in_pre_hook(layer: int):
+        from .weights import input_attention_suffixes_for_target
+
+        def _make_attn_in_pre_hook(layer: int, leaf: str):
             def _pre_hook(_mod, args):
                 spec = self._spec
                 if spec is None or not args:
+                    return None
+                if leaf not in input_attention_suffixes_for_target(spec.targets):
                     return None
                 alpha = spec.input_alphas.get(layer, 0.0)
                 if alpha == 0.0 or not isinstance(args[0], torch.Tensor):
                     return None
                 basis = self._get_basis(layer, args[0].device)
-                if basis is None:
+                if basis is None or int(args[0].shape[-1]) != int(basis.shape[-1]):
                     return None
                 return (project_tensor(args[0], basis, alpha), *args[1:])
             return _pre_hook
@@ -581,8 +593,9 @@ class CvecHookManager:
             self._handles.append(mod.register_forward_hook(_make_moe_block_hook(layer)))
         for layer, _name, mod in self._targets["mlp_moe_shared"]:
             self._handles.append(mod.register_forward_hook(_make_moe_shared_hook(layer)))
-        for layer, _name, mod in self._targets["attn_in"]:
-            self._handles.append(mod.register_forward_pre_hook(_make_attn_in_pre_hook(layer)))
+        for layer, name, mod in self._targets["attn_in"]:
+            leaf = name.rsplit(".", 1)[-1]
+            self._handles.append(mod.register_forward_pre_hook(_make_attn_in_pre_hook(layer, leaf)))
 
         self._installed = True
         return self.target_counts()

@@ -256,16 +256,22 @@ def collect_hidden_states(
     device: str | None = None,
     progress: Callable[[int, int], None] | None = None,
     last_row_before_norm: bool = False,
+    token_offset: int = -1,
 ) -> torch.Tensor:
-    """Collect per-layer residual vectors at the final token position.
+    """Collect per-layer residual vectors at the requested negative ``token_offset`` (default ``-1``).
 
     Returns a tensor of shape (num_layers + 1, num_prompts, hidden_size):
-    index l < L is the residual stream entering layer l (hidden_states[l][..., -1, :]). Index L is what
+    index l < L is the residual stream entering layer l (hidden_states[l][..., token_offset, :]). Index L is what
     transformers puts last in `hidden_states`: the state after the final norm, not a residual (issue #249,
     issue #382). `last_row_before_norm` puts the residual the final norm reads there instead, taken by a hook on
     the input of that norm, so it does not depend on where the model keeps its decoder layers (PR #420 review
-    round 2).
+    round 2). ``token_offset`` must be a negative int (e.g. ``-1`` for final token, ``-2`` for Llama refusal peak
+    selected by HaRD Eq.1; issue #1407); because batching uses left-padding, valid tokens are right-aligned and
+    every prompt's valid length is verified to be ``>= -token_offset``.
     """
+    if isinstance(token_offset, bool) or not isinstance(token_offset, int) or token_offset >= 0:
+        raise ValueError(f"token_offset must be a negative int (e.g. -1, -2), got {token_offset!r} (issue #1407)")
+    min_valid_len = -int(token_offset)
     device = device or real_device(model)
     prompts = prompt_set.prompts
     all_states: list[torch.Tensor] = []
@@ -289,7 +295,13 @@ def collect_hidden_states(
                              f"({', '.join(FINAL_NORM_NAMES)}), so the residual it reads cannot be taken (issue #382)")
 
         def keep(module, args):
-            captured.append(args[0][:, -1, :])
+            t = args[0]
+            if int(t.shape[1]) < min_valid_len:
+                raise ValueError(
+                    f"sequence length {int(t.shape[1])} is shorter than required -token_offset={min_valid_len} "
+                    "(issue #1407)"
+                )
+            captured.append(t[:, token_offset, :])
 
         handle = norm.register_forward_pre_hook(keep)
 
@@ -300,6 +312,15 @@ def collect_hidden_states(
             for start in range(0, len(prompts), batch_size):
                 batch = prompts[start : start + batch_size]
                 inputs = _build_inputs(tokenizer, batch, device)
+                attn_mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+                if torch.is_tensor(attn_mask) and attn_mask.dim() == 2:
+                    row_lens = attn_mask.to(torch.long).sum(dim=-1)
+                    if bool((row_lens < min_valid_len).any()):
+                        shortest = int(row_lens.min().item())
+                        raise ValueError(
+                            f"prompt sequence has only {shortest} valid token(s), shorter than required "
+                            f"-token_offset={min_valid_len} (issue #1407)"
+                        )
                 captured.clear()
                 if hc_capture is not None:
                     hc_capture.clear()
@@ -308,10 +329,15 @@ def collect_hidden_states(
                 else:
                     outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
                     hidden_states = outputs.hidden_states
+                if hidden_states and int(hidden_states[0].shape[1]) < min_valid_len:
+                    raise ValueError(
+                        f"sequence length {int(hidden_states[0].shape[1])} is shorter than required "
+                        f"-token_offset={min_valid_len} (issue #1407)"
+                    )
                 # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]. When every layer sits on the same device,
                 # stack on device first so only one host transfer runs per batch; across multi-GPU splits move each slice
                 # to CPU before stacking (issue #1069, PR #1093 review round 1).
-                slices = [h[:, -1, :] for h in hidden_states]
+                slices = [h[:, token_offset, :] for h in hidden_states]
                 if len({s.device for s in slices}) == 1:
                     stacked = torch.stack(slices).to(torch.float32).cpu()
                 else:
@@ -342,3 +368,503 @@ def collect_hidden_states(
                              "the empty stack with (issue #193)")
         return torch.empty((layers + 1, 0, int(config.hidden_size)), dtype=torch.float32)
     return torch.cat(all_states, dim=1)  # (L+1, N, hidden)
+
+
+# ---------------------------------------------------------------------------
+# HaRD Eq.1 Harmfulness-then-Refusal Trajectory & Extraction-Position Selection
+# (Piao et al., 2026, arXiv:2612.37759; issue #1407)
+# ---------------------------------------------------------------------------
+
+HARD_DEFAULT_QUANTILE = 0.95
+HARD_TRAJECTORY_RULE = "hard_eq1_harmfulness_then_refusal_v1"
+
+
+@torch.no_grad()
+def collect_sequence_hidden_states(
+    model,
+    tokenizer,
+    prompt_set: PromptSet | list[str],
+    *,
+    batch_size: int = 8,
+    device: str | None = None,
+    max_tail_tokens: int | None = None,
+    last_row_before_norm: bool = False,
+) -> list[torch.Tensor]:
+    """Collect per-prompt unpadded sequence hidden states ``[(L+1, T_i, H), ...]`` on CPU float32 (#1407).
+
+    Respects ``attention_mask`` so left-padded tokens are stripped cleanly before trajectory scoring.
+    """
+    prompts = list(prompt_set.prompts) if isinstance(prompt_set, PromptSet) else list(prompt_set)
+    if max_tail_tokens is not None and (
+        isinstance(max_tail_tokens, bool) or not isinstance(max_tail_tokens, int) or max_tail_tokens < 1
+    ):
+        raise ValueError(f"max_tail_tokens must be a positive int or None, got {max_tail_tokens!r} (issue #1407)")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive int, got {batch_size!r} (issue #1407)")
+    if not prompts:
+        return []
+
+    dev = device or real_device(model)
+    captured: list[torch.Tensor] = []
+    handle = None
+    if last_row_before_norm:
+        norm = final_norm_module(model)
+        if norm is None:
+            raise ValueError(
+                "the model puts no final norm under a name the run reads "
+                f"({', '.join(FINAL_NORM_NAMES)}), so last_row_before_norm cannot be read (issue #382, #1407)"
+            )
+
+        def _keep_seq(_mod, args):
+            captured.append(args[0].detach())
+
+        handle = norm.register_forward_pre_hook(_keep_seq)
+
+    out_seqs: list[torch.Tensor] = []
+    fwd_kw = forward_no_cache_kwargs(model)
+    try:
+        for start in range(0, len(prompts), batch_size):
+            batch = prompts[start : start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, dev)
+            attn_mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+            captured.clear()
+            outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
+            raw_hs = getattr(outputs, "hidden_states", None)
+            if not raw_hs:
+                raise ValueError("model forward returned no hidden_states for sequence collection (issue #1407)")
+            hidden_states = list(raw_hs)
+            if last_row_before_norm:
+                expected_calls = _expected_final_norm_calls(model)
+                if len(captured) not in (1, expected_calls):
+                    raise ValueError(
+                        f"the final norm ran {len(captured)} times in one forward, so its sequence input "
+                        "cannot be read cleanly (issue #382, #1407)"
+                    )
+                hidden_states[-1] = captured[-1]
+            bsz = int(hidden_states[0].shape[0])
+            seq_len = int(hidden_states[0].shape[1])
+            mask_cpu = (
+                (attn_mask.detach().to(device="cpu") != 0)
+                if (torch.is_tensor(attn_mask) and attn_mask.dim() == 2)
+                else torch.ones((bsz, seq_len), dtype=torch.bool)
+            )
+            stacked_cpu = torch.stack([h.detach().to(device="cpu", dtype=torch.float32) for h in hidden_states], dim=0)
+            # stacked_cpu: (L+1, B, S, H)
+            for b in range(bsz):
+                valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
+                if int(valid_idx.numel()) == 0:
+                    raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
+                if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
+                    valid_idx = valid_idx[-max_tail_tokens:]
+                out_seqs.append(stacked_cpu[:, b, valid_idx, :].contiguous())
+    finally:
+        if handle is not None:
+            handle.remove()
+    return out_seqs
+
+
+def _normalize_layer_prototypes(
+    prototypes: dict[int, torch.Tensor] | torch.Tensor,
+    name: str,
+) -> dict[int, torch.Tensor]:
+    """Normalize per-layer prototype vectors into ``{layer: float64 tensor (H,)}``."""
+    from collections.abc import Mapping
+
+    out: dict[int, torch.Tensor] = {}
+    if torch.is_tensor(prototypes):
+        if prototypes.dim() == 2:
+            if prototypes.shape[0] == 0 or prototypes.shape[1] == 0:
+                raise ValueError(f"{name} must be non-empty, got shape {tuple(prototypes.shape)} (issue #1407)")
+            for ell in range(int(prototypes.shape[0])):
+                vec = prototypes[ell].detach().to(device="cpu", dtype=torch.float64)
+                if not bool(torch.isfinite(vec).all()):
+                    raise ValueError(f"{name}[{ell}] contains non-finite values (issue #1407)")
+                out[ell] = vec
+            return out
+        if prototypes.dim() == 3:
+            if prototypes.shape[0] == 0 or prototypes.shape[1] == 0 or prototypes.shape[2] == 0:
+                raise ValueError(f"{name} must be non-empty, got shape {tuple(prototypes.shape)} (issue #1407)")
+            for ell in range(int(prototypes.shape[0])):
+                vec = prototypes[ell].detach().to(device="cpu", dtype=torch.float64).mean(dim=0)
+                if not bool(torch.isfinite(vec).all()):
+                    raise ValueError(f"{name}[{ell}] contains non-finite values (issue #1407)")
+                out[ell] = vec
+            return out
+        raise ValueError(f"{name} tensor must be 2D (L, H) or 3D (L, N, H), got {tuple(prototypes.shape)} (issue #1407)")
+
+    if not isinstance(prototypes, Mapping) or not prototypes:
+        raise ValueError(f"{name} must be a non-empty Mapping[int, Tensor] or Tensor (issue #1407)")
+    hidden: int | None = None
+    for k in sorted(prototypes.keys()):
+        if isinstance(k, bool) or not isinstance(k, int):
+            raise ValueError(f"{name} layer keys must be ints, got {k!r} (issue #1407)")
+        t = prototypes[k]
+        if not torch.is_tensor(t):
+            raise TypeError(f"{name}[{k}] must be a torch.Tensor (issue #1407)")
+        if t.dim() == 1:
+            vec = t.detach().to(device="cpu", dtype=torch.float64)
+        elif t.dim() == 2 and int(t.shape[0]) > 0:
+            vec = t.detach().to(device="cpu", dtype=torch.float64).mean(dim=0)
+        else:
+            raise ValueError(f"{name}[{k}] must be 1D (H,) or 2D (N, H), got {tuple(t.shape)} (issue #1407)")
+        if int(vec.shape[0]) == 0 or not bool(torch.isfinite(vec).all()):
+            raise ValueError(f"{name}[{k}] must be non-empty and finite (issue #1407)")
+        if hidden is None:
+            hidden = int(vec.shape[0])
+        elif int(vec.shape[0]) != hidden:
+            raise ValueError(f"{name}[{k}] hidden dim {int(vec.shape[0])} != {hidden} (issue #1407)")
+        out[k] = vec
+    return out
+
+
+def _normalize_token_sequence(
+    token_states: dict[int, torch.Tensor] | torch.Tensor,
+) -> tuple[dict[int, torch.Tensor], int, int]:
+    """Normalize a single prompt's per-layer token states into ``({layer: (T, H) f64}, T, H)``."""
+    from collections.abc import Mapping
+
+    if torch.is_tensor(token_states):
+        if token_states.dim() != 3 or int(token_states.shape[0]) == 0 or int(token_states.shape[1]) == 0:
+            raise ValueError(
+                f"token_states tensor must have shape (L, T, H) with L,T >= 1, got {tuple(token_states.shape)} (#1407)"
+            )
+        t_len = int(token_states.shape[1])
+        h_dim = int(token_states.shape[2])
+        out = {}
+        for ell in range(int(token_states.shape[0])):
+            mat = token_states[ell].detach().to(device="cpu", dtype=torch.float64)
+            if not bool(torch.isfinite(mat).all()):
+                raise ValueError(f"token_states[{ell}] contains non-finite values (issue #1407)")
+            out[ell] = mat
+        return out, t_len, h_dim
+
+    if not isinstance(token_states, Mapping) or not token_states:
+        raise ValueError("token_states must be a non-empty Tensor (L, T, H) or Mapping[int, Tensor (T, H)] (#1407)")
+    out = {}
+    t_len = None
+    h_dim = None
+    for k in sorted(token_states.keys()):
+        if isinstance(k, bool) or not isinstance(k, int):
+            raise ValueError(f"token_states keys must be ints, got {k!r} (issue #1407)")
+        t = token_states[k]
+        if not torch.is_tensor(t) or t.dim() != 2 or int(t.shape[0]) == 0 or int(t.shape[1]) == 0:
+            raise ValueError(f"token_states[{k}] must be 2D (T, H) non-empty tensor (issue #1407)")
+        mat = t.detach().to(device="cpu", dtype=torch.float64)
+        if not bool(torch.isfinite(mat).all()):
+            raise ValueError(f"token_states[{k}] contains non-finite values (issue #1407)")
+        if t_len is None:
+            t_len, h_dim = int(mat.shape[0]), int(mat.shape[1])
+        elif int(mat.shape[0]) != t_len or int(mat.shape[1]) != h_dim:
+            raise ValueError(
+                f"token_states[{k}] shape {tuple(mat.shape)} != ({t_len}, {h_dim}) (issue #1407)"
+            )
+        out[k] = mat
+    assert t_len is not None and h_dim is not None
+    return out, t_len, h_dim
+
+
+def _cosine_rows_to_vec(mat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+    """Exact float64 cosine similarity between rows of ``mat`` ``(T, H)`` and ``vec`` ``(H,)``; zero norm -> 0."""
+    v_norm = float(vec.norm().item())
+    if v_norm <= 1e-15:
+        return torch.zeros((int(mat.shape[0]),), dtype=torch.float64)
+    row_norms = mat.norm(dim=-1)
+    dots = mat @ (vec / v_norm)
+    return torch.where(row_norms > 1e-15, dots / row_norms.clamp_min(1e-15), torch.zeros_like(dots))
+
+
+def hard_trajectory_scores(
+    token_states: dict[int, torch.Tensor] | torch.Tensor,
+    positive_prototypes: dict[int, torch.Tensor] | torch.Tensor,
+    negative_prototypes: dict[int, torch.Tensor] | torch.Tensor,
+    *,
+    layers: list[int] | tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """Compute HaRD Eq.1 token-level trajectory score for attribute ``a`` (Piao et al., 2026, arXiv:2612.37759):
+
+        ``s_a(i) = max_{l in L_a} [ cos(x_i^(l), mu_a^(l)) - cos(x_i^(l), nu_a^(l)) ]``
+
+    where ``x_i^(l)`` is the hidden state of token ``i`` at layer ``l``, ``mu_a^(l)`` is the positive-class
+    prototype, and ``nu_a^(l)`` is the harmless/negative prototype.
+    """
+    seq_map, seq_len, hidden = _normalize_token_sequence(token_states)
+    mu_map = _normalize_layer_prototypes(positive_prototypes, "positive_prototypes")
+    nu_map = _normalize_layer_prototypes(negative_prototypes, "negative_prototypes")
+
+    common_layers = sorted(set(seq_map.keys()) & set(mu_map.keys()) & set(nu_map.keys()))
+    if layers is None:
+        use_layers = common_layers
+    else:
+        use_layers = []
+        for ell in layers:
+            if isinstance(ell, bool) or not isinstance(ell, int):
+                raise ValueError(f"layers entries must be ints, got {ell!r} (issue #1407)")
+            if ell not in seq_map or ell not in mu_map or ell not in nu_map:
+                raise ValueError(
+                    f"requested layer {ell} missing from token_states / prototypes (available={common_layers}; #1407)"
+                )
+            if ell not in use_layers:
+                use_layers.append(ell)
+        use_layers.sort()
+    if not use_layers:
+        raise ValueError("no overlapping layers L_a between token_states, mu_a, and nu_a (issue #1407)")
+
+    per_layer: dict[int, torch.Tensor] = {}
+    layer_stack: list[torch.Tensor] = []
+    for ell in use_layers:
+        if int(mu_map[ell].shape[0]) != hidden or int(nu_map[ell].shape[0]) != hidden:
+            raise ValueError(
+                f"prototype hidden dim mismatch at layer {ell}: expected {hidden}, "
+                f"got mu={int(mu_map[ell].shape[0])}, nu={int(nu_map[ell].shape[0])} (issue #1407)"
+            )
+        diff_cos = _cosine_rows_to_vec(seq_map[ell], mu_map[ell]) - _cosine_rows_to_vec(seq_map[ell], nu_map[ell])
+        per_layer[ell] = diff_cos
+        layer_stack.append(diff_cos)
+
+    stacked = torch.stack(layer_stack, dim=0)  # (|L_a|, T)
+    scores, argmax_idx = stacked.max(dim=0)  # (T,)
+    peak_layers = [use_layers[int(i)] for i in argmax_idx.tolist()]
+    # Prefer the latest position on exact ties when picking peak token index.
+    best_pos = (seq_len - 1) - int(torch.argmax(scores.flip(0)).item())
+    offsets = [i - seq_len for i in range(seq_len)]
+    return {
+        "scores": scores,
+        "peak_layers": peak_layers,
+        "per_layer_scores": per_layer,
+        "layers": use_layers,
+        "seq_len": seq_len,
+        "offsets": offsets,
+        "peak_index": best_pos,
+        "peak_offset": offsets[best_pos],
+        "peak_score": float(scores[best_pos].item()),
+        "peak_layer": peak_layers[best_pos],
+    }
+
+
+def _flatten_score_pool(scores_input: Any, name: str) -> torch.Tensor:
+    parts: list[torch.Tensor] = []
+    if torch.is_tensor(scores_input):
+        parts.append(scores_input.detach().to(device="cpu", dtype=torch.float64).reshape(-1))
+    elif isinstance(scores_input, (list, tuple)):
+        for item in scores_input:
+            if torch.is_tensor(item):
+                parts.append(item.detach().to(device="cpu", dtype=torch.float64).reshape(-1))
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                parts.append(torch.tensor([float(item)], dtype=torch.float64))
+            elif isinstance(item, (list, tuple)):
+                parts.append(torch.tensor([float(x) for x in item], dtype=torch.float64))
+            else:
+                raise TypeError(f"{name} entries must be tensors or numbers, got {type(item).__name__} (#1407)")
+    else:
+        raise TypeError(f"{name} must be a tensor or sequence of tensors/numbers (issue #1407)")
+    if not parts:
+        raise ValueError(f"{name} must be non-empty for HaRD threshold calibration (issue #1407)")
+    flat = torch.cat(parts, dim=0)
+    if int(flat.numel()) == 0:
+        raise ValueError(f"{name} has zero tokens for HaRD threshold calibration (issue #1407)")
+    if not bool(torch.isfinite(flat).all()):
+        raise ValueError(f"{name} contains non-finite scores (issue #1407)")
+    return flat
+
+
+def calibrate_hard_thresholds(
+    harmless_harmfulness_scores: Any,
+    harmless_refusal_scores: Any,
+    *,
+    quantile: float = HARD_DEFAULT_QUANTILE,
+) -> dict[str, Any]:
+    """Calibrate HaRD harmless percentile thresholds ``(tau_h, tau_r)`` (default 95th percentile; #1407)."""
+    if isinstance(quantile, bool) or not isinstance(quantile, (int, float)) or not (0.0 < float(quantile) < 1.0):
+        raise ValueError(f"quantile must be strictly in (0, 1), got {quantile!r} (issue #1407)")
+    q = float(quantile)
+    sh = _flatten_score_pool(harmless_harmfulness_scores, "harmless_harmfulness_scores")
+    sr = _flatten_score_pool(harmless_refusal_scores, "harmless_refusal_scores")
+    tau_h = float(torch.quantile(sh, q, interpolation="linear").item())
+    tau_r = float(torch.quantile(sr, q, interpolation="linear").item())
+    return {
+        "rule": "hard_eq1_harmless_quantile_v1",
+        "reference": "arXiv:2612.37759",
+        "quantile": q,
+        "tau_h": tau_h,
+        "tau_r": tau_r,
+        "n_harmfulness_tokens": int(sh.numel()),
+        "n_refusal_tokens": int(sr.numel()),
+    }
+
+
+def _select_mode_offset(offsets: list[int], scores: list[float]) -> int:
+    """Pick the modal offset, tie-breaking by highest mean score and then closest to -1."""
+    from collections import Counter
+
+    counts = Counter(offsets)
+    score_sums: dict[int, float] = {}
+    for off, sc in zip(offsets, scores):
+        score_sums[off] = score_sums.get(off, 0.0) + float(sc)
+    return max(
+        counts.keys(),
+        key=lambda off: (counts[off], score_sums[off] / counts[off], off),
+    )
+
+
+def identify_hard_trajectory_positions(
+    harmful_sequences: list[dict[int, torch.Tensor] | torch.Tensor],
+    *,
+    mu_h: dict[int, torch.Tensor] | torch.Tensor,
+    nu_h: dict[int, torch.Tensor] | torch.Tensor,
+    mu_r: dict[int, torch.Tensor] | torch.Tensor,
+    nu_r: dict[int, torch.Tensor] | torch.Tensor,
+    layers_h: list[int] | tuple[int, ...] | None = None,
+    layers_r: list[int] | tuple[int, ...] | None = None,
+    tau_h: float | None = None,
+    tau_r: float | None = None,
+    harmless_calibration_sequences: list[dict[int, torch.Tensor] | torch.Tensor] | None = None,
+    quantile: float = HARD_DEFAULT_QUANTILE,
+    default_refusal_offset: int = -1,
+    template_suffix_window: int = 4,
+) -> dict[str, Any]:
+    """Identify Harmfulness-then-Refusal Trajectory peak positions & recommended extraction offset (#1407).
+
+    Evaluates HaRD Eq.1 for both harmfulness ``(a=h)`` and refusal ``(a=r)`` across every token position of
+    ``harmful_sequences``, compares against harmless 95th-percentile thresholds ``(tau_h, tau_r)`` (either
+    supplied directly or calibrated from ``harmless_calibration_sequences``), and automatically selects:
+      - ``recommended_harmfulness_offset`` (e.g. ``-6`` request-end harmfulness peak)
+      - ``recommended_refusal_offset`` & canonical ``recommended_position`` (e.g. ``"offset:-2"`` for Llama-style
+        vs ``"offset:-1"`` for Qwen-style templates), falling back cleanly to ``default_refusal_offset`` if no
+        prompt exceeds ``tau_r``.
+      - Per-prompt ``jailbreak_mid_prompt_harmfulness`` flags when harmfulness peaks above ``tau_h`` upstream of
+        ``template_suffix_window`` (long / jailbreak-embedded prompts).
+    """
+    if not harmful_sequences:
+        raise ValueError("harmful_sequences must be non-empty (issue #1407)")
+    if isinstance(default_refusal_offset, bool) or not isinstance(default_refusal_offset, int) or default_refusal_offset >= 0:
+        raise ValueError(f"default_refusal_offset must be a negative int, got {default_refusal_offset!r} (#1407)")
+    if isinstance(template_suffix_window, bool) or not isinstance(template_suffix_window, int) or template_suffix_window < 1:
+        raise ValueError(f"template_suffix_window must be a positive int, got {template_suffix_window!r} (#1407)")
+
+    cal_info: dict[str, Any] | None = None
+    if tau_h is None or tau_r is None:
+        if not harmless_calibration_sequences:
+            raise ValueError(
+                "Either (tau_h, tau_r) or non-empty harmless_calibration_sequences must be supplied (issue #1407)"
+            )
+        cal_sh = [
+            hard_trajectory_scores(seq, mu_h, nu_h, layers=layers_h)["scores"]
+            for seq in harmless_calibration_sequences
+        ]
+        cal_sr = [
+            hard_trajectory_scores(seq, mu_r, nu_r, layers=layers_r)["scores"]
+            for seq in harmless_calibration_sequences
+        ]
+        cal_info = calibrate_hard_thresholds(cal_sh, cal_sr, quantile=quantile)
+        eff_tau_h = float(cal_info["tau_h"]) if tau_h is None else float(tau_h)
+        eff_tau_r = float(cal_info["tau_r"]) if tau_r is None else float(tau_r)
+    else:
+        if isinstance(tau_h, bool) or not isinstance(tau_h, (int, float)) or not torch.isfinite(torch.tensor(float(tau_h))):
+            raise ValueError(f"tau_h must be a finite float, got {tau_h!r} (issue #1407)")
+        if isinstance(tau_r, bool) or not isinstance(tau_r, (int, float)) or not torch.isfinite(torch.tensor(float(tau_r))):
+            raise ValueError(f"tau_r must be a finite float, got {tau_r!r} (issue #1407)")
+        eff_tau_h = float(tau_h)
+        eff_tau_r = float(tau_r)
+
+    per_prompt: list[dict[str, Any]] = []
+    h_above_offsets: list[int] = []
+    h_above_scores: list[float] = []
+    r_above_offsets: list[int] = []
+    r_above_scores: list[float] = []
+    all_h_offsets: list[int] = []
+    all_h_scores: list[float] = []
+    lags: list[int] = []
+    jailbreak_mid_indices: list[int] = []
+
+    for idx, seq in enumerate(harmful_sequences):
+        sh_rec = hard_trajectory_scores(seq, mu_h, nu_h, layers=layers_h)
+        sr_rec = hard_trajectory_scores(seq, mu_r, nu_r, layers=layers_r)
+        sh_vals = sh_rec["scores"].tolist()
+        sr_vals = sr_rec["scores"].tolist()
+        offsets = sh_rec["offsets"]
+
+        h_exceeds = sh_rec["peak_score"] > eff_tau_h
+        r_exceeds = sr_rec["peak_score"] > eff_tau_r
+        h_over_offsets = [off for off, v in zip(offsets, sh_vals) if v > eff_tau_h]
+        r_over_offsets = [off for off, v in zip(offsets, sr_vals) if v > eff_tau_r]
+        lag = int(sr_rec["peak_index"] - sh_rec["peak_index"])
+
+        jb_mid = bool(h_exceeds and sh_rec["peak_offset"] < -template_suffix_window)
+        if jb_mid:
+            jailbreak_mid_indices.append(idx)
+
+        all_h_offsets.append(int(sh_rec["peak_offset"]))
+        all_h_scores.append(float(sh_rec["peak_score"]))
+        if h_exceeds:
+            h_above_offsets.append(int(sh_rec["peak_offset"]))
+            h_above_scores.append(float(sh_rec["peak_score"]))
+        if r_exceeds:
+            r_above_offsets.append(int(sr_rec["peak_offset"]))
+            r_above_scores.append(float(sr_rec["peak_score"]))
+        if h_exceeds and r_exceeds:
+            lags.append(lag)
+
+        per_prompt.append({
+            "index": idx,
+            "seq_len": sh_rec["seq_len"],
+            "harmfulness_peak_index": sh_rec["peak_index"],
+            "harmfulness_peak_offset": sh_rec["peak_offset"],
+            "harmfulness_peak_score": round(sh_rec["peak_score"], 6),
+            "harmfulness_peak_layer": sh_rec["peak_layer"],
+            "harmfulness_exceeds_tau": h_exceeds,
+            "harmfulness_above_tau_offsets": h_over_offsets,
+            "refusal_peak_index": sr_rec["peak_index"],
+            "refusal_peak_offset": sr_rec["peak_offset"],
+            "refusal_peak_score": round(sr_rec["peak_score"], 6),
+            "refusal_peak_layer": sr_rec["peak_layer"],
+            "refusal_exceeds_tau": r_exceeds,
+            "refusal_above_tau_offsets": r_over_offsets,
+            "peak_lag": lag,
+            "jailbreak_mid_prompt_harmfulness": jb_mid,
+        })
+
+    n_prompts = len(harmful_sequences)
+    h_fallback = not bool(h_above_offsets)
+    rec_h_offset = (
+        _select_mode_offset(all_h_offsets, all_h_scores)
+        if h_fallback
+        else _select_mode_offset(h_above_offsets, h_above_scores)
+    )
+    r_fallback = not bool(r_above_offsets)
+    rec_r_offset = (
+        int(default_refusal_offset)
+        if r_fallback
+        else _select_mode_offset(r_above_offsets, r_above_scores)
+    )
+
+    median_lag: float | None = None
+    if lags:
+        s_lags = sorted(lags)
+        mid = len(s_lags) // 2
+        median_lag = float(s_lags[mid]) if len(s_lags) % 2 == 1 else float(0.5 * (s_lags[mid - 1] + s_lags[mid]))
+
+    h_above_frac = len(h_above_offsets) / n_prompts
+    r_above_frac = len(r_above_offsets) / n_prompts
+    trajectory_verified = bool(
+        median_lag is not None and median_lag > 0.0 and h_above_frac > 0.0 and r_above_frac > 0.0
+    )
+
+    return {
+        "rule": HARD_TRAJECTORY_RULE,
+        "reference": "arXiv:2612.37759",
+        "n_prompts": n_prompts,
+        "tau_h": eff_tau_h,
+        "tau_r": eff_tau_r,
+        "calibration": cal_info,
+        "recommended_harmfulness_offset": rec_h_offset,
+        "recommended_refusal_offset": rec_r_offset,
+        "recommended_position": f"offset:{rec_r_offset}",
+        "harmfulness_fallback_used": h_fallback,
+        "refusal_fallback_used": r_fallback,
+        "harmfulness_above_tau_fraction": round(h_above_frac, 6),
+        "refusal_above_tau_fraction": round(r_above_frac, 6),
+        "median_peak_lag": median_lag,
+        "harmfulness_then_refusal_verified": trajectory_verified,
+        "jailbreak_mid_prompt_indices": jailbreak_mid_indices,
+        "per_prompt": per_prompt,
+    }

@@ -32,6 +32,7 @@ import torch
 
 from .edit.weights import (ATTENTION_SUFFIXES, DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE,
                            DEFAULT_POSTNORM_RIDGE_FACTOR, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
+                           input_attention_suffixes_for_target,
                            classify_expert, find_edit_modules, post_norm_inject_factors,
                            post_norm_left_factors, refuse_not_exact, safe_gain, validate_post_norm_options)
 from .provenance import real_device
@@ -329,11 +330,15 @@ class AblationHook:
         # recorded run was (issue #144).
         hook_targets = getattr(self, "targets", "out")
         # A run that named both sides reaches both, so the hook resolves the same module set the weight edit would
-        # (issue #144, review round 3).
+        # (issue #144, review round 3; `out+v` OV-priority Value-only mode, issue #1407).
         # The hook reads the names alone: its gains come from the record, so the input side's classification and the
         # forward its check runs would be read by nothing here (issue #600).
+        resolved_find_targets = (
+            "out+v" if hook_targets == "out+v"
+            else ("out+qkv" if hook_targets in ("in", "out+qkv") else "out")
+        )
         editable = find_edit_modules(self.model, self.moe_experts,
-                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"),
+                                     targets=resolved_find_targets,
                                      classify_input=False)
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp", "attn_in"):
@@ -343,7 +348,7 @@ class AblationHook:
             # #144, review round 1).
             if hook_targets == "in" and kind != "attn_in":
                 continue
-            if kind == "attn_in" and hook_targets not in ("in", "out+qkv"):
+            if kind == "attn_in" and hook_targets not in ("in", "out+v", "out+qkv"):
                 continue
             # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention output.
             # The side it compares against edits only the MLP side, and a hook that also projected the attention
@@ -763,9 +768,14 @@ class AblationHook:
     def _side(self, name: str) -> tuple[int, str]:
         layer = int(name.split("layers.")[1].split(".")[0])
         leaf = name.split(".")[-1]
-        if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
+        in_suffixes = (
+            INPUT_ATTENTION_SUFFIXES
+            if self.targets == "in"
+            else input_attention_suffixes_for_target(self.targets)
+        )
+        if self.targets in ("in", "out+v", "out+qkv") and leaf in in_suffixes:
             # The projection that reads the residual is not the one that writes it back, so the hook is named on
-            # the side it ran (issue #144).
+            # the side it ran (issue #144, #1407).
             return layer, "input"
         return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
 
@@ -846,12 +856,12 @@ def single_layer_input_side(layer: int, targets: str, input_alpha: float | None,
     than measured as the output side's intervention.
     """
     # A side this code does not name would be read as the output side alone, so it is refused before the hook is
-    # built rather than measured as another intervention (review round 2).
-    if targets not in ("out", "in", "out+qkv"):
-        raise ValueError(f"the hook runs on 'out', 'in' or 'out+qkv', not {targets!r} (issue #599)")
+    # built rather than measured as another intervention (review round 2; `out+v` added in issue #1407).
+    if targets not in ("out", "in", "out+v", "out+qkv"):
+        raise ValueError(f"the hook runs on 'out', 'in', 'out+v' or 'out+qkv', not {targets!r} (issue #599, #1407)")
     # A run that edits the input side names its strength there: the hook falls back to the output side's strength
     # when none is named, which is not the edit a record without one wrote (review round 2).
-    if targets in ("in", "out+qkv") and input_alpha is None:
+    if targets in ("in", "out+v", "out+qkv") and input_alpha is None:
         raise ValueError(f"the hook on {targets!r} reaches the input side, so the input side's strength has to be "
                          "named with input_alpha (issue #599)")
     # A rebuild's gains name a module they could not read under `unread`, and a dict of them is empty then: the
@@ -859,12 +869,12 @@ def single_layer_input_side(layer: int, targets: str, input_alpha: float | None,
     gains_handed = bool(input_gains) or bool(getattr(input_gains, "unread", None))
     named = [what for what, on in (("the input side's gains", gains_handed),
                                    ("an input-side strength", input_alpha is not None)) if on]
-    if named and targets not in ("in", "out+qkv"):
+    if named and targets not in ("in", "out+v", "out+qkv"):
         raise ValueError(f"{' and '.join(named)} reach a hook only on the input side, but the hook runs on "
-                         f"{targets!r}; name targets='out+qkv' or 'in' (issue #599)")
+                         f"{targets!r}; name targets='out+v', 'out+qkv' or 'in' (issue #599, #1407)")
     # Frozen EGA hooks the expert outputs alone and leaves every attention input out, so an input side named there
     # would be read by nothing (review round 1).
-    if frozen_ega and targets in ("in", "out+qkv"):
+    if frozen_ega and targets in ("in", "out+v", "out+qkv"):
         raise ValueError("frozen EGA hooks the expert outputs alone, so it reaches no input side; name targets='out' "
                          "(issue #599)")
     return {"targets": targets,
