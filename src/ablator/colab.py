@@ -586,7 +586,7 @@ def default_run_rel_dir(model: str, now: datetime | None = None) -> str:
 
 def default_session_name(profile: ColabGpuProfile, now: datetime | None = None) -> str:
     ts = (now or datetime.now()).strftime("%m%d%H%M")
-    suffix = secrets.token_hex(2)
+    suffix = secrets.token_hex(4)
     return f"ablator-{profile.colab_gpu.lower()}-{ts}-{suffix}"
 
 
@@ -1791,25 +1791,46 @@ for pid in hits:
 """
 
 
+def _probe_remote_exported_artifacts(
+    runner: ColabCliRunner,
+    session_name: str,
+    remote_run_dir: str,
+) -> bool | None:
+    """Check for non-empty exported weight directories on the remote Colab VM.
+
+    Returns ``True`` if non-empty ``artifacts`` or ``artifacts-gguf`` exist, ``False`` if SSH
+    confirmed neither exists, or ``None`` if the remote probe could not be completed.
+    """
+    q_run = shlex.quote(remote_run_dir.rstrip("/"))
+    cmd = (
+        f"found=0; for d in {q_run}/artifacts {q_run}/artifacts-gguf; do "
+        f"  if [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>/dev/null)\" ]; then "
+        f"    found=1; break; "
+        f"  fi; "
+        f"done; "
+        f"if [ \"$found\" -eq 1 ]; then echo __ABLATOR_HAS_ARTIFACTS__; else echo __ABLATOR_NO_ARTIFACTS__; fi"
+    )
+    try:
+        proc = runner.ssh_run(session_name, cmd, timeout=20)
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout or ""
+    if "__ABLATOR_HAS_ARTIFACTS__" in out:
+        return True
+    if "__ABLATOR_NO_ARTIFACTS__" in out:
+        return False
+    return None
+
+
 def _remote_has_exported_artifacts(
     runner: ColabCliRunner,
     session_name: str,
     remote_run_dir: str,
 ) -> bool:
     """Best-effort check for non-empty exported weight directories on the remote Colab VM."""
-    q_run = shlex.quote(remote_run_dir.rstrip("/"))
-    cmd = (
-        f"for d in {q_run}/artifacts {q_run}/artifacts-gguf; do "
-        f"  if [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>/dev/null)\" ]; then "
-        f"    echo __ABLATOR_HAS_ARTIFACTS__; break; "
-        f"  fi; "
-        f"done"
-    )
-    try:
-        proc = runner.ssh_run(session_name, cmd, timeout=20)
-    except Exception:  # noqa: BLE001
-        return False
-    return proc.returncode == 0 and "__ABLATOR_HAS_ARTIFACTS__" in (proc.stdout or "")
+    return _probe_remote_exported_artifacts(runner, session_name, remote_run_dir) is True
 
 
 def monitor_remote_job(
@@ -2148,6 +2169,7 @@ def run_colab_pipeline(
         raise ValueError("cannot combine --pull-artifacts with --discard-artifacts")
 
     run_rel_dir = _resolve_repo_relative_run_dir(run_dir, model, repo_root)
+    explicit_session_name = bool(session_name)
     sess = validate_session_name(session_name) if session_name else default_session_name(profile)
     _has_custom_range, has_non_publish, custom_includes_publish, _non_pub_pt = _classify_custom_phase_range(
         run_sh_args, no_publish=no_publish
@@ -2364,11 +2386,12 @@ def run_colab_pipeline(
 
     allocation_attempted = False
     alloc_may_still_be_inflight = False
-    preexisting_session_conflict = False
     allocated = False
     preserve_for_pull_recovery = False
     remote_env_upload_attempted = False
     session_lost_on_server = False
+    driver_stop_unverified = False
+    phase_b_stop_unverified = False
     env_scrub_verified: bool | None = None
     usage_during: ColabUsage | None = None
     job_rc = 1
@@ -2380,6 +2403,9 @@ def run_colab_pipeline(
         nonlocal session_lost_on_server, env_scrub_verified
         if session_lost_on_server:
             env_scrub_verified = True
+            record["env_scrub_verified"] = True
+            record["env_scrub_skipped_session_lost"] = True
+            record.pop("env_scrub_error", None)
             return True
         q_env = shlex.quote(REMOTE_ENV_FILE)
         scrub_cmd = f"rm -f {q_env} && [ ! -e {q_env} ]"
@@ -2399,6 +2425,9 @@ def run_colab_pipeline(
             if "no longer active on the server" in last_detail:
                 session_lost_on_server = True
                 env_scrub_verified = True
+                record["env_scrub_verified"] = True
+                record["env_scrub_skipped_session_lost"] = True
+                record.pop("env_scrub_error", None)
                 return True
             if attempt + 1 < attempts:
                 try:
@@ -2534,13 +2563,12 @@ def run_colab_pipeline(
             runner.new_session(profile, sess)
         except BaseException as alloc_exc:
             alloc_err_l = str(alloc_exc).lower()
-            if "already exists" in alloc_err_l or "already in use" in alloc_err_l:
-                preexisting_session_conflict = True
-                record["preexisting_session_conflict"] = True
-            elif isinstance(alloc_exc, (subprocess.TimeoutExpired, KeyboardInterrupt)) or any(
+            if isinstance(alloc_exc, (subprocess.TimeoutExpired, KeyboardInterrupt)) or any(
                 tok in alloc_err_l for tok in ("timeout", "timed out")
             ):
                 alloc_may_still_be_inflight = True
+            if "already exists" in alloc_err_l:
+                record["allocation_already_exists_error"] = True
             raise
         allocated = True
 
@@ -2569,8 +2597,6 @@ def run_colab_pipeline(
 
         phase_a_succeeded = False
         publish_succeeded = False
-        driver_stop_unverified = False
-        phase_b_stop_unverified = False
         unverified_stop_label = "remote driver"
 
         def _stop_driver_verified(
@@ -2917,7 +2943,7 @@ def run_colab_pipeline(
             and (
                 phase_a_succeeded
                 or (job_rc == 0 and not will_publish)
-                or _remote_has_exported_artifacts(runner, sess, remote_run_dir)
+                or (_probe_remote_exported_artifacts(runner, sess, remote_run_dir) is not False)
             )
         )
 
@@ -3007,8 +3033,11 @@ def run_colab_pipeline(
         try:
             should_stop_sess = allocated
             indeterminate_orphan = False
-            if not should_stop_sess and allocation_attempted and not preexisting_session_conflict:
-                # Reconcile server-side state in case `colab new` timed out or was interrupted after creating the VM.
+            if not should_stop_sess and allocation_attempted:
+                # Reconcile server-side state in case `colab new` timed out, failed mid-retry, or was interrupted
+                # after creating the VM. Auto-generated names carry a fresh 32-bit random nonce so ownership is
+                # unambiguous; explicit user-supplied `--session` names cannot be distinguished from a concurrent
+                # client after a failed allocation, so they are reported for manual reconciliation instead of stopped.
                 lookup_ok = False
                 found_orphan = False
                 last_lookup_err: Exception | None = None
@@ -3026,7 +3055,36 @@ def run_colab_pipeline(
                         last_lookup_err = exc
                     if attempt + 1 < max_checks and poll_seconds > 0:
                         time.sleep(min(2.0, poll_seconds))
-                if lookup_ok and found_orphan:
+                if explicit_session_name:
+                    if lookup_ok and found_orphan:
+                        record["ambiguous_orphan_detected"] = True
+                        record["ambiguous_orphan_manual_stop_required"] = True
+                        print(
+                            f"[ablator-colab] CRITICAL: allocation of explicit session {sess!r} failed/timed out "
+                            f"and a session named {sess!r} is now active on the server. Because --session was "
+                            "explicitly supplied, ownership cannot be distinguished from a concurrent client; "
+                            f"NOT stopping automatically. Inspect with `colab sessions` and stop if created by "
+                            f"this run: colab stop -s {sess}",
+                            file=sys.stderr,
+                        )
+                    elif not lookup_ok:
+                        record["orphan_check_error"] = str(last_lookup_err)
+                        record["ambiguous_orphan_manual_stop_required"] = True
+                        print(
+                            f"[ablator-colab] CRITICAL: allocation of explicit session {sess!r} failed/timed out "
+                            f"and `colab sessions` check failed ({last_lookup_err}); NOT issuing blind stop for an "
+                            f"explicitly named session. Verify with `colab sessions` and stop if orphaned: colab stop -s {sess}",
+                            file=sys.stderr,
+                        )
+                    elif alloc_may_still_be_inflight:
+                        record["ambiguous_orphan_manual_stop_required"] = True
+                        print(
+                            f"[ablator-colab] CRITICAL: allocation of explicit session {sess!r} timed out/interrupted "
+                            "while provisioning may still be in flight; NOT issuing blind stop for an explicitly named "
+                            f"session. Verify shortly with `colab sessions` and stop if created by this run: colab stop -s {sess}",
+                            file=sys.stderr,
+                        )
+                elif lookup_ok and found_orphan:
                     record["orphaned_allocation_detected"] = True
                     if keep_session:
                         print(
@@ -3065,6 +3123,15 @@ def run_colab_pipeline(
                     # Verify any uploaded credential file is removed before leaving the session running.
                     if remote_env_upload_attempted and env_scrub_verified is not True:
                         _scrub_remote_env_file(retry_on_failure=True)
+                    if remote_env_upload_attempted and (env_scrub_verified is not True or phase_b_stop_unverified):
+                        record["token_possibly_resident"] = True
+                        print(
+                            f"[ablator-colab] CRITICAL SECURITY WARNING: HF_TOKEN may still be resident on "
+                            f"retained session {sess!r} (env_scrub_verified={env_scrub_verified}, "
+                            f"phase_b_stop_unverified={phase_b_stop_unverified}). Scrub {REMOTE_ENV_FILE}, "
+                            f"rotate the token if compromised, and stop with: colab stop -s {sess}",
+                            file=sys.stderr,
+                        )
                     if keep_session:
                         print(
                             f"[ablator-colab] --keep-session set; session {sess!r} left running. "
@@ -3072,6 +3139,14 @@ def run_colab_pipeline(
                             file=sys.stderr,
                         )
                 else:
+                    # If launch/execution aborted after credential upload before remote driver finished,
+                    # scrub credentials BEFORE stopping so a failed stop cannot leave HF_TOKEN on the VM.
+                    if (
+                        remote_env_upload_attempted
+                        and env_scrub_verified is not True
+                        and record.get("remote_exit_code") is None
+                    ):
+                        _scrub_remote_env_file(retry_on_failure=True)
                     print(f"[ablator-colab] Stopping Colab session {sess!r}...")
                     stopped = runner.stop_session(sess)
                     record["session_stopped"] = stopped
@@ -3087,6 +3162,16 @@ def run_colab_pipeline(
                             print(
                                 f"[ablator-colab] WARNING: failed to confirm stop of {sess!r}; "
                                 f"verify with `colab sessions` and run `colab stop -s {sess}`",
+                                file=sys.stderr,
+                            )
+                        if remote_env_upload_attempted and env_scrub_verified is not True:
+                            _scrub_remote_env_file(retry_on_failure=True)
+                        if remote_env_upload_attempted and (env_scrub_verified is not True or phase_b_stop_unverified):
+                            record["token_possibly_resident"] = True
+                            print(
+                                f"[ablator-colab] CRITICAL SECURITY WARNING: VM stop of {sess!r} was NOT confirmed "
+                                f"and HF_TOKEN removal could not be verified (env_scrub_verified={env_scrub_verified}). "
+                                f"Verify with `colab sessions`, scrub {REMOTE_ENV_FILE}, and stop with: colab stop -s {sess}",
                                 file=sys.stderr,
                             )
             try:

@@ -269,6 +269,8 @@ class _FakeRunner:
             return subprocess.CompletedProcess(
                 args=[], returncode=0, stdout='__ABLATOR_REAP_CLEAN__ {"reaped": [], "other_new": []}\n', stderr=""
             )
+        if "__ABLATOR_NO_ARTIFACTS__" in remote_cmd:
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_NO_ARTIFACTS__\n", stderr="")
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
     def ssh_run_bytes(self, session_name: str, remote_cmd: str, *, force=False, timeout=None):
@@ -610,27 +612,31 @@ def test_cu_budget_fails_closed_when_balance_cannot_be_parsed(tmp_path):
 
 
 def test_allocation_timeout_reconciles_and_stops_orphaned_server_session(tmp_path):
-    orphan = colab.ColabSessionInfo(
-        name="sess-orphan", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
-    )
-
     class _TimeoutOrphanRunner(_FakeRunner):
+        def __init__(self):
+            super().__init__()
+            self.created_name: str | None = None
+
         def new_session(self, profile, session_name):
+            self.created_name = session_name
             self.calls.append(("new_session", profile.name, session_name))
             # Simulate server creating the VM right before the client-side timeout fires.
+            self.session_info = colab.ColabSessionInfo(
+                name=session_name, endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+            )
             self._session_created = True
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
 
-    fake = _TimeoutOrphanRunner(session_info=orphan)
+    fake = _TimeoutOrphanRunner()
     rc = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/orphan",
-        session_name="sess-orphan",
         repo_root=tmp_path,
         runner=fake,
     )
     assert rc == 1
-    assert ("stop_session", "sess-orphan") in fake.calls
+    assert fake.created_name is not None
+    assert ("stop_session", fake.created_name) in fake.calls
     rec = json.loads((tmp_path / "runs/test/orphan/colab_session.json").read_text(encoding="utf-8"))
     assert rec["orphaned_allocation_detected"] is True
     assert rec["session_stopped"] is True
@@ -899,15 +905,17 @@ def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_fa
     assert (rc, exceeded) == (124, True)
     assert unm.killed is True
 
-    # Indeterminate orphan check (pre-alloc confirms name unused, then `new_session` times out AND teardown `sessions()` fails)
+    # Indeterminate orphan check (auto-generated unique session name, `new_session` times out AND teardown `sessions()` fails)
     # still attempts idempotent stop_session.
     class _IndeterminateOrphanRunner(_FakeRunner):
         def __init__(self, **kw):
             super().__init__(**kw)
             self._alloc_started = False
+            self.created_name: str | None = None
 
         def new_session(self, profile, session_name):
             self._alloc_started = True
+            self.created_name = session_name
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
 
         def sessions(self):
@@ -919,13 +927,13 @@ def test_in_flight_cu_budget_fails_closed_when_unmeasurable_and_orphan_lookup_fa
     rc2 = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/ind-orphan",
-        session_name="sess-ind",
         poll_seconds=0.0,
         repo_root=tmp_path,
         runner=fake_ind,
     )
     assert rc2 == 1
-    assert ("stop_session", "sess-ind") in fake_ind.calls
+    assert fake_ind.created_name is not None
+    assert ("stop_session", fake_ind.created_name) in fake_ind.calls
 
     # validate_session_name rejects path escapes.
     for bad_name in ("../escape", "/abs", "a/b", "has space", ""):
@@ -1129,9 +1137,15 @@ def test_phase_range_validation_parity_dry_run_and_runner_timeouts(tmp_path, cap
     with pytest.raises(RuntimeError, match="returned 0 syncable files"):
         r_sync.sync_up(empty_repo, "sess-empty")
 
-    # Timed-out allocation where sessions() returns empty still attempts idempotent stop_session.
+    # Timed-out allocation on an auto-generated unique session name where sessions() returns empty
+    # still attempts idempotent stop_session.
     class _InflightTimeoutRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.created_name: str | None = None
+
         def new_session(self, profile, session_name):
+            self.created_name = session_name
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
 
         def sessions(self):
@@ -1141,13 +1155,13 @@ def test_phase_range_validation_parity_dry_run_and_runner_timeouts(tmp_path, cap
     rc_inf = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/inflight-to",
-        session_name="sess-inf",
         poll_seconds=0.0,
         repo_root=tmp_path,
         runner=fake_inf,
     )
     assert rc_inf == 1
-    assert ("stop_session", "sess-inf") in fake_inf.calls
+    assert fake_inf.created_name is not None
+    assert ("stop_session", fake_inf.created_name) in fake_inf.calls
     rec_inf = json.loads((tmp_path / "runs/test/inflight-to/colab_session.json").read_text(encoding="utf-8"))
     assert rec_inf["orphan_inflight_stop_attempted"] is True
 
@@ -1359,7 +1373,7 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     assert rec_pb_bud["publish_succeeded"] is True
     assert rec_pb_bud["cu_budget_exceeded"] is True
 
-    # 5. Unconfirmed stop on timed-out indeterminate allocation emits explicit user warning.
+    # 5. Unconfirmed stop on timed-out indeterminate allocation (auto-generated name) emits explicit user warning.
     class _UnconfirmedInflightRunner(_FakeRunner):
         def new_session(self, profile, session_name):
             raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
@@ -1375,7 +1389,6 @@ def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_or
     rc_unc = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/unc-inf",
-        session_name="sess-unc",
         poll_seconds=0.0,
         repo_root=tmp_path,
         runner=_UnconfirmedInflightRunner(),
@@ -2019,34 +2032,72 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     assert not any(c[0] == "new_session" for c in r_prefail.calls)
     assert not any(c[0] == "stop_session" for c in r_prefail.calls)
 
-    # 3. TOCTOU race: another process creates `sess-r12` between preflight sessions() and new_session(),
-    #    causing new_session() to fail with "already exists" -> teardown MUST NOT stop the other session!
+    # 3. TOCTOU race / ambiguous timeout on an EXPLICIT --session name: another process creates `sess-r12`
+    #    between preflight sessions() and new_session() (whether failing with "already exists" or TimeoutExpired)
+    #    -> teardown MUST NOT blindly stop the explicit session and MUST emit CRITICAL manual-reconciliation warning!
     class _ToctouConflictRunner(_FakeRunner):
-        def __init__(self, **kw):
+        def __init__(self, *, exc: Exception, **kw):
             super().__init__(**kw)
+            self._exc = exc
             self._after_race = False
 
         def new_session(self, profile, session_name):
             self.calls.append(("new_session", profile.name, session_name))
             self._after_race = True
-            raise RuntimeError(f"session {session_name!r} already exists")
+            raise self._exc
 
         def sessions(self):
             self.calls.append(("sessions",))
             return [good_sess] if self._after_race else []
 
-    r_race = _ToctouConflictRunner()
+    for tag, race_exc in (
+        ("toctou-exists", RuntimeError("session 'sess-r12' already exists")),
+        ("toctou-timeout", subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)),
+    ):
+        capsys.readouterr()
+        r_race = _ToctouConflictRunner(exc=race_exc)
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_race,
+        ) == 1
+        assert not any(c[0] == "stop_session" for c in r_race.calls)
+        rec_race = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_race["ambiguous_orphan_detected"] is True
+        assert rec_race["ambiguous_orphan_manual_stop_required"] is True
+        assert "CRITICAL: allocation of explicit session" in capsys.readouterr().err
+
+    # 3b. Auto-generated (unique nonce) session failing with internal retry "timed out ... already exists"
+    #     IS unambiguously owned by this run and MUST be stopped!
+    class _AutoRetryExistsRunner(_FakeRunner):
+        def __init__(self):
+            super().__init__()
+            self.created_name: str | None = None
+
+        def new_session(self, profile, session_name):
+            self.created_name = session_name
+            self.session_info = colab.ColabSessionInfo(
+                name=session_name, endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+            )
+            self._session_created = True
+            raise RuntimeError(f"attempt 1 timed out; attempt 2: session {session_name!r} already exists")
+
+    r_auto_retry = _AutoRetryExistsRunner()
     assert colab.run_colab_pipeline(
         model="org/m",
-        run_dir="runs/test/toctou",
-        session_name="sess-r12",
+        run_dir="runs/test/auto-retry-exists",
         poll_seconds=0.0,
         repo_root=tmp_path,
-        runner=r_race,
+        runner=r_auto_retry,
     ) == 1
-    assert not any(c[0] == "stop_session" for c in r_race.calls)
-    rec_race = json.loads((tmp_path / "runs/test/toctou/colab_session.json").read_text(encoding="utf-8"))
-    assert rec_race["preexisting_session_conflict"] is True
+    assert r_auto_retry.created_name is not None
+    assert ("stop_session", r_auto_retry.created_name) in r_auto_retry.calls
+    rec_ar = json.loads((tmp_path / "runs/test/auto-retry-exists/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ar["orphaned_allocation_detected"] is True
+    assert rec_ar["session_stopped"] is True
 
     # 4. Credential scrub verifies removal (`rm -f ... && [ ! -e ... ]`, NO `|| true`): when scrub fails
     #    after partial Phase B token upload on a retained (--keep-session) VM, records env_scrub_verified=False,
@@ -2119,4 +2170,76 @@ def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path,
     ) == 1
     rec_sp_fail = json.loads((tmp_path / "runs/test/sp-scrub-fail/colab_session.json").read_text(encoding="utf-8"))
     assert rec_sp_fail["env_scrub_verified"] is False
-    assert "CRITICAL: failed to verify removal of credential file" in capsys.readouterr().err
+    assert rec_sp_fail["token_possibly_resident"] is True
+    sp_fail_err = capsys.readouterr().err
+    assert "CRITICAL: failed to verify removal of credential file" in sp_fail_err
+    assert "CRITICAL SECURITY WARNING" in sp_fail_err
+
+    # 6. Successful publish where stop_session() FAILS MUST attempt verified credential scrub and warn if scrub fails!
+    class _StopFailAfterPublishRunner(_FakeRunner):
+        def __init__(self, *, scrub_rc: int = 0, **kw):
+            super().__init__(**kw)
+            self.scrub_rc = scrub_rc
+            self.scrub_cmds: list[str] = []
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            return False
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_cmds.append(remote_cmd)
+                return subprocess.CompletedProcess(
+                    args=[], returncode=self.scrub_rc, stdout="", stderr="ssh fail" if self.scrub_rc else ""
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_stop_okscrub = _StopFailAfterPublishRunner(scrub_rc=0, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-fail-okscrub",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_stop_okscrub,
+    ) == 0
+    assert len(r_stop_okscrub.scrub_cmds) == 1
+    rec_so = json.loads((tmp_path / "runs/test/stop-fail-okscrub/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_so["session_stopped"] is False
+    assert rec_so["env_scrub_verified"] is True
+    assert "token_possibly_resident" not in rec_so
+
+    capsys.readouterr()
+    r_stop_badscrub = _StopFailAfterPublishRunner(scrub_rc=1, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-fail-badscrub",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_stop_badscrub,
+    ) == 0
+    rec_sb = json.loads((tmp_path / "runs/test/stop-fail-badscrub/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sb["session_stopped"] is False
+    assert rec_sb["env_scrub_verified"] is False
+    assert rec_sb["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # 7. Single-phase failed publish where artifact probe hits SSH error fails CLOSED -> upgrades pull to artifacts=True!
+    class _SinglePhaseProbeFailRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="ssh error")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_spf = _SinglePhaseProbeFailRunner(session_info=good_sess, hw=good_hw, remote_rc=2)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-probe-fail",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_spf,
+    ) == 2
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_spf.calls)
