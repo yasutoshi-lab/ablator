@@ -351,3 +351,43 @@ uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldo
 | eval | `--asr-judge-model …` | 有害性評価（7-A-1） |
 | export | `--gguf` | GGUF に変換し、量子化レベルごとに拒否の再出現を確かめる（7-A-3） |
 | capability | `--tasks … --limit …` | lm-eval で編集前後の能力を比べる（4.3） |
+
+## Google Colab GPU でリモート完結実行する
+
+Google AI Pro / Ultra や Colab Pro+ などの Compute Units (CU) を使い、公式 CLI（`google-colab-cli`）経由で Colab 上の GPU にパイプライン全体を委譲できます。大容量の BF16 重みは Colab から直接 Hugging Face Hub へ push（`[7] publish`）し、ローカルへは軽量な記録・レポート（`manifest.yaml`・`reports/`・`eval/`・`direction/`・`colab_job.log`）のみを回収します。
+
+### 事前準備
+
+```bash
+uv tool install google-colab-cli --with keyrings.alt
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519   # 未作成の場合（Colab は RSA 鍵を拒否します）
+colab usage                                        # 初回 OAuth2 認証と CU 残高確認
+./run_colab.sh check                               # colab CLI・SSH 鍵・HF_TOKEN・CU 残高を一括確認
+```
+
+> **セキュリティ推奨**: 通常の対話実行では `[0]〜[6]` および `capability` が完了し、Phase A に属するプロセス（PGID/SID/親子関係および Phase A 専用環境変数ノンス）の終了を確認した後にのみ `HF_TOKEN` を Colab VM へ転送し、`[7] publish` の読み込み直後に削除します。書き込み権限を特定リポジトリ／namespace に限定した **fine-grained HF トークン** の使用を推奨します（gated ベースモデルの取得にトークンが必要な場合のみ `--hf-token-all-phases` を明示指定してください）。なお Colab VM は単一 `root` コンテナのため、信頼できない `trust_remote_code` モデルを扱う場合は `--no-trust-remote-code` または `--no-publish` でローカル回収後に手元から publish してください。リポジトリ同期は `git ls-files --cached --others --exclude-standard` を使うため、`.gitignore` 対象外の未追跡ファイル（秘密鍵等）を作業ツリー直下に置かないようご注意ください。
+
+### GPU 指定とフォールバック方針
+
+- **既定**: `a100-highmem`（`colab new --gpu A100 --high-mem`）
+- **明示指定のみ**: `--gpu h100`（`H100`）、`--gpu g4`（`G4` / RTX PRO 6000 96GB）、`--gpu l4`（`L4` 24GB）、`--gpu t4`（`T4` 16GB・軽量検証用）
+- **フォールバックなし**: 割り当て失敗（混雑時の HTTP 503 等）や起動後のハードウェア検証不一致時は、別 GPU や Standard メモリへフォールバックせず即座にセッションを停止してエラー終了します。
+- **`--cu-budget` と終了コード `124`**: 消費 CU が上限へ達すると VM を停止し、終了コード `124` で終了します。ジョブや `[7] publish` の完了と同時期に上限へ達した場合も、予算到達を通知するため `124` を返します（すでに公開済みの重みは再回収しません）。自動化ラッパー等で再試行する場合は、CU の二重消費や重複アップロードを防ぐため `colab_session.json` の `publish_succeeded` と `cu_budget_exceeded` を確認してください。
+
+### 実行例
+
+```bash
+# 既定（A100 High-Mem）で [0]〜[7] をリモート実行（HF へ直接 private push）
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B --reasoning-effort low --cu-budget 1000
+
+# MMLU Pro（capability）を [5] export 後・[6] report/[7] publish 前に挟んで一通り実行
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B \
+    --reasoning-effort low \
+    --capability-tasks leaderboard_mmlu_pro \
+    --capability-limit 500 \
+    --cu-budget 1000
+
+# 明示的に H100 または G4 を指定する場合（混雑時もフォールバックなし）
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B --gpu h100 --dry-run
+./run_colab.sh meta-models/Muse-Glimmer-1.5-30B --gpu g4 --dry-run
+```

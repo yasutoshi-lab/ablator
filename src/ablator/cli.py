@@ -21232,6 +21232,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 },
             }
         try:
+            from .provenance import trust_remote_code_enabled
+
             key_info = build_base_cache_key(
                 model=args.model,
                 resolved_revision=load_revision,
@@ -21248,6 +21250,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 reasoning_effort=run_effort_spec,
                 eval_profile=run_common.get("eval_profile"),
                 thinking_mode=run_common.get("thinking_mode"),
+                trust_remote_code=trust_remote_code_enabled(),
                 extra_args=run_common.get("extra_args"),
                 lm_eval_version=_lm_eval_version(),
             )
@@ -26877,7 +26880,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="optional path to write dataset-level provenance metadata JSON")
     p.set_defaults(fn=cmd_build_mixed_prompts, config="build_mixed_prompts")
 
+    p = sub.add_parser("colab",
+                       help="run ablator remotely on a Google Colab GPU via google-colab-cli "
+                            "(default: a100-highmem; explicit opt-in: h100, g4; no fallback)")
+    p.add_argument("colab_args", nargs=argparse.REMAINDER,
+                   help="subcommand and arguments passed to `ablator.colab` (run, check, profiles)")
+    p.set_defaults(fn=cmd_colab, config="colab")
+
     return parser
+
+
+def cmd_colab(args: argparse.Namespace) -> int:
+    """Delegate to `ablator.colab` for Google Colab remote GPU execution."""
+    from . import colab as colab_mod
+
+    return colab_mod.main(list(getattr(args, "colab_args", None) or ()))
 
 
 def cmd_build_mixed_prompts(args: argparse.Namespace) -> int:
@@ -27696,6 +27713,12 @@ def _enable_line_buffered_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _enable_line_buffered_stdio()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "colab":
+        from . import colab as colab_mod
+
+        return colab_mod.main(raw_argv[1:])
+
     from contextlib import ExitStack
 
     from .chat_template import (
