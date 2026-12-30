@@ -2735,3 +2735,209 @@ def test_r5_explicit_effort_sweep_without_pipeline_multimode_preserves_621_card(
     card = report.render_model_card(run_dir)
     assert "## Reasoning effort comparison (issue #621)" in card
     assert "0.9 -> 0.05" in card and "0.9 -> 0.4" in card
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression tests for Claude R6 Major (sub-run events_before index shift
+#    when parent non-eval events are inserted before prior sub-run evals)
+# ---------------------------------------------------------------------------
+
+
+def _apply_reedit_resume_parent_event_resume(
+    run_dir: Path,
+    m: dict[str, Any],
+    *,
+    arm: str | None = "gate",
+    parent_event_name: str = "capability",
+    mode_refusal_overrides: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Simulate P7/P9/P10:
+    eval1(t3) -> edit2(t4)+save2(t5) -> eval2 --resume(t6, recomputes all sections at events_before=6)
+    -> parent non-eval event (e.g. capability/report at t7) -> eval3 --resume(t8, rebuilds sub_events
+    placing capability/report(t7) BEFORE eval1(t3) and eval2(t6)).
+    """
+    hashes = artifact_hashes(run_dir / "artifacts")
+    edit2 = {**m["edit"], "alpha_attn": 0.91}
+    m["edit"] = edit2
+    m["events"].append({"event": "edit", "status": "ok", "time": "t4", "details": dict(edit2)})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t5",
+        "details": {
+            "arm": arm,
+            "model": "Qwen/Qwen3-8B",
+            "resolved_revision": "f" * 40,
+            "ablator_commit": ENV["ablator_commit"],
+            "hashes": hashes,
+        },
+    })
+    m["events"].append({"event": parent_event_name, "status": "ok", "time": "t7", "details": {}})
+
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    mm_data = json.loads(mm_path.read_text(encoding="utf-8"))
+    parent_non_eval = [e for e in m["events"] if e.get("event") not in ("eval", "eval_efforts", "retention")]
+    for m_name in ("off", "on"):
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        old_sub = yaml.safe_load((sub_dir / "manifest.yaml").read_text(encoding="utf-8"))
+        eval1_ev = next(e for e in old_sub["events"] if e.get("event") == "eval")
+        # At t6 (before t7 existed), sub_events was [extract(t0), edit1(t1), save1(t2), edit2(t4), save2(t5), eval1(t3)]
+        # so eval2(t6) wrote events_before = 6.
+        eval2_ev = {
+            "event": "eval",
+            "status": "ok",
+            "time": "t6",
+            "details": {
+                **dict(eval1_ev.get("details") or {}),
+                "sections": ["refusal", "overrefusal", "divergence", "harmfulness"],
+                "weights_source": "artifact",
+            },
+        }
+        eval3_ev = {
+            "event": "eval",
+            "status": "ok",
+            "time": "t8",
+            "details": {
+                **dict(eval1_ev.get("details") or {}),
+                "sections": [],
+                "resumed_sections": ["refusal", "overrefusal", "divergence", "harmfulness"],
+                "weights_source": "artifact",
+            },
+        }
+        # Rebuilt at t8: parent_non_eval (includes t7 at index 5!) + [eval1(t3), eval2(t6), eval3(t8)]
+        rebuilt_sub = {
+            **old_sub,
+            "edit": dict(edit2),
+            "events": [*parent_non_eval, eval1_ev, eval2_ev, eval3_ev],
+        }
+        write_manifest(sub_dir, rebuilt_sub)
+        for sec_file in ("refusal.json", "divergence.json", "harmfulness.json"):
+            sec_p = sub_dir / "eval" / sec_file
+            if sec_p.is_file():
+                sec_d = json.loads(sec_p.read_text(encoding="utf-8"))
+                sec_d["measured_by"] = {"verified_base": True, "weights_source": "artifact", "events_before": 6}
+                if sec_file == "refusal.json" and mode_refusal_overrides and m_name in mode_refusal_overrides:
+                    sec_d["refusal_rate"] = mode_refusal_overrides[m_name]
+                    mm_data["modes"][m_name]["refusal_rate"] = mode_refusal_overrides[m_name]
+                sec_p.write_text(json.dumps(sec_d, indent=2), encoding="utf-8")
+
+    mm_path.write_text(json.dumps(mm_data, indent=2), encoding="utf-8")
+    m["eval"] = mm_data
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t8",
+        "details": {
+            "arm": arm,
+            "suite": "large",
+            "multi_mode": m["multi_mode"],
+            "mode_names": ["off", "on"],
+            "modes": mm_data["modes"],
+            "summary": mm_data["summary"],
+            "gate": mm_data["gate"],
+            "weights_source": "artifact",
+            "sections": [],
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    write_manifest(run_dir, m)
+    return m
+
+
+def test_r6_recomputed_resume_survives_later_parent_non_eval_event_p7_p9(tmp_path: Path):
+    """Claude R6 Major (P7/P9): recomputed sub-run records (from a 2nd eval after edit2+save2) must stay
+    valid after a parent `capability`/`report` event is inserted before prior sub-run evals on `--resume`,
+    while an inserted `save` or forged earlier `events_before` is still rejected."""
+    run_dir = tmp_path / "p7_run"
+    m = _make_1452_multimode_run(run_dir)
+    m = _apply_reedit_resume_parent_event_resume(run_dir, m, parent_event_name="report")
+
+    dec = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec["passed"] is True, dec
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" in md
+    assert "**Unified gate**: `PASS`" in md
+    readme_p, base_read, _ = publish.write_cards(
+        run_dir,
+        m,
+        "acct/Qwen3-8B-Abliterated",
+        "gate",
+        {"written_on_card": True, "name": "apache-2.0"},
+        artifact_hashes(run_dir / "artifacts"),
+        [],
+        read_base_card=None,
+    )
+    assert (base_read["evidence"].get("multimode_eval") or {}).get("matched") is True
+    assert "| `thinking=off` (4096) |" in readme_p.read_text(encoding="utf-8")
+
+    # 1) Forged earlier events_before pointing before save2 (raw_pos=3 instead of 6) must be rejected.
+    sub_off = run_dir / "eval" / "thinking_off"
+    ref_p = sub_off / "eval" / "refusal.json"
+    orig_ref = ref_p.read_text(encoding="utf-8")
+    forged_ref = json.loads(orig_ref)
+    forged_ref["measured_by"]["events_before"] = 3
+    ref_p.write_text(json.dumps(forged_ref), encoding="utf-8")
+    dec_forged = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec_forged["passed"] is False, dec_forged
+    ref_p.write_text(orig_ref, encoding="utf-8")
+
+    # 2) An inserted `save` event after eval2(t6) must still be rejected (even with parent report).
+    sub_m = yaml.safe_load((sub_off / "manifest.yaml").read_text(encoding="utf-8"))
+    sub_m["events"].insert(6, {"event": "save", "status": "ok", "time": "t9", "details": {}})
+    write_manifest(sub_off, sub_m)
+    ok_save, reason_save = report.verify_subrun_section_attribution(
+        sub_off,
+        "refusal",
+        json.loads(orig_ref),
+        "gate",
+        report.current_edit_event(m, "gate", True),
+    )
+    assert ok_save is False, reason_save
+
+    # 3) In reconstruction mode, an inserted applied `edit` after eval2(t6) must also be rejected.
+    recon_dir = tmp_path / "p7_recon_inserted_edit"
+    m_rec = _make_1452_multimode_run(recon_dir)
+    m_rec = _apply_reedit_resume_parent_event_resume(recon_dir, m_rec, parent_event_name="report")
+    sub_rec = recon_dir / "eval" / "thinking_off"
+    sub_rec_m = yaml.safe_load((sub_rec / "manifest.yaml").read_text(encoding="utf-8"))
+    for ev in sub_rec_m["events"]:
+        if ev.get("event") == "eval":
+            ev["details"]["weights_source"] = "reconstruction"
+    # Insert a new applied edit after eval2(t6) before first_sub_idx
+    sub_rec_m["events"].insert(6, {"event": "edit", "status": "ok", "time": "t9", "details": dict(m_rec["edit"])})
+    write_manifest(sub_rec, sub_rec_m)
+    rec_ref = json.loads((sub_rec / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    ok_edit, reason_edit = report.verify_subrun_section_attribution(
+        sub_rec,
+        "refusal",
+        rec_ref,
+        "gate",
+        report.current_edit_event(m_rec, "gate", False),
+    )
+    assert ok_edit is False, reason_edit
+
+
+def test_r6_sibling_seed_retained_in_pool_after_resume_and_parent_report_p10(tmp_path: Path):
+    """Claude R6 Major (P10): a sibling seed that underwent edit2+save2+resume+report+resume must stay in
+    `multimode_seed_pool` so a high-refusal sibling still fails seed-spread (no fail-open)."""
+    seed0 = tmp_path / "run-seed0"
+    seed1 = tmp_path / "run-seed1"
+    m0 = _make_1452_multimode_run(seed0, arm="gate", refusal_target=0.15)
+    m1 = _make_1452_multimode_run(seed1, arm="gate", refusal_target=0.15)
+    m0["seed"] = 0
+    m1["seed"] = 1
+    write_manifest(seed0, m0)
+    m1 = _apply_reedit_resume_parent_event_resume(
+        seed1, m1, arm="gate", parent_event_name="report", mode_refusal_overrides={"on": 0.95},
+    )
+    m1["seed"] = 1
+    write_manifest(seed1, m1)
+
+    pool_on = report.multimode_seed_pool(seed0, "on", "refusal_rate", edit_arm="gate")
+    assert pool_on is not None
+    assert len(pool_on["values"]) == 2, pool_on
+    assert max(pool_on["values"]) >= 0.90, pool_on
+    dec0 = publish.eval_decision(seed0, m0, arm="gate")
+    assert dec0["passed"] is False, dec0

@@ -8622,11 +8622,25 @@ def verify_subrun_section_attribution(
 
     sub_pos = ((section_record or {}).get("measured_by") or {}).get("events_before")
     if isinstance(sub_pos, int) and not isinstance(sub_pos, bool):
-        if sub_pos < 0 or sub_pos > sub_prod_pos:
+        # Under #1452 `--resume`, `sub_manifest["events"]` is rebuilt as `parent_non_eval_events + prior_sub_events`,
+        # so parent events appended after `sub_producer` (e.g. `report`, `capability`) are inserted before the first
+        # sub-run `eval`/`retention` event and shift later `eval` indices forward (Claude R6 Major).
+        first_sub_idx = next(
+            (i for i, e in enumerate(sub_events) if e.get("event") in ("eval", "retention")),
+            len(sub_events),
+        )
+        inserted_idx = [
+            i for i, e in enumerate(sub_events[:first_sub_idx])
+            if _event_time_lt(sub_producer.get("time"), e.get("time"))
+        ]
+        inserted_set = set(inserted_idx)
+        non_inserted = [e for i, e in enumerate(sub_events) if i not in inserted_set]
+        orig_prod_pos = sub_prod_pos - len(inserted_idx)
+        if sub_pos < 0 or sub_pos > orig_prod_pos:
             return False, f"sub-run {sub_dir.name} `{section}` has invalid measured_by.events_before"
         ws = (sub_producer.get("details") or {}).get("weights_source")
         ws_present = {"artifact": True, "reconstruction": False}.get(ws)
-        edit_at_pos = current_edit_event({"events": sub_events[:sub_pos]}, None, ws_present)
+        edit_at_pos = current_edit_event({"events": non_inserted[:sub_pos]}, None, ws_present)
         # An artifact-sourced eval still matches the saved artifact even if a later unsaved edit ran before
         # `--resume`, whereas a new save/export (artifact) or new applied edit (reconstruction) supersedes it (Claude R5 #2).
         artifact_mode = ws == "artifact" or (ws is None and artifact_on_disk(sub_dir))
@@ -8638,7 +8652,7 @@ def verify_subrun_section_attribution(
             )
             if artifact_mode
             else _applied_edit(e, None)
-            for e in sub_events[sub_pos:sub_prod_pos]
+            for e in [sub_events[i] for i in inserted_idx] + non_inserted[sub_pos:orig_prod_pos]
         )
         if superseded_in_window or (
             parent_current_edit is not None
@@ -8649,8 +8663,8 @@ def verify_subrun_section_attribution(
                 False,
                 f"sub-run {sub_dir.name} `{section}` predates a later edit or save inserted before its event",
             )
-        writer = next((i for i, e in enumerate(sub_events) if i >= sub_pos and e.get("event") == "eval"), None)
-        if writer is None or writer != sub_prod_pos or sub_events[writer].get("status") != "ok":
+        writer = next((i for i, e in enumerate(non_inserted) if i >= sub_pos and e.get("event") == "eval"), None)
+        if writer is None or writer != orig_prod_pos or non_inserted[writer].get("status") != "ok":
             return False, f"sub-run {sub_dir.name} `{section}` record is not the one its last eval wrote"
     elif require_events_before:
         return False, f"sub-run {sub_dir.name} `{section}` record lacks measured_by.events_before"
