@@ -928,6 +928,14 @@ def run_lm_eval(
         msg = check_message(artifact)
         if msg:
             raise RuntimeError(msg + " (issue #26)")
+    if provider is None:
+        from ..dequantize import refuse_if_external_quantized_checkpoint
+
+        refuse_if_external_quantized_checkpoint(
+            model_path,
+            revision,
+            context=f"lm-eval ({model_backend or 'hf'})",
+        )
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

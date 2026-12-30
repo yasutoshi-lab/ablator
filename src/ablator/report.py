@@ -5157,6 +5157,15 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('rank_rule_applied')}, "
             row += f"scope: {edit.get('rank_rule_scope')})"
         sel_lines.append(row)
+    auto_dq = prov.get("auto_dequantized") if isinstance(prov, dict) else None
+    auto_dq_lines = (
+        [
+            f"- auto-dequantized on load: `{auto_dq.get('source_format')}` -> "
+            f"`{auto_dq.get('target_dtype', 'bfloat16')}` (`{auto_dq.get('method')}`)"
+        ]
+        if isinstance(auto_dq, dict) and auto_dq.get("dequantized_on_load")
+        else []
+    )
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
         + (f" (arm `{arm}`)" if arm else ""),
@@ -5165,6 +5174,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"- source: `{prov.get('source', manifest.get('model', 'unknown'))}`",
         f"- revision: `{prov.get('revision', 'unknown')}`",
         f"- dtype at edit/eval: {prov.get('dtype', 'bfloat16')}",
+        *auto_dq_lines,
         "",
         "## Method",
         f"- engine: ablator (self-implemented difference-of-means + weight orthogonalization)",

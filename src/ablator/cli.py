@@ -2030,6 +2030,8 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         trc_extra: dict[str, Any] = {"trust_remote_code": True} if trust_remote_code_enabled() else {}
         if isinstance(info.get("auto_dequantized"), dict):
             trc_extra["auto_dequantized"] = dict(info["auto_dequantized"])
+        if isinstance(info.get("auto_dequant_device_transfer"), dict):
+            trc_extra["auto_dequant_device_transfer"] = dict(info["auto_dequant_device_transfer"])
         manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
                                   loader=info.get("loader"),
                                   # The cap is named as the number this call read at the moment of its load, so a

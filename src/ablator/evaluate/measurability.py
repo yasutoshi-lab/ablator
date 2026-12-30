@@ -1404,10 +1404,9 @@ def default_thinking_probe_generator(
         from ..chat_template import render_user_prompt
         from ..cuda_oom import disk_offload_folder, load_checked, plan_load
         from ..dequantize import (
-            detect_auto_dequant_plan,
-            ensure_single_gpu_resident,
-            validate_auto_dequant_checkpoint_files,
-            verify_dequantized_bf16_model,
+            finalize_loaded_model_quantization,
+            prepare_quantization_for_load,
+            unpack_from_pretrained_result,
         )
         from ..generation import pad_id_for
         from ..provenance import (
@@ -1416,8 +1415,6 @@ def default_thinking_probe_generator(
             _trust_remote_code_kwargs,
             load_tokenizer,
             max_memory_for_load,
-            quantization_named_by,
-            refuse_quantized,
         )
 
         trc = _trust_remote_code_kwargs(None)
@@ -1427,21 +1424,24 @@ def default_thinking_probe_generator(
         planned_dev, planned_cap, gpu_only = plan_load(device, max_memory_for_load())
         tokenizer = load_tokenizer(model_name, revision)
         auto_cls, _, cfg = _auto_model_loader_and_config_for_path(model_name, revision)
-        dequant_plan = detect_auto_dequant_plan(cfg)
-        if dequant_plan is not None:
-            bad_files = validate_auto_dequant_checkpoint_files(model_name, dequant_plan, revision=revision)
-            if bad_files:
-                refuse_quantized(model_name, bad_files)
-            model_kwargs.update(dequant_plan.build_from_pretrained_kwargs())
-        else:
-            q_named = quantization_named_by(cfg)
-            if q_named:
-                refuse_quantized(model_name, q_named)
+        dequant_plan, dequant_kwargs = prepare_quantization_for_load(model_name, cfg, revision=revision)
+        if dequant_kwargs:
+            model_kwargs.update(dequant_kwargs)
         ple_plan = None
         if cfg is not None:
             planned_dev, planned_cap, ple_plan = _plan_no_placement_device_map(
                 auto_cls, cfg, planned_dev, planned_cap, dtype=torch.bfloat16, gpu_only=gpu_only
             )
+        loading_info_box: list[dict[str, Any] | None] = [None]
+
+        def _run_probe_from_pretrained():
+            raw = auto_cls.from_pretrained(model_name, **model_kwargs)
+            mdl, linfo = unpack_from_pretrained_result(
+                raw, expect_loading_info=bool(model_kwargs.get("output_loading_info"))
+            )
+            loading_info_box[0] = linfo
+            return mdl
+
         if isinstance(planned_dev, dict) or str(planned_dev) == "auto":
             model_kwargs["device_map"] = planned_dev
             if planned_cap and not isinstance(planned_dev, dict):
@@ -1450,24 +1450,31 @@ def default_thinking_probe_generator(
                 folder = disk_offload_folder()
                 if folder:
                     model_kwargs["offload_folder"] = folder
-            model = load_checked(lambda: auto_cls.from_pretrained(model_name, **model_kwargs),
-                                 gpu_only=gpu_only)
+            model = load_checked(_run_probe_from_pretrained, gpu_only=gpu_only)
         else:
             if dequant_plan is not None:
                 model_kwargs["device_map"] = planned_dev
-                model = load_checked(lambda: auto_cls.from_pretrained(model_name, **model_kwargs),
-                                     gpu_only=gpu_only)
+                model = load_checked(_run_probe_from_pretrained, gpu_only=gpu_only)
             else:
-                model = auto_cls.from_pretrained(model_name, **model_kwargs).to(planned_dev)
-        if dequant_plan is not None:
-            verify_dequantized_bf16_model(model, expected_dtype=torch.bfloat16, plan=dequant_plan)
-            ensure_single_gpu_resident(
-                model,
-                requested_device=planned_dev,
-                max_memory=planned_cap,
-                gpu_only=gpu_only,
-                dequant_plan=dequant_plan,
-            )
+                model = _run_probe_from_pretrained().to(planned_dev)
+        if ple_plan is not None:
+            try:
+                model._ablator_no_placement_params = ple_plan
+            except AttributeError:
+                pass
+        resolved_rev = getattr(getattr(model, "config", None), "_commit_hash", None) or revision
+        finalize_loaded_model_quantization(
+            model,
+            source=model_name,
+            revision=revision,
+            resolved_revision=resolved_rev,
+            expected_dtype=torch.bfloat16,
+            requested_device=planned_dev,
+            max_memory=planned_cap,
+            gpu_only=gpu_only,
+            plan=dequant_plan,
+            loading_info=loading_info_box[0],
+        )
         model.eval()
 
         effective_ct = probe_template_kwargs_signature(
