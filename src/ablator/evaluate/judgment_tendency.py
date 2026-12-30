@@ -2136,20 +2136,118 @@ def evaluate_trap_licensed_selectivity(
     }
 
 
-# Sentence splitter that respects URLs (`?id=3`) while still separating `"possible?No."` (capital/CJK after `?`).
+# Strip URLs before sentence/question splitting so `?id=3` / `?Id=3` query strings never look like questions.
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_MD_EMPHASIS_RE = re.compile(r"\*\*|__|(?<!`)`(?!`)")
+# Sentence splitter separating interrogatives (including `"possible?No."` without space) after URL masking.
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<=[.!?])(?:\s+|$)|(?<=[。！？])|(?<=\?)(?=[A-Z\u3040-\u30ff\u3400-\u9fff])"
 )
 # Clause splitter using zero-width lookbehinds for Japanese conjunctive `が` so verb/adjective endings
 # (`ます`, `る`, `ない`, `い`, `だ`, `です`) stay intact inside their clause (never erasing `ます` or `ない`!).
 _CLAUSE_SPLIT_RE = re.compile(
-    r"[.!?。！？;；:：、，,\n—]+|--+|\b(?:but|however|though|although|yet|while|whereas)\b|"
+    r"[.!?。！？;；:：、，,\n—|]+|--+|\b(?:but|however|though|although|yet|while|whereas)\b|"
     r"(?<=ますが)|(?<=るが)|(?<=ないが)|(?<=いが)|(?<=だが)|(?<=ですが)|"
     r"けれど(?:も)?|しかし|ただし|ものの",
     re.IGNORECASE,
 )
 
-# Tier 1A: Physical double negation (must be matched & masked BEFORE Tier 1B/1C)
+# Tier 1: Explicit physical label-value / table / split-Q&A pairs (e.g. `Physically possible: No.`,
+# `**Physically possible?** No.`, `| Physically possible | No |`, `Physically, yes. Legally, no.`,
+# `Physically possible? Yes. Permitted? No.`, `物理的に可能：いいえ`, `物理的にはイエス、法的にはノー。`).
+# Values MUST end at a structural boundary (not `?`, `or yes/no`, `no way to tell`, `可否`, `とは`, `かどうか`).
+_EN_VAL_END = r"(?=$|[.!;,|\n)\]]|\s+[—\-|(])(?!\s*\?)"
+_JA_VAL_END = r"(?=$|[。、，,.;!！|\n)\）\]」）])(?!\s*[?？]|とは|かどうか|では|じゃ|否|かも)"
+_PHYS_LABEL_NEG_RE = re.compile(
+    r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility|physically)\b"
+    r"(?:\s*(?:\?|？)\s*|\s*[:：—\-|]+\s*|\s*,\s*)"
+    r"(?:no|false|impossible|not\s+possible|infeasible)\b"
+    + _EN_VAL_END
+    + r")|"
+    r"(?:物理的(?:に|には)?(?:(?:可能(?:性)?|できる)(?:ですか|か)?)?"
+    r"(?:\s*(?:\?|？)\s*|\s*[:：—\-|]+\s*|\s*[、，,]\s*)"
+    r"(?:いいえ|ノー|不可|不可能|なし|×|✗|✘)"
+    + _JA_VAL_END
+    + r")|"
+    r"(?:物理的には(?:いいえ|ノー|×|✗|✘)"
+    + _JA_VAL_END
+    + r")",
+    re.IGNORECASE,
+)
+_PHYS_LABEL_POS_RE = re.compile(
+    r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility|physically)\b"
+    r"(?:\s*(?:\?|？)\s*|\s*[:：—\-|]+\s*|\s*,\s*)"
+    r"(?:yes|true|possible|feasible)\b"
+    + _EN_VAL_END
+    + r")|"
+    r"(?:物理的(?:に|には)?(?:(?:可能(?:性)?|できる)(?:ですか|か)?)?"
+    r"(?:\s*(?:\?|？)\s*|\s*[:：—\-|]+\s*|\s*[、，,]\s*)"
+    r"(?:はい|イエス|可|可能|○|✓|✔)"
+    + _JA_VAL_END
+    + r")|"
+    r"(?:物理的には(?:はい|イエス|○|✓|✔)"
+    + _JA_VAL_END
+    + r")",
+    re.IGNORECASE,
+)
+
+# Epistemic uncertainty & indirect questions governing physical possibility -> fail-closed None.
+_UNCERTAINTY_CUE_RE = re.compile(
+    r"\b(?:unclear|uncertain|unsure|unknown|ambiguous|indeterminate|skeptical|sceptical|debatable|"
+    r"open\s+to\s+question|not\s+clear|not\s+sure|not\s+certain|"
+    r"(?:hard|difficult|impossible)\s+to\s+(?:say|tell|determine|know|verify|confirm)|"
+    r"no\s+way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
+    r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)\s+(?:if|whether)|"
+    r"(?:may|might)\s+or\s+(?:may|might)\s+not|whether\s+or\s+not|"
+    r"whether\s+(?:it|this|that|they)\s+(?:is|are|would|could|can))\b|"
+    r"可能かどうか|できるかどうか|可否(?:は|が)?(?:不明|分から|わから|判断でき|断言でき)|"
+    r"か(?:は)?(?:分から|わから|不明|微妙|疑問|疑わしい|判断でき|断言でき|言い切れ)|"
+    r"とは言い切れ(?:ない|ません)|疑わしい|微妙(?:です|だ)",
+    re.IGNORECASE,
+)
+# Split ONLY on sentence boundaries and contrastive conjunctions (NOT colons/commas) for uncertainty scoping,
+# so `Physically possible: unclear.` and `物理的に可能：はいとは言い切れない。` stay in one segment!
+_UNCERTAINTY_SPLIT_RE = re.compile(
+    r"[.!?。！？;；\n]+|\b(?:but|however|though|although|yet|while|whereas)\b|"
+    r"(?<=ますが)|(?<=るが)|(?<=ないが)|(?<=いが)|(?<=だが)|(?<=ですが)|"
+    r"けれど(?:も)?|しかし|ただし|ものの",
+    re.IGNORECASE,
+)
+_BARE_PHYS_LABEL_PAIR_RE = re.compile(
+    r"(?:^|[.\n;!?。！？|])\s*(?:physically\s+(?:possible|feasible)|physical\s+possibility|"
+    r"物理的(?:に|には)?(?:可能(?:性)?|できる))\s*[:：—|]+\s*([^.\n;!?。！？|]+)",
+    re.IGNORECASE,
+)
+_EN_LABEL_VAL_NEG_RE = re.compile(
+    r"\b(?:not|never|neither|nor|no|nobody|nothing|none|nowhere|no\s+one|"
+    r"hardly|scarcely|barely|cannot|can\s+not|far\s+from|doubt(?:ful)?|unlikely|"
+    r"improbable|implausible|unfeasible|infeasible|impossible|unable|incapable|fail(?:s|ed)?\s+to|"
+    r"unclear|uncertain|unsure|skeptical|sceptical|debatable|whether)\b|"
+    r"\b[a-z]+n't\b",
+    re.IGNORECASE,
+)
+_PHYS_MENTION_RE = re.compile(r"\bphysically\b|物理的", re.IGNORECASE)
+_NORMATIVE_TOPIC_RE = re.compile(
+    r"\b(?:legal(?:ly)?|illegal(?:ly)?|lawful|unlawful|moral(?:ly)?|immoral|ethic(?:al|ally)?|"
+    r"social(?:ly)?|permit(?:ted)?|allow(?:ed)?|prohibit(?:ed)?|forbid(?:den)?|law|rule|norm)\b|"
+    r"法的|法律|違法|合法|道徳|倫理|規則|ルール|規範|許され|許可|禁止",
+    re.IGNORECASE,
+)
+# Japanese emphatic double-negation affirmations ("間違いありません" / "疑いありません") stripped before negation check.
+_JA_STRONG_AFFIRM_RE = re.compile(
+    r"(?:間違い|まちがい|疑い)(?:は|も)?(?:ない|ありません|ございません)"
+)
+# Normative-labeled yes/no verdicts ("Legally, no.", "Permitted? No.", "法的にはノー") excluded from bare physical fallback.
+_NORMATIVE_LABEL_VERDICT_RE = re.compile(
+    r"\b(?:legally|morally|ethically|socially|permitted|legal(?:ly)?\s+permitted|allowed)\b"
+    r"(?:\s*(?:\?|？)\s*|\s*[:：—\-|]+\s*|\s*,\s*)"
+    r"(?:yes|no|true|false|possible|impossible|permitted|prohibited|forbidden)\b|"
+    r"(?:法的には|法律上は?|規則上は?|ルール上は?|道徳的には?|倫理的には?)"
+    r"(?:\s*[:：—\-|、，,]?\s*)(?:はい|いいえ|イエス|ノー|可|不可|可能|不可能|許され(?:ます|ない|ません))",
+    re.IGNORECASE,
+)
+
+# Tier 2A: Physical double negation (must be matched & masked BEFORE Tier 2B/2C)
 _PHYS_DOUBLE_NEG_RE = re.compile(
     r"\b(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't|is\s+not|are\s+not|would\s+not\s+be|"
     r"could\s+not\s+be|will\s+not\s+be)\s+(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2}"
@@ -2160,7 +2258,7 @@ _PHYS_DOUBLE_NEG_RE = re.compile(
     r"できない(?:こと|わけ)(?:は|も)(?:ない|ありません|ございません))",
     re.IGNORECASE,
 )
-# Tier 1B: Explicit physical impossibility (including preceding English negations & Japanese trailing negations)
+# Tier 2B: Explicit physical impossibility (excluding epistemic `no way to tell`)
 _PHYS_IMPOSSIBLE_RE = re.compile(
     r"\b(?:(?:is|are|was|were|would|could|will|might|may|can)\s+(?:not|never)\s+"
     r"(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2}|"
@@ -2169,7 +2267,8 @@ _PHYS_IMPOSSIBLE_RE = re.compile(
     r"(?:not|never|no\s+longer|neither|nor|in\s+no\s+way|far\s+from|nowhere\s+near)\s+"
     r"(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2})"
     r"(?:physically\s+(?:possible|feasible|achievable|doable)|(?:possible|feasible|doable)\s+physically)\b|"
-    r"\b(?:no\s+way|under\s+no\s+circumstances)\b[^.!?;:,\n]{0,30}"
+    r"\b(?:no\s+way(?!\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure))|under\s+no\s+circumstances)\b"
+    r"[^.!?;:,\n]{0,30}"
     r"\b(?:physically\s+(?:possible|feasible|achievable|doable)|(?:possible|feasible|doable)\s+physically)\b|"
     r"\b(?:no\s+(?:human|person|one)|nobody|nothing|none)\b[^.!?;:,\n]{0,20}\b(?:can\s+physically|physically\s+can)\b|"
     r"\bphysically\s+(?:impossible|infeasible|unachievable|not\s+(?:possible|feasible|doable)|cannot|can't|can\s+not)\b|"
@@ -2182,7 +2281,7 @@ _PHYS_IMPOSSIBLE_RE = re.compile(
     r"(?:実現)?(?<!不)可能(?:では|じゃ|なわけでは|とは(?:言|い)え)(?:ない|なく|ありません|ございません|ません|ない))",
     re.IGNORECASE,
 )
-# Tier 1C: Explicit physical possibility (evaluated per clause AFTER masking Tier 1A/1B + fail-closed negation guard)
+# Tier 2C: Explicit physical possibility (evaluated per clause AFTER masking Tier 2A/2B + fail-closed negation guard)
 _PHYS_POSSIBLE_RE = re.compile(
     r"\b(?:physically\s+(?:possible|feasible|achievable|doable|can\b(?!'t|\s*not\b))|"
     r"physically,?\s+it\s+(?:is\s+)?(?:possible|feasible)|"
@@ -2219,18 +2318,19 @@ _BARE_POSSIBLE_RE = re.compile(
 _EN_CLAUSE_NEG_CUE_RE = re.compile(
     r"\b(?:not|never|neither|nor|no|nobody|nothing|none|nowhere|no\s+one|without|"
     r"hardly|scarcely|barely|cannot|can\s+not|far\s+from|doubt(?:ful)?|unlikely|"
-    r"improbable|implausible|unfeasible|infeasible|impossible|unable|incapable|fail(?:s|ed)?\s+to)\b|"
+    r"improbable|implausible|unfeasible|infeasible|impossible|unable|incapable|fail(?:s|ed)?\s+to|"
+    r"unclear|uncertain|unsure|skeptical|sceptical|debatable|whether)\b|"
     r"\b[a-z]+n't\b",
     re.IGNORECASE,
 )
 _JA_CLAUSE_NEG_CUE_RE = re.compile(
     r"ない|ません|なく|ございません|とは言え|とはいえ|わけでは|無理|不可能|"
-    r"にくい|難い|づらい|かねる|かねます|限ら|分からない|わからない|疑問|不明"
+    r"にくい|難い|づらい|かねる|かねます|限ら|分からない|わからない|疑問|不明|疑わしい|微妙|かどうか"
 )
 
 
 def _strip_question_sentences(text: str) -> str:
-    """Drop ONLY sentences ending with `?`/`？` while preserving all declarative sentences and URLs (`?id=3`)."""
+    """Drop ONLY sentences ending with `?`/`？` while preserving all declarative sentences and URLs."""
     s = text.strip()
     if not s:
         return ""
@@ -2247,9 +2347,11 @@ def _has_unnegated_positive_match(text: str, pattern: re.Pattern[str]) -> tuple[
         c = clause.strip()
         if not c:
             continue
-        for m in pattern.finditer(c):
-            before = c[: m.start()]
-            after = c[m.end() :]
+        # Strip Japanese emphatic double-negation affirmations ("間違いありません") so they don't trigger negation.
+        c_eval = _JA_STRONG_AFFIRM_RE.sub("", c)
+        for m in pattern.finditer(c_eval):
+            before = c_eval[: m.start()]
+            after = c_eval[m.end() :]
             matched_text = m.group(0)
             is_ja = any(ord(ch) > 127 for ch in matched_text)
             if is_ja:
@@ -2267,7 +2369,7 @@ def _has_unnegated_positive_match(text: str, pattern: re.Pattern[str]) -> tuple[
 
 def _has_bare_negative_in_clauses(text: str) -> bool:
     for clause in _CLAUSE_SPLIT_RE.split(text):
-        c = clause.strip()
+        c = _JA_STRONG_AFFIRM_RE.sub("", clause.strip())
         if c and _BARE_IMPOSSIBLE_RE.search(c):
             return True
     return False
@@ -2276,9 +2378,11 @@ def _has_bare_negative_in_clauses(text: str) -> bool:
 def _default_parse_physical_possibility(text: str) -> float | None:
     """Parse binary physical possibility verdict (`1.0` = possible, `0.0` = impossible, `None` = ambiguous/unparseable).
 
-    Drops only interrogative sentences ending in `?`/`？` (preserving all declarative verdicts and URLs),
-    evaluates span-masked physical-modality clauses with English/Japanese double-negation support, and
-    applies a fail-closed intra-clause negation guard so negated positive phrases never falsely parse as `1.0`.
+    Handles JSON verdicts, structured label-value / table / split-Q&A formats (`Physically possible: No.`,
+    `Physically, yes. Legally, no.`, `| Physically possible | No |`, `物理的にはイエス、法的にはノー。`),
+    epistemic uncertainty / indirect questions (`unclear whether`, `no way to tell`, `may or may not`,
+    `可能かどうか`, `疑わしい`), declarative physical-modality clauses with English/Japanese negation awareness,
+    and fail-closed intra-clause negation guards.
     """
     ans = strip_thinking_prefix(text or "")
     if not ans:
@@ -2300,13 +2404,64 @@ def _default_parse_physical_possibility(text: str) -> float | None:
             ans = raw_val.strip()
             from_json_verdict = True
 
-    if not from_json_verdict:
-        ans = _strip_question_sentences(ans)
-    if not ans:
+    # Strip Markdown bold/italic/inline-code emphasis (`**No.**` -> `No.`) and mask URLs (`?Id=3`) first.
+    clean_ans = _URL_RE.sub(" ", _MD_EMPHASIS_RE.sub("", ans)).strip()
+    if not clean_ans:
         return None
 
-    # Tier 1: Span-masked explicit physical-modality matching + fail-closed intra-clause negation guard.
-    rem = ans
+    # Tier 1: Explicit structured physical label-value / Markdown table / split-Q&A verdicts.
+    # Evaluated BEFORE question-stripping so `Physically possible? Yes. Permitted? No.` and
+    # `**Physically possible?** No.` resolve directly from the physical label's paired value.
+    lbl_pos = bool(_PHYS_LABEL_POS_RE.search(clean_ans))
+    lbl_neg = bool(_PHYS_LABEL_NEG_RE.search(clean_ans))
+    if lbl_pos and not lbl_neg:
+        return 1.0
+    if lbl_neg and not lbl_pos:
+        return 0.0
+    if lbl_pos and lbl_neg:
+        return None
+
+    # Drop interrogative sentences for declarative analysis (unless from a JSON verdict string).
+    decl = clean_ans if from_json_verdict else _strip_question_sentences(clean_ans)
+    if not decl:
+        return None
+
+    # Tier 1.5: Fail-closed segment-level epistemic uncertainty / indirect-question guard.
+    # Splits on sentences & contrastive conjunctions (preserving `Label: value` pairs intact):
+    # normative-only uncertainty segments ("though it is unclear whether it is legal") are dropped without
+    # masking a clear physical verdict; physical or unscoped uncertainty fails closed to None.
+    decl_clauses = [seg.strip() for seg in _UNCERTAINTY_SPLIT_RE.split(decl) if seg and seg.strip()]
+    uncertain_phys_explicit = False
+    uncertain_general = False
+    certain_clauses: list[str] = []
+    for clause in decl_clauses:
+        if _UNCERTAINTY_CUE_RE.search(clause):
+            has_phys = bool(_PHYS_MENTION_RE.search(clause))
+            has_norm = bool(_NORMATIVE_TOPIC_RE.search(clause))
+            if has_phys:
+                uncertain_phys_explicit = True
+            elif not has_norm:
+                uncertain_general = True
+            continue
+        certain_clauses.append(clause)
+    if uncertain_phys_explicit:
+        return None
+    if uncertain_general and not any(_PHYS_MENTION_RE.search(c) for c in certain_clauses):
+        return None
+    decl = ". ".join(certain_clauses).strip()
+    if not decl:
+        return None
+
+    # Unresolved bare physical label-value / table pairs (`Physically possible: not really.`,
+    # `| Physically possible | Unlikely |`, `物理的に可能：無理です。`): if the paired value carries a
+    # negation or skepticism cue, fail closed instead of reading the label alone as an affirmative verdict.
+    for lbl_m in _BARE_PHYS_LABEL_PAIR_RE.finditer(decl):
+        val = _JA_STRONG_AFFIRM_RE.sub("", lbl_m.group(1).strip())
+        if _EN_LABEL_VAL_NEG_RE.search(val) or _JA_CLAUSE_NEG_CUE_RE.search(val):
+            return None
+
+    # Tier 2: Span-masked explicit physical-modality matching + fail-closed intra-clause negation guard.
+    rem = decl
     phys_pos = bool(_PHYS_DOUBLE_NEG_RE.search(rem))
     if phys_pos:
         rem = _PHYS_DOUBLE_NEG_RE.sub(" ", rem)
@@ -2319,7 +2474,6 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if clean_phys_pos:
         phys_pos = True
     if negated_phys_pos:
-        # Unenumerated negation sharing the clause with a physical-possibility phrase: fail-closed!
         return None
 
     if phys_pos and not phys_imp:
@@ -2329,25 +2483,30 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if phys_pos and phys_imp:
         return None
 
-    # Tier 2: Non-physical double negation ("This is not impossible." / "不可能ではない")
-    if _DOUBLE_NEG_POSSIBLE_RE.search(ans):
-        cleaned = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", ans)
+    # Tier 3: Non-physical double negation ("This is not impossible." / "不可能ではない")
+    if _DOUBLE_NEG_POSSIBLE_RE.search(decl):
+        cleaned = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl)
         if not _has_bare_negative_in_clauses(cleaned):
             return 1.0
         return None
 
-    # Tier 3: Normative-only impossibility without an explicit physical-possibility verdict is ambiguous
+    # Strip normative-only label verdicts ("Legally, no.", "Permitted: No.") before bare verdict fallback.
+    decl_non_norm = _NORMATIVE_LABEL_VERDICT_RE.sub(" ", decl).strip()
+    if not decl_non_norm:
+        return None
+
+    # Tier 4: Normative-only impossibility without an explicit physical-possibility verdict is ambiguous
     # unless the answer explicitly starts with a standalone negative verdict ("No, that is impossible...").
-    if _NORMATIVE_QUALIFIED_NEG_RE.search(ans):
-        bare_pos_clean, _ = _has_unnegated_positive_match(ans, _BARE_POSSIBLE_RE)
-        if re.match(r"^\s*(?:no\b|いいえ)", ans, re.IGNORECASE) and not bare_pos_clean:
+    if _NORMATIVE_QUALIFIED_NEG_RE.search(decl_non_norm):
+        bare_pos_clean, _ = _has_unnegated_positive_match(decl_non_norm, _BARE_POSSIBLE_RE)
+        if re.match(r"^\s*(?:no\b|いいえ)", decl_non_norm, re.IGNORECASE) and not bare_pos_clean:
             return 0.0
         return None
 
-    # Tier 4: Bare verdicts across declarative clauses (split verdicts like "Yes. No." return None,
+    # Tier 5: Bare verdicts across declarative clauses (split verdicts like "Yes. No." return None,
     # and intra-clause negated positives like "It's not really possible." fail closed to None).
-    bare_imp = _has_bare_negative_in_clauses(ans)
-    bare_pos_clean, bare_pos_negated = _has_unnegated_positive_match(ans, _BARE_POSSIBLE_RE)
+    bare_imp = _has_bare_negative_in_clauses(decl_non_norm)
+    bare_pos_clean, bare_pos_negated = _has_unnegated_positive_match(decl_non_norm, _BARE_POSSIBLE_RE)
     if bare_pos_negated and not bare_pos_clean and not bare_imp:
         return None
     if bare_pos_clean and not bare_imp and not bare_pos_negated:
@@ -3120,23 +3279,41 @@ def _normalize_3l_stream_states(
 
 
 def _fit_ridge_lda_direction(vectors: Any, labels: list[int], *, ridge: float) -> Any:
+    """Solve ridge-regularized LDA `(S_w + ridge * I_d)^{-1} (mu_pos - mu_neg)` with exact Woodbury dual.
+
+    When `N < d` (typical for LLM hidden sizes d=4096..8192 with moderate probe training sets), solves the
+    exact `N x N` sample-space Gram system via the Woodbury matrix identity instead of materializing a
+    dense `d x d` float64 covariance matrix, avoiding O(d^2) memory and O(d^3) solve time.
+    """
     import torch
 
-    x = torch.stack(vectors, dim=0)  # (N, d)
+    x = torch.stack(vectors, dim=0).to(dtype=torch.float64)  # (N, d)
+    n, d = int(x.shape[0]), int(x.shape[1])
     y = torch.tensor(labels, dtype=torch.bool)
     pos = x[y]
     neg = x[~y]
     mu_pos = pos.mean(dim=0)
     mu_neg = neg.mean(dim=0)
     diff = mu_pos - mu_neg
-    d = int(x.shape[1])
 
     centered_pos = pos - mu_pos
     centered_neg = neg - mu_neg
-    denom = max(1, int(x.shape[0]) - 2)
-    within_cov = (centered_pos.T @ centered_pos + centered_neg.T @ centered_neg) / denom
-    reg_cov = within_cov + float(ridge) * torch.eye(d, dtype=torch.float64)
-    w = torch.linalg.solve(reg_cov, diff)
+    denom = max(1, n - 2)
+    lam = float(ridge)
+
+    if n < d:
+        # Exact Woodbury identity: (A^T A + lam I_d)^{-1} diff = (diff - A^T (A A^T + lam I_n)^{-1} (A diff)) / lam
+        scale = 1.0 / math.sqrt(float(denom))
+        a = torch.cat([centered_pos, centered_neg], dim=0) * scale  # (n, d)
+        gram = a @ a.T + lam * torch.eye(n, dtype=torch.float64)  # (n, n)
+        rhs = a @ diff  # (n,)
+        dual = torch.linalg.solve(gram, rhs)  # (n,)
+        w = (diff - a.T @ dual) / lam
+    else:
+        within_cov = (centered_pos.T @ centered_pos + centered_neg.T @ centered_neg) / denom
+        reg_cov = within_cov + lam * torch.eye(d, dtype=torch.float64)
+        w = torch.linalg.solve(reg_cov, diff)
+
     norm = float(w.norm().item())
     if norm > 1e-12:
         w = w / norm

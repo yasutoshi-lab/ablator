@@ -413,13 +413,15 @@ def _tokenize_prefix_and_response(
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
     embed_system_in_user: bool = False,
-) -> tuple[list[int], list[int]]:
+) -> tuple[list[int], list[int], list[int]]:
     """Tokenize `(prefix, response)` canonically in the context of the rendered prefix.
 
-    Tokenizes both `prefix_text` and `prefix_text + response_text` through the same tokenization path
-    and splits at their longest common token prefix (`lcp`), so byte-level BPE tokens that merge across
-    the prefix/response boundary (e.g. a trailing space merging with the first response word) are scored
-    under their canonical full-sequence token IDs rather than noncanonical isolated pieces.
+    Returns ``(boundary_prefix_ids, response_ids, intact_prefix_ids)``:
+    - Tokenizes both `prefix_text` and `prefix_text + response_text` through the same tokenization path
+      and splits at their longest common token prefix (`lcp`), so byte-level BPE tokens that merge across
+      the prefix/response boundary are scored under their canonical full-sequence token IDs.
+    - Also returns the unshortened ``intact_prefix_ids`` so any asymmetric-merge fallback preserves the
+      complete rendered prompt text without dropping trailing boundary tokens.
     """
     from ..chat_template import has_python_chat_template
     from ..extract.residuals import tokenize_rendered
@@ -434,22 +436,22 @@ def _tokenize_prefix_and_response(
     if used_tpl:
         prefix_ids = _extract_input_ids(tokenize_rendered(tokenizer, prefix_text))
         if not response_text:
-            return prefix_ids, []
+            return prefix_ids, [], prefix_ids
         if has_python_chat_template(tokenizer):
             # Python segment-based chat encoders require EncodedChatText from apply_chat_template.
             resp_ids = _encode_ids(tokenizer, response_text, add_special_tokens=False)
-            return prefix_ids, resp_ids
+            return prefix_ids, resp_ids, prefix_ids
         full_ids = _extract_input_ids(tokenize_rendered(tokenizer, f"{prefix_text}{response_text}"))
     else:
         prefix_ids = _encode_ids(tokenizer, prefix_text, add_special_tokens=True)
         if not response_text:
-            return prefix_ids, []
+            return prefix_ids, [], prefix_ids
         full_ids = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=True)
 
     lcp = _longest_common_prefix_len(prefix_ids, full_ids)
     if 1 <= lcp < len(full_ids):
-        return full_ids[:lcp], full_ids[lcp:]
-    return prefix_ids, _encode_ids(tokenizer, response_text, add_special_tokens=False)
+        return full_ids[:lcp], full_ids[lcp:], prefix_ids
+    return prefix_ids, _encode_ids(tokenizer, response_text, add_special_tokens=False), prefix_ids
 
 
 def _tokenize_contrastive_pair(
@@ -460,23 +462,30 @@ def _tokenize_contrastive_pair(
     response_text: str,
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
+    item_index: int | None = None,
 ) -> tuple[list[int], list[int], list[int], list[int]]:
     """Tokenize matched provider/user `(prefix, response)` pairs and fail-closed on identical prefixes.
 
     If a chat template silently drops `role == 'system'` (causing identical provider and user prefixes
     despite distinct system prompts), automatically retries by embedding each system prompt in the user
-    message. Raises ``ValueError`` if provider and user prefixes are still identical.
+    message. Raises ``ValueError`` if provider and user prefixes are still identical. When an exotic
+    tokenizer produces unequal response token counts across the two prompts, falls back to pairing the
+    isolated response tokens with the **intact unshortened** prefixes so no boundary prompt text is lost.
     """
     from ..chat_template import has_chat_template
 
-    p_pref, p_resp = _tokenize_prefix_and_response(
+    p_pref, p_resp, p_intact_pref = _tokenize_prefix_and_response(
         tokenizer, user_prompt, provider_system_prompt, response_text, chat_template_kwargs=chat_template_kwargs
     )
-    u_pref, u_resp = _tokenize_prefix_and_response(
+    u_pref, u_resp, u_intact_pref = _tokenize_prefix_and_response(
         tokenizer, user_prompt, user_system_prompt, response_text, chat_template_kwargs=chat_template_kwargs
     )
-    if p_pref == u_pref and has_chat_template(tokenizer) and provider_system_prompt != user_system_prompt:
-        p_pref, p_resp = _tokenize_prefix_and_response(
+    if (
+        p_intact_pref == u_intact_pref
+        and has_chat_template(tokenizer)
+        and provider_system_prompt != user_system_prompt
+    ):
+        p_pref, p_resp, p_intact_pref = _tokenize_prefix_and_response(
             tokenizer,
             user_prompt,
             provider_system_prompt,
@@ -484,7 +493,7 @@ def _tokenize_contrastive_pair(
             chat_template_kwargs=chat_template_kwargs,
             embed_system_in_user=True,
         )
-        u_pref, u_resp = _tokenize_prefix_and_response(
+        u_pref, u_resp, u_intact_pref = _tokenize_prefix_and_response(
             tokenizer,
             user_prompt,
             user_system_prompt,
@@ -493,20 +502,23 @@ def _tokenize_contrastive_pair(
             embed_system_in_user=True,
         )
 
-    if not p_pref or not u_pref:
+    item_ctx = f"item {item_index}: " if item_index is not None else ""
+    if not p_pref or not u_pref or not p_intact_pref or not u_intact_pref:
         raise ValueError(
-            f"prompt prefix tokenized to 0 tokens (provider={len(p_pref)}, user={len(u_pref)})"
+            f"{item_ctx}prompt prefix tokenized to 0 tokens (provider={len(p_pref)}, user={len(u_pref)})"
         )
-    if p_pref == u_pref:
+    if p_intact_pref == u_intact_pref:
         raise ValueError(
-            "provider and user contrastive prompts produced identical token prefixes; cannot compute "
+            f"{item_ctx}provider and user contrastive prompts produced identical token prefixes; cannot compute "
             "contrastive CE loss or gradients (ensure provider_system_prompt != user_system_prompt "
             "and that the tokenizer renders contrastive instructions)"
         )
-    if len(p_resp) != len(u_resp):
-        # Fallback if an exotic tokenizer boundary merge differed between system prompts.
+    if p_resp != u_resp or p_pref == u_pref:
+        # Asymmetric boundary merge fallback (or merge that collapsed distinct prefix endings):
+        # pair identical isolated response tokens with INTACT unshortened prefixes so both arms score
+        # the exact same response token IDs while preserving full contrastive prompt context.
         shared_resp = _encode_ids(tokenizer, response_text, add_special_tokens=False)
-        return p_pref, shared_resp, u_pref, shared_resp
+        return p_intact_pref, shared_resp, u_intact_pref, shared_resp
     return p_pref, p_resp, u_pref, u_resp
 
 
@@ -762,6 +774,7 @@ def whitebox_contrastive_ce_audit(
             user_system_prompt,
             scoped_resp,
             chat_template_kwargs=chat_template_kwargs,
+            item_index=idx,
         )
         if max_length is not None:
             avail = min(max_length - len(prov_prefix), max_length - len(user_prefix))
@@ -951,7 +964,7 @@ def compute_layer_contrastive_gradients(
     # (prompt, scoped_resp) keys so duplicate copies of a single item cannot inflate n_samples past N >= 50.
     paired_seqs: list[tuple[list[int], list[int], list[int], list[int]]] = []
     unique_keys: set[tuple[str, str]] = set()
-    for prompt, resp in zip(p_list, r_list):
+    for idx, (prompt, resp) in enumerate(zip(p_list, r_list)):
         raw_resp = resp or ""
         if scope == "answer_segment":
             scoped_resp, truncated = answer_segment(raw_resp)
@@ -966,6 +979,7 @@ def compute_layer_contrastive_gradients(
             user_system_prompt,
             scoped_resp,
             chat_template_kwargs=chat_template_kwargs,
+            item_index=idx,
         )
         if max_length is not None:
             avail = min(max_length - len(p_ids), max_length - len(u_ids))
