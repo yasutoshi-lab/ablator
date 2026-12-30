@@ -2042,9 +2042,10 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
         if isinstance(info.get("auto_dequantized"), dict):
             ad = info["auto_dequantized"]
+            issue_tag = "#1444" if ad.get("source_format") == "nvfp4" else "#1445"
             print(
                 f"auto-dequantized: {ad.get('source_format')} -> {ad.get('target_dtype')} "
-                f"({ad.get('method')}; issue #1445)"
+                f"({ad.get('method')}; issue {issue_tag})"
             )
         la_info = info.get("linear_attention") if isinstance(info.get("linear_attention"), dict) else None
         if la_info and la_info.get("warning"):

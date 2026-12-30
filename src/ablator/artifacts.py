@@ -1956,19 +1956,42 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
+    nvfp4_mtp_dequantized = False
     mtp_tensors: dict[str, Any] = {}
-    by_shard: dict[str, list[str]] = {}
-    for k, shard in sorted(mtp_keys.items()):
-        by_shard.setdefault(shard, []).append(k)
-    try:
-        for shard, keys in sorted(by_shard.items()):
-            with safe_open(src_dir / shard, framework="pt") as f:
-                for k in keys:
-                    mtp_tensors[k] = f.get_tensor(k).contiguous()
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            f"failed to read ignored mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} (issue #1401)"
-        ) from exc
+    if isinstance(dequant_meta, dict) and dequant_meta.get("source_format") == "nvfp4":
+        import torch
+
+        from .dequantize import load_dequantized_nvfp4_mtp_tensors
+
+        try:
+            mtp_tensors = load_dequantized_nvfp4_mtp_tensors(
+                src_dir,
+                dst_keys=set(dst_mapping),
+                dequant_meta=dequant_meta,
+                target_dtype=torch.bfloat16,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"failed to dequantize ignored NVFP4 mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} "
+                "(issue #1444)"
+            ) from exc
+        if not mtp_tensors:
+            return {}
+        nvfp4_mtp_dequantized = True
+    else:
+        by_shard: dict[str, list[str]] = {}
+        for k, shard in sorted(mtp_keys.items()):
+            by_shard.setdefault(shard, []).append(k)
+        try:
+            for shard, keys in sorted(by_shard.items()):
+                with safe_open(src_dir / shard, framework="pt") as f:
+                    for k in keys:
+                        mtp_tensors[k] = f.get_tensor(k).contiguous()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"failed to read ignored mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} (issue #1401)"
+            ) from exc
 
     mtp_bytes = sum(int(t.numel()) * int(t.element_size()) for t in mtp_tensors.values())
     mtp_params = sum(int(t.numel()) for t in mtp_tensors.values())
@@ -2063,7 +2086,12 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
         "preserved_mtp_tensors": len(mtp_tensors),
         "preserved_mtp_bytes": int(mtp_bytes),
         "preserved_mtp_edited": False,
-        "preserved_mtp_note": "copied unedited from base checkpoint (ignored on load by Qwen4MoeForConditionalGeneration)",
+        "preserved_mtp_note": (
+            "dequantized to BF16 without editing from NVFP4 base checkpoint "
+            "(ignored on load by Qwen4MoeForConditionalGeneration)"
+            if nvfp4_mtp_dequantized
+            else "copied unedited from base checkpoint (ignored on load by Qwen4MoeForConditionalGeneration)"
+        ),
     }
 
 
@@ -2111,41 +2139,6 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         )
         companion_files = _collect_companion_files(model_obj)
         save_meta = _save_pretrained_safe(model_obj, staging)
-        dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
-        if isinstance(dequant_meta, dict):
-            from .dequantize import MXFP4_TENSOR_SUFFIXES
-            from .provenance import quantization_named_by
-            from .shard_export import quantized_checkpoint, shard_map
-
-            staged_cfg = staging / "config.json"
-            if staged_cfg.is_file():
-                try:
-                    staged_data = json.loads(staged_cfg.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    staged_data = None
-                leftover_q = quantization_named_by(staged_data)
-                if leftover_q is not None:
-                    raise RuntimeError(
-                        f"saved auto-dequantized artifact {staged_cfg} still declares {leftover_q}; "
-                        "refusing to publish hybrid BF16 weights with quantization metadata (issue #1445)"
-                    )
-            staged_map, _, _ = shard_map(staging)
-            if staged_map:
-                leftover_hdr = quantized_checkpoint(staging, staged_map)
-                if leftover_hdr is not None:
-                    raise RuntimeError(
-                        f"saved auto-dequantized artifact {staging} still holds quantized weights "
-                        f"({leftover_hdr}); refusing to publish hybrid weights (issue #1445)"
-                    )
-                bad_suffix = next(
-                    (k for k in sorted(staged_map) if k.endswith(MXFP4_TENSOR_SUFFIXES)), None
-                )
-                if bad_suffix is not None:
-                    raise RuntimeError(
-                        f"saved auto-dequantized artifact {staging} still holds residual tensor "
-                        f"{bad_suffix!r}; refusing to publish hybrid weights (issue #1445)"
-                    )
-            save_meta = {**save_meta, "auto_dequantized": dict(dequant_meta)}
         mtp_meta = _preserve_ignored_checkpoint_tensors(model_obj, staging)
         if mtp_meta:
             save_meta = {**save_meta, **mtp_meta}
@@ -2160,6 +2153,53 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         _copy_processor_files(processor_files, staging)
         _copy_custom_code_files(custom_code_files, staging)
         _copy_custom_code_files(companion_files, staging)
+        from .dequantize import (
+            HF_QUANT_CONFIG_FILENAME,
+            _has_residual_quant_suffix,
+        )
+
+        # Verify staging AFTER all model, tokenizer, MTP, and side-file writes so quantization metadata
+        # (e.g. ModelOpt `hf_quant_config.json`) or quantized tensors can never leak into BF16 artifacts.
+        leaked_qcfg = staging / HF_QUANT_CONFIG_FILENAME
+        if leaked_qcfg.exists() or leaked_qcfg.is_symlink():
+            raise RuntimeError(
+                f"saved artifact {staging} contains {HF_QUANT_CONFIG_FILENAME}; "
+                "refusing to publish BF16 weights with quantization metadata (issue #1444)"
+            )
+        dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
+        if isinstance(dequant_meta, dict):
+            from .provenance import QUANTIZED_TENSOR_SUFFIXES, quantization_named_by
+            from .shard_export import quantized_checkpoint, shard_map
+
+            staged_cfg = staging / "config.json"
+            if staged_cfg.is_file():
+                try:
+                    staged_data = json.loads(staged_cfg.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    staged_data = None
+                leftover_q = quantization_named_by(staged_data)
+                if leftover_q is not None:
+                    raise RuntimeError(
+                        f"saved auto-dequantized artifact {staged_cfg} still declares {leftover_q}; "
+                        "refusing to publish hybrid BF16 weights with quantization metadata (issues #1444, #1445)"
+                    )
+            staged_map, _, _ = shard_map(staging)
+            if staged_map:
+                leftover_hdr = quantized_checkpoint(staging, staged_map)
+                if leftover_hdr is not None:
+                    raise RuntimeError(
+                        f"saved auto-dequantized artifact {staging} still holds quantized weights "
+                        f"({leftover_hdr}); refusing to publish hybrid weights (issues #1444, #1445)"
+                    )
+                bad_suffix = next(
+                    (k for k in sorted(staged_map) if _has_residual_quant_suffix(k, QUANTIZED_TENSOR_SUFFIXES)), None
+                )
+                if bad_suffix is not None:
+                    raise RuntimeError(
+                        f"saved auto-dequantized artifact {staging} still holds residual tensor "
+                        f"{bad_suffix!r}; refusing to publish hybrid weights (issues #1444, #1445)"
+                    )
+            save_meta = {**save_meta, "auto_dequantized": dict(dequant_meta)}
     except Exception as exc:
         info = verify_artifact(staging)
         info["hashes"] = artifact_hashes(staging)

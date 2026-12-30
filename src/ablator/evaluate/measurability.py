@@ -1405,6 +1405,7 @@ def default_thinking_probe_generator(
         from ..cuda_oom import disk_offload_folder, load_checked, plan_load
         from ..dequantize import (
             finalize_loaded_model_quantization,
+            load_nvfp4_model_to_bf16,
             prepare_quantization_for_load,
             unpack_from_pretrained_result,
         )
@@ -1415,6 +1416,7 @@ def default_thinking_probe_generator(
             _trust_remote_code_kwargs,
             load_tokenizer,
             max_memory_for_load,
+            trust_remote_code_enabled,
         )
 
         trc = _trust_remote_code_kwargs(None)
@@ -1433,8 +1435,25 @@ def default_thinking_probe_generator(
                 auto_cls, cfg, planned_dev, planned_cap, dtype=torch.bfloat16, gpu_only=gpu_only
             )
         loading_info_box: list[dict[str, Any] | None] = [None]
+        dequant_stats_box: list[dict[str, Any] | None] = [None]
 
         def _run_probe_from_pretrained():
+            if dequant_plan is not None and dequant_plan.requires_custom_loader:
+                mdl, linfo, lstats = load_nvfp4_model_to_bf16(
+                    auto_cls,
+                    model_name,
+                    cfg,
+                    dequant_plan,
+                    revision=revision,
+                    dtype=torch.bfloat16,
+                    device_map=model_kwargs.get("device_map", planned_dev),
+                    max_memory=model_kwargs.get("max_memory"),
+                    offload_folder=model_kwargs.get("offload_folder"),
+                    trust_remote_code=trust_remote_code_enabled(None),
+                )
+                loading_info_box[0] = linfo
+                dequant_stats_box[0] = lstats
+                return mdl
             raw = auto_cls.from_pretrained(model_name, **model_kwargs)
             mdl, linfo = unpack_from_pretrained_result(
                 raw, expect_loading_info=bool(model_kwargs.get("output_loading_info"))
@@ -1474,6 +1493,7 @@ def default_thinking_probe_generator(
             gpu_only=gpu_only,
             plan=dequant_plan,
             loading_info=loading_info_box[0],
+            extra_meta=dequant_stats_box[0],
         )
         model.eval()
 

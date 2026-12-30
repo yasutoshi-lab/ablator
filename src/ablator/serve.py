@@ -282,27 +282,39 @@ def _find_quantization_in_config(obj: Any, prefix: str = "") -> str | None:
 
 
 def _validate_unquantized_config_file(config_path: Path) -> None:
-    """Verify a checkpoint's ``config.json`` declares no quantization configuration."""
+    """Verify a checkpoint's ``config.json`` (and sibling ``hf_quant_config.json``) declares no quantization."""
+    from .dequantize import (
+        HF_QUANT_CONFIG_FILENAME,
+        detect_auto_dequant_plan,
+        load_hf_quant_config,
+        quantization_named_by_hf_quant_config,
+    )
+
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"could not read checkpoint config {config_path}: {exc}") from None
     if not isinstance(data, dict):
         raise ValueError(f"checkpoint config {config_path} is not a JSON object")  # noqa: TRY004
+    hf_qcfg = load_hf_quant_config(config_path.parent)
     q_key = _find_quantization_in_config(data)
-    if q_key is not None:
-        from .dequantize import detect_auto_dequant_plan
-
-        plan = detect_auto_dequant_plan(data)
+    hf_q_named = quantization_named_by_hf_quant_config(hf_qcfg)
+    if q_key is not None or hf_q_named is not None:
+        plan = detect_auto_dequant_plan(data, hf_quant_config=hf_qcfg)
+        source_desc = (
+            f"checkpoint config {config_path} sets {q_key}"
+            if q_key is not None
+            else f"checkpoint {config_path.parent / HF_QUANT_CONFIG_FILENAME} declares {hf_q_named}"
+        )
         if plan is not None:
             raise ValueError(
-                f"checkpoint config {config_path} sets {q_key} ({plan.format.upper()}), which is still quantized on "
-                "disk and causes vLLM to load quantized weights instead of BF16 (violating the BF16 policy; issue "
-                "#1445). Serve `--side edited` for the auto-dequantized BF16 edited artifact, or materialize an "
+                f"{source_desc} ({plan.format.upper()}), which is still quantized on "
+                "disk and causes vLLM to load quantized weights instead of BF16 (violating the BF16 policy; issues "
+                "#1444, #1445). Serve `--side edited` for the auto-dequantized BF16 edited artifact, or materialize an "
                 "unquantized BF16 copy of the base before serving `--side base`."
             )
         raise ValueError(
-            f"checkpoint config {config_path} sets {q_key}, which causes vLLM to load quantized weights "
+            f"{source_desc}, which causes vLLM to load quantized weights "
             f"and violates the BF16 policy"
         )
 
