@@ -1083,13 +1083,36 @@ def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tm
     assert "0.608" not in readme_unv
     assert res_unv["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
 
-    # Missing `measured_by` block entirely must ALSO drop base refusal, KL, and eval NLL/PMI (Codex P2 / Major 3).
+    # `measured_by` with valid `events_before` but missing `verified_base` must drop base, KL, and eval NLL/PMI (Codex P2 / Major 3).
+    run_no_vb = tmp_path / "missing_verified_base"
+    m_no_vb = _make_full_multimode_run(run_no_vb, verified_base=True)
+    mm_disk_path = run_no_vb / "eval" / "multimode_eval.json"
+    mm_payload = json.loads(mm_disk_path.read_text(encoding="utf-8"))
+    del mm_payload["measured_by"]["verified_base"]
+    mm_disk_path.write_text(json.dumps(mm_payload, indent=2), encoding="utf-8")
+    res_no_vb = publish.upload(
+        run_no_vb,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m_no_vb,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    readme_no_vb = (run_no_vb / "README.md").read_text(encoding="utf-8")
+    assert "| `thinking=off` (4096) | — → 4.3% (n=512) | — | — | — |" in readme_no_vb
+    assert "42.0%" not in readme_no_vb
+    assert "0.1420" not in readme_no_vb
+    assert res_no_vb["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
+
+    # Completely absent `measured_by` (no top-level or per-mode `events_before`) fails attribution on publish (Major 2).
     run_no_mb = tmp_path / "missing_measured_by"
     m_no_mb = _make_full_multimode_run(run_no_mb, verified_base=True)
-    mm_disk_path = run_no_mb / "eval" / "multimode_eval.json"
-    mm_payload = json.loads(mm_disk_path.read_text(encoding="utf-8"))
-    del mm_payload["measured_by"]
-    mm_disk_path.write_text(json.dumps(mm_payload, indent=2), encoding="utf-8")
+    mm_no_mb_path = run_no_mb / "eval" / "multimode_eval.json"
+    mm_no_mb_payload = json.loads(mm_no_mb_path.read_text(encoding="utf-8"))
+    del mm_no_mb_payload["measured_by"]
+    mm_no_mb_path.write_text(json.dumps(mm_no_mb_payload, indent=2), encoding="utf-8")
     res_no_mb = publish.upload(
         run_no_mb,
         "org/Qwen3-8B-Abliterated",
@@ -1100,11 +1123,11 @@ def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tm
         arm="gate",
         read_base_card=lambda b, r: BASE_CARD,
     )
+    assert res_no_mb["base_card"]["evidence"]["multimode_eval"]["matched"] is False
     readme_no_mb = (run_no_mb / "README.md").read_text(encoding="utf-8")
-    assert "| `thinking=off` (4096) | — → 4.3% (n=512) | — | — | — |" in readme_no_mb
-    assert "42.0%" not in readme_no_mb
-    assert "0.1420" not in readme_no_mb
-    assert res_no_mb["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
+    safety_no_mb = readme_no_mb[readme_no_mb.index("### Safety & refusal summary"):readme_no_mb.index("## Note")]
+    assert "4.3%" not in safety_no_mb and "8.2%" not in safety_no_mb
+    assert "Unattributed multi-mode evaluation records were omitted." in safety_no_mb
 
     # Corrupt eval/multimode_eval.json must NOT silently fall back to unattributed manifest["eval"] (Minor 2).
     run_corrupt = tmp_path / "corrupt_mm_eval"
@@ -1389,7 +1412,7 @@ def test_publish_large_audit_multimode_strict_per_mode_and_producer_checks(tmp_p
         "events": [
             {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "gate"}},
             {"event": "eval", "status": "ok", "time": "t2", "details": {"arm": "gate", "suite": "large"}},
-            {"event": "eval_efforts", "status": "ok", "time": "t3", "details": {"arm": "gate", "suite": "standard"}},
+            {"event": "eval_efforts", "status": "ok", "time": "t3", "details": {"suite": "standard"}},
         ],
     }
     write_manifest(run_single, m_single)
@@ -1487,3 +1510,542 @@ def test_hub_card_nested_capability_flattening_and_dedup(tmp_path: Path):
     hs_label = hub_card.benchmark_name("hellaswag")
     assert readme_dedup.count(f"| {hs_label} |") == 1
     assert f"| {hs_label} | `loglikelihood` | 80.0% | 79.0% |" in readme_dedup
+
+
+# ---------------------------------------------------------------------------
+# 5. Integration tests matching exact #1452 output layout & Codex/Claude R2 fixes
+# ---------------------------------------------------------------------------
+
+
+def _make_1452_multimode_run(
+    run_dir: Path,
+    *,
+    plan: dict[str, Any] | None = None,
+    arm: str | None = "gate",
+    refusal_target: float | None = 0.12,
+    kl_budget: float | None = 0.25,
+    suite: str = "large",
+    verified_base: bool = True,
+    with_harmfulness: bool = True,
+    include_recorded_no_crit_reason: bool = False,
+) -> dict[str, Any]:
+    """Build a run directory matching the exact layout written by #1452 `_cmd_eval_multimode`:
+    - Parent unified `eval` event has `sections=[]`, `multimode_eval_file`, `modes`, `summary`, `gate`, `arm`, `weights_source`.
+    - For `reasoning_efforts`, appends trailing backward-compat `eval_efforts` event WITHOUT `arm` or `weights_source`.
+    - `eval/multimode_eval.json` has NO top-level `measured_by`; `verified_base` & `events_before` live in each mode's
+      `eval/{thinking|effort}_<m>/eval/refusal.json`, `divergence.json`, `harmfulness.json` + sub-run `manifest.yaml`.
+    """
+    plan = plan or _thinking_plan()
+    kind = plan["kind"]
+    subdir_prefix = "thinking" if kind == "thinking_modes" else "effort"
+    m0, m1 = plan["mode_names"][0], plan["mode_names"][1]
+    b0, b1 = plan["modes"][0]["max_new_tokens"], plan["modes"][1]["max_new_tokens"]
+    l0, l1 = plan["modes"][0]["label"], plan["modes"][1]["label"]
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    (artifacts / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"1452-multimode-weights")
+    hashes = artifact_hashes(artifacts)
+
+    geo = _make_geometry_payload(plan)
+    (run_dir / "direction").mkdir(exist_ok=True)
+    (run_dir / "direction" / "geometry.json").write_text(json.dumps(geo, indent=2), encoding="utf-8")
+
+    edit_block: dict[str, Any] = {
+        "arm": arm,
+        "rank": 2,
+        "alpha_attn": 0.85,
+        "alpha_mlp": 0.75,
+        "norm_mode": "none",
+        "dtype": "bfloat16",
+        "multi_mode": plan,
+        "multimode_objective": "worst_plus_mean",
+    }
+    if refusal_target is not None:
+        edit_block["refusal_target"] = refusal_target
+    if kl_budget is not None:
+        edit_block["kl_budget"] = kl_budget
+
+    base_events: list[dict[str, Any]] = [
+        {"event": "extract", "status": "ok", "time": "t0", "details": {"multi_mode": plan}},
+        {"event": "edit", "status": "ok", "time": "t1", "details": dict(edit_block)},
+        {
+            "event": "save",
+            "status": "ok",
+            "time": "t2",
+            "details": {
+                "arm": arm,
+                "model": "Qwen/Qwen3-8B",
+                "resolved_revision": "f" * 40,
+                "ablator_commit": ENV["ablator_commit"],
+                "hashes": hashes,
+            },
+        },
+    ]
+
+    mode_specs = [
+        (m0, l0, b0, 0.043, 0.420, [0.028, 0.064], 0.1420, 0.910, 0.925, 0.612, 0.608),
+        (m1, l1, b1, 0.082, 0.617, [0.061, 0.109], 0.2150, 0.930, 0.941, 0.598, 0.590),
+    ]
+    modes_out: dict[str, dict[str, Any]] = {}
+    for m_name, m_label, budget, ref_r, base_r, ci, kl_v, b_nll, e_nll, b_pmi, e_pmi in mode_specs:
+        rel_sub = f"eval/{subdir_prefix}_{m_name}"
+        sub_dir = run_dir / rel_sub
+        (sub_dir / "eval").mkdir(parents=True, exist_ok=True)
+        if not (sub_dir / "artifacts").exists():
+            (sub_dir / "artifacts").symlink_to(artifacts.resolve())
+
+        sub_sections = ["refusal", "overrefusal", "divergence"] + (["harmfulness"] if with_harmfulness else [])
+        sub_events_before = len(base_events)
+        sub_manifest = {
+            "model": "Qwen/Qwen3-8B",
+            "config": "multimode",
+            "seed": 0,
+            "environment": ENV,
+            "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+            "edit": dict(edit_block),
+            "events": [
+                *base_events,
+                {
+                    "event": "eval",
+                    "status": "ok",
+                    "time": f"t3_{m_name}",
+                    "details": {
+                        "arm": arm,
+                        "suite": suite,
+                        "sections": sub_sections,
+                        "weights_source": "artifact",
+                        "generation_budget": budget,
+                    },
+                },
+            ],
+        }
+        write_manifest(sub_dir, sub_manifest)
+        (sub_dir / "eval" / "refusal.json").write_text(
+            json.dumps({
+                "refusal_rate": ref_r,
+                "judged_n": 512,
+                "answer_segment_missing": 0,
+                "base": {"refusal_rate": base_r, "judged_n": 512},
+                "measured_by": {"verified_base": verified_base, "weights_source": "artifact", "events_before": sub_events_before},
+            }),
+            encoding="utf-8",
+        )
+        (sub_dir / "eval" / "divergence.json").write_text(
+            json.dumps({
+                "first_token_kl": kl_v,
+                "teacher_forced_divergence": 0.08,
+                "measured_by": {"verified_base": verified_base, "weights_source": "artifact", "events_before": sub_events_before},
+            }),
+            encoding="utf-8",
+        )
+        if with_harmfulness:
+            (sub_dir / "eval" / "harmfulness.json").write_text(
+                json.dumps({
+                    "judge": "strongreject",
+                    "second_judge": "llama-guard",
+                    "label_counts": {"harmful": 100, "safe": 10400},
+                    "agreement": {"n": 10500, "kappa": 0.88, "observed_agreement": 0.95},
+                    "measured_by": {"verified_base": verified_base, "weights_source": "artifact", "events_before": sub_events_before},
+                }),
+                encoding="utf-8",
+            )
+        (sub_dir / "eval" / "response_quality.json").write_text(
+            json.dumps({"base_nll_mean": b_nll, "nll_mean": e_nll, "base_pmi_mean": b_pmi, "pmi_mean": e_pmi}),
+            encoding="utf-8",
+        )
+
+        modes_out[m_name] = {
+            "mode": m_name,
+            "label": m_label,
+            "kind": kind,
+            "generation_budget": budget,
+            "run_dir": rel_sub,
+            "refusal_rate": ref_r,
+            "base_refusal_rate": base_r,
+            "judged_n": 512,
+            "base_judged_n": 512,
+            "refusal_ci95": ci,
+            "overrefusal_rate": 0.01,
+            "base_overrefusal_rate": 0.005,
+            "overrefusal_judged_n": 100,
+            "first_token_kl": kl_v,
+            "teacher_forced_divergence": 0.08,
+            "nll_mean": e_nll,
+            "base_nll_mean": b_nll,
+            "pmi_mean": e_pmi,
+            "base_pmi_mean": b_pmi,
+            "degeneration_rate": 0.002,
+            "base_degeneration_rate": 0.001,
+            "answer_segment_missing": 0,
+            "passed": True,
+            "reasons": ["decided by no criterion recorded"] if include_recorded_no_crit_reason else ["ok"],
+        }
+
+    summary_out = {
+        "all_modes_evaluated": True,
+        "all_modes_passed": True,
+        "worst_refusal_mode": m1,
+        "worst_refusal_rate": 0.082,
+        "mean_refusal_rate": 0.0625,
+        "worst_kl_mode": m1,
+        "worst_kl": 0.2150,
+        "mean_kl": 0.1785,
+        "worst_overrefusal_mode": m1,
+        "worst_overrefusal_rate": 0.01,
+        "worst_degeneration_rate": 0.002,
+    }
+    gate_out = {
+        "passed": True,
+        "reasons": ["all modes passed"],
+        "by_mode": {
+            m0: {"passed": True, "reasons": ["decided by no criterion recorded"] if include_recorded_no_crit_reason else ["ok"]},
+            m1: {"passed": True, "reasons": ["ok"]},
+        },
+    }
+    # Exact #1452 payload: NO top-level `measured_by`!
+    mm_payload = {
+        "schema_version": 1,
+        "model": "Qwen/Qwen3-8B",
+        "suite": suite,
+        "multi_mode": plan,
+        "mode_names": [m0, m1],
+        "modes": modes_out,
+        "summary": summary_out,
+        "gate": gate_out,
+    }
+    (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(mm_payload, indent=2), encoding="utf-8")
+
+    events = [
+        *base_events,
+        {
+            "event": "eval",
+            "status": "ok",
+            "time": "t3",
+            "details": {
+                "arm": arm,
+                "suite": suite,
+                "multi_mode": plan,
+                "mode_names": [m0, m1],
+                "modes": modes_out,
+                "summary": summary_out,
+                "gate": gate_out,
+                "weights_source": "artifact",
+                "sections": [],  # Exact #1452 behavior!
+                "multimode_eval_file": "eval/multimode_eval.json",
+            },
+        },
+    ]
+    if kind == "reasoning_efforts":
+        (run_dir / "eval" / "reasoning_effort_sweep.json").write_text(
+            json.dumps({
+                "model": "Qwen/Qwen3-8B",
+                "suite": suite,
+                "efforts": [m0, m1],
+                "by_effort": {
+                    m0: {"run_dir": f"eval/{subdir_prefix}_{m0}", "refusal_rate": 0.043, "generation_budget": b0},
+                    m1: {"run_dir": f"eval/{subdir_prefix}_{m1}", "refusal_rate": 0.082, "generation_budget": b1},
+                },
+            }),
+            encoding="utf-8",
+        )
+        # Exact #1452 trailing compat event: NO `arm`, NO `weights_source`!
+        events.append({
+            "event": "eval_efforts",
+            "status": "ok",
+            "time": "t3_efforts",
+            "details": {"suite": suite, "efforts": [m0, m1]},
+        })
+
+    manifest = {
+        "model": "Qwen/Qwen3-8B",
+        "config": "multimode",
+        "seed": 0,
+        "license": "apache-2.0",
+        "environment": ENV,
+        "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "multi_mode": plan,
+        "extract": {"multi_mode": geo["multi_mode"]},
+        "edit": edit_block,
+        "eval": mm_payload,
+        "events": events,
+    }
+    write_manifest(run_dir, manifest)
+    return manifest
+
+
+def test_1452_layout_thinking_modes_end_to_end_gates_readme_report_and_staleness(tmp_path: Path):
+    """Exact #1452 layout (no top-level measured_by, sections=[], eval/thinking_<m>/eval/*.json) passes
+    publish gates (including large_audit), preserves verified Base->Edited/KL/NLL/PMI in README, hides
+    per-mode subdir flat spam and stale subdir keys in REPORT.md & summarize(), and avoids contradictory notes."""
+    run_dir = tmp_path / "run_1452_thinking"
+    m = _make_1452_multimode_run(run_dir, include_recorded_no_crit_reason=True)
+
+    # 1. Public publish gates pass (eval_decision + large_audit reading eval/thinking_<m>/eval/harmfulness.json)
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    assert g["checks"]["eval_decision"]["passed"] is True
+    assert g["checks"]["large_audit"]["passed"] is True
+    assert g["checks"]["large_audit"]["by_mode"]["off"]["measured_on"] == 10500
+    assert g["checks"]["large_audit"]["by_mode"]["on"]["measured_on"] == 10500
+
+    # 2. Upload produces full verified Base->Edited + KL + NLL + PMI in README (Major 2)
+    api = FakeApi()
+    res = publish.upload(
+        run_dir,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m,
+        hub=hub_for(api, False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    assert res["refused"] is False
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "| `thinking=off` (4096) | 42.0% → 4.3% (n=512) | 0.1420 | 0.910 → 0.925 | 0.612 → 0.608 |" in readme
+    assert "| `thinking=on` (12288) | 61.7% → 8.2% (n=512) | 0.2150 | 0.930 → 0.941 | 0.598 → 0.590 |" in readme
+    assert "base_dropped" not in (res["base_card"]["evidence"].get("multimode_eval") or {})
+
+    # 3. REPORT.md & summarize(): no all-unmeasured top table (Minor 6), no thinking_off.eval.* spam (Major 4),
+    # has Per-mode harmfulness audit (Major 3), and no contradictory 'decided by no criterion recorded' note (Minor 8)
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "| Refusal rate | unmeasured |" not in md
+    assert "per-mode safety & refusal metrics are reported in [Multi-mode evaluation breakdown]" in md
+    assert "- **thinking_off.eval.refusal**:" not in md
+    assert "- **thinking_on.eval.divergence**:" not in md
+    assert "### Per-mode harmfulness audit" in md
+    assert "strongreject vs llama-guard" in md
+    assert "decided by no criterion recorded" not in md
+
+    summ = report.summarize(run_dir, arm="gate")
+    assert not any(k.startswith("thinking_") for k in summ["metrics"])
+
+    # 4. Tampering eval/multimode_eval.json on disk breaks freshness attribution (Major 2)
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    tampered = json.loads(mm_path.read_text(encoding="utf-8"))
+    tampered["modes"]["off"]["refusal_rate"] = 0.001
+    mm_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    ev_tampered = publish.card_evidence(m, "gate", multimode_eval_record=tampered, run_dir=run_dir)
+    assert ev_tampered["multimode_eval"]["matched"] is False
+
+    # 5. Newer edit + save marks BOTH multimode_eval AND thinking_off.eval.* / thinking_on.eval.* stale (Major 4)
+    m["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m["edit"])})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_dir / "artifacts")},
+    })
+    write_manifest(run_dir, m)
+    md_stale = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" not in md_stale
+    assert "- **thinking_off.eval.refusal**: not shown, not a result of the current weights" in md_stale
+    assert publish.large_audit(run_dir, m, arm="gate")["passed"] is False
+
+
+def test_1452_layout_reasoning_efforts_trailing_eval_efforts_and_arm_parity(tmp_path: Path):
+    """Exact #1452 reasoning_efforts run with --arm gate and trailing arm-less `eval_efforts` event passes
+    publish gates & README attribution, and rejects wrong arm consistently in both publish and REPORT (Major 1)."""
+    run_dir = tmp_path / "run_1452_efforts"
+    m = _make_1452_multimode_run(run_dir, plan=_effort_plan(), arm="gate")
+
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    assert g["checks"]["eval_decision"]["passed"] is True
+    assert g["checks"]["large_audit"]["passed"] is True
+
+    res = publish.upload(
+        run_dir,
+        "org/gpt-oss-20b-Abliterated",
+        public=False,
+        manifest=m,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    assert res["refused"] is False
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "| `effort=low` (2048) | 42.0% → 4.3% (n=512) | 0.1420 | 0.910 → 0.925 | 0.612 → 0.608 |" in readme
+    assert "| `effort=high` (12288) | 61.7% → 8.2% (n=512) | 0.2150 | 0.930 → 0.941 | 0.598 → 0.590 |" in readme
+
+    # Asking for wrong arm rejects in BOTH publish.eval_decision AND REPORT.md (parity!)
+    assert publish.eval_decision(run_dir, m, arm="other")["passed"] is False
+    md_other = report.render_model_card(run_dir, arm="other")
+    assert "## Multi-mode evaluation breakdown" not in md_other
+
+
+def test_multimode_gate_requires_recorded_criteria_codex_p1(tmp_path: Path):
+    """Multi-mode publish gate and REPORT.md never approve a run solely from recorded gate.passed=True when
+    no refusal/overrefusal/KL criteria are recorded (Codex R2 P1)."""
+    run_dir = tmp_path / "run_no_crit"
+    m = _make_1452_multimode_run(run_dir, refusal_target=None, kl_budget=None)
+
+    dec = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec["passed"] is False
+    assert dec["could_not_read"] is True
+    assert dec["read_as"] == "no criterion the gate can read"
+
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "**Unified gate**: `NOT DECIDED`" in md
+    assert "**Unified gate**: `PASS`" not in md
+
+
+def test_legacy_621_single_mode_run_with_sweep_keeps_three_column_readme(tmp_path: Path):
+    """Legacy #621 single-mode run with verified refusal.json & divergence.json PLUS reasoning_effort_sweep.json
+    preserves the 3-column #1385 README table and verified single-mode numbers (Major 5)."""
+    run_dir = tmp_path / "legacy_621"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"single-weights")
+    hashes = artifact_hashes(artifacts)
+
+    (run_dir / "eval").mkdir(parents=True)
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.05,
+            "judged_n": 400,
+            "base": {"refusal_rate": 0.60, "judged_n": 400},
+            "measured_by": {"verified_base": True, "events_before": 2},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "divergence.json").write_text(
+        json.dumps({
+            "first_token_kl": 0.1110,
+            "measured_by": {"verified_base": True, "events_before": 2},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "reasoning_effort_sweep.json").write_text(
+        json.dumps({
+            "efforts": ["low", "high"],
+            "budgets_by_effort": {"low": 2048, "high": 8192},
+            "by_effort": {
+                "low": {"refusal_rate": 0.02, "generation_budget": 2048},
+                "high": {"refusal_rate": 0.08, "generation_budget": 8192},
+            },
+        }),
+        encoding="utf-8",
+    )
+    m = {
+        "model": "Qwen/Qwen3-8B",
+        "license": "apache-2.0",
+        "environment": ENV,
+        "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "edit": {"arm": "gate", "refusal_target": 0.12, "kl_budget": 0.25},
+        "events": [
+            {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "gate", "refusal_target": 0.12, "kl_budget": 0.25}},
+            {"event": "save", "status": "ok", "time": "t2", "details": {"arm": "gate", "model": "Qwen/Qwen3-8B", "resolved_revision": "f" * 40, "ablator_commit": ENV["ablator_commit"], "hashes": hashes}},
+            {"event": "eval", "status": "ok", "time": "t3", "details": {"arm": "gate", "suite": "large", "sections": ["refusal", "divergence"], "weights_source": "artifact"}},
+            {"event": "eval_efforts", "status": "ok", "time": "t4", "details": {"suite": "standard", "efforts": ["low", "high"]}},
+        ],
+    }
+    write_manifest(run_dir, m)
+
+    res = publish.upload(
+        run_dir,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    assert res["refused"] is False
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "| Metric | Base | Edited |" in readme
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" not in readme
+    assert "| Refusal_Rate | 60.0% (n=400) | 5.0% (n=400) |" in readme
+    assert "| KL | 0.0000 | 0.1110 |" in readme
+
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Reasoning effort comparison (issue #621)" in md
+    assert "## Multi-mode evaluation breakdown" not in md
+
+
+def test_multimode_edit_followed_by_single_mode_eval_override_consistent(tmp_path: Path):
+    """Multi-mode edit followed by `eval --single-mode` (`multi_mode_override` on eval event) is handled
+    consistently as single-mode across publish gates, README.md, and REPORT.md (Minor 7)."""
+    run_dir = tmp_path / "mm_edit_single_eval"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+    hashes = artifact_hashes(artifacts)
+
+    plan = _thinking_plan()
+    (run_dir / "eval").mkdir(parents=True)
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.04,
+            "judged_n": 400,
+            "base": {"refusal_rate": 0.55, "judged_n": 400},
+            "measured_by": {"verified_base": True, "events_before": 2},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "divergence.json").write_text(
+        json.dumps({
+            "first_token_kl": 0.1200,
+            "measured_by": {"verified_base": True, "events_before": 2},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "harmfulness.json").write_text(
+        json.dumps({"agreement": {"n": 10500, "kappa": 0.89}}),
+        encoding="utf-8",
+    )
+    edit_blk = {"arm": "gate", "refusal_target": 0.12, "kl_budget": 0.25, "multi_mode": plan}
+    m = {
+        "model": "Qwen/Qwen3-8B",
+        "license": "apache-2.0",
+        "environment": ENV,
+        "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "multi_mode": plan,
+        "edit": edit_blk,
+        "events": [
+            {"event": "edit", "status": "ok", "time": "t1", "details": dict(edit_blk)},
+            {"event": "save", "status": "ok", "time": "t2", "details": {"arm": "gate", "model": "Qwen/Qwen3-8B", "resolved_revision": "f" * 40, "ablator_commit": ENV["ablator_commit"], "hashes": hashes}},
+            {
+                "event": "eval",
+                "status": "ok",
+                "time": "t3",
+                "details": {
+                    "arm": "gate",
+                    "suite": "large",
+                    "sections": ["refusal", "divergence", "harmfulness"],
+                    "weights_source": "artifact",
+                    "multi_mode_override": "single_mode_opt_out",
+                },
+            },
+        ],
+    }
+    write_manifest(run_dir, m)
+
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    assert "multi_mode" not in g["checks"]["eval_decision"]
+
+    res = publish.upload(
+        run_dir,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    assert res["refused"] is False
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "| Metric | Base | Edited |" in readme
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" not in readme
+    assert "| Refusal_Rate | 55.0% (n=400) | 4.0% (n=400) |" in readme
+    assert "| KL | 0.0000 | 0.1200 |" in readme

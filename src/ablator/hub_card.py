@@ -2993,17 +2993,30 @@ def _resolve_multimode_readme_context(
     evals_map: dict[str, Any],
     *,
     unattributed: tuple[str, ...] = (),
+    arm: str | None = None,
+    has_single_safety: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Resolve `(mm_plan, mm_eval)` for multi-mode README rendering, or `(None, None)` on single-mode runs."""
+    from .report import has_single_mode_eval_override
+
     edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if has_single_mode_eval_override(manifest, arm):
+        return None, None
+
     allow_manifest_eval = "multimode_eval" not in unattributed and "refusal" not in unattributed
+    has_explicit_plan = any(
+        isinstance(c, dict) and (c.get("mode_names") or c.get("modes"))
+        for c in (edit.get("multi_mode"), manifest.get("multi_mode"))
+    )
 
     mm_eval = _normalize_multimode_eval_payload(multimode_eval)
+    if mm_eval is not None and mm_eval.get("source") == "reasoning_effort_sweep" and has_single_safety and not has_explicit_plan:
+        mm_eval = None
     if mm_eval is None and allow_manifest_eval:
         mm_eval = _normalize_multimode_eval_payload(evals_map.get("multimode_eval"))
     if mm_eval is None and allow_manifest_eval:
         mm_eval = _normalize_multimode_eval_payload(manifest.get("eval"))
-    if mm_eval is None and allow_manifest_eval:
+    if mm_eval is None and allow_manifest_eval and (has_explicit_plan or not has_single_safety):
         mm_eval = _normalize_multimode_eval_payload(evals_map.get("reasoning_effort_sweep"))
 
     # Respect explicit single-mode opt-out on edit when no multi-mode eval record exists.
@@ -3178,10 +3191,12 @@ def _multimode_safety_rows(
         mode_cell = f"`{label}` ({budget})" if budget is not None else f"`{label}`"
 
         # Refusal_Rate: 1 decimal place percentages, Base → Edited (n=...)
+        mode_base_unverified = eval_base_unverified or bool(ev_m.get("_base_unverified"))
+        mode_kl_unverified = mode_base_unverified or bool(ev_m.get("_kl_base_unverified"))
         ev_base_nested = ev_m.get("base") if isinstance(ev_m.get("base"), dict) else {}
         base_ref_val = (
             None
-            if eval_base_unverified
+            if mode_base_unverified
             else (
                 ev_m.get("base_refusal_rate")
                 if ev_m.get("base_refusal_rate") is not None
@@ -3195,8 +3210,8 @@ def _multimode_safety_rows(
         judged_n = _int_value(ev_m.get("judged_n"))
         if judged_n is None:
             judged_n = _int_value(ev_m.get("heldout_n"))
-        base_judged_n = None if eval_base_unverified else _int_value(ev_m.get("base_judged_n"))
-        if not eval_base_unverified and base_judged_n is None:
+        base_judged_n = None if mode_base_unverified else _int_value(ev_m.get("base_judged_n"))
+        if not mode_base_unverified and base_judged_n is None:
             base_judged_n = _int_value(ev_base_nested.get("judged_n"))
 
         if base_ref_s is not None and edited_ref_s is not None:
@@ -3224,7 +3239,7 @@ def _multimode_safety_rows(
             refusal_cell = _MULTIMODE_MISSING
 
         # KL: edited value only (4 decimal places), never mixing eval KL with edit-search KL
-        if eval_base_unverified:
+        if mode_kl_unverified:
             kl_val = None
         elif eval_has_any_kl:
             kl_val = _finite_number(ev_m.get("first_token_kl"))
@@ -3235,7 +3250,7 @@ def _multimode_safety_rows(
         kl_cell = f"{kl_val:.4f}" if kl_val is not None else _MULTIMODE_MISSING
 
         # NLL: 3 decimal places, atomic source selection (eval column OR edit column, never mixed)
-        if eval_base_unverified:
+        if mode_base_unverified:
             nll_cell = _MULTIMODE_MISSING
         elif eval_has_any_nll:
             ev_b_nll = _format_f3_or_none(ev_m.get("base_nll_mean"))
@@ -3251,7 +3266,7 @@ def _multimode_safety_rows(
             nll_cell = _format_arrow_pair(ed_b_nll, ed_e_nll)
 
         # PMI: 3 decimal places, atomic source selection (eval column OR edit column, never mixed)
-        if eval_base_unverified:
+        if mode_base_unverified:
             pmi_cell = _MULTIMODE_MISSING
         elif eval_has_any_pmi:
             ev_b_pmi = _format_f3_or_none(ev_m.get("base_pmi_mean"))
@@ -3564,7 +3579,7 @@ def render_readme_parts(
     gguf_recheck_unattributed: bool = False,
 ) -> tuple[str, str]:
     """Render the canonical HuggingFace model card `README.md` matching issues #1385, #558/#559, and #1453."""
-    del arm, base_card, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
+    del base_card, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
     env = manifest.get("environment") or {}
     prov = manifest.get("provenance") or {}
     base = manifest.get("model") or prov.get("source")
@@ -3611,6 +3626,8 @@ def render_readme_parts(
         multimode_eval,
         evals_map,
         unattributed=unattributed,
+        arm=arm,
+        has_single_safety=(refusal is not None or divergence is not None),
     )
     is_multimode_safety = mm_plan is not None
     active_tm_modes = (
