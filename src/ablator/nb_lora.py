@@ -16,11 +16,14 @@ Includes:
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 from torch import nn
+
+_NB_LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|decoder_layers|encoder_layers)\.(\d+)(?:\.|$)")
 
 MIN_ANCHOR_EXAMPLES = 64
 UNSTABLE_ANCHOR_CEILING = 32
@@ -198,15 +201,54 @@ def wrap_modules_with_nb_lora(
     alpha: float = 16.0,
     seed: int = 0,
     allowed_targets: Sequence[str] = NB_LORA_QKV_UP_TARGETS,
+    static_layer_mask: Sequence[int] | None = None,
 ) -> dict[str, NBLoRALinear]:
-    """Wrap matching ``nn.Linear`` modules with ``NBLoRALinear`` using their shared nullspace basis (#1174)."""
+    """Wrap matching ``nn.Linear`` modules with ``NBLoRALinear`` using their shared nullspace basis (#1174, #1413).
+
+    When ``static_layer_mask`` is supplied, only modules belonging to those layer indices are wrapped (and
+    excluded layers stay statically frozen without adapter allocation; arXiv:2612.40610).
+    """
     allowed = set(allowed_targets)
+    layer_allow = {int(i) for i in static_layer_mask} if static_layer_mask is not None else None
     wrapped: dict[str, NBLoRALinear] = {}
     for idx, (name, mod) in enumerate(named_linears.items()):
         suffix = name.rsplit(".", 1)[-1]
         if suffix not in allowed or suffix not in bases_by_suffix:
             continue
+        if layer_allow is not None:
+            m_layer = _NB_LAYER_INDEX_RE.search(name)
+            if m_layer is None or int(m_layer.group(1)) not in layer_allow:
+                continue
         wrapped[name] = NBLoRALinear(
             mod, bases_by_suffix[suffix]["null_basis"], rank=rank, alpha=alpha, seed=int(seed) + idx,
         )
     return wrapped
+
+
+def merge_nb_lora_with_nll_audit(
+    model: nn.Module,
+    tokenizer,
+    wrapped_modules: Mapping[str, NBLoRALinear],
+    audit_pairs: Sequence[dict[str, Any] | tuple[str, str]],
+    *,
+    top_k_worst: int = 10,
+    degradation_nll_threshold: float = 0.5,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Merge ``NBLoRALinear`` modules in-place and audit per-item exclusive-knowledge ΔNLL (arXiv:2612.30467; #1413)."""
+    from .heal import audit_exclusive_knowledge_delta_nll, compute_item_nlls
+
+    before = compute_item_nlls(model, tokenizer, audit_pairs, batch_size=batch_size)
+    merged_names: list[str] = []
+    for name, nb_mod in wrapped_modules.items():
+        nb_mod.merge_into_base()
+        merged_names.append(name)
+    after = compute_item_nlls(model, tokenizer, audit_pairs, batch_size=batch_size)
+    audit = audit_exclusive_knowledge_delta_nll(
+        before,
+        after,
+        top_k_worst=top_k_worst,
+        degradation_nll_threshold=degradation_nll_threshold,
+    )
+    audit["merged_modules"] = merged_names
+    return audit
