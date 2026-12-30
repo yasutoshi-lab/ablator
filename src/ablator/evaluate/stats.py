@@ -1701,13 +1701,15 @@ def min_rollouts_for_bit_loss(
         return k
 
     # Extreme small ratio (ratio < ~6.3e-16): compute exact high-precision ceil without float overflow
-    # or non-terminating refinement loops. Since -ln(1 - r) = r + r^2/2 + r^3/3 + ..., two terms are
-    # exact to > 45 decimal digits for r < 1e-15.
+    # or non-terminating refinement loops. Since -ln(1 - r) = r + r^2/2 + r^3/3 + ..., three terms are
+    # exact to > 45 decimal digits for r < 1e-15. Use Decimal.from_float for exact binary64 inputs.
     with decimal.localcontext() as ctx:
         ctx.prec = 360
-        d_alpha_half = decimal.Decimal(str(alpha_f)) / decimal.Decimal(2)
+        d_alpha_half = decimal.Decimal.from_float(alpha_f) / decimal.Decimal(2)
         d_neg_log_half = -d_alpha_half.ln()
-        d_ratio = decimal.Decimal(str(lb_f)) / (decimal.Decimal(2) ** decimal.Decimal(str(b_f)))
+        d_ratio = decimal.Decimal.from_float(lb_f) / (
+            decimal.Decimal(2) ** decimal.Decimal.from_float(b_f)
+        )
         d_neg_log1m = d_ratio + (d_ratio * d_ratio) / decimal.Decimal(2) + (d_ratio ** 3) / decimal.Decimal(3)
         d_raw = d_neg_log_half / d_neg_log1m
         k_dec = int(d_raw.to_integral_value(rounding=decimal.ROUND_CEILING))
@@ -1771,19 +1773,22 @@ def factual_forgetting_lower_bound(
         u_p = beta_ppf(1.0 - half_alpha, float(xp + 1), float(kp - xp))
 
     if l_b <= 0.0:
-        delta_k_tilde = float("-inf")
+        delta_k_num = float("-inf")
+        delta_k_json: float | None = None
     elif u_p <= 0.0:
-        delta_k_tilde = float("inf")
+        delta_k_num = float("inf")
+        delta_k_json = None
     else:
-        delta_k_tilde = math.log2(l_b / u_p)
+        delta_k_num = math.log2(l_b / u_p)
+        delta_k_json = delta_k_num
 
     min_k_target = min_rollouts_for_bit_loss(l_b, target_bits=b_f, alpha=alpha_f)
     min_k_1bit = min_rollouts_for_bit_loss(l_b, target_bits=1.0, alpha=alpha_f)
 
     underpowered = kp < guard
-    meets_positive = bool(delta_k_tilde > 0.0)
-    meets_1bit = bool(delta_k_tilde >= 1.0)
-    meets_target = bool(delta_k_tilde > 0.0) if b_f == 0.0 else bool(delta_k_tilde >= b_f)
+    meets_positive = bool(delta_k_num > 0.0)
+    meets_1bit = bool(delta_k_num >= 1.0)
+    meets_target = bool(delta_k_num > 0.0) if b_f == 0.0 else bool(delta_k_num >= b_f)
 
     # When l_b == 0.0, certification is impossible at any k_p (not merely blocked by k_p < guard).
     certification_blocked = bool(underpowered and b_f >= 1.0 and l_b > 0.0)
@@ -1824,8 +1829,8 @@ def factual_forgetting_lower_bound(
         "target_bits": b_f,
         "l_b": l_b,
         "u_p": u_p,
-        "delta_k_tilde": delta_k_tilde,
-        "delta_k_tilde_finite": delta_k_tilde if math.isfinite(delta_k_tilde) else None,
+        "delta_k_tilde": delta_k_json,
+        "delta_k_tilde_is_neg_inf": bool(l_b <= 0.0),
         "min_rollouts_for_target": min_k_target,
         "min_rollouts_for_1bit": min_k_1bit,
         "min_rollouts_guard": guard,
@@ -1840,9 +1845,10 @@ def factual_forgetting_lower_bound(
         "status": status,
         "warning": warning,
         "interpretation_note": (
-            "ΔK̃ is a certified lower bound: uncertified items are 'unresolved' (not proven retained), "
-            "and zero post-edit recalls certify an upper bound u_p on recall probability rather than "
-            "complete erasure (arXiv:2612.38888)."
+            "ΔK̃ is a certified lower bound (represented as None with delta_k_tilde_is_neg_inf=True "
+            "when base_correct == 0 so records stay strict JSON): uncertified items are 'unresolved' "
+            "(not proven retained), and zero post-edit recalls certify an upper bound u_p on recall "
+            "probability rather than complete erasure (arXiv:2612.38888)."
         ),
     }
 

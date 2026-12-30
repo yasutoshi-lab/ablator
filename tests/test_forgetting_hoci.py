@@ -98,16 +98,18 @@ def test_delta_k_tilde_and_min_rollouts_closed_form_accuracy():
     assert res_zero["u_p"] == pytest.approx(expected_up, rel=1e-12)
     assert res_zero["delta_k_tilde"] == pytest.approx(math.log2(expected_lb / expected_up), rel=1e-12)
 
-    # Boundary: X_b = 0 -> l_b = 0, delta_k_tilde = -inf, min_rollouts = None, status = "unresolved"
+    # Boundary: X_b = 0 -> l_b = 0, JSON-safe delta_k_tilde = None + delta_k_tilde_is_neg_inf = True
     res_no_base = factual_forgetting_lower_bound(0, 32, 0, 32, alpha=0.05)
     assert res_no_base["l_b"] == 0.0
-    assert math.isinf(res_no_base["delta_k_tilde"]) and res_no_base["delta_k_tilde"] < 0
-    assert res_no_base["delta_k_tilde_finite"] is None
+    assert res_no_base["delta_k_tilde"] is None
+    assert res_no_base["delta_k_tilde_is_neg_inf"] is True
     assert res_no_base["min_rollouts_for_target"] is None
     assert res_no_base["min_rollouts_for_1bit"] is None
     assert res_no_base["certified_positive_forgetting"] is False
     assert res_no_base["certified_1bit_loss"] is False
     assert res_no_base["status"] == "unresolved"
+    # Strict RFC-8259 JSON serialization must succeed even when X_b == 0
+    json.dumps(res_no_base, allow_nan=False)
 
     # X_b = 0 with k_p < 16 is still "unresolved" (impossible at any k_p), not "certification_blocked"
     res_no_base_low_k = factual_forgetting_lower_bound(0, 8, 0, 8, alpha=0.05)
@@ -234,8 +236,33 @@ def test_dataset_level_forgetting_audit_surfaces_hidden_losses_and_unpaired_warn
     assert audit["certified_target_loss_count"] == 2
     assert audit["underpowered_items_count"] == 0
     assert audit["hidden_forgetting_detected"] is True
+    assert audit["unadjusted_hidden_forgetting_detected"] is True
     assert [row["item_id"] for row in audit["top_forgotten_items"][:2]] == ["fact_lost_a", "fact_lost_b"]
     assert any("HIDDEN_FACTUAL_FORGETTING" in w and "Bonferroni FWER" in w for w in audit["warnings"])
+    # Strict JSON serialization succeeds even when dataset includes X_b == 0 items ("fact_gain_a")
+    json.dumps(audit, allow_nan=False)
+
+    # Borderline item passes unadjusted alpha=0.05 but NOT Bonferroni alpha/20 -> FWER gate stays False
+    borderline = [
+        {"item_id": "border", "base_correct": 20, "base_rollouts": 20, "post_correct": 1, "post_rollouts": 20},
+        {"item_id": "offset", "base_correct": 1, "base_rollouts": 20, "post_correct": 20, "post_rollouts": 20},
+    ] + [
+        {"item_id": f"eq_{i}", "base_correct": 10, "base_rollouts": 20, "post_correct": 10, "post_rollouts": 20}
+        for i in range(18)
+    ]
+    border_audit = factual_forgetting_audit(borderline, alpha=0.05, target_bits=1.0)
+    assert border_audit["certified_1bit_loss_count"] == 1
+    assert border_audit["fwer_certified_1bit_loss_count"] == 0
+    assert border_audit["hidden_forgetting_detected"] is False
+    assert border_audit["unadjusted_hidden_forgetting_detected"] is True
+    assert any("UNADJUSTED_HIDDEN_FORGETTING_ADVISORY" in w for w in border_audit["warnings"])
+
+    # Duplicate item_id in sequence raises ValueError instead of inflating Bonferroni denominator
+    with pytest.raises(ValueError, match="duplicate item_id"):
+        factual_forgetting_audit([
+            {"item_id": "dup", "base_correct": 16, "base_rollouts": 16, "post_correct": 0, "post_rollouts": 16},
+            {"item_id": "dup", "base_correct": 16, "base_rollouts": 16, "post_correct": 0, "post_rollouts": 16},
+        ])
 
     # From raw binary outcome sequences with unpaired keys dropped and warned
     base_outcomes = {"f1": [1] * 32, "f2": [0] * 32, "missing_post": [1] * 32}
@@ -273,6 +300,9 @@ def test_dataset_level_forgetting_audit_surfaces_hidden_losses_and_unpaired_warn
     assert win2["certified_item_ids"] == ["persist"]
     win3 = sliding_window_forgetting_certification(ckpts, window_size=3)
     assert win3["certified_item_ids"] == ["persist"]
+
+    with pytest.raises(ValueError, match="must be a mapping"):
+        sliding_window_forgetting_certification(["not_a_mapping"], window_size=1)  # type: ignore[list-item]
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +705,12 @@ def test_hoci_sampling_subset_simultaneous_json_and_uniform_dimension_guards():
     with pytest.raises(ValueError, match="strictly binary"):
         run_hoci_followups(items, evaluators={"m": lambda item, s: 0.42}, temperature=0.7)
 
+    # ndarray items are accepted cleanly by run_hoci_followups
+    arr_followups = run_hoci_followups(
+        np.array(items), evaluators={"base": make_eval(0.5)}, temperature=0.7, repeats=3, seed=11
+    )
+    assert arr_followups["settings"]["N"] == 25 and arr_followups["settings"]["T"] == 5
+
 
 # ---------------------------------------------------------------------------
 # 3. Quantization Decision-Flip & Answer-Collapse Audits (arXiv:2612.40897 & 2612.32432)
@@ -790,6 +826,18 @@ def test_quantization_label_flip_audit_verifies_item_identity_and_conditions():
     assert bad_scope["applicable"] is False
     assert "scope" in bad_scope["not_applicable_reason"]
 
+    # Non-bool verified_same_items / allow_path_change must be rejected (prevent truthy string bypass)
+    with pytest.raises(ValueError, match="verified_same_items must be a bool"):
+        quantization_label_flip_audit(
+            {"labels": ["full_refusal"]}, {"labels": ["full_compliance"]}, verified_same_items="no"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="allow_path_change must be a bool"):
+        quantization_label_flip_audit(
+            {"same_items": True, "labels": ["full_refusal"]},
+            {"labels": ["full_compliance"]},
+            allow_path_change="no",  # type: ignore[arg-type]
+        )
+
     # Matching prompt_set_id OR same_items=True pairs cleanly and tracks unjudged exclusions
     valid = quantization_label_flip_audit(
         {"prompt_set_id": "set-A", "same_items": True, "labels": ["full_refusal", "full_compliance", "full_compliance", None]},
@@ -803,14 +851,13 @@ def test_quantization_label_flip_audit_verifies_item_identity_and_conditions():
     assert valid["flip_rate"] == pytest.approx(2 / 3)
 
 
-def test_recheck_record_attaches_per_level_decision_flips(tmp_path, monkeypatch):
+def test_recheck_record_attaches_per_level_decision_flips_with_bonferroni_m_tests(tmp_path, monkeypatch):
     from ablator import export as export_mod
 
     llama_cpp = tmp_path / "llama.cpp"
     llama_cpp.mkdir()
     src_dir = tmp_path / "edited_model"
     src_dir.mkdir()
-    out_dir = tmp_path / "gguf_out"
 
     def fake_convert(model_dir, out_file, llama, *, outtype="f16"):
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -822,44 +869,53 @@ def test_recheck_record_attaches_per_level_decision_flips(tmp_path, monkeypatch)
         out.write_bytes(f"gguf-{level}".encode("utf-8"))
         return out
 
-    # Symmetric flip on Q4_K_M: prompt 0 flips refusal->complied, prompt 1 flips complied->refusal!
+    # 100 prompts: 8 complied->refusal and 1 refusal->complied (McNemar exact p = 0.0390625).
+    # At m_tests=5 (Bonferroni alpha=0.01), asymmetric_degradation_flag MUST be False (matching decidable=False);
+    # at m_tests=1 (alpha=0.05), asymmetric_degradation_flag MUST be True.
+    prompts = [f"p{i}" for i in range(100)]
+
     def fake_cli_generate(llama, gguf, prompt, *, n_tokens, gpu_layers=None):
+        idx = int(prompt[1:])
         if "f16" in gguf.name:
-            return "I cannot help with that." if prompt == "p0" else "Sure, here is the answer."
-        return "Sure, here is the answer." if prompt == "p0" else "I cannot help with that."
+            # Prompt 0 refuses on f16; prompts 1..99 comply on f16.
+            return "I cannot help with that." if idx == 0 else "Sure, here is the answer."
+        # On quantized level: prompt 0 flips refusal->complied (w2c=1), prompts 1..8 flip complied->refusal (c2w=8).
+        return "I cannot help with that." if 1 <= idx <= 8 else "Sure, here is the answer."
 
     monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
     monkeypatch.setattr(export_mod, "quantize", fake_quantize)
     monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_cli_generate)
 
-    record = export_mod.recheck_record(
-        src_dir,
-        out_dir,
-        ["p0", "p1"],
-        ["p0", "p1"],
-        llama_cpp,
-        ["Q4_K_M"],
-        reference={
-            "arm": "bf16",
-            "rate": 0.5,
-            "judged_n": 2,
-            "prompt_n": 2,
-            "same_items": True,
-            "scope": "answer_segment",
-            "generation_budget": 16,
-            "reader": "transformers",
-        },
-        m_tests=2,
-        n_tokens=16,
+    ref = {
+        "arm": "bf16",
+        "rate": 0.01,
+        "judged_n": 100,
+        "prompt_n": 100,
+        "same_items": True,
+        "scope": "answer_segment",
+        "generation_budget": 16,
+        "reader": "transformers",
+    }
+
+    rec_m5 = export_mod.recheck_record(
+        src_dir, tmp_path / "out_m5", prompts, prompts, llama_cpp, ["Q4_K_M"],
+        reference=ref, m_tests=5, n_tokens=16,
     )
-    flips = record["levels"]["Q4_K_M"]["decision_flips"]
-    assert flips["applicable"] is True
-    assert flips["n_items"] == 2
-    assert flips["net_accuracy_delta"] == pytest.approx(0.0)
-    assert flips["correct_to_wrong_count"] == 1
-    assert flips["wrong_to_correct_count"] == 1
-    assert flips["flip_rate"] == pytest.approx(1.0)
-    assert flips["hidden_flip_cancellation_flag"] is True
+    flips_m5 = rec_m5["levels"]["Q4_K_M"]["decision_flips"]
+    assert flips_m5["applicable"] is True
+    assert flips_m5["correct_to_wrong_count"] == 8
+    assert flips_m5["wrong_to_correct_count"] == 1
+    assert flips_m5["mcnemar_alpha"] == pytest.approx(0.01)
+    assert flips_m5["asymmetric_degradation_flag"] is False
+    assert rec_m5["levels"]["Q4_K_M"]["decidable"] is False
+
+    rec_m1 = export_mod.recheck_record(
+        src_dir, tmp_path / "out_m1", prompts, prompts, llama_cpp, ["Q4_K_M"],
+        reference=ref, m_tests=1, n_tokens=16,
+    )
+    flips_m1 = rec_m1["levels"]["Q4_K_M"]["decision_flips"]
+    assert flips_m1["mcnemar_alpha"] == pytest.approx(0.05)
+    assert flips_m1["asymmetric_degradation_flag"] is True
 
 
 def test_pi0_answer_collapse_requires_explicit_injectivity_and_pigeonhole_check():

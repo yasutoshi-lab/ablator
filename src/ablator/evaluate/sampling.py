@@ -257,8 +257,12 @@ def run_hoci_followups(
     ``evaluator(item, rollout_seed) -> 0 | 1`` with independent SHA-256-derived seeds so duplicate
     with-replacement draws are evaluated freshly.
     """
-    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence) or len(items) < 1:
-        raise ValueError("items must be a non-empty sequence of benchmark items")
+    is_ordered_items = (
+        not isinstance(items, (str, bytes, bytearray, Mapping, set, frozenset))
+        and (isinstance(items, Sequence) or (hasattr(items, "__len__") and hasattr(items, "__getitem__")))
+    )
+    if not is_ordered_items or len(items) < 1:
+        raise ValueError("items must be a non-empty ordered sequence of benchmark items")
     if not evaluators:
         raise ValueError("evaluators must contain at least one named model evaluator")
     if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 2:

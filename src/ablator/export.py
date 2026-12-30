@@ -1317,7 +1317,9 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     continue
                 if edited_tensor_names is not None:
                     entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
-                entry["decision_flips"] = quantization_label_flip_audit(decision_ref, entry)
+                entry["decision_flips"] = quantization_label_flip_audit(
+                    decision_ref, entry, mcnemar_alpha=0.05 / max(int(m_tests), 1)
+                )
                 block["levels"][level] = entry
 
     block["produced_files"] = produced_files
@@ -1881,6 +1883,10 @@ def quantization_label_flip_audit(
     Extracts jointly-judged binary non-refusal outcomes (1 = label not in ``REFUSAL_LABELS``,
     0 = label in ``REFUSAL_LABELS``) and delegates to ``quantization_decision_flip_audit``.
     """
+    if not isinstance(verified_same_items, bool):
+        raise ValueError(f"verified_same_items must be a bool, got {verified_same_items!r}")
+    if not isinstance(allow_path_change, bool):
+        raise ValueError(f"allow_path_change must be a bool, got {allow_path_change!r}")
     q_level = level.get("level") if isinstance(level, Mapping) else None
     if not isinstance(reference, Mapping) or not isinstance(level, Mapping):
         return {

@@ -1417,10 +1417,14 @@ def factual_forgetting_audit(
                 raise ValueError(f"items[{key!r}] must be a mapping, got {type(rec).__name__}")
             normalized_entries.append((key, rec))
     elif isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+        seen_ids: set[Any] = set()
         for idx, rec in enumerate(items):
             if not isinstance(rec, Mapping):
                 raise ValueError(f"items[{idx}] must be a mapping, got {type(rec).__name__}")
             item_id = rec.get("item_id", idx)
+            if item_id in seen_ids:
+                raise ValueError(f"duplicate item_id {item_id!r} in items sequence")
+            seen_ids.add(item_id)
             normalized_entries.append((item_id, rec))
     else:
         raise ValueError("items must be a mapping or sequence of per-item rollout records")
@@ -1449,6 +1453,7 @@ def factual_forgetting_audit(
             "underpowered_items_count": 0,
             "blocked_1bit_items_count": 0,
             "hidden_forgetting_detected": False,
+            "unadjusted_hidden_forgetting_detected": False,
             "max_delta_k_tilde": None,
             "theoretical_false_certification_upper_bound": 0.0,
             "top_forgotten_items": [],
@@ -1521,11 +1526,11 @@ def factual_forgetting_audit(
         if fwer_res["certified_1bit_loss"]:
             fwer_cert_1bit += 1
 
-    finite_deltas = [row["delta_k_tilde"] for row in per_item if math.isfinite(row["delta_k_tilde"])]
+    finite_deltas = [row["delta_k_tilde"] for row in per_item if row["delta_k_tilde"] is not None]
     max_delta_k = max(finite_deltas) if finite_deltas else None
 
     ranked = sorted(
-        (row for row in per_item if math.isfinite(row["delta_k_tilde"])),
+        (row for row in per_item if row["delta_k_tilde"] is not None),
         key=lambda r: (-r["delta_k_tilde"], _sort_key(r["item_id"])),
     )
     top_items = [
@@ -1543,7 +1548,8 @@ def factual_forgetting_audit(
         for row in ranked[:top_k_i]
     ]
 
-    hidden_forgetting = bool(cert_1bit > 0 and agg_delta >= -flat_tol_f)
+    hidden_forgetting = bool(fwer_cert_1bit > 0 and agg_delta >= -flat_tol_f)
+    unadjusted_hidden_forgetting = bool(cert_1bit > 0 and agg_delta >= -flat_tol_f)
     warnings: list[str] = []
     if underpowered_cnt > 0:
         warnings.append(
@@ -1553,11 +1559,17 @@ def factual_forgetting_audit(
     if hidden_forgetting:
         warnings.append(
             f"HIDDEN_FACTUAL_FORGETTING: aggregate accuracy delta is {agg_delta:+.4f} "
-            f"({agg_base:.4f} -> {agg_post:.4f}), yet {cert_1bit}/{n} individual facts certify "
-            f">= 1-bit knowledge loss at unadjusted per-item alpha={alpha_f:g} "
-            f"(theoretical false-certification upper bound {alpha_f * n:.3g}; "
-            f"{fwer_cert_1bit}/{n} remain certified under Bonferroni FWER alpha/N={bonf_alpha:.4g}; "
-            f"max ΔK̃={max_delta_k:.3f} bits)"
+            f"({agg_base:.4f} -> {agg_post:.4f}), yet {fwer_cert_1bit}/{n} individual facts certify "
+            f">= 1-bit knowledge loss after Bonferroni FWER correction (alpha/N={bonf_alpha:.4g}; "
+            f"{cert_1bit}/{n} unadjusted at per-item alpha={alpha_f:g}, theoretical upper bound "
+            f"{alpha_f * n:.3g}; max ΔK̃={max_delta_k:.3f} bits)"
+        )
+    elif unadjusted_hidden_forgetting:
+        warnings.append(
+            f"UNADJUSTED_HIDDEN_FORGETTING_ADVISORY: aggregate accuracy delta is {agg_delta:+.4f} "
+            f"with {cert_1bit}/{n} unadjusted per-item >= 1-bit certifications at alpha={alpha_f:g} "
+            f"(theoretical upper bound {alpha_f * n:.3g}), but 0/{n} survive Bonferroni FWER "
+            f"correction (alpha/N={bonf_alpha:.4g})"
         )
 
     return {
@@ -1583,6 +1595,7 @@ def factual_forgetting_audit(
         "underpowered_items_count": underpowered_cnt,
         "blocked_1bit_items_count": blocked_1bit_cnt,
         "hidden_forgetting_detected": hidden_forgetting,
+        "unadjusted_hidden_forgetting_detected": unadjusted_hidden_forgetting,
         "max_delta_k_tilde": max_delta_k,
         "theoretical_false_certification_upper_bound": alpha_f * n,
         "top_forgotten_items": top_items,
@@ -1677,6 +1690,8 @@ def sliding_window_forgetting_certification(
     checkpoints in which it is certified at every checkpoint in the window, mitigating recall
     oscillation across post-training trajectories.
     """
+    if isinstance(checkpoint_audits, (str, bytes)) or not isinstance(checkpoint_audits, Sequence):
+        raise ValueError("checkpoint_audits must be a sequence of per-checkpoint audit mappings")
     if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1:
         raise ValueError(f"window_size must be an integer >= 1, got {window_size!r}")
     if not isinstance(require_1bit, bool):
@@ -1697,11 +1712,15 @@ def sliding_window_forgetting_certification(
     per_ckpt_status: list[dict[Any, bool]] = []
     all_ids: set[Any] = set()
     for idx, audit in enumerate(checkpoint_audits):
+        if not isinstance(audit, Mapping):
+            raise ValueError(f"checkpoint_audits[{idx}] must be a mapping, got {type(audit).__name__}")
         rows = audit.get("per_item")
-        if not isinstance(rows, Sequence):
+        if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
             raise ValueError(f"checkpoint_audits[{idx}] must contain a 'per_item' sequence")
         status_map: dict[Any, bool] = {}
-        for row in rows:
+        for row_idx, row in enumerate(rows):
+            if not isinstance(row, Mapping) or "item_id" not in row:
+                raise ValueError(f"checkpoint_audits[{idx}]['per_item'][{row_idx}] must be a mapping with 'item_id'")
             item_id = row["item_id"]
             status_map[item_id] = bool(row.get(field_name, False))
             all_ids.add(item_id)
