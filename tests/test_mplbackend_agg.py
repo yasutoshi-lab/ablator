@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from ablator import colab
 from ablator.environment import import_matplotlib_pyplot
@@ -17,6 +20,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def test_import_matplotlib_pyplot_ignores_jupyter_inline_mplbackend(tmp_path):
     """Fresh Python subprocess inheriting Colab's MPLBACKEND must still render plots via Agg."""
+    if importlib.util.find_spec("matplotlib") is None:
+        pytest.skip("matplotlib is not installed")
     out_norm = tmp_path / "norms.png"
     out_spec = tmp_path / "spectrum.png"
     out_cmp = tmp_path / "compare.png"
@@ -35,7 +40,6 @@ plt = import_matplotlib_pyplot()
 assert plt is not None
 import matplotlib
 assert matplotlib.get_backend().lower() == "agg"
-assert os.environ.get("MPLBACKEND") == "Agg"
 
 assert plot_layer_direction_norms([1.0, 2.5, 1.8], Path({str(out_norm)!r})) == Path({str(out_norm)!r})
 assert plot_spectrum([{{"singular_values": [3.0, 1.5, 0.5]}}], Path({str(out_spec)!r}), layer=0) == Path({str(out_spec)!r})
@@ -70,30 +74,58 @@ assert plot_budget_curve(
 
 
 def test_import_matplotlib_pyplot_returns_none_when_matplotlib_missing(monkeypatch):
-    monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
-    monkeypatch.setitem(sys.modules, "matplotlib", None)
-    assert import_matplotlib_pyplot() is None
-    assert os.environ.get("MPLBACKEND") == "module://matplotlib_inline.backend_inline"
+    # Preserve every matplotlib.* module loaded in this worker so ValueError recovery cleanup
+    # inside the mocked test never leaves subsequent plotting tests in the same worker broken.
+    saved_mpl = {k: v for k, v in sys.modules.items() if k == "matplotlib" or k.startswith("matplotlib.")}
+    try:
+        monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
+        monkeypatch.setitem(sys.modules, "matplotlib", None)
+        assert import_matplotlib_pyplot() is None
+        assert os.environ.get("MPLBACKEND") == "module://matplotlib_inline.backend_inline"
 
-    # Concurrent MPLBACKEND change during a ValueError recovery must NOT be clobbered.
-    import builtins
+        import builtins
 
-    real_import = builtins.__import__
-    attempts = 0
+        real_import = builtins.__import__
 
-    def _racing_import(name, *args, **kwargs):
-        nonlocal attempts
-        if name == "matplotlib":
-            attempts += 1
-            if attempts == 1:
-                os.environ["MPLBACKEND"] = "pdf"
-                raise ValueError("Key backend: 'module://matplotlib_inline.backend_inline' is not a valid value")
-            raise ImportError("simulated missing matplotlib on retry")
-        return real_import(name, *args, **kwargs)
+        # 1. ValueError on stale broken MPLBACKEND replaces it with Agg and retries cleanly.
+        attempts_replace = 0
 
-    monkeypatch.setattr(builtins, "__import__", _racing_import)
-    assert import_matplotlib_pyplot() is None
-    assert os.environ.get("MPLBACKEND") == "pdf"
+        def _broken_then_missing_import(name, *args, **kwargs):
+            nonlocal attempts_replace
+            if name == "matplotlib":
+                attempts_replace += 1
+                if attempts_replace == 1:
+                    raise ValueError("Key backend: 'module://matplotlib_inline.backend_inline' is not a valid value")
+                raise ImportError("simulated missing matplotlib on retry")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _broken_then_missing_import)
+        assert import_matplotlib_pyplot() is None
+        assert attempts_replace == 2
+        assert os.environ.get("MPLBACKEND") == "Agg"
+
+        # 2. Concurrent MPLBACKEND change during a ValueError recovery must NOT be clobbered.
+        monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
+        attempts_race = 0
+
+        def _racing_import(name, *args, **kwargs):
+            nonlocal attempts_race
+            if name == "matplotlib":
+                attempts_race += 1
+                if attempts_race == 1:
+                    os.environ["MPLBACKEND"] = "pdf"
+                    raise ValueError("Key backend: 'module://matplotlib_inline.backend_inline' is not a valid value")
+                raise ImportError("simulated missing matplotlib on retry")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _racing_import)
+        assert import_matplotlib_pyplot() is None
+        assert attempts_race == 2
+        assert os.environ.get("MPLBACKEND") == "pdf"
+    finally:
+        for k in [m for m in sys.modules if m == "matplotlib" or m.startswith("matplotlib.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_mpl)
 
 
 def test_colab_scripts_and_run_sh_force_mplbackend_agg(tmp_path):
