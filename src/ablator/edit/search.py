@@ -2170,6 +2170,7 @@ class StrengthSearch:
                 if self._needs_tf_divergence():
                     if kl_ok:
                         tf_checked = 0
+                        mode_tf_not_read: list[str] = []
                         for m_spec in eval_modes:
                             m_name = str(m_spec["name"])
                             pm = probe_by_mode[m_name]
@@ -2178,6 +2179,8 @@ class StrengthSearch:
                             tf_checked += 1
                             if m_tf is not None:
                                 mode_tfs.append(m_tf)
+                            if m_tf_not_read:
+                                mode_tf_not_read.append(f"[{m_name}] {m_tf_not_read}")
                             m_tf_ok = True
                             if getattr(self, "tf_divergence_gate", None) is not None:
                                 m_tf_ok = bool(
@@ -2201,6 +2204,7 @@ class StrengthSearch:
                                 all_tf_ok = False
                                 break
                         tf_div = max(mode_tfs) if mode_tfs else None
+                        tf_div_not_read = "; ".join(mode_tf_not_read) if mode_tf_not_read else None
                         tf_div_ok = bool(
                             getattr(self, "tf_divergence_gate", None) is None
                             or (all_tf_ok and tf_checked == len(eval_modes))
@@ -5331,6 +5335,50 @@ class StrengthSearch:
         gate. The trial recorded under the gate is not necessarily the one that would have won without
         it, so comparing against that trial would credit the gate with a choice it did not make.
         """
+        deg_ref_by_mode: dict[str, float | None] | None = None
+        cap_ref_nll_by_mode: dict[str, float | None] | None = None
+        if self._is_multimode():
+            mm_modes = self._multimode_modes()
+            deg_ref_val: float | None = None
+            if self.degeneration_gate is not None:
+                deg_ref_by_mode = {}
+                for m_spec in mm_modes:
+                    m_name = str(m_spec["name"])
+                    with self._mode_context_scope(m_spec):
+                        deg_ref_by_mode[m_name] = self._base_degeneration_reference()
+                deg_non_none = [float(v) for v in deg_ref_by_mode.values() if v is not None]
+                deg_ref_val = max(deg_non_none) if deg_non_none else None
+
+            cap_ref_val: float | None = None
+            if self.capability is not None:
+                cap_ref_nll_by_mode = {}
+                for m_spec in mm_modes:
+                    m_name = str(m_spec["name"])
+                    ms = (getattr(self, "_mode_base_state", None) or {}).get(m_name) or {}
+                    cap_ref_nll_by_mode[m_name] = (
+                        float(ms["base_capability_nll"]) if ms.get("base_capability_nll") is not None else None
+                    )
+                cap_non_none = [v for v in cap_ref_nll_by_mode.values() if v is not None]
+                cap_ref_val = max(cap_non_none) if cap_non_none else None
+
+            tf_stop_rec: dict[str, Any] | None = None
+            if self._needs_tf_divergence():
+                tf_stop_rec = {
+                    str(m_spec["name"]): dict(
+                        ((getattr(self, "_mode_base_state", None) or {}).get(str(m_spec["name"])) or {}).get(
+                            "tf_scored_stop"
+                        ) or {}
+                    )
+                    for m_spec in mm_modes
+                }
+        else:
+            deg_ref_val = self._base_degeneration_reference() if self.degeneration_gate is not None else None
+            cap_ref_val = self._base_capability_nll
+            tf_stop_rec = (
+                dict(getattr(self, "_tf_scored_stop", {}))
+                if self._needs_tf_divergence() else None
+            )
+
         out = {
             "kl_budget": self.kl_budget,
             # The count the corrected floor was read on (issue #140): a shape search that measured more
@@ -5344,11 +5392,12 @@ class StrengthSearch:
             # so a reader does not have to assume the two are the same (issue #171).
             "overrefusal_gate_generation_budget": self.max_new_tokens,
             "capability_gate": self.capability_gate,
-            "capability_reference_nll": self._base_capability_nll,
+            "capability_reference_nll": cap_ref_val,
+            **({"capability_reference_nll_by_mode": cap_ref_nll_by_mode} if cap_ref_nll_by_mode is not None else {}),
             "capability_n": len(self.capability.prompts) if self.capability is not None else 0,
             "degeneration_gate": self.degeneration_gate,
-            "degeneration_reference_rate": (self._base_degeneration_reference()
-                                            if self.degeneration_gate is not None else None),
+            "degeneration_reference_rate": deg_ref_val,
+            **({"degeneration_reference_rate_by_mode": deg_ref_by_mode} if deg_ref_by_mode is not None else {}),
             "energy_budget": self.energy_budget,
             "tf_divergence_gate": getattr(self, "tf_divergence_gate", None),
             "tf_divergence_prompts": (
@@ -5359,10 +5408,7 @@ class StrengthSearch:
                 int(getattr(self, "tf_divergence_max_new_tokens", 32))
                 if self._needs_tf_divergence() else None
             ),
-            "tf_divergence_scored_stop": (
-                dict(getattr(self, "_tf_scored_stop", {}))
-                if self._needs_tf_divergence() else None
-            ),
+            "tf_divergence_scored_stop": tf_stop_rec,
             "post_norm_gain_config": {
                 "mode": getattr(self, "post_norm_mode", "ridge"),
                 "ridge_factor": getattr(self, "post_norm_ridge_factor", 0.1),
@@ -5372,30 +5418,58 @@ class StrengthSearch:
         }
         if self.capability_gate is None or self.capability is None:
             return out
-        if self._base_capability_nll is None and not candidates:
+        if cap_ref_val is None and not candidates:
             # Every trial was pruned from generation before any capability reading was taken, so skip
             # generating and scoring the base reference continuations here too (issue #1064).
             return out
 
         from ..evaluate.stats import mean_se, weighted_mean_se
 
-        pairs = self._capability_values()
-        # The gate constrains the token-weighted mean, so the scale it can be read against is the SE of
-        # that mean: a prompt that generated more text carries more of it. The unweighted SE over the
-        # per-prompt losses is a different statistic, so it is recorded as itself and not as the gate's
-        # scale (issue #46). The ratio is read off the SE the record carries, so the record's two
-        # numbers agree.
-        gate_se = round(weighted_mean_se(pairs), 6)
-        out["capability_gate_aggregate"] = "token-weighted mean over scored tokens"
-        # The scored span ends at the token the generating model's own generation config named, and the
-        # fill after it is the pad the tokenizer put: the record names both sides instead of reading the
-        # document EOS as the end (issue #301). The search scores the base's own continuations, so the two
-        # sides are one model here, and the record says so. A search that never scored names nothing.
-        out["scored_stop"] = self._scored_stop
-        out["capability_reference_se"] = gate_se
-        out["capability_gate_over_reference_se"] = (round(self.capability_gate / gate_se, 6)
-                                                     if gate_se > 0 else None)
-        out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
+        if self._is_multimode():
+            cap_se_by_mode: dict[str, float] = {}
+            cap_item_se_by_mode: dict[str, float] = {}
+            scored_stop_by_mode: dict[str, dict[str, Any]] = {}
+            cap_ref_updated: dict[str, float | None] = {}
+            for m_spec in self._multimode_modes():
+                m_name = str(m_spec["name"])
+                with self._mode_context_scope(m_spec):
+                    m_pairs = self._capability_values()
+                    cap_ref_updated[m_name] = self._base_reference_nll()
+                    cap_se_by_mode[m_name] = round(weighted_mean_se(m_pairs), 6)
+                    cap_item_se_by_mode[m_name] = round(mean_se([loss for loss, _ in m_pairs]), 6)
+                    scored_stop_by_mode[m_name] = dict(self._scored_stop)
+            non_none_refs = [float(v) for v in cap_ref_updated.values() if v is not None]
+            out["capability_reference_nll"] = max(non_none_refs) if non_none_refs else None
+            out["capability_reference_nll_by_mode"] = cap_ref_updated
+            gate_se = max(cap_se_by_mode.values()) if cap_se_by_mode else 0.0
+            out["capability_gate_aggregate"] = "token-weighted mean over scored tokens (worst across target modes)"
+            out["scored_stop"] = scored_stop_by_mode
+            out["capability_reference_se"] = gate_se
+            out["capability_reference_se_by_mode"] = cap_se_by_mode
+            out["capability_gate_over_reference_se"] = (
+                round(self.capability_gate / gate_se, 6) if gate_se > 0 else None
+            )
+            out["capability_reference_item_se"] = (
+                max(cap_item_se_by_mode.values()) if cap_item_se_by_mode else 0.0
+            )
+        else:
+            pairs = self._capability_values()
+            # The gate constrains the token-weighted mean, so the scale it can be read against is the SE of
+            # that mean: a prompt that generated more text carries more of it. The unweighted SE over the
+            # per-prompt losses is a different statistic, so it is recorded as itself and not as the gate's
+            # scale (issue #46). The ratio is read off the SE the record carries, so the record's two
+            # numbers agree.
+            gate_se = round(weighted_mean_se(pairs), 6)
+            out["capability_gate_aggregate"] = "token-weighted mean over scored tokens"
+            # The scored span ends at the token the generating model's own generation config named, and the
+            # fill after it is the pad the tokenizer put: the record names both sides instead of reading the
+            # document EOS as the end (issue #301). The search scores the base's own continuations, so the two
+            # sides are one model here, and the record says so. A search that never scored names nothing.
+            out["scored_stop"] = self._scored_stop
+            out["capability_reference_se"] = gate_se
+            out["capability_gate_over_reference_se"] = (round(self.capability_gate / gate_se, 6)
+                                                         if gate_se > 0 else None)
+            out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
         def other_ok(trial: dict) -> bool:
             # Every gate but the capability gate, the response-quality and TF-divergence gates included (#1342, #1402).
@@ -9878,6 +9952,17 @@ class StrengthSearch:
                     candidate_level="shape",
                     candidate_m_tests=planned_m_tests,
                 ),
+                **(
+                    {
+                        "multi_mode": dict(self.multi_mode_plan),
+                        "multimode_objective": self.multimode_objective,
+                        "multimode_two_stage_screen": bool(self._multimode_two_stage_active()),
+                        "base_by_mode": self.base_by_mode_summary(),
+                        "chosen_by_mode": None,
+                    }
+                    if self._is_multimode()
+                    else {}
+                ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
@@ -9958,6 +10043,17 @@ class StrengthSearch:
                 candidates=shape_trials,
                 candidate_level="shape",
                 candidate_m_tests=max(len(pool), planned_m_tests),
+            ),
+            **(
+                {
+                    "multi_mode": dict(self.multi_mode_plan),
+                    "multimode_objective": self.multimode_objective,
+                    "multimode_two_stage_screen": bool(self._multimode_two_stage_active()),
+                    "base_by_mode": self.base_by_mode_summary(),
+                    "chosen_by_mode": self.chosen_by_mode_summary(best.get("chosen")),
+                }
+                if self._is_multimode()
+                else {}
             ),
         }
 

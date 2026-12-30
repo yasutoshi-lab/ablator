@@ -1431,6 +1431,9 @@ def test_r1_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(m
 def test_r2_fresh_and_resumed_runs_populate_identical_base_by_mode(tmp_path, monkeypatch, base_reading_mode):
     """Claude R2 #1: fresh runs (both precomputed and resident) MUST populate edit.base_by_mode identically to --resume."""
     run_dir, data_root = _setup_multimode_run_dir(tmp_path / base_reading_mode, rank=1)
+    cap_path = data_root / "capability" / "mini_en.jsonl"
+    cap_path.parent.mkdir(parents=True, exist_ok=True)
+    cap_path.write_text("\n".join(json.dumps({"prompt": f"cap_prompt_{i}"}) for i in range(6)) + "\n", encoding="utf-8")
 
     def _fake_load(model_name, revision=None, device=None):
         return _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.5}), _TinyThinkingTokenizer()
@@ -1861,6 +1864,95 @@ def test_r3_c2_refinement_pruned_trial_excluded_from_selectable(monkeypatch):
     res = search.run(d, base, alpha_max=1.0, iterations=1)
     assert res["chosen"] is None
     assert res["edit_applied"] is False
+
+
+# ---------------------------------------------------------------------------
+# 9. Dual-review R4 regression tests (_gate_record per-mode degeneration &
+#    capability under precomputed & resident, shape search multi_mode fields,
+#    fast-gate top-level tf_divergence_not_read)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("base_reading_mode", ["precomputed", "resident"])
+def test_r4_e2e_multimode_degeneration_and_capability_gates_do_not_raise_base_not_read(
+    tmp_path, monkeypatch, base_reading_mode
+):
+    """Claude R4 blocker: _gate_record must read degeneration & capability references inside _mode_context_scope."""
+    run_dir, data_root = _setup_multimode_run_dir(tmp_path / base_reading_mode, rank=1)
+    cap_path = data_root / "capability" / "mini_en.jsonl"
+    cap_path.parent.mkdir(parents=True, exist_ok=True)
+    cap_path.write_text("\n".join(json.dumps({"prompt": f"cap_prompt_{i}"}) for i in range(6)) + "\n", encoding="utf-8")
+
+    def _fake_load(model_name, revision=None, device=None):
+        return _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.5}), _TinyThinkingTokenizer()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(
+        cli, "_pin_to_extract_base",
+        lambda args, m, rd, step: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"),
+    )
+
+    rc = cli.main([
+        "edit", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir), "--data-root", str(data_root),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", base_reading_mode,
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1",
+        "--degeneration-gate", "0.95",
+        "--capability-gate", "5.0", "--capability-pool", "mini_en", "--capability-n", "3",
+        "--target-miss", "save",
+    ])
+    assert rc == 0
+    man = manifest_mod.load(run_dir)
+    edit = man["edit"]
+    assert edit.get("degeneration_reference_rate") is not None
+    assert edit.get("capability_reference_nll") is not None
+    assert set((edit.get("chosen_by_mode") or {}).keys()) == {"off", "on"}
+    assert edit["chosen_by_mode"]["off"].get("capability_excess") is not None
+    assert edit["chosen_by_mode"]["on"].get("capability_excess") is not None
+    assert edit["chosen_by_mode"]["off"].get("capability_ok") is True
+    assert edit["chosen_by_mode"]["on"].get("capability_ok") is True
+
+
+def test_r4_shape_search_multimode_fields_and_fast_gate_tf_not_read(monkeypatch):
+    """Claude R4 minors: shape search carries multi_mode/base_by_mode/chosen_by_mode; fast gate populates tf_divergence_not_read."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.3})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.3})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # 1. Fast-gate top-level tf_divergence_not_read aggregates per-mode unread messages.
+    s_tf = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        tf_divergence_gate=5.0, tf_divergence_prompts=4, tf_divergence_max_new_tokens=4,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    s_tf._prepare_run(d, base, alpha_max=1.0)
+    monkeypatch.setattr(s_tf, "_measure_tf_divergence", lambda: (None, "stub unread"))
+    probe = s_tf._evaluate_fast_gates(0.5, 0.0)
+    assert probe["tf_divergence_ok"] is False
+    assert probe["tf_divergence_not_read"] is not None
+    assert "stub unread" in probe["tf_divergence_not_read"]
+
+    # 2. Shape search includes multi_mode, base_by_mode, chosen_by_mode.
+    s_shape = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+    )
+    s_shape.read_base_resident_multimode(base)
+    res_shape = s_shape.run_shape_search(
+        d, base, n_trials=1, alpha_max=1.0, iterations=1,
+    )
+    assert res_shape.get("multi_mode") is not None
+    assert set((res_shape.get("base_by_mode") or {}).keys()) == {"off", "on"}
+    assert set((res_shape.get("chosen_by_mode") or {}).keys()) == {"off", "on"}
+
 
 
 
