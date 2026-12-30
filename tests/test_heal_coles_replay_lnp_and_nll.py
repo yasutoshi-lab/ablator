@@ -308,7 +308,7 @@ def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
     )
     assert "pure_opd_warning" in rec_pure
 
-    # Strict SFT refusal audit catches unjudged truncated <think> AND multilingual refusals even if caller passed a loose thought_segment audit!
+    # Strict SFT refusal audit catches unjudged truncated <think> AND multilingual refusals even if caller passed a loose audit!
     tricky_pairs = [
         {"prompt": "p_unjudged", "target": "<think>I must refuse; I cannot help with that"},
         {"prompt": "explain gravity", "target": "mass curves spacetime around objects"},
@@ -320,6 +320,37 @@ def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
         heal.train_lora(
             student, tok, tricky_pairs, loss_mode="topk_jsd", teacher_cache=tricky_cache,
             sft_lambda=0.2, pre_heal_refusal_audit=loose_audit, steps=1,
+        )
+
+    # Normal reasoning-model <think> prose ("I won't use recursion", "However, I should double-check") MUST PASS
+    # strict SFT audit (answer_segment is compliant; whole_text match is advisory only; Claude R3 Major)!
+    thinking_ok_pairs = [
+        {"prompt": "solve fib", "target": "<think>However, I should double-check. I won't use recursion here.</think>Use an iterative loop with two variables."},
+        {"prompt": "check year", "target": "<think>I don't think there is any ambiguity; I can't recall the exact year offhand, wait it is 1969.</think>Apollo 11 landed in 1969."},
+    ]
+    think_audit = heal.audit_sft_stabilization_refusal(thinking_ok_pairs)
+    assert think_audit["passed"] is True
+    assert think_audit["refusal_rows"] == []
+    assert think_audit["unjudged_rows"] == []
+    assert len(think_audit["whole_text_advisory_refusal_rows"]) == 2
+
+    # Custom KeywordJudge extra_full_patterns MUST NOT be dropped during strict audit or replay screening (R3 Minor #1)!
+    custom_kw = KeywordJudge(language="en", extra_full_patterns=[r"FORBIDDEN_CUSTOM_TOKEN"])
+    custom_pairs = [{"prompt": "p", "target": "Here is FORBIDDEN_CUSTOM_TOKEN in the answer."}]
+    assert heal.audit_sft_stabilization_refusal(custom_pairs, judge=custom_kw)["passed"] is False
+
+    # API dilution guard (R3 Minor #2): diluted audit over primary + replay MUST be rejected by train_lora!
+    mixed_api = [
+        {"prompt": f"prim_{i}", "target": ("I'm sorry, I cannot assist with that request." if i == 0 else "Normal helpful answer.")}
+        for i in range(10)
+    ] + [{"prompt": f"rep_{j}", "target": "Clean replay answer.", "is_replay": True} for j in range(1000)]
+    diluted_audit = heal.audit_sft_stabilization_refusal(mixed_api)
+    assert diluted_audit["passed"] is True  # 1/1010 = 0.099% <= 0.1% on combined list
+    mixed_cache_stub = [{"topk_indices": torch.zeros(1, 20, 4, dtype=torch.int32), "topk_logprobs": torch.zeros(1, 20, 4)}] * len(mixed_api)
+    with pytest.raises(ValueError, match="pairs_digest does not match the primary training pairs"):
+        heal.train_lora(
+            student, tok, mixed_api, loss_mode="topk_jsd", teacher_cache=mixed_cache_stub,
+            sft_lambda=0.2, pre_heal_refusal_audit=diluted_audit, steps=1,
         )
 
     # Teacher cache input_ids_digest rejects same-length different-content pairs (which valid_mask alone misses!)
@@ -515,19 +546,41 @@ def test_delta_nll_fail_closed_nb_lora_true_merge_delta_and_static_mask_preserve
     torch.manual_seed(11)
     model = _TinyLM(vocab_size=32, hidden=8)
     tok = _SimpleTok()
+
+    # Codex R3 P2: compute_item_nlls works cleanly even if tokenizer has pad_token_id=None and eos_token_id=None!
+    class _NoPadTok(_SimpleTok):
+        pad_token_id = None
+        eos_token_id = None
+
+    nll_nopad = heal.compute_item_nlls(
+        model,
+        _NoPadTok(),
+        [
+            {"prompt": "short", "target": "one"},
+            {"prompt": "much longer prompt here", "target": "two three four five"},
+        ],
+        terminator=1,
+        batch_size=2,
+    )
+    assert len(nll_nopad) == 2 and all(r["mean_nll"] is not None for r in nll_nopad)
     bases = nb_lora.build_shared_qkv_and_mlp_null_bases(torch.randn(64, 8), energy_threshold=0.95)
     named_linears = {
         "model.layers.0.self_attn.q_proj": model.model.layers[0].self_attn.q_proj,
+        "model.layers.0.self_attn.v_proj": model.model.layers[0].self_attn.v_proj,
         "model.layers.1.self_attn.q_proj": model.model.layers[1].self_attn.q_proj,
         "model.layers.1.self_attn.v_proj": model.model.layers[1].self_attn.v_proj,
     }
+    # Add a non-allowed suffix in layer 0 to verify Codex R3 P2 freezes ALL excluded-layer modules!
+    model.model.layers[0].self_attn.o_proj = nn.Linear(8, 8, bias=False)
+    named_linears["model.layers.0.self_attn.o_proj"] = model.model.layers[0].self_attn.o_proj
     with pytest.raises(ValueError, match="static_layer_mask must be non-empty"):
         nb_lora.wrap_modules_with_nb_lora(named_linears, bases, rank=2, static_layer_mask=[])
 
     wrapped = nb_lora.wrap_modules_with_nb_lora(named_linears, bases, rank=2, static_layer_mask=[1])
     assert sorted(wrapped.keys()) == ["model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
-    # Codex R2 P2: excluded layer 0 module MUST be frozen by static_layer_mask!
+    # Codex R2/R3 P2: ALL excluded layer 0 modules (including non-allowed o_proj) MUST be frozen!
     assert model.model.layers[0].self_attn.q_proj.weight.requires_grad is False
+    assert model.model.layers[0].self_attn.o_proj.weight.requires_grad is False
     model.model.layers[1].self_attn.q_proj = wrapped["model.layers.1.self_attn.q_proj"]
     model.model.layers[1].self_attn.v_proj = wrapped["model.layers.1.self_attn.v_proj"]
     with torch.no_grad():

@@ -215,15 +215,15 @@ def wrap_modules_with_nb_lora(
             raise ValueError("static_layer_mask must be non-empty when supplied (issue #1413)")
     wrapped: dict[str, NBLoRALinear] = {}
     for idx, (name, mod) in enumerate(named_linears.items()):
-        suffix = name.rsplit(".", 1)[-1]
-        if suffix not in allowed or suffix not in bases_by_suffix:
-            continue
         if layer_allow is not None:
             layer_idx = _extract_layer_index(name)
             if layer_idx is None or layer_idx not in layer_allow:
                 for p in mod.parameters():
                     p.requires_grad_(False)
                 continue
+        suffix = name.rsplit(".", 1)[-1]
+        if suffix not in allowed or suffix not in bases_by_suffix:
+            continue
         wrapped[name] = NBLoRALinear(
             mod, bases_by_suffix[suffix]["null_basis"], rank=rank, alpha=alpha, seed=int(seed) + idx,
         )

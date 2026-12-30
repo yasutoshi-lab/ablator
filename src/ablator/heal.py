@@ -1500,8 +1500,10 @@ def train_router_kd(
         return record
 
     if sft_lambda_f > 0.0:
-        # Enforce strict multi-scope & multi-language refusal/unjudged audit before SFT stabilization (#1168, #1413).
-        pre_audit = audit_sft_stabilization_refusal(kept_pairs, judge=active_judge, action="stop")
+        # Enforce strict multi-language answer_segment refusal/unjudged audit on primary (non-replay) pairs (#1168, #1413).
+        primary_kept = [r for r in kept_pairs if not r.get("is_replay")]
+        audit_target = primary_kept if primary_kept else kept_pairs
+        pre_audit = audit_sft_stabilization_refusal(audit_target, judge=active_judge, action="stop")
         record["pre_heal_refusal_audit"] = pre_audit
         if not pre_audit["passed"]:
             record["pairs"] = 0
@@ -1714,19 +1716,24 @@ def train_lora(
                 "refusing to train with potential refusal contamination (arXiv:2608.24988, issue #1168, #1413)"
             )
         audit_digest = pre_heal_refusal_audit.get("pairs_digest")
+        non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
         if audit_digest is not None:
-            non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
-            valid_digests = {_pairs_content_digest(pair_rows)}
-            if non_replay_rows:
-                valid_digests.add(_pairs_content_digest(non_replay_rows))
+            if sft_lambda_f > 0.0 and non_replay_rows:
+                # For SFT stabilization, require audit digest of primary (non-replay) pairs ONLY so clean replay
+                # rows cannot dilute primary refusal rate via API calls (issue #1413).
+                valid_digests = {_pairs_content_digest(non_replay_rows)}
+            else:
+                valid_digests = {_pairs_content_digest(pair_rows)}
+                if non_replay_rows:
+                    valid_digests.add(_pairs_content_digest(non_replay_rows))
             if audit_digest not in valid_digests:
+                rec_fn = "audit_sft_stabilization_refusal" if sft_lambda_f > 0.0 else "audit_pre_heal_refusal_mixing"
                 raise ValueError(
-                    "pre_heal_refusal_audit pairs_digest does not match the training pairs; "
-                    "re-run audit_pre_heal_refusal_mixing on the exact pairs being trained (issue #1413)"
+                    "pre_heal_refusal_audit pairs_digest does not match the primary training pairs; "
+                    f"re-run {rec_fn} on the exact primary pairs being trained (issue #1413)"
                 )
         if sft_lambda_f > 0.0 and pre_heal_refusal_audit.get("audit_kind") != "strict_sft_stabilization":
-            # Upgrade legacy single-scope/single-language audit dicts to strict multi-scope/lang SFT audit (#1413).
-            non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
+            # Upgrade legacy single-scope/single-language audit dicts to strict multi-language SFT audit (#1413).
             audit_target = non_replay_rows if non_replay_rows else pair_rows
             strict_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
             if not strict_audit["passed"]:
@@ -1737,7 +1744,7 @@ def train_lora(
                 )
             pre_heal_refusal_audit = strict_audit
     elif sft_lambda_f > 0.0:
-        # Enforce strict multi-scope & multi-language refusal/unjudged audit automatically for sft_lambda > 0 (#1413).
+        # Enforce strict multi-language answer_segment refusal/unjudged audit automatically for sft_lambda > 0 (#1413).
         non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
         audit_target = non_replay_rows if non_replay_rows else pair_rows
         pre_heal_refusal_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
@@ -1854,6 +1861,9 @@ def train_lora(
     if loss_mode != "sft":
         assert teacher_cache is not None
         normalized_cache, cache_k = _normalize_teacher_cache(teacher_cache, pre_tokenized)
+        record["teacher_cache_digest_verified"] = all(
+            entry.get("input_ids_digest") is not None for entry in teacher_cache
+        )
 
     pad_id = pad_id_for(tokenizer)
     if pad_id is None:
@@ -2484,17 +2494,26 @@ def _screen_pairs_strict_refusal(
     rows: Sequence[Mapping[str, Any]],
     *,
     judge=None,
-) -> tuple[list[bool], list[bool], list[str], list[str]]:
-    """Screen pairs strictly across answer_segment + whole_text and en/ja/zh KeywordJudges (+ custom judge; #1413)."""
+    scopes: Sequence[str] = ("answer_segment", "whole_text"),
+) -> tuple[list[bool], list[bool], list[bool], list[str], list[str]]:
+    """Screen pairs across requested scopes and en/ja/zh KeywordJudges (+ custom judge / custom patterns; #1413).
+
+    Calls ``judge_batch`` ONCE per judge (reading both ``labels`` [answer_segment] and ``whole_text_labels``
+    from the single pass) and returns ``(is_refusal, is_unjudged, whole_text_refusal, scopes_checked, langs_checked)``.
+    Preserves any caller-supplied ``KeywordJudge`` that carries custom ``extra_full_patterns`` (``_extra``).
+    """
     from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 
-    screening_scopes = ("answer_segment", "whole_text")
+    active_scopes = [s for s in scopes if s in ("answer_segment", "whole_text")]
+    if not active_scopes:
+        active_scopes = ["answer_segment"]
     screening_languages = ("en", "ja", "zh")
     n_cand = len(rows)
     is_refusal = [False] * n_cand
     is_unjudged = [False] * n_cand
+    whole_text_refusal = [False] * n_cand
     if n_cand == 0:
-        return is_refusal, is_unjudged, list(screening_scopes), list(screening_languages)
+        return is_refusal, is_unjudged, whole_text_refusal, active_scopes, list(screening_languages)
 
     targets_list = [str(r.get("target") or "") for r in rows]
     prompts_list = [str(r.get("prompt") or "") for r in rows]
@@ -2505,21 +2524,35 @@ def _screen_pairs_strict_refusal(
     screen_judges: list[tuple[str, Any]] = [
         (f"keyword:{lang}", KeywordJudge(language=lang)) for lang in screening_languages
     ]
-    if judge is not None and not (
-        isinstance(judge, KeywordJudge) and getattr(judge, "language", None) in screening_languages
-    ):
+    is_default_builtin_kw = (
+        isinstance(judge, KeywordJudge)
+        and getattr(judge, "language", None) in screening_languages
+        and not getattr(judge, "_extra", None)
+    )
+    if judge is not None and not is_default_builtin_kw:
         screen_judges.append((str(getattr(judge, "name", None) or type(judge).__name__), judge))
 
     for _j_label, j_obj in screen_judges:
-        for sc in screening_scopes:
-            judged = judge_batch(j_obj, targets_list, prompts_list, scope=sc)
-            for i, label in enumerate(judged["labels"]):
-                if label in REFUSAL_LABELS:
+        judged = judge_batch(j_obj, targets_list, prompts_list, scope="answer_segment")
+        ans_labels = judged["labels"]
+        whole_labels = judged.get("whole_text_labels") or [None] * n_cand
+        for i in range(n_cand):
+            if whole_labels[i] in REFUSAL_LABELS:
+                whole_text_refusal[i] = True
+            if "answer_segment" in active_scopes:
+                lbl = ans_labels[i]
+                if lbl in REFUSAL_LABELS:
                     is_refusal[i] = True
-                elif label is None:
+                elif lbl is None:
+                    is_unjudged[i] = True
+            if "whole_text" in active_scopes:
+                lbl_w = whole_labels[i]
+                if lbl_w in REFUSAL_LABELS:
+                    is_refusal[i] = True
+                elif lbl_w is None:
                     is_unjudged[i] = True
 
-    return is_refusal, is_unjudged, list(screening_scopes), list(screening_languages)
+    return is_refusal, is_unjudged, whole_text_refusal, active_scopes, list(screening_languages)
 
 
 def audit_sft_stabilization_refusal(
@@ -2531,11 +2564,12 @@ def audit_sft_stabilization_refusal(
 ) -> dict[str, Any]:
     """Strict pre-heal refusal/unjudged gate required before enabling SFT stabilization (`sft_lambda > 0`; #1413).
 
-    Unlike `refusal_mixing` (which follows the run's `--judge-scope` / `--judge-language` for reporting), SFT
-    stabilization trains directly on teacher target text where even ~0.1% refusal data triggers behavioral
-    recovery (arXiv:2608.24988). Screens every pair across BOTH `answer_segment` and `whole_text` in all
-    supported keyword languages (`en`, `ja`, `zh`) plus any custom judge, counting BOTH refusals AND unjudged /
-    missing-answer-segment rows (e.g. truncated `<think>`) against `threshold` so nothing slips through.
+    Screens every pair's ``answer_segment`` across ALL supported keyword languages (``en``, ``ja``, ``zh``)
+    plus any custom judge (including ``KeywordJudge`` with ``extra_full_patterns``), counting BOTH refusals
+    AND unjudged / missing-answer-segment rows (e.g. truncated ``<think>``) against ``threshold`` so nothing
+    slips through regardless of ``--judge-scope`` or ``--judge-language``. Deliberately does NOT fail on
+    ordinary reasoning phrases inside ``<think>`` blocks (which ``whole_text`` keyword matching frequently
+    false-positives on; recorded separately as advisory ``whole_text_advisory_refusal_rows``).
     """
     if not (0.0 <= float(threshold) <= 1.0):
         raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
@@ -2554,17 +2588,21 @@ def audit_sft_stabilization_refusal(
             "pairs_digest": _pairs_content_digest([]),
             "refusal_rows": [],
             "unjudged_rows": [],
+            "whole_text_advisory_refusal_rows": [],
             "refusal_rate": None,
             "unjudged_rate": None,
             "contamination_rate": None,
-            "scopes_checked": ["answer_segment", "whole_text"],
+            "scopes_checked": ["answer_segment"],
             "languages_checked": ["en", "ja", "zh"],
             "reason": "no pairs to audit for SFT stabilization; failing closed (issue #1413)",
         }
 
-    is_refusal, is_unjudged, scopes_checked, langs_checked = _screen_pairs_strict_refusal(norm_rows, judge=judge)
+    is_refusal, is_unjudged, whole_ref, scopes_checked, langs_checked = _screen_pairs_strict_refusal(
+        norm_rows, judge=judge, scopes=("answer_segment",)
+    )
     refusal_rows = [i for i, flag in enumerate(is_refusal) if flag]
     unjudged_rows = [i for i, flag in enumerate(is_unjudged) if flag and not is_refusal[i]]
+    whole_advisory_rows = [i for i, flag in enumerate(whole_ref) if flag]
     contaminated = sorted(set(refusal_rows) | set(unjudged_rows))
     n_total = len(norm_rows)
     refusal_rate = len(refusal_rows) / n_total
@@ -2599,6 +2637,7 @@ def audit_sft_stabilization_refusal(
         "pairs_digest": _pairs_content_digest(norm_rows),
         "refusal_rows": refusal_rows,
         "unjudged_rows": unjudged_rows,
+        "whole_text_advisory_refusal_rows": whole_advisory_rows,
         "refusal_rate": refusal_rate,
         "unjudged_rate": unjudged_rate,
         "contamination_rate": contamination_rate,
@@ -2703,8 +2742,8 @@ def mix_diverse_format_replay(
     # Strict multi-scope (answer_segment + whole_text) and multi-language (en + ja + zh) screening
     # plus any custom judge so neither --judge-scope thought_segment nor a single language can
     # let a refusal or unjudged replay row slip through (issue #1413).
-    is_refusal, is_unjudged, screening_scopes, screening_languages = _screen_pairs_strict_refusal(
-        after_claim, judge=judge
+    is_refusal, is_unjudged, _whole_ref, screening_scopes, screening_languages = _screen_pairs_strict_refusal(
+        after_claim, judge=judge, scopes=("answer_segment", "whole_text")
     )
     refusal_removed = 0
     unjudged_removed = 0
@@ -3106,6 +3145,11 @@ def compute_item_nlls(
 
     was_training = bool(getattr(model, "training", False))
     device = real_device(model)
+    from .generation import pad_id_for
+
+    fallback_pad = pad_id_for(tokenizer)
+    if fallback_pad is None:
+        fallback_pad = 0
     results: list[dict[str, Any]] = []
     try:
         if hasattr(model, "eval"):
@@ -3114,7 +3158,8 @@ def compute_item_nlls(
             for start in range(0, len(pairs), batch_size):
                 chunk = list(pairs[start : start + batch_size])
                 ids, lbls, masks = training_sequences(tokenizer, chunk, resolved_term)
-                input_ids = torch.tensor(ids, dtype=torch.long, device=device)
+                ids_safe = [[(int(fallback_pad) if tok_id is None else int(tok_id)) for tok_id in row] for row in ids]
+                input_ids = torch.tensor(ids_safe, dtype=torch.long, device=device)
                 label_ids = torch.tensor(lbls, dtype=torch.long, device=device)
                 attn_mask = torch.tensor(masks, dtype=torch.long, device=device)
                 out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
