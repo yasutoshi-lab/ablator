@@ -727,14 +727,98 @@ def test_external_vllm_and_lm_eval_guards_refuse_raw_mxfp4_and_allow_pure_bf16(
     with pytest.raises(ValueError, match="MXFP4.*1445"):
         refuse_if_external_quantized_checkpoint("openai/gpt-oss-20b-uncached", context="lm-eval (hf)")
 
-    # Offline provenance fallback catches MXFP4 even with empty cache and HF_HUB_OFFLINE=1.
+    # Codex R3 P1: partially cached Hub snapshot (dir exists with tokenizer only, NO config.json) STILL falls back
+    # to downloading config.json and catches MXFP4!
+    partial_snap = tmp_path / "partial_hub_snapshot"
+    partial_snap.mkdir()
+    (partial_snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda *a, **k: partial_snap)
+    with pytest.raises(ValueError, match="MXFP4.*1445"):
+        refuse_if_external_quantized_checkpoint("openai/gpt-oss-20b-partial", context="lm-eval (hf)")
+
+    # Offline provenance fallback catches MXFP4 even with empty cache and HF_HUB_OFFLINE=1 (only when source matches).
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda *a, **k: None)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     with pytest.raises(ValueError, match="MXFP4.*1445"):
         refuse_if_external_quantized_checkpoint(
             "openai/gpt-oss-20b-offline",
             context="lm-eval (hf)",
-            provenance={"auto_dequantized": {"dequantized_on_load": True, "source_format": "mxfp4"}},
+            provenance={
+                "source": "openai/gpt-oss-20b-offline",
+                "auto_dequantized": {"dequantized_on_load": True, "source_format": "mxfp4"},
+            },
         )
+    # Codex R3 P2 / Claude R3 Minor 1: provenance belonging to a DIFFERENT model must NOT falsely refuse a BF16 model!
+    refuse_if_external_quantized_checkpoint(
+        tiny_model_and_tokenizer,
+        context="ablator capability (hf)",
+        provenance={
+            "source": "openai/gpt-oss-20b-offline",
+            "auto_dequantized": {"dequantized_on_load": True, "source_format": "mxfp4"},
+        },
+    )
+
+    # End-to-end cmd_capability check: own artifacts + MXFP4 provenance refuses with status="refused" event,
+    # while external --edited-path + unrelated pure-BF16 --model is NOT blocked by run provenance.
+    cap_run = tmp_path / "run_cap_guard"
+    cap_art = cap_run / "artifacts"
+    shutil.copytree(tiny_model_and_tokenizer, cap_art)
+    m_cap = manifest_mod.init_manifest(cap_run, model="openai/gpt-oss-20b-offline", config="edit", seed=0)
+    manifest_mod.update(
+        m_cap,
+        provenance={
+            "source": "openai/gpt-oss-20b-offline",
+            "revision": "b" * 40,
+            "dtype": "torch.bfloat16",
+            "auto_dequantized": {"dequantized_on_load": True, "source_format": "mxfp4"},
+        },
+    )
+    manifest_mod.append_event(
+        cap_run,
+        m_cap,
+        "save",
+        status="ok",
+        path=str(cap_art),
+        model="openai/gpt-oss-20b-offline",
+        resolved_revision="b" * 40,
+    )
+    rc_refused = cli.main([
+        "capability",
+        "--model", "openai/gpt-oss-20b-offline",
+        "--run-dir", str(cap_run),
+        "--tasks", "gsm8k",
+        "--backend", "hf",
+    ])
+    assert rc_refused == 1
+    cap_events = [e for e in manifest_mod.load(cap_run)["events"] if e.get("event") == "capability"]
+    assert cap_events and cap_events[-1]["status"] == "refused"
+    assert "MXFP4" in cap_events[-1]["details"]["reason"]
+    assert cap_events[-1]["details"]["resolved_revision"] == "b" * 40
+
+    # External --edited-path + pure-BF16 --model passes the guard and reaches run_lm_eval.
+    ext_edited = tmp_path / "external_bf16_edited"
+    shutil.copytree(tiny_model_and_tokenizer, ext_edited)
+    reached_lm_eval: list[str] = []
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        reached_lm_eval.append(str(model_path))
+        return {
+            "lm_eval_version": "0.4.13",
+            "tasks": ["gsm8k"],
+            "scores": {"gsm8k": {"exact_match,strict-match": 0.5}},
+        }
+
+    monkeypatch.setattr(capability_mod, "run_lm_eval", fake_run_lm_eval)
+    rc_ext = cli.main([
+        "capability",
+        "--model", str(tiny_model_and_tokenizer),
+        "--edited-path", str(ext_edited),
+        "--run-dir", str(cap_run),
+        "--tasks", "gsm8k",
+        "--backend", "hf",
+    ])
+    assert rc_ext == 0
+    assert len(reached_lm_eval) == 2
 
 
 def test_serve_allows_bf16_edited_artifact_and_refuses_raw_mxfp4_base(tiny_model_and_tokenizer, tmp_path):

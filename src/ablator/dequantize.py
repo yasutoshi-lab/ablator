@@ -846,13 +846,27 @@ def _read_config_json_path(cfg_path: Path | None) -> dict[str, Any] | None:
         return None
 
 
+def _same_model_source(a: Any, b: Any) -> bool:
+    sa, sb = str(a or "").strip(), str(b or "").strip()
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    pa, pb = Path(sa), Path(sb)
+    if pa.exists() and pb.exists():
+        try:
+            return pa.resolve() == pb.resolve()
+        except OSError:
+            return False
+    return False
+
+
 def refuse_if_external_quantized_checkpoint(
     model: str | Path,
     revision: str | None = None,
     *,
     context: str,
     provenance: dict[str, Any] | None = None,
-    fetch_remote_config: bool = True,
 ) -> None:
     """Refuse passing a raw quantized checkpoint (including MXFP4) directly to an external engine (vLLM / lm-eval).
 
@@ -860,17 +874,19 @@ def refuse_if_external_quantized_checkpoint(
     MXFP4; lm-eval's HF backend varies by host `kernels`/`triton`), which would silently compare a quantized base
     against a pure-BF16 edited artifact (issues #965, #1445).
 
-    Inspects (1) recorded `provenance["auto_dequantized"]` if supplied, (2) local directory or cached Hub
-    snapshot (`checkpoint_dir`), (3) individually cached `config.json` (`local_files_only=True`), and (4) remote
-    `config.json` via `hf_hub_download` when `fetch_remote_config=True` and online (honoring `HF_HUB_OFFLINE` /
-    `TRANSFORMERS_OFFLINE` and downloading only the small JSON config, never weights).
+    Inspects (1) recorded `provenance["auto_dequantized"]` when `provenance` describes `model`, (2) local directory
+    or cached Hub snapshot (`checkpoint_dir`), (3) individually cached `config.json` (`local_files_only=True`), and
+    (4) remote `config.json` via `hf_hub_download` when online (including when a cached Hub snapshot exists without
+    `config.json`), honoring `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` and fetching only the tiny JSON config.
     """
     from .artifacts import _hf_offline_enabled, _looks_like_hub_repo_id
     from .provenance import checkpoint_dir, quantization_named_by, quantized_files
 
     model_str = str(model)
     if isinstance(provenance, dict):
-        auto_dq = provenance.get("auto_dequantized")
+        prov_src = provenance.get("source")
+        prov_matches = (not prov_src) or _same_model_source(prov_src, model_str)
+        auto_dq = provenance.get("auto_dequantized") if prov_matches else None
         if isinstance(auto_dq, dict) and auto_dq.get("dequantized_on_load"):
             src_fmt = str(auto_dq.get("source_format") or auto_dq.get("source_quant_method") or "quantized").upper()
             raise ValueError(
@@ -885,13 +901,13 @@ def refuse_if_external_quantized_checkpoint(
     cfg_data: dict[str, Any] | None = None
     if where is not None:
         cfg_data = _read_config_json_path(where / "config.json")
-    elif _looks_like_hub_repo_id(model_str):
+    if cfg_data is None and _looks_like_hub_repo_id(model_str):
         try:
             from huggingface_hub import hf_hub_download
         except ImportError:
             hf_hub_download = None
         if hf_hub_download is not None:
-            for local_only in ((True,) if (not fetch_remote_config or _hf_offline_enabled()) else (True, False)):
+            for local_only in ((True,) if _hf_offline_enabled() else (True, False)):
                 try:
                     downloaded = hf_hub_download(
                         model_str,

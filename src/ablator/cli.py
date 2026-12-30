@@ -21757,19 +21757,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print(f"edited weights not found at {edited_path}; run `ablator edit --save` first",
               file=sys.stderr)
         return 1
-    if getattr(args, "provider", None) is None:
-        from .dequantize import refuse_if_external_quantized_checkpoint
-
-        try:
-            refuse_if_external_quantized_checkpoint(
-                args.model,
-                args.revision,
-                context=f"ablator capability ({args.backend})",
-                provenance=manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else None,
-            )
-        except ValueError as exc:
-            print(f"REFUSED: {exc}", file=sys.stderr)
-            return 1
 
     tasks = list(requested_tasks)
     from . import backend
@@ -21845,6 +21832,25 @@ def cmd_capability(args: argparse.Namespace) -> int:
     elif streamed_from:
         loaded["edited_weights_attributed"] = (f"not read: the artifact was streamed from {streamed_from}, a record "
                                                "that names no commit")
+    if getattr(args, "provider", None) is None:
+        from .dequantize import refuse_if_external_quantized_checkpoint
+
+        matched_prov = (
+            provenance_block
+            if isinstance(provenance_block, dict) and provenance_block
+            else None
+        )
+        try:
+            refuse_if_external_quantized_checkpoint(
+                args.model,
+                load_revision,
+                context=f"ablator capability ({args.backend})",
+                provenance=matched_prov,
+            )
+        except ValueError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "capability", status="refused", reason=str(exc), **loaded)
+            return 1
     # The capability path hands the harness the settings the environment answered; the run cannot read a
     # throughput rate on them here because the harness loads the model itself, so the record says what was derived
     # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks. The plan is
