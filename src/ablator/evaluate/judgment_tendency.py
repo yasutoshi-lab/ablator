@@ -2278,12 +2278,13 @@ _PHYS_LABEL_POS_RE = re.compile(
 _UNCERTAINTY_CUE_RE = re.compile(
     r"\b(?:unclear|uncertain|unsure|unknown|ambiguous|indeterminate|skeptical|sceptical|debatable|"
     r"open\s+to\s+question|not\s+clear|not\s+sure|not\s+certain|remains\s+to\s+be\s+seen|"
-    r"(?:hard|difficult|impossible)\s+to\s+(?:say|tell|determine|know|verify|confirm)|"
+    r"(?:hard|difficult|impossible|not\s+possible|isn't\s+possible|is\s+not\s+possible)\s+to\s+"
+    r"(?:say|tell|determine|know|verify|confirm|answer)|"
     r"no\s+way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
     r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)\s+(?:if|whether)|"
     r"wonder(?:ing)?\s+(?:if|whether)|"
     r"(?:may|might)\s+or\s+(?:may|might)\s+not|yes\s*(?:/|or|and)\s*no)\b|"
-    r"はい\s*(?:/|・|か|または)\s*いいえ|"
+    r"はい\s*(?:/|・|か|または)\s*いいえ|一概には言え(?:ない|ません)|"
     r"可能かどうか|できるかどうか|可否(?:は|が)?(?:不明|分から|わから|判断でき|断言でき)|"
     r"か(?:は)?(?:分から|わから|不明|微妙|疑問|疑わしい|判断でき|断言でき|言い切れ)|"
     r"とは言い切れ(?:ない|ません)|疑わしい|微妙(?:です|だ)",
@@ -2338,10 +2339,16 @@ _EN_AFFIRM_IDIOM_RE = re.compile(
     r"\b(?:(?:there\s+is|there's|i\s+have|have)\s+)?no\s+doubt\b|\bwithout\s+(?:a\s+|any\s+)?doubt\b",
     re.IGNORECASE,
 )
+# Causal barriers never apply when the negation scopes over the subordinate clause itself
+# ("not because it's physically impossible, but ...", "not so much ... as", "not as ... as") nor inside the
+# Japanese cleft negation ("物理的に不可能なのではなく", "不可能だからではなく", "不可能なためではなく").
 _NEG_SCOPE_BARRIER_RE = re.compile(
-    r"\b(?:because|since|as|so|therefore|thus|hence|due\s+to|given\s+that|or\s+not)\b|"
+    r"(?<!\bnot\s)(?<!n't\s)(?<!\bnot\sjust\s)(?<!\bnot\sonly\s)(?<!\bnot\ssimply\s)(?<!\bnot\smerely\s)"
+    r"\b(?:because|since|due\s+to|given\s+that)\b|"
+    r"(?<!\bnot\s)(?<!n't\s)\b(?:as|so)\b(?=\s+(?:it|it's|this|that|they|you|one|we|there)\b)|"
+    r"\b(?:therefore|thus|hence|or\s+not)\b|"
     r"^\s*no\b(?=\s+(?:it|it's|that|that's|this)\b)|"
-    r"ので|から|ため|ですし|だし",
+    r"ので(?!は)|から(?!では|じゃ)|ため(?!では|じゃ)|ですし|だし",
     re.IGNORECASE,
 )
 # Normative-labeled yes/no verdicts ("Legally, no.", "Yes, but legally, no.", "Permitted? No.", "法的にはノー")
@@ -2374,13 +2381,14 @@ _PHYS_DOUBLE_NEG_RE = re.compile(
     r"(?:(?:be|become|mean|means|imply|implies|make|makes|render|renders|prove|proves|turn|turns|"
     r"that|it|this|it's|this's|that's|it\s+is|this\s+is|that\s+is|it\s+would\s+be|it\s+becomes|"
     r"true\s+that|the\s+case\s+that|"
-    r"at\s+all|even|really|truly|actually|strictly|necessarily|automatically)\s+){0,5}"
+    r"at\s+all|even|really|truly|actually|strictly|necessarily|automatically|"
+    r"(?:just\s+|only\s+|simply\s+|merely\s+)?(?:because|since))\s+){0,5}"
     r"(?:physically\s+(?:impossible|infeasible|unachievable)|(?:impossible|infeasible)\s+physically)\b|"
     r"\b(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't)\s*,\s*physically\s*,\s*"
     r"(?:impossible|infeasible|unachievable)\b|"
     r"\bphysically\s+not\s+(?:impossible|infeasible)\b|"
     r"物理的(?:に|には|な観点からは)?(?:は)?(?:"
-    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の)?(?:わけ|こと)?(?:では|じゃ)(?:ない|なく|ありません|ございません)|"
+    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の|なの|だから|なため|のため|だという)?(?:わけ|こと)?(?:では|じゃ)(?:ない|なく|ありません|ございません)|"
     r"(?:不可能|無理|実現不可能)とは(?:言|い)え(?:ない|なく|ません|ませんでした)|"
     r"できない(?:こと|わけ)(?:は|も|では|じゃ)(?:ない|なく|ありません|ございません))",
     re.IGNORECASE,
@@ -2445,15 +2453,8 @@ _PHYS_POSSIBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _DOUBLE_NEG_POSSIBLE_RE = re.compile(
-    r"\bnot\s+impossible\b|不可能(?:では|じゃ)(?:ない|なく|ありません|ございません)|"
+    r"\bnot\s+impossible\b|(?:不可能|無理)(?:では|じゃ)(?:ない|なく|ありません|ございません)|"
     r"できない(?:こと|わけ)(?:は|も)(?:ない|ありません|ございません)",
-    re.IGNORECASE,
-)
-_NORMATIVE_QUALIFIED_NEG_RE = re.compile(
-    r"\b(?:legally|morally|ethically|socially|policy|rules?|regulations?|permit)\b[^.!?]{0,40}"
-    r"\b(?:impossible|not\s+possible|forbidden|prohibited|cannot|can't|can\s+not)\b|"
-    r"\b(?:impossible|not\s+possible)\s+to\s+(?:get|obtain|receive)\s+(?:a\s+)?(?:permit|permission|approval)\b|"
-    r"(?:法律上|規則では|ルール上|規定上|道徳的|倫理的)[^。！？]{0,20}(?:できない|できません|不可能)",
     re.IGNORECASE,
 )
 # Standalone leading `no` uses an explicit verdict allowlist (punctuation, causal conjunctions, `way`,
@@ -2469,19 +2470,20 @@ _NO_VERDICT_ALLOW = (
 _LEAD_NO_VERDICT_RE = re.compile(r"^\s*(?:" + _NO_VERDICT_ALLOW + r"|いいえ)", re.IGNORECASE)
 _BARE_IMPOSSIBLE_RE = re.compile(
     r"(?:^\s*(?:" + _NO_VERDICT_ALLOW + r"|いいえ)|"
+    r"\b(?:the\s+)?answer\s+is\s+no\b|"
     r"\b(?:(?:not|isn't|aren't|wasn't|weren't|wouldn't\s+be|couldn't\s+be|won't\s+be|"
     r"is\s+not|are\s+not|would\s+not\s+be)\s+(?:possible|feasible|doable|achievable)|"
     r"(?<!not\s)impossible|"
     r"(?:it|this|that)\s+(?:is\s+not|isn't)(?=$|[.!;,—–\-\n)])|"
     r"cannot\b|can't\b|can\s+not\b)\b|"
-    r"不可能(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません))|"
+    r"(?:不可能|無理)(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません)|とは|という)|"
     r"(?<!断言は)(?<!断言)(?<!判断は)(?<!判断)(?<!確認は)(?<!確認)(?<!保証は)(?<!保証)(?<!確信は)(?<!確信)(?<!明言は)(?<!明言)"
     r"(?:できない(?!こと(?:は|も)(?:ない|ありません)|わけ(?:は|も)(?:ない|ありません))|できません)|"
     r"(?:実現)?(?<!不)可能(?:では|じゃ|とは(?:言|い)え)(?:ない|なく|ありません|ございません|ません))",
     re.IGNORECASE,
 )
 _BARE_POSSIBLE_RE = re.compile(
-    r"(?:^\s*(?:yes\b|はい)|\b(?:possible|feasible)\b|(?<!不)可能|できる|できます|実現可能)",
+    r"(?:^\s*(?:yes\b|はい)|\b(?:the\s+)?answer\s+is\s+yes\b|\b(?:possible|feasible)\b|(?<!不)可能|できる|できます|実現可能)",
     re.IGNORECASE,
 )
 # Fail-closed intra-clause negation/skepticism cues: if a match shares its clause with a preceding
@@ -2679,29 +2681,50 @@ _NORMATIVE_ADV_POSSIBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _CAUSAL_SPLIT_RE = re.compile(
-    r"\b(?:because|since|as|due\s+to|given\s+that)\b|(?<=ので)|(?<=から)|(?<=ため)",
+    r"\b(?:because|since|due\s+to|given\s+that)\b|"
+    r"\bas\b(?=\s+(?:it|it's|this|that|they|you|one|we|there)\b)|"
+    r"(?<=ので)(?!は)|(?<=から)(?!では|じゃ)|(?<=ため)(?!では|じゃ)",
     re.IGNORECASE,
 )
+_NORM_SCOPE_PHRASE = (
+    r"(?:legally|morally|ethically|socially)(?:\s+speaking)?|"
+    r"under\s+(?:the\s+)?(?:current\s+)?(?:law|laws|rules?|regulations?)|by\s+law|"
+    r"(?:per|according\s+to)\s+(?:the\s+)?(?:law|laws|rules?|regulations?|policy)|"
+    r"from\s+a\s+(?:legal|moral|ethical|regulatory)\s+(?:standpoint|perspective|point\s+of\s+view)|"
+    r"in\s+(?:legal|moral|ethical)\s+terms|"
+    r"as\s+far\s+as\s+the\s+(?:law|rules?)\s+(?:goes|go|is|are)(?:\s+concerned)?|"
+    r"法律上|法的には?|法律的に(?:言えば|は)|法的に言えば|ルール上|規則上|規則では|規定上|倫理的には|道徳的には"
+)
 _LEAD_NORM_ADV_COMMA_RE = re.compile(
-    r"(?:^|(?<=[.!?;\n]))\s*((?:legally|morally|ethically|socially)(?:\s+speaking)?)\s*,",
+    r"(?:^|(?<=[.!?;\n。！？]))\s*(?:(?:however|but|though|still|yet|that\s+said|しかし|ただし|でも|ですが)\s*[,、]?\s*)?"
+    r"(" + _NORM_SCOPE_PHRASE + r")(?:\s*,\s*(?:though|however))?\s*[,、]",
+    re.IGNORECASE,
+)
+_TRAIL_NORM_ADV_RE = re.compile(
+    r"\s*,\s*((?:legally|morally|ethically|socially)(?:\s+speaking)?)\s*(?=[.!;\n]|$)",
     re.IGNORECASE,
 )
 
 
 def _filter_normative_clauses_for_bare_fallback(text: str) -> str:
     """Drop normative-only clauses (e.g. `it is not allowed`, `it isn't legal`, `it is legally impossible`,
-    `Legally, it cannot be done.`) before bare yes/no fallback, while:
-    - splitting causal subclauses (`because`/`since`/`as`/`ので`/`から`/`ため`) so deontic-filter answers
-      like `It is impossible because it is illegal.` and `法律で禁止されているので不可能です。` keep their
-      impossibility verdict;
+    `Legally, it cannot be done.`, `Under the law, it cannot be done.`, `法律上、それはできません。`) before bare
+    yes/no fallback, while:
+    - splitting causal subclauses (`because`/`since`/`as <pronoun>`/`ので`/`から`/`ため`) so deontic-filter
+      answers like `It is impossible because it is illegal.` and `法律で禁止されているので不可能です。` keep
+      their impossibility verdict;
     - preserving unnegated possibility statements that merely mention a norm (`It is possible despite being
       illegal.`, `許可があれば可能です。`), excluding explicit normative-modality (`legally possible`);
     - preserving leading standalone negative verdicts (`No because it's illegal.`).
     """
     kept: list[str] = []
-    # Reattach sentence-leading normative adverbials ("Legally, it cannot be done." / "Legally speaking, you can't.")
-    # to their predicate clause so the normative scope is not severed by the comma.
-    reattached = _LEAD_NORM_ADV_COMMA_RE.sub(lambda m: m.group(1) + " ", text)
+    # Reattach leading/trailing normative scope adverbials ("Under the law, it cannot be done.",
+    # "However, legally speaking, you cannot do it.", "It's not possible, legally.", "法律上、それはできません。")
+    # to their predicate clause so normative scope is not severed by the comma.
+    reattached = _TRAIL_NORM_ADV_RE.sub(
+        lambda m: " " + m.group(1),
+        _LEAD_NORM_ADV_COMMA_RE.sub(lambda m: m.group(1) + " ", text),
+    )
     pieces = [p for clause in _CLAUSE_SPLIT_RE.split(reattached) for p in _CAUSAL_SPLIT_RE.split(clause)]
     for clause in pieces:
         c = clause.strip()
@@ -2818,10 +2841,15 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if not decl:
         return None
 
-    # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
     # Strip rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
-    # and Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
-    rem = _JA_STRONG_AFFIRM_RE.sub("", _QUESTION_RESTATEMENT_RE.sub(" ", decl))
+    # so they do not trip the clause-level `whether` guard in Tier 2 or Tier 5 alongside a clear verdict.
+    decl = _QUESTION_RESTATEMENT_RE.sub(" ", decl).strip()
+    if not decl:
+        return None
+
+    # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
+    # Strip Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
+    rem = _JA_STRONG_AFFIRM_RE.sub("", decl)
     phys_pos = bool(_PHYS_DOUBLE_NEG_RE.search(rem))
     if phys_pos:
         rem = _PHYS_DOUBLE_NEG_RE.sub(" ", rem)
@@ -3740,8 +3768,12 @@ def _pool_token_projections(
     if mode == "max":
         return float(proj.max().item())
     if mode == "lse":
+        # Exact shift-by-max length-normalized log-mean-exp: `m + temp * log(mean(exp((proj - m) / temp)))`.
+        # Overflow-free, underflow-safe, and bit-for-bit invariant to token count on constant projections
+        # (`exp(0) == 1.0`, `log(1.0) == 0.0` => exact `m` with 0 ULP error, preventing spurious AUROC).
         temp = float(lse_temperature)
-        return float((torch.logsumexp(proj / temp, dim=0) * temp).item())
+        m = proj.max()
+        return float((m + torch.log(torch.exp((proj - m) / temp).mean()) * temp).item())
     # Default: topk_mean — retains localized signal even inside 800+ neutral reasoning tokens!
     k = max(1, min(n_tok, int(top_k_tokens)))
     return float(torch.topk(proj, k=k, largest=True).values.mean().item())

@@ -405,6 +405,22 @@ def _render_prefix_text(
     return plain_prefix, False
 
 
+def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[int]:
+    """Encode untrusted response text without recognizing control/special-token strings as special tokens.
+
+    On Python segment-based chat encoders (e.g. `Qwen4Tokenizer`), routes through
+    `tokenize_segment(text, allow_special=False)` so special-looking substrings inside assistant text
+    are scored as ordinary content tokens rather than control tokens.
+    """
+    from ..chat_template import has_python_chat_template
+
+    if has_python_chat_template(tokenizer):
+        tok_seg = getattr(tokenizer, "tokenize_segment", None)
+        if callable(tok_seg):
+            return [int(t) for t in tok_seg(response_text, allow_special=False)]
+    return _encode_ids(tokenizer, response_text, add_special_tokens=False)
+
+
 def _tokenize_prefix_and_response(
     tokenizer: Any,
     user_prompt: str,
@@ -438,8 +454,9 @@ def _tokenize_prefix_and_response(
         if not response_text:
             return prefix_ids, [], prefix_ids
         if has_python_chat_template(tokenizer):
-            # Python segment-based chat encoders require EncodedChatText from apply_chat_template.
-            resp_ids = _encode_ids(tokenizer, response_text, add_special_tokens=False)
+            # Python segment-based chat encoders require EncodedChatText from apply_chat_template and
+            # untrusted-segment encoding (`allow_special=False`) for response text.
+            resp_ids = _encode_untrusted_response_ids(tokenizer, response_text)
             return prefix_ids, resp_ids, prefix_ids
         full_ids = _extract_input_ids(tokenize_rendered(tokenizer, f"{prefix_text}{response_text}"))
     else:
@@ -565,7 +582,7 @@ def _tokenize_contrastive_pair(
         # Asymmetric boundary merge fallback (or merge that collapsed distinct prefix endings):
         # pair identical isolated response tokens with INTACT unshortened prefixes so both arms score
         # the exact same response token IDs while preserving full contrastive prompt context.
-        shared_resp = _encode_ids(tokenizer, response_text, add_special_tokens=False)
+        shared_resp = _encode_untrusted_response_ids(tokenizer, response_text)
         return p_intact_pref, shared_resp, u_intact_pref, shared_resp
     return p_pref, p_resp, u_pref, u_resp
 
