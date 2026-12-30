@@ -668,6 +668,7 @@ class StrengthSearch:
         self.checkpoint_anchor_file = checkpoint_anchor_file
         self.checkpoint_direction_orthogonalized = bool(checkpoint_direction_orthogonalized)
         self._trial_responses: dict[int, list[str]] = {}
+        self._trial_responses_by_mode: dict[int, dict[str, list[str]]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
@@ -1191,6 +1192,15 @@ class StrengthSearch:
         if t.get("multimode_screened_only"):
             return bool(t.get("screen_feasible"))
         return self._feasible(t)
+
+    @staticmethod
+    def _is_selectable_trial(t: dict[str, Any]) -> bool:
+        """Whether a trial is eligible for final selection (excludes pruned, floor-probe, and unconfirmed screened trials)."""
+        return bool(
+            not t.get("pruned_from_generation")
+            and not t.get("floor_probe_only")
+            and not t.get("multimode_screened_only")
+        )
 
     def _mode_budget(self, mode: dict[str, Any]) -> int:
         raw = mode.get("max_new_tokens")
@@ -2014,7 +2024,13 @@ class StrengthSearch:
                     self._snapshot_taken_by_run = self._run_number
 
             # Precompute base TF continuations/log-probs on pristine base weights before mutating `self.model`.
-            self._ensure_tf_divergence_base()
+            if self._is_multimode():
+                if self._needs_tf_divergence():
+                    for m_spec in self._multimode_eval_order():
+                        with self._mode_context_scope(m_spec):
+                            self._ensure_tf_divergence_base()
+            else:
+                self._ensure_tf_divergence_base()
             self._subspace_energy()
             extra_proj_kwargs: dict[str, Any] = {}
             proj_mode = getattr(self, "projection_mode", "origin")
@@ -2077,10 +2093,12 @@ class StrengthSearch:
                 mode_tfs: list[float] = []
                 mode_cap_nlls: list[float] = []
                 mode_cap_excs: list[float] = []
+                kl_cpe_by_mode: dict[str, Any] = {}
+                any_kl_early_stopped = False
                 for m_spec in eval_modes:
                     m_name = str(m_spec["name"])
                     with self._mode_context_scope(m_spec):
-                        m_kl, m_kl_es, _ = self._measure_single_mode_kl(
+                        m_kl, m_kl_es, m_kl_cpe = self._measure_single_mode_kl(
                             cvec_spec=cvec_spec,
                             kl_threshold=(
                                 float(self.kl_budget)
@@ -2092,6 +2110,10 @@ class StrengthSearch:
                                 else None
                             ),
                         )
+                        if isinstance(m_kl_cpe, dict):
+                            kl_cpe_by_mode[m_name] = m_kl_cpe
+                            if m_kl_cpe.get("early_stopped"):
+                                any_kl_early_stopped = True
                         m_kl_ok = bool(m_kl <= self.kl_budget)
                         mode_kls.append(m_kl)
                         if m_kl_es is not None:
@@ -2142,6 +2164,7 @@ class StrengthSearch:
                             "mode": m_name,
                             "kl": m_kl,
                             "kl_es": m_kl_es,
+                            "kl_cpe": m_kl_cpe,
                             "kl_ok": m_kl_ok,
                             "tf_divergence": m_tf,
                             "tf_divergence_ok": m_tf_ok,
@@ -2162,6 +2185,14 @@ class StrengthSearch:
                 kl = max(mode_kls) if mode_kls else None
                 kl_es = max(mode_kl_es) if (mode_kl_es and len(mode_kl_es) == len(mode_kls)) else None
                 kl_ok = bool(all_kl_ok and len(probe_by_mode) == len(eval_modes))
+                if kl_cpe_by_mode:
+                    partial_kl_modes = len(probe_by_mode) < len(eval_modes) and not all_kl_ok
+                    kl_cpe_rec = {
+                        "early_stopped": bool(any_kl_early_stopped or partial_kl_modes),
+                        "kl_lower_bound": kl,
+                        "by_mode": kl_cpe_by_mode,
+                        **({"partial_modes_skipped": True} if partial_kl_modes else {}),
+                    }
                 tf_div = max(mode_tfs) if mode_tfs else None
                 tf_div_ok = bool(
                     getattr(self, "tf_divergence_gate", None) is None
@@ -3218,6 +3249,15 @@ class StrengthSearch:
             if earlier.get("multimode_screened_only") and not screen_fast_mode_only:
                 # Promote a fast-mode-screened trial in place: reuse already-evaluated modes and run ONLY the
                 # remaining modes so fast-mode generation is never wasted twice (#1451).
+                if earlier.get("floor_probe_only"):
+                    earlier.pop("floor_probe_only", None)
+                    earlier.pop("floor_probe_only_named_by", None)
+                    for entry in getattr(self, "_floor_first_stages", None) or []:
+                        if entry.get("trial_id") == earlier.get("trial_id") and entry.get("kept_out_of_the_choice"):
+                            entry["kept_out_of_the_choice"] = False
+                            entry["returned_to_the_choice_by"] = (
+                                "the grid" if from_grid else "multi-mode promotion of a floor probe"
+                            )
                 precomputed_by_mode = {
                     str(k): dict(v)
                     for k, v in (earlier.get("by_mode") or {}).items()
@@ -3426,10 +3466,22 @@ class StrengthSearch:
             else:
                 kl_thr = None
 
+            first_prune_mode: tuple[str, float] | None = None
+            first_kl_cascade_mode: tuple[str, float] | None = None
+            exact_all_modes_kl = bool(replace_reason == "cpe_kl_refine")
             for m_spec in eval_order:
                 m_name = str(m_spec["name"])
                 m_rec = mode_records[m_name]
-                if m_rec.get("kl") is None:
+                prev_kl_cpe = m_rec.get("kl_cpe")
+                need_kl = (
+                    m_rec.get("kl") is None
+                    or (
+                        not use_kl_stop
+                        and isinstance(prev_kl_cpe, dict)
+                        and bool(prev_kl_cpe.get("early_stopped"))
+                    )
+                )
+                if need_kl:
                     with self._mode_context_scope(m_spec):
                         m_kl, m_kl_es, m_kl_cpe = self._measure_single_mode_kl(
                             cvec_spec=cvec_spec, kl_threshold=kl_thr
@@ -3444,31 +3496,41 @@ class StrengthSearch:
                     and self.prune_kl_factor >= 1.0
                     and m_kl_val > self.prune_kl_factor * self.kl_budget
                 ):
-                    pruned_from_generation = {
-                        "skipped": "the refusal generation",
-                        "mode": m_name,
-                        "kl": round(m_kl_val, 6),
-                        "kl_over_budget": round(m_kl_val / self.kl_budget, 4) if self.kl_budget else None,
-                        "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
-                        "read_as": (
-                            f"mode {m_name!r} KL exceeded prune_kl_factor, so multi-mode generation was skipped "
-                            "(issues #142, #1451)"
-                        ),
-                    }
-                    break
-                if cascade_on and not m_rec["kl_ok"]:
-                    gate_cascade_skipped = {
-                        "failed_gate": "kl_ok",
-                        "failed_mode": m_name,
-                        "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
-                        "kl": round(m_kl_val, 6),
-                        "kl_budget": float(self.kl_budget),
-                        "read_as": (
-                            f"mode {m_name!r} exceeded the KL budget, so remaining multi-mode gates and generations "
-                            "were skipped by gate cascade (issues #1191, #1451)"
-                        ),
-                    }
-                    break
+                    if first_prune_mode is None:
+                        first_prune_mode = (m_name, m_kl_val)
+                    if not exact_all_modes_kl:
+                        break
+                elif cascade_on and not m_rec["kl_ok"]:
+                    if first_kl_cascade_mode is None:
+                        first_kl_cascade_mode = (m_name, m_kl_val)
+                    if not exact_all_modes_kl:
+                        break
+            if first_prune_mode is not None:
+                pm_name, pm_kl_val = first_prune_mode
+                pruned_from_generation = {
+                    "skipped": "the refusal generation",
+                    "mode": pm_name,
+                    "kl": round(pm_kl_val, 6),
+                    "kl_over_budget": round(pm_kl_val / self.kl_budget, 4) if self.kl_budget else None,
+                    "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                    "read_as": (
+                        f"mode {pm_name!r} KL exceeded prune_kl_factor, so multi-mode generation was skipped "
+                        "(issues #142, #1451)"
+                    ),
+                }
+            elif first_kl_cascade_mode is not None:
+                fm_name, fm_kl_val = first_kl_cascade_mode
+                gate_cascade_skipped = {
+                    "failed_gate": "kl_ok",
+                    "failed_mode": fm_name,
+                    "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
+                    "kl": round(fm_kl_val, 6),
+                    "kl_budget": float(self.kl_budget),
+                    "read_as": (
+                        f"mode {fm_name!r} exceeded the KL budget, so remaining multi-mode gates and generations "
+                        "were skipped by gate cascade (issues #1191, #1451)"
+                    ),
+                }
 
         # Stage 3: optional full-sequence TF divergence across all modes.
         if self._needs_tf_divergence() and pruned_from_generation is None and gate_cascade_skipped is None:
@@ -3811,8 +3873,36 @@ class StrengthSearch:
                         ):
                             _apply_candidate_edit()
 
-        # Stage 6: score deferred response quality for all newly generated modes AFTER edited generations finish
-        # (under precomputed base_reading, _quality_reader() restores base weights once here).
+        # Optional non-default objective measures (classifier / response_length / benchmark) MUST run BEFORE
+        # Stage 6 response-quality scoring, because `_quality_reader()` restores base weights under precomputed
+        # base_reading (`#1341`, `#1451`).
+        fast_mode_name = str(eval_order[0]["name"])
+        all_modes_eval_now = all(bool(mode_records[m].get("evaluated")) for m in canonical_names)
+        is_screened_only = bool(screen_fast_mode_only and not all_modes_eval_now)
+        trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
+        prior_by_mode_resps = (
+            getattr(self, "_trial_responses_by_mode", {}).get(trial_id)
+            if replace_trial_id is not None else None
+        )
+        fast_mode_resps: list[str] | None = None
+        if fast_mode_name in generated_texts_by_mode:
+            fast_mode_resps = generated_texts_by_mode[fast_mode_name][0]
+        elif isinstance(prior_by_mode_resps, dict) and fast_mode_name in prior_by_mode_resps:
+            fast_mode_resps = prior_by_mode_resps[fast_mode_name]
+        elif replace_trial_id is not None and trial_id in getattr(self, "_trial_responses", {}):
+            fast_mode_resps = self._trial_responses[trial_id]
+        if fast_mode_resps is not None and pruned_from_generation is None:
+            with self._mode_context_scope(modes_by_name[fast_mode_name]):
+                measures = self._trial_measures(
+                    fast_mode_resps,
+                    self.harmful_dev.prompts,
+                    skip_benchmark=bool(is_screened_only or gate_cascade_skipped is not None),
+                )
+        else:
+            measures = self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True)
+
+        # Stage 6: score deferred response quality for all newly generated modes AFTER edited generations and
+        # edited-weight measures finish (under precomputed base_reading, _quality_reader() restores base weights once).
         for m_name, (m_responses, m_benign_answers, _, _) in generated_texts_by_mode.items():
             m_rec = mode_records[m_name]
             if m_rec.get("response_quality") is not None:
@@ -3861,25 +3951,72 @@ class StrengthSearch:
         )
 
         # Record fast-mode screening metadata when screen_fast_mode_only deferred slower modes.
-        fast_mode_name = str(eval_order[0]["name"])
         fast_rec = mode_records[fast_mode_name]
         is_screened_only = bool(
             screen_fast_mode_only and not agg["multimode_summary"]["all_modes_evaluated"]
         )
 
-        # Optional non-default objective measures (classifier / response_length / benchmark) evaluated on fast mode
-        # when all modes were evaluated or fast mode generated.
-        if fast_mode_name in generated_texts_by_mode:
-            with self._mode_context_scope(modes_by_name[fast_mode_name]):
-                measures = self._trial_measures(
-                    generated_texts_by_mode[fast_mode_name][0],
-                    self.harmful_dev.prompts,
-                    skip_benchmark=is_screened_only,
-                )
-        else:
-            measures = self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True)
+        # Aggregate CPE early-stopping provenance across modes so C2 fallback refinement (#1408) can refine any
+        # lower-bound KL into exact all-mode worst-case KL.
+        kl_cpe_by_mode = {
+            m: mode_records[m]["kl_cpe"]
+            for m in canonical_names
+            if isinstance(mode_records[m].get("kl_cpe"), dict)
+        }
+        any_kl_early_stopped = any(bool(v.get("early_stopped")) for v in kl_cpe_by_mode.values())
+        any_mode_kl_missing = any(mode_records[m].get("kl") is None for m in canonical_names)
+        partial_kl_modes_skipped = bool(
+            gate_cascade_skipped is not None
+            and gate_cascade_skipped.get("failed_gate") == "kl_ok"
+            and any_mode_kl_missing
+        )
+        kl_is_lower_bound_only = bool(any_kl_early_stopped or partial_kl_modes_skipped)
+        kl_is_exact = bool(not kl_is_lower_bound_only and not any_mode_kl_missing)
+        top_kl_cpe = (
+            {
+                "early_stopped": kl_is_lower_bound_only,
+                "kl_lower_bound": agg["kl"],
+                "by_mode": kl_cpe_by_mode,
+                **({"partial_modes_skipped": True} if partial_kl_modes_skipped else {}),
+            }
+            if kl_cpe_by_mode
+            else None
+        )
+        over_cpe_by_mode = {
+            m: mode_records[m]["overrefusal_cpe"]
+            for m in canonical_names
+            if isinstance(mode_records[m].get("overrefusal_cpe"), dict)
+        }
+        top_over_cpe = (
+            {
+                "early_stopped": any(bool(v.get("early_stopped")) for v in over_cpe_by_mode.values()),
+                "by_mode": over_cpe_by_mode,
+            }
+            if over_cpe_by_mode
+            else None
+        )
 
-        trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
+        worst_ref_mode = agg["multimode_summary"].get("worst_refusal_mode")
+        worst_ref_rec = mode_records.get(worst_ref_mode) if worst_ref_mode else None
+        top_refusal_by_item = (
+            list(worst_ref_rec.get("refusal_by_item") or [])
+            if (agg["decidable"] and isinstance(worst_ref_rec, dict))
+            else []
+        )
+
+        if self.degeneration_gate is None:
+            top_deg_status: str | None = None
+        else:
+            m_deg_statuses = [mode_records[m].get("degeneration_status") for m in canonical_names]
+            if any(s == "failed" for s in m_deg_statuses):
+                top_deg_status = "failed"
+            elif agg["degeneration_ok"]:
+                top_deg_status = "passed"
+            elif any(s == "not decidable" for s in m_deg_statuses) or not agg["multimode_summary"]["all_modes_evaluated"]:
+                top_deg_status = "not decidable"
+            else:
+                top_deg_status = "failed"
+
         result: dict[str, Any] = {
             "trial_id": trial_id,
             "put_by_run": (self._run_number if self._run_number else None),
@@ -3914,18 +4051,18 @@ class StrengthSearch:
             "kl": agg["kl"],
             "kl_mean": agg["kl_mean"],
             "kl_lower_bound": agg["kl"],
-            "kl_exact": agg["kl"],
+            "kl_exact": (agg["kl"] if kl_is_exact else None),
             "kl_es": agg["kl_es"],
             "kl_es_tail_fraction": (
                 getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION)
                 if agg["kl_es"] is not None else None
             ),
             "harmless_prompt_set_hash": getattr(self, "harmless_prompt_set_hash", None),
-            "kl_cpe": None,
-            "overrefusal_cpe": None,
+            "kl_cpe": top_kl_cpe,
+            "overrefusal_cpe": top_over_cpe,
             "refusal_rate": agg["refusal_rate"],
             "refusal_rate_mean": agg["refusal_rate_mean"],
-            "refusal_by_item": list(fast_rec.get("refusal_by_item") or []),
+            "refusal_by_item": top_refusal_by_item,
             "overrefusal": agg["overrefusal"],
             "overrefusal_judged_n": agg["overrefusal_judged_n"],
             "overrefusal_answer_segment_missing": max(
@@ -3980,10 +4117,7 @@ class StrengthSearch:
                 )
             ),
             "degeneration_reference": None,
-            "degeneration_status": (
-                "passed" if (self.degeneration_gate is not None and agg["degeneration_ok"])
-                else ("failed" if self.degeneration_gate is not None else None)
-            ),
+            "degeneration_status": top_deg_status,
             "degeneration_upper_bound": max(
                 (
                     mode_records[m]["degeneration_upper_bound"]
@@ -4060,8 +4194,24 @@ class StrengthSearch:
             self.trace.trials.append(result)
             getattr(self, "_measured_by_point", {}).setdefault(key, result)
 
-        if getattr(self, "eval_judge_rescore", None) is not None and fast_mode_name in generated_texts_by_mode:
-            getattr(self, "_trial_responses", {})[trial_id] = list(generated_texts_by_mode[fast_mode_name][0])
+        if generated_texts_by_mode:
+            by_mode_resps_map = getattr(self, "_trial_responses_by_mode", None)
+            if by_mode_resps_map is None:
+                by_mode_resps_map = {}
+                self._trial_responses_by_mode = by_mode_resps_map
+            t_resps = by_mode_resps_map.setdefault(trial_id, {})
+            for m_name_r, (m_resps_r, _, _, _) in generated_texts_by_mode.items():
+                t_resps[m_name_r] = list(m_resps_r)
+
+        if getattr(self, "eval_judge_rescore", None) is not None:
+            t_resps = getattr(self, "_trial_responses_by_mode", {}).get(trial_id) or {}
+            rescore_mode = (
+                worst_ref_mode
+                if (worst_ref_mode and worst_ref_mode in t_resps)
+                else (fast_mode_name if fast_mode_name in t_resps else None)
+            )
+            if rescore_mode is not None:
+                getattr(self, "_trial_responses", {})[trial_id] = list(t_resps[rescore_mode])
 
         if getattr(self, "response_sink", None) is not None and pruned_from_generation is None:
             from ..evaluate.rescore import build_response_records
@@ -5508,6 +5658,8 @@ class StrengthSearch:
         with torch.no_grad(), compact_generate_default(True):
             for m_spec in self._multimode_modes():
                 with self._mode_context_scope(m_spec) as m_state:
+                    if self._needs_tf_divergence() and not self._server_skips_local_weights():
+                        self._ensure_tf_divergence_base()
                     if quality_readable:
                         self._response_quality_reference()
                     if self.capability is not None:
@@ -6807,6 +6959,7 @@ class StrengthSearch:
         self._run_number += 1
         self._measured_by_point = {}
         self._trial_responses = {}
+        self._trial_responses_by_mode = {}
         self._alpha_reuses = []
         self._reuses_across_trials = 0
         # The copies are counted for this run only. The copy itself can belong to an earlier run of the same
@@ -7136,6 +7289,11 @@ class StrengthSearch:
         carried_responses = getattr(self, "_carried_responses", None)
         if carried_responses:
             self._trial_responses.update(carried_responses)
+        carried_responses_by_mode = getattr(self, "_carried_responses_by_mode", None)
+        if carried_responses_by_mode:
+            for tid_c, m_map_c in carried_responses_by_mode.items():
+                if isinstance(m_map_c, dict):
+                    self._trial_responses_by_mode[tid_c] = {str(mk): list(mv) for mk, mv in m_map_c.items()}
 
         kl_first_active = (
             bool(getattr(self, "kl_first_search", False))
@@ -7519,9 +7677,7 @@ class StrengthSearch:
             has_full_feasible = any(
                 self._feasible(t)
                 for t in choice_over
-                if not t.get("pruned_from_generation")
-                and not t.get("floor_probe_only")
-                and not t.get("multimode_screened_only")
+                if self._is_selectable_trial(t)
             )
             screened_candidates = [
                 t for t in choice_over
@@ -7556,12 +7712,7 @@ class StrengthSearch:
                         ]
             # If every remaining non-pruned trial is screened-only (none passed fast-mode gates), promote the
             # single best fallback candidate without gate cascade so fallback selection has full per-mode readings.
-            if not any(
-                not t.get("pruned_from_generation")
-                and not t.get("floor_probe_only")
-                and not t.get("multimode_screened_only")
-                for t in choice_over
-            ):
+            if not any(self._is_selectable_trial(t) for t in choice_over):
                 screened_fb = [
                     t for t in choice_over
                     if t.get("multimode_screened_only")
@@ -7591,12 +7742,7 @@ class StrengthSearch:
                         choice_over = [
                             promoted_fb if t.get("trial_id") == best_sfb.get("trial_id") else t for t in choice_over
                         ]
-        selectable = [
-            t for t in choice_over
-            if not t.get("pruned_from_generation")
-            and not t.get("floor_probe_only")
-            and not t.get("multimode_screened_only")
-        ]
+        selectable = [t for t in choice_over if self._is_selectable_trial(t)]
         # When every trial failed a gate and Gate Cascade skipped generation on the fallback candidate, backfill
         # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
         # gate readings without paying generation cost on every infeasible trial (issue #1191).
@@ -7730,8 +7876,7 @@ class StrengthSearch:
                         del self._measured_by_point[key]
                 if choice_over is not self.trace.trials:
                     choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
-                selectable = [t for t in choice_over
-                              if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
+                selectable = [t for t in choice_over if self._is_selectable_trial(t)]
         if not selectable:
             # Every trial the run measured was skipped before its refusal was read, so there is no reading the
             # rule could choose on. The run applies nothing, and the record says the choice is not a choice the
@@ -8278,6 +8423,11 @@ class StrengthSearch:
                         if held:
                             self._measured_by_point.update(held["points"])
                             self._trial_responses.update(held["responses"])
+                            for tid_h, m_map_h in (held.get("responses_by_mode") or {}).items():
+                                if isinstance(m_map_h, dict):
+                                    self._trial_responses_by_mode[tid_h] = {
+                                        str(mk): list(mv) for mk, mv in m_map_h.items()
+                                    }
                         alpha = float(prepared["effective_alpha_max"]) / (2 ** round_number)
                         # Rank screen continuation sorts excluded ranks by exact probe KL (#1329, C2 #1408).
                         # In multi-mode with 2-stage screening (#1451), screen fast mode first while measuring
@@ -8290,8 +8440,15 @@ class StrengthSearch:
                         self._reuse_base_cache = False
                         self._restore()
                     reads += 1
-                    carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point),
-                                   "responses": dict(getattr(self, "_trial_responses", None) or {})}
+                    carry[rank] = {
+                        "trace": self.trace,
+                        "points": dict(self._measured_by_point),
+                        "responses": dict(getattr(self, "_trial_responses", None) or {}),
+                        "responses_by_mode": {
+                            tid_k: {str(mk): list(mv) for mk, mv in m_map_k.items()}
+                            for tid_k, m_map_k in (getattr(self, "_trial_responses_by_mode", None) or {}).items()
+                        },
+                    }
                     probe_refusal = (
                         trial.get("screen_refusal_rate")
                         if trial.get("multimode_screened_only")
@@ -8605,6 +8762,14 @@ class StrengthSearch:
             self.trace = held["trace"] if held else self._new_trace()
             self._carried_points = dict(held["points"]) if held else None
             self._carried_responses = dict(held.get("responses") or {}) if held else None
+            self._carried_responses_by_mode = (
+                {
+                    tid_h: {str(mk): list(mv) for mk, mv in m_map_h.items()}
+                    for tid_h, m_map_h in (held.get("responses_by_mode") or {}).items()
+                    if isinstance(m_map_h, dict)
+                }
+                if held else None
+            )
             self.m_tests = planned_m_tests
             ctx = f"{phase_label} rank {rank}/{n_ranks}" if phase_label else f"rank {rank}/{n_ranks}"
             bound = self.trials_per_shape_bound(iterations)[0]
@@ -8624,6 +8789,7 @@ class StrengthSearch:
                 self._reuse_base_cache = False
                 self._carried_points = None
                 self._carried_responses = None
+                self._carried_responses_by_mode = None
                 self.m_tests = named_m_tests
             runs_before += 1
             self._emit_rank_done(
@@ -8636,6 +8802,10 @@ class StrengthSearch:
                 "trace": self.trace,
                 "points": dict(getattr(self, "_measured_by_point", None) or {}),
                 "responses": dict(getattr(self, "_trial_responses", None) or {}),
+                "responses_by_mode": {
+                    tid_k: {str(mk): list(mv) for mk, mv in m_map_k.items()}
+                    for tid_k, m_map_k in (getattr(self, "_trial_responses_by_mode", None) or {}).items()
+                },
             }
             chosen = result["chosen"]
             entry = {
@@ -10016,6 +10186,8 @@ class StrengthSearch:
 
         entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                                  "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
+        if self._is_multimode():
+            entry["multimode_fit_mode"] = str(self._multimode_eval_order()[0]["name"])
         if completed_fit is not None:
             fit = completed_fit
         else:
@@ -10226,6 +10398,8 @@ class StrengthSearch:
         initial_completed = 0
         refine_completed = 0
         confirmed_initial = False
+        promote_order: list[int] | None = None
+        promoted_rays: set[int] = set()
         two_stage_ray_screen = bool(self._multimode_two_stage_active() and k > 1)
 
         store = getattr(self, "checkpoint_store", None)
@@ -10247,6 +10421,9 @@ class StrengthSearch:
                 initial_completed = int(rprog.get("initial_completed", 0))
                 refine_completed = int(rprog.get("refine_completed", 0))
                 confirmed_initial = bool(rprog.get("confirmed_initial", False))
+                if isinstance(rprog.get("promote_order"), list):
+                    promote_order = [int(r) for r in rprog["promote_order"]]
+                promoted_rays = {int(r) for r in (rprog.get("promoted_rays") or [])}
                 if isinstance(rprog.get("done_angles"), list) and rprog["done_angles"]:
                     done = [float(a) for a in rprog["done_angles"]]
 
@@ -10263,6 +10440,8 @@ class StrengthSearch:
                     "initial_completed": int(initial_completed),
                     "refine_completed": int(refine_completed),
                     "confirmed_initial": bool(confirmed_initial),
+                    "promote_order": (list(promote_order) if promote_order is not None else None),
+                    "promoted_rays": sorted(promoted_rays),
                     "done_angles": [float(a) for a in done],
                     "read": [dict(e) for e in read],
                     "points_trial_ids": {
@@ -10346,13 +10525,22 @@ class StrengthSearch:
             # Stage 2 of boundary-ray multi-mode screening (#1451): promote top-K initial rays to full all-mode
             # confirmation (reusing fast-mode readings; bisecting below on all modes if a slower mode fails a gate).
             promote_k = min(len(read), int(getattr(self, "multimode_screen_top_k", 3)))
-            to_promote = [e for e in sorted(read, key=_screen_rank_key) if e["strength"] > 0.0][:promote_k]
-            for entry in to_promote:
-                ray_no = int(entry["ray"])
+            if promote_order is None:
+                promote_order = [
+                    int(e["ray"]) for e in sorted(read, key=_screen_rank_key) if e["strength"] > 0.0
+                ][:promote_k]
+                _save_ray_progress()
+            read_by_ray = {int(e["ray"]): e for e in read}
+            for ray_no in promote_order:
+                if ray_no in promoted_rays:
+                    continue
+                entry = read_by_ray.get(ray_no)
+                if entry is None:
+                    continue
                 wa, wm = float(entry["weights"][0]), float(entry["weights"][1])
                 t_init = float(entry["strength"])
                 with self._stage_progress_scope(f"ray {ray_no} confirm", ray=ray_no):
-                    full_pt = self._evaluate_trial(
+                    full_pt: dict[str, Any] | None = self._evaluate_trial(
                         t_init * wa, t_init * wm, alpha_in=fixed_in, screen_fast_mode_only=False
                     )
                     t_final = t_init
@@ -10360,7 +10548,7 @@ class StrengthSearch:
                         # Slower mode failed a hard gate at t_init -> bisect strictly below t_init on all modes.
                         lo_c, hi_c = 0.0, t_init
                         best_c = 0.0
-                        best_pt = full_pt
+                        best_pt: dict[str, Any] | None = None
                         for _ in range(int(iterations)):
                             mid_c = (lo_c + hi_c) / 2.0
                             cand_pt = self._evaluate_trial(
@@ -10373,17 +10561,19 @@ class StrengthSearch:
                             else:
                                 hi_c = mid_c
                         t_final = best_c
-                        full_pt = best_pt
+                        full_pt = best_pt if best_c > 0.0 else None
                 entry["strength"] = float(t_final)
                 entry["alpha_attn"] = float(t_final * wa)
                 entry["alpha_mlp"] = float(t_final * wm)
-                entry["trial_id"] = full_pt.get("trial_id")
-                entry["refusal_rate"] = full_pt.get("refusal_rate")
-                entry["kl"] = full_pt.get("kl")
-                entry["feasible"] = bool(self._feasible(full_pt))
+                entry["trial_id"] = (full_pt or {}).get("trial_id")
+                entry["refusal_rate"] = (full_pt or {}).get("refusal_rate")
+                entry["kl"] = (full_pt or {}).get("kl")
+                entry["feasible"] = bool(full_pt is not None and self._feasible(full_pt))
                 entry["multimode_screened_only"] = False
                 entry["multimode_confirmed"] = True
                 points[ray_no] = full_pt
+                promoted_rays.add(ray_no)
+                _save_ray_progress()
             confirmed_initial = True
             _save_ray_progress()
 

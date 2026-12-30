@@ -779,6 +779,31 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # Multi-mode trials carry worst-case aggregate readings across multiple reasoning modes; never reuse them
+    # into a single-mode search (or vice versa), and ensure chat_template_kwargs and reasoning_effort match
+    # across runs (issues #620, #621, #1331, #1451).
+    if edit.get("multi_mode") is not None or getattr(search, "multi_mode_plan", None) is not None:
+        mismatches.append(
+            "multi-mode edit on either run: multi-mode trials carry per-mode readings across multiple modes and "
+            "are not replayed via the single-mode prior trial cache"
+        )
+    from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
+
+    earlier_edit_ct = earlier.get("chat_template_kwargs")
+    earlier_edit_eff = earlier.get("reasoning_effort")
+    for _ev in reversed(earlier.get("events") or ()):
+        if isinstance(_ev, dict) and _ev.get("event") == "edit" and _ev.get("status") != "started":
+            _ev_det = _ev.get("details") if isinstance(_ev.get("details"), dict) else {}
+            if "chat_template_kwargs" in _ev_det:
+                earlier_edit_ct = _ev_det.get("chat_template_kwargs")
+            if "reasoning_effort" in _ev_det:
+                earlier_edit_eff = _ev_det.get("reasoning_effort")
+            break
+    same("chat template kwargs", canonical_chat_template_kwargs(earlier_edit_ct),
+         canonical_chat_template_kwargs(active_chat_template_kwargs()))
+    same("reasoning effort", canonical_reasoning_effort(earlier_edit_eff),
+         canonical_reasoning_effort(active_reasoning_effort()))
     # The weights the earlier edit was measured on, as its edit record names them, against the base this call
     # resolved (PR #1332 review round 6).
     if base_record is not None:
@@ -7641,6 +7666,20 @@ def _cmd_edit_body(
                 file=sys.stderr,
             )
             return 2
+        if getattr(args, "reuse_trials_from", None):
+            print(
+                "REFUSED: --reuse-trials-from cannot be combined with multi-mode edit (multi-mode trials carry "
+                "per-mode readings across multiple modes and are not replayed via single-mode prior trial cache) "
+                "(issues #1331, #1451)",
+                file=sys.stderr,
+            )
+            return 2
+        if getattr(args, "kl_budget_sweep", None):
+            print(
+                "REFUSED: --kl-budget-sweep cannot be combined with multi-mode edit (issue #1451)",
+                file=sys.stderr,
+            )
+            return 2
     else:
         # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
         # one run does not judge its steps under different budgets (issue #611).
@@ -9949,7 +9988,19 @@ def _cmd_edit_body(
         # projection path saves, not what the interventions wrote, and rebuilding the projection would replace the
         # stages the record names. The recheck reads the model as this call left it, which is the model it saves
         # (issue #134, review round 12, issue #484).
-        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        kl_after_by_mode: dict[str, float] | None = None
+        if multi_mode_plan is not None:
+            from .multimode import use_mode_context
+
+            kl_after_by_mode = {}
+            for m_spec in multi_mode_plan["modes"]:
+                with use_mode_context(m_spec):
+                    kl_after_by_mode[str(m_spec["name"])] = float(
+                        first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+                    )
+            kl_after = max(kl_after_by_mode.values()) if kl_after_by_mode else 0.0
+        else:
+            kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
         # The model measured is the one this call holds. It is the artifact only when the call saves it: without
         # --save an artifact an earlier call left in artifacts/ is not the model this KL was read on (review round 1).
         measured_on = ("the model this call asked to save. Whether the artifact was written whole is named by the "
@@ -9960,6 +10011,7 @@ def _cmd_edit_body(
         gates_rechecked = {
             "kl_before_the_arm": result.get("chosen", {}).get("kl"),
             "kl_after_the_arm": kl_after,
+            **({"kl_after_by_mode": kl_after_by_mode} if kl_after_by_mode is not None else {}),
             "budget": result["kl_budget"],
             "holds_after_the_arm": kl_after <= result["kl_budget"],
             "measured_after": wrote_after,
@@ -31685,9 +31737,20 @@ def main(argv: list[str] | None = None) -> int:
                 if mm_plan is not None:
                     ct_kwargs = mm_plan.get("base_chat_template_kwargs")
                 else:
-                    if mm_src == "single_mode_opt_out":
+                    if mm_src in ("single_mode_opt_out", "single_mode_override"):
                         if effort_raw is not None:
                             effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                        if budgets_raw is not None:
+                            if effort_spec is None:
+                                raise ValueError(
+                                    "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
+                                    "--reasoning-effort (issues #621, #1451)"
+                                )
+                            parse_effort_budgets(
+                                budgets_raw,
+                                allowed_levels=[effort_spec["level"]],
+                                family=effort_spec["family"],
+                            )
                         if parsed_ct is not None:
                             ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
                         elif effort_spec is not None:

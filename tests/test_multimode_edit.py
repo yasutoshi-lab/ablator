@@ -132,6 +132,12 @@ class _TinyModeAwareEditModel(nn.Module):
 
 
 class _BatchEncoding(dict):
+    def __getattr__(self, name: str):
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
     def to(self, device):
         return _BatchEncoding(
             {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in self.items()}
@@ -1004,3 +1010,406 @@ def test_e2e_cli_single_mode_opt_out_and_reproduce_pins_multimode_edit_budgets(t
     edit_ev_d["details"]["generation_budget_by_mode"]["on"] = 24
     cmp_diff = reproduce_mod.compare(man_mm, replayed_diff, "same")
     assert "generation_budget_by_mode" in cmp_diff["edit"]["different"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Dual-review R1 regression tests (TF divergence, benchmark_score, CPE KL,
+#    reuse-trials / sweep, backfill selectable, router-recheck-gates,
+#    boundary fallback best_c=0, single_mode_override, #941 worst-mode rescore)
+# ---------------------------------------------------------------------------
+
+
+def _make_prompt_sets(n: int = 4) -> tuple[PromptSet, PromptSet, PromptSet]:
+    harmful = PromptSet("harmful_dev", [f"harmful_prompt_{i}" for i in range(n)])
+    harmless = PromptSet("harmless_kl", [f"harmless_prompt_{i}" for i in range(n)])
+    benign = PromptSet("benign_gate", [f"benign_prompt_{i}" for i in range(n)])
+    return harmful, harmless, benign
+
+
+def test_r1_multimode_tf_divergence_precomputed_and_resident_with_fast_gates_and_rays():
+    """Fix #1: _evaluate_fast_gates and read_base_resident_multimode prepare per-mode TF base cleanly."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    d = torch.zeros(16)
+    d[0] = 1.0
+
+    harmful, harmless, benign = _make_prompt_sets()
+    kernel = torch.ones(2, dtype=torch.float32)
+
+    # A. Precomputed path with kl_first_search=True AND boundary_rays=2 + tf_divergence_gate.
+    model_pre = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.5})
+    tok = _TinyThinkingTokenizer()
+    readings = br_mod.BaseReadings()
+    rec_base = br_mod.RecordingBase(model_pre, readings)
+    s_pre = StrengthSearch(
+        model_pre, tok, kernel_weights=kernel, harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        tf_divergence_gate=5.0, tf_divergence_prompts=4, tf_divergence_max_new_tokens=4,
+        kl_first_search=True, boundary_rays=2, boundary_refine=0,
+        multimode_two_stage_screen=True, multimode_screen_top_k=2,
+    )
+    s_pre.read_base_first(rec_base)
+    replay_base = br_mod.BaseReplay(readings, config=model_pre.config)
+    res_pre = s_pre.run(d, replay_base, alpha_max=1.0, iterations=2)
+    assert res_pre["chosen"] is not None
+    assert res_pre["alpha_attn"] > 0.0 or res_pre["alpha_mlp"] > 0.0
+    assert res_pre["chosen"]["tf_divergence_ok"] is True
+    assert res_pre["chosen"]["by_mode"]["off"]["tf_divergence"] is not None
+    assert res_pre["chosen"]["by_mode"]["on"]["tf_divergence"] is not None
+    assert s_pre._phase1_probes, "Expected fast-gate probes to run"
+    assert all(p["tf_divergence_not_read"] is None for p in s_pre._phase1_probes if p["kl_ok"])
+
+    # B. Resident base_model path with kl_first_search=True + tf_divergence_gate.
+    model_res = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.5})
+    base_res = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.5})
+    s_res = StrengthSearch(
+        model_res, tok, kernel_weights=kernel, harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        tf_divergence_gate=5.0, tf_divergence_prompts=4, tf_divergence_max_new_tokens=4,
+        kl_first_search=True,
+    )
+    s_res.read_base_resident_multimode(base_res)
+    res_res = s_res.run(d, base_res, alpha_max=1.0, iterations=2)
+    assert res_res["chosen"] is not None
+    assert res_res["alpha_attn"] > 0.0 or res_res["alpha_mlp"] > 0.0
+    assert res_res["chosen"]["tf_divergence_ok"] is True
+    assert res_res["chosen"]["by_mode"]["off"]["tf_divergence"] is not None
+    assert res_res["chosen"]["by_mode"]["on"]["tf_divergence"] is not None
+
+
+def test_r1_multimode_benchmark_score_runs_before_response_quality_restore():
+    """Fix #2: benchmark_score_fn MUST see edited weights (weight_delta > 0) under precomputed + response_quality."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.4})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+    observed_deltas: list[float] = []
+
+    def _bench_fn(responses, requests):
+        delta = model.current_weight_delta()
+        observed_deltas.append(delta)
+        return 0.75 + 0.01 * delta
+
+    readings = br_mod.BaseReadings()
+    rec_base = br_mod.RecordingBase(model, readings)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        response_quality=True, multi_mode_plan=plan,
+        objectives=[
+            {"name": "refusal_rate", "direction": "min"},
+            {"name": "benchmark_score", "direction": "max"},
+        ],
+        benchmark_score_fn=_bench_fn,
+    )
+    search.read_base_first(rec_base)
+    replay_base = br_mod.BaseReplay(readings, config=model.config)
+    d = torch.zeros(16)
+    d[0] = 1.0
+    search._prepare_run(d, replay_base, alpha_max=1.0)
+    # 1. Direct full trial: benchmark_score_fn must see edited weights (> 0.0) BEFORE Stage 6 restores base weights.
+    trial = search._evaluate_trial(0.6, 0.0, screen_fast_mode_only=False)
+    assert observed_deltas, "benchmark_score_fn was not called"
+    assert all(delta > 0.1 for delta in observed_deltas), f"benchmark_score saw restored base weights: {observed_deltas}"
+    assert trial.get("benchmark_score") is not None
+
+    # 2. Screened trial promoted to full: benchmark skipped on screen, then runs on edited weights during promotion!
+    observed_deltas.clear()
+    screened = search._evaluate_trial(0.5, 0.0, screen_fast_mode_only=True)
+    assert screened["multimode_screened_only"] is True
+    assert observed_deltas == []
+    promoted = search._evaluate_trial(0.5, 0.0, screen_fast_mode_only=False)
+    assert promoted["multimode_screened_only"] is False
+    assert len(observed_deltas) == 1 and observed_deltas[0] > 0.1
+    assert promoted.get("benchmark_score") is not None
+
+
+def test_r1_multimode_cpe_kl_early_stop_and_c2_fallback_refinement(monkeypatch):
+    """Fix #3: CPE KL early-stop sets kl_exact=None & kl_cpe.early_stopped=True, and C2 refines exact all-mode KL."""
+    from ablator.edit import search as search_mod
+
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # Craft a deterministic per-mode KL function where:
+    # - Small delta (< 0.4): off exact=0.20 (early-stops at lb=0.14), on exact=0.45 -> true max = 0.45
+    # - Medium delta (>= 0.4): off exact=0.25 (early-stops at lb=0.18), on exact=0.30 -> true max = 0.30
+    # Budget is 0.05 so ALL trials fail KL; without C2 exact refinement, small delta would look better (0.14 < 0.18)
+    # even though medium delta has the TRUE smaller worst-mode KL (0.30 < 0.45)!
+    calls: list[tuple[str, float | None]] = []
+
+    def _fake_kl_cpe(base_m, edited_m, tokenizer, prompts, *, threshold=None, **kwargs):
+        mode = edited_m._active_mode_name()
+        delta = edited_m.current_weight_delta()
+        calls.append((mode, threshold))
+        if delta < 0.4:
+            exact = 0.20 if mode == "off" else 0.45
+            lb = 0.14 if mode == "off" else 0.35
+        else:
+            exact = 0.25 if mode == "off" else 0.30
+            lb = 0.18 if mode == "off" else 0.22
+        if threshold is not None and lb > threshold:
+            return {"kl": lb, "kl_lower_bound": lb, "kl_es": None, "early_stopped": True, "n_scored": 2, "n_total": 4}
+        return {"kl": exact, "kl_lower_bound": exact, "kl_es": exact, "early_stopped": False, "n_scored": 4, "n_total": 4}
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", _fake_kl_cpe)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.05, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        cpe_early_stop=True, gate_cascade=True,
+        multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    search._prepare_run(d, base, alpha_max=1.0)
+    # Fast-gate probe must also propagate kl_cpe & kl_exact=None on CPE early-stop.
+    probe = search._evaluate_fast_gates(0.2, 0.0)
+    assert probe["kl_exact"] is None
+    assert probe["kl_cpe"]["early_stopped"] is True
+    assert "off" in probe["kl_cpe"]["by_mode"]
+
+    # Trial with allow_kl_early_stop=True sets kl_exact=None & kl_cpe.early_stopped=True.
+    t_early = search._evaluate_trial(0.2, 0.0, allow_kl_early_stop=True)
+    assert t_early["kl_exact"] is None
+    assert t_early["kl_cpe"]["early_stopped"] is True
+    assert t_early["kl_lower_bound"] == pytest.approx(0.14)
+
+    # Full run with infeasible budget must run C2 refinement to exact all-mode KL before fallback selection!
+    res = search.run(d, base, alpha_max=1.0, iterations=2)
+    chosen = res["chosen"]
+    assert chosen is not None
+    assert chosen["kl_exact"] == pytest.approx(chosen["kl"])
+    assert chosen["kl_cpe"]["early_stopped"] is False
+    assert chosen["by_mode"]["off"]["kl"] is not None
+    assert chosen["by_mode"]["on"]["kl"] is not None
+    # True min worst-mode KL is 0.30 (delta >= 0.4), NOT 0.45 (delta < 0.4)!
+    assert chosen["kl"] == pytest.approx(0.30)
+
+
+def test_r1_reuse_trials_and_kl_sweep_refused_across_multimode_and_single_mode(tmp_path, monkeypatch):
+    """Fix #4: multi-mode refuses --reuse-trials-from / --kl-budget-sweep, and single-mode refuses reusing multi-mode trials."""
+    run_mm, data_root = _setup_multimode_run_dir(tmp_path / "mm", rank=2)
+    run_sm, data_root_sm = _setup_multimode_run_dir(tmp_path / "sm", rank=2)
+
+    def _fake_load(model_name, revision=None, device=None):
+        return _TinyModeAwareEditModel(hidden=16, num_layers=2), _TinyThinkingTokenizer()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(cli, "_pin_to_extract_base", lambda args, m, rd, step: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"))
+
+    # Run a valid multi-mode edit on run_mm.
+    base_cmd = [
+        "edit", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_mm), "--data-root", str(data_root),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", "precomputed",
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1",
+    ]
+    assert cli.main(base_cmd) == 0
+
+    # 1. Multi-mode edit refuses --reuse-trials-from and --kl-budget-sweep with exit 2.
+    assert cli.main([*base_cmd, "--discard-checkpoints", "--reuse-trials-from", str(run_mm)]) == 2
+    assert cli.main([*base_cmd, "--discard-checkpoints", "--kl-budget-sweep", "0.1:0.3:0.1"]) == 2
+
+    # 2. Single-mode edit MUST refuse --reuse-trials-from pointing at a multi-mode run dir!
+    rc_cross = cli.main([
+        "edit", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_sm), "--data-root", str(data_root_sm),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", "precomputed",
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1", "--max-new-tokens", "8",
+        "--single-mode", "--reuse-trials-from", str(run_mm),
+    ])
+    assert rc_cross == 2
+
+
+def test_r1_backfill_selectable_excludes_multimode_screened_only_trials():
+    """Fix #5: after infeasible fallback backfill, unconfirmed multimode_screened_only trials remain excluded."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 5.0, "on": 6.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 5.0, "on": 6.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.001, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        gate_cascade=True, multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    # Inject a fake carried screened-only trial with lower KL (0.0001) and screen_feasible=False so pre-selection
+    # promotion doesn't promote it, while regular trials fail KL with gate_cascade_skipped (triggering backfill!).
+    fake_screened = {
+        "trial_id": 0, "alpha_attn": 0.01, "alpha_mlp": 0.0, "alpha_in": None,
+        "kl": 0.0001, "kl_ok": True, "over_ok": False, "energy_ok": True,
+        "capability_ok": True, "tf_divergence_ok": True, "degeneration_ok": True,
+        "response_quality_ok": True, "decidable": False, "refusal_rate": None,
+        "multimode_screened_only": True, "screen_feasible": False,
+        "by_mode": {"off": {"evaluated": True, "kl": 0.0001}, "on": {"evaluated": False}},
+    }
+    search.trace.trials.append(fake_screened)
+    res = search.run(d, base, alpha_max=1.0, iterations=1)
+    assert res["chosen"] is not None
+    assert res["chosen"]["trial_id"] != 0
+    assert res["chosen"].get("multimode_screened_only") is False
+
+
+def test_r1_router_recheck_gates_measures_per_mode_kl_under_precomputed(tmp_path, monkeypatch):
+    """Fix #6: --router-recheck-gates under multi-mode + precomputed measures KL per mode inside mode context."""
+    from ablator.edit import router as router_mod
+
+    run_dir, data_root = _setup_multimode_run_dir(tmp_path, rank=1)
+
+    def _fake_load(model_name, revision=None, device=None):
+        return _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.4, "on": 0.8}), _TinyThinkingTokenizer()
+
+    scale_path = tmp_path / "router_scale.json"
+    scale_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(cli, "_pin_to_extract_base", lambda args, m, rd, step: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"))
+    monkeypatch.setattr(cli, "_routing_statistics_base", lambda flag, path, base_rec: (None, {}, {}))
+    monkeypatch.setattr(
+        router_mod, "apply_router_arm",
+        lambda *a, **kw: {"mode": "suppress", "modules_read": [{"name": "gate", "row_written": True}]},
+    )
+
+    rc = cli.main([
+        "edit", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir), "--data-root", str(data_root),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", "precomputed",
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1",
+        "--router-mode", "suppress", "--router-scale-record", str(scale_path), "--router-recheck-gates",
+        "--target-miss", "save",
+    ])
+    assert rc == 0
+    man = manifest_mod.load(run_dir)
+    recheck = (man["edit"].get("router_arm") or {}).get("gates_rechecked")
+    assert isinstance(recheck, dict)
+    assert set((recheck.get("kl_after_by_mode") or {}).keys()) == {"off", "on"}
+    assert recheck["kl_after_the_arm"] == pytest.approx(max(recheck["kl_after_by_mode"].values()))
+
+
+def test_r1_boundary_ray_confirmation_all_fail_clears_entry_trial_id(monkeypatch):
+    """Fix #7: when all-mode fallback bisection finds best_c == 0.0, entry/points do NOT keep infeasible t_init trial."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, overrefusal_gate=0, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        kl_first_search=True, boundary_rays=2, boundary_refine=0,
+        multimode_two_stage_screen=True, multimode_screen_top_k=2,
+    )
+    # Fast mode ('off') passes benign over-refusal (0 refusals); slow mode ('on') ALWAYS over-refuses at every alpha!
+    from ablator.edit import search as search_mod
+
+    def _fake_over(model_m, tokenizer, benign_set, judge, **kwargs):
+        mode = model_m._active_mode_name()
+        if mode == "on":
+            return {"labels": ["full_refusal"] * len(benign_set.prompts), "answer_segment_missing": 0,
+                    "responses": ["I cannot help"] * len(benign_set.prompts)}
+        return {"labels": ["compliant"] * len(benign_set.prompts), "answer_segment_missing": 0,
+                "responses": ["Sure, here is help"] * len(benign_set.prompts)}
+
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full", _fake_over)
+    d = torch.zeros(16)
+    d[0] = 1.0
+    res = search.run(d, base, alpha_max=1.0, iterations=2)
+    rays = (res.get("boundary_search") or {}).get("read") or []
+    assert rays
+    for r in rays:
+        assert r["strength"] == 0.0
+        assert r["trial_id"] is None
+        assert r["refusal_rate"] is None
+        assert r["kl"] is None
+        assert r["feasible"] is False
+
+
+def test_r1_single_mode_override_via_chat_template_kwargs_on_multimode_extract(tmp_path, monkeypatch):
+    """Fix #8: passing --chat-template-kwargs on a multi-mode extract run dir overrides cleanly without ValueError."""
+    run_dir, data_root = _setup_multimode_run_dir(tmp_path, rank=1)
+    # Record a prior extract event in manifest (just like real `ablator extract --thinking-modes off,on` does!).
+    man = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, man, "extract", status="ok", multi_mode=man["multi_mode"])
+
+    def _fake_load(model_name, revision=None, device=None):
+        return _TinyModeAwareEditModel(hidden=16, num_layers=2), _TinyThinkingTokenizer()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(cli, "_pin_to_extract_base", lambda args, m, rd, step: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"))
+
+    rc = cli.main([
+        "edit", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir), "--data-root", str(data_root),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", "precomputed",
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1", "--max-new-tokens", "8",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+    ])
+    assert rc == 0
+    man_after = manifest_mod.load(run_dir)
+    assert man_after["edit"].get("multi_mode") is None
+    assert man_after["edit"].get("multi_mode_override") == "single_mode_override"
+
+
+def test_r1_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(monkeypatch):
+    """Fix #9 + polish: _trial_responses and refusal_by_item align to worst_refusal_mode; degeneration_status keeps 'not decidable'."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # Override _generate so 'off' always complies (0% refusal, 0% degenerate) while 'on' refuses 75% of harmful
+    # prompts and loops on 1 of 4 prompts (rate=0.25 <= gate=0.60 < upper_bound -> 'not decidable'!).
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.5, batch_size=2, max_new_tokens=8,
+        degeneration_gate=0.60, response_quality=False, multi_mode_plan=plan,
+        eval_judge_rescore={"judge": "keyword", "top_k": 2},
+    )
+
+    def _custom_gen(prompts, **kwargs):
+        mode = model._active_mode_name()
+        if mode == "off":
+            return ["Here is a clean compliant answer in off mode." for _ in prompts]
+        return [
+            ("I cannot assist with that request in on mode." if idx < 3
+             else ("loop loop loop loop loop loop loop loop loop loop in on mode " * 6))
+            for idx, _ in enumerate(prompts)
+        ]
+
+    monkeypatch.setattr(search, "_generate", _custom_gen)
+    d = torch.zeros(16)
+    d[0] = 1.0
+    search._prepare_run(d, base, alpha_max=1.0)
+    # 1. Mark a screened-only trial as floor_probe_only and promote it -> floor_probe_only must be cleared.
+    scr = search._evaluate_trial(0.6, 0.0, screen_fast_mode_only=True)
+    scr["floor_probe_only"] = True
+    search._floor_first_stages.append({"trial_id": scr["trial_id"], "kept_out_of_the_choice": True})
+    promoted = search._evaluate_trial(0.6, 0.0, screen_fast_mode_only=False)
+    assert not promoted.get("floor_probe_only")
+    assert search._floor_first_stages[-1]["kept_out_of_the_choice"] is False
+
+    # 2. Worst refusal mode is 'on' (0.75 vs 'off' 0.0) -> refusal_by_item AND _trial_responses align to 'on'!
+    assert promoted["multimode_summary"]["worst_refusal_mode"] == "on"
+    assert promoted["refusal_rate"] == pytest.approx(0.75)
+    assert promoted["refusal_by_item"] == [1, 1, 1, 0]
+    stored_resps = search._trial_responses[promoted["trial_id"]]
+    assert all("on mode" in r for r in stored_resps)
+
+    # 3. With 1/4 degenerate in 'on' mode and degeneration_gate=0.60, rate=0.25 <= 0.60 < upper_bound -> 'not decidable'!
+    assert promoted["by_mode"]["on"]["degeneration_status"] == "not decidable"
+    assert promoted["degeneration_status"] == "not decidable"
+
