@@ -1592,9 +1592,12 @@ def snapshot_device_state(
             cuda_digests = [_tensor_digest(st) for st in cuda_rng]
             cuda_active = True
         else:
-            not_captured["cuda_rng_state"] = (
-                "CUDA unavailable" if not cuda_avail else "CUDA not initialized"
-            )
+            if not cuda_avail:
+                not_captured["cuda_rng_state"] = "CUDA unavailable"
+            elif include_cuda_rng is False:
+                not_captured["cuda_rng_state"] = "disabled (include_cuda_rng=False)"
+            else:
+                not_captured["cuda_rng_state"] = "CUDA not initialized"
     except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
         not_captured["cuda_rng_state"] = f"CUDA RNG read failed ({type(exc).__name__})"
 
@@ -1606,6 +1609,7 @@ def snapshot_device_state(
         "cuda_rng_states": cuda_rng,
         "cuda_rng_digests": cuda_digests,
         "cuda_rng_captured": cuda_active,
+        "include_cuda_rng": include_cuda_rng,
         "flags": flags,
         "raw_objects": raw_objects,
         "captured_fields": captured_fields,
@@ -1688,6 +1692,7 @@ def restore_device_state(
         }
 
     saved_cuda_rng = snapshot.get("cuda_rng_states")
+    cuda_lazily_initialized = False
     if saved_cuda_rng is not None:
         try:
             cur_cuda_rng = torch.cuda.get_rng_state_all()
@@ -1700,6 +1705,23 @@ def restore_device_state(
                     "before": snapshot.get("cuda_rng_digests"),
                     "after": [_tensor_digest(st) for st in cur_cuda_rng],
                 }
+        except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
+            restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
+    elif snapshot.get("include_cuda_rng") is not False:
+        try:
+            if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
+                cuda_lazily_initialized = True
+                cur_cuda_rng = torch.cuda.get_rng_state_all()
+                mutated_fields.append("cuda_rng_state")
+                mutations["cuda_rng_state"] = {
+                    "before": "<cuda_uninitialized>",
+                    "after": [_tensor_digest(st) for st in cur_cuda_rng],
+                }
+                restore_errors.append(
+                    "cuda_rng_state: CUDA was lazily initialized inside the isolated block before pre-call "
+                    "CUDA RNG could be captured/restored (initialize CUDA beforehand, pass include_cuda_rng=True, "
+                    "or use warmup >= 1 for paired benchmarks)"
+                )
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
 
@@ -2063,6 +2085,7 @@ def restore_device_state(
         "mutations": mutations,
         "cuda_synced": cuda_synced,
         "cuda_cache_emptied": cuda_cache_emptied,
+        "cuda_lazily_initialized": cuda_lazily_initialized,
         "restore_errors": restore_errors,
     }
 
@@ -2399,16 +2422,23 @@ def _sync_cuda_devices(
     device_index: int | None = None,
     extra_devices: Iterable[int] = (),
 ) -> None:
-    """Synchronize the benchmarked CUDA device and every active/observed CUDA device without stray contexts."""
+    """Synchronize active/benchmarked CUDA devices without creating stray contexts on unused GPUs."""
     n_devs = int(torch_mod.cuda.device_count())
     if n_devs <= 0:
         return
     targets: set[int] = set()
     active = _cuda_active_device_indices(torch_mod)
     if active is not None:
+        # Read-only primary-context list already includes every GPU that ran any CUDA kernel;
+        # avoid forcing a stray primary context on an unused default device_index (e.g. GPU 0
+        # when benchmarking solely on GPU 1).
         for d in active:
             if 0 <= int(d) < n_devs:
                 targets.add(int(d))
+        if not targets and device_index is not None and not isinstance(device_index, bool):
+            d_idx = int(device_index)
+            if 0 <= d_idx < n_devs:
+                targets.add(d_idx)
     else:
         try:
             cur = int(torch_mod.cuda.current_device())
@@ -2416,10 +2446,10 @@ def _sync_cuda_devices(
                 targets.add(cur)
         except Exception:  # noqa: BLE001
             pass
-    if device_index is not None and not isinstance(device_index, bool):
-        d_idx = int(device_index)
-        if 0 <= d_idx < n_devs:
-            targets.add(d_idx)
+        if device_index is not None and not isinstance(device_index, bool):
+            d_idx = int(device_index)
+            if 0 <= d_idx < n_devs:
+                targets.add(d_idx)
     for d in extra_devices:
         if not isinstance(d, bool):
             d_idx = int(d)
@@ -2523,10 +2553,20 @@ def interleaved_paired_benchmark(
     warmup_i = int(warmup)
     clock = timer if timer is not None else time.perf_counter
     observed_cuda_devices: set[int] = set()
+    need_output_device_scan = False
     if sync_fn is not None:
         def _sync(extra: Iterable[int] = ()) -> None:
             sync_fn()
     elif sync_cuda:
+        try:
+            import torch as _torch_sync_probe
+
+            # Skip walking output payloads inside the timed window when PyTorch's read-only
+            # primary-context query is available (it already sees every GPU that launched kernels).
+            need_output_device_scan = _cuda_active_device_indices(_torch_sync_probe) is None
+        except Exception:  # noqa: BLE001
+            need_output_device_scan = True
+
         def _sync(extra: Iterable[int] = ()) -> None:
             _default_cuda_sync(device_index=device_index, extra_devices=extra)
     else:
@@ -2555,7 +2595,7 @@ def interleaved_paired_benchmark(
                 _sync(observed_cuda_devices)
                 t0 = float(clock())
                 out = fn()
-                if sync_cuda and sync_fn is None:
+                if need_output_device_scan:
                     observed_cuda_devices.update(_extract_cuda_device_indices(out))
                 _sync(observed_cuda_devices)
                 t1 = float(clock())
@@ -2564,7 +2604,7 @@ def interleaved_paired_benchmark(
             _sync(observed_cuda_devices)
             t0 = float(clock())
             out = fn()
-            if sync_cuda and sync_fn is None:
+            if need_output_device_scan:
                 observed_cuda_devices.update(_extract_cuda_device_indices(out))
             _sync(observed_cuda_devices)
             t1 = float(clock())
@@ -2599,10 +2639,17 @@ def interleaved_paired_benchmark(
         captured_fields_union.update(str(f) for f in (iso_rep.get("captured_fields") or ()))
         for k, v in (iso_rep.get("not_captured_fields") or {}).items():
             not_captured_union.setdefault(str(k), str(v))
-        if not iso_rep.get("device_state_restored", False):
+        errs = [str(e) for e in (iso_rep.get("restore_errors") or ())]
+        # During warmup, first-time lazy CUDA initialization prepares the CUDA context before measured
+        # pairs begin (where every pair captures & restores CUDA RNG cleanly). On measured pairs (e.g.
+        # warmup=0 without include_cuda_rng=True), lazy CUDA init MUST fail closed!
+        if phase == "warmup" and iso_rep.get("cuda_lazily_initialized"):
+            errs = [e for e in errs if not e.startswith("cuda_rng_state: CUDA was lazily initialized")]
+            if errs:
+                all_restored = False
+        elif not iso_rep.get("device_state_restored", False):
             all_restored = False
-        errs = iso_rep.get("restore_errors") or []
-        all_restore_errors.extend(str(e) for e in errs)
+        all_restore_errors.extend(errs)
         muts = iso_rep.get("mutated_fields") or []
         if muts:
             all_mutated_fields.update(str(m) for m in muts)

@@ -861,7 +861,9 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     clock_monitor = timing.GPUClockMonitor(args.device_index, enable_background_sampling=False)
-    iso = timing.DeviceStateIsolation(empty_cuda_cache=False, device_index=args.device_index)
+    # Each child trial runs a single engine in an isolated OS process and lazily initializes CUDA inside
+    # build_vllm_engine(), so disable cross-invocation CUDA RNG snapshot while still auditing all precision/execution flags.
+    iso = timing.DeviceStateIsolation(empty_cuda_cache=False, include_cuda_rng=False, device_index=args.device_index)
     try:
         with clock_monitor, iso:
             engine = backend.build_vllm_engine(settings, args.model, revision=args.revision)

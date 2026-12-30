@@ -1317,22 +1317,40 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
 
 
 def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutation(monkeypatch):
+    has_fp32_generic = hasattr(torch.backends, "fp32_precision")
+    has_cuda_mm_fp32 = hasattr(torch.backends.cuda.matmul, "fp32_precision")
+    has_fp16_acc = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+    has_math_red_sdp = hasattr(torch.backends.cuda, "fp16_bf16_reduction_math_sdp_allowed") and hasattr(
+        torch.backends.cuda, "allow_fp16_bf16_reduction_math_sdp"
+    )
+    has_default_dev = hasattr(torch, "get_default_device") and hasattr(torch, "set_default_device")
+    has_mode_stack = hasattr(torch, "overrides") and hasattr(torch.overrides, "_get_current_function_mode_stack")
+    has_mkldnn_mm_fp32 = hasattr(getattr(torch.backends.mkldnn, "matmul", None), "fp32_precision")
+    has_mkldnn_conv_rnn_fp32 = hasattr(getattr(torch.backends.mkldnn, "conv", None), "fp32_precision") and hasattr(
+        getattr(torch.backends.mkldnn, "rnn", None), "fp32_precision"
+    )
+    try:
+        orig_autocast_cpu = torch.is_autocast_enabled("cpu")
+        has_autocast_dev_arg = hasattr(torch, "set_autocast_enabled")
+    except TypeError:
+        orig_autocast_cpu = False
+        has_autocast_dev_arg = False
+
     orig_tf32 = torch.backends.cuda.matmul.allow_tf32
-    orig_fp32_generic = torch.backends.fp32_precision
-    orig_fp32_prec = torch.backends.cuda.matmul.fp32_precision
+    orig_fp32_generic = torch.backends.fp32_precision if has_fp32_generic else None
+    orig_fp32_prec = torch.backends.cuda.matmul.fp32_precision if has_cuda_mm_fp32 else None
     orig_fp16_red = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-    orig_fp16_acc = torch.backends.cuda.matmul.allow_fp16_accumulation
+    orig_fp16_acc = torch.backends.cuda.matmul.allow_fp16_accumulation if has_fp16_acc else None
     orig_flash_sdp = torch.backends.cuda.flash_sdp_enabled()
-    orig_math_red_sdp = torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()
+    orig_math_red_sdp = torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed() if has_math_red_sdp else None
     orig_cudnn_det = torch.backends.cudnn.deterministic
     orig_cudnn_bench = torch.backends.cudnn.benchmark
     orig_mkldnn_en = torch.backends.mkldnn.enabled
-    orig_autocast_cpu = torch.is_autocast_enabled("cpu")
     orig_threads = torch.get_num_threads()
     orig_grad = torch.is_grad_enabled()
     orig_default_dtype = torch.get_default_dtype()
-    orig_default_device = torch.get_default_device()
-    orig_mode_stack_len = len(torch.overrides._get_current_function_mode_stack())
+    orig_default_device = torch.get_default_device() if has_default_dev else None
+    orig_mode_stack_len = len(torch.overrides._get_current_function_mode_stack()) if has_mode_stack else 0
 
     torch.manual_seed(314159)
     saved_state = torch.random.get_rng_state().clone()
@@ -1340,63 +1358,83 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     torch.random.set_rng_state(saved_state)
 
     with timing.DeviceStateIsolation(sync_cuda=False) as iso:
-        torch.backends.fp32_precision = "tf32"
+        if has_fp32_generic:
+            torch.backends.fp32_precision = "tf32"
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = not orig_fp16_red
-        torch.backends.cuda.matmul.allow_fp16_accumulation = not orig_fp16_acc
+        if has_fp16_acc:
+            torch.backends.cuda.matmul.allow_fp16_accumulation = not orig_fp16_acc
         torch.backends.cuda.enable_flash_sdp(not orig_flash_sdp)
-        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(not orig_math_red_sdp)
+        if has_math_red_sdp:
+            torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(not orig_math_red_sdp)
         torch.backends.cudnn.deterministic = not orig_cudnn_det
         torch.backends.cudnn.benchmark = not orig_cudnn_bench
         torch.backends.mkldnn.enabled = not orig_mkldnn_en
-        torch.set_autocast_enabled("cpu", not orig_autocast_cpu)
+        if has_autocast_dev_arg:
+            torch.set_autocast_enabled("cpu", not orig_autocast_cpu)
         torch.set_flush_denormal(True)
         torch.set_num_threads(1 if orig_threads != 1 else 2)
         torch.set_grad_enabled(not orig_grad)
         torch.set_default_dtype(torch.float64 if orig_default_dtype != torch.float64 else torch.float32)
-        torch.set_default_device("meta")
+        if has_default_dev:
+            torch.set_default_device("meta")
         torch.manual_seed(999999)
         _ = torch.rand(10)
 
     assert iso.report["device_state_restored"] is True
     assert iso.report["restore_errors"] == []
-    for field_name in (
-        "backends.fp32_precision",
+    expected_mutated = [
+        "backends.fp32_precision" if has_fp32_generic else "cuda.matmul.allow_tf32",
         "cuda.matmul.allow_fp16_reduced_precision_reduction",
-        "cuda.matmul.allow_fp16_accumulation",
         "cuda.sdp.flash",
-        "cuda.sdp.fp16_bf16_reduction_math",
         "cudnn.deterministic",
         "cudnn.benchmark",
         "mkldnn.enabled",
-        "autocast.cpu.enabled",
         "flush_denormal",
         "num_threads",
         "grad_enabled",
         "default_dtype",
-        "default_device",
-        "default_device_mode_active",
         "cpu_rng_state",
-    ):
+    ]
+    if has_fp16_acc:
+        expected_mutated.append("cuda.matmul.allow_fp16_accumulation")
+    if has_math_red_sdp:
+        expected_mutated.append("cuda.sdp.fp16_bf16_reduction_math")
+    if has_autocast_dev_arg:
+        expected_mutated.append("autocast.cpu.enabled")
+    if has_default_dev:
+        expected_mutated.append("default_device")
+        if has_mode_stack:
+            expected_mutated.append("default_device_mode_active")
+    for field_name in expected_mutated:
         assert field_name in iso.report["mutated_fields"]
 
-    # Every single flag (including new fp32_precision API AND zero DeviceContext mode stack!) must be restored.
-    assert torch.backends.fp32_precision == orig_fp32_generic
+    # Every single flag (including newer fp32_precision API AND zero DeviceContext mode stack when present!) must be restored.
+    if has_fp32_generic:
+        assert torch.backends.fp32_precision == orig_fp32_generic
     assert torch.backends.cuda.matmul.allow_tf32 == orig_tf32
-    assert torch.backends.cuda.matmul.fp32_precision == orig_fp32_prec
+    if has_cuda_mm_fp32:
+        assert torch.backends.cuda.matmul.fp32_precision == orig_fp32_prec
     assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction == orig_fp16_red
-    assert torch.backends.cuda.matmul.allow_fp16_accumulation == orig_fp16_acc
+    if has_fp16_acc:
+        assert torch.backends.cuda.matmul.allow_fp16_accumulation == orig_fp16_acc
     assert torch.backends.cuda.flash_sdp_enabled() == orig_flash_sdp
-    assert torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed() == orig_math_red_sdp
+    if has_math_red_sdp:
+        assert torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed() == orig_math_red_sdp
     assert torch.backends.cudnn.deterministic == orig_cudnn_det
     assert torch.backends.cudnn.benchmark == orig_cudnn_bench
     assert torch.backends.mkldnn.enabled == orig_mkldnn_en
-    assert torch.is_autocast_enabled("cpu") == orig_autocast_cpu
+    if has_autocast_dev_arg:
+        assert torch.is_autocast_enabled("cpu") == orig_autocast_cpu
     assert float((torch.tensor(1e-40, dtype=torch.float32) * 1.0).item()) != 0.0
     assert torch.get_num_threads() == orig_threads
     assert torch.is_grad_enabled() == orig_grad
     assert torch.get_default_dtype() == orig_default_dtype
-    assert torch.get_default_device() == orig_default_device
-    assert len(torch.overrides._get_current_function_mode_stack()) == orig_mode_stack_len
+    if has_default_dev:
+        assert torch.get_default_device() == orig_default_device
+    if has_mode_stack:
+        assert len(torch.overrides._get_current_function_mode_stack()) == orig_mode_stack_len
     assert torch.equal(torch.rand(5), expected_next)
 
     # Also verify legacy torch.set_float32_matmul_precision("high") restores cleanly with ZERO RuntimeError!
@@ -1407,9 +1445,10 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     assert "float32_matmul_precision" in iso_leg.report["execution_mutated_fields"]
     assert torch.get_float32_matmul_precision() == "highest"
     assert torch.backends.cuda.matmul.allow_tf32 is False
-    assert torch.backends.mkldnn.matmul.fp32_precision in ("none", "ieee")
+    if has_mkldnn_mm_fp32:
+        assert torch.backends.mkldnn.matmul.fp32_precision in ("none", "ieee")
 
-    # A faster candidate mutating new-API torch.backends.fp32_precision="tf32" OR warmup-only cudnn.benchmark
+    # A faster candidate mutating TF32/fp32_precision OR warmup-only cudnn.benchmark
     # MUST be restored AND REJECTED (Lightspeed §3.4)!
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(timing, "_cuda_visible_uuids_from_torch", lambda: None)
@@ -1425,7 +1464,10 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     def _new_api_mutating_cand():
         clk["i"] += 1
         clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
-        torch.backends.fp32_precision = "tf32"
+        if has_fp32_generic:
+            torch.backends.fp32_precision = "tf32"
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
         return ref_t.to(torch.bfloat16)
 
     manifest: dict[str, Any] = {}
@@ -1443,8 +1485,11 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     )
     assert rej["verdict"] == "faster"
     assert rej["device_state"]["device_state_restored"] is True
-    assert "backends.fp32_precision" in rej["device_state"]["execution_mutated_fields"]
-    assert torch.backends.fp32_precision == orig_fp32_generic
+    expected_tf32_field = "backends.fp32_precision" if has_fp32_generic else "cuda.matmul.allow_tf32"
+    assert expected_tf32_field in rej["device_state"]["execution_mutated_fields"]
+    if has_fp32_generic:
+        assert torch.backends.fp32_precision == orig_fp32_generic
+    assert torch.backends.cuda.matmul.allow_tf32 == orig_tf32
     assert rej["accepted"] is False
     assert any("precision state" in r for r in rej["rejection_reasons"])
     assert "mutating_trial" in manifest["backend_trials"]
@@ -1627,53 +1672,56 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     finally:
         torch.backends.cudnn.allow_tf32 = orig_cudnn_tf32
 
-    # mkldnn.conv and mkldnn.rnn fp32_precision mutations MUST be detected and restored!
-    orig_mkldnn_conv = torch.backends.mkldnn.conv.fp32_precision
-    orig_mkldnn_rnn = torch.backends.mkldnn.rnn.fp32_precision
-    with timing.DeviceStateIsolation(sync_cuda=False) as iso_mkr:
-        torch.backends.mkldnn.conv.fp32_precision = "bf16"
-        torch.backends.mkldnn.rnn.fp32_precision = "tf32"
-    assert iso_mkr.report["device_state_restored"] is True
-    assert iso_mkr.report["restore_errors"] == []
-    assert "mkldnn.conv.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
-    assert "mkldnn.rnn.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
-    assert torch.backends.mkldnn.conv.fp32_precision == orig_mkldnn_conv
-    assert torch.backends.mkldnn.rnn.fp32_precision == orig_mkldnn_rnn
+    # mkldnn.conv and mkldnn.rnn fp32_precision mutations MUST be detected and restored (PyTorch 2.9+/2.15)!
+    if has_mkldnn_conv_rnn_fp32:
+        orig_mkldnn_conv = torch.backends.mkldnn.conv.fp32_precision
+        orig_mkldnn_rnn = torch.backends.mkldnn.rnn.fp32_precision
+        with timing.DeviceStateIsolation(sync_cuda=False) as iso_mkr:
+            torch.backends.mkldnn.conv.fp32_precision = "bf16"
+            torch.backends.mkldnn.rnn.fp32_precision = "tf32"
+        assert iso_mkr.report["device_state_restored"] is True
+        assert iso_mkr.report["restore_errors"] == []
+        assert "mkldnn.conv.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
+        assert "mkldnn.rnn.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
+        assert torch.backends.mkldnn.conv.fp32_precision == orig_mkldnn_conv
+        assert torch.backends.mkldnn.rnn.fp32_precision == orig_mkldnn_rnn
 
     # Mixed legacy+new matmul inside a single trial restores without leaving RuntimeError in process!
-    with timing.DeviceStateIsolation(sync_cuda=False) as iso_mix:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cuda.matmul.fp32_precision = "ieee"
-    assert iso_mix.report["device_state_restored"] is True
-    assert iso_mix.report["restore_errors"] == []
-    assert torch.get_float32_matmul_precision() == "highest"
-    assert torch.backends.cuda.matmul.allow_tf32 is False
+    if has_cuda_mm_fp32:
+        with timing.DeviceStateIsolation(sync_cuda=False) as iso_mix:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+        assert iso_mix.report["device_state_restored"] is True
+        assert iso_mix.report["restore_errors"] == []
+        assert torch.get_float32_matmul_precision() == "highest"
+        assert torch.backends.cuda.matmul.allow_tf32 is False
 
     # Fresh-process regression test: no-op set_float32_matmul_precision("highest") transitions
-    # {cuda,mkldnn}.matmul.fp32_precision from "none" -> "ieee" and MUST NOT flag a mutation!
-    src_dir = str(Path(__file__).resolve().parents[1] / "src")
-    fresh_env = dict(os.environ)
-    fresh_env["PYTHONPATH"] = src_dir + (os.pathsep + fresh_env["PYTHONPATH"] if fresh_env.get("PYTHONPATH") else "")
-    fresh_probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import torch; from ablator import timing; "
-                "assert torch.backends.cuda.matmul.fp32_precision == 'none'; "
-                "assert torch.backends.mkldnn.matmul.fp32_precision == 'none'; "
-                "iso = timing.DeviceStateIsolation(sync_cuda=False); "
-                "iso.__enter__(); torch.set_float32_matmul_precision('highest'); iso.__exit__(None, None, None); "
-                "assert iso.report['device_state_restored'] is True, iso.report; "
-                "assert iso.report['execution_mutated_fields'] == [], iso.report"
-            ),
-        ],
-        env=fresh_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert fresh_probe.returncode == 0, f"fresh-process no-op highest probe failed: {fresh_probe.stderr}"
+    # {cuda,mkldnn}.matmul.fp32_precision from "none" -> "ieee" (on PyTorch 2.9+) and MUST NOT flag a mutation!
+    if has_cuda_mm_fp32 and has_mkldnn_mm_fp32:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        fresh_env = dict(os.environ)
+        fresh_env["PYTHONPATH"] = src_dir + (os.pathsep + fresh_env["PYTHONPATH"] if fresh_env.get("PYTHONPATH") else "")
+        fresh_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import torch; from ablator import timing; "
+                    "assert torch.backends.cuda.matmul.fp32_precision == 'none'; "
+                    "assert torch.backends.mkldnn.matmul.fp32_precision == 'none'; "
+                    "iso = timing.DeviceStateIsolation(sync_cuda=False); "
+                    "iso.__enter__(); torch.set_float32_matmul_precision('highest'); iso.__exit__(None, None, None); "
+                    "assert iso.report['device_state_restored'] is True, iso.report; "
+                    "assert iso.report['execution_mutated_fields'] == [], iso.report"
+                ),
+            ],
+            env=fresh_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fresh_probe.returncode == 0, f"fresh-process no-op highest probe failed: {fresh_probe.stderr}"
 
     # Starting with cuda.matmul.allow_tf32=True (while mkldnn remains IEEE) and mutating to False or medium!
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -2040,22 +2088,23 @@ def test_lightspeed_multidevice_cuda_sync(monkeypatch):
     )
     assert set(synced_calls) == {0, 1}
 
-    # 2. Explicitly benchmarking device_index=2 when only device 0 is active -> syncs 0 and 2, NOT unused 1 or 3!
-    active_devs[:] = [0]
+    # 2. Benchmarking solely on GPU 1 with default device_index=0 MUST NOT touch GPU 0 (no stray CUDA context!).
+    active_devs[:] = [1]
     synced_calls.clear()
     timing.interleaved_paired_benchmark(
         _ref,
         _cand,
         n_pairs=5,
         warmup=0,
-        device_index=2,
+        device_index=0,
         sync_cuda=True,
         isolate_device_state=False,
         timer=lambda: clk["t"],
     )
-    assert set(synced_calls) == {0, 2}
+    assert set(synced_calls) == {1}
 
-    # 3. Fallback path (no _primary_context_devices / _cuda_hasPrimaryContext): syncs current device + output tensor's device!
+    # 3. Fallback path (no _primary_context_devices / _cuda_hasPrimaryContext): syncs current device,
+    #    explicit device_index, and output tensor's device!
     monkeypatch.setattr(timing, "_cuda_active_device_indices", lambda _t: None)
     monkeypatch.setattr(timing, "_extract_cuda_device_indices", lambda out: {3} if out == "on_gpu_3" else set())
     synced_calls.clear()
@@ -2064,8 +2113,88 @@ def test_lightspeed_multidevice_cuda_sync(monkeypatch):
         _cand,
         n_pairs=5,
         warmup=0,
+        device_index=2,
         sync_cuda=True,
         isolate_device_state=False,
         timer=lambda: clk["t"],
     )
-    assert set(synced_calls) == {0, 3}
+    assert set(synced_calls) == {0, 2, 3}
+
+
+def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypatch):
+    """Lazy CUDA init during a measured call (e.g. warmup=0) fails closed; warmup>=1 succeeds cleanly."""
+    cuda_init_state = {"initialized": False, "rng": torch.tensor([1, 2, 3], dtype=torch.uint8)}
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_init_state["initialized"])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_rng_state_all", lambda: [cuda_init_state["rng"].clone()])
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_rng_state_all",
+        lambda states: cuda_init_state.__setitem__("rng", states[0].clone()),
+    )
+
+    clk = {"t": 0.0, "i": 0}
+
+    def _lazy_cuda_ref():
+        clk["i"] += 1
+        clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
+        cuda_init_state["initialized"] = True
+        cuda_init_state["rng"] = cuda_init_state["rng"] + 1
+        return None
+
+    def _lazy_cuda_cand():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        cuda_init_state["initialized"] = True
+        cuda_init_state["rng"] = cuda_init_state["rng"] + 1
+        return None
+
+    # 1. warmup=0 with include_cuda_rng=None: pair 0 arm A lazily initializes CUDA -> fails closed!
+    cuda_init_state["initialized"] = False
+    bench_w0 = timing.interleaved_paired_benchmark(
+        _lazy_cuda_ref,
+        _lazy_cuda_cand,
+        n_pairs=5,
+        warmup=0,
+        sync_cuda=False,
+        isolate_device_state=True,
+        include_cuda_rng=None,
+        timer=lambda: clk["t"],
+    )
+    assert bench_w0["device_state"]["device_state_restored"] is False
+    assert "cuda_rng_state" in bench_w0["device_state"]["rng_mutated_fields"]
+    assert any("lazily initialized" in e for e in bench_w0["device_state"]["restore_errors"])
+
+    # 2. warmup=1 with include_cuda_rng=None: warmup initializes CUDA before pair 0, all measured pairs restore cleanly!
+    cuda_init_state["initialized"] = False
+    cuda_init_state["rng"] = torch.tensor([1, 2, 3], dtype=torch.uint8)
+    bench_w1 = timing.interleaved_paired_benchmark(
+        _lazy_cuda_ref,
+        _lazy_cuda_cand,
+        n_pairs=5,
+        warmup=1,
+        sync_cuda=False,
+        isolate_device_state=True,
+        include_cuda_rng=None,
+        timer=lambda: clk["t"],
+    )
+    assert bench_w1["device_state"]["device_state_restored"] is True
+    assert bench_w1["device_state"]["restore_errors"] == []
+
+    # 3. include_cuda_rng=True with warmup=0 captures upfront and restores cleanly!
+    cuda_init_state["initialized"] = False
+    cuda_init_state["rng"] = torch.tensor([7, 8, 9], dtype=torch.uint8)
+    bench_explicit = timing.interleaved_paired_benchmark(
+        _lazy_cuda_ref,
+        _lazy_cuda_cand,
+        n_pairs=5,
+        warmup=0,
+        sync_cuda=False,
+        isolate_device_state=True,
+        include_cuda_rng=True,
+        timer=lambda: clk["t"],
+    )
+    assert bench_explicit["device_state"]["device_state_restored"] is True
+    assert torch.equal(cuda_init_state["rng"], torch.tensor([7, 8, 9], dtype=torch.uint8))
