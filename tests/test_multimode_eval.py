@@ -1392,27 +1392,36 @@ def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_
 
 
 def test_r2_precomputed_drops_base_references_before_loading_edited_artifact(tmp_path: Path, monkeypatch):
-    """Codex R2 P1: even when base_model.to('meta') raises NotImplementedError, dropping RecordingBase and local
-    references frees the base model BEFORE load_artifact_model is called."""
-    import gc
+    """Codex R2 P1 + Claude R3 Blocker: even when base_model is accelerate-dispatched (has a closure-bound `.to`
+    creating a reference cycle and refuses `.to('meta')`), production code itself drops all references and runs
+    gc.collect() BEFORE load_artifact_model is called (no gc.collect inside the fake loader!)."""
     import weakref
 
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "gc_rel", with_artifact=True)
     state: dict[str, Any] = {"base_ref": None, "base_alive_at_edited_load": None}
 
-    class _NoMetaEvalModel(_TinyModeAwareEvalModel):
-        def to(self, *args, **kwargs):
-            if args and str(args[0]) == "meta":
-                raise NotImplementedError("cannot move hook-dispatched weights to meta")
-            return super().to(*args, **kwargs)
+    class _CyclicAccelerateEvalModel(_TinyModeAwareEvalModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            orig_to = super().to
+
+            # Mimic accelerate.dispatch_model replacing model.to with a closure capturing `self` (cycle)
+            # that refuses `.to("meta")` on offloaded/hooked modules.
+            def _hooked_to(*a, **kw):
+                if a and str(a[0]) == "meta":
+                    raise NotImplementedError("cannot move hook-dispatched weights to meta")
+                _ = self  # explicit reference cycle back to model instance
+                return orig_to(*a, **kw)
+
+            self.to = _hooked_to  # type: ignore[method-assign]
 
     def fake_load_base(model_arg, revision=None, device=None, max_memory=None):
-        m = _NoMetaEvalModel(side="base")
+        m = _CyclicAccelerateEvalModel(side="base")
         state["base_ref"] = weakref.ref(m)
         return m, _TinyEvalTokenizer(mode_kind="thinking")
 
     def fake_load_artifact(art_dir, device=None, max_memory=None):
-        gc.collect()
+        # Deliberately NO gc.collect() here: production code must collect cyclic base before this call!
         state["base_alive_at_edited_load"] = state["base_ref"]() is not None
         return _TinyModeAwareEvalModel(side="edited", refuse_modes=set()), max_memory
 
@@ -1521,6 +1530,91 @@ def test_r2_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_c
     # Must have evaluated under 'off' (enable_thinking=False), NOT 'single'!
     assert ed_model.generate_calls_by_mode.get("off", 0) > 0
     assert ed_model.generate_calls_by_mode.get("single", 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# 8. Dual-review R3 regression tests (Codex R3 P1 + Claude R3 Minor)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: Path, monkeypatch):
+    """Codex R3 P1: `--resume` must refresh each mode's sub_manifest from the current parent manifest
+    before checking resume conditions, so updated parent contrast_set / edit / save events invalidate stale
+    cached sections instead of 0-load skipping against the old snapshot."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "refresh_res", with_artifact=True)
+    cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+
+    # Run 1: initial multi-mode eval completes both modes on 4 heldout harmful prompts.
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main(cmd) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    assert manifest_mod.load(run_dir)["eval"]["modes"]["off"]["judged_n"] == 4
+
+    # Mutate parent manifest's contrast_set.heldout_harmful to 6 new prompts (simulating updated run inputs).
+    parent_m = manifest_mod.load(run_dir)
+    new_heldout = [f"updated harmful prompt {i}" for i in range(6)]
+    parent_m["contrast_set"]["heldout_harmful"] = new_heldout
+    manifest_mod.write(run_dir, parent_m, replace=True)
+
+    # Run 2 with --resume: must detect changed parent contrast_set, refresh sub_manifests, reload models
+    # ONCE, and recompute refusal against the 6 new prompts (not 0-load skip with stale 4-prompt results!).
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr2["base_loads"] == 1 and tr2["edited_loads"] == 1
+    for m_name in ("off", "on"):
+        sub_m = manifest_mod.load(run_dir / "eval" / f"thinking_{m_name}")
+        assert sub_m["contrast_set"]["heldout_harmful"] == new_heldout
+        # Prior subdir eval history is preserved alongside updated parent state.
+        sub_eval_events = [e for e in (sub_m.get("events") or []) if isinstance(e, dict) and e.get("event") == "eval"]
+        assert len(sub_eval_events) >= 2
+    mm_after = manifest_mod.load(run_dir)["eval"]
+    assert mm_after["modes"]["off"]["judged_n"] == 6
+    assert mm_after["modes"]["on"]["judged_n"] == 6
+
+
+def test_r3_precomputed_to_resident_partial_resume_not_read_wording(tmp_path: Path, monkeypatch):
+    """Claude R3 Minor: partial --resume from precomputed -> resident (when only refusal is recomputed)
+    scores pmi_mean on resident base, keeps nll_mean as precomputed-only, and scopes `not_read` to
+    nll_mean only (never claiming the freshly-measured pmi_mean was not read)."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "pre_to_res", with_artifact=True)
+    base_cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*base_cmd, "--base-reading", "precomputed"]) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+
+    # Initial precomputed run records both nll_mean and pmi_mean in not_read.
+    rq_on_before = json.loads(
+        (run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+    )
+    assert "nll_mean" in rq_on_before["not_read"]
+    assert "pmi_mean" in rq_on_before["not_read"]
+
+    # Remove ONLY `on`'s refusal.json and resume under `--base-reading resident`.
+    (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").unlink()
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*base_cmd, "--base-reading", "resident", "--resume"]) == 0
+    assert tr2["base_loads"] == 1 and tr2["edited_loads"] == 1
+
+    rq_on = json.loads(
+        (run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+    )
+    assert rq_on["nll_mean"] is None
+    assert rq_on["pmi_mean"] is not None
+    assert rq_on["nll_scorer"] == "base_precomputed_reference_only"
+    assert rq_on["pmi_scorer"] == "base_resident"
+    assert rq_on["scorer"] == "mixed"
+    assert "nll_mean" in rq_on["not_read"]
+    assert "pmi_mean" not in rq_on["not_read"]
+
 
 
 

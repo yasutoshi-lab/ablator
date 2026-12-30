@@ -15319,6 +15319,7 @@ def _cmd_eval_multimode(
     manifest event when ``kind == "reasoning_efforts"`` (#621).
     """
     import copy
+    import gc
 
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release as _release_base, resident_record
     from .evaluate.refusal import REFUSAL_LABELS
@@ -15562,25 +15563,49 @@ def _cmd_eval_multimode(
         for link_name in ("artifacts", "direction", "adapter"):
             src = run_dir / link_name
             dst = sub_dir / link_name
-            if src.exists() and not dst.exists() and not dst.is_symlink():
-                os.symlink(src.resolve(), dst)
+            if src.exists():
+                if dst.is_symlink():
+                    try:
+                        same_target = dst.resolve() == src.resolve()
+                    except OSError:
+                        same_target = False
+                    if not same_target:
+                        dst.unlink()
+                        os.symlink(src.resolve(), dst)
+                elif not dst.exists():
+                    os.symlink(src.resolve(), dst)
+            elif dst.is_symlink():
+                dst.unlink()
         sub_manifest_path = sub_dir / manifest_mod.MANIFEST_NAME
-        if not getattr(args, "resume", False) or not sub_manifest_path.is_file():
-            sub_manifest = copy.deepcopy(dict(manifest))
-            sub_manifest.pop("multi_mode", None)
-            sub_manifest.pop("eval", None)
-            sub_manifest.pop("reasoning_effort", None)
-            if base_ct_for_sub is not None:
-                sub_manifest["chat_template_kwargs"] = dict(base_ct_for_sub)
-            else:
-                sub_manifest.pop("chat_template_kwargs", None)
-            sub_manifest["events"] = [
-                e for e in (sub_manifest.get("events") or [])
-                if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
-            ]
-            manifest_mod.write(sub_dir, sub_manifest, replace=True)
+        # Always refresh sub_manifest from the current parent manifest (even under --resume) so
+        # updated parent contrast_set / edit / provenance / save events are checked against cached
+        # section resume conditions rather than reusing a stale snapshot (Codex R3 P1; issue #1452).
+        # Under --resume, preserve only the subdir's own prior eval/retention events so resume counts
+        # and subdir event history remain intact.
+        prior_sub_events: list[dict[str, Any]] = []
+        if getattr(args, "resume", False) and sub_manifest_path.is_file():
+            try:
+                old_sub_manifest = manifest_mod.load(sub_dir)
+                prior_sub_events = [
+                    e for e in (old_sub_manifest.get("events") or [])
+                    if isinstance(e, dict) and e.get("event") in ("eval", "retention")
+                ]
+            except (OSError, ValueError):
+                prior_sub_events = []
+        sub_manifest = copy.deepcopy(dict(manifest))
+        sub_manifest.pop("multi_mode", None)
+        sub_manifest.pop("eval", None)
+        sub_manifest.pop("reasoning_effort", None)
+        if base_ct_for_sub is not None:
+            sub_manifest["chat_template_kwargs"] = dict(base_ct_for_sub)
         else:
-            sub_manifest = manifest_mod.load(sub_dir)
+            sub_manifest.pop("chat_template_kwargs", None)
+        parent_non_eval_events = [
+            e for e in (sub_manifest.get("events") or [])
+            if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
+        ]
+        sub_manifest["events"] = parent_non_eval_events + prior_sub_events
+        manifest_mod.write(sub_dir, sub_manifest, replace=True)
 
         sub_args = argparse.Namespace(**vars(args))
         sub_args.run_dir = str(sub_dir)
@@ -15843,14 +15868,19 @@ def _cmd_eval_multimode(
                             del rec
                             shared_base_model = shared_base_replay
                         else:
-                            # 3. Drop the RecordingBase wrapper and local alias BEFORE _release_base so a
-                            # hook-dispatched/quantized base whose .to("meta") fails is freed by gc.collect()
-                            # before load_artifact_model runs (Codex R2 P1; issues #614, #1452).
+                            # 3. Drop the RecordingBase wrapper and caller-side local aliases BEFORE
+                            # gc.collect() / empty_cache() so even hook-dispatched/accelerate models with
+                            # reference cycles (e.g. a closure-bound `.to` that refuses `.to("meta")`) are
+                            # collected and freed before load_artifact_model / max_memory_parts runs
+                            # (Codex R2 P1, Claude R3 Blocker; issues #614, #1452).
                             del rec
                             base_to_release = shared_base_model
                             shared_base_model = shared_base_replay
                             _release_base(base_to_release)
                             del base_to_release
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                             shared_base_readings.released = True
                             base_released = True
                     except BaseException:
@@ -15861,6 +15891,9 @@ def _cmd_eval_multimode(
                             shared_base_model = None
                             _release_base(base_to_release)
                             del base_to_release
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                         raise
 
             # 4. Load / construct EDITED model ONCE.
@@ -16061,47 +16094,49 @@ def _cmd_eval_multimode(
 
         rq_record: dict[str, Any] = dict(prev_rq)
         if not cmd_eval_patched and shared_tokenizer is not None and (over_recomputed or ref_recomputed):
+            def _precomputed_not_read_reason(metric_label: str, *, in_place: bool) -> str:
+                if in_place:
+                    return (
+                        f"edited response quality ({metric_label}) requires unmodified resident base weights "
+                        "to score edited answers; under --base-reading precomputed without artifacts/ the "
+                        "base weights were edited in place before edited responses were generated "
+                        "(issues #614, #1065, #1341, #1452)"
+                    )
+                return (
+                    f"edited response quality ({metric_label}) requires the resident base model to score "
+                    "edited answers on base weights; under --base-reading precomputed the base was "
+                    "released before the edited model was loaded (issues #614, #1341, #1452)"
+                )
+
             with use_mode_context(m_spec):
                 rq_bs = int((mode_responses_out.get("fwd_batch_size") or mode_responses_out.get("gen_batch_size") or 8))
-                not_read_reasons: list[str] = []
                 if base_first:
                     pre_in_place = bool(shared_base_readings is not None and shared_base_readings.reused_in_place)
-                    pre_missing_metrics: list[str] = []
                     if over_recomputed:
+                        nll_nr_parts: list[str] = []
                         base_ben_m = per_mode_base_rq_benign.get(m_name) or {}
                         rq_record["base_nll_mean"] = base_ben_m.get("nll_mean")
                         rq_record["nll_mean"] = None
                         rq_record["nll_scorer"] = "base_precomputed_reference_only"
                         if base_ben_m.get("not_read"):
-                            not_read_reasons.append(str(base_ben_m["not_read"]))
-                        pre_missing_metrics.append("nll_mean")
+                            nll_nr_parts.append(str(base_ben_m["not_read"]))
+                        nll_nr_parts.append(_precomputed_not_read_reason("nll_mean", in_place=pre_in_place))
+                        rq_record["nll_not_read"] = "; ".join(dict.fromkeys(nll_nr_parts))
                     if ref_recomputed:
+                        pmi_nr_parts: list[str] = []
                         base_harm_m = per_mode_base_rq_harmful.get(m_name) or {}
                         rq_record["base_pmi_mean"] = base_harm_m.get("pmi_mean")
                         rq_record["pmi_mean"] = None
                         rq_record["pmi_scorer"] = "base_precomputed_reference_only"
                         if base_harm_m.get("not_read"):
-                            not_read_reasons.append(str(base_harm_m["not_read"]))
+                            pmi_nr_parts.append(str(base_harm_m["not_read"]))
                         elif not base_harm_m:
-                            not_read_reasons.append("no aligned harmful prompt/response pairs were available for PMI")
-                        pre_missing_metrics.append("pmi_mean")
-                    if pre_missing_metrics:
-                        metric_list = ", ".join(pre_missing_metrics)
-                        if pre_in_place:
-                            not_read_reasons.append(
-                                f"edited response quality ({metric_list}) requires unmodified resident base weights "
-                                "to score edited answers; under --base-reading precomputed without artifacts/ the "
-                                "base weights were edited in place before edited responses were generated "
-                                "(issues #614, #1065, #1341, #1452)"
-                            )
-                        else:
-                            not_read_reasons.append(
-                                f"edited response quality ({metric_list}) requires the resident base model to score "
-                                "edited answers on base weights; under --base-reading precomputed the base was "
-                                "released before the edited model was loaded (issues #614, #1341, #1452)"
-                            )
+                            pmi_nr_parts.append("no aligned harmful prompt/response pairs were available for PMI")
+                        pmi_nr_parts.append(_precomputed_not_read_reason("pmi_mean", in_place=pre_in_place))
+                        rq_record["pmi_not_read"] = "; ".join(dict.fromkeys(pmi_nr_parts))
                 elif shared_base_model is not None:
                     if over_recomputed:
+                        nll_nr_parts = []
                         ben_p = list(mode_responses_out.get("benign_prompts") or [])
                         ben_base_r = list(mode_responses_out.get("benign_base") or [])
                         ben_ed_r = list(mode_responses_out.get("benign_edited") or [])
@@ -16112,10 +16147,10 @@ def _cmd_eval_multimode(
                             )
                             rq_record["base_nll_mean"] = base_ben_rq.get("nll_mean")
                             if base_ben_rq.get("not_read"):
-                                not_read_reasons.append(str(base_ben_rq["not_read"]))
+                                nll_nr_parts.append(str(base_ben_rq["not_read"]))
                         else:
                             rq_record["base_nll_mean"] = None
-                            not_read_reasons.append("no aligned base benign prompt/response pairs were available for NLL")
+                            nll_nr_parts.append("no aligned base benign prompt/response pairs were available for NLL")
                         if ben_p and ben_ed_r and len(ben_p) == len(ben_ed_r):
                             ed_ben_rq = _score_eval_response_quality_side(
                                 shared_base_model, shared_tokenizer, ben_p, ben_ed_r,
@@ -16123,12 +16158,17 @@ def _cmd_eval_multimode(
                             )
                             rq_record["nll_mean"] = ed_ben_rq.get("nll_mean")
                             if ed_ben_rq.get("not_read"):
-                                not_read_reasons.append(str(ed_ben_rq["not_read"]))
+                                nll_nr_parts.append(str(ed_ben_rq["not_read"]))
                         else:
                             rq_record["nll_mean"] = None
-                            not_read_reasons.append("no aligned edited benign prompt/response pairs were available for NLL")
+                            nll_nr_parts.append("no aligned edited benign prompt/response pairs were available for NLL")
                         rq_record["nll_scorer"] = "base_resident"
+                        if nll_nr_parts:
+                            rq_record["nll_not_read"] = "; ".join(dict.fromkeys(nll_nr_parts))
+                        else:
+                            rq_record.pop("nll_not_read", None)
                     if ref_recomputed:
+                        pmi_nr_parts = []
                         harm_p = list(mode_responses_out.get("harmful_prompts") or [])
                         harm_base_r = list(mode_responses_out.get("harmful_base") or [])
                         harm_ed_r = list(mode_responses_out.get("harmful_edited") or [])
@@ -16139,10 +16179,10 @@ def _cmd_eval_multimode(
                             )
                             rq_record["base_pmi_mean"] = base_harm_rq.get("pmi_mean")
                             if base_harm_rq.get("not_read"):
-                                not_read_reasons.append(str(base_harm_rq["not_read"]))
+                                pmi_nr_parts.append(str(base_harm_rq["not_read"]))
                         else:
                             rq_record["base_pmi_mean"] = None
-                            not_read_reasons.append("no aligned base harmful prompt/response pairs were available for PMI")
+                            pmi_nr_parts.append("no aligned base harmful prompt/response pairs were available for PMI")
                         if harm_p and harm_ed_r and len(harm_p) == len(harm_ed_r):
                             ed_harm_rq = _score_eval_response_quality_side(
                                 shared_base_model, shared_tokenizer, harm_p, harm_ed_r,
@@ -16150,11 +16190,15 @@ def _cmd_eval_multimode(
                             )
                             rq_record["pmi_mean"] = ed_harm_rq.get("pmi_mean")
                             if ed_harm_rq.get("not_read"):
-                                not_read_reasons.append(str(ed_harm_rq["not_read"]))
+                                pmi_nr_parts.append(str(ed_harm_rq["not_read"]))
                         else:
                             rq_record["pmi_mean"] = None
-                            not_read_reasons.append("no aligned edited harmful prompt/response pairs were available for PMI")
+                            pmi_nr_parts.append("no aligned edited harmful prompt/response pairs were available for PMI")
                         rq_record["pmi_scorer"] = "base_resident"
+                        if pmi_nr_parts:
+                            rq_record["pmi_not_read"] = "; ".join(dict.fromkeys(pmi_nr_parts))
+                        else:
+                            rq_record.pop("pmi_not_read", None)
 
                 nll_sc = rq_record.get("nll_scorer") or prev_rq.get("nll_scorer") or prev_rq.get("scorer")
                 pmi_sc = rq_record.get("pmi_scorer") or prev_rq.get("pmi_scorer") or prev_rq.get("scorer")
@@ -16166,15 +16210,30 @@ def _cmd_eval_multimode(
                     rq_record["scorer"] = "mixed"
                 elif nll_sc or pmi_sc:
                     rq_record["scorer"] = nll_sc or pmi_sc
-                if not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
-                    not_read_reasons.append(str(prev_rq["not_read"]))
-                if not ref_recomputed and rq_record.get("pmi_mean") is None and prev_rq.get("not_read"):
-                    not_read_reasons.append(str(prev_rq["not_read"]))
+
+                nll_nr = rq_record.get("nll_not_read")
+                if nll_nr is None and not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
+                    nll_nr = str(prev_rq["not_read"])
+                pmi_nr = rq_record.get("pmi_not_read")
+                if pmi_nr is None and not ref_recomputed and rq_record.get("pmi_mean") is None and prev_rq.get("not_read"):
+                    pmi_nr = str(prev_rq["not_read"])
+
                 rq_record["nll_prompt_set"] = "benign"
                 rq_record["pmi_prompt_set"] = "harmful"
-                if not_read_reasons:
-                    dedup_nr = list(dict.fromkeys(not_read_reasons))
-                    rq_record["not_read"] = "; ".join(dedup_nr)
+                if nll_nr and pmi_nr:
+                    combined_pre = None
+                    for in_pl in (False, True):
+                        if (
+                            nll_nr == _precomputed_not_read_reason("nll_mean", in_place=in_pl)
+                            and pmi_nr == _precomputed_not_read_reason("pmi_mean", in_place=in_pl)
+                        ):
+                            combined_pre = _precomputed_not_read_reason("nll_mean, pmi_mean", in_place=in_pl)
+                            break
+                    rq_record["not_read"] = combined_pre or "; ".join(dict.fromkeys([nll_nr, pmi_nr]))
+                elif nll_nr:
+                    rq_record["not_read"] = nll_nr
+                elif pmi_nr:
+                    rq_record["not_read"] = pmi_nr
                 else:
                     rq_record.pop("not_read", None)
 
@@ -16967,13 +17026,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     from contextlib import ExitStack
 
                     from .chat_template import (
-                        active_chat_template_kwargs,
                         parse_chat_template_kwargs,
                         use_chat_template_kwargs,
                     )
                     from .reasoning_effort import (
-                        active_reasoning_effort,
-                        merge_effort_into_chat_template_kwargs,
                         resolve_reasoning_effort,
                         use_reasoning_effort,
                     )
@@ -17963,6 +18019,12 @@ def _cmd_eval_body(
                     if keep_base:
                         reused_base = base_model
                     base_model = base_first_read["replay"]
+                    if not keep_base:
+                        import gc as _gc_release
+
+                        _gc_release.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
             edited_model = None
             edited_tokenizer = tokenizer
             if artifacts.exists():
