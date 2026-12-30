@@ -16738,10 +16738,18 @@ def _cmd_eval_body(
                         for _tid in _eos_ids
                     }
                     _ed_rec = _eos_edit_record(manifest, args.arm, artifacts.exists())
-                    _a_attn = float(_ed_rec.get("alpha_attn") or 0.0) if isinstance(_ed_rec, dict) else 0.0
-                    _a_mlp = float(_ed_rec.get("alpha_mlp") or 0.0) if isinstance(_ed_rec, dict) else 0.0
+                    _ed_cfg = dict(_ed_rec) if isinstance(_ed_rec, dict) else {}
+                    # Supplement projection_mode / effective_direction_file / taxonomy_stages from manifest["edit"]
+                    # when --arm matches (edit_record() returns the arm event details which omit these fields; #1414).
+                    _m_edit = manifest.get("edit")
+                    if isinstance(_m_edit, dict) and (args.arm is None or _m_edit.get("arm") in (None, args.arm)):
+                        for _ek in ("projection_mode", "effective_direction_file", "taxonomy_stages"):
+                            if _ed_cfg.get(_ek) is None and _m_edit.get(_ek) is not None:
+                                _ed_cfg[_ek] = _m_edit[_ek]
+                    _a_attn = float(_ed_cfg.get("alpha_attn") or 0.0)
+                    _a_mlp = float(_ed_cfg.get("alpha_mlp") or 0.0)
                     _eos_alpha = max(_a_attn, _a_mlp) if max(_a_attn, _a_mlp) > 0.0 else 1.0
-                    _eos_dir = _resolve_eos_effective_direction(run_dir, _ed_rec if isinstance(_ed_rec, dict) else None)
+                    _eos_dir = _resolve_eos_effective_direction(run_dir, _ed_cfg)
                     eval_eos_unembedding_diag = {
                         **_diag_eos_wu(
                             _eos_dir,

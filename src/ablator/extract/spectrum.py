@@ -1368,6 +1368,7 @@ def detect_ddo_swiglu_weight_outliers(
                 g_norms_chunks.append(g_c.norm(dim=-1).cpu())
                 u_norms_chunks.append(u_c.norm(dim=-1).cpu())
                 dots_chunks.append((g_c * u_c).sum(dim=-1).cpu())
+                del g_c, u_c
             # Release materialized offloaded tensors before advancing generator to the next layer.
             del wg_raw, wu_raw
             if non_finite_found:
