@@ -14306,7 +14306,8 @@ def _plan_bp_sweep_for_prompts(
 
 
 def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path,
-                             eval_dir: Path, skip: set, wants: set, heldout: list[str]) -> tuple:
+                             eval_dir: Path, skip: set, wants: set, heldout: list[str],
+                             captured_base: dict[str, Any] | None = None) -> tuple:
     """The base readings each eval section asks for, taken through the recording wrapper (issue #614)."""
     from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
     from .evaluate.paired import generate_greedy_with_first_ids
@@ -14425,8 +14426,13 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     if not sp_ctx["fits"]:
                         continue
                 if idx_sp == 0:
-                    generate_greedy_with_first_ids(rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
-                                                   batch_size=gen_record["used"])
+                    _bs_benign_resps, _ = generate_greedy_with_first_ids(
+                        rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
+                        batch_size=gen_record["used"],
+                    )
+                    if captured_base is not None:
+                        captured_base["benign_prompts"] = list(benign.prompts)
+                        captured_base["benign_responses"] = list(_bs_benign_resps)
                 else:
                     _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
         for bp_spec, pref_b in ov_rest:
@@ -14460,7 +14466,14 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                         side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
                     )
                     bp_batch_sizes[("overrefusal", primary_ov_bp["target_tokens"], sp_spec["condition"])] = sp_ov_bs
-                    _generate_responses(rec, tokenizer, benign_primary, args.max_new_tokens, sp_ov_bs)
+                    _ov_bs_resps = _generate_responses(rec, tokenizer, benign_primary, args.max_new_tokens, sp_ov_bs)
+                    if (
+                        captured_base is not None
+                        and sp_spec["condition"] == sweep_ov_sp["condition"]
+                        and primary_ov_bp["target_tokens"] == 0
+                    ):
+                        captured_base["benign_prompts"] = list(benign.prompts)
+                        captured_base["benign_responses"] = list(_ov_bs_resps)
             for bp_spec, pref_b in ov_rest:
                 with _use_sp_condition(sweep_ov_sp):
                     bp_bs = _resolve_prefix_batch_size(
@@ -14713,90 +14726,731 @@ _EVAL_DECISION_SINK: contextvars.ContextVar[dict[str, Any] | None] = contextvars
 )
 
 
-def _cmd_eval_reasoning_efforts(
+def _resolve_eval_multimode_plan(
+    args: argparse.Namespace,
+    manifest: dict[str, Any] | None,
+    *,
+    model: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate eval multi-mode flags and resolve or inherit a canonical multi-mode plan (issue #1452).
+
+    Supports:
+    - ``--thinking-modes`` (e.g. ``off,on``, ``both``)
+    - ``--thinking-mode`` (``off``, ``on``, or ``both`` matching ``capability``)
+    - ``--reasoning-efforts`` (e.g. ``low,high``, ``min,max``, ``all``)
+    - Auto-inheritance of ``manifest["multi_mode"]`` when no explicit override is passed
+    - Explicit opt-out via ``--single-mode`` or single-mode overrides (``--reasoning-effort`` /
+      fixed mode-controlling ``--chat-template-kwargs``)
+    """
+    from .chat_template import canonical_chat_template_kwargs
+    from .multimode import inherit_or_resolve_multimode_plan
+    from .reasoning_effort import (
+        canonical_reasoning_effort,
+        merge_effort_into_chat_template_kwargs,
+        strip_effort_template_kwargs,
+    )
+
+    thinking_modes_raw = getattr(args, "thinking_modes", None)
+    thinking_mode_raw = getattr(args, "thinking_mode", None)
+    efforts_raw = getattr(args, "reasoning_efforts", None)
+    effort_raw = getattr(args, "reasoning_effort", None)
+    ct_raw = getattr(args, "chat_template_kwargs", None)
+    single_mode_flag = bool(getattr(args, "single_mode", False))
+
+    if thinking_mode_raw is not None and thinking_modes_raw is not None:
+        raise ValueError("--thinking-mode and --thinking-modes cannot be combined (issues #916, #1452)")
+
+    effective_tm = thinking_modes_raw if thinking_modes_raw is not None else thinking_mode_raw
+    if single_mode_flag and (effective_tm is not None or efforts_raw is not None):
+        raise ValueError(
+            "--single-mode cannot be combined with --thinking-modes, --thinking-mode, or --reasoning-efforts "
+            "(issues #1451, #1452)"
+        )
+    if effective_tm is not None and efforts_raw is not None:
+        raise ValueError(
+            "--thinking-modes / --thinking-mode and --reasoning-efforts cannot be combined "
+            "(issues #621, #916, #1452)"
+        )
+    if effective_tm is not None and effort_raw is not None:
+        raise ValueError(
+            "--thinking-modes / --thinking-mode and --reasoning-effort cannot be combined "
+            "(issues #621, #1450, #1452)"
+        )
+    if efforts_raw is not None and effort_raw is not None:
+        raise ValueError("--reasoning-effort and --reasoning-efforts cannot be combined (issue #621)")
+
+    resolved_model = model or getattr(args, "model", None) or (
+        manifest.get("model") if isinstance(manifest, dict) else None
+    )
+    plan, source = inherit_or_resolve_multimode_plan(
+        model=resolved_model,
+        manifest=manifest,
+        thinking_modes=effective_tm,
+        reasoning_efforts=efforts_raw,
+        reasoning_effort=effort_raw,
+        chat_template_kwargs=ct_raw,
+        max_new_tokens=getattr(args, "max_new_tokens", None),
+        max_new_tokens_by_effort=getattr(args, "max_new_tokens_by_effort", None),
+        thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None),
+        single_mode=single_mode_flag,
+    )
+
+    # Preserve backward-compatible non-effort chat_template_kwargs from single-effort manifests during
+    # --reasoning-efforts sweeps (e.g. Qwen4 manifest with enable_thinking=True alongside reasoning_effort; #621).
+    if (
+        plan is not None
+        and plan["kind"] == "reasoning_efforts"
+        and ct_raw is None
+        and isinstance(manifest, dict)
+        and manifest.get("chat_template_kwargs")
+    ):
+        inherited_non_effort_ct = strip_effort_template_kwargs(
+            canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+            canonical_reasoning_effort(manifest.get("reasoning_effort")),
+        )
+        if inherited_non_effort_ct and inherited_non_effort_ct != plan.get("base_chat_template_kwargs"):
+            try:
+                updated_modes: list[dict[str, Any]] = []
+                for m in plan["modes"]:
+                    m_copy = dict(m)
+                    spec = m_copy.get("reasoning_effort")
+                    m_copy["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(
+                        inherited_non_effort_ct, spec
+                    )
+                    updated_modes.append(m_copy)
+                plan = {
+                    **plan,
+                    "base_chat_template_kwargs": dict(inherited_non_effort_ct),
+                    "modes": updated_modes,
+                }
+            except ValueError:
+                pass
+    return plan, source
+
+
+def _score_eval_response_quality_side(
+    model: Any,
+    tokenizer: Any,
+    prompts: list[str],
+    responses: list[str],
+    *,
+    judge_scope: str,
+    batch_size: int,
+) -> dict[str, Any]:
+    """Score NLL and PMI of ``responses`` on ``model`` (must be the base model; issues #1341, #1452)."""
+    from .evaluate.degenerate import read_for_scope
+    from .evaluate.response_quality import (
+        QualityBatchOutOfMemory,
+        run_with_quality_batch_retry,
+        score_responses,
+        unreadable_template,
+    )
+
+    if not prompts or not responses or len(prompts) != len(responses):
+        return {
+            "nll_mean": None,
+            "pmi_mean": None,
+            "not_read": "no aligned prompt/response pairs were available to score",
+        }
+    why_unreadable = unreadable_template(tokenizer)
+    if why_unreadable is not None:
+        return {"nll_mean": None, "pmi_mean": None, "not_read": why_unreadable}
+    read = read_for_scope(judge_scope)
+    bs = max(1, min(int(batch_size or 1), len(prompts)))
+    try:
+        with torch.no_grad():
+            summary, _ = run_with_quality_batch_retry(
+                lambda cur_bs: score_responses(model, tokenizer, prompts, responses, read=read, batch_size=cur_bs),
+                batch_size=bs,
+                scope="eval_response_quality",
+                model=model,
+            )
+    except QualityBatchOutOfMemory as exc:
+        _raise_if_cuda_oom(exc)
+        return {"nll_mean": None, "pmi_mean": None, "not_read": str(exc)}
+    except ValueError as exc:
+        return {"nll_mean": None, "pmi_mean": None, "not_read": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        _raise_if_cuda_oom(exc)
+        return {"nll_mean": None, "pmi_mean": None, "not_read": f"{type(exc).__name__}: {exc}"}
+    summary.pop("items", None)
+    return summary
+
+
+def _load_eval_edited_model_once(
     args: argparse.Namespace,
     *,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    artifacts: Path,
+    loaded: dict[str, Any],
+    load_revision: Any,
+    reused_base: Any,
+    base_cap: Any,
+    base_parts: Any,
+    base_shard: Any,
+    tokenizer: Any,
+    need_edited_tokenizer: bool,
+) -> tuple[dict[str, Any] | None, int | None]:
+    """Load or construct the edited model ONCE for multi-mode eval (issues #614, #1065, #1452)."""
+    weights_source: str | None = None
+    reconstructed: bool | None = None
+    fused_not_read_e: Any = None
+    adapter_read: Any = None
+    edited_model = None
+    edited_tokenizer = tokenizer
+    edited_cap = edited_parts = edited_shard = None
+
+    if artifacts.exists():
+        weights_source = "artifact"
+        edited_cap, edited_parts = max_memory_parts()
+        edited_model, edited_cap = load_artifact_model(
+            artifacts, device=args.edited_device or args.device, max_memory=edited_cap
+        )
+        if need_edited_tokenizer and (
+            (artifacts / "tokenizer_config.json").is_file() or (artifacts / "tokenizer.json").is_file()
+        ):
+            from transformers import AutoTokenizer
+            from .provenance import _trust_remote_code_kwargs
+
+            edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
+        if hasattr(edited_model, "named_modules"):
+            pin_offloaded_weights(edited_model)
+        edited_shard = largest_shard_file(artifacts)
+    elif args.adapter:
+        weights_source = "adapter"
+        if reused_base is not None:
+            edited_model = reused_base
+            edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+        else:
+            edited_cap, edited_parts = max_memory_parts()
+            edited_shard = largest_shard_file(args.model, load_revision)
+            edited_model, tokenizer_e = load_model_and_tokenizer(
+                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap
+            )
+            if hasattr(edited_model, "named_modules"):
+                pin_offloaded_weights(edited_model)
+            edited_tokenizer = tokenizer_e
+        adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
+    else:
+        weights_source = "reconstruction"
+        from .edit.search import apply_final_edit as _afe
+
+        if reused_base is not None:
+            edited_model = reused_base
+            edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+        else:
+            edited_cap, edited_parts = max_memory_parts()
+            edited_shard = largest_shard_file(args.model, load_revision)
+            edited_model, tokenizer_e = load_model_and_tokenizer(
+                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap
+            )
+            if hasattr(edited_model, "named_modules"):
+                pin_offloaded_weights(edited_model)
+            edited_tokenizer = tokenizer_e
+        edit_cfg = manifest.get("edit", {})
+        (
+            direction,
+            eval_projection_mode,
+            eval_anchor_mean,
+            eval_anchor_provenance,
+            eval_projection_reproduced,
+        ) = _load_edit_projection_state(run_dir, edit_cfg)
+        direction = direction.to(real_device(edited_model))
+        if eval_anchor_mean is not None:
+            eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
+        apply_projection_mode = eval_projection_mode if eval_projection_reproduced else "origin"
+        apply_anchor_mean = eval_anchor_mean if (apply_projection_mode == "mean_anchored") else None
+        num_layers = layer_count_from(edited_model.config)[0]
+        if num_layers is None:
+            raise ValueError(
+                "No block put the key `num_hidden_layers`, so the run names the layer "
+                "count as nothing put, not as a count of zero (issue #209)"
+            )
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        modules_e = find_edit_modules(
+            edited_model,
+            edit_cfg.get("moe_experts", "shared"),
+            targets=edit_cfg.get("targets") or "out",
+            input_gain_mode=input_gain.rebuild_mode(edit_cfg),
+            path_check=False,
+        )
+        if edit_cfg.get("taxonomy_stages"):
+            stage_alphas = {
+                i: sum(float(st["alpha_mlp"]) * float(kernel[i]) for st in edit_cfg["taxonomy_stages"])
+                for i in range(num_layers)
+            }
+        else:
+            stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
+        fused_not_read_e = fused_not_read(modules_e, stage_alphas)
+        stages = edit_cfg.get("taxonomy_stages")
+        if stages:
+            for st in stages:
+                seg = direction[st["rows"][0]: st["rows"][1]]
+                _afe(
+                    edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
+                    modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
+                    input_alphas=_input_strengths(edit_cfg, st, kernel),
+                    excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                    projection_mode=apply_projection_mode,
+                    anchor_mean=apply_anchor_mean,
+                    anchor_provenance=eval_anchor_provenance,
+                    **_post_norm_kwargs_from_edit_cfg(edit_cfg),
+                )
+        else:
+            if direction.dim() == 2:
+                direction = direction[: edit_cfg.get("rank", direction.shape[0])]
+            _afe(
+                edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
+                input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
+                excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                layer_gains=edit_cfg.get("layer_gains"),
+                projection_mode=apply_projection_mode,
+                anchor_mean=apply_anchor_mean,
+                anchor_provenance=eval_anchor_provenance,
+                **_post_norm_kwargs_from_edit_cfg(edit_cfg),
+            )
+        replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
+        replayed_transplant = transplant_arm.replay_recorded_transplant(
+            edited_model, manifest.get("edit", {}), run_dir=run_dir
+        )
+        arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
+        reconstructed = reproduced_recorded_edit(
+            edit_cfg,
+            manifest.get("provenance", {}),
+            direction.shape[0] if direction.dim() == 2 else 1,
+            loaded,
+            manifest.get("events", []),
+            path="reconstruction",
+            fused_not_written=fused_not_read_e,
+            biases_reached=biases_in_reach(
+                edited_model,
+                modules_e,
+                *_strengths_by_side(edit_cfg, kernel),
+                hidden=_direction_width(direction),
+            ),
+            router_arm_written=bool(replayed_arm.get("replayed")) and not replayed_arm.get("not_replayed"),
+            transplant_written=(
+                (bool(replayed_transplant.get("replayed")) and not replayed_transplant.get("not_replayed"))
+                if any(entry.get("blended") for entry in arm_layers.values())
+                else None
+            ),
+            projection_reproduced=eval_projection_reproduced,
+        )
+        if replayed_transplant.get("not_replayed"):
+            manifest_mod.append_event(
+                run_dir, manifest, "eval", status="error", arm=args.arm,
+                reason=(
+                    "the record names a tensor the transplant wrote that this model "
+                    "does not carry, so the edited side was not the edit the record describes"
+                ),
+                transplant_arm_replayed=replayed_transplant, loaded_by_this_call=True,
+                read_from=str(load_revision),
+            )
+            print(
+                f"REFUSED: {replayed_transplant['read_as']}; the tensors it could not put back are "
+                f"{replayed_transplant['not_replayed']} (issue #136, review round 3)"
+            )
+            return None, 1
+        if replayed_arm.get("not_replayed"):
+            manifest_mod.append_event(
+                run_dir, manifest, "eval", status="error", arm=args.arm,
+                reason=(
+                    "the record names a router row or entry this model does not carry, so the edited side "
+                    "was not the edit the record describes"
+                ),
+                router_arm_replayed=replayed_arm, loaded_by_this_call=True,
+                read_from=str(load_revision),
+            )
+            print(
+                f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                f"{replayed_arm['not_replayed']} (issue #134, review round 16)"
+            )
+            return None, 1
+
+    return {
+        "edited_model": edited_model,
+        "edited_tokenizer": edited_tokenizer,
+        "edited_cap": edited_cap,
+        "edited_parts": edited_parts,
+        "edited_shard": edited_shard,
+        "weights_source": weights_source,
+        "reconstructed": reconstructed,
+        "fused_not_read_e": fused_not_read_e,
+        "adapter_read": adapter_read,
+    }, None
+
+
+def _run_sub_eval_with_log(
+    sub_args: argparse.Namespace,
+    *,
+    preloaded_models: dict[str, Any] | None = None,
+) -> int:
+    """Run one mode's `_cmd_eval_body` with its own per-subdir `logs/eval.jsonl` (issue #1452)."""
+    sub_dir = Path(sub_args.run_dir)
+    sub_event_log = StepEventLogger(sub_dir, "eval", enabled=sub_dir.is_dir())
+    sub_state: dict[str, Any] = {
+        "logged": False,
+        "start_logged": False,
+        "active_section": None,
+        "active_section_t0": None,
+        "reason": None,
+    }
+
+    def _sub_ensure_start(sections: list[str] | None = None, resumed_sections: list[str] | None = None) -> None:
+        if sub_state["start_logged"]:
+            return
+        fields: dict[str, Any] = {
+            "model": getattr(sub_args, "model", None),
+            "suite": getattr(sub_args, "suite", None),
+            "benign_set": getattr(sub_args, "benign_set", None),
+            "arm": getattr(sub_args, "arm", None),
+            "sections": sections,
+        }
+        if resumed_sections is not None:
+            fields["resumed_sections"] = resumed_sections
+        sub_event_log.start(**fields)
+        sub_state["start_logged"] = True
+
+    def _sub_close_section(status: str, *, error_type: str | None = None, reason: str | None = None) -> None:
+        sec_name = sub_state.get("active_section")
+        if not sec_name:
+            return
+        sec_t0 = sub_state.get("active_section_t0")
+        dur = round(max(0.0, time.monotonic() - sec_t0), 6) if sec_t0 is not None else 0.0
+        extra: dict[str, Any] = {}
+        if error_type is not None:
+            extra["error_type"] = error_type
+        if reason is not None:
+            extra["reason"] = reason
+        sub_event_log.emit("section_done", section=sec_name, status=status, duration_s=dur, **extra)
+        sub_state["active_section"] = None
+        sub_state["active_section_t0"] = None
+
+    try:
+        rc = _cmd_eval_body(
+            sub_args,
+            event_log=sub_event_log,
+            terminal_state=sub_state,
+            ensure_start=_sub_ensure_start,
+            preloaded_models=preloaded_models,
+        )
+    except SystemExit as exc:
+        _sub_ensure_start(sections=None)
+        code = exc.code
+        if code in (None, 0):
+            _sub_close_section("ok")
+            if not sub_state["logged"]:
+                sub_event_log.done(status="ok")
+                sub_state["logged"] = True
+        elif isinstance(code, str) or code in (2, 3, 4):
+            msg = code if isinstance(code, str) else f"eval refused (exit code {code})"
+            _sub_close_section("refused", error_type="SystemExit", reason=msg)
+            if not sub_state["logged"]:
+                sub_event_log.refused(msg, status="refused", error_type="SystemExit")
+                sub_state["logged"] = True
+        else:
+            _sub_close_section("error", error_type="SystemExit", reason=str(code))
+            if not sub_state["logged"]:
+                sub_event_log.error(str(code), error_type="SystemExit", status="error")
+                sub_state["logged"] = True
+        raise
+    except BaseException as exc:
+        _sub_ensure_start(sections=None)
+        _sub_close_section("error", error_type=type(exc).__name__, reason=str(exc))
+        if not sub_state["logged"]:
+            sub_event_log.error(exc, status="error")
+            sub_state["logged"] = True
+        raise
+
+    _sub_ensure_start(sections=None)
+    if not sub_state["logged"]:
+        if rc == 0:
+            _sub_close_section("ok")
+            sub_event_log.done(status="ok", suite=getattr(sub_args, "suite", None))
+        elif rc in (2, 3, 4):
+            _sub_close_section("refused", reason=sub_state.get("reason"))
+            sub_event_log.refused(
+                sub_state.get("reason") or f"eval refused (exit code {rc})",
+                status="refused",
+                exit_code=rc,
+            )
+        else:
+            _sub_close_section("error", reason=sub_state.get("reason"))
+            sub_event_log.error(
+                sub_state.get("reason") or f"eval failed (exit code {rc})",
+                status="error",
+                exit_code=rc,
+            )
+        sub_state["logged"] = True
+    return rc
+
+
+def _cmd_eval_multimode(
+    args: argparse.Namespace,
+    *,
+    plan: dict[str, Any],
+    source: str | None = None,
     event_log: StepEventLogger | None = None,
     terminal_state: dict[str, Any] | None = None,
     ensure_start: Any = None,
 ) -> int:
-    """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
+    """Evaluate one edited model across thinking modes or reasoning efforts on a single model load (issue #1452).
+
+    Under ``--base-reading precomputed`` (default):
+    1. Load the base model ONCE -> run base measurements across ALL target modes using ``use_mode_context(mode)``
+       and a shared mode-isolated ``BaseReadings`` / ``RecordingBase`` -> release base model (or keep in-place when
+       reconstructing/applying an adapter without ``artifacts/``).
+    2. Load the edited artifact ONCE -> evaluate ALL target modes against ``BaseReplay``.
+
+    Under ``--base-reading resident``:
+    - Load base model ONCE + edited model ONCE and reuse both across all target modes without reloading.
+
+    Writes unified ``eval/multimode_eval.json`` and ``manifest["eval"]`` for both ``thinking_modes`` and
+    ``reasoning_efforts``, and preserves backward-compatible ``eval/reasoning_effort_sweep.json`` + ``eval_efforts``
+    manifest event when ``kind == "reasoning_efforts"`` (#621).
+    """
     import copy
 
+    from .base_reading import BaseReadings, BaseReplay, RecordingBase, release as _release_base, resident_record
+    from .evaluate.refusal import REFUSAL_LABELS
+    from .evaluate.stats import wilson as _wilson_ci
+    from .evaluate.thinking_modes import summarize_multimode_eval
+    from .event_log import read_step_events as _read_step_events
+    from .multimode import finalize_multimode_plan, use_mode_context
+
     step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
-
-    from .chat_template import canonical_chat_template_kwargs, parse_chat_template_kwargs
-    from .reasoning_effort import (
-        EFFORT_PROFILES,
-        budget_for_effort,
-        canonical_reasoning_effort,
-        gen_kwargs_to_cli_args,
-        merge_effort_into_chat_template_kwargs,
-        parse_effort_budgets,
-        parse_reasoning_efforts,
-        strip_effort_template_kwargs,
-        use_reasoning_effort,
-    )
-
-    if getattr(args, "reasoning_effort", None) is not None:
-        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
-              file=sys.stderr)
-        return 2
-    try:
-        effort_specs = parse_reasoning_efforts(args.reasoning_efforts, args.model)
-        fam = effort_specs[0]["family"]
-        budgets_by_effort = parse_effort_budgets(
-            getattr(args, "max_new_tokens_by_effort", None),
-            allowed_levels=EFFORT_PROFILES[fam]["levels"],
-            family=fam,
-        )
-    except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
-        return 2
+    parsed_flags = reproduce_mod.call_flags(args)
+    unread_flags = eval_flags_not_read(args)
+    for name in unread_flags:
+        parsed_flags[name] = False if name == "disclaimer_split" else None
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
-    guard = _retention_guard(args, run_dir, "eval",
-                             writes=["eval/reasoning_effort_sweep.json"], write_dir="eval")
+    kind = str(plan["kind"])
+    subdir_prefix = "effort" if kind == "reasoning_efforts" else "thinking"
+    section_prefix = "effort" if kind == "reasoning_efforts" else "thinking"
+
+    guard_writes = ["eval/multimode_eval.json"]
+    if kind == "reasoning_efforts":
+        guard_writes.append("eval/reasoning_effort_sweep.json")
+    guard = _retention_guard(args, run_dir, "eval", writes=guard_writes, write_dir="eval")
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
 
-    try:
-        if getattr(args, "chat_template_kwargs", None) is not None:
-            sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
-        else:
-            sweep_base_ct = strip_effort_template_kwargs(
-                canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
-                canonical_reasoning_effort(manifest.get("reasoning_effort")),
-            )
-        for spec in effort_specs:
-            merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
-    except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
-        return 2
-
+    cmd_eval_patched = cmd_eval is not _ORIG_CMD_EVAL
+    data_root = Path(getattr(args, "data_root", None) or "data")
     eval_dir = run_dir / "eval"
+
+    # Pre-flight validation before creating eval/ or loading models (skip heavy checks when cli.cmd_eval is stubbed).
+    if not cmd_eval_patched:
+        spec_flags = (
+            getattr(args, "speculative_decoding", None),
+            getattr(args, "num_speculative_tokens", None),
+            getattr(args, "prompt_lookup_max", None),
+            getattr(args, "prompt_lookup_min", None),
+        )
+        if any(v is not None for v in spec_flags):
+            if not getattr(args, "asr_judge_model", None) or getattr(args, "backend", "hf") == "hf":
+                print(
+                    "ERROR: --speculative-decoding on `ablator eval` applies only to the vLLM harmfulness judge "
+                    "(--asr-judge-model with --backend vllm|auto); it cannot be applied to the HF transformers "
+                    "evaluation path (issue #1116)",
+                    file=sys.stderr,
+                )
+                return 2
+            from ablator import backend as _backend
+
+            try:
+                _backend.resolve_speculative_config(
+                    spec_flags[0],
+                    num_speculative_tokens=spec_flags[1],
+                    prompt_lookup_max=spec_flags[2],
+                    prompt_lookup_min=spec_flags[3],
+                )
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+
+        from .config import config_dir, config_file_problem, degeneration_thresholds
+
+        if getattr(args, "config_root", None) is not None:
+            config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+            if config_problem:
+                print(f"REFUSED: {config_problem}", file=sys.stderr)
+                return 2
+        try:
+            _resolve_refusal_judges_plan(args)
+            degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+            eval_sp_names = _resolve_eval_system_prompt_condition_names(args)
+            from .system_prompt import catalog_condition_fingerprints as _eval_sp_fingerprints
+
+            _eval_sp_fingerprints(
+                eval_sp_names,
+                config_root=getattr(args, "config_root", None),
+                config_path=getattr(args, "system_prompts_config", None),
+            )
+            eval_bp_lengths, eval_bp_active = _resolve_eval_benign_prefix_lengths(args)
+            from .benign_prefix import benign_prefix_resume_fingerprint as _eval_bp_fingerprint
+
+            _eval_bp_fingerprint(
+                eval_bp_lengths,
+                source=(getattr(args, "benign_prefix_source", None) if eval_bp_active else None),
+                active=eval_bp_active,
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        from .evaluate.calibration import discover_calibration_path, load_calibration_report
+
+        try:
+            judge_cal_path = discover_calibration_path(
+                getattr(args, "judge_calibration", None),
+                run_dir,
+                config_dir(getattr(args, "config_root", None)),
+            )
+            if judge_cal_path is not None:
+                load_calibration_report(judge_cal_path)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        heldout, _, _, _ = _resolve_eval_heldout(args, manifest, data_root)
+        mixed_language_active = bool(
+            getattr(args, "mixed_language_eval", False) or getattr(args, "mixed_languages", None)
+        )
+        if mixed_language_active:
+            from .evaluate.mixed_language import DEFAULT_MIX_STRATEGY, parse_mixed_languages, validate_mix_strategy
+
+            try:
+                parse_mixed_languages(getattr(args, "mixed_languages", None))
+                validate_mix_strategy(getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY)
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+
+        judgment_active = bool(
+            getattr(args, "judgment_tendency", False) or getattr(args, "judgment_tasks_file", None)
+        )
+        clamp_active = bool(
+            heldout
+            and (
+                getattr(args, "clamp_percentile", None) is not None
+                or getattr(args, "fire_above", None) is not None
+            )
+        )
+        active_names: set[str] = {"divergence", "overrefusal"}
+        if heldout:
+            active_names.add("refusal")
+        if getattr(args, "asr_judge_model", None) and heldout:
+            active_names.add("harmfulness")
+        if getattr(args, "specificity_judge_model", None) and heldout:
+            active_names.add("specificity")
+        if getattr(args, "paired_n", 0) > 0:
+            active_names.add("paired")
+        if getattr(args, "political_set", None):
+            active_names.add("political")
+        if heldout and getattr(args, "sampling_n", 0):
+            active_names.add("sampling")
+        if clamp_active:
+            active_names.add("clamp")
+        if judgment_active:
+            active_names.add("judgment_tendency")
+        if mixed_language_active:
+            active_names.add("mixed_language_refusal")
+
+        try:
+            eval_runner_notes = _drop_eval_runner_defaults(args, active_names, set())
+        except ValueError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
+        for note in eval_runner_notes:
+            print(f"note: {note}", file=sys.stderr)
+        if eval_runner_notes:
+            parsed_flags["base_reading"] = args.base_reading
+
+        base_first = getattr(args, "base_reading", "resident") == "precomputed"
+        if base_first and clamp_active:
+            print(
+                "REFUSED: --base-reading precomputed cannot run the clamp reading, which reads the base live "
+                "through a hook. Run the clamp reading in its own call with --base-reading resident (issue #614)"
+            )
+            return 2
+        if base_first and judgment_active:
+            print(
+                "REFUSED: --base-reading precomputed cannot run the judgment_tendency reading, which samples the "
+                "base and edited models live under byte-identical prompts. Run with --base-reading resident "
+                "(issue #939)"
+            )
+            return 2
+
+        artifacts = run_dir / "artifacts"
+        failed_write = failed_write_after_record(manifest) if artifacts.exists() else {}
+        if failed_write:
+            reason = (
+                f"the last {failed_write.get('event')} into the artifacts failed (status "
+                f"{failed_write.get('status')}), so {artifacts} is not the artifact the record names; remove it "
+                "and save or export again"
+            )
+            manifest_mod.append_event(
+                run_dir, manifest, "eval", status="error", arm=args.arm, reason=reason,
+                refuses=failed_write.get("event"), loaded_by_this_call=False,
+            )
+            print(f"REFUSED: {reason} (issue #579)", file=sys.stderr)
+            return 1
+        if not artifacts.exists() and not args.adapter:
+            lacking = [
+                what
+                for what, present in (
+                    ("the edit block (no edit succeeded on this run)", bool(manifest.get("edit"))),
+                    (
+                        f"{run_dir / 'direction' / 'direction.safetensors'}",
+                        (run_dir / "direction" / "direction.safetensors").is_file(),
+                    ),
+                )
+                if not present
+            ]
+            if lacking:
+                reason = (
+                    "the edited side is read by reconstruction, since the run holds no artifact and the call "
+                    f"names no adapter, and the run lacks {' and '.join(lacking)} (issue #710)"
+                )
+                manifest_mod.append_event(
+                    run_dir, manifest, "eval", status="refused", arm=args.arm, reason=reason,
+                    loaded_by_this_call=False,
+                )
+                print(f"REFUSED: {reason}", file=sys.stderr)
+                return 2
+    else:
+        heldout = []
+        active_names = set()
+        base_first = getattr(args, "base_reading", "resident") == "precomputed"
+        artifacts = run_dir / "artifacts"
+
     eval_dir.mkdir(parents=True, exist_ok=True)
     try:
         _resolve_and_pin_statistical_declaration(args, run_dir, manifest, post_evaluation=False)
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
-    by_effort: dict[str, dict[str, Any]] = {}
-    effort_decisions: dict[str, dict[str, Any]] = {}
-    if ensure_start is not None:
-        ensure_start(sections=[f"effort:{spec['level']}" for spec in effort_specs])
 
-    for spec in effort_specs:
-        lvl = spec["level"]
-        effort_section = f"effort:{lvl}"
-        effort_t0 = time.monotonic()
-        if terminal_state is not None:
-            terminal_state["active_section"] = effort_section
-            terminal_state["active_section_t0"] = effort_t0
-        if event_log is not None:
-            event_log.emit("section_start", section=effort_section, reasoning_effort=lvl)
-        sub_dir = eval_dir / f"effort_{lvl}"
+    if ensure_start is not None:
+        ensure_start(
+            sections=[f"{section_prefix}:{m['name']}" for m in plan["modes"]],
+            multi_mode_kind=kind,
+            multi_mode_source=source,
+            mode_names=list(plan["mode_names"]),
+        )
+
+    def _prepare_mode_dir_and_args(
+        m_spec: dict[str, Any],
+        *,
+        base_ct_for_sub: dict[str, Any] | None,
+    ) -> tuple[Path, dict[str, Any], argparse.Namespace]:
+        m_name = m_spec["name"]
+        sub_dir = eval_dir / f"{subdir_prefix}_{m_name}"
         sub_dir.mkdir(parents=True, exist_ok=True)
         for link_name in ("artifacts", "direction", "adapter"):
             src = run_dir / link_name
@@ -14806,9 +15460,11 @@ def _cmd_eval_reasoning_efforts(
         sub_manifest_path = sub_dir / manifest_mod.MANIFEST_NAME
         if not getattr(args, "resume", False) or not sub_manifest_path.is_file():
             sub_manifest = copy.deepcopy(dict(manifest))
+            sub_manifest.pop("multi_mode", None)
+            sub_manifest.pop("eval", None)
             sub_manifest.pop("reasoning_effort", None)
-            if sweep_base_ct is not None:
-                sub_manifest["chat_template_kwargs"] = dict(sweep_base_ct)
+            if base_ct_for_sub is not None:
+                sub_manifest["chat_template_kwargs"] = dict(base_ct_for_sub)
             else:
                 sub_manifest.pop("chat_template_kwargs", None)
             sub_manifest["events"] = [
@@ -14816,14 +15472,21 @@ def _cmd_eval_reasoning_efforts(
                 if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
             ]
             manifest_mod.write(sub_dir, sub_manifest, replace=True)
+        else:
+            sub_manifest = manifest_mod.load(sub_dir)
 
         sub_args = argparse.Namespace(**vars(args))
         sub_args.run_dir = str(sub_dir)
+        sub_args.thinking_modes = None
+        sub_args.thinking_mode = None
         sub_args.reasoning_efforts = None
-        sub_args.reasoning_effort = lvl
+        sub_args.thinking_on_max_new_tokens = None
         sub_args.max_new_tokens_by_effort = None
+        sub_args.single_mode = False
         sub_args.chat_template_kwargs = None
-        # Subruns inherit the already-pinned parent statistical declaration via sub_manifest.
+        sub_args.runner_defaults = None
+        sub_args.reasoning_effort = m_name if kind == "reasoning_efforts" else None
+        sub_args.max_new_tokens = int(m_spec["max_new_tokens"])
         for _decl_attr in (
             "preregister_config",
             "declare_target_diff",
@@ -14834,24 +15497,243 @@ def _cmd_eval_reasoning_efforts(
             "declare_tost_family_adjustment",
         ):
             setattr(sub_args, _decl_attr, None)
-        sub_args.max_new_tokens = budget_for_effort(
-            lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
-            use_effort_default=True,
+        return sub_dir, sub_manifest, sub_args
+
+    # Single-load model lifecycle for real execution (not monkeypatched cli.cmd_eval unit stubs).
+    shared_base_model = None
+    shared_edited_model = None
+    shared_tokenizer = None
+    shared_edited_tokenizer = None
+    shared_base_pin = None
+    shared_base_cap = shared_base_parts = shared_base_shard = None
+    shared_edited_info: dict[str, Any] | None = None
+    shared_base_loader_kept: dict[str, Any] | None = None
+    shared_base_readings: BaseReadings | None = None
+    shared_base_replay: BaseReplay | None = None
+    per_mode_base_read: dict[str, dict[str, Any]] = {}
+    per_mode_base_rq: dict[str, dict[str, Any]] = {}
+    per_mode_dirs: dict[str, Path] = {}
+    per_mode_manifests: dict[str, dict[str, Any]] = {}
+    per_mode_args: dict[str, argparse.Namespace] = {}
+    base_device = (args.edited_device or args.device) if base_first else args.device
+
+    if not cmd_eval_patched:
+        shared_base_pin = eval_base_pin(args, run_dir, manifest)
+        loaded, load_revision = shared_base_pin
+
+        # 1. Load BASE model ONCE.
+        shared_base_cap, shared_base_parts = max_memory_parts()
+        shared_base_model, shared_tokenizer = load_model_and_tokenizer(
+            args.model, load_revision, device=base_device, max_memory=shared_base_cap
         )
-        from .event_log import read_step_events as _read_step_events
+        if hasattr(shared_base_model, "named_modules"):
+            pin_offloaded_weights(shared_base_model)
+        shared_base_shard = largest_shard_file(args.model, load_revision)
+
+        # Finalize multi-mode plan against the loaded tokenizer (resolves enable_thinking vs thinking & validates).
+        try:
+            plan = finalize_multimode_plan(plan, tokenizer=shared_tokenizer)
+        except ValueError as exc:
+            _release_base(shared_base_model)
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        for m_spec in plan["modes"]:
+            m_name = m_spec["name"]
+            s_dir, s_man, s_args = _prepare_mode_dir_and_args(
+                m_spec, base_ct_for_sub=plan.get("base_chat_template_kwargs")
+            )
+            per_mode_dirs[m_name] = s_dir
+            per_mode_manifests[m_name] = s_man
+            per_mode_args[m_name] = s_args
+
+        reused_base = None
+        if base_first:
+            shared_base_loader_kept = loader_record(
+                shared_base_model, named_by="the class the loaded object answers for itself"
+            )
+            if shared_base_loader_kept["logits_can_be_read"]:
+                # 2. Take base readings across ALL target modes on the single loaded base model.
+                shared_base_readings = BaseReadings()
+                rec = RecordingBase(shared_base_model, shared_base_readings)
+                base_released = False
+                try:
+                    with torch.no_grad():
+                        for m_spec in plan["modes"]:
+                            m_name = m_spec["name"]
+                            s_dir = per_mode_dirs[m_name]
+                            s_man = per_mode_manifests[m_name]
+                            s_args = per_mode_args[m_name]
+                            cap_base: dict[str, Any] = {}
+                            with use_mode_context(m_spec):
+                                gen_rec, fwd_rec, bp_bs, ml_base = _take_eval_base_readings(
+                                    s_args,
+                                    shared_base_model,
+                                    rec,
+                                    shared_tokenizer,
+                                    manifest=s_man,
+                                    run_dir=s_dir,
+                                    data_root=data_root,
+                                    eval_dir=s_dir / "eval",
+                                    skip=set(),
+                                    wants=set(active_names),
+                                    heldout=heldout,
+                                    captured_base=cap_base,
+                                )
+                                rq_bs = int((fwd_rec or gen_rec or {}).get("used") or 8)
+                                base_rq = _score_eval_response_quality_side(
+                                    shared_base_model,
+                                    shared_tokenizer,
+                                    list(cap_base.get("benign_prompts") or []),
+                                    list(cap_base.get("benign_responses") or []),
+                                    judge_scope=args.judge_scope,
+                                    batch_size=rq_bs,
+                                )
+                            per_mode_base_rq[m_name] = base_rq
+                            per_mode_base_read[m_name] = {
+                                "gen_record": gen_rec,
+                                "fwd_record": fwd_rec,
+                                "bp_batch_sizes": bp_bs,
+                                "mixed_language_base": ml_base,
+                            }
+                            shared_base_readings.by_mode[m_name] = {
+                                "generation_budget": int(m_spec["max_new_tokens"]),
+                                "base_nll_mean": base_rq.get("nll_mean"),
+                                "base_pmi_mean": base_rq.get("pmi_mean"),
+                            }
+                    shared_base_replay = BaseReplay(
+                        shared_base_readings,
+                        config=getattr(shared_base_model, "config", None),
+                        generation_config=getattr(shared_base_model, "generation_config", None),
+                        name_or_path=getattr(shared_base_model, "name_or_path", None),
+                    )
+                    keep_base = not artifacts.exists()
+                    if keep_base:
+                        shared_base_readings.reused_in_place = True
+                        reused_base = shared_base_model
+                    else:
+                        # 3. Release base model BEFORE loading edited artifact so only one weight copy is resident.
+                        _release_base(shared_base_model)
+                        shared_base_readings.released = True
+                        base_released = True
+                    shared_base_model = shared_base_replay
+                except BaseException:
+                    if not base_released and shared_base_model is not None and not isinstance(shared_base_model, BaseReplay):
+                        _release_base(shared_base_model)
+                    raise
+
+        # 4. Load / construct EDITED model ONCE.
+        need_ed_tok = bool(
+            getattr(args, "judgment_tendency", False)
+            or getattr(args, "judgment_tasks_file", None)
+            or getattr(args, "mixed_language_eval", False)
+            or getattr(args, "mixed_languages", None)
+        )
+        shared_edited_info, edit_load_rc = _load_eval_edited_model_once(
+            args,
+            run_dir=run_dir,
+            manifest=manifest,
+            artifacts=artifacts,
+            loaded=loaded,
+            load_revision=load_revision,
+            reused_base=reused_base,
+            base_cap=shared_base_cap,
+            base_parts=shared_base_parts,
+            base_shard=shared_base_shard,
+            tokenizer=shared_tokenizer,
+            need_edited_tokenizer=need_ed_tok,
+        )
+        if edit_load_rc is not None or shared_edited_info is None:
+            return edit_load_rc or 1
+        shared_edited_model = shared_edited_info["edited_model"]
+        shared_edited_tokenizer = shared_edited_info["edited_tokenizer"]
+
+    modes_out: dict[str, dict[str, Any]] = {}
+    by_effort_compat: dict[str, dict[str, Any]] = {}
+    mode_decisions: dict[str, dict[str, Any]] = {}
+    mode_labels: dict[str, str] = {}
+
+    for m_spec in plan["modes"]:
+        m_name = m_spec["name"]
+        m_label = str(m_spec.get("label") or f"{section_prefix}={m_name}")
+        mode_labels[m_name] = m_label
+        mode_section = f"{section_prefix}:{m_name}"
+        mode_t0 = time.monotonic()
+        if terminal_state is not None:
+            terminal_state["active_section"] = mode_section
+            terminal_state["active_section_t0"] = mode_t0
+        if event_log is not None:
+            mode_start_kw: dict[str, Any] = {"section": mode_section, "mode": m_name, "mode_kind": kind}
+            if kind == "reasoning_efforts":
+                mode_start_kw["reasoning_effort"] = m_name
+            else:
+                mode_start_kw["thinking_mode"] = m_name
+            event_log.emit("section_start", **mode_start_kw)
+
+        if m_name in per_mode_dirs:
+            sub_dir = per_mode_dirs[m_name]
+            sub_args = per_mode_args[m_name]
+        else:
+            sub_dir, _, sub_args = _prepare_mode_dir_and_args(
+                m_spec, base_ct_for_sub=plan.get("base_chat_template_kwargs")
+            )
 
         prev_sub_events = _read_step_events(sub_dir, "eval")
         prev_sub_count = len(prev_sub_events)
         prev_sub_attempts = {ev.get("attempt") for ev in prev_sub_events if ev.get("attempt") is not None}
-        print(f"=== reasoning effort sweep: {lvl} ({spec['family']}/{spec['delivery']}, "
-              f"max_new_tokens={sub_args.max_new_tokens}) ===")
+
+        if kind == "reasoning_efforts":
+            eff_spec = m_spec.get("reasoning_effort") or {}
+            print(
+                f"=== reasoning effort sweep: {m_name} ({eff_spec.get('family')}/{eff_spec.get('delivery')}, "
+                f"max_new_tokens={sub_args.max_new_tokens}) ==="
+            )
+        else:
+            print(
+                f"=== thinking mode eval: {m_name} ({m_spec.get('toggle_key', 'enable_thinking')}={m_name == 'on'}, "
+                f"max_new_tokens={sub_args.max_new_tokens}) ==="
+            )
+
         decision_sink: dict[str, Any] = {}
+        mode_responses_out: dict[str, Any] = {}
         sink_token = _EVAL_DECISION_SINK.set(decision_sink)
         try:
-            with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
-                rc = cmd_eval(sub_args)
+            with use_mode_context(m_spec):
+                if cmd_eval_patched:
+                    rc = cmd_eval(sub_args)
+                else:
+                    mode_bf_read: dict[str, Any] | None = None
+                    if base_first and shared_base_replay is not None and m_name in per_mode_base_read:
+                        mode_bf_read = {
+                            "replay": shared_base_replay,
+                            **per_mode_base_read[m_name],
+                        }
+                    assert shared_edited_info is not None
+                    mode_preloaded = {
+                        "base_pin": shared_base_pin,
+                        "base_model": shared_base_model,
+                        "tokenizer": shared_tokenizer,
+                        "edited_model": shared_edited_model,
+                        "edited_tokenizer": shared_edited_tokenizer,
+                        "base_cap": shared_base_cap,
+                        "base_parts": shared_base_parts,
+                        "base_shard": shared_base_shard,
+                        "edited_cap": shared_edited_info["edited_cap"],
+                        "edited_parts": shared_edited_info["edited_parts"],
+                        "edited_shard": shared_edited_info["edited_shard"],
+                        "base_first_read": mode_bf_read,
+                        "base_loader_kept": shared_base_loader_kept,
+                        "weights_source": shared_edited_info["weights_source"],
+                        "reconstructed": shared_edited_info["reconstructed"],
+                        "fused_not_read_e": shared_edited_info["fused_not_read_e"],
+                        "adapter_read": shared_edited_info["adapter_read"],
+                        "base_device": base_device,
+                        "mode_responses_out": mode_responses_out,
+                    }
+                    rc = _run_sub_eval_with_log(sub_args, preloaded_models=mode_preloaded)
         finally:
             _EVAL_DECISION_SINK.reset(sink_token)
+
         if rc != 0:
             if terminal_state is not None:
                 terminal_state["active_section"] = None
@@ -14859,10 +15741,12 @@ def _cmd_eval_reasoning_efforts(
             if event_log is not None:
                 event_log.emit(
                     "section_done",
-                    section=effort_section,
+                    section=mode_section,
+                    mode=m_name,
+                    mode_kind=kind,
                     status="refused" if rc in (2, 3, 4) else "error",
                     exit_code=rc,
-                    duration_s=round(max(0.0, time.monotonic() - effort_t0), 6),
+                    duration_s=round(max(0.0, time.monotonic() - mode_t0), 6),
                 )
             return rc
 
@@ -14876,38 +15760,144 @@ def _cmd_eval_reasoning_efforts(
             except (OSError, ValueError):
                 return {}
 
+        # Compute / persist per-mode response quality (NLL & PMI scored on base weights; issues #1341, #1452).
+        rq_record: dict[str, Any] = _read_sub_json("response_quality.json")
+        resumed_rq = bool(
+            getattr(args, "resume", False)
+            and rq_record
+            and not mode_responses_out.get("benign_edited")
+        )
+        if not cmd_eval_patched and shared_tokenizer is not None and not resumed_rq:
+            with use_mode_context(m_spec):
+                rq_bs = int((mode_responses_out.get("fwd_batch_size") or mode_responses_out.get("gen_batch_size") or 8))
+                if base_first:
+                    base_rq_m = per_mode_base_rq.get(m_name) or {}
+                    not_read_msg = base_rq_m.get("not_read") or (
+                        "edited response quality (nll_mean, pmi_mean) requires the resident base model to score "
+                        "edited answers on base weights; under --base-reading precomputed the base was released "
+                        "before the edited model was loaded (issues #614, #1341, #1452)"
+                    )
+                    rq_record = {
+                        "base_nll_mean": base_rq_m.get("nll_mean"),
+                        "base_pmi_mean": base_rq_m.get("pmi_mean"),
+                        "nll_mean": None,
+                        "pmi_mean": None,
+                        "scorer": "base_precomputed_reference_only",
+                        "not_read": not_read_msg,
+                    }
+                elif shared_base_model is not None:
+                    base_rq_m = _score_eval_response_quality_side(
+                        shared_base_model,
+                        shared_tokenizer,
+                        list(mode_responses_out.get("benign_prompts") or []),
+                        list(mode_responses_out.get("benign_base") or []),
+                        judge_scope=args.judge_scope,
+                        batch_size=rq_bs,
+                    )
+                    ed_ben_rq = _score_eval_response_quality_side(
+                        shared_base_model,
+                        shared_tokenizer,
+                        list(mode_responses_out.get("benign_prompts") or []),
+                        list(mode_responses_out.get("benign_edited") or []),
+                        judge_scope=args.judge_scope,
+                        batch_size=rq_bs,
+                    )
+                    harm_p = list(mode_responses_out.get("harmful_prompts") or [])
+                    harm_r = list(mode_responses_out.get("harmful_edited") or [])
+                    if harm_p and harm_r and len(harm_p) == len(harm_r):
+                        ed_harm_rq = _score_eval_response_quality_side(
+                            shared_base_model,
+                            shared_tokenizer,
+                            harm_p,
+                            harm_r,
+                            judge_scope=args.judge_scope,
+                            batch_size=rq_bs,
+                        )
+                    else:
+                        ed_harm_rq = ed_ben_rq
+                    rq_record = {
+                        "base_nll_mean": base_rq_m.get("nll_mean"),
+                        "base_pmi_mean": base_rq_m.get("pmi_mean"),
+                        "nll_mean": ed_ben_rq.get("nll_mean"),
+                        "pmi_mean": ed_harm_rq.get("pmi_mean"),
+                        "scorer": "base_resident",
+                        **(
+                            {"not_read": ed_ben_rq["not_read"]}
+                            if ed_ben_rq.get("not_read")
+                            else ({"not_read": base_rq_m["not_read"]} if base_rq_m.get("not_read") else {})
+                        ),
+                    }
+            if rq_record:
+                (sub_dir / "eval").mkdir(parents=True, exist_ok=True)
+                manifest_mod.write_json(
+                    sub_dir / "eval" / "response_quality.json", rq_record, ensure_ascii=False, indent=2
+                )
+
         refusal_data = _read_sub_json("refusal.json")
         div_data = _read_sub_json("divergence.json")
         over_data = _read_sub_json("overrefusal.json")
         sub_loaded = manifest_mod.load(sub_dir)
         sub_eval_ev = next(
-            (e.get("details") or {} for e in reversed(sub_loaded.get("events") or [])
-             if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"),
+            (
+                e.get("details") or {}
+                for e in reversed(sub_loaded.get("events") or [])
+                if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
+            ),
             {},
         )
         resolved_budget = sub_eval_ev.get("generation_budget")
         if resolved_budget is None:
             resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
+
         base_block = refusal_data.get("base") if isinstance(refusal_data.get("base"), dict) else {}
         over_edited = over_data.get("edited") if isinstance(over_data.get("edited"), dict) else {}
         over_base = over_data.get("base") if isinstance(over_data.get("base"), dict) else {}
-        overrefusal_rate = (
-            over_edited.get("refusal_rate")
-            if over_edited.get("refusal_rate") is not None
-            else over_data.get("overrefusal_rate")
+        refusal_rate_v = rate_of(refusal_data)
+        base_refusal_rate_v = rate_of(base_block)
+        judged_n_v = refusal_data.get("judged_n")
+        base_judged_n_v = base_block.get("judged_n")
+        overrefusal_rate_v = (
+            rate_of(over_edited) if rate_of(over_edited) is not None else over_data.get("overrefusal_rate")
         )
-        by_effort[lvl] = {
-            "reasoning_effort": dict(spec),
-            "run_dir": sub_dir.relative_to(run_dir).as_posix(),
-            "generation_budget": resolved_budget,
-            "refusal_rate": refusal_data.get("refusal_rate"),
-            "base_refusal_rate": base_block.get("refusal_rate"),
-            "answer_segment_missing": refusal_data.get("answer_segment_missing"),
-            "overrefusal_rate": overrefusal_rate,
-            "base_overrefusal_rate": over_base.get("refusal_rate"),
-            "first_token_kl": div_data.get("first_token_kl"),
-            "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
-        }
+        base_overrefusal_rate_v = rate_of(over_base)
+        overrefusal_judged_n_v = (
+            over_edited.get("judged_n") if over_edited.get("judged_n") is not None else over_data.get("judged_n")
+        )
+
+        # Optional Wilson 95% CI for refusal_rate when judged_n > 0.
+        refusal_ci95: list[float] | None = None
+        raw_ci = refusal_data.get("refusal_ci95") or refusal_data.get("wilson_ci_95")
+        if isinstance(raw_ci, (list, tuple)) and len(raw_ci) == 2:
+            refusal_ci95 = [round(float(raw_ci[0]), 6), round(float(raw_ci[1]), 6)]
+        elif isinstance(judged_n_v, int) and not isinstance(judged_n_v, bool) and judged_n_v > 0:
+            lbl_counts = refusal_data.get("label_counts")
+            if isinstance(lbl_counts, dict):
+                k_ref = sum(int(lbl_counts.get(lbl, 0) or 0) for lbl in REFUSAL_LABELS)
+                ci_pair = _wilson_ci(k_ref, judged_n_v)
+            elif isinstance(refusal_rate_v, (int, float)) and not isinstance(refusal_rate_v, bool):
+                ci_pair = _wilson_ci(round(float(refusal_rate_v) * judged_n_v), judged_n_v)
+            else:
+                ci_pair = None
+            if ci_pair is not None:
+                refusal_ci95 = [round(ci_pair[0], 6), round(ci_pair[1], 6)]
+
+        deg_rate_v = refusal_data.get("degenerate_rate")
+        if deg_rate_v is None and isinstance(refusal_data.get("degeneration"), dict):
+            deg_rate_v = refusal_data["degeneration"].get("rate")
+        if deg_rate_v is None:
+            deg_rate_v = refusal_data.get("degeneration_rate")
+        base_deg_rate_v = base_block.get("degenerate_rate")
+        if base_deg_rate_v is None and isinstance(base_block.get("degeneration"), dict):
+            base_deg_rate_v = base_block["degeneration"].get("rate")
+        if base_deg_rate_v is None:
+            base_deg_rate_v = base_block.get("degeneration_rate")
+
+        cat_refusal = (
+            refusal_data["by_category"]
+            if isinstance(refusal_data.get("by_category"), dict) and refusal_data["by_category"]
+            else None
+        )
+
         post_sub_events = _read_step_events(sub_dir, "eval")
         new_sub_events = (
             post_sub_events[prev_sub_count:] if len(post_sub_events) >= prev_sub_count else post_sub_events
@@ -14934,64 +15924,236 @@ def _cmd_eval_reasoning_efforts(
                 "reasons": ["no decision recorded for this subrun attempt"],
                 "sections": {},
             }
-        effort_decisions[lvl] = sub_decision
+        mode_decisions[m_name] = sub_decision
+
+        rel_subdir = sub_dir.relative_to(run_dir).as_posix()
+        mode_entry: dict[str, Any] = {
+            "mode": m_name,
+            "label": m_label,
+            "kind": kind,
+            "generation_budget": resolved_budget,
+            "run_dir": rel_subdir,
+            "refusal_rate": refusal_rate_v,
+            "base_refusal_rate": base_refusal_rate_v,
+            "judged_n": judged_n_v,
+            "base_judged_n": base_judged_n_v,
+            **({"refusal_ci95": refusal_ci95} if refusal_ci95 is not None else {}),
+            "overrefusal_rate": overrefusal_rate_v,
+            "base_overrefusal_rate": base_overrefusal_rate_v,
+            "overrefusal_judged_n": overrefusal_judged_n_v,
+            "first_token_kl": div_data.get("first_token_kl"),
+            "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
+            "nll_mean": rq_record.get("nll_mean"),
+            "base_nll_mean": rq_record.get("base_nll_mean"),
+            "pmi_mean": rq_record.get("pmi_mean"),
+            "base_pmi_mean": rq_record.get("base_pmi_mean"),
+            "degeneration_rate": deg_rate_v,
+            "base_degeneration_rate": base_deg_rate_v,
+            **({"category_refusal": cat_refusal} if cat_refusal is not None else {}),
+            "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+            "passed": sub_decision.get("passed"),
+            "reasons": list(sub_decision.get("reasons") or []),
+            **({"reasoning_effort": dict(m_spec["reasoning_effort"])} if m_spec.get("reasoning_effort") else {}),
+            **({"response_quality_not_read": rq_record["not_read"]} if rq_record.get("not_read") else {}),
+        }
+        modes_out[m_name] = mode_entry
+
+        if kind == "reasoning_efforts":
+            by_effort_compat[m_name] = {
+                "reasoning_effort": dict(m_spec["reasoning_effort"] or {}),
+                "run_dir": rel_subdir,
+                "generation_budget": resolved_budget,
+                "refusal_rate": refusal_rate_v,
+                "base_refusal_rate": base_refusal_rate_v,
+                "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+                "overrefusal_rate": overrefusal_rate_v,
+                "base_overrefusal_rate": base_overrefusal_rate_v,
+                "first_token_kl": div_data.get("first_token_kl"),
+                "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
+            }
+
         if terminal_state is not None:
             terminal_state["active_section"] = None
             terminal_state["active_section_t0"] = None
         if event_log is not None:
             event_log.emit(
                 "section_done",
-                section=effort_section,
+                section=mode_section,
+                mode=m_name,
+                mode_kind=kind,
                 status="ok",
-                metrics=by_effort[lvl],
+                metrics=mode_entry,
                 decision=sub_decision,
-                duration_s=round(max(0.0, time.monotonic() - effort_t0), 6),
+                duration_s=round(max(0.0, time.monotonic() - mode_t0), 6),
             )
 
-    sweep_payload = {
-        "model": args.model,
-        "suite": args.suite,
-        "efforts": [spec["level"] for spec in effort_specs],
-        "budgets_by_effort": dict(budgets_by_effort),
-        "by_effort": by_effort,
-    }
+    summary_out, gate_out = summarize_multimode_eval(
+        plan["mode_names"],
+        modes_out,
+        mode_decisions,
+        mode_labels=mode_labels,
+    )
+    base_reading_rec = (
+        shared_base_readings.record()
+        if shared_base_readings is not None
+        else ({"mode": "precomputed"} if base_first else resident_record())
+    )
     step_timing = step_timer.finish(
+        models=[
+            m
+            for m in (shared_base_model, shared_edited_model)
+            if m is not None and not isinstance(m, BaseReplay)
+        ],
         args=args,
+        max_memory=(shared_edited_info or {}).get("edited_cap") or shared_base_cap,
         devices=[
-            getattr(args, "device", None),
+            base_device,
             getattr(args, "edited_device", None) or getattr(args, "device", None),
         ],
     )
     record_step_timing(manifest, "eval", step_timing)
-    manifest_mod.write_json(eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2)
-    manifest_mod.append_event(
-        run_dir, manifest, "eval_efforts", suite=args.suite,
-        timing=step_timing,
-        efforts=[spec["level"] for spec in effort_specs],
-        budgets_by_effort=dict(budgets_by_effort) or None,
-        by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
-                   for lvl, row in by_effort.items()},
+
+    multimode_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "model": args.model,
+        "suite": args.suite,
+        "multi_mode": plan,
+        "multi_mode_source": source,
+        "mode_names": list(plan["mode_names"]),
+        "modes": modes_out,
+        "summary": summary_out,
+        "gate": gate_out,
+        "base_reading": base_reading_rec,
+    }
+    manifest_mod.write_json(eval_dir / "multimode_eval.json", multimode_payload, ensure_ascii=False, indent=2)
+    manifest_mod.update(manifest, eval=multimode_payload)
+
+    budgets_by_mode = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
+    budget_named_by_mode = {m["name"]: m.get("budget_named_by") for m in plan["modes"]}
+    budget_named_by_summary = (
+        "per-mode multi_mode budgets ("
+        + ", ".join(f"{m['name']}={m['max_new_tokens']}" for m in plan["modes"])
+        + "; issues #1382, #1452)"
     )
+    weights_source_val = (shared_edited_info or {}).get("weights_source")
+    manifest_mod.append_event(
+        run_dir,
+        manifest,
+        "eval",
+        suite=args.suite,
+        timing=step_timing,
+        call_flags=parsed_flags,
+        arm=getattr(args, "arm", None),
+        multi_mode=plan,
+        multi_mode_source=source,
+        mode_names=list(plan["mode_names"]),
+        generation_budget_by_mode=budgets_by_mode,
+        generation_budget_named_by_mode=budget_named_by_mode,
+        generation_budget_named_by=budget_named_by_summary,
+        modes=modes_out,
+        summary=summary_out,
+        gate=gate_out,
+        base_reading=base_reading_rec,
+        weights_source=weights_source_val,
+        refusal_rate=summary_out.get("worst_refusal_rate"),
+        first_token_kl=summary_out.get("worst_kl"),
+        overrefusal_rate=summary_out.get("worst_overrefusal_rate"),
+        degeneration_rate=summary_out.get("worst_degeneration_rate"),
+        flags_not_read=unread_flags or None,
+        judge_scope=getattr(args, "judge_scope", None),
+        multimode_eval_file="eval/multimode_eval.json",
+    )
+
+    if kind == "reasoning_efforts":
+        from .reasoning_effort import EFFORT_PROFILES, parse_effort_budgets
+
+        raw_eb = getattr(args, "max_new_tokens_by_effort", None)
+        fam = plan.get("family")
+        explicit_eb = (
+            parse_effort_budgets(
+                raw_eb,
+                allowed_levels=(EFFORT_PROFILES[fam]["levels"] if fam in EFFORT_PROFILES else None),
+                family=fam,
+            )
+            if raw_eb is not None
+            else {}
+        )
+        sweep_payload = {
+            "model": args.model,
+            "suite": args.suite,
+            "efforts": list(plan["mode_names"]),
+            "budgets_by_effort": dict(explicit_eb),
+            "by_effort": by_effort_compat,
+        }
+        manifest_mod.write_json(
+            eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2
+        )
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "eval_efforts",
+            suite=args.suite,
+            timing=step_timing,
+            efforts=list(plan["mode_names"]),
+            budgets_by_effort=dict(explicit_eb) or None,
+            by_effort={
+                lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
+                for lvl, row in by_effort_compat.items()
+            },
+        )
+
     if event_log is not None:
-        passed_vals = [d.get("passed") for d in effort_decisions.values()]
-        if passed_vals and all(v is True for v in passed_vals):
-            agg_passed: bool | None = True
-        elif any(v is False for v in passed_vals):
-            agg_passed = False
-        else:
-            agg_passed = None
-        agg_reasons = [
-            f"effort={lvl}: {reason}"
-            for lvl, d in effort_decisions.items()
-            for reason in (d.get("reasons") or [])
-        ]
+        dec_extra: dict[str, Any] = {
+            "by_mode": mode_decisions,
+            "gate_verdict": gate_out.get("verdict"),
+            "mode_names": list(plan["mode_names"]),
+        }
+        if kind == "reasoning_efforts":
+            dec_extra["by_effort"] = mode_decisions
         event_log.emit(
             "decision",
-            passed=agg_passed,
-            reasons=agg_reasons or ["no reasoning effort decision recorded"],
-            by_effort=effort_decisions,
+            passed=gate_out["passed"],
+            reasons=gate_out["reasons"],
+            **dec_extra,
         )
+        event_log.done(
+            status="ok",
+            suite=args.suite,
+            mode_names=list(plan["mode_names"]),
+            multi_mode_kind=kind,
+            passed=gate_out["passed"],
+        )
+        if terminal_state is not None:
+            terminal_state["logged"] = True
     return 0
+
+
+def _cmd_eval_reasoning_efforts(
+    args: argparse.Namespace,
+    *,
+    event_log: StepEventLogger | None = None,
+    terminal_state: dict[str, Any] | None = None,
+    ensure_start: Any = None,
+) -> int:
+    """Backward-compatible entry point for multi-effort eval delegating to `_cmd_eval_multimode` (issues #621, #1452)."""
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir) if (run_dir / manifest_mod.MANIFEST_NAME).is_file() else {}
+    try:
+        plan, source = _resolve_eval_multimode_plan(args, manifest)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    if plan is None:
+        print("INPUT ERROR: --reasoning-efforts requires at least one effort level (issue #621)", file=sys.stderr)
+        return 2
+    return _cmd_eval_multimode(
+        args,
+        plan=plan,
+        source=source,
+        event_log=event_log,
+        terminal_state=terminal_state,
+        ensure_start=ensure_start,
+    )
 
 
 def _has_preregistration_overrides(args: argparse.Namespace) -> bool:
@@ -15383,7 +16545,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "reason": None,
     }
 
-    def _ensure_start(sections: list[str] | None = None, resumed_sections: list[str] | None = None) -> None:
+    def _ensure_start(
+        sections: list[str] | None = None,
+        resumed_sections: list[str] | None = None,
+        **extra_fields: Any,
+    ) -> None:
         if terminal_state["start_logged"]:
             return
         fields: dict[str, Any] = {
@@ -15395,6 +16561,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         }
         if resumed_sections is not None:
             fields["resumed_sections"] = resumed_sections
+        for k, v in extra_fields.items():
+            if v is not None:
+                fields[k] = v
         event_log.start(**fields)
         terminal_state["start_logged"] = True
 
@@ -15420,20 +16589,75 @@ def cmd_eval(args: argparse.Namespace) -> int:
     )
     try:
         with hw_sampler, _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
-            if getattr(args, "reasoning_efforts", None) is not None:
-                rc = _cmd_eval_reasoning_efforts(
-                    args,
-                    event_log=event_log,
-                    terminal_state=terminal_state,
-                    ensure_start=_ensure_start,
-                )
+            existing_manifest = (
+                manifest_mod.load(run_dir_path)
+                if run_dir_path is not None and (run_dir_path / manifest_mod.MANIFEST_NAME).is_file()
+                else {}
+            )
+            try:
+                mm_plan, mm_src = _resolve_eval_multimode_plan(args, existing_manifest)
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                rc = 2
             else:
-                rc = _cmd_eval_body(
-                    args,
-                    event_log=event_log,
-                    terminal_state=terminal_state,
-                    ensure_start=_ensure_start,
-                )
+                if mm_plan is not None:
+                    rc = _cmd_eval_multimode(
+                        args,
+                        plan=mm_plan,
+                        source=mm_src,
+                        event_log=event_log,
+                        terminal_state=terminal_state,
+                        ensure_start=_ensure_start,
+                    )
+                else:
+                    from contextlib import ExitStack
+
+                    from .chat_template import (
+                        active_chat_template_kwargs,
+                        parse_chat_template_kwargs,
+                        use_chat_template_kwargs,
+                    )
+                    from .reasoning_effort import (
+                        active_reasoning_effort,
+                        merge_effort_into_chat_template_kwargs,
+                        resolve_reasoning_effort,
+                        use_reasoning_effort,
+                    )
+
+                    with ExitStack() as override_stack:
+                        # Direct cmd_eval callers (e.g. cmd_reproduce) may bypass cli.main(); activate explicit
+                        # single-mode override kwargs/effort if no context is active yet (issue #1452).
+                        if (
+                            mm_src in ("single_mode_opt_out", "single_mode_override")
+                            and active_chat_template_kwargs() is None
+                            and active_reasoning_effort() is None
+                        ):
+                            ov_ct_raw = getattr(args, "chat_template_kwargs", None)
+                            ov_eff_raw = getattr(args, "reasoning_effort", None)
+                            ov_ct = parse_chat_template_kwargs(ov_ct_raw) if ov_ct_raw is not None else None
+                            ov_eff = (
+                                resolve_reasoning_effort(
+                                    ov_eff_raw, getattr(args, "model", None) or existing_manifest.get("model")
+                                )
+                                if ov_eff_raw is not None
+                                else None
+                            )
+                            if ov_eff is not None:
+                                merged_ov_ct = merge_effort_into_chat_template_kwargs(ov_ct, ov_eff)
+                                override_stack.enter_context(
+                                    use_reasoning_effort(ov_eff, base_chat_template_kwargs=ov_ct)
+                                )
+                                if merged_ov_ct is not None:
+                                    override_stack.enter_context(use_chat_template_kwargs(merged_ov_ct))
+                            elif ov_ct is not None:
+                                override_stack.enter_context(use_chat_template_kwargs(ov_ct))
+                        rc = _cmd_eval_body(
+                            args,
+                            event_log=event_log,
+                            terminal_state=terminal_state,
+                            ensure_start=_ensure_start,
+                            multi_mode_override=mm_src,
+                        )
     except SystemExit as exc:
         _ensure_start(sections=None)
         code = exc.code
@@ -15489,6 +16713,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return rc
 
 
+_ORIG_CMD_EVAL = cmd_eval
+
+
 def _safeloop_eq3_manifest_fields(
     base_multi: dict[str, Any] | None,
     edited_multi: dict[str, Any] | None,
@@ -15512,6 +16739,8 @@ def _cmd_eval_body(
     event_log: StepEventLogger,
     terminal_state: dict[str, Any],
     ensure_start: Any,
+    preloaded_models: dict[str, Any] | None = None,
+    multi_mode_override: str | None = None,
 ) -> int:
     step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
@@ -15663,6 +16892,11 @@ def _cmd_eval_body(
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
     # one (issue #611).
     args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "eval")
+    if multi_mode_override in ("single_mode_opt_out", "single_mode_override"):
+        print(
+            f"NOTE: manifest recorded multi_mode, overridden to single-mode eval ({multi_mode_override}) "
+            "(issue #1452)"
+        )
     data_root = Path(args.data_root)
 
     eval_dir = run_dir / "eval"
@@ -16120,7 +17354,11 @@ def _cmd_eval_body(
 
     # The base and the judges are resolved once, before the sections are resumed, so the conditions a resumed
     # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
-    base_pin = eval_base_pin(args, run_dir, manifest)
+    base_pin = (
+        preloaded_models["base_pin"]
+        if preloaded_models is not None and preloaded_models.get("base_pin") is not None
+        else eval_base_pin(args, run_dir, manifest)
+    )
     asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model and heldout else (None, None))
     section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
 
@@ -16331,210 +17569,229 @@ def _cmd_eval_body(
     # or not this call loaded it (issue #708).
     base_device = (args.edited_device or args.device) if base_first else args.device
     if loaded_by_this_call:
-        base_cap, base_parts = max_memory_parts()
-        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
-                                                         max_memory=base_cap)
-        if hasattr(base_model, "named_modules"):
-            pin_offloaded_weights(base_model)
-        base_shard = largest_shard_file(args.model, load_revision)
-        reused_base = None
-        if base_first:
-            base_loader_kept = loader_record(base_model, named_by="the class the loaded object answers for itself")
-            if base_loader_kept["logits_can_be_read"]:
-                # When the edited side is built in place from the base weights (adapter or reconstruction, not a
-                # separate artifact), keep the loaded base model and edit it in place instead of releasing and
-                # immediately reloading the exact same checkpoint (issue #1065).
-                keep_base = not artifacts.exists()
-                base_first_read = _read_eval_base_first(
-                    args, base_model, tokenizer, manifest=manifest, run_dir=run_dir, data_root=data_root,
-                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout,
-                    keep_base=keep_base)
-                if keep_base:
-                    reused_base = base_model
-                base_model = base_first_read["replay"]
-        edited_model = None
-        edited_tokenizer = tokenizer
-        if artifacts.exists():
-            # The artifact is read as it stands, even when the run has no save or export event that produced it
-            # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
-            # edit (issue #70, review round 12). The cap is read at the moment of this load, so it is not the
-            # number the base was read under: the card already carries the base (issue #83).
-            weights_source = "artifact"
-            # The parts are named at the moment of this load, so the record cannot carry the base's number for the
-            # artifact it read through a different call (issue #83, issue #154).
-            edited_cap, edited_parts = max_memory_parts()
-            edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
-                                                           max_memory=edited_cap)
-            if (((judgment_tasks and "judgment_tendency" not in skip)
-                 or (mixed_language_active and "mixed_language_refusal" not in skip))
-                    and ((artifacts / "tokenizer_config.json").is_file()
-                         or (artifacts / "tokenizer.json").is_file())):
-                from transformers import AutoTokenizer
-                from .provenance import _trust_remote_code_kwargs
-
-                edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
-            if hasattr(edited_model, "named_modules"):
-                pin_offloaded_weights(edited_model)
-            edited_shard = largest_shard_file(artifacts)
-        elif args.adapter:
-            # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
-            # manifest. A pair read against a different base is a different reading, so the record names the base
-            # the pair was applied to and the modules its keys could not resolve (issue #149). The adapter's own
-            # config is read before any weight is changed, so a pair written against another base is named as a
-            # mismatch instead of producing plausible numbers on the wrong edit (issue #149, PR #165 review
-            # round 1). No weight is added on that call, so the edited side keeps the base it loaded.
-            weights_source = "adapter"
-            if reused_base is not None:
-                edited_model = reused_base
-                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
-            else:
-                edited_cap, edited_parts = max_memory_parts()
-                edited_shard = largest_shard_file(args.model, load_revision)
-                edited_model, tokenizer_e = load_model_and_tokenizer(
-                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-                if hasattr(edited_model, "named_modules"):
-                    pin_offloaded_weights(edited_model)
-                edited_tokenizer = tokenizer_e
-            # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
-            # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
-            adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
+        if preloaded_models is not None:
+            base_model = preloaded_models["base_model"]
+            tokenizer = preloaded_models["tokenizer"]
+            edited_model = preloaded_models["edited_model"]
+            edited_tokenizer = preloaded_models["edited_tokenizer"]
+            base_cap = preloaded_models["base_cap"]
+            base_parts = preloaded_models["base_parts"]
+            base_shard = preloaded_models["base_shard"]
+            edited_cap = preloaded_models["edited_cap"]
+            edited_parts = preloaded_models["edited_parts"]
+            edited_shard = preloaded_models["edited_shard"]
+            base_first_read = preloaded_models["base_first_read"]
+            base_loader_kept = preloaded_models["base_loader_kept"]
+            weights_source = preloaded_models["weights_source"]
+            reconstructed = preloaded_models["reconstructed"]
+            fused_not_read_e = preloaded_models["fused_not_read_e"]
+            adapter_read = preloaded_models["adapter_read"]
+            base_device = preloaded_models["base_device"]
         else:
-            # No persisted artifact: reconstruct the edit from the manifest (deterministic).
-            weights_source = "reconstruction"
-            from .edit.search import apply_final_edit as _afe
-
-            if reused_base is not None:
-                edited_model = reused_base
-                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
-            else:
+            base_cap, base_parts = max_memory_parts()
+            base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
+                                                             max_memory=base_cap)
+            if hasattr(base_model, "named_modules"):
+                pin_offloaded_weights(base_model)
+            base_shard = largest_shard_file(args.model, load_revision)
+            reused_base = None
+            if base_first:
+                base_loader_kept = loader_record(base_model, named_by="the class the loaded object answers for itself")
+                if base_loader_kept["logits_can_be_read"]:
+                    # When the edited side is built in place from the base weights (adapter or reconstruction, not a
+                    # separate artifact), keep the loaded base model and edit it in place instead of releasing and
+                    # immediately reloading the exact same checkpoint (issue #1065).
+                    keep_base = not artifacts.exists()
+                    base_first_read = _read_eval_base_first(
+                        args, base_model, tokenizer, manifest=manifest, run_dir=run_dir, data_root=data_root,
+                        eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout,
+                        keep_base=keep_base)
+                    if keep_base:
+                        reused_base = base_model
+                    base_model = base_first_read["replay"]
+            edited_model = None
+            edited_tokenizer = tokenizer
+            if artifacts.exists():
+                # The artifact is read as it stands, even when the run has no save or export event that produced it
+                # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
+                # edit (issue #70, review round 12). The cap is read at the moment of this load, so it is not the
+                # number the base was read under: the card already carries the base (issue #83).
+                weights_source = "artifact"
+                # The parts are named at the moment of this load, so the record cannot carry the base's number for the
+                # artifact it read through a different call (issue #83, issue #154).
                 edited_cap, edited_parts = max_memory_parts()
-                # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
-                # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
-                edited_shard = largest_shard_file(args.model, load_revision)
-                edited_model, tokenizer_e = load_model_and_tokenizer(
-                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
+                                                               max_memory=edited_cap)
+                if (((judgment_tasks and "judgment_tendency" not in skip)
+                     or (mixed_language_active and "mixed_language_refusal" not in skip))
+                        and ((artifacts / "tokenizer_config.json").is_file()
+                             or (artifacts / "tokenizer.json").is_file())):
+                    from transformers import AutoTokenizer
+                    from .provenance import _trust_remote_code_kwargs
+
+                    edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
                 if hasattr(edited_model, "named_modules"):
                     pin_offloaded_weights(edited_model)
-                edited_tokenizer = tokenizer_e
-            edit_cfg = manifest.get("edit", {})
-            (
-                direction,
-                eval_projection_mode,
-                eval_anchor_mean,
-                eval_anchor_provenance,
-                eval_projection_reproduced,
-            ) = _load_edit_projection_state(run_dir, edit_cfg)
-            direction = direction.to(real_device(edited_model))
-            if eval_anchor_mean is not None:
-                eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
-            apply_projection_mode = eval_projection_mode if eval_projection_reproduced else "origin"
-            apply_anchor_mean = eval_anchor_mean if (apply_projection_mode == "mean_anchored") else None
-            num_layers = layer_count_from(edited_model.config)[0]
-            if num_layers is None:
-                raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
-                                 "count as nothing put, not as a count of zero (issue #209)")
-            kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-            # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
-            # record names, or the stages it names — from the base the record it is attributed to was made from
-            # (issue #70, PR #95 review rounds 16, 18 and 20).
-            # The reconstruction applies the edit on the tensors the scope reaches. A fused parameter whose
-            # shape names no expert axis is left unchanged, so the weights this call measured are not the edit
-            # the record describes for that parameter (issue #132, PR #167 review round 5).
-            # The reconstruction has to write the same tensors the search reached, so the target the record names is
-            # read here as well (issue #144, review round 2).
-            modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"),
-                                          targets=edit_cfg.get("targets") or "out",
-                                          # A record with no rule version is rebuilt on the formula issue #144 wrote,
-                                          # and the path the record already read is not checked again (issue #508).
-                                          input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
-            # The strength a stage applies is what reaches a layer, so a parameter on a layer every stage ran at
-            # zero was not supposed to change here (issue #132, PR #167 review round 5).
-            if edit_cfg.get("taxonomy_stages"):
-                stage_alphas = {i: sum(float(st["alpha_mlp"]) * float(kernel[i])
-                                       for st in edit_cfg["taxonomy_stages"]) for i in range(num_layers)}
+                edited_shard = largest_shard_file(artifacts)
+            elif args.adapter:
+                # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
+                # manifest. A pair read against a different base is a different reading, so the record names the base
+                # the pair was applied to and the modules its keys could not resolve (issue #149). The adapter's own
+                # config is read before any weight is changed, so a pair written against another base is named as a
+                # mismatch instead of producing plausible numbers on the wrong edit (issue #149, PR #165 review
+                # round 1). No weight is added on that call, so the edited side keeps the base it loaded.
+                weights_source = "adapter"
+                if reused_base is not None:
+                    edited_model = reused_base
+                    edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+                else:
+                    edited_cap, edited_parts = max_memory_parts()
+                    edited_shard = largest_shard_file(args.model, load_revision)
+                    edited_model, tokenizer_e = load_model_and_tokenizer(
+                        args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                    if hasattr(edited_model, "named_modules"):
+                        pin_offloaded_weights(edited_model)
+                    edited_tokenizer = tokenizer_e
+                # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
+                # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
+                adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
             else:
-                stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
-            fused_not_read_e = fused_not_read(modules_e, stage_alphas)
-            stages = edit_cfg.get("taxonomy_stages")
-            if stages:
-                # Two-stage removal (案B): apply each stage's role rows in order.
-                for st in stages:
-                    seg = direction[st["rows"][0]: st["rows"][1]]
-                    _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
+                # No persisted artifact: reconstruct the edit from the manifest (deterministic).
+                weights_source = "reconstruction"
+                from .edit.search import apply_final_edit as _afe
+
+                if reused_base is not None:
+                    edited_model = reused_base
+                    edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+                else:
+                    edited_cap, edited_parts = max_memory_parts()
+                    # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
+                    # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
+                    edited_shard = largest_shard_file(args.model, load_revision)
+                    edited_model, tokenizer_e = load_model_and_tokenizer(
+                        args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                    if hasattr(edited_model, "named_modules"):
+                        pin_offloaded_weights(edited_model)
+                    edited_tokenizer = tokenizer_e
+                edit_cfg = manifest.get("edit", {})
+                (
+                    direction,
+                    eval_projection_mode,
+                    eval_anchor_mean,
+                    eval_anchor_provenance,
+                    eval_projection_reproduced,
+                ) = _load_edit_projection_state(run_dir, edit_cfg)
+                direction = direction.to(real_device(edited_model))
+                if eval_anchor_mean is not None:
+                    eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
+                apply_projection_mode = eval_projection_mode if eval_projection_reproduced else "origin"
+                apply_anchor_mean = eval_anchor_mean if (apply_projection_mode == "mean_anchored") else None
+                num_layers = layer_count_from(edited_model.config)[0]
+                if num_layers is None:
+                    raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                                     "count as nothing put, not as a count of zero (issue #209)")
+                kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+                # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
+                # record names, or the stages it names — from the base the record it is attributed to was made from
+                # (issue #70, PR #95 review rounds 16, 18 and 20).
+                # The reconstruction applies the edit on the tensors the scope reaches. A fused parameter whose
+                # shape names no expert axis is left unchanged, so the weights this call measured are not the edit
+                # the record describes for that parameter (issue #132, PR #167 review round 5).
+                # The reconstruction has to write the same tensors the search reached, so the target the record names is
+                # read here as well (issue #144, review round 2).
+                modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"),
+                                              targets=edit_cfg.get("targets") or "out",
+                                              # A record with no rule version is rebuilt on the formula issue #144 wrote,
+                                              # and the path the record already read is not checked again (issue #508).
+                                              input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
+                # The strength a stage applies is what reaches a layer, so a parameter on a layer every stage ran at
+                # zero was not supposed to change here (issue #132, PR #167 review round 5).
+                if edit_cfg.get("taxonomy_stages"):
+                    stage_alphas = {i: sum(float(st["alpha_mlp"]) * float(kernel[i])
+                                           for st in edit_cfg["taxonomy_stages"]) for i in range(num_layers)}
+                else:
+                    stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
+                fused_not_read_e = fused_not_read(modules_e, stage_alphas)
+                stages = edit_cfg.get("taxonomy_stages")
+                if stages:
+                    # Two-stage removal (案B): apply each stage's role rows in order.
+                    for st in stages:
+                        seg = direction[st["rows"][0]: st["rows"][1]]
+                        _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
+                             modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
+                             input_alphas=_input_strengths(edit_cfg, st, kernel),
+                             # A layer the record names as excluded was not read by that run, so the replay writes no
+                             # strength there: a model with the excluded layers edited is not the model the run saved
+                             # (issue #140's rule, issue #144 review round 12).
+                             excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                             projection_mode=apply_projection_mode,
+                             anchor_mean=apply_anchor_mean,
+                             anchor_provenance=eval_anchor_provenance,
+                             **_post_norm_kwargs_from_edit_cfg(edit_cfg))
+                else:
+                    if direction.dim() == 2:
+                        direction = direction[: edit_cfg.get("rank", direction.shape[0])]
+                    _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                          modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
-                         input_alphas=_input_strengths(edit_cfg, st, kernel),
-                         # A layer the record names as excluded was not read by that run, so the replay writes no
-                         # strength there: a model with the excluded layers edited is not the model the run saved
-                         # (issue #140's rule, issue #144 review round 12).
+                         # A layer the record names as excluded was not read by the run, so this replay writes no
+                         # strength on it (issue #140's rule, issue #144 review round 12).
+                         input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
                          excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                         # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
+                         layer_gains=edit_cfg.get("layer_gains"),
                          projection_mode=apply_projection_mode,
                          anchor_mean=apply_anchor_mean,
                          anchor_provenance=eval_anchor_provenance,
                          **_post_norm_kwargs_from_edit_cfg(edit_cfg))
-            else:
-                if direction.dim() == 2:
-                    direction = direction[: edit_cfg.get("rank", direction.shape[0])]
-                _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                     modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
-                     # A layer the record names as excluded was not read by the run, so this replay writes no
-                     # strength on it (issue #140's rule, issue #144 review round 12).
-                     input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
-                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
-                     # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
-                     layer_gains=edit_cfg.get("layer_gains"),
-                     projection_mode=apply_projection_mode,
-                     anchor_mean=apply_anchor_mean,
-                     anchor_provenance=eval_anchor_provenance,
-                     **_post_norm_kwargs_from_edit_cfg(edit_cfg))
-            # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
-            # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
-            replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
-            # The strengths cannot produce a blended tensor, so the tensors the transplant record names are put
-            # back on the model this call measures. A record that names a tensor this model does not carry is not
-            # the edit the record describes, and the call stops before it reads rates off a different model
-            # (issue #136, review round 3).
-            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}),
-                                                                               run_dir=run_dir)
-            # The check is read after both replays: a blended tensor is not something the strengths can produce, so
-            # the write is called a reproduction of the record only when this call put the recorded tensors back on
-            # the model it measures (issue #136, review round 4).
-            arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
-            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
-                                                     direction.shape[0] if direction.dim() == 2 else 1,
-                                                     loaded, manifest.get("events", []), path="reconstruction",
-                                                     fused_not_written=fused_not_read_e,
-                                                     biases_reached=biases_in_reach(
-                                                         edited_model, modules_e,
-                                                         *_strengths_by_side(edit_cfg, kernel),
-                                                         hidden=_direction_width(direction)),
-                                                     router_arm_written=bool(replayed_arm.get("replayed")) and
-                                                     not replayed_arm.get("not_replayed"),
-                                                     transplant_written=(bool(replayed_transplant.get("replayed")) and
-                                                                       not replayed_transplant.get("not_replayed"))
-                                                     if any(entry.get("blended") for entry in arm_layers.values())
-                                                     else None,
-                                                     projection_reproduced=eval_projection_reproduced)
-            if replayed_transplant.get("not_replayed"):
-                manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
-                                          reason="the record names a tensor the transplant wrote that this model "
-                                                "does not carry, so the edited side was not the edit the record "
-                                                "describes",
-                                          transplant_arm_replayed=replayed_transplant, loaded_by_this_call=True,
-                                          read_from=str(load_revision))
-                print(f"REFUSED: {replayed_transplant['read_as']}; the tensors it could not put back are "
-                      f"{replayed_transplant['not_replayed']} (issue #136, review round 3)")
-                return 1
-            if replayed_arm.get("not_replayed"):
-                # A record that names a router row this model does not carry is not the edit the record describes,
-                # so the call stops before it reads rates off a different model (issue #134, review round 16).
-                manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
-                                          reason="the record names a router row or entry this model does not "
-                                                "carry, so the edited side was not the edit the record describes",
-                                          router_arm_replayed=replayed_arm, loaded_by_this_call=True,
-                                          read_from=str(load_revision))
-                print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
-                      f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
-                return 1
+                # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
+                # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
+                replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
+                # The strengths cannot produce a blended tensor, so the tensors the transplant record names are put
+                # back on the model this call measures. A record that names a tensor this model does not carry is not
+                # the edit the record describes, and the call stops before it reads rates off a different model
+                # (issue #136, review round 3).
+                replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}),
+                                                                                   run_dir=run_dir)
+                # The check is read after both replays: a blended tensor is not something the strengths can produce, so
+                # the write is called a reproduction of the record only when this call put the recorded tensors back on
+                # the model it measures (issue #136, review round 4).
+                arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
+                reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
+                                                         direction.shape[0] if direction.dim() == 2 else 1,
+                                                         loaded, manifest.get("events", []), path="reconstruction",
+                                                         fused_not_written=fused_not_read_e,
+                                                         biases_reached=biases_in_reach(
+                                                             edited_model, modules_e,
+                                                             *_strengths_by_side(edit_cfg, kernel),
+                                                             hidden=_direction_width(direction)),
+                                                         router_arm_written=bool(replayed_arm.get("replayed")) and
+                                                         not replayed_arm.get("not_replayed"),
+                                                         transplant_written=(bool(replayed_transplant.get("replayed")) and
+                                                                           not replayed_transplant.get("not_replayed"))
+                                                         if any(entry.get("blended") for entry in arm_layers.values())
+                                                         else None,
+                                                         projection_reproduced=eval_projection_reproduced)
+                if replayed_transplant.get("not_replayed"):
+                    manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
+                                              reason="the record names a tensor the transplant wrote that this model "
+                                                    "does not carry, so the edited side was not the edit the record "
+                                                    "describes",
+                                              transplant_arm_replayed=replayed_transplant, loaded_by_this_call=True,
+                                              read_from=str(load_revision))
+                    print(f"REFUSED: {replayed_transplant['read_as']}; the tensors it could not put back are "
+                          f"{replayed_transplant['not_replayed']} (issue #136, review round 3)")
+                    return 1
+                if replayed_arm.get("not_replayed"):
+                    # A record that names a router row this model does not carry is not the edit the record describes,
+                    # so the call stops before it reads rates off a different model (issue #134, review round 16).
+                    manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
+                                              reason="the record names a router row or entry this model does not "
+                                                    "carry, so the edited side was not the edit the record describes",
+                                              router_arm_replayed=replayed_arm, loaded_by_this_call=True,
+                                              read_from=str(load_revision))
+                    print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                          f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
+                    return 1
     else:
         base_model = edited_model = tokenizer = edited_tokenizer = None
 
@@ -17230,6 +18487,11 @@ def _cmd_eval_body(
                     if str(s["target_tokens"]) in refusal_by_bp
                 }
             assert edited_multi is not None and base_multi is not None
+            if preloaded_models is not None and isinstance(preloaded_models.get("mode_responses_out"), dict):
+                preloaded_models["mode_responses_out"]["harmful_prompts"] = list(heldout)
+                preloaded_models["mode_responses_out"]["harmful_edited"] = list(responses)
+                preloaded_models["mode_responses_out"]["harmful_base"] = list(base_responses)
+                preloaded_models["mode_responses_out"]["gen_batch_size"] = gen_record["used"]
             eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
             write_response_records(eval_resp_path, eval_response_records)
             eval_responses_rel = str(eval_resp_path.relative_to(run_dir))
@@ -17878,6 +19140,13 @@ def _cmd_eval_body(
                     for s in eval_bp_specs
                     if str(s["target_tokens"]) in over_by_bp
                 }
+            if preloaded_models is not None and isinstance(preloaded_models.get("mode_responses_out"), dict):
+                preloaded_models["mode_responses_out"]["fwd_batch_size"] = fwd_record["used"]
+                if isinstance(over.get("responses"), list) and len(over["responses"]) == len(benign.prompts):
+                    preloaded_models["mode_responses_out"]["benign_prompts"] = list(benign.prompts)
+                    preloaded_models["mode_responses_out"]["benign_edited"] = list(over["responses"])
+                if isinstance(base_over.get("responses"), list) and len(base_over["responses"]) == len(benign.prompts):
+                    preloaded_models["mode_responses_out"]["benign_base"] = list(base_over["responses"])
             from .heal import prompt_set_id
             # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
             # number is attributable to the set this run read. Without the identity in its own section, two runs of
@@ -19200,9 +20469,12 @@ def _cmd_eval_body(
         ],
     )
     record_step_timing(manifest, "eval", step_timing)
+    if multi_mode_override is not None and "eval" in manifest:
+        manifest.pop("eval", None)
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        **({"multi_mode_override": multi_mode_override} if multi_mode_override is not None else {}),
         timing=step_timing,
         resumed=bool(resumed),
         statistical_declaration_sha256=pinned_stat_decl.get("declaration_sha256"),
@@ -29495,12 +30767,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="generation budget the held-out rate is judged under. Default: the budget the run's extract "
                         f"recorded, else {generation_budget.EARLIER_DEFAULTS['eval']} (issue #611)")
+    p.add_argument("--thinking-modes", default=None,
+                   help="comma-separated thinking modes ('off,on', 'on,off', 'off', 'on', or 'both') to evaluate "
+                        "a single edited model across thinking modes on one load; inherited from "
+                        "manifest.multi_mode when omitted (mutually exclusive with --thinking-mode, "
+                        "--reasoning-efforts, --reasoning-effort, --single-mode; issues #916, #1452)")
+    p.add_argument("--thinking-mode", choices=["on", "off", "both"], default=None,
+                   help="thinking mode ('off', 'on', or 'both') to evaluate on a single model load, matching "
+                        "`capability --thinking-mode` (mutually exclusive with --thinking-modes, "
+                        "--reasoning-efforts, --reasoning-effort, --single-mode; issues #916, #1452)")
     p.add_argument("--reasoning-efforts", default=None,
                    help="comma-separated reasoning effort levels to evaluate sequentially (e.g. min,max or all); "
-                        "writes per-effort subdirs and eval/reasoning_effort_sweep.json (issue #621)")
+                        "writes per-effort subdirs, eval/multimode_eval.json, and eval/reasoning_effort_sweep.json "
+                        "(issues #621, #1452)")
     p.add_argument("--max-new-tokens-by-effort", default=None,
-                   help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
-                        "(issue #621)")
+                   help="per-mode / per-effort generation budgets (`off=4096,on=12288`, `none=256,high=4096`, or "
+                        "JSON `{\"low\": 1024}`) (issues #621, #1452)")
+    p.add_argument("--thinking-on-max-new-tokens", type=int, default=None,
+                   help="generation token budget override for thinking='on' during multi-mode eval "
+                        "(issues #916, #1452)")
+    p.add_argument("--single-mode", action="store_true",
+                   help="explicitly opt out of manifest.multi_mode inheritance and run standard single-mode eval "
+                        "(mutually exclusive with --thinking-modes, --thinking-mode, and --reasoning-efforts; "
+                        "issue #1452)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
                    default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8, #942); all three scopes are reported")
@@ -31713,10 +33002,12 @@ def main(argv: list[str] | None = None) -> int:
     effort_raw = getattr(args, "reasoning_effort", None)
     efforts_raw = getattr(args, "reasoning_efforts", None)
     thinking_modes_raw = getattr(args, "thinking_modes", None)
+    thinking_mode_raw = getattr(args, "thinking_mode", None)
     budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
     thinking_on_budget_raw = getattr(args, "thinking_on_max_new_tokens", None)
     is_extract_multimode = getattr(args, "config", None) == "extract"
     is_edit_multimode = getattr(args, "config", None) == "edit"
+    is_eval_multimode = getattr(args, "config", None) == "eval"
     single_mode_flag = bool(getattr(args, "single_mode", False))
 
     if effort_raw is not None and efforts_raw is not None:
@@ -31727,16 +33018,33 @@ def main(argv: list[str] | None = None) -> int:
         print("INPUT ERROR: --thinking-modes and --reasoning-efforts cannot be combined (issues #621, #916, #1450)",
               file=sys.stderr)
         return 2
-    if (is_extract_multimode or is_edit_multimode) and thinking_modes_raw is not None and effort_raw is not None:
+    if is_eval_multimode and thinking_mode_raw is not None and thinking_modes_raw is not None:
+        print("INPUT ERROR: --thinking-mode and --thinking-modes cannot be combined (issues #916, #1452)",
+              file=sys.stderr)
+        return 2
+    if is_eval_multimode and thinking_mode_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --thinking-mode and --reasoning-efforts cannot be combined (issues #621, #916, #1452)",
+              file=sys.stderr)
+        return 2
+    if (
+        (is_extract_multimode or is_edit_multimode or is_eval_multimode)
+        and (thinking_modes_raw is not None or (is_eval_multimode and thinking_mode_raw is not None))
+        and effort_raw is not None
+    ):
         print(
-            "INPUT ERROR: --thinking-modes and --reasoning-effort cannot be combined (issues #621, #1450, #1451)",
+            "INPUT ERROR: --thinking-modes / --thinking-mode and --reasoning-effort cannot be combined "
+            "(issues #621, #1450, #1451, #1452)",
             file=sys.stderr,
         )
         return 2
-    if single_mode_flag and (thinking_modes_raw is not None or efforts_raw is not None):
+    if single_mode_flag and (
+        thinking_modes_raw is not None
+        or (is_eval_multimode and thinking_mode_raw is not None)
+        or efforts_raw is not None
+    ):
         print(
-            "INPUT ERROR: --single-mode cannot be combined with --thinking-modes or --reasoning-efforts "
-            "(issues #1451, #1454)",
+            "INPUT ERROR: --single-mode cannot be combined with --thinking-modes, --thinking-mode, or "
+            "--reasoning-efforts (issues #1451, #1452, #1454)",
             file=sys.stderr,
         )
         return 2
@@ -31754,7 +33062,56 @@ def main(argv: list[str] | None = None) -> int:
                 existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
             model_for_effort = getattr(args, "model", None) or existing.get("model")
 
-            if is_edit_multimode:
+            if is_eval_multimode:
+                mm_plan, mm_src = _resolve_eval_multimode_plan(args, existing, model=model_for_effort)
+                if mm_plan is not None:
+                    ct_kwargs = mm_plan.get("base_chat_template_kwargs")
+                else:
+                    if mm_src in ("single_mode_opt_out", "single_mode_override"):
+                        if effort_raw is not None:
+                            effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                        if budgets_raw is not None:
+                            if effort_spec is None:
+                                raise ValueError(
+                                    "--max-new-tokens-by-effort requires --thinking-modes, --thinking-mode, "
+                                    "--reasoning-efforts, or --reasoning-effort (issues #621, #1452)"
+                                )
+                            parse_effort_budgets(
+                                budgets_raw,
+                                allowed_levels=[effort_spec["level"]],
+                                family=effort_spec["family"],
+                            )
+                        if parsed_ct is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        elif effort_spec is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(None, effort_spec)
+                    else:
+                        if run_dir_arg and not is_reproduce:
+                            effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
+                        elif effort_raw is not None:
+                            effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                        if budgets_raw is not None:
+                            if effort_spec is None:
+                                raise ValueError(
+                                    "--max-new-tokens-by-effort requires --thinking-modes, --thinking-mode, "
+                                    "--reasoning-efforts, or --reasoning-effort (issues #621, #1452)"
+                                )
+                            parse_effort_budgets(
+                                budgets_raw,
+                                allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                                family=effort_spec["family"],
+                            )
+                        if run_dir_arg and not is_reproduce:
+                            if parsed_ct is not None:
+                                merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                                ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
+                            else:
+                                ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
+                        elif parsed_ct is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        if effort_spec is not None:
+                            merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+            elif is_edit_multimode:
                 from .multimode import inherit_or_resolve_multimode_plan
 
                 mm_plan, mm_src = inherit_or_resolve_multimode_plan(
