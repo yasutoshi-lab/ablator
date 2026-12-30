@@ -1177,7 +1177,30 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert mixed_caught["silent_downcast_detected"] is True
     assert mixed_caught["passed"] is False
 
-    # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys, and key-type mismatch).
+    # 3b2. Small-but-meaningful outputs (|ref| ~ 0.007..0.013, above atol*sqrt(n)): internal TF32 /
+    #      FP16-input with FP32-accumulation MUST be rejected by relative_l2_err <= rtol, while genuine
+    #      FP32 passes; BF16 3% systematic bias on |ref| <= 1 MUST also be rejected!
+    g_sm = torch.Generator().manual_seed(777)
+    a_sm = torch.randn((32, 64), generator=g_sm, dtype=torch.float64) * 0.03
+    b_sm = torch.randn((64, 32), generator=g_sm, dtype=torch.float64) * 0.03
+    ref_sm_f64 = a_sm @ b_sm  # median |ref| ~ 0.005..0.01, well above default FP32 atol=1e-4
+    cand_sm_fp32 = a_sm.to(torch.float32) @ b_sm.to(torch.float32)
+    cand_sm_fp16_in = a_sm.to(torch.float16).to(torch.float32) @ b_sm.to(torch.float16).to(torch.float32)
+
+    fp32_sm_ok = timing.audit_numerical_correctness(cand_sm_fp32, ref_sm_f64, expected_dtype=torch.float32)
+    assert fp32_sm_ok["passed"] is True
+    fp16_in_bad = timing.audit_numerical_correctness(cand_sm_fp16_in, ref_sm_f64, expected_dtype=torch.float32)
+    assert fp16_in_bad["within_tolerance"] is False
+    assert fp16_in_bad["passed"] is False
+    assert any("relative_l2_err" in f for f in fp16_in_bad["failures"])
+
+    bf16_ref = torch.linspace(0.2, 0.9, 64, dtype=torch.float64)
+    bf16_bias3pct = (bf16_ref * 1.03).to(torch.bfloat16)
+    bf16_bias_bad = timing.audit_numerical_correctness(bf16_bias3pct, bf16_ref, expected_dtype=torch.bfloat16)
+    assert bf16_bias_bad["within_tolerance"] is False
+    assert bf16_bias_bad["passed"] is False
+
+    # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
         {0: ref_f64, 1: ref_f64 * 2.0},
         {0: ref_f64, 1: ref_f64 * 2.0},
@@ -1193,12 +1216,12 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert map_key_mismatch["passed"] is False
     assert any("key mismatch" in f for f in map_key_mismatch["failures"])
     map_colliding = timing.audit_numerical_correctness(
-        {0: ref_f64, "0": ref_f64 * 2.0},
-        {0: ref_f64, "0": ref_f64 * 2.0},
+        {0: ref_f64, "0": ref_f64 * 2.0, "int:0": ref_f64 * 3.0},
+        {0: ref_f64, "0": ref_f64 * 2.0, "int:0": ref_f64 * 3.0},
         expected_dtype=torch.float64,
     )
     assert map_colliding["passed"] is True
-    assert len(map_colliding["per_tensor"]) == 2
+    assert len(map_colliding["per_tensor"]) == 3
     json.dumps(map_colliding, allow_nan=False)
 
     # 4. run_lightspeed_comparison FAILS CLOSED when check_numerical=True and outputs are non-tensors!
@@ -1926,7 +1949,9 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     for bad_kw in (
         {"sigma_threshold": 0.0},
         {"sigma_threshold": float("nan")},
+        {"sigma_threshold": True},
         {"min_speedup_margin": -0.5},
+        {"min_speedup_margin": False},
     ):
         with pytest.raises(ValueError):
             backend_trial.run_isolated_backend_comparison(
@@ -1976,3 +2001,71 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     assert subms_rec["verdict"] == "faster"  # sub-ms seconds_precise preserved!
     assert subms_rec["response_audit"]["all_exact_match"] is False
     assert subms_rec["accepted"] is False
+
+
+def test_lightspeed_multidevice_cuda_sync(monkeypatch):
+    """Synchronize the benchmarked CUDA device and all active/observed devices without touching unused GPUs."""
+    synced_calls: list[Any] = []
+    active_devs = [0, 1]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "_primary_context_devices", lambda: list(active_devs), raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synced_calls.append(device))
+
+    clk = {"t": 0.0, "i": 0}
+
+    def _ref():
+        clk["i"] += 1
+        clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
+        return None
+
+    def _cand():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        return None
+
+    # 1. Non-current GPU 1 has an active primary context -> both GPU 0 and GPU 1 synced; unused GPUs 2, 3 untouched!
+    synced_calls.clear()
+    timing.interleaved_paired_benchmark(
+        _ref,
+        _cand,
+        n_pairs=5,
+        warmup=1,
+        sync_cuda=True,
+        isolate_device_state=False,
+        timer=lambda: clk["t"],
+    )
+    assert set(synced_calls) == {0, 1}
+
+    # 2. Explicitly benchmarking device_index=2 when only device 0 is active -> syncs 0 and 2, NOT unused 1 or 3!
+    active_devs[:] = [0]
+    synced_calls.clear()
+    timing.interleaved_paired_benchmark(
+        _ref,
+        _cand,
+        n_pairs=5,
+        warmup=0,
+        device_index=2,
+        sync_cuda=True,
+        isolate_device_state=False,
+        timer=lambda: clk["t"],
+    )
+    assert set(synced_calls) == {0, 2}
+
+    # 3. Fallback path (no _primary_context_devices / _cuda_hasPrimaryContext): syncs current device + output tensor's device!
+    monkeypatch.setattr(timing, "_cuda_active_device_indices", lambda _t: None)
+    monkeypatch.setattr(timing, "_extract_cuda_device_indices", lambda out: {3} if out == "on_gpu_3" else set())
+    synced_calls.clear()
+    timing.interleaved_paired_benchmark(
+        lambda: (_ref(), "on_gpu_3")[1],
+        _cand,
+        n_pairs=5,
+        warmup=0,
+        sync_cuda=True,
+        isolate_device_state=False,
+        timer=lambda: clk["t"],
+    )
+    assert set(synced_calls) == {0, 3}

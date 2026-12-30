@@ -225,6 +225,7 @@ def run_lightspeed_comparison(
             sync_cuda=sync_cuda,
             sync_fn=sync_fn,
             timer=timer,
+            device_index=device_index,
             isolate_device_state=isolate_device_state,
             include_cuda_rng=include_cuda_rng,
             clear_cache_before_benchmark=clear_cache_before_benchmark,
@@ -304,6 +305,7 @@ def run_lightspeed_comparison(
                     sync_cuda=sync_cuda,
                     empty_cuda_cache=False,
                     include_cuda_rng=include_cuda_rng,
+                    device_index=device_index,
                 ) as canary_iso:
                     fp16_canary_audit = timing.probe_fp16_downcast_canary(
                         fp16_canary_fn,
@@ -476,9 +478,13 @@ def run_isolated_backend_comparison(
         raise ValueError(f"n_pairs must be >= {timing.MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
     if order_mode not in timing.LIGHTSPEED_ORDER_MODES:
         raise ValueError(f"order_mode must be one of {timing.LIGHTSPEED_ORDER_MODES}, got {order_mode!r}")
+    if isinstance(sigma_threshold, bool):
+        raise ValueError(f"sigma_threshold must be finite and > 0 (not bool), got {sigma_threshold!r}")
     sigma_f = float(sigma_threshold)
     if not math.isfinite(sigma_f) or sigma_f <= 0.0:
         raise ValueError(f"sigma_threshold must be finite and > 0, got {sigma_threshold!r}")
+    if isinstance(min_speedup_margin, bool):
+        raise ValueError(f"min_speedup_margin must be finite and >= 0 (not bool), got {min_speedup_margin!r}")
     margin_f = float(min_speedup_margin)
     if not math.isfinite(margin_f) or margin_f < 0.0:
         raise ValueError(f"min_speedup_margin must be finite and >= 0, got {min_speedup_margin!r}")
@@ -855,7 +861,7 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     clock_monitor = timing.GPUClockMonitor(args.device_index, enable_background_sampling=False)
-    iso = timing.DeviceStateIsolation(empty_cuda_cache=False)
+    iso = timing.DeviceStateIsolation(empty_cuda_cache=False, device_index=args.device_index)
     try:
         with clock_monitor, iso:
             engine = backend.build_vllm_engine(settings, args.model, revision=args.revision)

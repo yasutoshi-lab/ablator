@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 
@@ -1654,6 +1654,7 @@ def restore_device_state(
     *,
     sync_cuda: bool = True,
     empty_cuda_cache: bool = False,
+    device_index: int | None = None,
 ) -> dict[str, Any]:
     """Diff current PyTorch/CUDA state against ``snapshot``, restore all captured state, and verify."""
     import torch
@@ -2038,7 +2039,7 @@ def restore_device_state(
     try:
         if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
             if sync_cuda:
-                torch.cuda.synchronize()
+                _sync_cuda_devices(torch, device_index=device_index)
                 cuda_synced = True
             if empty_cuda_cache:
                 torch.cuda.empty_cache()
@@ -2079,10 +2080,12 @@ class DeviceStateIsolation:
         sync_cuda: bool = True,
         empty_cuda_cache: bool = False,
         include_cuda_rng: bool | None = None,
+        device_index: int | None = None,
     ) -> None:
         self.sync_cuda = bool(sync_cuda)
         self.empty_cuda_cache = bool(empty_cuda_cache)
         self.include_cuda_rng = include_cuda_rng
+        self.device_index = device_index
         self._snapshot: dict[str, Any] | None = None
         self.report: dict[str, Any] = {
             "device_state_restored": False,
@@ -2108,6 +2111,7 @@ class DeviceStateIsolation:
                 self._snapshot,
                 sync_cuda=self.sync_cuda,
                 empty_cuda_cache=self.empty_cuda_cache,
+                device_index=self.device_index,
             )
         return False
 
@@ -2346,12 +2350,98 @@ def evaluate_paired_significance(
     }
 
 
-def _default_cuda_sync() -> None:
+def _cuda_active_device_indices(torch_mod: Any) -> list[int] | None:
+    """Return CUDA device indices currently holding a primary context (read-only, never initializes GPUs)."""
+    primary_fn = getattr(torch_mod.cuda, "_primary_context_devices", None)
+    if callable(primary_fn):
+        try:
+            return [int(d) for d in primary_fn()]
+        except Exception:  # noqa: BLE001
+            pass
+    has_ctx = getattr(getattr(torch_mod, "_C", None), "_cuda_hasPrimaryContext", None)
+    if callable(has_ctx):
+        try:
+            return [int(d) for d in range(int(torch_mod.cuda.device_count())) if has_ctx(d)]
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _extract_cuda_device_indices(value: Any) -> set[int]:
+    """Extract logical CUDA device indices from any CUDA tensor(s) in ``value`` without initializing CUDA."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return set()
+    found: set[int] = set()
+    stack: list[Any] = [value]
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, torch_mod.Tensor):
+            if item.is_cuda and item.device.index is not None:
+                found.add(int(item.device.index))
+            continue
+        oid = id(item)
+        if oid in seen:
+            continue
+        if isinstance(item, Mapping):
+            seen.add(oid)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            seen.add(oid)
+            stack.extend(item)
+    return found
+
+
+def _sync_cuda_devices(
+    torch_mod: Any,
+    *,
+    device_index: int | None = None,
+    extra_devices: Iterable[int] = (),
+) -> None:
+    """Synchronize the benchmarked CUDA device and every active/observed CUDA device without stray contexts."""
+    n_devs = int(torch_mod.cuda.device_count())
+    if n_devs <= 0:
+        return
+    targets: set[int] = set()
+    active = _cuda_active_device_indices(torch_mod)
+    if active is not None:
+        for d in active:
+            if 0 <= int(d) < n_devs:
+                targets.add(int(d))
+    else:
+        try:
+            cur = int(torch_mod.cuda.current_device())
+            if 0 <= cur < n_devs:
+                targets.add(cur)
+        except Exception:  # noqa: BLE001
+            pass
+    if device_index is not None and not isinstance(device_index, bool):
+        d_idx = int(device_index)
+        if 0 <= d_idx < n_devs:
+            targets.add(d_idx)
+    for d in extra_devices:
+        if not isinstance(d, bool):
+            d_idx = int(d)
+            if 0 <= d_idx < n_devs:
+                targets.add(d_idx)
+    if not targets:
+        torch_mod.cuda.synchronize()
+        return
+    for d_idx in sorted(targets):
+        torch_mod.cuda.synchronize(d_idx)
+
+
+def _default_cuda_sync(
+    device_index: int | None = None,
+    *,
+    extra_devices: Iterable[int] = (),
+) -> None:
     try:
         import torch
 
         if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
-            torch.cuda.synchronize()
+            _sync_cuda_devices(torch, device_index=device_index, extra_devices=extra_devices)
     except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
         pass
 
@@ -2401,6 +2491,7 @@ def interleaved_paired_benchmark(
     sync_cuda: bool = True,
     sync_fn: Callable[[], None] | None = None,
     timer: Callable[[], float] | None = None,
+    device_index: int | None = None,
     isolate_device_state: bool = True,
     include_cuda_rng: bool | None = None,
     clear_cache_before_benchmark: bool = False,
@@ -2431,19 +2522,23 @@ def interleaved_paired_benchmark(
     n_pairs_i = int(n_pairs)
     warmup_i = int(warmup)
     clock = timer if timer is not None else time.perf_counter
+    observed_cuda_devices: set[int] = set()
     if sync_fn is not None:
-        sync = sync_fn
+        def _sync(extra: Iterable[int] = ()) -> None:
+            sync_fn()
     elif sync_cuda:
-        sync = _default_cuda_sync
+        def _sync(extra: Iterable[int] = ()) -> None:
+            _default_cuda_sync(device_index=device_index, extra_devices=extra)
     else:
-        sync = lambda: None  # noqa: E731
+        def _sync(extra: Iterable[int] = ()) -> None:
+            return None
 
     if clear_cache_before_benchmark and sync_cuda:
         try:
             import torch
 
             if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
-                torch.cuda.synchronize()
+                _sync_cuda_devices(torch, device_index=device_index)
                 torch.cuda.empty_cache()
         except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
             pass
@@ -2455,18 +2550,23 @@ def interleaved_paired_benchmark(
                 sync_cuda=sync_cuda,
                 empty_cuda_cache=False,
                 include_cuda_rng=include_cuda_rng,
+                device_index=device_index,
             ) as iso:
-                sync()
+                _sync(observed_cuda_devices)
                 t0 = float(clock())
                 out = fn()
-                sync()
+                if sync_cuda and sync_fn is None:
+                    observed_cuda_devices.update(_extract_cuda_device_indices(out))
+                _sync(observed_cuda_devices)
                 t1 = float(clock())
             iso_report: dict[str, Any] | None = iso.report
         else:
-            sync()
+            _sync(observed_cuda_devices)
             t0 = float(clock())
             out = fn()
-            sync()
+            if sync_cuda and sync_fn is None:
+                observed_cuda_devices.update(_extract_cuda_device_indices(out))
+            _sync(observed_cuda_devices)
             t1 = float(clock())
             iso_report = None
         if not math.isfinite(t0) or not math.isfinite(t1):
@@ -2891,12 +2991,16 @@ def _audit_single_tensor(
             ref_sq_sum = float((ref_f64 * ref_f64).sum().item())
             diff_l2 = math.sqrt(max(0.0, diff_sq_sum))
             ref_l2 = math.sqrt(max(0.0, ref_sq_sum))
+            atol_l2 = eff_atol * math.sqrt(float(numel))
             if ref_l2 > 0.0:
                 relative_l2_err = float(diff_l2 / ref_l2)
+                # Honor atol when ||ref||_2 lies within the absolute-tolerance floor (e.g. ref=1e-8
+                # vs cand=0 with atol=1e-6), while preserving strict relative_l2_err <= rtol above
+                # that floor to catch internal TF32 / FP16-input mantissa degradation on small outputs.
+                within_rel = (ref_l2 <= atol_l2) or (relative_l2_err <= eff_rtol)
             else:
                 relative_l2_err = 0.0 if diff_l2 == 0.0 else float(diff_l2)
-            l2_tol = eff_atol * math.sqrt(float(numel)) + eff_rtol * ref_l2
-            within_rel = diff_l2 <= l2_tol
+                within_rel = True
             elem_tol = eff_atol + eff_rtol * ref_f64.abs()
             within_elem = bool((abs_diff <= elem_tol).all().item())
             within_tolerance = bool(within_elem and within_rel)
@@ -2907,8 +3011,8 @@ def _audit_single_tensor(
                 )
             if not within_rel:
                 failures.append(
-                    f"l2 error={diff_l2:.6g} (relative_l2_err={relative_l2_err:.6g}) exceeds "
-                    f"atol*sqrt(n) + rtol*||ref||_2={l2_tol:.6g}"
+                    f"relative_l2_err={relative_l2_err:.6g} exceeds rtol={eff_rtol:.6g} "
+                    f"(||ref||_2={ref_l2:.6g} > atol*sqrt(n)={atol_l2:.6g})"
                 )
 
     passed = (
@@ -3001,14 +3105,17 @@ def audit_numerical_correctness(
         for k in ordered_keys:
             s = str(k)
             str_counts[s] = str_counts.get(s, 0) + 1
-        items = [
-            (
-                f"{type(k).__name__}:{k!r}" if str_counts[str(k)] > 1 else str(k),
-                candidate[k],
-                reference[k],
-            )
-            for k in ordered_keys
-        ]
+        used_labels: set[str] = set()
+        items = []
+        for k in ordered_keys:
+            base_label = f"{type(k).__name__}:{k!r}" if str_counts[str(k)] > 1 else str(k)
+            label = base_label
+            suffix = 2
+            while label in used_labels:
+                label = f"{base_label}#{suffix}"
+                suffix += 1
+            used_labels.add(label)
+            items.append((label, candidate[k], reference[k]))
         is_mapping = True
     elif (
         isinstance(candidate, Sequence)
