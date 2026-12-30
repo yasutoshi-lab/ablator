@@ -1636,10 +1636,27 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     efforts_events = [
         e for e in all_events if e.get("status") == "ok" and e.get("event") == "eval_efforts"
     ]
-    if has_single_mode_eval_override(manifest, wanted_arm, current_edit):
-        # A later `eval --single-mode` superseded any leftover multi-mode sub-run directories on disk (#1452, #1453).
+    latest_mm_pos = (
+        next((i for i, e in enumerate(all_events) if e is unified_mm_events[-1]), None)
+        if unified_mm_events
+        else None
+    )
+    later_single_eval = (
+        latest_mm_pos is not None
+        and any(
+            e.get("status") == "ok"
+            and e.get("event") == "eval"
+            and not _is_unified_multimode_eval_event(e)
+            and (wanted_arm is None or (e.get("details") or {}).get("arm") in (None, wanted_arm))
+            for e in all_events[latest_mm_pos + 1:]
+        )
+    )
+    if has_single_mode_eval_override(manifest, wanted_arm, current_edit) or later_single_eval:
+        # A later single-mode eval (explicit `--single-mode` or plain `eval` after a flag-driven multi-mode eval)
+        # superseded any leftover multi-mode records, sweep JSON, and sub-run directories on disk (#1452, #1453).
         override_reason = "a later single-mode eval superseded the earlier multi-mode evaluation"
         out["multimode_eval"] = override_reason
+        out["reasoning_effort_sweep"] = override_reason
         for prefix in _multimode_eval_key_prefixes(manifest):
             out[prefix] = override_reason
     elif unified_mm_events:
@@ -1716,9 +1733,11 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
                             sec_rec = json.loads(sec_path.read_text(encoding="utf-8"))
                         except (OSError, ValueError):
                             sec_rec = None
+                        # Sections like `paired_metrics.json` do not write `measured_by.events_before`; validate
+                        # `events_before` whenever present without falsely rejecting sections that never write it.
                         ok_sec, sec_reason = verify_subrun_section_attribution(
                             sub_dir, sec_name, sec_rec if isinstance(sec_rec, Mapping) else None,
-                            wanted_arm, current_edit,
+                            wanted_arm, current_edit, require_events_before=False,
                         )
                         if not ok_sec:
                             stem = fname.rsplit(".", 1)[0]
@@ -6021,7 +6040,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         lines += ["", *screening_section]
     effort_section = format_reasoning_effort_section(
         run_dir,
-        include_eval_sweep=(mm_eval is None or mm_eval.get("kind") != "reasoning_efforts"),
+        include_eval_sweep=(
+            "reasoning_effort_sweep" not in left_out
+            and (mm_eval is None or mm_eval.get("kind") != "reasoning_efforts")
+        ),
     )
     if effort_section:
         lines += ["", *effort_section]
@@ -8456,6 +8478,32 @@ def _is_multimode_subrun_eval_key(key: str, manifest: Mapping[str, Any] | None =
     return False
 
 
+def _event_time_lt(t_eval: Any, t_ref: Any) -> bool:
+    """Return True when recorded event timestamp `t_eval` strictly predates `t_ref` (ISO-8601 or synthetic `t<N>`)."""
+    if not isinstance(t_eval, str) or not isinstance(t_ref, str):
+        return False
+    s_eval, s_ref = t_eval.strip(), t_ref.strip()
+    if not s_eval or not s_ref:
+        return False
+    from datetime import datetime, timezone
+
+    try:
+        dt_eval = datetime.fromisoformat(s_eval.replace("Z", "+00:00"))
+        dt_ref = datetime.fromisoformat(s_ref.replace("Z", "+00:00"))
+        if dt_eval.tzinfo is None:
+            dt_eval = dt_eval.replace(tzinfo=timezone.utc)
+        if dt_ref.tzinfo is None:
+            dt_ref = dt_ref.replace(tzinfo=timezone.utc)
+        return dt_eval < dt_ref
+    except ValueError:
+        pass
+    m_eval = re.match(r"^t(\d+)(?:$|[^0-9])", s_eval)
+    m_ref = re.match(r"^t(\d+)(?:$|[^0-9])", s_ref)
+    if m_eval and m_ref:
+        return int(m_eval.group(1)) < int(m_ref.group(1))
+    return False
+
+
 def verify_subrun_section_attribution(
     sub_dir: Path,
     section: str,
@@ -8464,6 +8512,7 @@ def verify_subrun_section_attribution(
     parent_current_edit: Mapping[str, Any] | None,
     *,
     require_suite: str | None = None,
+    require_events_before: bool = True,
 ) -> tuple[bool, str]:
     """Verify a #1452 per-mode sub-run's `manifest.yaml`, producer, arm, parent edit freshness, and `events_before`."""
     from .publish import measured_the_edit
@@ -8511,12 +8560,77 @@ def verify_subrun_section_attribution(
             f"sub-run {sub_dir.name} `{section}` measured an earlier edit than the current parent edit",
         )
     sub_prod_pos = next((i for i, e in enumerate(sub_events) if e is sub_producer), None)
+    if sub_prod_pos is None:
+        return False, f"sub-run {sub_dir.name} `{section}` producer missing from sub-run events"
+
+    # Under #1452 `--resume` after a newer edit/save, `sub_manifest['events']` is rebuilt as
+    # `parent_non_eval_events + prior_sub_events`, placing older sub-run evals after the newer edit/save.
+    # Catch stale prior sub-run events via timestamp order, intervening edits/saves after `events_before`,
+    # and `resume_conditions.edited_side` agreement against the current `refusal.json` (Claude R4 Major 1).
+    if parent_current_edit is not None and _event_time_lt(sub_producer.get("time"), parent_current_edit.get("time")):
+        return (
+            False,
+            (
+                f"sub-run {sub_dir.name} `{section}` ({sub_producer.get('time')}) predates the current edit "
+                f"({parent_current_edit.get('time')})"
+            ),
+        )
+    if (sub_producer.get("details") or {}).get("weights_source") == "artifact":
+        latest_save = next(
+            (
+                e for e in reversed(sub_events[:sub_prod_pos])
+                if e.get("event") in ("save", "export")
+                and e.get("status") == "ok"
+                and (e.get("details") or {}).get("format") != "adapter"
+            ),
+            None,
+        )
+        if latest_save is not None and _event_time_lt(sub_producer.get("time"), latest_save.get("time")):
+            return (
+                False,
+                (
+                    f"sub-run {sub_dir.name} `{section}` ({sub_producer.get('time')}) predates the latest artifact "
+                    f"save ({latest_save.get('time')})"
+                ),
+            )
+
+    sec_rc = (section_record or {}).get("resume_conditions") if isinstance(section_record, Mapping) else None
+    sec_edited_side = sec_rc.get("edited_side") if isinstance(sec_rc, Mapping) else None
+    if section != "refusal" and sec_edited_side is not None:
+        ref_p = sub_dir / "eval" / "refusal.json"
+        if ref_p.is_file():
+            try:
+                ref_loaded = json.loads(ref_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                ref_loaded = None
+            ref_rc = ref_loaded.get("resume_conditions") if isinstance(ref_loaded, Mapping) else None
+            ref_edited_side = ref_rc.get("edited_side") if isinstance(ref_rc, Mapping) else None
+            if ref_edited_side is not None and sec_edited_side != ref_edited_side:
+                return (
+                    False,
+                    f"sub-run {sub_dir.name} `{section}` measured different edited weights than the current refusal evaluation",
+                )
+
     sub_pos = ((section_record or {}).get("measured_by") or {}).get("events_before")
-    if not isinstance(sub_pos, int) or sub_prod_pos is None:
+    if isinstance(sub_pos, int):
+        if any(
+            _applied_edit(e, None)
+            or (
+                e.get("event") in ("save", "export")
+                and e.get("status") == "ok"
+                and (e.get("details") or {}).get("format") != "adapter"
+            )
+            for e in sub_events[sub_pos:sub_prod_pos]
+        ):
+            return (
+                False,
+                f"sub-run {sub_dir.name} `{section}` predates a later edit or save inserted before its event",
+            )
+        writer = next((i for i, e in enumerate(sub_events) if i >= sub_pos and e.get("event") == "eval"), None)
+        if writer is None or writer != sub_prod_pos or sub_events[writer].get("status") != "ok":
+            return False, f"sub-run {sub_dir.name} `{section}` record is not the one its last eval wrote"
+    elif require_events_before:
         return False, f"sub-run {sub_dir.name} `{section}` record lacks measured_by.events_before"
-    writer = next((i for i, e in enumerate(sub_events) if i >= sub_pos and e.get("event") == "eval"), None)
-    if writer is None or writer != sub_prod_pos or sub_events[writer].get("status") != "ok":
-        return False, f"sub-run {sub_dir.name} `{section}` record is not the one its last eval wrote"
     return True, "ok"
 
 
@@ -8983,8 +9097,12 @@ def evaluate_multimode_gate(
     if not unified_gate_ok or passed:
         for r in gate_block.get("reasons") or []:
             rs = str(r)
-            if rs and rs not in overall_reasons:
-                overall_reasons.append(rs)
+            if not rs or rs in overall_reasons:
+                continue
+            # Avoid printing contradictory recorded `"no criterion"` placeholders when criteria were verified (Nit 5).
+            if (failed_modes or passed) and "no criterion" in rs.lower():
+                continue
+            overall_reasons.append(rs)
 
     verdict = "PASS" if passed else ("FAIL" if (failed_modes or not unified_gate_ok) else "NOT DECIDED")
     return {

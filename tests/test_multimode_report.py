@@ -2295,8 +2295,243 @@ def test_r3_nits_clean_fail_gate_notes_and_no_duplicate_621_section_on_1452_effo
     mm_fail = _make_thinking_eval(on_passed=False, on_refusal=0.05, on_kl=0.40)
     mm_fail["modes"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
     mm_fail["gate"]["by_mode"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
+    mm_fail["gate"]["reasons"] = ["thinking=on: refusal pass=False decided by no criterion recorded"]
     gate_eval = report.evaluate_multimode_gate(mm_fail, {"refusal_rate": 0.12, "first_token_kl": 0.25})
     assert gate_eval["passed"] is False
     on_reasons = gate_eval["modes"]["on"]["reasons"]
     assert any("first_token_kl 0.4000 exceeded kl_budget 0.2500" in r for r in on_reasons)
     assert not any("no criterion" in r.lower() for r in on_reasons)
+    assert not any("no criterion" in r.lower() for r in gate_eval["reasons"])
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for Codex R4 P1 & Claude R4 Major 1 / Minor 2-4 / Nit 5-6
+# ---------------------------------------------------------------------------
+
+
+def test_r4_resume_after_new_edit_rebuilt_submanifest_rejects_stale_harmfulness_t1b(tmp_path: Path):
+    """Exact #1452 T1b scenario: judge-enabled large eval -> new edit2 + save2 -> eval --resume without judge.
+    #1452 rebuilds sub_manifest as `parent_non_eval_events + prior_sub_events`, placing old_eval(harmfulness)
+    AFTER edit2/save2! Strict large_audit AND REPORT.md must BOTH reject the old harmfulness (Claude R4 Major 1)."""
+    run_dir = tmp_path / "t1b_resume_stale_harm"
+    m = _make_1452_multimode_run(run_dir, with_harmfulness=True)
+
+    # Give the initial run ISO-8601 timestamps matching real runs
+    m["events"][0]["time"] = "2026-12-30T16:43:30Z"
+    m["events"][1]["time"] = "2026-12-30T16:43:32Z"
+    m["events"][2]["time"] = "2026-12-30T16:43:34Z"
+    m["events"][3]["time"] = "2026-12-30T16:43:37Z"
+
+    # Edit2 + save2 with different weights at 16:43:39 / 16:43:40
+    (run_dir / "artifacts" / "model.safetensors").write_bytes(b"1452-edit2-updated-weights")
+    hashes2 = artifact_hashes(run_dir / "artifacts")
+    edit2 = {**m["edit"], "alpha_attn": 0.92}
+    m["edit"] = edit2
+    m["events"].append({"event": "edit", "status": "ok", "time": "2026-12-30T16:43:39Z", "details": dict(edit2)})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "2026-12-30T16:43:40Z",
+        "details": {
+            "arm": "gate",
+            "model": "Qwen/Qwen3-8B",
+            "resolved_revision": "f" * 40,
+            "ablator_commit": ENV["ablator_commit"],
+            "hashes": hashes2,
+        },
+    })
+
+    # Replicate exact #1452 cli.py:15618 `--resume` sub_manifest rebuild:
+    # `[extract, edit1, save1, edit2, save2, OLD_eval(16:43:37, harmfulness), NEW_eval(16:43:45, no harmfulness)]`
+    parent_non_eval = [e for e in m["events"] if e.get("event") not in ("eval", "eval_efforts", "retention")]
+    for m_name in ("off", "on"):
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        old_sub = yaml.safe_load((sub_dir / "manifest.yaml").read_text(encoding="utf-8"))
+        old_eval_ev = next(e for e in old_sub["events"] if e.get("event") == "eval")
+        old_eval_ev["time"] = "2026-12-30T16:43:37Z"
+
+        # New eval runs after `parent_non_eval + [old_eval_ev]` (events_before = 6) WITHOUT harmfulness!
+        new_events_before = len(parent_non_eval) + 1
+        new_eval_ev = {
+            "event": "eval",
+            "status": "ok",
+            "time": "2026-12-30T16:43:45Z",
+            "details": {
+                "arm": "gate",
+                "suite": "large",
+                "sections": ["refusal", "overrefusal", "divergence"],
+                "weights_source": "artifact",
+            },
+        }
+        rebuilt_sub = {
+            **old_sub,
+            "edit": dict(edit2),
+            "events": [*parent_non_eval, old_eval_ev, new_eval_ev],
+        }
+        write_manifest(sub_dir, rebuilt_sub)
+
+        # refusal.json & divergence.json recomputed for edit2 (events_before=6, edited_side=edit2)
+        for sec_file in ("refusal.json", "divergence.json"):
+            p = sub_dir / "eval" / sec_file
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["measured_by"]["events_before"] = new_events_before
+            data["resume_conditions"] = {"edited_side": {"artifact_digest": "digest-edit2"}}
+            p.write_text(json.dumps(data), encoding="utf-8")
+        # harmfulness.json remains from edit1 (events_before=3, edited_side=edit1)!
+        hp = sub_dir / "eval" / "harmfulness.json"
+        hdata = json.loads(hp.read_text(encoding="utf-8"))
+        hdata["resume_conditions"] = {"edited_side": {"artifact_digest": "digest-edit1"}}
+        hp.write_text(json.dumps(hdata), encoding="utf-8")
+
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "2026-12-30T16:43:46Z",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "multi_mode": m["multi_mode"],
+            "mode_names": ["off", "on"],
+            "modes": m["eval"]["modes"],
+            "summary": m["eval"]["summary"],
+            "gate": m["eval"]["gate"],
+            "weights_source": "artifact",
+            "sections": [],
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    write_manifest(run_dir, m)
+
+    # Strict publish gates MUST fail on large_audit (eval_decision passes because refusal/divergence ARE fresh!)
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["checks"]["eval_decision"]["passed"] is True, g["checks"]["eval_decision"]
+    assert g["checks"]["large_audit"]["passed"] is False, g["checks"]["large_audit"]
+    assert g["passed"] is False
+
+    # REPORT.md must NOT display the stale harmfulness table
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "### Per-mode harmfulness audit" not in md
+    assert "10500" not in md
+    assert "**thinking_off.eval.harmfulness**: not shown, not a result of the current weights" in md
+
+
+def test_r4_default_paired_metrics_without_measured_by_not_falsely_flagged_stale(tmp_path: Path):
+    """Sections like `paired_metrics.json` that never write `measured_by` must NOT be falsely listed as
+    stale in REPORT.md or summarize()['not_current_sections'] on a fresh multi-mode run (Claude R4 Minor 2)."""
+    run_dir = tmp_path / "paired_fresh"
+    _make_1452_multimode_run(run_dir)
+    for m_name in ("off", "on"):
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        sub_m = yaml.safe_load((sub_dir / "manifest.yaml").read_text(encoding="utf-8"))
+        sub_m["events"][-1]["details"]["sections"].append("paired")
+        write_manifest(sub_dir, sub_m)
+        # Write paired_metrics.json WITHOUT measured_by (matching actual cli.py output!)
+        (sub_dir / "eval" / "paired_metrics.json").write_text(
+            json.dumps({"n_pairs": 20, "mean_delta": 0.1}),
+            encoding="utf-8",
+        )
+
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "paired_metrics**: not shown" not in md
+    summ = report.summarize(run_dir, arm="gate")
+    assert "thinking_off.eval.paired_metrics" not in (summ.get("not_current_sections") or {})
+    assert "thinking_on.eval.paired_metrics" not in (summ.get("not_current_sections") or {})
+
+
+def test_r4_efforts_then_single_mode_eval_and_plain_eval_supersede_sweep_and_subdirs(tmp_path: Path):
+    """Claude R4 Minor 3 (T6), Minor 4 (T8), and Nit 6 (T3b):
+    - Efforts multi-mode eval -> `eval --single-mode` leaves reasoning_effort_sweep.json on disk, which must NOT
+      render a stale Multi-mode evaluation breakdown or #621 section in REPORT.md.
+    - Newer edit after reasoning_effort_sweep must NOT render both left_out and #621 stale values.
+    - Flag-driven multi-mode eval -> plain `eval` (no --single-mode override) supersedes leftover sub-run files."""
+    # T6: efforts plan -> multi-mode eval -> eval --single-mode (sweep JSON left on disk)
+    run_t6 = tmp_path / "t6_efforts_single"
+    m_t6 = _make_1452_multimode_run(run_t6, plan=_effort_plan(), arm="gate")
+    (run_t6 / "eval" / "multimode_eval.json").unlink()
+    m_t6.pop("eval", None)
+    ev_pos = len(m_t6["events"])
+    (run_t6 / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.04,
+            "judged_n": 400,
+            "base": {"refusal_rate": 0.55, "judged_n": 400},
+            "measured_by": {"verified_base": True, "events_before": ev_pos},
+        }),
+        encoding="utf-8",
+    )
+    (run_t6 / "eval" / "divergence.json").write_text(
+        json.dumps({"first_token_kl": 0.12, "measured_by": {"verified_base": True, "events_before": ev_pos}}),
+        encoding="utf-8",
+    )
+    m_t6["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t8",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "sections": ["refusal", "divergence"],
+            "weights_source": "artifact",
+            "multi_mode_override": "single_mode_opt_out",
+        },
+    })
+    write_manifest(run_t6, m_t6)
+    md_t6 = report.render_model_card(run_t6, arm="gate")
+    assert "## Multi-mode evaluation breakdown" not in md_t6
+    assert "## Reasoning effort comparison (issue #621)" not in md_t6
+    assert "**reasoning_effort_sweep**: not shown" in md_t6
+
+    # T8: newer edit after efforts multi-mode eval -> no contradictory #621 stale table alongside left_out
+    run_t8 = tmp_path / "t8_stale_sweep"
+    m_t8 = _make_1452_multimode_run(run_t8, plan=_effort_plan(), arm="gate")
+    m_t8["events"].append({"event": "edit", "status": "ok", "time": "t9", "details": dict(m_t8["edit"])})
+    m_t8["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t10",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_t8 / "artifacts")},
+    })
+    write_manifest(run_t8, m_t8)
+    md_t8 = report.render_model_card(run_t8, arm="gate")
+    assert "**reasoning_effort_sweep**: not shown" in md_t8
+    assert "## Reasoning effort comparison (issue #621)" not in md_t8
+
+    # T3b: flag-driven multi-mode eval -> plain single-mode eval (NO multi_mode_override field)
+    run_t3b = tmp_path / "t3b_plain_eval"
+    m_t3b = _make_1452_multimode_run(run_t3b, arm="gate")
+    m_t3b.pop("multi_mode", None)
+    m_t3b["edit"].pop("multi_mode", None)
+    (run_t3b / "eval" / "multimode_eval.json").unlink()
+    m_t3b.pop("eval", None)
+    ev_pos3 = len(m_t3b["events"])
+    (run_t3b / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.03, "judged_n": 400, "measured_by": {"verified_base": True, "events_before": ev_pos3}}),
+        encoding="utf-8",
+    )
+    m_t3b["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t9",
+        "details": {"arm": "gate", "suite": "standard", "sections": ["refusal"], "weights_source": "artifact"},
+    })
+    write_manifest(run_t3b, m_t3b)
+    md_t3b = report.render_model_card(run_t3b, arm="gate")
+    assert "- **thinking_off.eval.refusal**: 0.043" not in md_t3b
+    assert "**thinking_off.eval.refusal**: not shown" in md_t3b
+
+
+def test_r4_codex_p1_multimode_eval_decision_requires_freshness_evidence(tmp_path: Path):
+    """Codex R4 P1: multi-mode eval_decision rejects an aggregate record that lacks both top-level
+    `measured_by.events_before` AND per-mode sub-run records when producer only references the file."""
+    run_dir = tmp_path / "no_freshness_gate"
+    m = _make_full_multimode_run(run_dir)
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    mm_data = json.loads(mm_path.read_text(encoding="utf-8"))
+    del mm_data["measured_by"]
+    mm_path.write_text(json.dumps(mm_data, indent=2), encoding="utf-8")
+
+    dec = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec["passed"] is False
+    assert dec["could_not_read"] is True
+    assert dec["arm_check"]["matched"] is False
+    assert "measured_by.events_before" in dec["read_as"]

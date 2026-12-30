@@ -628,7 +628,7 @@ def _multimode_eval_decision(
         written=None,
         record=mm_eval,
         require_after_save=False,
-        require_events_before=False,
+        require_events_before=True,
         run_dir=run_dir,
     )
     summary = mm_eval.get("summary") if isinstance(mm_eval.get("summary"), dict) else {}
@@ -933,7 +933,7 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
                 None,
                 mm_eval,
                 require_after_save=False,
-                require_events_before=False,
+                require_events_before=True,
                 run_dir=run_dir,
             )
         producer_pos = next((i for i, e in enumerate(all_events) if e is producer), None) if producer is not None else None
