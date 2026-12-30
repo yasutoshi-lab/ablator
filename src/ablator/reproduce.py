@@ -31,7 +31,9 @@ STRICT_MODES = ("same", "names_only")
 NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
                 # The eval flags a call named that set nothing: a replay does not restore them, so the original's
                 # names are not a condition the replay could differ on (PR #784 review round 3).
-                "flags_not_read")
+                "flags_not_read",
+                # Non-deterministic transformers MXFP4 residual CPU-to-GPU transfer telemetry (issue #1445).
+                "auto_dequant_device_transfer")
 # The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).

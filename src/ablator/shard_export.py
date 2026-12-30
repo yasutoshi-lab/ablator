@@ -585,6 +585,21 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     quantized = quantized_checkpoint(artifact, mapping)
     if quantized:
+        from .dequantize import detect_auto_dequant_plan
+
+        auto_plan = detect_auto_dequant_plan(shard_cfg)
+        if auto_plan is not None:
+            return {
+                "path": str(out),
+                "streamed": False,
+                "auto_dequant_format": auto_plan.format,
+                "reason": (
+                    f"the checkpoint is {auto_plan.format.upper()}-quantized ({quantized}) and cannot be edited "
+                    "shard-by-shard in place; use whole-model export (`ablator export` without `--streaming`) or "
+                    "`ablator edit --save` so ablator auto-dequantizes the weights to BF16 before editing and writes "
+                    "an unquantized BF16 checkpoint (issue #1445)"
+                ),
+            }
         # The shard path writes the stored values as BF16: a quantized tensor's values without its scales are not the
         # weights, and the config would still name the quantization (issue #965).
         return {"path": str(out), "streamed": False,

@@ -1772,6 +1772,9 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
         enable_prompt_tokens_details = True
         max_logprobs = 200 if max_logprobs is None else int(max_logprobs)
 
+    from .dequantize import refuse_if_external_quantized_checkpoint
+
+    refuse_if_external_quantized_checkpoint(model, revision, context="vllm_serve_args")
     args = [str(model), "--dtype", "bfloat16"]
     if revision:
         args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
@@ -2260,6 +2263,9 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
     function takes no device: vLLM picks its card from the visible-device mapping the process has when CUDA is
     first initialised, so the caller establishes that mapping before the engine is built (issue #125, issue #197).
     """
+    from .dequantize import refuse_if_external_quantized_checkpoint
+
+    refuse_if_external_quantized_checkpoint(model, revision, context="build_vllm_engine")
     from vllm import LLM  # lazy: a host without vLLM still runs the HF path
 
     # vLLM chooses its card from the visible-device mapping the process has when CUDA is first initialised, and
@@ -2294,6 +2300,9 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
     adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
     string, because the string is what the harness actually loaded with.
     """
+    from .dequantize import refuse_if_external_quantized_checkpoint
+
+    refuse_if_external_quantized_checkpoint(model, revision, context="model_args_for")
     if settings.get("speculative_config"):
         raise ValueError("lm-eval's comma-separated --model_args cannot encode vLLM's nested speculative_config dict; "
                          "use vllm_serve_args() or build_vllm_engine() instead (issue #1116)")

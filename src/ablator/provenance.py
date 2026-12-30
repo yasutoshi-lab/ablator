@@ -19,6 +19,11 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .artifacts import check_message
+from .dequantize import (
+    finalize_loaded_model_quantization,
+    prepare_quantization_for_load,
+    unpack_from_pretrained_result,
+)
 
 BF16 = torch.bfloat16
 
@@ -932,6 +937,10 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     auto_cls, loader_name, artifact_cfg = _auto_model_loader_and_config_for_path(
         artifact, trust_remote_code=trust_remote_code
     )
+    # Saved/exported edited artifacts are pure unquantized BF16 (never auto-dequantized here; issues #965, #1445).
+    art_quant = quantization_named_by(artifact_cfg) or quantized_files(str(artifact))
+    if art_quant:
+        refuse_quantized(str(artifact), art_quant)
     ple_plan = None
     if artifact_cfg is not None:
         device, cap, ple_plan = _plan_no_placement_device_map(
@@ -1508,8 +1517,9 @@ def load_model_and_tokenizer(
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer).
 
-    A checkpoint whose config names a quantization is refused before its weights load: transformers would load it in
-    that quantization, whatever dtype is asked for (issue #965).
+    Supported pre-quantized checkpoints (e.g. MXFP4; issue #1445) are automatically dequantized to BF16 on load and
+    verified to hold unquantized BF16 parameters with no remaining `quantization_config`. Unsupported quantized
+    checkpoints (FP8, AWQ, GPTQ, BNB, etc.) are refused fail-closed before their weights load (issue #965).
     """
     from transformers import AutoConfig
 
@@ -1522,9 +1532,7 @@ def load_model_and_tokenizer(
     except Exception as exc:  # noqa: BLE001
         _maybe_raise_qwen4_config_error(exc, source)
         raise
-    named_by = quantization_named_by(config) or quantized_files(source, revision)
-    if named_by:
-        refuse_quantized(source, named_by)
+    dequant_plan, dequant_kwargs = prepare_quantization_for_load(source, config, revision=revision)
     from .cuda_oom import disk_offload_folder, load_checked, plan_load
 
     cap = max_memory if max_memory is not None else max_memory_for_load()
@@ -1537,14 +1545,24 @@ def load_model_and_tokenizer(
     )
     kwargs: dict[str, Any] = {"device_map": device}
     kwargs.update(trc_kwargs)
+    if dequant_kwargs:
+        kwargs.update(dequant_kwargs)
     if cap and not isinstance(device, dict):
         kwargs["max_memory"] = cap
     if not gpu_only:
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    model = load_checked(lambda: auto_cls.from_pretrained(
-        source, revision=revision, dtype=dtype, **kwargs), gpu_only)
+    loading_info_box: list[dict[str, Any] | None] = [None]
+
+    def _run_from_pretrained():
+        raw = auto_cls.from_pretrained(source, revision=revision, dtype=dtype, **kwargs)
+        mdl, linfo = unpack_from_pretrained_result(raw, expect_loading_info=bool(kwargs.get("output_loading_info")))
+        loading_info_box[0] = linfo
+        return mdl
+
+    model = load_checked(_run_from_pretrained, gpu_only)
+    loading_info = loading_info_box[0]
     from .artifacts import (
         _is_qwen4_model_type,
         resolve_companion_files,
@@ -1608,13 +1626,18 @@ def load_model_and_tokenizer(
     except AttributeError:
         pass
     model.eval()
-    # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
-    # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.
-    named_by = quantization_named_by(getattr(model, "config", None)) or (
-        "the loaded model's quantization_method" if getattr(model, "quantization_method", None) else None) or (
-        None if Path(source).is_dir() else quantized_files(source, revision))
-    if named_by:
-        refuse_quantized(source, named_by)
+    finalize_loaded_model_quantization(
+        model,
+        source=source,
+        revision=revision,
+        resolved_revision=resolved_revision,
+        expected_dtype=dtype,
+        requested_device=device,
+        max_memory=cap,
+        gpu_only=gpu_only,
+        plan=dequant_plan,
+        loading_info=loading_info,
+    )
     # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
     # it (issue #763). Remaining offloaded AlignDevicesHooks are patched to avoid per-parameter empty_cache() stalls
     # (issue #1189). Startup diagnostics flag silent offload misconfigurations (issue #1196).
@@ -1928,6 +1951,12 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     no_place_rec = getattr(model, "_ablator_no_placement_params", None)
     if isinstance(no_place_rec, dict):
         info["no_placement_params"] = dict(no_place_rec)
+    dequant_rec = getattr(model, "_ablator_dequantization", None)
+    if isinstance(dequant_rec, dict):
+        info["auto_dequantized"] = dict(dequant_rec)
+    dequant_xfer = getattr(model, "_ablator_dequantization_transfer", None)
+    if isinstance(dequant_xfer, dict):
+        info["auto_dequant_device_transfer"] = dict(dequant_xfer)
     cfg_dict = model.config.to_dict() if callable(getattr(model.config, "to_dict", None)) else None
     info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict, device=device_used)
     # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).

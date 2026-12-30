@@ -744,9 +744,10 @@ def test_run_lm_eval_forwards_qwen4_and_gpt_oss_effort(tmp_path, monkeypatch):
     assert out_q["reasoning_effort"] == q_spec
     assert capability_mod.harness_settings(out_q)["reasoning_effort"] == q_spec
 
-    g_spec = resolve_reasoning_effort("medium", "openai/gpt-oss-20b")
+    # Synthetic unquantized BF16 gpt-oss repo id (real `openai/gpt-oss-20b` on Hub is MXFP4 and guarded by #1445).
+    g_spec = resolve_reasoning_effort("medium", "org/gpt-oss-20b-bf16")
     out_g = capability_mod.run_lm_eval(
-        "openai/gpt-oss-20b", tmp_path / "gptoss", tasks=["gsm8k"], reasoning_effort=g_spec
+        "org/gpt-oss-20b-bf16", tmp_path / "gptoss", tasks=["gsm8k"], reasoning_effort=g_spec
     )
     cmd_g = cmds[-1]
     assert "--apply_chat_template" in cmd_g
@@ -832,7 +833,7 @@ def test_run_lm_eval_forwards_qwen4_and_gpt_oss_effort(tmp_path, monkeypatch):
         "system_message": "Reasoning: medium",
     }
     out_legacy = capability_mod.run_lm_eval(
-        "openai/gpt-oss-20b", tmp_path / "gptoss_legacy", tasks=["gsm8k"], reasoning_effort=legacy_g_spec
+        "org/gpt-oss-20b-bf16", tmp_path / "gptoss_legacy", tasks=["gsm8k"], reasoning_effort=legacy_g_spec
     )
     cmd_legacy = cmds[-1]
     assert "--apply_chat_template" in cmd_legacy

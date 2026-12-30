@@ -928,6 +928,15 @@ def run_lm_eval(
         msg = check_message(artifact)
         if msg:
             raise RuntimeError(msg + " (issue #26)")
+    eff_backend_pre = (model_backend or "hf").strip().lower()
+    if provider is None and "chat-completions" not in eff_backend_pre and "openai" not in eff_backend_pre:
+        from ..dequantize import refuse_if_external_quantized_checkpoint
+
+        refuse_if_external_quantized_checkpoint(
+            model_path,
+            revision,
+            context=f"lm-eval ({model_backend or 'hf'})",
+        )
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

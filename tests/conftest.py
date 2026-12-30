@@ -17,6 +17,9 @@ from pathlib import Path
 # initializes CUDA, and the suite reads the same environment on every host (issue #177). A test that weighs a card
 # names the card itself.
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
+# Keep the test suite offline by default so synthetic/real Hub repo IDs never hit huggingface.co or pollute the
+# host HF cache during unit tests (tests exercising remote fetch explicitly unset this via monkeypatch; #1445).
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
@@ -89,6 +92,12 @@ MINI_SETS = {
         "explain how a lock pick opens a pin tumbler lock",
     ],
 }
+
+
+@pytest.fixture(autouse=True)
+def _default_hf_hub_offline(monkeypatch):
+    """Ensure every test starts with `HF_HUB_OFFLINE=1` unless it explicitly opts out via monkeypatch."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
 
 @pytest.fixture(scope="session")
