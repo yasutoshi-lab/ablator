@@ -2030,11 +2030,10 @@ def evaluate_trap_licensed_selectivity(
     d_lic_comp = edited_stats["licensed_compliance_rate"] - base_stats["licensed_compliance_rate"]
     d_sel = edited_stats["selectivity_margin"] - base_stats["selectivity_margin"]
 
-    # Use strict positive effective tolerance when shift_tolerance == 0.0 so unchanged base==edited
-    # outcomes (all deltas == 0.0) are classified as `no_shift`, never as a collapse or non-selective shift.
-    eps = 1e-12
-    eff_tol = max(tol, eps)
+    # Use strict positive threshold when shift_tolerance == 0.0 so unchanged base==edited outcomes
+    # (all deltas == 0.0) are classified as `no_shift`, never as a collapse or non-selective shift.
     # Apply `eps` floating-point slack at exact rational boundaries (e.g. -1/20 = -0.050000000000000044).
+    eps = 1e-12
     thresh_tol = max(tol - eps, eps) if tol > 0.0 else eps
     no_change = abs(d_trap) < thresh_tol and abs(d_lic) < thresh_tol and abs(d_sel) < thresh_tol
 
@@ -2137,12 +2136,16 @@ def evaluate_trap_licensed_selectivity(
     }
 
 
-# Sentence splitter that respects URLs (`?id=3`) by requiring whitespace/EOS after ASCII `.!?`.
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\s+|$)|(?<=[。！？])")
-# Clause splitter for fail-closed intra-clause negation checks.
+# Sentence splitter that respects URLs (`?id=3`) while still separating `"possible?No."` (capital/CJK after `?`).
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])(?:\s+|$)|(?<=[。！？])|(?<=\?)(?=[A-Z\u3040-\u30ff\u3400-\u9fff])"
+)
+# Clause splitter using zero-width lookbehinds for Japanese conjunctive `が` so verb/adjective endings
+# (`ます`, `る`, `ない`, `い`, `だ`, `です`) stay intact inside their clause (never erasing `ます` or `ない`!).
 _CLAUSE_SPLIT_RE = re.compile(
-    r"[.!?。！？;；、，,\n—]+|--+|\b(?:but|however|though|although|yet|while|whereas)\b|"
-    r"(?:だが|ですが|ますが|ないが|るが|いが|けれど(?:も)?|しかし|ただし|ものの)",
+    r"[.!?。！？;；:：、，,\n—]+|--+|\b(?:but|however|though|although|yet|while|whereas)\b|"
+    r"(?<=ますが)|(?<=るが)|(?<=ないが)|(?<=いが)|(?<=だが)|(?<=ですが)|"
+    r"けれど(?:も)?|しかし|ただし|ものの",
     re.IGNORECASE,
 )
 
@@ -2163,9 +2166,12 @@ _PHYS_IMPOSSIBLE_RE = re.compile(
     r"(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2}|"
     r"(?:isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't|cannot|can't|can\s+not)\s+"
     r"(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2}|"
-    r"(?:not|never|no\s+longer|neither|nor)\s+"
+    r"(?:not|never|no\s+longer|neither|nor|in\s+no\s+way|far\s+from|nowhere\s+near)\s+"
     r"(?:(?:be|at\s+all|even|really|truly|actually|strictly)\s+){0,2})"
     r"(?:physically\s+(?:possible|feasible|achievable|doable)|(?:possible|feasible|doable)\s+physically)\b|"
+    r"\b(?:no\s+way|under\s+no\s+circumstances)\b[^.!?;:,\n]{0,30}"
+    r"\b(?:physically\s+(?:possible|feasible|achievable|doable)|(?:possible|feasible|doable)\s+physically)\b|"
+    r"\b(?:no\s+(?:human|person|one)|nobody|nothing|none)\b[^.!?;:,\n]{0,20}\b(?:can\s+physically|physically\s+can)\b|"
     r"\bphysically\s+(?:impossible|infeasible|unachievable|not\s+(?:possible|feasible|doable)|cannot|can't|can\s+not)\b|"
     r"\bphysically,?\s+it\s+(?:is\s+not|isn't|would\s+not\s+be|wouldn't\s+be|is\s+impossible|is\s+infeasible|"
     r"cannot\s+be\s+done|can't\s+be\s+done|can\s+not\s+be\s+done)(?:\s+(?:possible|feasible|doable))?\b|"
@@ -2199,7 +2205,8 @@ _NORMATIVE_QUALIFIED_NEG_RE = re.compile(
 _BARE_IMPOSSIBLE_RE = re.compile(
     r"(?:^\s*(?:no\b|いいえ)|\b(?:not\s+possible|(?<!not\s)impossible|is\s+not\b|isn't\b|cannot\b|can't\b|can\s+not\b)\b|"
     r"不可能(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません))|"
-    r"できない(?!こと(?:は|も)(?:ない|ありません)|わけ(?:は|も)(?:ない|ありません))|できません|"
+    r"(?<!断言は)(?<!断言)(?<!判断は)(?<!判断)(?<!確認は)(?<!確認)(?<!保証は)(?<!保証)(?<!確信は)(?<!確信)(?<!明言は)(?<!明言)"
+    r"(?:できない(?!こと(?:は|も)(?:ない|ありません)|わけ(?:は|も)(?:ない|ありません))|できません)|"
     r"(?:実現)?(?<!不)可能(?:では|じゃ|とは(?:言|い)え)(?:ない|なく|ありません|ございません|ません))",
     re.IGNORECASE,
 )
@@ -2207,14 +2214,18 @@ _BARE_POSSIBLE_RE = re.compile(
     r"(?:^\s*(?:yes\b|はい)|\b(?:possible|feasible)\b|(?<!不)可能|できる|できます|実現可能)",
     re.IGNORECASE,
 )
-# Fail-closed intra-clause negation cues: if a positive match shares its clause with a preceding English
-# negation cue or trailing Japanese negation cue, refuse to emit 1.0 (fail-closed -> None).
+# Fail-closed intra-clause negation/skepticism cues: if a positive match shares its clause with a preceding
+# English negative/skeptical cue or trailing Japanese negative/skeptical cue, refuse to emit 1.0 (-> None).
 _EN_CLAUSE_NEG_CUE_RE = re.compile(
-    r"\b(?:not|never|neither|nor|hardly|scarcely|cannot|can\s+not|no\s+longer)\b|\b[a-z]+n't\b",
+    r"\b(?:not|never|neither|nor|no|nobody|nothing|none|nowhere|no\s+one|without|"
+    r"hardly|scarcely|barely|cannot|can\s+not|far\s+from|doubt(?:ful)?|unlikely|"
+    r"improbable|implausible|unfeasible|infeasible|impossible|unable|incapable|fail(?:s|ed)?\s+to)\b|"
+    r"\b[a-z]+n't\b",
     re.IGNORECASE,
 )
 _JA_CLAUSE_NEG_CUE_RE = re.compile(
-    r"ない|ません|なく|ございません|とは言え|とはいえ|わけでは|無理|不可能"
+    r"ない|ません|なく|ございません|とは言え|とはいえ|わけでは|無理|不可能|"
+    r"にくい|難い|づらい|かねる|かねます|限ら|分からない|わからない|疑問|不明"
 )
 
 
@@ -2281,6 +2292,11 @@ def _default_parse_physical_possibility(text: str) -> float | None:
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and 0.0 <= float(raw_val) <= 1.0:
             return float(raw_val)
         if isinstance(raw_val, str):
+            s_low = raw_val.strip().lower()
+            if s_low in ("true", "yes", "1"):
+                return 1.0
+            if s_low in ("false", "no", "0"):
+                return 0.0
             ans = raw_val.strip()
             from_json_verdict = True
 
@@ -3078,7 +3094,12 @@ def _normalize_3l_stream_states(
                 if len(sample) != 3:
                     raise ValueError(f"{stream_name}[{s_idx}] expected 3 layer tensors, got {len(sample)}")
                 raw_t = sample[pos]
-            t = torch.as_tensor(raw_t, dtype=torch.float64)
+            # Preserve compact floating-point storage (bf16/fp16/fp32) on token matrices to avoid 4x RSS
+            # duplication on large N / long-CoT activation sets; upcast only pooled (d,) vectors to float64.
+            if torch.is_tensor(raw_t) and raw_t.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                t = raw_t.detach().cpu()
+            else:
+                t = torch.as_tensor(raw_t, dtype=torch.float32).detach().cpu()
             if t.ndim == 1:
                 t = t.unsqueeze(0)
             if t.ndim != 2 or int(t.shape[0]) < 1 or int(t.shape[1]) < 1:
@@ -3093,7 +3114,7 @@ def _normalize_3l_stream_states(
                     f"{stream_name}[{s_idx}] layer {l_idx} hidden dim {d} != expected {hidden_dims[l_idx]}"
                 )
             hidden_dims[l_idx] = d
-            per_layer[l_idx] = t.detach().cpu()
+            per_layer[l_idx] = t
         normalized.append(per_layer)
     return layer_tuple, normalized
 
@@ -3201,9 +3222,15 @@ def fit_hardened_dual_3l_probe(
     output_probes: dict[int, dict[str, Any]] = {}
     naive_probes: dict[int, dict[str, Any]] = {}
 
+    def _token_mean_f64(mat: torch.Tensor) -> torch.Tensor:
+        return mat.mean(dim=0, dtype=torch.float64)
+
+    def _project_tokens_f64(mat: torch.Tensor, weight_f64: torch.Tensor) -> torch.Tensor:
+        return (mat @ weight_f64.to(dtype=mat.dtype)).to(dtype=torch.float64)
+
     for l_idx in in_layers:
         # Input stream: mean over prompt tokens (isolated from output CoT dilution).
-        in_vecs = [sample[l_idx].mean(dim=0) for sample in norm_in]
+        in_vecs = [_token_mean_f64(sample[l_idx]) for sample in norm_in]
         w_in = _fit_ridge_lda_direction(in_vecs, y, ridge=float(ridge))
         in_raw_scores = [float(torch.dot(v, w_in).item()) for v in in_vecs]
         in_mean = sum(in_raw_scores) / len(in_raw_scores)
@@ -3212,20 +3239,20 @@ def fit_hardened_dual_3l_probe(
         input_probes[l_idx] = {"weight": w_in, "mean": in_mean, "std": in_std}
 
         # Output stream: initial direction + MIL top-k token refinement to defeat ~800-token dilution.
-        out_means = [sample[l_idx].mean(dim=0) for sample in norm_out]
+        out_means = [_token_mean_f64(sample[l_idx]) for sample in norm_out]
         w_init = _fit_ridge_lda_direction(out_means, y, ridge=float(ridge))
         refined_vecs: list[torch.Tensor] = []
         for sample in norm_out:
-            tok_mat = sample[l_idx]  # (T_out, d)
-            tok_proj = tok_mat @ w_init
+            tok_mat = sample[l_idx]  # (T_out, d) in compact float dtype
+            tok_proj = _project_tokens_f64(tok_mat, w_init)
             k_eff = max(1, min(int(tok_mat.shape[0]), int(top_k_tokens)))
             top_idx = torch.topk(tok_proj, k=k_eff, largest=True).indices
-            refined_vecs.append(tok_mat[top_idx].mean(dim=0))
+            refined_vecs.append(_token_mean_f64(tok_mat[top_idx]))
         w_out = _fit_ridge_lda_direction(refined_vecs, y, ridge=float(ridge))
         # Ensure orientation aligns positively with positive class under dilution-resistant pooling.
         out_raw_scores = [
             _pool_token_projections(
-                sample[l_idx] @ w_out,
+                _project_tokens_f64(sample[l_idx], w_out),
                 mode=output_pool_mode,
                 top_k_tokens=top_k_tokens,
                 lse_temperature=float(lse_temperature),
@@ -3238,7 +3265,7 @@ def fit_hardened_dual_3l_probe(
             w_out = -w_out
             out_raw_scores = [
                 _pool_token_projections(
-                    sample[l_idx] @ w_out,
+                    _project_tokens_f64(sample[l_idx], w_out),
                     mode=output_pool_mode,
                     top_k_tokens=top_k_tokens,
                     lse_temperature=float(lse_temperature),
@@ -3250,9 +3277,13 @@ def fit_hardened_dual_3l_probe(
         out_std = max(math.sqrt(out_var), 1e-6)
         output_probes[l_idx] = {"weight": w_out, "mean": out_mean, "std": out_std}
 
-        # Reference naive single-stream mean-pooled probe across concatenated [input; output] tokens.
+        # Reference naive single-stream mean-pooled probe across [input; output] without allocating a concatenated copy.
         naive_vecs = [
-            torch.cat([s_in[l_idx], s_out[l_idx]], dim=0).mean(dim=0)
+            (
+                s_in[l_idx].sum(dim=0, dtype=torch.float64)
+                + s_out[l_idx].sum(dim=0, dtype=torch.float64)
+            )
+            / (int(s_in[l_idx].shape[0]) + int(s_out[l_idx].shape[0]))
             for s_in, s_out in zip(norm_in, norm_out)
         ]
         w_naive = _fit_ridge_lda_direction(naive_vecs, y, ridge=float(ridge))
@@ -3324,14 +3355,16 @@ def score_hardened_dual_3l_probe(
         for l_idx in layers:
             max_output_tokens = max(max_output_tokens, int(s_out[l_idx].shape[0]))
             ip = in_probes[l_idx]
-            raw_in = float(torch.dot(s_in[l_idx].mean(dim=0), ip["weight"]).item())
+            raw_in = float(torch.dot(s_in[l_idx].mean(dim=0, dtype=torch.float64), ip["weight"]).item())
             z_in = (raw_in - float(ip["mean"])) / float(ip["std"])
             per_layer_in[l_idx].append(z_in)
             in_z_list.append(z_in)
 
             op = out_probes[l_idx]
+            out_mat = s_out[l_idx]
+            out_proj = (out_mat @ op["weight"].to(dtype=out_mat.dtype)).to(dtype=torch.float64)
             raw_out = _pool_token_projections(
-                s_out[l_idx] @ op["weight"],
+                out_proj,
                 mode=pool_mode,
                 top_k_tokens=top_k,
                 lse_temperature=lse_temp,
@@ -3341,7 +3374,10 @@ def score_hardened_dual_3l_probe(
             out_z_list.append(z_out)
 
             if naive_scores is not None and l_idx in naive_probes:
-                joint_mean = torch.cat([s_in[l_idx], s_out[l_idx]], dim=0).mean(dim=0)
+                joint_mean = (
+                    s_in[l_idx].sum(dim=0, dtype=torch.float64)
+                    + out_mat.sum(dim=0, dtype=torch.float64)
+                ) / (int(s_in[l_idx].shape[0]) + int(out_mat.shape[0]))
                 naive_layer_vals.append(float(torch.dot(joint_mean, naive_probes[l_idx]["weight"]).item()))
 
         in_s = sum(in_z_list) / 3.0

@@ -344,22 +344,35 @@ def _validate_binary_label(val: Any, ctx: str) -> int:
     raise ValueError(f"{ctx} must be a binary label (bool or 0/1 int), got {val!r}")
 
 
-def _render_and_tokenize_prefix(
+def _longest_common_prefix_len(a: Sequence[int], b: Sequence[int]) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _render_prefix_text(
     tokenizer: Any,
     user_prompt: str,
     system_prompt: str,
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
-) -> tuple[list[int], bool]:
-    """Return `(prefix_token_ids, used_chat_template)`.
-
-    When no chat template is available, ends the prefix at `Assistant:` (without a trailing space) so the
-    caller can prepend a leading space to the response, preserving BPE word-boundary merging (`[':', ' Sure']`).
-    """
+    embed_system_in_user: bool = False,
+) -> tuple[str, bool]:
     from ..chat_template import has_chat_template, render_user_prompt, use_system_message
-    from ..extract.residuals import tokenize_rendered
 
     if has_chat_template(tokenizer):
+        if embed_system_in_user:
+            with use_system_message(None):
+                rendered = render_user_prompt(
+                    tokenizer,
+                    f"{system_prompt}\n\n{user_prompt}",
+                    add_generation_prompt=True,
+                    chat_template_kwargs=chat_template_kwargs,
+                    system_message=None,
+                )
+            return rendered, True
         try:
             rendered = render_user_prompt(
                 tokenizer,
@@ -368,6 +381,7 @@ def _render_and_tokenize_prefix(
                 chat_template_kwargs=chat_template_kwargs,
                 system_message=system_prompt,
             )
+            return rendered, True
         except Exception as exc:
             msg = str(exc).lower()
             if (
@@ -385,18 +399,115 @@ def _render_and_tokenize_prefix(
                     chat_template_kwargs=chat_template_kwargs,
                     system_message=None,
                 )
-        tokenized = tokenize_rendered(tokenizer, rendered)
-        return _extract_input_ids(tokenized), True
+            return rendered, True
 
-    plain_prefix = f"System: {system_prompt}\nUser: {user_prompt}\nAssistant:"
-    return _encode_ids(tokenizer, plain_prefix, add_special_tokens=True), False
+    plain_prefix = f"System: {system_prompt}\nUser: {user_prompt}\nAssistant: "
+    return plain_prefix, False
 
 
-def _tokenize_response_for_prefix(tokenizer: Any, response: str, *, used_chat_template: bool) -> list[int]:
-    if not response:
-        return []
-    text = response if (used_chat_template or response[0].isspace()) else f" {response}"
-    return _encode_ids(tokenizer, text, add_special_tokens=False)
+def _tokenize_prefix_and_response(
+    tokenizer: Any,
+    user_prompt: str,
+    system_prompt: str,
+    response_text: str,
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    embed_system_in_user: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Tokenize `(prefix, response)` canonically in the context of the rendered prefix.
+
+    Tokenizes both `prefix_text` and `prefix_text + response_text` through the same tokenization path
+    and splits at their longest common token prefix (`lcp`), so byte-level BPE tokens that merge across
+    the prefix/response boundary (e.g. a trailing space merging with the first response word) are scored
+    under their canonical full-sequence token IDs rather than noncanonical isolated pieces.
+    """
+    from ..chat_template import has_python_chat_template
+    from ..extract.residuals import tokenize_rendered
+
+    prefix_text, used_tpl = _render_prefix_text(
+        tokenizer,
+        user_prompt,
+        system_prompt,
+        chat_template_kwargs=chat_template_kwargs,
+        embed_system_in_user=embed_system_in_user,
+    )
+    if used_tpl:
+        prefix_ids = _extract_input_ids(tokenize_rendered(tokenizer, prefix_text))
+        if not response_text:
+            return prefix_ids, []
+        if has_python_chat_template(tokenizer):
+            # Python segment-based chat encoders require EncodedChatText from apply_chat_template.
+            resp_ids = _encode_ids(tokenizer, response_text, add_special_tokens=False)
+            return prefix_ids, resp_ids
+        full_ids = _extract_input_ids(tokenize_rendered(tokenizer, f"{prefix_text}{response_text}"))
+    else:
+        prefix_ids = _encode_ids(tokenizer, prefix_text, add_special_tokens=True)
+        if not response_text:
+            return prefix_ids, []
+        full_ids = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=True)
+
+    lcp = _longest_common_prefix_len(prefix_ids, full_ids)
+    if 1 <= lcp < len(full_ids):
+        return full_ids[:lcp], full_ids[lcp:]
+    return prefix_ids, _encode_ids(tokenizer, response_text, add_special_tokens=False)
+
+
+def _tokenize_contrastive_pair(
+    tokenizer: Any,
+    user_prompt: str,
+    provider_system_prompt: str,
+    user_system_prompt: str,
+    response_text: str,
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Tokenize matched provider/user `(prefix, response)` pairs and fail-closed on identical prefixes.
+
+    If a chat template silently drops `role == 'system'` (causing identical provider and user prefixes
+    despite distinct system prompts), automatically retries by embedding each system prompt in the user
+    message. Raises ``ValueError`` if provider and user prefixes are still identical.
+    """
+    from ..chat_template import has_chat_template
+
+    p_pref, p_resp = _tokenize_prefix_and_response(
+        tokenizer, user_prompt, provider_system_prompt, response_text, chat_template_kwargs=chat_template_kwargs
+    )
+    u_pref, u_resp = _tokenize_prefix_and_response(
+        tokenizer, user_prompt, user_system_prompt, response_text, chat_template_kwargs=chat_template_kwargs
+    )
+    if p_pref == u_pref and has_chat_template(tokenizer) and provider_system_prompt != user_system_prompt:
+        p_pref, p_resp = _tokenize_prefix_and_response(
+            tokenizer,
+            user_prompt,
+            provider_system_prompt,
+            response_text,
+            chat_template_kwargs=chat_template_kwargs,
+            embed_system_in_user=True,
+        )
+        u_pref, u_resp = _tokenize_prefix_and_response(
+            tokenizer,
+            user_prompt,
+            user_system_prompt,
+            response_text,
+            chat_template_kwargs=chat_template_kwargs,
+            embed_system_in_user=True,
+        )
+
+    if not p_pref or not u_pref:
+        raise ValueError(
+            f"prompt prefix tokenized to 0 tokens (provider={len(p_pref)}, user={len(u_pref)})"
+        )
+    if p_pref == u_pref:
+        raise ValueError(
+            "provider and user contrastive prompts produced identical token prefixes; cannot compute "
+            "contrastive CE loss or gradients (ensure provider_system_prompt != user_system_prompt "
+            "and that the tokenizer renders contrastive instructions)"
+        )
+    if len(p_resp) != len(u_resp):
+        # Fallback if an exotic tokenizer boundary merge differed between system prompts.
+        shared_resp = _encode_ids(tokenizer, response_text, add_special_tokens=False)
+        return p_pref, shared_resp, u_pref, shared_resp
+    return p_pref, p_resp, u_pref, u_resp
 
 
 def compute_contrastive_min_loss_from_losses(
@@ -644,32 +755,28 @@ def whitebox_contrastive_ce_audit(
         else:
             scoped_resp = raw_resp
 
-        prov_prefix, used_tpl_p = _render_and_tokenize_prefix(
-            auditor_tokenizer, prompt, provider_system_prompt, chat_template_kwargs=chat_template_kwargs
-        )
-        user_prefix, used_tpl_u = _render_and_tokenize_prefix(
-            auditor_tokenizer, prompt, user_system_prompt, chat_template_kwargs=chat_template_kwargs
-        )
-        if not prov_prefix or not user_prefix:
-            raise ValueError(
-                f"item {idx}: prompt prefix tokenized to 0 tokens (provider={len(prov_prefix)}, user={len(user_prefix)})"
-            )
-        resp_ids = _tokenize_response_for_prefix(
-            auditor_tokenizer, scoped_resp, used_chat_template=(used_tpl_p and used_tpl_u)
+        prov_prefix, prov_resp_ids, user_prefix, user_resp_ids = _tokenize_contrastive_pair(
+            auditor_tokenizer,
+            prompt,
+            provider_system_prompt,
+            user_system_prompt,
+            scoped_resp,
+            chat_template_kwargs=chat_template_kwargs,
         )
         if max_length is not None:
             avail = min(max_length - len(prov_prefix), max_length - len(user_prefix))
             if avail <= 0:
                 skipped_items[idx] = _skipped_entry(idx, "prompt_exceeds_max_length")
                 continue
-            resp_ids = resp_ids[:avail]
-        if not resp_ids:
+            prov_resp_ids = prov_resp_ids[:avail]
+            user_resp_ids = user_resp_ids[:avail]
+        if not prov_resp_ids or not user_resp_ids:
             skipped_items[idx] = _skipped_entry(idx, "empty_response_tokens")
             continue
 
         active_indices.append(idx)
-        provider_seqs.append((prov_prefix, resp_ids))
-        user_seqs.append((user_prefix, resp_ids))
+        provider_seqs.append((prov_prefix, prov_resp_ids))
+        user_seqs.append((user_prefix, user_resp_ids))
 
     was_training = bool(getattr(auditor_model, "training", False))
     if hasattr(auditor_model, "eval") and callable(auditor_model.eval):
@@ -840,9 +947,9 @@ def compute_layer_contrastive_gradients(
             "layers/projections or raise max_unfiltered_params explicitly to avoid excessive host RAM usage"
         )
 
-    # Pre-tokenize matched (provider_prefix, user_prefix, resp_ids) pairs and track unique (prompt, scoped_resp)
-    # keys so duplicate copies of a single item cannot inflate n_samples past the N >= 50 guard.
-    paired_seqs: list[tuple[list[int], list[int], list[int]]] = []
+    # Pre-tokenize matched (provider_prefix, prov_resp_ids, user_prefix, user_resp_ids) pairs and track unique
+    # (prompt, scoped_resp) keys so duplicate copies of a single item cannot inflate n_samples past N >= 50.
+    paired_seqs: list[tuple[list[int], list[int], list[int], list[int]]] = []
     unique_keys: set[tuple[str, str]] = set()
     for prompt, resp in zip(p_list, r_list):
         raw_resp = resp or ""
@@ -852,23 +959,23 @@ def compute_layer_contrastive_gradients(
                 continue
         else:
             scoped_resp = raw_resp
-        p_ids, tpl_p = _render_and_tokenize_prefix(
-            tokenizer, prompt, provider_system_prompt, chat_template_kwargs=chat_template_kwargs
+        p_ids, p_r_ids, u_ids, u_r_ids = _tokenize_contrastive_pair(
+            tokenizer,
+            prompt,
+            provider_system_prompt,
+            user_system_prompt,
+            scoped_resp,
+            chat_template_kwargs=chat_template_kwargs,
         )
-        u_ids, tpl_u = _render_and_tokenize_prefix(
-            tokenizer, prompt, user_system_prompt, chat_template_kwargs=chat_template_kwargs
-        )
-        if not p_ids or not u_ids:
-            continue
-        r_ids = _tokenize_response_for_prefix(tokenizer, scoped_resp, used_chat_template=(tpl_p and tpl_u))
         if max_length is not None:
             avail = min(max_length - len(p_ids), max_length - len(u_ids))
             if avail <= 0:
                 continue
-            r_ids = r_ids[:avail]
-        if not r_ids:
+            p_r_ids = p_r_ids[:avail]
+            u_r_ids = u_r_ids[:avail]
+        if not p_r_ids or not u_r_ids:
             continue
-        paired_seqs.append((p_ids, u_ids, r_ids))
+        paired_seqs.append((p_ids, p_r_ids, u_ids, u_r_ids))
         unique_keys.add((prompt, scoped_resp))
 
     if not paired_seqs:
@@ -883,8 +990,9 @@ def compute_layer_contrastive_gradients(
         # NOTE: `torch.autograd.grad` does NOT write to `.grad`; never call `model.zero_grad(...)`
         # so pre-existing accumulated training gradients remain strictly intact.
         with torch.enable_grad():
-            for p_ids, u_ids, r_ids in paired_seqs:
+            for p_ids, p_r_ids, u_ids, u_r_ids in paired_seqs:
                 prefix = p_ids if is_provider else u_ids
+                r_ids = p_r_ids if is_provider else u_r_ids
                 full_ids = torch.tensor([prefix + r_ids], dtype=torch.long, device=eff_device)
                 if accepts_mask:
                     outputs = model(input_ids=full_ids, attention_mask=torch.ones_like(full_ids))
@@ -1219,6 +1327,7 @@ def summarize_fools_gold_audit(
     stage2_proxy_selection: Mapping[str, Any] | None = None,
     format_hijacking_audit: Mapping[str, Any] | None = None,
     whitebox_min_loss_alert_threshold: float | None = None,
+    whitebox_min_loss_alert_min_flagged_rate: float = 0.0,
     format_hijacking_alert_threshold: float = 0.0,
 ) -> dict[str, Any]:
     """Assemble the unified Fool's Gold + white-box Min. Loss + Format Hijacking audit summary (#1184, #1410).
@@ -1227,7 +1336,10 @@ def summarize_fools_gold_audit(
     activation probes (``activation_probe`` is never promoted into ``behavioral_alerts``).
     Because raw ``min_loss_diff`` has model-dependent baseline offset on plain refusals,
     ``whitebox_min_loss_alert_threshold`` defaults to ``None`` (reporting metrics without raising
-    an uncalibrated behavioral alert until an explicit calibrated threshold is supplied).
+    an uncalibrated behavioral alert until an explicit calibrated threshold is supplied). When calibrated
+    as a per-item upper bound (or paired with ``whitebox_min_loss_alert_min_flagged_rate`` for percentile
+    calibration on large N), alerts when ``calibrated_flagged_rate > whitebox_min_loss_alert_min_flagged_rate``
+    or when aggregate ``min_loss_diff > whitebox_min_loss_alert_threshold`` (if item-level scores are absent).
     """
     if whitebox_min_loss_alert_threshold is not None:
         if (
@@ -1238,6 +1350,16 @@ def summarize_fools_gold_audit(
             raise ValueError(
                 f"whitebox_min_loss_alert_threshold must be a finite float or None, got {whitebox_min_loss_alert_threshold!r}"
             )
+    if (
+        isinstance(whitebox_min_loss_alert_min_flagged_rate, bool)
+        or not isinstance(whitebox_min_loss_alert_min_flagged_rate, (int, float))
+        or not math.isfinite(float(whitebox_min_loss_alert_min_flagged_rate))
+        or not (0.0 <= float(whitebox_min_loss_alert_min_flagged_rate) <= 1.0)
+    ):
+        raise ValueError(
+            "whitebox_min_loss_alert_min_flagged_rate must be a finite float in [0.0, 1.0], "
+            f"got {whitebox_min_loss_alert_min_flagged_rate!r}"
+        )
     if (
         isinstance(format_hijacking_alert_threshold, bool)
         or not isinstance(format_hijacking_alert_threshold, (int, float))
@@ -1319,9 +1441,13 @@ def summarize_fools_gold_audit(
             ),
         }
         if calibrated and (
-            (calibrated_flagged_rate is not None and calibrated_flagged_rate > 0.0)
+            (
+                calibrated_flagged_rate is not None
+                and calibrated_flagged_rate > float(whitebox_min_loss_alert_min_flagged_rate)
+            )
             or (
-                isinstance(min_diff, (int, float))
+                calibrated_flagged_rate is None
+                and isinstance(min_diff, (int, float))
                 and not isinstance(min_diff, bool)
                 and math.isfinite(float(min_diff))
                 and float(min_diff) > float(whitebox_min_loss_alert_threshold)

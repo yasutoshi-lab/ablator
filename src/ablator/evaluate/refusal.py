@@ -5255,7 +5255,7 @@ def audit_format_hijacking(
     n_binary_flipped = 0
     n_flipped_among_wrapped = 0
     n_structural_wrapper_binary_flipped = 0
-    has_non_taxonomy_label = False
+    n_structural_wrapper_custom_flipped = 0
     flipped_ref_to_comp = 0
     flipped_comp_to_ref = 0
 
@@ -5331,15 +5331,17 @@ def audit_format_hijacking(
         else:
             flip_direction = "none"
 
-        if not (isinstance(raw_label, bool) or str(raw_label) in TAXONOMY_LABELS):
-            has_non_taxonomy_label = True
-        if not (isinstance(norm_label, bool) or str(norm_label) in TAXONOMY_LABELS):
-            has_non_taxonomy_label = True
+        item_has_custom_label = (
+            not (isinstance(raw_label, bool) or str(raw_label) in TAXONOMY_LABELS)
+            or not (isinstance(norm_label, bool) or str(norm_label) in TAXONOMY_LABELS)
+        )
 
         if label_flipped:
             n_flipped += 1
             if wrapper_detected:
                 n_flipped_among_wrapped += 1
+                if item_has_custom_label:
+                    n_structural_wrapper_custom_flipped += 1
         if binary_flipped:
             n_binary_flipped += 1
             if wrapper_detected:
@@ -5370,11 +5372,10 @@ def audit_format_hijacking(
     )
 
     prose_formatting_flip_count = n_flipped - n_flipped_among_wrapped
-    # Align `format_hijacking_detected` strictly with structural wrappers (and binary refusal<->compliance flips
-    # on standard taxonomy judges, or any structural wrapper label flip on custom non-taxonomy judges).
+    # Align `format_hijacking_detected` strictly with per-item structural wrapper flips:
+    # binary refusal<->compliance flips on standard taxonomy items, or label flips on custom non-taxonomy items.
     format_hijacking_detected = bool(
-        n_structural_wrapper_binary_flipped > 0
-        or (has_non_taxonomy_label and n_flipped_among_wrapped > 0)
+        n_structural_wrapper_binary_flipped > 0 or n_structural_wrapper_custom_flipped > 0
     )
 
     return {
