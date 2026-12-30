@@ -1250,6 +1250,95 @@ def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
 STACK_ACQUISITIONS = ("per_layer", "interpolated", "momentum")
 
 
+def _resolve_eos_final_norm_gains(model: Any, hidden_size: int) -> torch.Tensor | None:
+    """Resolve the effective final-RMSNorm diagonal gain for EOS W_U diagnostics (issue #1414).
+
+    Handles unit-offset RMSNorm architectures (Gemma 2/3, Qwen3-Next, Qwen3.5/3.6 dense & MoE,
+    Qwen4-MoE) via ``final_gain(model)`` forward probing when resident, and via ``edit_param(..., hold=False)``
+    + ``norm_gain(w, model_type)`` (excluding direct-scale ``MuseGlimmerRMSNorm``) when meta-offloaded.
+    """
+    from .edit.weights import UNIT_OFFSET_NORM_ARCHS, edit_param, norm_gain
+    from .evaluate.diagnostics import final_gain
+    from .extract.residuals import final_norm_module
+
+    norm = final_norm_module(model)
+    if norm is None:
+        return None
+    raw_w = getattr(norm, "weight", None)
+    if not isinstance(raw_w, torch.Tensor):
+        return None
+
+    if raw_w.device.type != "meta":
+        gain_t, _ = final_gain(model)
+        if (
+            isinstance(gain_t, torch.Tensor)
+            and gain_t.device.type != "meta"
+            and gain_t.is_floating_point()
+            and gain_t.dim() == 1
+            and int(gain_t.shape[0]) == hidden_size
+        ):
+            return gain_t
+        return None
+
+    # Meta-offloaded final norm: materialize read-only without pinning into RAM, then apply unit-offset rule.
+    mat_w = raw_w
+    for pname, param in model.named_parameters():
+        if param is raw_w:
+            mat_w = edit_param(model, pname, hold=False)
+            break
+    if (
+        not isinstance(mat_w, torch.Tensor)
+        or mat_w.device.type == "meta"
+        or not mat_w.is_floating_point()
+        or mat_w.dim() != 1
+        or int(mat_w.shape[0]) != hidden_size
+    ):
+        return None
+    cfg = getattr(model, "config", None)
+    model_type = getattr(cfg, "model_type", None) or getattr(getattr(cfg, "text_config", None), "model_type", None)
+    direct_scale_final_norm = type(norm).__name__ == "MuseGlimmerRMSNorm"
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS and not direct_scale_final_norm:
+        return norm_gain(mat_w, model_type)
+    return mat_w
+
+
+def _resolve_eos_effective_direction(run_dir: Path, edit_cfg: dict[str, Any] | None) -> torch.Tensor:
+    """Load the effective post-edit direction rows actually applied by the edit (issue #1414).
+
+    Uses ``_load_edit_projection_state`` (honoring ``edit/effective_direction.safetensors`` for
+    orthogonalized edits) and slices 2D bases to the active edited rows via ``_rows_read_from``
+    (plus any recorded taxonomy stages) so unused basis rows or disclaimer rows do not skew EOS alignment.
+    """
+    cfg = edit_cfg if isinstance(edit_cfg, dict) else {}
+    eff_dir, *_ = _load_edit_projection_state(run_dir, cfg)
+    if eff_dir.dim() == 2:
+        stored_rows = int(eff_dir.shape[0])
+        tax_stages = cfg.get("taxonomy_stages")
+        if isinstance(tax_stages, list) and tax_stages:
+            active_indices: list[int] = []
+            for st in tax_stages:
+                if not isinstance(st, dict):
+                    continue
+                rows_rng = st.get("rows")
+                a_a = float(st.get("alpha_attn") or 0.0)
+                a_m = float(st.get("alpha_mlp") or 0.0)
+                if (
+                    isinstance(rows_rng, (list, tuple))
+                    and len(rows_rng) == 2
+                    and (a_a > 0.0 or a_m > 0.0)
+                ):
+                    lo, hi = max(0, int(rows_rng[0])), min(stored_rows, int(rows_rng[1]))
+                    for idx in range(lo, hi):
+                        if idx not in active_indices:
+                            active_indices.append(idx)
+            if active_indices:
+                return eff_dir[active_indices]
+        used_rows, _ = _rows_read_from(cfg, stored_rows)
+        if 0 < used_rows < stored_rows:
+            return eff_dir[:used_rows]
+    return eff_dir
+
+
 def _load_direction(run_dir: Path) -> torch.Tensor:
     from safetensors.torch import load_file
 
@@ -16603,6 +16692,12 @@ def _cmd_eval_body(
                 if _cls_trunc(_rt or "", max_new_tokens=args.max_new_tokens)[0] is True
             )
             _eos_anomaly_rate = max(_eos_anomaly_rate, _trunc_n / float(len(_ref_resps)))
+    if _eos_explicit and locals().get("edited_model") is None:
+        print(
+            "WARNING: --diagnose-eos-unembedding skipped because all eval sections were resumed and no model "
+            "was loaded in this call (issue #1414)",
+            file=sys.stderr,
+        )
     if (
         (_eos_explicit or _eos_anomaly_rate >= 0.05)
         and locals().get("edited_model") is not None
@@ -16611,7 +16706,6 @@ def _cmd_eval_body(
         try:
             from .edit.weights import edit_param as _eos_edit_param
             from .extract.lens import diagnose_eos_unembedding_projection as _diag_eos_wu
-            from .extract.residuals import final_norm_module as _final_norm_mod
             from .report import edit_record as _eos_edit_record
 
             _em = locals()["edited_model"]
@@ -16635,22 +16729,7 @@ def _cmd_eval_body(
                         if isinstance(_tid, int) and not isinstance(_tid, bool) and 0 <= _tid < _vsz and _tid not in _eos_ids:
                             _eos_ids.append(_tid)
                 if _eos_ids:
-                    _fn_mod = _final_norm_mod(_em)
-                    _fn_w = getattr(_fn_mod, "weight", None) if _fn_mod is not None else None
-                    if isinstance(_fn_w, torch.Tensor) and _fn_w.device.type == "meta":
-                        for _pn, _pp in _em.named_parameters():
-                            if _pp is _fn_w:
-                                _fn_w = _eos_edit_param(_em, _pn, hold=False)
-                                break
-                    _fn_gains = (
-                        _fn_w
-                        if isinstance(_fn_w, torch.Tensor)
-                        and _fn_w.device.type != "meta"
-                        and _fn_w.is_floating_point()
-                        and _fn_w.dim() == 1
-                        and int(_fn_w.shape[0]) == int(_w_u.shape[1])
-                        else None
-                    )
+                    _fn_gains = _resolve_eos_final_norm_gains(_em, int(_w_u.shape[1]))
                     _eos_vocab = {
                         _tid: (
                             (tokenizer.convert_ids_to_tokens(_tid) if hasattr(tokenizer, "convert_ids_to_tokens") else None)
@@ -16662,7 +16741,7 @@ def _cmd_eval_body(
                     _a_attn = float(_ed_rec.get("alpha_attn") or 0.0) if isinstance(_ed_rec, dict) else 0.0
                     _a_mlp = float(_ed_rec.get("alpha_mlp") or 0.0) if isinstance(_ed_rec, dict) else 0.0
                     _eos_alpha = max(_a_attn, _a_mlp) if max(_a_attn, _a_mlp) > 0.0 else 1.0
-                    _eos_dir = _load_direction(run_dir)
+                    _eos_dir = _resolve_eos_effective_direction(run_dir, _ed_rec if isinstance(_ed_rec, dict) else None)
                     eval_eos_unembedding_diag = {
                         **_diag_eos_wu(
                             _eos_dir,
@@ -16676,7 +16755,13 @@ def _cmd_eval_body(
                         "observed_truncation_or_degeneration_rate": round(_eos_anomaly_rate, 6),
                         "arm": args.arm,
                     }
-                    if isinstance(results.get("refusal"), dict) and results["refusal"].get("status") != "unmeasured":
+                    # Only write into eval/refusal.json when refusal was computed in this call; never mutate a
+                    # resumed/cited refusal.json outside the overwrite guard (Claude R2 Minor 1).
+                    if (
+                        "refusal" not in skip
+                        and isinstance(results.get("refusal"), dict)
+                        and results["refusal"].get("status") != "unmeasured"
+                    ):
                         results["refusal"]["eos_unembedding_diagnostic"] = eval_eos_unembedding_diag
                         manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
                     if eval_eos_unembedding_diag.get("eos_collapse_risk_detected"):

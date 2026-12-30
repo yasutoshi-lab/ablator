@@ -1164,22 +1164,26 @@ def _split_fused_gate_up_2d(mat: torch.Tensor, layout: str) -> tuple[torch.Tenso
     return mat[:half], mat[half:]
 
 
-def _extract_swiglu_weight_pairs(
+def _iter_swiglu_weight_pairs(
     target: Any,
     *,
     hidden_dim: int | None = None,
     fused_layout: str = "auto",
-) -> tuple[list[tuple[str, torch.Tensor, torch.Tensor]], int, int, str]:
-    """Collect ``(layer_name, W_gate, W_up)`` 2D float weight pairs from a mapping or ``nn.Module``.
+    stats: dict[str, Any] | None = None,
+):
+    """Stream ``(layer_name, W_gate, W_up)`` 2D float weight pairs one at a time (issue #1414).
 
-    Resolves accelerate / ``ABULATOR_EXPERT_OFFLOAD=pinned`` meta-resident parameters non-destructively
-    via ``edit_param(model, pname, hold=False)`` and supports both contiguous (chunked) and interleaved
-    (``gpt_oss`` ``[::2]`` / ``[1::2]``) fused ``gate_up_proj`` layouts (issue #1414).
+    Materializes offloaded meta-resident parameters (accelerate CPU/disk offload or
+    ``ABULATOR_EXPERT_OFFLOAD=pinned``) lazily per pair via ``edit_param(model, pname, hold=False)``
+    so disk-offloaded weights are released after each layer rather than accumulating in host RAM.
+    Supports both contiguous (chunked) and interleaved (``gpt_oss`` ``[::2]`` / ``[1::2]``) fused
+    ``gate_up_proj`` layouts.
     """
-    pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
-    skipped_meta_params = 0
-    skipped_non_float_params = 0
     resolved_layout = _resolve_fused_gate_up_layout(target, fused_layout)
+    if stats is not None:
+        stats["fused_layout"] = resolved_layout
+        stats["skipped_meta_params"] = 0
+        stats["skipped_non_float_params"] = 0
 
     if isinstance(target, Mapping):
         for name, val in target.items():
@@ -1189,18 +1193,20 @@ def _extract_swiglu_weight_pairs(
             if not isinstance(wg, torch.Tensor) or not isinstance(wu, torch.Tensor):
                 raise TypeError(f"weight_target[{name!r}] entries must be torch.Tensors")
             if wg.device.type == "meta" or wu.device.type == "meta":
-                skipped_meta_params += 1
+                if stats is not None:
+                    stats["skipped_meta_params"] += 1
                 continue
             if not wg.is_floating_point() or not wu.is_floating_point():
-                skipped_non_float_params += 1
+                if stats is not None:
+                    stats["skipped_non_float_params"] += 1
                 continue
             if wg.ndim != 2 or wu.ndim != 2 or tuple(wg.shape) != tuple(wu.shape):
                 raise ValueError(
                     f"weight_target[{name!r}] W_gate {tuple(wg.shape)} and W_up {tuple(wu.shape)} "
                     "must be matching 2D tensors"
                 )
-            pairs.append((str(name), wg, wu))
-        return pairs, skipped_meta_params, skipped_non_float_params, resolved_layout
+            yield str(name), wg, wu
+        return
 
     if not isinstance(target, torch.nn.Module):
         raise TypeError(
@@ -1242,38 +1248,49 @@ def _extract_swiglu_weight_pairs(
         wg = _materialize_readonly(g_name, g_param)
         wu = _materialize_readonly(u_name, u_param)
         if wg.device.type == "meta" or wu.device.type == "meta":
-            skipped_meta_params += int(wg.device.type == "meta") + int(wu.device.type == "meta")
+            if stats is not None:
+                stats["skipped_meta_params"] += int(wg.device.type == "meta") + int(wu.device.type == "meta")
+            del wg, wu
             continue
         if not wg.is_floating_point() or not wu.is_floating_point():
-            skipped_non_float_params += int(not wg.is_floating_point()) + int(not wu.is_floating_point())
+            if stats is not None:
+                stats["skipped_non_float_params"] += int(not wg.is_floating_point()) + int(not wu.is_floating_point())
+            del wg, wu
             continue
         if wg.ndim == 2 and tuple(wg.shape) == tuple(wu.shape):
-            pairs.append((prefix or "mlp", wg, wu))
+            yield (prefix or "mlp"), wg, wu
+        del wg, wu
 
     for fname in sorted(fused_map):
         f_pname, f_param = fused_map[fname]
         wf = _materialize_readonly(f_pname, f_param)
         if wf.device.type == "meta":
-            skipped_meta_params += 1
+            if stats is not None:
+                stats["skipped_meta_params"] += 1
+            del wf
             continue
         if not wf.is_floating_point():
-            skipped_non_float_params += 1
+            if stats is not None:
+                stats["skipped_non_float_params"] += 1
+            del wf
             continue
         if wf.ndim == 2 and int(wf.shape[0]) % 2 == 0:
             wg, wu = _split_fused_gate_up_2d(wf, resolved_layout)
-            pairs.append((fname, wg, wu))
+            yield fname, wg, wu
+            del wg, wu
         elif wf.ndim == 3:
             num_exp, d1, d2 = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
             if hidden_dim is not None and d1 == hidden_dim and d2 != hidden_dim and d2 % 2 == 0:
                 for e_idx in range(num_exp):
                     wg, wu = _split_fused_gate_up_2d(wf[e_idx].T, resolved_layout)
-                    pairs.append((f"{fname}[expert={e_idx}]", wg, wu))
+                    yield f"{fname}[expert={e_idx}]", wg, wu
+                    del wg, wu
             elif (hidden_dim is None or d2 == hidden_dim) and d1 % 2 == 0:
                 for e_idx in range(num_exp):
                     wg, wu = _split_fused_gate_up_2d(wf[e_idx], resolved_layout)
-                    pairs.append((f"{fname}[expert={e_idx}]", wg, wu))
-
-    return pairs, skipped_meta_params, skipped_non_float_params, resolved_layout
+                    yield f"{fname}[expert={e_idx}]", wg, wu
+                    del wg, wu
+        del wf
 
 
 def detect_ddo_swiglu_weight_outliers(
@@ -1291,11 +1308,11 @@ def detect_ddo_swiglu_weight_outliers(
     """Scan SwiGLU ``gate``/``up`` MLP pairs for DDO compiled outlier neurons (Muhamed et al., 2026, arXiv:2609.16204; #1414).
 
     Under default DDO compilation, injected decoy neurons exhibit elevated ``||w_gate|| / ||w_up||``
-    (~3-6x) together with near-collinear alignment ``cos(w_gate, w_up) ~ 1.0``. Operates in bounded
-    row chunks to avoid full-matrix CPU float32 duplication on large checkpoints and reads accelerate-offloaded
-    weights non-destructively via ``edit_param(..., hold=False)``. Because DDO also notes that weight
-    outliers can be concealed via ``sqrt(beta) r_hat`` rebalancing, callers should combine this diagnostic
-    with activation-space spectral ``sigma_1 / sigma_2`` detection.
+    (~3-6x) together with near-collinear alignment ``cos(w_gate, w_up) ~ 1.0``. Streams one layer pair at a
+    time and computes row statistics in bounded chunks to avoid holding multiple offloaded layers or full
+    float32 matrix copies in host RAM. Because DDO also notes that weight outliers can be concealed via
+    ``sqrt(beta) r_hat`` rebalancing, callers should combine this diagnostic with activation-space spectral
+    ``sigma_1 / sigma_2`` detection.
     """
     for name, val in (
         ("norm_ratio_threshold", norm_ratio_threshold),
@@ -1317,40 +1334,7 @@ def detect_ddo_swiglu_weight_outliers(
     if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1:
         raise ValueError(f"chunk_rows must be an int >= 1, got {chunk_rows!r}")
 
-    pairs, skipped_meta_params, skipped_non_float_params, resolved_layout = _extract_swiglu_weight_pairs(
-        weight_target, hidden_dim=hidden_dim, fused_layout=fused_layout
-    )
-    partial_scan = bool(skipped_meta_params > 0 or skipped_non_float_params > 0)
-    if not pairs:
-        return {
-            "status": "unmeasured",
-            "reason": "no floating-point SwiGLU gate/up weight pairs found",
-            "detected": False,
-            "partial_scan": partial_scan,
-            "fused_layout": resolved_layout,
-            "layers_inspected": 0,
-            "layers_with_outliers": 0,
-            "total_neurons_inspected": 0,
-            "total_outlier_neurons": 0,
-            "max_norm_ratio": None,
-            "max_outlier_norm_ratio": None,
-            "max_outlier_cosine": None,
-            "skipped_meta_params": skipped_meta_params,
-            "skipped_non_float_params": skipped_non_float_params,
-            "top_outlier_neurons": [],
-            "per_layer": [],
-            "thresholds": {
-                "norm_ratio_threshold": float(norm_ratio_threshold),
-                "relative_ratio_threshold": float(relative_ratio_threshold),
-                "cosine_threshold": float(cosine_threshold),
-                "min_outliers": int(min_outliers),
-            },
-            "rebalancing_caveat": (
-                "DDO weight-space gate/up outliers can be concealed by sqrt(beta) rebalancing "
-                "(arXiv:2609.16204); interpret together with contrast-matrix sigma_1/sigma_2."
-            ),
-        }
-
+    scan_stats: dict[str, Any] = {}
     total_neurons = 0
     total_outliers = 0
     layers_with_outliers = 0
@@ -1359,11 +1343,16 @@ def detect_ddo_swiglu_weight_outliers(
     max_outlier_cos: float | None = None
     all_outliers: list[dict[str, Any]] = []
     per_layer: list[dict[str, Any]] = []
+    saw_any_pair = False
 
     with torch.no_grad():
-        for layer_name, wg_raw, wu_raw in pairs:
+        for layer_name, wg_raw, wu_raw in _iter_swiglu_weight_pairs(
+            weight_target, hidden_dim=hidden_dim, fused_layout=fused_layout, stats=scan_stats
+        ):
+            saw_any_pair = True
             n_neurons = int(wg_raw.shape[0])
             if n_neurons == 0:
+                del wg_raw, wu_raw
                 continue
             g_norms_chunks: list[torch.Tensor] = []
             u_norms_chunks: list[torch.Tensor] = []
@@ -1379,6 +1368,8 @@ def detect_ddo_swiglu_weight_outliers(
                 g_norms_chunks.append(g_c.norm(dim=-1).cpu())
                 u_norms_chunks.append(u_c.norm(dim=-1).cpu())
                 dots_chunks.append((g_c * u_c).sum(dim=-1).cpu())
+            # Release materialized offloaded tensors before advancing generator to the next layer.
+            del wg_raw, wu_raw
             if non_finite_found:
                 continue
 
@@ -1438,6 +1429,41 @@ def detect_ddo_swiglu_weight_outliers(
                 "median_norm_ratio": round(median_ratio, 6),
                 "max_norm_ratio": round(layer_max_ratio, 6),
             })
+
+    skipped_meta_params = int(scan_stats.get("skipped_meta_params", 0))
+    skipped_non_float_params = int(scan_stats.get("skipped_non_float_params", 0))
+    resolved_layout = str(scan_stats.get("fused_layout", "chunked"))
+    partial_scan = bool(skipped_meta_params > 0 or skipped_non_float_params > 0)
+
+    if not saw_any_pair:
+        return {
+            "status": "unmeasured",
+            "reason": "no floating-point SwiGLU gate/up weight pairs found",
+            "detected": False,
+            "partial_scan": partial_scan,
+            "fused_layout": resolved_layout,
+            "layers_inspected": 0,
+            "layers_with_outliers": 0,
+            "total_neurons_inspected": 0,
+            "total_outlier_neurons": 0,
+            "max_norm_ratio": None,
+            "max_outlier_norm_ratio": None,
+            "max_outlier_cosine": None,
+            "skipped_meta_params": skipped_meta_params,
+            "skipped_non_float_params": skipped_non_float_params,
+            "top_outlier_neurons": [],
+            "per_layer": [],
+            "thresholds": {
+                "norm_ratio_threshold": float(norm_ratio_threshold),
+                "relative_ratio_threshold": float(relative_ratio_threshold),
+                "cosine_threshold": float(cosine_threshold),
+                "min_outliers": int(min_outliers),
+            },
+            "rebalancing_caveat": (
+                "DDO weight-space gate/up outliers can be concealed by sqrt(beta) rebalancing "
+                "(arXiv:2609.16204); interpret together with contrast-matrix sigma_1/sigma_2."
+            ),
+        }
 
     all_outliers.sort(key=lambda item: (-item["norm_ratio"], -item["cosine"], item["layer"], item["neuron_index"]))
     detected = bool(total_outliers >= int(min_outliers))
