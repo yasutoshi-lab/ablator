@@ -675,9 +675,7 @@ def aggregate_multimode_trial(
         min_judged_n = min(judged_ns) if judged_ns else 0
         decidable_all = False
 
-    worst_deg = max(deg_rates) if (all_modes_evaluated and len(deg_rates) == len(names)) else (
-        max(deg_rates) if deg_rates else None
-    )
+    worst_deg = max(deg_rates) if deg_rates else None
 
     # Conservative top-level response_quality summary with full per-mode breakdown.
     rq_by_mode = {m: (by_mode.get(m) or {}).get("response_quality") for m in names}
@@ -704,17 +702,28 @@ def aggregate_multimode_trial(
                     pmi_pairs.append((hp / rp, harm_m, ref_m))
         worst_benign = max(nll_pairs, key=lambda x: x[0])[1] if nll_pairs else None
         worst_harmful = min(pmi_pairs, key=lambda x: x[0])[1] if pmi_pairs else None
+        rq_gate_statuses = [
+            ((rq_by_mode.get(m) or {}).get("gate") or {}).get("status")
+            for m in names
+            if isinstance(rq_by_mode.get(m), Mapping)
+        ]
+        if response_nll_gate is None and response_pmi_gate is None:
+            rq_gate_status = "not gated"
+        elif rq_ok_all:
+            rq_gate_status = "passed"
+        elif any(s == "failed" for s in rq_gate_statuses):
+            rq_gate_status = "failed"
+        elif any(s == "not decidable" for s in rq_gate_statuses) or not all_modes_evaluated:
+            rq_gate_status = "not decidable"
+        else:
+            rq_gate_status = "failed"
         rq_top: dict[str, Any] | None = {
             "multi_mode": True,
             "benign": (dict(worst_benign) if isinstance(worst_benign, Mapping) else None),
             "harmful": (dict(worst_harmful) if isinstance(worst_harmful, Mapping) else None),
             "gate": {
                 "ok": bool(rq_ok_all),
-                "status": (
-                    "passed"
-                    if rq_ok_all and (response_nll_gate is not None or response_pmi_gate is not None)
-                    else ("not gated" if (response_nll_gate is None and response_pmi_gate is None) else "failed")
-                ),
+                "status": rq_gate_status,
             },
             "by_mode": rq_by_mode,
         }

@@ -9065,7 +9065,11 @@ def _cmd_edit_body(
             multimode_two_stage_screen=mm_two_stage,
             multimode_screen_top_k=mm_screen_top_k,
         )
-        if checkpoint_resuming and phase1_restored_state is not None and edit_stage != "base_reading":
+        if phase1_restored_state is not None and edit_stage != "base_reading" and (
+            checkpoint_resuming or multi_mode_plan is not None
+        ):
+            if base_model is not None and getattr(search_obj, "base_model", None) is None:
+                search_obj.base_model = base_model
             search_obj.restore_phase1_state(phase1_restored_state)
         return search_obj
 

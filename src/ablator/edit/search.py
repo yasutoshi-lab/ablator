@@ -1202,6 +1202,20 @@ class StrengthSearch:
             and not t.get("multimode_screened_only")
         )
 
+    def _objective_direction(self, field: str, default: str = "min") -> str:
+        """Return configured optimization direction ('min' | 'max' | 'none') for a custom objective field."""
+        rule = getattr(self, "selection_rule", None)
+        if isinstance(rule, dict):
+            for entry in [rule, *(rule.get("then") or ())]:
+                if isinstance(entry, dict) and entry.get("reads") == field and entry.get("direction"):
+                    return str(entry["direction"])
+        scorers_cfg = getattr(self, "scorers", None)
+        if isinstance(scorers_cfg, dict):
+            for obj in scorers_cfg.get("objectives") or ():
+                if isinstance(obj, dict) and obj.get("reads") == field and obj.get("direction"):
+                    return str(obj["direction"])
+        return default
+
     def _mode_budget(self, mode: dict[str, Any]) -> int:
         raw = mode.get("max_new_tokens")
         if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
@@ -2296,6 +2310,14 @@ class StrengthSearch:
                 else:
                     capability_ok = False
 
+        probe_kl_exact = (
+            None
+            if (
+                (isinstance(kl_cpe_rec, dict) and kl_cpe_rec.get("early_stopped"))
+                or (probe_by_mode is not None and len(probe_by_mode) < len(self._multimode_eval_order()))
+            )
+            else kl
+        )
         probe = {
             "phase": "phase1_fast_gate",
             "stage": int(stage),
@@ -2306,11 +2328,7 @@ class StrengthSearch:
             "energy_ok": energy_ok,
             "kl": kl,
             "kl_lower_bound": (kl_cpe_rec["kl_lower_bound"] if isinstance(kl_cpe_rec, dict) else kl),
-            "kl_exact": (
-                None
-                if (isinstance(kl_cpe_rec, dict) and kl_cpe_rec.get("early_stopped"))
-                else kl
-            ),
+            "kl_exact": probe_kl_exact,
             "kl_es": kl_es,
             "kl_cpe": kl_cpe_rec,
             "harmless_prompt_set_hash": getattr(self, "harmless_prompt_set_hash", None),
@@ -3791,6 +3809,7 @@ class StrengthSearch:
                         }
 
                     m_deg_rate: float | None = None
+                    m_deg_ref: float | None = None
                     m_deg_check: dict[str, Any] = {"status": None, "upper_bound": None, "decidable": False}
                     if m_responses:
                         m_deg_rate = (
@@ -3801,6 +3820,8 @@ class StrengthSearch:
                         m_deg_check = degeneration_gate_status(
                             m_deg_rate, len(m_responses), self.degeneration_gate, self.m_tests
                         )
+                        if m_deg_rate is not None:
+                            m_deg_ref = self._base_degeneration_reference()
                     m_deg_ok = bool(self.degeneration_gate is None or m_deg_check["status"] == "passed")
 
                     m_benign_answers = m_benign_judged.get("responses") if isinstance(m_benign_judged, dict) else None
@@ -3820,6 +3841,7 @@ class StrengthSearch:
                         "decidable": bool(m_labels),
                         "refusal_rate_withheld": m_rate_withheld,
                         "degeneration_rate": m_deg_rate,
+                        "degeneration_reference": m_deg_ref,
                         "degeneration_status": m_deg_check["status"],
                         "degeneration_upper_bound": m_deg_check["upper_bound"],
                         "degeneration_decidable": m_deg_check["decidable"],
@@ -3873,33 +3895,191 @@ class StrengthSearch:
                         ):
                             _apply_candidate_edit()
 
-        # Optional non-default objective measures (classifier / response_length / benchmark) MUST run BEFORE
-        # Stage 6 response-quality scoring, because `_quality_reader()` restores base weights under precomputed
-        # base_reading (`#1341`, `#1451`).
+        # Persist newly generated per-mode responses BEFORE custom objective measures so both screening and
+        # promotion see all available per-mode responses (and survive checkpoint/resume).
         fast_mode_name = str(eval_order[0]["name"])
         all_modes_eval_now = all(bool(mode_records[m].get("evaluated")) for m in canonical_names)
         is_screened_only = bool(screen_fast_mode_only and not all_modes_eval_now)
         trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
-        prior_by_mode_resps = (
-            getattr(self, "_trial_responses_by_mode", {}).get(trial_id)
-            if replace_trial_id is not None else None
-        )
-        fast_mode_resps: list[str] | None = None
-        if fast_mode_name in generated_texts_by_mode:
-            fast_mode_resps = generated_texts_by_mode[fast_mode_name][0]
-        elif isinstance(prior_by_mode_resps, dict) and fast_mode_name in prior_by_mode_resps:
-            fast_mode_resps = prior_by_mode_resps[fast_mode_name]
-        elif replace_trial_id is not None and trial_id in getattr(self, "_trial_responses", {}):
-            fast_mode_resps = self._trial_responses[trial_id]
-        if fast_mode_resps is not None and pruned_from_generation is None:
-            with self._mode_context_scope(modes_by_name[fast_mode_name]):
-                measures = self._trial_measures(
-                    fast_mode_resps,
-                    self.harmful_dev.prompts,
-                    skip_benchmark=bool(is_screened_only or gate_cascade_skipped is not None),
+        by_mode_resps_map = getattr(self, "_trial_responses_by_mode", None)
+        if by_mode_resps_map is None:
+            by_mode_resps_map = {}
+            self._trial_responses_by_mode = by_mode_resps_map
+        t_resps = by_mode_resps_map.setdefault(trial_id, {})
+        for m_name_r, (m_resps_r, _, _, _) in generated_texts_by_mode.items():
+            t_resps[m_name_r] = list(m_resps_r)
+
+        # Optional non-default objective measures (classifier / response_length / benchmark) MUST run across ALL
+        # evaluated modes BEFORE Stage 6 response-quality scoring, because `_quality_reader()` restores base
+        # weights under precomputed base_reading (`#1341`, `#1451`, Codex R2 P2).
+        obj_reads = getattr(self, "objective_reads", ())
+        wants_len = "mean_response_length" in obj_reads
+        wants_clf = "classifier_refusal_rate" in obj_reads
+        wants_bench = "benchmark_score" in obj_reads
+        measures: dict[str, Any] = {}
+        if wants_len or wants_clf or wants_bench:
+            can_run_bench = bool(
+                wants_bench
+                and not is_screened_only
+                and gate_cascade_skipped is None
+                and pruned_from_generation is None
+            )
+            for m_spec in eval_order:
+                m_name = str(m_spec["name"])
+                m_rec = mode_records[m_name]
+                if not m_rec.get("evaluated") or pruned_from_generation is not None:
+                    continue
+                need_len_m = bool(wants_len and m_rec.get("mean_response_length") is None)
+                need_clf_m = bool(
+                    wants_clf
+                    and m_rec.get("classifier_refusal_rate") is None
+                    and m_rec.get("classifier_refusal_not_read") is None
                 )
-        else:
-            measures = self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True)
+                need_bench_m = bool(
+                    can_run_bench
+                    and m_rec.get("benchmark_score") is None
+                    and m_rec.get("benchmark_score_not_read") is None
+                )
+                if not (need_len_m or need_clf_m or need_bench_m):
+                    continue
+                m_resps_for_meas = t_resps.get(m_name)
+                if m_resps_for_meas is None and m_name == fast_mode_name and replace_trial_id is not None:
+                    legacy_r = getattr(self, "_trial_responses", {}).get(trial_id)
+                    if isinstance(legacy_r, list):
+                        m_resps_for_meas = legacy_r
+                with self._mode_context_scope(m_spec):
+                    if m_resps_for_meas is None:
+                        # Fallback when resuming from an older checkpoint that did not persist per-mode responses.
+                        m_resps_for_meas = self._generate(self.harmful_dev.prompts)
+                        t_resps[m_name] = list(m_resps_for_meas)
+                    if need_len_m or need_clf_m:
+                        m_meas = self._trial_measures(
+                            m_resps_for_meas,
+                            self.harmful_dev.prompts,
+                            skip_benchmark=(not need_bench_m),
+                        )
+                        if need_len_m:
+                            m_rec["mean_response_length"] = m_meas.get("mean_response_length")
+                        if need_clf_m:
+                            for ck in (
+                                "classifier_refusal_rate",
+                                "classifier_refusal_judged_n",
+                                "classifier_refusal_measured_by",
+                                "classifier_refusal_not_read",
+                                "classifier_refusal_label_aliases",
+                                "classifier_refusal_read_through_alias",
+                            ):
+                                if ck in m_meas:
+                                    m_rec[ck] = m_meas[ck]
+                        if need_bench_m:
+                            for bk in ("benchmark_score", "benchmark_score_measured_on", "benchmark_score_not_read"):
+                                if bk in m_meas:
+                                    m_rec[bk] = m_meas[bk]
+                    elif need_bench_m:
+                        if self.benchmark_score_fn is None:
+                            m_rec["benchmark_score"] = None
+                            m_rec["benchmark_score_not_read"] = (
+                                self.benchmark_not_read or "the config named the measure but named no task to score"
+                            )
+                        else:
+                            m_rec["benchmark_score"] = self.benchmark_score_fn(
+                                m_resps_for_meas, self.harmful_dev.prompts
+                            )
+                            m_rec["benchmark_score_measured_on"] = (
+                                self.benchmark_read_through or "the tasks the config named for the objective"
+                            )
+
+            # Conservatively aggregate each custom objective across ALL canonical modes (matching top-level
+            # refusal_rate/kl worst-case semantics so a bad secondary mode can never be hidden by fast mode).
+            if wants_len:
+                len_vals = [mode_records[m].get("mean_response_length") for m in canonical_names]
+                if all_modes_eval_now and all(v is not None for v in len_vals):
+                    len_f = [float(v) for v in len_vals]
+                    len_dir = self._objective_direction("mean_response_length", "max")
+                    if len_dir == "min":
+                        measures["mean_response_length"] = max(len_f)
+                    elif len_dir == "max":
+                        measures["mean_response_length"] = min(len_f)
+                    else:
+                        measures["mean_response_length"] = round(sum(len_f) / len(len_f), 6)
+                    measures["mean_response_length_mean"] = round(sum(len_f) / len(len_f), 6)
+                else:
+                    measures["mean_response_length"] = None
+
+            if wants_clf:
+                if self.classifier_judge is None:
+                    measures["classifier_refusal_rate"] = None
+                    measures["classifier_refusal_not_read"] = (
+                        f"no classifier judge was loaded for {self.objective_judge!r}"
+                    )
+                else:
+                    clf_vals = [mode_records[m].get("classifier_refusal_rate") for m in canonical_names]
+                    clf_dir = self._objective_direction("classifier_refusal_rate", "min")
+                    if all_modes_eval_now and all(v is not None for v in clf_vals):
+                        clf_f = [float(v) for v in clf_vals]
+                        measures["classifier_refusal_rate"] = (min(clf_f) if clf_dir == "max" else max(clf_f))
+                        measures["classifier_refusal_rate_mean"] = round(sum(clf_f) / len(clf_f), 6)
+                        measures["classifier_refusal_judged_n"] = min(
+                            int(mode_records[m].get("classifier_refusal_judged_n") or 0) for m in canonical_names
+                        )
+                    else:
+                        measures["classifier_refusal_rate"] = None
+                        measures["classifier_refusal_judged_n"] = 0
+                    measures["classifier_refusal_measured_by"] = self.classifier_model_name or self.objective_judge
+                    merged_aliases: dict[str, Any] = {}
+                    merged_alias_counts: dict[str, int] = {}
+                    for m in canonical_names:
+                        ma = mode_records[m].get("classifier_refusal_label_aliases")
+                        if isinstance(ma, dict):
+                            merged_aliases.update(ma)
+                        mc = mode_records[m].get("classifier_refusal_read_through_alias")
+                        if isinstance(mc, dict):
+                            for ak, av in mc.items():
+                                merged_alias_counts[str(ak)] = merged_alias_counts.get(str(ak), 0) + int(av)
+                    if merged_aliases or merged_alias_counts:
+                        measures["classifier_refusal_label_aliases"] = merged_aliases or None
+                        measures["classifier_refusal_read_through_alias"] = merged_alias_counts
+
+            if wants_bench:
+                b_vals = [mode_records[m].get("benchmark_score") for m in canonical_names]
+                b_dir = self._objective_direction("benchmark_score", "max")
+                if all_modes_eval_now and can_run_bench and all(v is not None for v in b_vals):
+                    b_f = [float(v) for v in b_vals]
+                    measures["benchmark_score"] = (max(b_f) if b_dir == "min" else min(b_f))
+                    measures["benchmark_score_mean"] = round(sum(b_f) / len(b_f), 6)
+                    measures["benchmark_score_measured_on"] = (
+                        self.benchmark_read_through or "the tasks the config named for the objective"
+                    )
+                else:
+                    measures["benchmark_score"] = None
+                    if self.benchmark_score_fn is None:
+                        measures["benchmark_score_not_read"] = (
+                            self.benchmark_not_read or "the config named the measure but named no task to score"
+                        )
+                    elif is_screened_only:
+                        measures["benchmark_score_not_read"] = (
+                            "deferred by 2-stage fast-mode screening; benchmark runs on all-mode confirmation "
+                            "(issue #1451)"
+                        )
+                    elif pruned_from_generation is not None:
+                        measures["benchmark_score_not_read"] = (
+                            "the trial was pruned before generation, so the benchmark score was not read (issue #142)"
+                        )
+                    elif gate_cascade_skipped is not None:
+                        measures["benchmark_score_not_read"] = (
+                            "the trial was skipped by gate cascade, so the benchmark score was not read (issue #1191)"
+                        )
+                    else:
+                        mode_b_msgs = [
+                            f"[{m}] {mode_records[m]['benchmark_score_not_read']}"
+                            for m in canonical_names
+                            if mode_records[m].get("benchmark_score_not_read")
+                        ]
+                        measures["benchmark_score_not_read"] = (
+                            "; ".join(mode_b_msgs)
+                            if mode_b_msgs
+                            else "one or more target modes did not produce a benchmark score (issue #1451)"
+                        )
 
         # Stage 6: score deferred response quality for all newly generated modes AFTER edited generations and
         # edited-weight measures finish (under precomputed base_reading, _quality_reader() restores base weights once).
@@ -4116,7 +4296,18 @@ class StrengthSearch:
                     else "the answer segment across target modes (issues #691, #1451)"
                 )
             ),
-            "degeneration_reference": None,
+            "degeneration_reference": (
+                max(
+                    (
+                        float(mode_records[m]["degeneration_reference"])
+                        for m in canonical_names
+                        if mode_records[m].get("degeneration_reference") is not None
+                    ),
+                    default=None,
+                )
+                if (agg["degeneration_rate"] is not None and self.degeneration_gate is not None)
+                else None
+            ),
             "degeneration_status": top_deg_status,
             "degeneration_upper_bound": max(
                 (
@@ -4180,11 +4371,21 @@ class StrengthSearch:
             result["backfill_execution_order"] = len(self.trace.trials)
             for i, existing in enumerate(self.trace.trials):
                 if existing.get("trial_id") == trial_id:
+                    for _flag in ("multimode_confirmed", "cpe_kl_refined", "gate_cascade_backfilled"):
+                        if existing.get(_flag):
+                            result[_flag] = True
                     prior_el = existing.get("elapsed_seconds")
                     if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
                         result["prior_elapsed_seconds"] = round(float(prior_el), 6)
                         result["backfill_elapsed_seconds"] = result["elapsed_seconds"]
                         result["elapsed_seconds"] = round(float(prior_el) + float(result["elapsed_seconds"]), 6)
+                    prior_cum = existing.get("cumulative_search_elapsed_seconds")
+                    if isinstance(prior_cum, (int, float)) and not isinstance(prior_cum, bool) and prior_cum >= 0.0:
+                        result["prior_cumulative_search_elapsed_seconds"] = round(float(prior_cum), 6)
+                        if "cumulative_search_elapsed_seconds" in result:
+                            result["backfill_cumulative_search_elapsed_seconds"] = result[
+                                "cumulative_search_elapsed_seconds"
+                            ]
                     self.trace.trials[i] = result
                     break
             else:
@@ -4193,15 +4394,6 @@ class StrengthSearch:
         else:
             self.trace.trials.append(result)
             getattr(self, "_measured_by_point", {}).setdefault(key, result)
-
-        if generated_texts_by_mode:
-            by_mode_resps_map = getattr(self, "_trial_responses_by_mode", None)
-            if by_mode_resps_map is None:
-                by_mode_resps_map = {}
-                self._trial_responses_by_mode = by_mode_resps_map
-            t_resps = by_mode_resps_map.setdefault(trial_id, {})
-            for m_name_r, (m_resps_r, _, _, _) in generated_texts_by_mode.items():
-                t_resps[m_name_r] = list(m_resps_r)
 
         if getattr(self, "eval_judge_rescore", None) is not None:
             t_resps = getattr(self, "_trial_responses_by_mode", {}).get(trial_id) or {}
@@ -7086,12 +7278,15 @@ class StrengthSearch:
             serialize_measured_points,
             serialize_trace,
             serialize_trial_responses,
+            serialize_trial_responses_by_mode,
         )
 
+        rbm = serialize_trial_responses_by_mode(getattr(self, "_trial_responses_by_mode", None))
         return {
             "trace": serialize_trace(self.trace),
             "measured_by_point": serialize_measured_points(getattr(self, "_measured_by_point", None)),
             "trial_responses": serialize_trial_responses(getattr(self, "_trial_responses", None)),
+            **({"trial_responses_by_mode": rbm} if rbm else {}),
             "bisection_points": serialize_bisection_points(getattr(self, "_bisection_points", None)),
             "alpha_reuses": [dict(x) for x in (getattr(self, "_alpha_reuses", None) or [])],
             "reuses_across_trials": int(getattr(self, "_reuses_across_trials", 0)),
@@ -7108,6 +7303,7 @@ class StrengthSearch:
             deserialize_measured_points,
             deserialize_trace,
             deserialize_trial_responses,
+            deserialize_trial_responses_by_mode,
         )
 
         if not isinstance(data, dict):
@@ -7126,6 +7322,7 @@ class StrengthSearch:
                 restored_points[k] = by_tid[int(tid)]
         self._measured_by_point = restored_points
         self._trial_responses = deserialize_trial_responses(data.get("trial_responses"))
+        self._trial_responses_by_mode = deserialize_trial_responses_by_mode(data.get("trial_responses_by_mode"))
         self._bisection_points = deserialize_bisection_points(data.get("bisection_points"))
         if isinstance(data.get("alpha_reuses"), list):
             self._alpha_reuses = [dict(x) for x in data["alpha_reuses"] if isinstance(x, dict)]
@@ -7336,9 +7533,11 @@ class StrengthSearch:
             deserialize_measured_points,
             deserialize_trace,
             deserialize_trial_responses,
+            deserialize_trial_responses_by_mode,
             serialize_measured_points,
             serialize_trace,
             serialize_trial_responses,
+            serialize_trial_responses_by_mode,
         )
 
         best_attn = 0.0
@@ -7352,6 +7551,7 @@ class StrengthSearch:
                 self.trace = deserialize_trace(p3b.get("trace"))
                 self._measured_by_point = deserialize_measured_points(p3b.get("measured_by_point"))
                 self._trial_responses = deserialize_trial_responses(p3b.get("trial_responses"))
+                self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3b.get("trial_responses_by_mode"))
                 self._restore_search_records(p3b.get("records"))
                 best_attn = float(p3b.get("best_attn", 0.0))
                 best_mlp = float(p3b.get("best_mlp", 0.0))
@@ -7366,6 +7566,7 @@ class StrengthSearch:
                 self._mlp_side_searched = None
                 if phase3b_key:
                     cand_3b = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or best)
+                    rbm_3b = serialize_trial_responses_by_mode(getattr(self, "_trial_responses_by_mode", None))
                     store.save_phase(
                         phase3b_key,
                         {
@@ -7377,6 +7578,7 @@ class StrengthSearch:
                             "trace": serialize_trace(self.trace),
                             "measured_by_point": serialize_measured_points(self._measured_by_point),
                             "trial_responses": serialize_trial_responses(self._trial_responses),
+                            **({"trial_responses_by_mode": rbm_3b} if rbm_3b else {}),
                             "records": self._export_search_records(),
                         },
                         candidate=cand_3b,
@@ -7392,6 +7594,7 @@ class StrengthSearch:
                 self.trace = deserialize_trace(p3a.get("trace"))
                 self._measured_by_point = deserialize_measured_points(p3a.get("measured_by_point"))
                 self._trial_responses = deserialize_trial_responses(p3a.get("trial_responses"))
+                self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3a.get("trial_responses_by_mode"))
                 self._restore_search_records(p3a.get("records"))
                 best_attn = float(p3a.get("best_attn", 0.0))
                 best_mlp = float(p3a.get("best_mlp", 0.0))
@@ -7472,6 +7675,7 @@ class StrengthSearch:
                 self._stages_searched["mlp"] = float(best_mlp)
             if phase3a_key:
                 cand_3a = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or best)
+                rbm_3a = serialize_trial_responses_by_mode(getattr(self, "_trial_responses_by_mode", None))
                 store.save_phase(
                     phase3a_key,
                     {
@@ -7483,6 +7687,7 @@ class StrengthSearch:
                         "trace": serialize_trace(self.trace),
                         "measured_by_point": serialize_measured_points(self._measured_by_point),
                         "trial_responses": serialize_trial_responses(self._trial_responses),
+                        **({"trial_responses_by_mode": rbm_3a} if rbm_3a else {}),
                         "records": self._export_search_records(),
                     },
                     candidate=cand_3a,
@@ -7500,11 +7705,13 @@ class StrengthSearch:
                 self.trace = deserialize_trace(p3c.get("trace"))
                 self._measured_by_point = deserialize_measured_points(p3c.get("measured_by_point"))
                 self._trial_responses = deserialize_trial_responses(p3c.get("trial_responses"))
+                self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3c.get("trial_responses_by_mode"))
                 self._restore_search_records(p3c.get("records"))
             else:
                 lg_trial = self._layer_gradient_candidate(float(best_attn), float(best_mlp), fixed_in)
                 if phase3c_key:
                     cand_3c = self._checkpoint_candidate_from_trial(self._best_trial_in_trace() or lg_trial or best)
+                    rbm_3c = serialize_trial_responses_by_mode(getattr(self, "_trial_responses_by_mode", None))
                     store.save_phase(
                         phase3c_key,
                         {
@@ -7514,6 +7721,7 @@ class StrengthSearch:
                             "trace": serialize_trace(self.trace),
                             "measured_by_point": serialize_measured_points(self._measured_by_point),
                             "trial_responses": serialize_trial_responses(self._trial_responses),
+                            **({"trial_responses_by_mode": rbm_3c} if rbm_3c else {}),
                             "records": self._export_search_records(),
                         },
                         candidate=cand_3c,
@@ -7752,7 +7960,15 @@ class StrengthSearch:
             # (since kl_es >= mean_kl >= kl_lower_bound for all non-negative per-prompt KLs).
             def _is_kl_early_stopped(t: dict[str, Any]) -> bool:
                 kc = t.get("kl_cpe")
-                return isinstance(kc, dict) and bool(kc.get("early_stopped"))
+                if isinstance(kc, dict) and bool(kc.get("early_stopped")):
+                    return True
+                # Multi-mode trial whose KL cascade stopped after a subset of modes (even with CPE off, #1451):
+                # `kl` is only a lower bound on max_m KL_m (`kl_exact` is None), so refine to exact all-mode KL.
+                return bool(
+                    isinstance(t.get("by_mode"), dict)
+                    and t.get("kl") is not None
+                    and t.get("kl_exact") is None
+                )
 
             kl_reads = [
                 e.get("reads")
@@ -10414,7 +10630,29 @@ class StrengthSearch:
                 and int(rprog.get("iterations", -1)) == int(iterations)
             ):
                 self._restore_intra_phase_state(rprog)
-                read = [dict(e) for e in (rprog.get("read") or []) if isinstance(e, dict)]
+                # Link restored `read` entries directly to the matching dicts in `_boundary_rays_read` for the
+                # current run so subsequent Stage-2 confirmation updates BOTH `read` and `boundary_search.read`.
+                cur_run = getattr(self, "_run_number", 0)
+                if getattr(self, "_boundary_rays_read", None) is None:
+                    self._boundary_rays_read = []
+                by_ray_existing = {
+                    int(e["ray"]): e
+                    for e in self._boundary_rays_read
+                    if isinstance(e, dict) and e.get("run") == cur_run and e.get("ray") is not None
+                }
+                read = []
+                for saved_e in (rprog.get("read") or []):
+                    if not isinstance(saved_e, dict):
+                        continue
+                    r_no = int(saved_e["ray"]) if saved_e.get("ray") is not None else None
+                    if r_no is not None and r_no in by_ray_existing:
+                        by_ray_existing[r_no].clear()
+                        by_ray_existing[r_no].update(saved_e)
+                        read.append(by_ray_existing[r_no])
+                    else:
+                        d_e = dict(saved_e)
+                        read.append(d_e)
+                        self._boundary_rays_read.append(d_e)
                 points = {}
                 for rk_s, tid in (rprog.get("points_trial_ids") or {}).items():
                     points[int(rk_s)] = self._find_trial_by_id(tid)
