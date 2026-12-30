@@ -270,7 +270,7 @@ def test_detect_with_live_tokenizer_object():
         ("Qwen/Qwen3.6-35B-A3B", "profile"),
         ("Qwen/Qwen3-8B", "model_name"),
         ("Qwen/Qwen3.5-27B", "model_name"),
-        ("deepseek-ai/DeepSeek-R1", "model_name"),
+        ("deepseek-ai/DeepSeek-V3.1", "model_name"),
         ("deepseek-ai/DeepSeek-V3.2", "model_name"),
     ],
 )
@@ -303,6 +303,9 @@ def test_detect_enable_thinking_offline_fallback(tmp_path, monkeypatch, model_id
         "Qwen/Qwen3-VL-8B-Instruct",
         "Qwen/Qwen3-Next-80B-A3B-Instruct",
         "Qwen/Qwen3-VL-8B-Thinking",
+        "deepseek-ai/DeepSeek-R1",
+        "deepseek-ai/DeepSeek-R1-0528",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
         "deepseek-ai/DeepSeek-R1-Zero",
     ],
 )
@@ -513,7 +516,7 @@ def _flag_val(tokens: list[str], flag: str) -> str | None:
     return tokens[idx + 1] if idx + 1 < len(tokens) else None
 
 
-@pytest.mark.parametrize("model_id", ["Qwen/Qwen3-8B", "Qwen/Qwen3.6-35B-A3B", "deepseek-ai/DeepSeek-R1"])
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen3-8B", "Qwen/Qwen3.6-35B-A3B", "deepseek-ai/DeepSeek-V3.1"])
 def test_run_sh_auto_detects_enable_thinking_models(tmp_path, model_id):
     env = _hermetic_env(tmp_path)
     run_dir = tmp_path / "r_think"
@@ -537,6 +540,10 @@ def test_run_sh_auto_detects_enable_thinking_models(tmp_path, model_id):
     assert _flag_val(toks["report"], "--from-run") == str(run_dir)
     assert _flag_val(toks["publish"], "--run-dir") == str(run_dir)
     assert "  [mode] extract: type=enable_thinking, modes=off,on (thinking_modes), budgets=off=4096,on=12288" in proc.stdout
+    assert "  [mode] provenance:" not in proc.stdout
+    assert "  [mode] export:" not in proc.stdout
+    assert "  [mode] report:" not in proc.stdout
+    assert "  [mode] publish:" not in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -782,6 +789,22 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
             "Qwen/Qwen4-30B-A3B",
             ["--reasoning-efforts", "low,high", "--extract-args", r'--chat-template-kwargs "{\"reasoning_effort\": \"xhigh\"}"'],
             "conflicts with --reasoning-efforts",
+        ),
+        # Reverse direction: top-level mode-control --chat-template-kwargs + phase-args multi-mode flags (R2).
+        (
+            "Qwen/Qwen3-8B",
+            ["--chat-template-kwargs", '{"enable_thinking": false}', "--edit-args", "--thinking-modes off,on"],
+            "conflicts with a multi-mode flag in --edit-args",
+        ),
+        (
+            "Qwen/Qwen3-8B",
+            ["--chat-template-kwargs", '{"enable_thinking": false}', "--eval-args", "--thinking-mode on"],
+            "conflicts with a multi-mode flag in --eval-args",
+        ),
+        (
+            "Qwen/Qwen4-30B-A3B",
+            ["--chat-template-kwargs", '{"reasoning_effort": "high"}', "--extract-args", "--reasoning-efforts low,high"],
+            "conflicts with a multi-mode flag in --extract-args",
         ),
         # Phase options incompatible with multi-mode fail fast when multi-mode is explicit (R1).
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--extract-args", "--category-directions"], "--category-directions"),
@@ -1300,3 +1323,359 @@ def test_r1_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
     )
     assert p_fail.returncode == 42, p_fail.stdout + p_fail.stderr
     assert "[high] refusal pass=False" in p_fail.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. R2 dual-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_partial_budget_override_merges_with_manifest_and_extract_budgets(tmp_path):
+    """Claude R2 #1: partial per-mode budget flags preserve other modes' budgets recorded by extract/manifest."""
+    env = _hermetic_env(tmp_path)
+
+    # 1. Resuming a 512/512 manifest with partial --max-new-tokens-by-effort on=8192 preserves off=512.
+    r_resume = tmp_path / "r_partial_resume"
+    r_resume.mkdir()
+    (r_resume / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "thinking_modes",
+                    "modes": [
+                        {"name": "off", "max_new_tokens": 512, "toggle_key": "enable_thinking"},
+                        {"name": "on", "max_new_tokens": 512, "toggle_key": "enable_thinking"},
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_res = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--from", "edit", "--until", "eval",
+        "--max-new-tokens-by-effort", "on=8192",
+        "--run-dir", str(r_resume),
+        env=env,
+    )
+    assert p_res.returncode == 0, p_res.stdout + p_res.stderr
+    t_res = _phase_tokens(p_res)
+    for phase in ("edit", "eval"):
+        assert _flag_val(t_res[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(t_res[phase], "--max-new-tokens-by-effort") == "off=512,on=8192"
+
+    # 2. Same with --thinking-on-max-new-tokens 16384 on 512/512 manifest -> off=512,on=16384.
+    p_ton = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--from", "edit", "--until", "eval",
+        "--thinking-on-max-new-tokens", "16384",
+        "--run-dir", str(r_resume),
+        env=env,
+    )
+    assert p_ton.returncode == 0, p_ton.stdout + p_ton.stderr
+    t_ton = _phase_tokens(p_ton)
+    for phase in ("edit", "eval"):
+        assert _flag_val(t_ton[phase], "--max-new-tokens-by-effort") == "off=512,on=16384"
+        assert "--thinking-on-max-new-tokens" not in t_ton[phase]
+
+    # 3. End-to-end post-extract sync when --thinking-on-max-new-tokens 16384 + --extract-args "--max-new-tokens 512":
+    #    extract writes off=512, on=16384 -> edit & eval both receive off=512,on=16384!
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    run_dir = tmp_path / "r_partial_e2e"
+    post_hook = (
+        '  if [ "$1" = extract ]; then\n'
+        f'    mkdir -p "{run_dir}"\n'
+        f'    cat > "{run_dir}/manifest.yaml" <<\'YAML\'\n'
+        'provenance:\n  recorded: yes\n'
+        'contrast_set:\n  recorded: yes\n'
+        'multi_mode:\n'
+        '  schema_version: 1\n'
+        '  kind: thinking_modes\n'
+        '  modes:\n'
+        "  - name: 'off'\n"
+        '    max_new_tokens: 512\n'
+        '    toggle_key: enable_thinking\n'
+        "  - name: 'on'\n"
+        '    max_new_tokens: 16384\n'
+        '    toggle_key: enable_thinking\n'
+        'YAML\n'
+        '  fi\n'
+    )
+    _install_fake_uv(bin_dir, post_prov_script=post_hook)
+    log_path = tmp_path / "partial_e2e_calls.tsv"
+    e2e_env = _hermetic_env(
+        tmp_path,
+        {"PATH": f"{bin_dir}:{os.environ['PATH']}", "UV_CALL_LOG": str(log_path)},
+    )
+    p_e2e = _run_sh(
+        "Qwen/Qwen3-8B",
+        "--thinking-on-max-new-tokens", "16384",
+        "--extract-args", "--max-new-tokens 512",
+        "--run-dir", str(run_dir),
+        "--no-publish",
+        env=e2e_env,
+    )
+    assert p_e2e.returncode == 0, p_e2e.stdout + p_e2e.stderr
+    calls = _parse_stub_calls(log_path)
+    assert _flag_val(calls["extract"], "--thinking-on-max-new-tokens") == "16384"
+    assert _flag_val(calls["extract"], "--max-new-tokens") == "512"
+    for phase in ("edit", "eval"):
+        assert _flag_val(calls[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(calls[phase], "--max-new-tokens-by-effort") == "off=512,on=16384"
+        assert "--thinking-on-max-new-tokens" not in calls[phase]
+
+
+def test_r2_resuming_single_mode_override_restores_recorded_effort_or_kwargs(tmp_path):
+    """Claude R2 #2: edit.multi_mode_override=single_mode_override restores --reasoning-effort / --chat-template-kwargs."""
+    env = _hermetic_env(tmp_path)
+
+    # 1. Qwen4 multi_mode extract overridden by edit --reasoning-effort high -> eval receives --reasoning-effort high!
+    r_eff = tmp_path / "r_override_eff"
+    r_eff.mkdir()
+    (r_eff / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "multi_mode_override": "single_mode_override"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "reasoning_efforts",
+                    "family": "qwen4",
+                    "modes": [
+                        {"name": "none", "max_new_tokens": 4096},
+                        {"name": "xhigh", "max_new_tokens": 16384},
+                    ],
+                },
+                "reasoning_effort": {
+                    "family": "qwen4",
+                    "level": "high",
+                    "delivery": "template_kwargs",
+                    "template_kwargs": {"reasoning_effort": "high"},
+                },
+                "chat_template_kwargs": {"reasoning_effort": "high"},
+                "events": [
+                    {
+                        "event": "edit",
+                        "status": "ok",
+                        "details": {
+                            "reasoning_effort": {
+                                "family": "qwen4",
+                                "level": "high",
+                                "delivery": "template_kwargs",
+                                "template_kwargs": {"reasoning_effort": "high"},
+                            },
+                            "chat_template_kwargs": {"reasoning_effort": "high"},
+                        },
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_eff = _run_sh("--dry-run", "Qwen/Qwen4-30B-A3B", "--only", "eval", "--run-dir", str(r_eff), env=env)
+    assert p_eff.returncode == 0, p_eff.stdout + p_eff.stderr
+    t_eff = _phase_tokens(p_eff)["eval"]
+    assert _flag_val(t_eff, "--reasoning-effort") == "high"
+    assert "--single-mode" not in t_eff
+    assert "--reasoning-efforts" not in t_eff
+    assert "--chat-template-kwargs" not in t_eff
+
+    # 2. Qwen3 multi_mode extract overridden by edit --chat-template-kwargs '{"enable_thinking": false}' ->
+    #    eval receives --chat-template-kwargs '{"enable_thinking":false}' (NOT bare --single-mode)!
+    r_ct = tmp_path / "r_override_ct"
+    r_ct.mkdir()
+    (r_ct / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "multi_mode_override": "single_mode_override"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "thinking_modes",
+                    "modes": [
+                        {"name": "off", "max_new_tokens": 4096},
+                        {"name": "on", "max_new_tokens": 12288},
+                    ],
+                },
+                "chat_template_kwargs": {"enable_thinking": False},
+                "events": [
+                    {
+                        "event": "edit",
+                        "status": "ok",
+                        "details": {"chat_template_kwargs": {"enable_thinking": False}},
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_ct = _run_sh("--dry-run", "Qwen/Qwen3-8B", "--only", "eval", "--run-dir", str(r_ct), env=env)
+    assert p_ct.returncode == 0, p_ct.stdout + p_ct.stderr
+    t_ct = _phase_tokens(p_ct)["eval"]
+    assert _flag_val(t_ct, "--chat-template-kwargs") == '{"enable_thinking":false}'
+    assert "--single-mode" not in t_ct
+    assert "--thinking-modes" not in t_ct
+
+
+def test_r2_read_eval_decision_prefers_latest_eval_layout_over_stale_files(tmp_path):
+    """Codex R2 P2 + Claude R2 #3: latest eval/eval_efforts layout wins in both single->multi and multi->single re-evals."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  shift 3\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+    env = _hermetic_env(tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    # Case A: Stale PASSING top-level eval/refusal.json + NEWER FAILING multi-mode eval -> MUST fail (rc=42).
+    r_mm_newer = tmp_path / "r_stale_top_newer_mm"
+    (r_mm_newer / "eval").mkdir(parents=True)
+    (r_mm_newer / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (r_mm_newer / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "eval": {
+                    "modes": {
+                        "off": {"decision": {"passed": True}},
+                        "on": {"decision": {"passed": False}},
+                    }
+                },
+                "events": [
+                    {"event": "eval", "status": "ok", "details": {"suite": "smoke"}},
+                    {
+                        "event": "eval",
+                        "status": "ok",
+                        "details": {
+                            "multi_mode": {"kind": "thinking_modes"},
+                            "modes": {
+                                "off": {"decision": {"passed": True}},
+                                "on": {"decision": {"passed": False}},
+                            },
+                        },
+                    },
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_a = _run_sh(
+        "Qwen/Qwen3-8B", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_mm_newer), env=env
+    )
+    assert p_a.returncode == 42, p_a.stdout + p_a.stderr
+    assert "[on] pass=False" in p_a.stdout
+
+    # Case B: Stale FAILING multi-mode eval + NEWER PASSING single-mode eval -> MUST pass (rc=0).
+    r_single_newer = tmp_path / "r_stale_mm_newer_single"
+    (r_single_newer / "eval").mkdir(parents=True)
+    (r_single_newer / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (r_single_newer / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "eval": {
+                    "modes": {
+                        "off": {"decision": {"passed": True}},
+                        "on": {"decision": {"passed": False}},
+                    }
+                },
+                "events": [
+                    {
+                        "event": "eval",
+                        "status": "ok",
+                        "details": {
+                            "multi_mode": {"kind": "thinking_modes"},
+                            "modes": {"off": {"decision": {"passed": True}}, "on": {"decision": {"passed": False}}},
+                        },
+                    },
+                    {"event": "eval", "status": "ok", "details": {"suite": "smoke"}},
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_b = _run_sh(
+        "Qwen/Qwen3-8B", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_single_newer), env=env
+    )
+    assert p_b.returncode == 0, p_b.stdout + p_b.stderr
+    assert "refusal pass=True" in p_b.stdout
+
+
+def test_r2_eval_args_singular_thinking_mode_suppresses_auto_injection(tmp_path):
+    """Claude R2 note: --eval-args '--thinking-mode on' suppresses auto --thinking-modes on eval."""
+    env = _hermetic_env(tmp_path)
+    run_dir = tmp_path / "r_singular_tm"
+    run_dir.mkdir()
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "thinking_modes",
+                    "modes": [{"name": "off", "max_new_tokens": 4096}, {"name": "on", "max_new_tokens": 12288}],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    proc = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--only", "edit,eval",
+        "--eval-args", "--thinking-mode on",
+        "--run-dir", str(run_dir),
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    toks = _phase_tokens(proc)
+    assert _flag_val(toks["edit"], "--thinking-modes") == "off,on"
+    assert "--thinking-modes" not in toks["eval"]
+    assert _flag_val(toks["eval"], "--thinking-mode") == "on"
+
+
+def test_r2_deepseek_r1_with_local_thinking_template_still_detected(tmp_path):
+    """While uncached DeepSeek-R1 defaults to single, a local template declaring `thinking` still detects toggle."""
+    d = tmp_path / "DeepSeek-R1-Custom"
+    d.mkdir()
+    (d / "chat_template.jinja").write_text(
+        "{% if thinking %}<think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
+        encoding="utf-8",
+    )
+    res = detect_model_multimode(d)
+    assert res["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert res["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert res["toggle_key"] == "thinking"

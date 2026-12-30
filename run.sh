@@ -89,8 +89,8 @@ Multi-mode reasoning pipeline (issues #1449-#1454):
     - multi-level reasoning_effort families (EFFORT_PROFILES): family min+max 2 levels
       (gpt_oss: low,high; qwen4: none,xhigh; muse_glimmer: low,xhigh)
     - enable_thinking / thinking toggle models (templates declaring enable_thinking or thinking; offline
-      fallback for Qwen3 / Qwen3.6 / DeepSeek-R1 when template metadata is not cached yet): off,on
-      (enable_thinking=false + enable_thinking=true)
+      fallback for Qwen3 / Qwen3.6 / DeepSeek-V3.1 / DeepSeek-V3.2 when template metadata is not cached yet):
+      off,on (enable_thinking=false + enable_thinking=true)
     - non-reasoning models: standard single-mode (unchanged behavior)
   Explicit flags always override auto-detection; conflicting combinations fail fast before any phase runs:
   --thinking-modes <modes>  multi-mode thinking toggle (e.g. off,on, both, off, on) passed to extract, edit,
@@ -214,6 +214,8 @@ MM_PASS_SINGLE_MODE=0
 MM_PASS_BUDGETS_FLAG=0
 MM_PASS_BUDGETS_VALUE=""
 MM_PASS_THINKING_ON_BUDGET=""
+MM_PASS_REASONING_EFFORT=""
+MM_PASS_CHAT_TEMPLATE_KWARGS=""
 MM_ACTIVE_MODES_LABEL="single"
 MM_BUDGETS_LABEL="default"
 MM_STEPPED_ASIDE=0
@@ -496,6 +498,7 @@ extra_flag_value() {
 extra_sets_mode_override() {
   local phase="$1"
   if extra_names_flag "$phase" --thinking-modes \
+      || extra_names_flag "$phase" --thinking-mode \
       || extra_names_flag "$phase" --reasoning-efforts \
       || extra_names_flag "$phase" --reasoning-effort \
       || extra_names_flag "$phase" --single-mode; then
@@ -503,9 +506,9 @@ extra_sets_mode_override() {
   fi
   if extra_flag_value "$phase" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ]; then
     if [ -n "$MM_PY" ]; then
-      PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c \
+      (cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c \
         'import sys; from ablator.multimode_detect import has_mode_control_chat_template_kwargs; sys.exit(0 if has_mode_control_chat_template_kwargs(sys.argv[1]) else 1)' \
-        "$EXTRA_FLAG_VAL" 2>/dev/null && return 0
+        "$EXTRA_FLAG_VAL" 2>/dev/null) && return 0
     else
       case "$EXTRA_FLAG_VAL" in
         *enable_thinking* | *\"thinking\"* | *reasoning_effort*) return 0 ;;
@@ -871,27 +874,30 @@ for _mm_phase in extract edit eval; do
   if [ "$THINKING_MODES_GIVEN" = 1 ]; then
     extra_names_flag "$_mm_phase" --thinking-modes \
       && die "--thinking-modes is named both as a run.sh option and in --${_mm_phase}-args; name it once"
-    if extra_names_flag "$_mm_phase" --reasoning-efforts || extra_names_flag "$_mm_phase" --reasoning-effort \
-        || extra_names_flag "$_mm_phase" --single-mode; then
+    if extra_names_flag "$_mm_phase" --thinking-mode || extra_names_flag "$_mm_phase" --reasoning-efforts \
+        || extra_names_flag "$_mm_phase" --reasoning-effort || extra_names_flag "$_mm_phase" --single-mode; then
       die "--thinking-modes conflicts with a mode flag in --${_mm_phase}-args"
     fi
   fi
   if [ "$REASONING_EFFORTS_GIVEN" = 1 ]; then
     extra_names_flag "$_mm_phase" --reasoning-efforts \
       && die "--reasoning-efforts is named both as a run.sh option and in --${_mm_phase}-args; name it once"
-    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-effort \
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --thinking-mode \
+        || extra_names_flag "$_mm_phase" --reasoning-effort \
         || extra_names_flag "$_mm_phase" --single-mode || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
       die "--reasoning-efforts conflicts with a mode/budget flag in --${_mm_phase}-args"
     fi
   fi
   if [ "$SINGLE_MODE" = 1 ]; then
-    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-efforts \
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --thinking-mode \
+        || extra_names_flag "$_mm_phase" --reasoning-efforts \
         || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
       die "--single-mode conflicts with a multi-mode flag in --${_mm_phase}-args"
     fi
   fi
   if [ "$REASONING_EFFORT_GIVEN" = 1 ]; then
-    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-efforts \
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --thinking-mode \
+        || extra_names_flag "$_mm_phase" --reasoning-efforts \
         || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
       die "--reasoning-effort conflicts with a multi-mode flag in --${_mm_phase}-args"
     fi
@@ -1215,18 +1221,16 @@ locate_mm_python() {
     MM_PY="$(command -v python3)"
   fi
 }
-# Validate phase-specific --chat-template-kwargs against explicit top-level multi-mode flags before running setup/phases.
+# Validate phase-specific --chat-template-kwargs and multi-mode flags in both directions before setup/phases.
 validate_phase_extra_multimode_conflicts() {
-  if [ "$THINKING_MODES_GIVEN" != 1 ] && [ "$REASONING_EFFORTS_GIVEN" != 1 ]; then
-    return 0
-  fi
-  local top_flag="--thinking-modes"
-  [ "$REASONING_EFFORTS_GIVEN" = 1 ] && top_flag="--reasoning-efforts"
   local p rc
-  for p in extract edit eval; do
-    if extra_flag_value "$p" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ]; then
-      rc=0
-      (cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
+  if [ "$THINKING_MODES_GIVEN" = 1 ] || [ "$REASONING_EFFORTS_GIVEN" = 1 ]; then
+    local top_flag="--thinking-modes"
+    [ "$REASONING_EFFORTS_GIVEN" = 1 ] && top_flag="--reasoning-efforts"
+    for p in extract edit eval; do
+      if extra_flag_value "$p" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ]; then
+        rc=0
+        (cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
 import sys
 from ablator.chat_template import parse_chat_template_kwargs
 from ablator.multimode_detect import has_mode_control_chat_template_kwargs
@@ -1244,11 +1248,28 @@ if has_mode_control_chat_template_kwargs(parsed):
     )
     sys.exit(2)
 ' "$EXTRA_FLAG_VAL" "$p" "$top_flag") || rc=$?
-      if [ "$rc" != 0 ]; then
-        exit "$rc"
+        if [ "$rc" != 0 ]; then
+          exit "$rc"
+        fi
       fi
+    done
+  fi
+  if [ "$CHAT_TEMPLATE_KWARGS_GIVEN" = 1 ]; then
+    local ct_has_mode=0
+    (cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
+import sys
+from ablator.multimode_detect import has_mode_control_chat_template_kwargs
+sys.exit(0 if has_mode_control_chat_template_kwargs(sys.argv[1]) else 1)
+' "$CHAT_TEMPLATE_KWARGS" 2>/dev/null) && ct_has_mode=1 || ct_has_mode=0
+    if [ "$ct_has_mode" = 1 ]; then
+      for p in extract edit eval; do
+        if extra_names_flag "$p" --thinking-modes || extra_names_flag "$p" --thinking-mode \
+            || extra_names_flag "$p" --reasoning-efforts; then
+          die "--chat-template-kwargs fixes a mode-controlling key (enable_thinking/thinking/reasoning_effort), which conflicts with a multi-mode flag in --${p}-args (issues #1450, #1454)"
+        fi
+      done
     fi
-  done
+  fi
 }
 # Resolve lightweight multi-mode detection & strict validation (issue #1454) before setup or any phase runs.
 # Pass "soft" to return non-zero instead of exiting immediately (used for post-phase re-detection inside the loop).
@@ -1270,6 +1291,8 @@ resolve_multimode() {
   MM_PASS_BUDGETS_FLAG=0
   MM_PASS_BUDGETS_VALUE=""
   MM_PASS_THINKING_ON_BUDGET=""
+  MM_PASS_REASONING_EFFORT=""
+  MM_PASS_CHAT_TEMPLATE_KWARGS=""
   MM_ACTIVE_MODES_LABEL="single"
   MM_BUDGETS_LABEL="default"
   locate_mm_python
@@ -1326,6 +1349,8 @@ resolve_multimode() {
       pass_budgets_flag) MM_PASS_BUDGETS_FLAG="$_v" ;;
       pass_budgets_value) MM_PASS_BUDGETS_VALUE="$_v" ;;
       pass_thinking_on_budget) MM_PASS_THINKING_ON_BUDGET="$_v" ;;
+      pass_reasoning_effort) MM_PASS_REASONING_EFFORT="$_v" ;;
+      pass_chat_template_kwargs) MM_PASS_CHAT_TEMPLATE_KWARGS="$_v" ;;
     esac
   done <<< "$mm_out"
 
@@ -1538,12 +1563,23 @@ build_command() {
             if [ "$phase" = edit ] || [ "$phase" = eval ]; then
               cmd+=(--single-mode)
             fi
+          else
+            if [ "$REASONING_EFFORT_GIVEN" != 1 ] && [ -n "$MM_PASS_REASONING_EFFORT" ] \
+                && ! extra_names_flag "$phase" --reasoning-effort; then
+              cmd+=(--reasoning-effort "$MM_PASS_REASONING_EFFORT")
+            fi
+            if [ "$CHAT_TEMPLATE_KWARGS_GIVEN" != 1 ] && [ -n "$MM_PASS_CHAT_TEMPLATE_KWARGS" ] \
+                && ! extra_names_flag "$phase" --chat-template-kwargs; then
+              cmd+=(--chat-template-kwargs "$MM_PASS_CHAT_TEMPLATE_KWARGS")
+            fi
           fi
           if [ "$MM_PASS_BUDGETS_FLAG" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
-            if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ]; then
+            if [ -n "$MM_PASS_BUDGETS_VALUE" ]; then
+              if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] || ! extra_names_flag "$phase" --max-new-tokens; then
+                cmd+=(--max-new-tokens-by-effort "$MM_PASS_BUDGETS_VALUE")
+              fi
+            elif [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ]; then
               cmd+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
-            elif [ -n "$MM_PASS_BUDGETS_VALUE" ] && ! extra_names_flag "$phase" --max-new-tokens; then
-              cmd+=(--max-new-tokens-by-effort "$MM_PASS_BUDGETS_VALUE")
             fi
           fi
           if [ -n "$MM_PASS_THINKING_ON_BUDGET" ] && ! extra_names_flag "$phase" --thinking-on-max-new-tokens; then
@@ -1643,30 +1679,36 @@ def evaluate_dir(target_run: Path, target_crit: dict, prefix: str = "") -> tuple
             out_failed = True
     return out_lines, out_failed
 
-has_top_level = any((run / "eval" / f"{name}.json").exists() for name in ("refusal", "overrefusal", "divergence"))
-lines, failed = [], False
-if has_top_level:
-    lines, failed = evaluate_dir(run, crit)
-else:
-    eval_sec = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
-    mode_map = None
-    if isinstance(eval_sec.get("modes"), dict) and eval_sec["modes"]:
-        mode_map = eval_sec["modes"]
-    elif isinstance(eval_sec.get("by_effort"), dict) and eval_sec["by_effort"]:
-        mode_map = eval_sec["by_effort"]
-    else:
-        sweep_path = run / "eval" / "reasoning_effort_sweep.json"
-        if sweep_path.is_file():
-            sweep_data = json.loads(sweep_path.read_text(encoding="utf-8"))
-            if isinstance(sweep_data, dict) and isinstance(sweep_data.get("by_effort"), dict) and sweep_data["by_effort"]:
-                mode_map = sweep_data["by_effort"]
+top_paths = [run / "eval" / f"{name}.json" for name in ("refusal", "overrefusal", "divergence")]
+existing_top = [p for p in top_paths if p.exists()]
+has_top_level = bool(existing_top)
+eval_sec = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
+sweep_path = run / "eval" / "reasoning_effort_sweep.json"
 
+def load_mode_map(latest_details: dict | None = None) -> dict | None:
+    if isinstance(latest_details, dict):
+        if isinstance(latest_details.get("modes"), dict) and latest_details["modes"]:
+            return latest_details["modes"]
+        if isinstance(latest_details.get("by_effort"), dict) and latest_details["by_effort"]:
+            return latest_details["by_effort"]
+    if isinstance(eval_sec.get("modes"), dict) and eval_sec["modes"]:
+        return eval_sec["modes"]
+    if isinstance(eval_sec.get("by_effort"), dict) and eval_sec["by_effort"]:
+        return eval_sec["by_effort"]
+    if sweep_path.is_file():
+        sweep_data = json.loads(sweep_path.read_text(encoding="utf-8"))
+        if isinstance(sweep_data, dict) and isinstance(sweep_data.get("by_effort"), dict) and sweep_data["by_effort"]:
+            return sweep_data["by_effort"]
+    return None
+
+def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
+    mm_lines, mm_failed = [], False
     if mode_map:
         run_root = run.resolve()
         for mode_name, entry in mode_map.items():
             if not isinstance(entry, dict):
                 continue
-            sub_rel = entry.get("run_dir")
+            sub_rel = entry.get("run_dir") or entry.get("dir")
             if isinstance(sub_rel, str) and sub_rel.strip():
                 sub_run = (run / sub_rel).resolve()
                 if sub_run.is_relative_to(run_root) and sub_run.is_dir():
@@ -1677,24 +1719,69 @@ else:
                     if not any(sub_crit.get(k) is not None for k in CRITERION_BY_SECTION.values()):
                         sub_crit = crit
                     sub_lines, sub_failed = evaluate_dir(sub_run, sub_crit, prefix=f"[{mode_name}] ")
-                    lines.extend(sub_lines)
-                    failed = failed or sub_failed
+                    mm_lines.extend(sub_lines)
+                    mm_failed = mm_failed or sub_failed
                     continue
             dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
             if dec is not None and "passed" in dec:
                 passed = dec.get("passed")
-                lines.append(f"[{mode_name}] pass={passed}")
+                mm_lines.append(f"[{mode_name}] pass={passed}")
                 if passed is not True:
-                    failed = True
-        if not lines:
-            gate = eval_sec.get("gate") if isinstance(eval_sec.get("gate"), dict) else None
-            if gate is not None and "passed" in gate:
-                passed = gate.get("passed")
-                lines.append(f"multi_mode gate pass={passed}")
+                    mm_failed = True
+            elif "pass_decided" in entry:
+                passed = entry.get("pass_decided")
+                mm_lines.append(f"[{mode_name}] pass={passed}")
                 if passed is not True:
-                    failed = True
-            else:
-                lines, failed = evaluate_dir(run, crit)
+                    mm_failed = True
+    if not mm_lines:
+        gate = eval_sec.get("gate") if isinstance(eval_sec.get("gate"), dict) else None
+        if gate is not None and "passed" in gate:
+            passed = gate.get("passed")
+            mm_lines.append(f"multi_mode gate pass={passed}")
+            if passed is not True:
+                mm_failed = True
+        else:
+            return evaluate_dir(run, crit)
+    return mm_lines, mm_failed
+
+# Choose single-mode vs multi-mode/sweep layout based on the latest completed eval/eval_efforts event so
+# re-evaluating a run in either direction never reads stale files from an earlier eval (issues #621, #1452, #1454).
+events = manifest.get("events") if isinstance(manifest.get("events"), list) else []
+latest_eval_ev = next(
+    (
+        ev
+        for ev in reversed(events)
+        if isinstance(ev, dict)
+        and ev.get("event") in ("eval", "eval_efforts")
+        and ev.get("status") == "ok"
+    ),
+    None,
+)
+lines, failed = [], False
+if latest_eval_ev is not None:
+    latest_details = latest_eval_ev.get("details") if isinstance(latest_eval_ev.get("details"), dict) else {}
+    latest_is_mm = (
+        latest_eval_ev.get("event") == "eval_efforts"
+        or isinstance(latest_details.get("modes"), dict)
+        or isinstance(latest_details.get("by_effort"), dict)
+        or latest_details.get("multi_mode") is not None
+        or bool(latest_details.get("mode_names"))
+    )
+    if latest_is_mm:
+        lines, failed = evaluate_multimode(load_mode_map(latest_details))
+    else:
+        lines, failed = evaluate_dir(run, crit)
+else:
+    # No eval events recorded (e.g. legacy or synthetic manifest): prefer explicit manifest.eval.modes/by_effort,
+    # or a reasoning_effort_sweep.json that is newer than (or exists without) top-level eval/*.json.
+    if (isinstance(eval_sec.get("modes"), dict) and eval_sec["modes"]) or (
+        isinstance(eval_sec.get("by_effort"), dict) and eval_sec["by_effort"]
+    ):
+        lines, failed = evaluate_multimode(load_mode_map())
+    elif sweep_path.is_file() and (
+        not has_top_level or sweep_path.stat().st_mtime > max(p.stat().st_mtime for p in existing_top)
+    ):
+        lines, failed = evaluate_multimode(load_mode_map())
     else:
         lines, failed = evaluate_dir(run, crit)
 
@@ -1822,9 +1909,8 @@ for phase in "${SELECTED[@]}"; do
   fi
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
-  if [ -n "$MM_DETECTED_TYPE" ]; then
-    if { [ "$phase" = extract ] || [ "$phase" = edit ] || [ "$phase" = eval ]; } \
-        && [ "$MM_IS_AUTO" = 1 ] && extra_sets_mode_override "$phase"; then
+  if [ -n "$MM_DETECTED_TYPE" ] && { [ "$phase" = extract ] || [ "$phase" = edit ] || [ "$phase" = eval ]; }; then
+    if [ "$MM_IS_AUTO" = 1 ] && extra_sets_mode_override "$phase"; then
       echo "  [mode] ${phase}: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=overridden by --${phase}-args, budgets=${MM_BUDGETS_LABEL}"
     else
       echo "  [mode] ${phase}: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=${MM_ACTIVE_MODES_LABEL}, budgets=${MM_BUDGETS_LABEL}"
@@ -1878,19 +1964,19 @@ for phase in "${SELECTED[@]}"; do
       print_multimode_summary "multi-mode (updated after provenance)"
     fi
   fi
-  # Re-sync from manifest after extract so any per-phase budget override (e.g. --extract-args "--max-new-tokens 512")
-  # recorded in manifest.multi_mode propagates to edit and eval under the same budget (issues #611, #1454).
+  # Re-sync from manifest after extract so any per-phase or partial budget override (e.g. --extract-args
+  # "--max-new-tokens 512" alongside --thinking-on-max-new-tokens 16384) recorded in manifest.multi_mode
+  # propagates across every mode to edit and eval under the same budget (issues #611, #1454).
   if [ "$phase" = extract ] && [ "$MM_STEPPED_ASIDE" != 1 ] && [ "$DRY_RUN" != 1 ] \
-      && [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" != 1 ] && [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" != 1 ] \
       && selected_needs_multimode; then
-    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
+    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
     if [ "$_mm_redetect_rc" != 0 ]; then
       RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-extract multi-mode sync)"
       break
     fi
-    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
+    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}"
     if [ "$_new_mm_sig" != "$_prev_mm_sig" ]; then
       print_multimode_summary "multi-mode (updated after extract)"
     fi

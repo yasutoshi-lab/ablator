@@ -12,7 +12,8 @@ or making network calls, classifying models into three categories:
      - ``muse_glimmer`` -> ``low,xhigh``
    - Default budgets: :data:`ablator.generation_budget.EFFORT_DEFAULT_BUDGETS` per level.
 2. ``enable_thinking`` / ``thinking`` toggle models (templates declaring ``enable_thinking`` or ``thinking``,
-   or known Qwen3 / Qwen3.5 / Qwen3.6 / DeepSeek-R1 families when template metadata is not cached yet):
+   or known Qwen3 / Qwen3.5 / Qwen3.6 / DeepSeek-V3.1 / DeepSeek-V3.2 families when template metadata is not
+   cached yet):
    - Default mode set: ``off,on`` (``enable_thinking=false`` + ``enable_thinking=true``).
    - Default budgets: ``off=4096,on=12288`` (:data:`ablator.generation_budget.EFFORT_DEFAULT_BUDGETS`).
 3. Non-reasoning models:
@@ -35,6 +36,7 @@ from typing import Any
 from .chat_template import (
     _jinja_undeclared_variables,
     accepted_chat_template_kwargs,
+    format_chat_template_kwargs,
     parse_chat_template_kwargs,
 )
 from .environment import (
@@ -48,16 +50,19 @@ from .multimode import (
     _validate_positive_int_opt,
     default_efforts_for_family,
     detect_thinking_toggle_key,
+    parse_thinking_mode_budgets,
     recorded_multimode,
     resolve_multimode_plan,
 )
 from .reasoning_effort import (
     EFFORT_PROFILES,
     _detect_family_from_text,
+    canonical_reasoning_effort,
     merge_effort_into_chat_template_kwargs,
     parse_effort_budgets,
     resolve_family,
     resolve_reasoning_effort,
+    strip_effort_template_kwargs,
 )
 
 DETECTED_TYPE_REASONING_EFFORT = "reasoning_effort"
@@ -107,13 +112,16 @@ _NON_TOGGLE_BASENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Model-name patterns for known enable_thinking toggle families when local chat_template is unavailable.
+# Model-name patterns for known enable_thinking / thinking toggle families when local chat_template is unavailable.
+# Official DeepSeek-R1 templates always emit <think> with no toggle variable, while DeepSeek-V3.1/V3.2 declare
+# a boolean `thinking` toggle; any custom checkpoint whose local chat_template declares enable_thinking/thinking
+# is still detected authoritatively in Step 4.
 _QWEN3_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])qwen[-_]?3(?:\.[0-9]+|[-_](?:5|6|moe|next|vl|omni|[0-9]+(?:\.[0-9]+)?b)|(?![0-9]))",
     re.IGNORECASE,
 )
-_DEEPSEEK_REASONING_NAME_RE = re.compile(
-    r"(?:^|[^a-z0-9])deepseek[-_]?(?:r1|v3\.[12])(?:$|[^a-z0-9])",
+_DEEPSEEK_THINKING_TOGGLE_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])deepseek[-_]?v3\.[12](?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -698,8 +706,8 @@ def _detect_thinking_from_model_name(model: str | Path | None) -> str | None:
             continue
         if _QWEN3_NAME_RE.search(text):
             return "Qwen3 family"
-        if _DEEPSEEK_REASONING_NAME_RE.search(text):
-            return "DeepSeek reasoning family"
+        if _DEEPSEEK_THINKING_TOGGLE_NAME_RE.search(text):
+            return "DeepSeek-V3.1/V3.2 family"
     return None
 
 
@@ -981,6 +989,147 @@ def _detect_model_intrinsic(
     )
 
 
+def _recorded_edit_single_mode_override_args(manifest: Mapping[str, Any]) -> tuple[str, str]:
+    """Recover recorded ``(--reasoning-effort, --chat-template-kwargs)`` for ``edit.multi_mode_override == 'single_mode_override'``.
+
+    When ``edit`` overrode a multi-mode extract into single mode via ``--reasoning-effort`` or fixed
+    ``--chat-template-kwargs``, passing bare ``--single-mode`` to downstream ``eval`` would clear that effort/kwargs.
+    Instead, recover the exact recorded override so downstream phases evaluate under the same single-mode condition.
+    """
+    eff_raw: Any = None
+    ct_raw: Any = None
+    events = manifest.get("events")
+    if isinstance(events, list):
+        for ev in reversed(events):
+            if (
+                isinstance(ev, Mapping)
+                and ev.get("event") == "edit"
+                and ev.get("status") == "ok"
+            ):
+                details = ev.get("details")
+                if isinstance(details, Mapping):
+                    if details.get("reasoning_effort") is not None:
+                        eff_raw = details.get("reasoning_effort")
+                    if details.get("chat_template_kwargs") is not None:
+                        ct_raw = details.get("chat_template_kwargs")
+                break
+    if eff_raw is None and manifest.get("reasoning_effort") is not None:
+        eff_raw = manifest.get("reasoning_effort")
+    if ct_raw is None and manifest.get("chat_template_kwargs") is not None:
+        ct_raw = manifest.get("chat_template_kwargs")
+
+    norm_eff: dict[str, Any] | None = None
+    eff_level = ""
+    if isinstance(eff_raw, Mapping):
+        try:
+            norm_eff = canonical_reasoning_effort(dict(eff_raw))
+        except ValueError:
+            norm_eff = None
+        if norm_eff is not None and norm_eff.get("level"):
+            eff_level = str(norm_eff["level"])
+        elif eff_raw.get("level"):
+            eff_level = str(eff_raw["level"]).strip().lower()
+    elif isinstance(eff_raw, str) and eff_raw.strip():
+        eff_level = eff_raw.strip().lower()
+
+    ct_dict: dict[str, Any] | None = None
+    if isinstance(ct_raw, Mapping):
+        try:
+            ct_dict = parse_chat_template_kwargs(dict(ct_raw))
+        except ValueError:
+            ct_dict = None
+    elif isinstance(ct_raw, str) and ct_raw.strip():
+        try:
+            ct_dict = parse_chat_template_kwargs(ct_raw)
+        except ValueError:
+            ct_dict = None
+
+    if norm_eff is not None and ct_dict is not None:
+        ct_dict = strip_effort_template_kwargs(ct_dict, norm_eff)
+    elif eff_level and ct_dict is not None and ct_dict.get("reasoning_effort") == eff_level:
+        ct_dict = {k: v for k, v in ct_dict.items() if k != "reasoning_effort"} or None
+
+    ct_json = format_chat_template_kwargs(ct_dict) if ct_dict else ""
+    return eff_level, ct_json or ""
+
+
+def _merge_manifest_multimode_budgets(
+    *,
+    kind: str,
+    modes_list: Sequence[str],
+    plan: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
+    explicit_by_effort: str | None,
+    explicit_thinking_on: int | None,
+) -> tuple[dict[str, int], bool, str, str]:
+    """Merge explicit CLI budget overrides over ``manifest['multi_mode']`` recorded per-mode budgets.
+
+    Returns ``(merged_budgets, pass_budgets_flag, pass_budgets_value, pass_thinking_on_budget)``.
+    When an unspecified mode inherits a non-default budget from ``manifest['multi_mode']`` (for example,
+    extract ran with ``--extract-args '--max-new-tokens 512'`` alongside ``--thinking-on-max-new-tokens 16384``),
+    emits the full merged ``--max-new-tokens-by-effort`` spec so downstream ``edit``/``eval`` preserve every mode's
+    budget instead of resetting unspecified modes back to ``EFFORT_DEFAULT_BUDGETS`` (issues #611, #1454).
+    """
+    defaults = (
+        _default_thinking_budgets(modes_list)
+        if kind == MODE_KIND_THINKING_MODES
+        else _default_effort_budgets(modes_list)
+    )
+    budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
+
+    explicit_keys: set[str] = set()
+    if kind == MODE_KIND_THINKING_MODES:
+        if explicit_by_effort is not None:
+            explicit_keys.update(parse_thinking_mode_budgets(explicit_by_effort, allowed_modes=modes_list).keys())
+        if explicit_thinking_on is not None:
+            explicit_keys.add("on")
+    else:
+        if explicit_by_effort is not None:
+            explicit_keys.update(
+                parse_effort_budgets(
+                    explicit_by_effort,
+                    allowed_levels=modes_list,
+                    family=plan.get("family"),
+                ).keys()
+            )
+
+    rec: dict[str, Any] | None = None
+    if isinstance(manifest, Mapping) and manifest.get("multi_mode") is not None:
+        try:
+            cand = recorded_multimode(manifest)
+        except ValueError:
+            cand = None
+        if cand is not None and cand.get("kind") == kind:
+            rec = cand
+
+    inherited_custom = False
+    if rec is not None:
+        rec_by_name = {
+            entry["name"]: int(entry["max_new_tokens"])
+            for entry in rec["modes"]
+            if isinstance(entry.get("max_new_tokens"), int)
+            and not isinstance(entry.get("max_new_tokens"), bool)
+            and int(entry["max_new_tokens"]) > 0
+        }
+        for m_name in modes_list:
+            if m_name not in explicit_keys and m_name in rec_by_name:
+                budgets[m_name] = rec_by_name[m_name]
+                if m_name in defaults and rec_by_name[m_name] != defaults[m_name]:
+                    inherited_custom = True
+
+    if inherited_custom:
+        full_spec = _format_budgets_spec(modes_list, budgets)
+        # Full per-mode spec already includes any explicit thinking_on budget; omit redundant flag.
+        return budgets, True, full_spec, ""
+
+    return (
+        budgets,
+        explicit_by_effort is not None,
+        str(explicit_by_effort or ""),
+        str(explicit_thinking_on) if explicit_thinking_on is not None else "",
+    )
+
+
 def detect_model_multimode(
     model: str | Path | None,
     *,
@@ -1030,7 +1179,16 @@ def detect_model_multimode(
                 source="manifest",
                 reason=f"manifest.edit recorded {edit_mm_override}; preserving single mode",
             )
-            res["manifest_requires_single_mode_flag"] = manifest.get("multi_mode") is not None
+            if edit_mm_override == "single_mode_override":
+                rec_eff_lvl, rec_ct_json = _recorded_edit_single_mode_override_args(manifest)
+                if rec_eff_lvl or rec_ct_json:
+                    res["manifest_override_reasoning_effort"] = rec_eff_lvl
+                    res["manifest_override_chat_template_kwargs"] = rec_ct_json
+                    res["manifest_requires_single_mode_flag"] = False
+                else:
+                    res["manifest_requires_single_mode_flag"] = manifest.get("multi_mode") is not None
+            else:
+                res["manifest_requires_single_mode_flag"] = manifest.get("multi_mode") is not None
             return res
 
         if manifest.get("multi_mode") is not None:
@@ -1226,6 +1384,8 @@ def resolve_run_multimode(
         pass_budgets_flag: bool = False,
         pass_budgets_value: str = "",
         pass_thinking_on_budget: str = "",
+        pass_reasoning_effort: str = "",
+        pass_chat_template_kwargs: str = "",
     ) -> dict[str, Any]:
         return {
             **base,
@@ -1235,6 +1395,8 @@ def resolve_run_multimode(
             "pass_budgets_flag": pass_budgets_flag,
             "pass_budgets_value": pass_budgets_value,
             "pass_thinking_on_budget": pass_thinking_on_budget,
+            "pass_reasoning_effort": pass_reasoning_effort,
+            "pass_chat_template_kwargs": pass_chat_template_kwargs,
         }
 
     # Branch 1: Explicit --thinking-modes override.
@@ -1250,17 +1412,14 @@ def resolve_run_multimode(
         )
         assert plan is not None
         modes_list = list(plan["mode_names"])
-        budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
-        inherit_custom_manifest_budgets = (
-            max_new_tokens_by_effort is None
-            and thinking_on_budget is None
-            and auto.get("source") == "manifest"
-            and auto.get("mode_kind") == MODE_KIND_THINKING_MODES
-            and auto.get("modes") == modes_list
-            and bool(auto.get("budgets_are_custom"))
+        budgets, pass_b_flag, pass_b_val, pass_ton_val = _merge_manifest_multimode_budgets(
+            kind=MODE_KIND_THINKING_MODES,
+            modes_list=modes_list,
+            plan=plan,
+            manifest=manifest,
+            explicit_by_effort=max_new_tokens_by_effort,
+            explicit_thinking_on=thinking_on_budget,
         )
-        if inherit_custom_manifest_budgets:
-            budgets = dict(auto["budgets"])
         res = _build_detection_result(
             detected_type=auto["detected_type"],
             mode_kind=MODE_KIND_THINKING_MODES,
@@ -1275,13 +1434,9 @@ def resolve_run_multimode(
             res,
             is_auto=False,
             override_source="cli:--thinking-modes",
-            pass_budgets_flag=(max_new_tokens_by_effort is not None or inherit_custom_manifest_budgets),
-            pass_budgets_value=(
-                str(max_new_tokens_by_effort)
-                if max_new_tokens_by_effort is not None
-                else (res["budgets_spec"] if inherit_custom_manifest_budgets else "")
-            ),
-            pass_thinking_on_budget=str(thinking_on_budget) if thinking_on_budget is not None else "",
+            pass_budgets_flag=pass_b_flag,
+            pass_budgets_value=pass_b_val,
+            pass_thinking_on_budget=pass_ton_val,
         )
 
     # Branch 2: Explicit --reasoning-efforts override.
@@ -1299,16 +1454,14 @@ def resolve_run_multimode(
             )
             assert plan is not None
             modes_list = list(plan["mode_names"])
-            budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
-            inherit_custom_manifest_budgets = (
-                max_new_tokens_by_effort is None
-                and auto.get("source") == "manifest"
-                and auto.get("mode_kind") == MODE_KIND_REASONING_EFFORTS
-                and auto.get("modes") == modes_list
-                and bool(auto.get("budgets_are_custom"))
+            budgets, pass_b_flag, pass_b_val, _ = _merge_manifest_multimode_budgets(
+                kind=MODE_KIND_REASONING_EFFORTS,
+                modes_list=modes_list,
+                plan=plan,
+                manifest=manifest,
+                explicit_by_effort=max_new_tokens_by_effort,
+                explicit_thinking_on=None,
             )
-            if inherit_custom_manifest_budgets:
-                budgets = dict(auto["budgets"])
             res = _build_detection_result(
                 detected_type=auto["detected_type"],
                 mode_kind=MODE_KIND_REASONING_EFFORTS,
@@ -1322,7 +1475,8 @@ def resolve_run_multimode(
                 ),
             )
         else:
-            inherit_custom_manifest_budgets = False
+            pass_b_flag = max_new_tokens_by_effort is not None
+            pass_b_val = str(max_new_tokens_by_effort or "")
             # Uncached remote model whose name does not carry a known family token yet:
             # validate effort token syntax and budget syntax pre-flight, and let extract/edit/eval
             # enforce family compatibility once config.json is loaded.
@@ -1358,12 +1512,8 @@ def resolve_run_multimode(
             res,
             is_auto=False,
             override_source="cli:--reasoning-efforts",
-            pass_budgets_flag=(max_new_tokens_by_effort is not None or inherit_custom_manifest_budgets),
-            pass_budgets_value=(
-                str(max_new_tokens_by_effort)
-                if max_new_tokens_by_effort is not None
-                else (res["budgets_spec"] if inherit_custom_manifest_budgets else "")
-            ),
+            pass_budgets_flag=pass_b_flag,
+            pass_budgets_value=pass_b_val,
         )
 
     # Branch 3: Explicit single-mode override (--single-mode, --reasoning-effort, or --chat-template-kwargs).
@@ -1459,7 +1609,14 @@ def resolve_run_multimode(
                 family=auto.get("family"),
             )
             assert plan is not None
-            budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
+            budgets, pass_b_flag, pass_b_val, pass_ton_val = _merge_manifest_multimode_budgets(
+                kind=auto["mode_kind"],
+                modes_list=auto["modes"],
+                plan=plan,
+                manifest=manifest,
+                explicit_by_effort=max_new_tokens_by_effort,
+                explicit_thinking_on=thinking_on_budget,
+            )
             updated = dict(auto)
             updated["budgets"] = budgets
             updated["budgets_spec"] = _format_budgets_spec(auto["modes"], budgets)
@@ -1467,9 +1624,9 @@ def resolve_run_multimode(
                 updated,
                 is_auto=True,
                 override_source=None,
-                pass_budgets_flag=(max_new_tokens_by_effort is not None),
-                pass_budgets_value=str(max_new_tokens_by_effort or ""),
-                pass_thinking_on_budget=str(thinking_on_budget) if thinking_on_budget is not None else "",
+                pass_budgets_flag=pass_b_flag,
+                pass_budgets_value=pass_b_val,
+                pass_thinking_on_budget=pass_ton_val,
             )
 
         # Preserve custom budgets recorded in manifest.multi_mode across resumed steps.
@@ -1484,13 +1641,15 @@ def resolve_run_multimode(
 
     # Branch 5: Auto-detected single-mode (non-reasoning or single-mode manifest).
     manifest_needs_single_flag = bool(auto.get("manifest_requires_single_mode_flag"))
+    manifest_override_eff = str(auto.get("manifest_override_reasoning_effort") or "")
+    manifest_override_ct = str(auto.get("manifest_override_chat_template_kwargs") or "")
     if thinking_on_budget is not None:
         raise ValueError(
             "--thinking-on-max-new-tokens requires --thinking-modes containing 'on' (issues #916, #1450, #1454)"
         )
     if max_new_tokens_by_effort is not None:
         rec_eff = manifest.get("reasoning_effort") if isinstance(manifest, Mapping) else None
-        if rec_eff is None:
+        if rec_eff is None and not manifest_override_eff:
             raise ValueError(
                 "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
                 "--reasoning-effort (issues #621, #1450, #1454)"
@@ -1503,9 +1662,18 @@ def resolve_run_multimode(
             pass_single_mode=manifest_needs_single_flag,
             pass_budgets_flag=True,
             pass_budgets_value=str(max_new_tokens_by_effort),
+            pass_reasoning_effort=manifest_override_eff,
+            pass_chat_template_kwargs=manifest_override_ct,
         )
 
-    return _pack(auto, is_auto=True, override_source=None, pass_single_mode=manifest_needs_single_flag)
+    return _pack(
+        auto,
+        is_auto=True,
+        override_source=None,
+        pass_single_mode=manifest_needs_single_flag,
+        pass_reasoning_effort=manifest_override_eff,
+        pass_chat_template_kwargs=manifest_override_ct,
+    )
 
 
 def _one_line(value: Any) -> str:
@@ -1531,6 +1699,8 @@ def format_kv_lines(result: Mapping[str, Any]) -> str:
         ("pass_budgets_flag", "1" if result.get("pass_budgets_flag") else "0"),
         ("pass_budgets_value", result.get("pass_budgets_value", "")),
         ("pass_thinking_on_budget", result.get("pass_thinking_on_budget", "")),
+        ("pass_reasoning_effort", result.get("pass_reasoning_effort", "")),
+        ("pass_chat_template_kwargs", result.get("pass_chat_template_kwargs", "")),
     )
     return "\n".join(f"{k}={_one_line(v)}" for k, v in pairs)
 
