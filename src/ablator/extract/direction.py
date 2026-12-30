@@ -1416,9 +1416,10 @@ def joint_multimode_subspace(
     Weighting rule (``equal_mode_unit_norm_v1``):
     - Each mode's mean-difference direction is L2-normalized to unit norm and weighted by ``1/sqrt(M)`` in the
       mode-mean matrix ``R_mean`` so sample count or activation-norm imbalances cannot drown out another mode.
-    - When modes share the same direction (top eigenvalue of ``R_mean`` — noise-adjusted via Spearman-Brown
-      disattenuation when ``mode_split_half_cosines`` are supplied — explains ``>= mode_mean_energy_threshold``
-      of mode-mean energy), adaptive rank (``rank=None``) collapses cleanly to rank 1.
+    - When modes share the same direction (top eigenvalue of ``R_mean`` — noise-adjusted via prompt-disjoint
+      cross-half disattenuation when ``cross_half_diagnostics`` is supplied — explains
+      ``>= mode_mean_energy_threshold`` of mode-mean energy), adaptive rank (``rank=None``) collapses cleanly
+      to rank 1.
     - When modes carry distinct mode-specific components, orthogonal components beyond row 0 are preserved in
       rank 2..M via SVD + two-pass MGS orthonormalization.
     - When an explicit ``rank`` (or ``min_rank``) exceeds ``mode_mean_rank``, ALL remaining active mode-mean
@@ -1655,17 +1656,23 @@ def joint_multimode_subspace(
                 if cum_adj >= thresh_f - 1e-12:
                     adj_rank = idx + 1
                     break
-            mode_mean_rank = min(raw_mode_mean_rank, adj_rank)
+            mode_mean_rank = adj_rank
             noise_adjusted_used = True
             disattenuated_cos_mat = [[round(float(v), 6) for v in row] for row in adj_mat.tolist()]
             adjusted_eigs_list = [round(v, 6) for v in adj_ratios]
             sig_adj = sum(1 for r in adj_ratios if r >= 0.005)
             significant_mean_count = max(mode_mean_rank, min(active_mean_count, max(1, sig_adj)))
-            if mode_mean_rank != raw_mode_mean_rank:
+            if mode_mean_rank < raw_mode_mean_rank:
                 decision_reason = (
                     f"prompt-disjoint cross-half disattenuation collapsed rank from {raw_mode_mean_rank} to "
                     f"{mode_mean_rank} (adjusted cumulative energy >= {thresh_f:.4f} over "
                     f"{cross_half_diagnostics.get('usable_splits')} splits)"
+                )
+            elif mode_mean_rank > raw_mode_mean_rank:
+                decision_reason = (
+                    f"prompt-disjoint cross-half disattenuation restored rank from {raw_mode_mean_rank} to "
+                    f"{mode_mean_rank} by removing positive shared-noise bias (adjusted cumulative energy at "
+                    f"threshold {thresh_f:.4f} over {cross_half_diagnostics.get('usable_splits')} splits)"
                 )
             else:
                 decision_reason = (
@@ -1949,23 +1956,12 @@ def per_layer_multimode_cosine(
     return out
 
 
-def _equalize_target_count(counts: list[int], *, max_exact_lcm: int = 2048) -> int:
-    """Return exact LCM of per-mode row counts when <= ``max_exact_lcm`` (zero row-weight skew), else max count."""
-    lcm_val = 1
-    for c in counts:
-        lcm_val = math.lcm(lcm_val, max(1, int(c)))
-        if lcm_val > max_exact_lcm:
-            return max(counts)
-    return lcm_val
-
-
-def _deterministic_resample_indices(src_n: int, target_n: int) -> list[int]:
-    """Map ``src_n`` rows to ``target_n`` rows: exact equal repetition when divisible, else evenly-spaced."""
+def _deterministic_subsample_indices(src_n: int, target_n: int) -> list[int]:
+    """Select ``target_n`` strictly distinct evenly-spaced indices from ``range(src_n)`` (no duplication)."""
+    if target_n < 1 or target_n > src_n:
+        raise ValueError(f"target_n must satisfy 1 <= target_n <= src_n, got target_n={target_n}, src_n={src_n}")
     if src_n == target_n:
         return list(range(src_n))
-    if target_n % src_n == 0:
-        reps = target_n // src_n
-        return [i for i in range(src_n) for _ in range(reps)]
     return [(i * src_n) // target_n for i in range(target_n)]
 
 
@@ -1975,12 +1971,13 @@ def balanced_multimode_layer_states(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Construct equal-mode-weighted ``(L+1, N_bal, d)`` harmful/harmless stacks for multi-mode spectrum (#1450).
 
-    Preserves within-mode harmful-to-harmless covariance ratios:
+    Preserves within-mode harmful-to-harmless covariance ratios, bounded memory, and valid permutation nulls:
     - For ``M == 1``, returns the original ``(harmful, harmless)`` tensors untouched (zero distortion).
-    - For ``M >= 2``, scales BOTH ``harmful - mu_s`` and ``harmless - mu_s`` of mode ``m`` by the SAME
-      per-mode RMS scale (never distinct weights for harmful vs harmless), and equalizes row counts across
-      modes using exact uniform row repetition (LCM) whenever ``lcm <= 2048` (exact zero-skew mean & spread),
-      falling back to deterministic evenly-spaced resampling to ``max(N_m)`` only when LCM exceeds 2048.
+    - For ``M >= 2``, equalizes row counts across modes via deterministic without-replacement evenly-spaced
+      subsampling to ``min(N_m)`` (so ``N_bal = M * min(N_m) <= sum(N_m)`` — strictly bounded memory, zero
+      duplicated rows, valid ``difference_spectrum`` permutation nulls, and honest sample-size provenance),
+      and scales BOTH ``harmful - mu_s`` and ``harmless - mu_s`` of mode ``m`` by the SAME per-mode RMS scale
+      (never distinct weights for harmful vs harmless).
     """
     names = list(mode_harmful_stacks.keys())
     if not names or set(names) != set(mode_harmless_stacks.keys()):
@@ -1995,19 +1992,26 @@ def balanced_multimode_layer_states(
 
     first_h = mode_harmful_stacks[names[0]]
     n_layers = int(first_h.shape[0])
-    n_h_target = _equalize_target_count([int(mode_harmful_stacks[m].shape[1]) for m in names])
-    n_s_target = _equalize_target_count([int(mode_harmless_stacks[m].shape[1]) for m in names])
+    n_h_target = min(int(mode_harmful_stacks[m].shape[1]) for m in names)
+    n_s_target = min(int(mode_harmless_stacks[m].shape[1]) for m in names)
+    idx_h_by_mode = {
+        m: _deterministic_subsample_indices(int(mode_harmful_stacks[m].shape[1]), n_h_target) for m in names
+    }
+    idx_s_by_mode = {
+        m: _deterministic_subsample_indices(int(mode_harmless_stacks[m].shape[1]), n_s_target) for m in names
+    }
 
     h_parts: list[torch.Tensor] = []
     s_parts: list[torch.Tensor] = []
     for layer_idx in range(n_layers):
-        s_means = [mode_harmless_stacks[m][layer_idx].to(torch.float64).mean(dim=0) for m in names]
+        s_subs = {m: mode_harmless_stacks[m][layer_idx, idx_s_by_mode[m]].to(torch.float64) for m in names}
+        s_means = [s_subs[m].mean(dim=0) for m in names]
         shared_s_mean = torch.stack(s_means, dim=0).mean(dim=0)
         layer_h: list[torch.Tensor] = []
         layer_s: list[torch.Tensor] = []
         for m in names:
-            hm = mode_harmful_stacks[m][layer_idx].to(torch.float64)
-            sm = mode_harmless_stacks[m][layer_idx].to(torch.float64)
+            hm = mode_harmful_stacks[m][layer_idx, idx_h_by_mode[m]].to(torch.float64)
+            sm = s_subs[m]
             sm_mean = sm.mean(dim=0, keepdim=True)
             diff_h = hm - sm_mean
             diff_s = sm - sm_mean
@@ -2016,10 +2020,8 @@ def balanced_multimode_layer_states(
             pooled = torch.cat([diff_h, diff_s], dim=0)
             scale = float(torch.sqrt(pooled.pow(2).mean()).item())
             scale = max(scale, 1e-12)
-            idx_h = _deterministic_resample_indices(int(hm.shape[0]), n_h_target)
-            idx_s = _deterministic_resample_indices(int(sm.shape[0]), n_s_target)
-            layer_h.append(shared_s_mean.unsqueeze(0) + (diff_h[idx_h] / scale))
-            layer_s.append(shared_s_mean.unsqueeze(0) + (diff_s[idx_s] / scale))
+            layer_h.append(shared_s_mean.unsqueeze(0) + (diff_h / scale))
+            layer_s.append(shared_s_mean.unsqueeze(0) + (diff_s / scale))
         h_parts.append(torch.cat(layer_h, dim=0).to(torch.float32))
         s_parts.append(torch.cat(layer_s, dim=0).to(torch.float32))
     return torch.stack(h_parts, dim=0), torch.stack(s_parts, dim=0)

@@ -6151,24 +6151,6 @@ def _cmd_extract_body(
             insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
             if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
                 print(
-                    f"WARNING: Phase 1 DoM instability / possible INSEP-like signature across modes "
-                    f"(low confidence, n < 32); consider fallback: {fallbacks} (issues #1414, #1450)",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"WARNING: Phase 1 anti-ablation defense signature detected across modes ({names}); "
-                    f"recommended fallback: {fallbacks} (issues #1414, #1450)",
-                    file=sys.stderr,
-                )
-            for rec_note in full_defense_diag.get("recommendations") or []:
-                print(f"WARNING: {rec_note}", file=sys.stderr)
-        if full_defense_diag.get("any_detected"):
-            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
-            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
-            insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
-            if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
-                print(
                     f"WARNING: Phase 1 DoM instability / possible INSEP-like signature (low confidence, n < 32); "
                     f"consider fallback: {fallbacks} (issue #1414)",
                     file=sys.stderr,
@@ -28205,8 +28187,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(issues #916, #1450)")
     p.add_argument("--multimode-energy-threshold", type=float, default=0.98,
                    help="cumulative mode-mean explained energy threshold in (0.5, 1.0] for adaptive multi-mode "
-                        "rank selection (default: 0.98; noise-adjusted via Spearman-Brown split-half reliability "
-                        "when available; issue #1450)")
+                        "rank selection (default: 0.98; noise-adjusted via prompt-disjoint cross-half "
+                        "disattenuation when available; issue #1450)")
     p.add_argument("--rank-cap", type=int, default=16,
                    help="cap applied to --rank auto's r90 recommendation (issue #11)")
     p.add_argument("--taxonomy-split", action="store_true",

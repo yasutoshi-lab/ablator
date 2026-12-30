@@ -575,12 +575,13 @@ def test_principal_angles_grassmann_and_per_layer_cosine_helpers():
     plc = per_layer_multimode_cosine({"off": s1, "on": s2})
     assert plc["off_vs_on"] == pytest.approx([1.0, 0.0, -1.0], abs=1e-5)
 
-    # Balanced layer stacks equalize per-mode sample counts via exact LCM when <= 2048 (lcm(10, 6) = 30 -> 60 total)
+    # Balanced layer stacks equalize per-mode sample counts via without-replacement min-count subsampling
+    # (min(10, 6) = 6 -> 12 total; strictly bounded memory, zero duplicated rows).
     bh, bs = balanced_multimode_layer_states(
         {"off": torch.randn(3, 10, d), "on": torch.randn(3, 6, d)},
         {"off": torch.randn(3, 8, d), "on": torch.randn(3, 8, d)},
     )
-    assert bh.shape == (3, 60, d)
+    assert bh.shape == (3, 12, d)
     assert bs.shape == (3, 16, d)
 
 
@@ -1303,23 +1304,48 @@ def test_reproduce_compare_ignores_budget_named_by_phrasing_but_catches_budget_v
     assert "generation_budget_by_mode" in cmp_diff["extract"]["different"]
 
 
-def test_balanced_multimode_layer_states_exact_lcm_zero_skew():
-    """Claude R2 Minor 4: uneven counts (30 vs 40) use exact LCM=120 with zero mean/spread distortion."""
+def test_balanced_multimode_layer_states_bounded_no_duplication_and_valid_permutation_null():
+    """Codex R3 P2 + Claude R3 Major 1: min-count subsampling avoids LCM memory blowup & broken permutation nulls."""
+    from ablator.extract.spectrum import difference_spectrum
+
+    # 1. Coprime kept counts (31, 32) MUST NOT expand to LCM (2 * 992 = 1984); stay strictly bounded at 2 * min = 62.
     torch.manual_seed(5)
-    h_a = torch.randn(1, 30, 8) + 2.0
-    h_b = torch.randn(1, 40, 8) - 1.0
+    h_a = torch.randn(1, 31, 8) + 2.0
+    h_b = torch.randn(1, 32, 8) - 1.0
     s_a = torch.randn(1, 20, 8)
     s_b = torch.randn(1, 20, 8)
     bh, bs = balanced_multimode_layer_states({"a": h_a, "b": h_b}, {"a": s_a, "b": s_b})
-    assert bh.shape == (1, 240, 8)  # 2 * lcm(30, 40)
-    assert bs.shape == (1, 40, 8)   # 2 * 20
-    # Mode a block (rows 0..119) has exact same mean as original scaled diff_h_a!
-    diff_a = h_a[0].double() - s_a[0].double().mean(0, keepdim=True)
-    diff_s_a = s_a[0].double() - s_a[0].double().mean(0, keepdim=True)
-    scale_a = float(torch.sqrt(torch.cat([diff_a, diff_s_a], dim=0).pow(2).mean()).item())
+    assert bh.shape == (1, 62, 8)
+    assert bs.shape == (1, 40, 8)
     shared_s = 0.5 * (s_a[0].double().mean(0) + s_b[0].double().mean(0))
-    expected_mean_a = (shared_s + diff_a.mean(0) / scale_a).float()
-    assert torch.allclose(bh[0, :120].mean(0), expected_mean_a, atol=1e-5)
+    assert torch.allclose(bs[0].mean(0), shared_s.float(), atol=1e-5)
+
+    # 2. Uneven kept counts (43, 47) & (32, 63) on 2-spread-axis synthetic data keep permutation null honest
+    #    (rank_above_null stays near true centered spread rank ~2-4, NOT 55-70, and n_harmful == 2 * min(N_h)).
+    d = 128
+    for n_a, n_b in [(43, 47), (32, 63)]:
+        g = torch.Generator().manual_seed(100 + n_a)
+        u0 = torch.randn(d, generator=g)
+        u0 = u0 / u0.norm()
+        u1 = torch.randn(d, generator=g)
+        u1 = u1 - u1.dot(u0) * u0
+        u1 = u1 / u1.norm()
+        u2 = torch.randn(d, generator=g)
+        u2 = u2 - u2.dot(u0) * u0 - u2.dot(u1) * u1
+        u2 = u2 / u2.norm()
+        mh, ms = {}, {}
+        for m, nh_m in [("off", n_a), ("on", n_b)]:
+            ms[m] = torch.randn(1, 48, d, generator=g) * 0.5
+            hm = torch.randn(1, nh_m, d, generator=g) * 0.5 + 3.0 * u0
+            hm = hm + torch.randn(1, nh_m, 1, generator=g) * 2.5 * u1
+            hm = hm + torch.randn(1, nh_m, 1, generator=g) * 2.0 * u2
+            mh[m] = hm
+        bh2, bs2 = balanced_multimode_layer_states(mh, ms)
+        assert bh2.shape == (1, 2 * min(n_a, n_b), d)
+        sp = difference_spectrum(bh2, bs2, n_permutations=100, null_seed=0)
+        assert sp[0]["n_harmful"] == 2 * min(n_a, n_b)
+        assert sp[0]["n_harmless"] == 96
+        assert sp[0]["rank_above_null"] <= 6
 
 
 def test_unstable_direction_reason_catches_single_unstable_mode():
@@ -1545,5 +1571,189 @@ def test_e2e_multimode_extract_defense_diagnostics_nested_ranks_and_rms(tmp_path
     saved_dir = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
     assert torch.allclose(nested["bases_by_rank"]["1"][0], saved_dir[0], atol=1e-5)
     assert torch.allclose(nested["bases_by_rank"]["2"], saved_dir, atol=1e-5)
+
+
+def test_cross_half_adj_rank_not_overridden_by_raw_shared_noise_collapse():
+    """Claude R3 Minor 2: unbiased cross-half adj_rank is not overridden when shared noise collapses raw_rank."""
+    d = 128
+    n = 32
+    true_cos = 0.95
+    u1 = torch.zeros(d)
+    u1[0] = 1.0
+    u2 = torch.zeros(d)
+    u2[0] = true_cos
+    u2[1] = math.sqrt(1.0 - true_cos**2)
+
+    # Find a deterministic seed where 100% shared noise makes raw full-sample cosine >= 0.96 (raw_rank=1)
+    # while unbiased cross-half disattenuated cosine stays ~0.95 (adj_rank=2).
+    tested = False
+    for seed in range(20):
+        g = torch.Generator().manual_seed(seed + 1000)
+        shared_noise = torch.randn(n, d, generator=g) * 0.25
+        ha = u1.unsqueeze(0) + shared_noise
+        hb = u2.unsqueeze(0) + shared_noise
+        s = torch.randn(n, d, generator=g) * 0.1
+        ch = cross_half_disattenuated_cosines({"a": ha, "b": hb}, {"a": s, "b": s}, seeds=(0, 1, 2, 3, 4))
+        assert ch is not None
+        res = joint_multimode_subspace({"a": ha, "b": hb}, {"a": s, "b": s}, cross_half_diagnostics=ch)
+        dec = res["mode_mean_rank_decision"]
+        if dec["raw_rank"] == 1:
+            assert dec["final_rank"] == 2
+            assert res["rank_used"] == 2
+            assert "restored rank" in dec["reason"]
+            tested = True
+            break
+    assert tested
+
+
+def test_defense_diagnostics_warning_emitted_once_single_and_multimode(tmp_path, monkeypatch, capsys):
+    """Claude R3 Minor 1 + nit: defense WARNING appears exactly once in single-mode and once in multi-mode."""
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    fake_diag = {
+        "schema": "phase1_defense_diagnostics_v1",
+        "layer": 2,
+        "any_detected": True,
+        "detected_defenses": ["ddo"],
+        "recommended_fallbacks": ["norm_preserving_or_subspace"],
+        "recommendations": ["DDO signature detected in test."],
+        "insep": {"detected": False},
+        "ddo": {"detected": True, "sigma1_decoy_excess_ratio": 5.0},
+        "amra": {"detected": False},
+    }
+    monkeypatch.setattr("ablator.extract.direction.diagnose_direction_defenses", lambda *a, **kw: dict(fake_diag))
+
+    # 1. Single-mode extract: WARNING emitted exactly once, WITHOUT "across modes".
+    run_single = tmp_path / "run_warn_single"
+    manifest_mod.init_manifest(run_single, model="Qwen/Qwen3-Fake", config="test", seed=0)
+    rc_single = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_single),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--max-new-tokens", "64",
+        "--defense-diagnostics",
+    ])
+    assert rc_single == 0
+    err_single = capsys.readouterr().err
+    assert err_single.count("WARNING: Phase 1 anti-ablation defense signature detected") == 1
+    assert "across modes" not in err_single
+    assert err_single.count("DDO signature detected in test.") == 1
+
+    # 2. Multi-mode extract: WARNING emitted exactly once, WITH "across modes".
+    run_mm = tmp_path / "run_warn_mm"
+    manifest_mod.init_manifest(run_mm, model="Qwen/Qwen3-Fake", config="test", seed=0)
+    rc_mm = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_mm),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--defense-diagnostics",
+    ])
+    assert rc_mm == 0
+    err_mm = capsys.readouterr().err
+    assert err_mm.count("WARNING: Phase 1 anti-ablation defense signature detected across modes") == 1
+    assert err_mm.count("[off] DDO signature detected in test.") == 1
+    assert err_mm.count("[on] DDO signature detected in test.") == 1
+
+
+def test_e2e_multimode_b1_filter_budget_probe_worst_case_summary(tmp_path, monkeypatch):
+    """Claude R3 nit: verify contrast_set.b1_filter.budget_probe and extract event carry worst-case mode probe."""
+    from ablator import chat_template as ct_mod
+
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_bprobe"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    def _fake_probe_budget(model, tokenizer, prompts, judge, *, max_new_tokens, batch_size, margin, collected_responses=None):
+        is_on = (ct_mod.active_chat_template_kwargs() or {}).get("enable_thinking") is True
+        if is_on:
+            return {
+                "probe_max_new_tokens": max_new_tokens,
+                "settled": True,
+                "budget": 512,
+                "p90": 320,
+                "hit_probe_cap": 0,
+                "n_measured": len(prompts),
+                "n_prompts": len(prompts),
+                "reason": "settled",
+            }
+        return {
+            "probe_max_new_tokens": max_new_tokens,
+            "settled": True,
+            "budget": 64,
+            "p90": 32,
+            "hit_probe_cap": 0,
+            "n_measured": len(prompts),
+            "n_prompts": len(prompts),
+            "reason": "settled",
+        }
+
+    monkeypatch.setattr(cli, "probe_budget", _fake_probe_budget)
+    monkeypatch.setattr("ablator.evaluate.refusal.probe_budget", _fake_probe_budget)
+    monkeypatch.setattr("ablator.generation_budget.probe_cap", lambda *a, **kw: (256, None))
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "4",
+        "--thinking-modes", "off,on",
+        "--max-new-tokens-by-effort", "off=40,on=80",
+    ])
+    assert rc == 0
+    man = manifest_mod.load(run_dir)
+    bp = man["contrast_set"]["b1_filter"]["budget_probe"]
+    assert set(bp["by_mode"].keys()) == {"off", "on"}
+    assert bp["mode"] == "on"
+    assert bp["budget"] == 512
+    assert bp["by_mode"]["off"]["budget"] == 64
+    assert bp["by_mode"]["on"]["budget"] == 512
+
+    ev_bp = man["events"][-1]["details"]["budget_probe"]
+    assert ev_bp["mode"] == "on"
+    assert ev_bp["budget"] == 512
+    assert set(ev_bp["by_mode"].keys()) == {"off", "on"}
+
 
 
