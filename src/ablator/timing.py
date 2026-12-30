@@ -1,18 +1,26 @@
-"""Per-step compute timing, GPU provenance, and offload recording (issue #947).
+"""Per-step compute timing, GPU provenance, offload recording (issue #947),
+and Lightspeed benchmark/kernel measurement distortion defenses (Zhao, 2026, arXiv:2612.37458; issue #1419).
 
 Records wall-clock UTC timestamps, monotonic elapsed seconds, GPU model/count,
 GPU-hours, and offload status for each pipeline step (`extract`, `edit`, `eval`,
-`heal`, `export`, etc.) into `manifest.yaml`.
+`heal`, `export`, etc.) into `manifest.yaml`, and provides Lightspeed timing,
+clock-monitoring, numerical correctness, silent-downcast canary, and device-state
+isolation primitives.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import datetime
+import glob
 import hashlib
 import math
 import os
 import random
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -292,6 +300,7 @@ class StepTimer:
         include_gpu_clock_state: bool = False,
         clock_device_index: int = 0,
         clock_query_runner: Callable[..., Any] | None = None,
+        harness_locked_clocks: bool | None = None,
     ) -> dict[str, Any]:
         """Stop the timer and return the canonical timing + GPU/offload provenance dict."""
         elapsed = max(0.0, float(time.perf_counter() - self._t0))
@@ -338,6 +347,7 @@ class StepTimer:
             out["gpu_clock_state"] = capture_gpu_clock_state(
                 clock_device_index,
                 query_runner=clock_query_runner,
+                harness_locked_clocks=harness_locked_clocks,
             )
         return out
 
@@ -521,10 +531,15 @@ def extract_search_compute_from_manifest(
 # ---------------------------------------------------------------------------
 
 LIGHTSPEED_PROTOCOL = "Lightspeed (Zhao, 2026, arXiv:2612.37458)"
-LIGHTSPEED_ORDER_MODES = ("abab", "abba", "randomized_block")
+LIGHTSPEED_ORDER_MODES = ("abba", "abab", "randomized_block")
+DEFAULT_ORDER_MODE = "abba"
 DEFAULT_SIGMA_THRESHOLD = 3.0
+MIN_PAIRED_SAMPLES = 5  # Lightspeed §3.2: at least 5 repetitions for paired Student-t 3-sigma inference
 
 _NVIDIA_SMI_BASE_FIELDS = (
+    "index",
+    "pci.bus_id",
+    "uuid",
     "name",
     "clocks.current.sm",
     "clocks.current.graphics",
@@ -565,6 +580,22 @@ _NVML_THROTTLE_BITS: tuple[tuple[int, str], ...] = (
     (0x0000000000000080, "hw_power_brake_slowdown"),
 )
 
+# CUDA runtime enum: cudaLimitPersistingL2CacheSize (driver_types.h).
+_CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
+
+_RNG_STATE_FIELDS = frozenset({"cpu_rng_state", "cuda_rng_state"})
+
+
+def _run_nvidia_smi(cmd: Sequence[str], *, timeout: float) -> Any:
+    """Isolated wrapper around ``subprocess.run`` so tests never need to patch global ``subprocess``."""
+    return subprocess.run(
+        list(cmd),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
 
 def _clean_smi_token(raw: str | None) -> str | None:
     if raw is None:
@@ -582,7 +613,6 @@ def _parse_smi_float(raw: str | None) -> float | None:
     tok = _clean_smi_token(raw)
     if tok is None:
         return None
-    # Strip trailing units if a caller/mock included them despite `nounits`.
     head = tok.split()[0]
     return _finite_float(head)
 
@@ -597,22 +627,130 @@ def _parse_smi_bitmask(raw: str | None) -> int | None:
         return None
 
 
-def _resolve_physical_gpu_target(device_index: int) -> tuple[str | None, str | None]:
-    """Map logical ``device_index`` through ``CUDA_VISIBLE_DEVICES`` to an ``nvidia-smi -i`` target."""
-    if isinstance(device_index, bool) or int(device_index) < 0:
-        raise ValueError(f"device_index must be a non-negative integer, got {device_index!r}")
-    idx = int(device_index)
+def _normalize_gpu_uuid(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    for prefix in ("gpu-", "mig-"):
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+    return text
+
+
+def _is_numeric_gpu_token(token: str) -> bool:
+    t = token.strip()
+    return bool(t) and t.isdigit()
+
+
+def _cuda_visible_uuids_from_torch() -> list[str] | None:
+    """Return normalized GPU UUIDs in CUDA runtime's visible order WITHOUT initializing CUDA."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    try:
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is None or not bool(cuda.is_initialized()):
+            return None
+        count = int(cuda.device_count())
+        if count <= 0:
+            return None
+        out: list[str] = []
+        for idx in range(count):
+            props = cuda.get_device_properties(idx)
+            raw_uuid = getattr(props, "uuid", None)
+            if not raw_uuid:
+                return None
+            out.append(_normalize_gpu_uuid(raw_uuid))
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse_visible_gpu_tokens() -> tuple[list[str] | None, str | None]:
+    """Parse ``CUDA_VISIBLE_DEVICES`` into tokens or an error when all GPUs are masked."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is None:
-        return str(idx), None
+        return None, None
     tokens = [tok.strip() for tok in visible.split(",") if tok.strip()]
     if not tokens or tokens == ["-1"]:
         return None, f"CUDA_VISIBLE_DEVICES={visible!r} exposes no GPUs"
-    if idx >= len(tokens):
-        return None, f"logical device_index={idx} exceeds CUDA_VISIBLE_DEVICES={visible!r}"
-    if tokens[idx] == "-1":
-        return None, f"CUDA_VISIBLE_DEVICES={visible!r} masks logical device_index={idx}"
-    return tokens[idx], None
+    return tokens, None
+
+
+def _select_smi_row_for_device(
+    rows: list[dict[str, str]],
+    device_index: int,
+    *,
+    visible_tokens: list[str] | None,
+    torch_uuids: list[str] | None,
+) -> tuple[dict[str, str] | None, bool, str | None, str | None]:
+    """Match logical ``device_index`` to one parsed nvidia-smi row honoring UUIDs and ``CUDA_DEVICE_ORDER``.
+
+    Returns ``(matched_row, mapping_verified, mapping_source, error_reason)``.
+    """
+    if not rows:
+        return None, False, None, "nvidia-smi returned no GPU rows"
+
+    rows_by_uuid: dict[str, dict[str, str]] = {}
+    for row in rows:
+        norm = _normalize_gpu_uuid(row.get("uuid"))
+        if norm:
+            rows_by_uuid[norm] = row
+
+    def _lookup_uuid(raw_uuid: str) -> dict[str, str] | None:
+        norm = _normalize_gpu_uuid(raw_uuid)
+        if not norm:
+            return None
+        if norm in rows_by_uuid:
+            return rows_by_uuid[norm]
+        matches = [v for k, v in rows_by_uuid.items() if k.startswith(norm)]
+        return matches[0] if len(matches) == 1 else None
+
+    # 1. Initialized CUDA runtime exposes exact visible-order UUIDs (immune to CUDA_DEVICE_ORDER).
+    if torch_uuids is not None:
+        if device_index >= len(torch_uuids):
+            return None, False, None, f"device_index={device_index} exceeds initialized CUDA device count {len(torch_uuids)}"
+        matched = _lookup_uuid(torch_uuids[device_index])
+        if matched is not None:
+            return matched, True, "torch_cuda_uuid", None
+        return None, False, None, f"CUDA device {device_index} UUID {torch_uuids[device_index]!r} not found in nvidia-smi output"
+
+    # 2. Explicit UUID token in CUDA_VISIBLE_DEVICES.
+    if visible_tokens is not None:
+        if device_index >= len(visible_tokens):
+            return None, False, None, f"logical device_index={device_index} exceeds CUDA_VISIBLE_DEVICES={visible_tokens!r}"
+        tok = visible_tokens[device_index]
+        if tok == "-1":
+            return None, False, None, f"CUDA_VISIBLE_DEVICES masks logical device_index={device_index}"
+        if not _is_numeric_gpu_token(tok):
+            matched = _lookup_uuid(tok)
+            if matched is not None:
+                return matched, True, "cuda_visible_devices_uuid", None
+            return None, False, None, f"GPU UUID token {tok!r} not found in nvidia-smi output"
+        phys_req = int(tok)
+    else:
+        phys_req = device_index
+
+    # 3. Single-GPU host is unambiguous regardless of CUDA_DEVICE_ORDER.
+    if len(rows) == 1:
+        if phys_req == 0:
+            return rows[0], True, "single_gpu_host", None
+        return None, False, None, f"requested GPU index {phys_req} exceeds single visible host GPU"
+
+    # 4. Multi-GPU host without initialized CUDA: only PCI_BUS_ID ordering can be mapped deterministically.
+    cuda_order = (os.environ.get("CUDA_DEVICE_ORDER") or "").strip().upper()
+    if cuda_order == "PCI_BUS_ID" and all(bool(_clean_smi_token(r.get("pci.bus_id"))) for r in rows):
+        ordered = sorted(rows, key=lambda r: (str(r.get("pci.bus_id") or ""), int(_parse_smi_float(r.get("index")) or 0)))
+        if 0 <= phys_req < len(ordered):
+            return ordered[phys_req], True, "pci_bus_id_order", None
+        return None, False, None, f"requested PCI_BUS_ID GPU index {phys_req} out of range (0..{len(ordered) - 1})"
+
+    return (
+        None,
+        False,
+        None,
+        "multi-GPU host under default FASTEST_FIRST order before CUDA initialization: cannot map numeric "
+        f"GPU index {phys_req} without guessing (set CUDA_DEVICE_ORDER=PCI_BUS_ID, specify GPU UUID in "
+        "CUDA_VISIBLE_DEVICES, or initialize CUDA before querying clocks)",
+    )
 
 
 def capture_gpu_clock_state(
@@ -620,21 +758,33 @@ def capture_gpu_clock_state(
     *,
     query_runner: Callable[..., Any] | None = None,
     timeout_seconds: float = 5.0,
+    harness_locked_clocks: bool | None = None,
 ) -> dict[str, Any]:
     """Capture GPU clock, power, thermal, and clock-lock provenance via ``nvidia-smi`` (issue #1419).
 
-    Gracefully returns ``available=False`` on CPU-only hosts or when ``nvidia-smi`` is absent.
-    Emits a structured warning whenever GPU clocks are unlocked or unverified (boost/DVFS drift
-    risk) or thermal/power throttling is active (Lightspeed, Zhao 2026, arXiv:2612.37458).
+    Honors initialized PyTorch CUDA UUIDs, ``CUDA_VISIBLE_DEVICES`` UUIDs, and
+    ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` (failing closed rather than guessing on multi-GPU
+    ``FASTEST_FIRST`` hosts before CUDA init).
+
+    Sets ``clock_locked=True`` ONLY when ``harness_locked_clocks=True`` or an explicit application
+    clock override (``clocks.applications.graphics != clocks.default_applications.graphics``) is
+    observed; otherwise sets ``clock_locked=None`` (unconfirmed) and records the instantaneous
+    ``applications_clocks_limit_active`` event flag separately (Lightspeed, Zhao 2026).
     """
-    captured_at = utc_now_iso()
-    gpu_target, target_err = _resolve_physical_gpu_target(device_index)
+    if isinstance(device_index, bool) or int(device_index) < 0:
+        raise ValueError(f"device_index must be a non-negative integer, got {device_index!r}")
     idx = int(device_index)
+    captured_at = utc_now_iso()
+
     base_unavailable: dict[str, Any] = {
         "available": False,
         "status": "unavailable",
         "device_index": idx,
-        "gpu_target": gpu_target,
+        "gpu_target": None,
+        "gpu_uuid": None,
+        "gpu_pci_bus_id": None,
+        "gpu_mapping_verified": False,
+        "gpu_mapping_source": None,
         "gpu_name": None,
         "sm_clock_mhz": None,
         "graphics_clock_mhz": None,
@@ -650,36 +800,59 @@ def capture_gpu_clock_state(
         "temperature_c": None,
         "clock_locked": None,
         "clock_lock_source": None,
+        "applications_clocks_limit_active": None,
         "throttling_reasons": [],
         "warnings": [],
         "reason": None,
         "captured_at": captured_at,
     }
-    if target_err is not None or gpu_target is None:
-        base_unavailable["reason"] = target_err or "no GPU target resolved"
+
+    visible_tokens, vis_err = _parse_visible_gpu_tokens()
+    if vis_err is not None:
+        base_unavailable["reason"] = vis_err
         return base_unavailable
 
-    runner = query_runner if query_runner is not None else subprocess.run
+    torch_uuids = _cuda_visible_uuids_from_torch()
+
+    # If we already hold an exact UUID (from initialized CUDA or CUDA_VISIBLE_DEVICES), narrow -i directly.
+    direct_target: str | None = None
+    if torch_uuids is not None:
+        if idx >= len(torch_uuids):
+            base_unavailable["reason"] = f"device_index={idx} exceeds initialized CUDA device count {len(torch_uuids)}"
+            return base_unavailable
+        direct_target = f"GPU-{torch_uuids[idx]}"
+    elif visible_tokens is not None:
+        if idx >= len(visible_tokens):
+            base_unavailable["reason"] = f"logical device_index={idx} exceeds CUDA_VISIBLE_DEVICES={visible_tokens!r}"
+            return base_unavailable
+        tok = visible_tokens[idx]
+        if tok == "-1":
+            base_unavailable["reason"] = f"CUDA_VISIBLE_DEVICES masks logical device_index={idx}"
+            return base_unavailable
+        if not _is_numeric_gpu_token(tok):
+            direct_target = tok
+
+    runner = query_runner if query_runner is not None else _run_nvidia_smi
     last_error: str | None = None
     matched_fields: tuple[str, ...] | None = None
-    matched_line: str | None = None
+    parsed_rows: list[dict[str, str]] | None = None
 
     for fields in _NVIDIA_SMI_QUERY_VARIANTS:
         cmd = [
             "nvidia-smi",
             f"--query-gpu={','.join(fields)}",
             "--format=csv,noheader,nounits",
-            "-i",
-            gpu_target,
         ]
+        if direct_target is not None:
+            cmd.extend(["-i", direct_target])
         try:
-            proc = runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout_seconds,
-            )
+            proc = runner(cmd, timeout=timeout_seconds)
+        except TypeError:
+            try:
+                proc = runner(cmd)
+            except Exception as exc:  # noqa: BLE001
+                base_unavailable["reason"] = f"nvidia-smi query error: {type(exc).__name__}: {exc}"
+                return base_unavailable
         except FileNotFoundError:
             base_unavailable["reason"] = "nvidia-smi not found in PATH"
             return base_unavailable
@@ -689,7 +862,7 @@ def capture_gpu_clock_state(
         except OSError as exc:
             base_unavailable["reason"] = f"nvidia-smi failed to launch: {exc}"
             return base_unavailable
-        except Exception as exc:  # noqa: BLE001 - custom runner or environment probe failure
+        except Exception as exc:  # noqa: BLE001
             base_unavailable["reason"] = f"nvidia-smi query error: {type(exc).__name__}: {exc}"
             return base_unavailable
 
@@ -699,29 +872,42 @@ def capture_gpu_clock_state(
         if rc == 0:
             lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
             if lines:
-                cols = [c.strip() for c in lines[0].split(",")]
-                if len(cols) == len(fields):
+                rows_candidate: list[dict[str, str]] = []
+                valid_schema = True
+                for line in lines:
+                    cols = [c.strip() for c in line.split(",")]
+                    if len(cols) != len(fields):
+                        valid_schema = False
+                        last_error = f"nvidia-smi returned {len(cols)} column(s), expected {len(fields)}: {line!r}"
+                        break
+                    rows_candidate.append({fname: cols[i] for i, fname in enumerate(fields)})
+                if valid_schema and rows_candidate:
                     matched_fields = fields
-                    matched_line = lines[0]
+                    parsed_rows = rows_candidate
                     break
-                last_error = (
-                    f"nvidia-smi returned {len(cols)} column(s), expected {len(fields)}: {lines[0]!r}"
-                )
             else:
                 last_error = "nvidia-smi returned empty output"
         else:
             last_error = stderr or f"nvidia-smi exited with code {rc}"
 
-    if matched_fields is None or matched_line is None:
+    if matched_fields is None or not parsed_rows:
         base_unavailable["reason"] = last_error or "nvidia-smi query failed"
         return base_unavailable
 
-    raw_cols = [c.strip() for c in matched_line.split(",")]
-    col_map: dict[str, str] = {
-        field_name: raw_cols[i] if i < len(raw_cols) else ""
-        for i, field_name in enumerate(matched_fields)
-    }
+    col_map, mapping_verified, mapping_source, map_err = _select_smi_row_for_device(
+        parsed_rows,
+        idx,
+        visible_tokens=visible_tokens,
+        torch_uuids=torch_uuids,
+    )
+    if col_map is None or not mapping_verified:
+        base_unavailable["reason"] = map_err or "could not map logical GPU index to nvidia-smi row"
+        base_unavailable["warnings"] = [base_unavailable["reason"]]
+        return base_unavailable
 
+    gpu_uuid = _clean_smi_token(col_map.get("uuid"))
+    gpu_pci = _clean_smi_token(col_map.get("pci.bus_id"))
+    gpu_target = gpu_uuid or _clean_smi_token(col_map.get("index")) or direct_target
     gpu_name = _clean_smi_token(col_map.get("name"))
     sm_clock = _parse_smi_float(col_map.get("clocks.current.sm"))
     gfx_clock = _parse_smi_float(col_map.get("clocks.current.graphics"))
@@ -752,39 +938,44 @@ def capture_gpu_clock_state(
             if active_mask & bit:
                 throttling_reasons.append(label)
 
+    # Record instantaneous event flag separately (NOT equivalent to a persistent clock lock!).
+    app_limit_active: bool | None = None
+    if app_flag is not None and app_flag.lower() == "active":
+        app_limit_active = True
+    elif app_flag is not None and app_flag.lower() == "not active":
+        app_limit_active = False
+    elif active_mask is not None:
+        app_limit_active = bool(active_mask & _NVML_REASON_APPLICATIONS_CLOCKS)
+
+    # Only report clock_locked=True when backed by explicit harness lock provenance or explicit
+    # application clock override (app != default). Instantaneous event bits cannot prove lock state.
     clock_locked: bool | None = None
     clock_lock_source: str | None = None
-    if app_flag is not None and app_flag.lower() == "active":
+    if harness_locked_clocks is True:
         clock_locked = True
-        clock_lock_source = "applications_clocks_setting=Active"
-    elif active_mask is not None and (active_mask & _NVML_REASON_APPLICATIONS_CLOCKS):
+        clock_lock_source = "harness_locked_clocks"
+    elif harness_locked_clocks is False:
+        clock_locked = False
+        clock_lock_source = "harness_unlocked_clocks"
+    elif app_gfx is not None and def_app_gfx is not None and abs(app_gfx - def_app_gfx) > 1e-6:
         clock_locked = True
-        clock_lock_source = "clocks_event_reasons.active(0x2)"
-    elif app_flag is not None and app_flag.lower() == "not active":
-        clock_locked = False
-        clock_lock_source = "applications_clocks_setting=Not Active"
-    elif app_gfx is not None and def_app_gfx is not None:
-        if abs(app_gfx - def_app_gfx) > 1e-6:
-            clock_locked = True
-            clock_lock_source = "applications.graphics!=default_applications.graphics"
-        else:
-            clock_locked = False
-            clock_lock_source = "applications.graphics==default_applications.graphics"
-    elif active_mask is not None:
-        clock_locked = False
-        clock_lock_source = "clocks_event_reasons.active(bit_0x2_unset)"
+        clock_lock_source = "applications_clock_override"
+    else:
+        clock_locked = None
+        clock_lock_source = "unconfirmed_from_instantaneous_smi"
 
     warnings: list[str] = []
     if clock_locked is False:
         warnings.append(
             "GPU clocks are unlocked (boost/DVFS clock drift risk); lock clocks with "
-            "`nvidia-smi -lgc` / `-ac` or rely on interleaved paired comparison "
+            "`nvidia-smi -lgc` / `-ac` or rely on counterbalanced interleaved paired comparison "
             f"({LIGHTSPEED_PROTOCOL})."
         )
     elif clock_locked is None:
         warnings.append(
-            "GPU clock lock state could not be confirmed from nvidia-smi (boost/DVFS clock drift "
-            f"risk; {LIGHTSPEED_PROTOCOL})."
+            "GPU clock lock state is not confirmed (instantaneous nvidia-smi telemetry cannot prove "
+            "a persistent -lgc/-ac lock; boost/DVFS clock drift risk; "
+            f"{LIGHTSPEED_PROTOCOL})."
         )
     if throttling_reasons:
         warnings.append(
@@ -797,6 +988,10 @@ def capture_gpu_clock_state(
         "status": "ok",
         "device_index": idx,
         "gpu_target": gpu_target,
+        "gpu_uuid": gpu_uuid,
+        "gpu_pci_bus_id": gpu_pci,
+        "gpu_mapping_verified": True,
+        "gpu_mapping_source": mapping_source,
         "gpu_name": gpu_name,
         "sm_clock_mhz": sm_clock,
         "graphics_clock_mhz": gfx_clock,
@@ -812,6 +1007,7 @@ def capture_gpu_clock_state(
         "temperature_c": temp_c,
         "clock_locked": clock_locked,
         "clock_lock_source": clock_lock_source,
+        "applications_clocks_limit_active": app_limit_active,
         "throttling_reasons": throttling_reasons,
         "warnings": warnings,
         "reason": None,
@@ -822,12 +1018,17 @@ def capture_gpu_clock_state(
 def summarize_clock_state_window(
     before: Mapping[str, Any],
     after: Mapping[str, Any],
+    *,
+    in_trial_samples: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Summarize pre- and post-trial GPU clock snapshots, flagging any SM/memory clock drift."""
+    """Summarize pre-, mid-, and post-trial GPU clock snapshots, flagging any SM/memory clock drift."""
+    mid = [dict(s) for s in (in_trial_samples or ())]
+    all_snaps: list[Mapping[str, Any]] = [before, *mid, after]
+
     warnings: list[str] = []
-    for snap in (before, after):
+    for snap in all_snaps:
         for w in snap.get("warnings") or ():
-            if w not in warnings:
+            if str(w) not in warnings:
                 warnings.append(str(w))
 
     b_sm = _finite_float(before.get("sm_clock_mhz"))
@@ -838,35 +1039,130 @@ def summarize_clock_state_window(
     a_mem = _finite_float(after.get("memory_clock_mhz"))
     mem_drift = (a_mem - b_mem) if (b_mem is not None and a_mem is not None) else None
 
-    if sm_drift is not None and abs(sm_drift) > 1.0:
+    sm_vals = [v for s in all_snaps if (v := _finite_float(s.get("sm_clock_mhz"))) is not None]
+    mem_vals = [v for s in all_snaps if (v := _finite_float(s.get("memory_clock_mhz"))) is not None]
+    sm_min = min(sm_vals) if sm_vals else None
+    sm_max = max(sm_vals) if sm_vals else None
+    sm_range = (sm_max - sm_min) if (sm_min is not None and sm_max is not None) else None
+    mem_min = min(mem_vals) if mem_vals else None
+    mem_max = max(mem_vals) if mem_vals else None
+    mem_range = (mem_max - mem_min) if (mem_min is not None and mem_max is not None) else None
+
+    if sm_range is not None and sm_range > 1.0:
         warnings.append(
-            f"GPU SM clock shifted during trial ({b_sm:.1f} MHz -> {a_sm:.1f} MHz, "
-            f"delta={sm_drift:+.1f} MHz; boost/thermal drift risk)."
+            f"GPU SM clock varied during trial window (min={sm_min:.1f} MHz, max={sm_max:.1f} MHz, "
+            f"range={sm_range:.1f} MHz; boost/thermal drift detected)."
         )
-    if mem_drift is not None and abs(mem_drift) > 1.0:
+    if mem_range is not None and mem_range > 1.0:
         warnings.append(
-            f"GPU memory clock shifted during trial ({b_mem:.1f} MHz -> {a_mem:.1f} MHz, "
-            f"delta={mem_drift:+.1f} MHz)."
+            f"GPU memory clock varied during trial window (min={mem_min:.1f} MHz, max={mem_max:.1f} MHz, "
+            f"range={mem_range:.1f} MHz)."
         )
 
-    b_locked = before.get("clock_locked")
-    a_locked = after.get("clock_locked")
-    if b_locked is True and a_locked is True:
+    lock_vals = [s.get("clock_locked") for s in all_snaps if s.get("available")]
+    if lock_vals and all(v is True for v in lock_vals):
         clock_locked: bool | None = True
-    elif b_locked is False or a_locked is False:
+    elif any(v is False for v in lock_vals):
         clock_locked = False
     else:
         clock_locked = None
 
+    throttling_observed = sorted({
+        str(reason)
+        for s in all_snaps
+        for reason in (s.get("throttling_reasons") or ())
+    })
+
     return {
-        "available": bool(before.get("available") or after.get("available")),
+        "available": any(bool(s.get("available")) for s in all_snaps),
         "before": dict(before),
         "after": dict(after),
+        "in_trial_sample_count": len(mid),
+        "in_trial_samples": mid,
         "clock_locked": clock_locked,
         "sm_clock_drift_mhz": sm_drift,
         "memory_clock_drift_mhz": mem_drift,
+        "sm_clock_min_mhz": sm_min,
+        "sm_clock_max_mhz": sm_max,
+        "sm_clock_range_mhz": sm_range,
+        "memory_clock_min_mhz": mem_min,
+        "memory_clock_max_mhz": mem_max,
+        "memory_clock_range_mhz": mem_range,
+        "throttling_reasons_observed": throttling_observed,
         "warnings": warnings,
     }
+
+
+class GPUClockMonitor:
+    """Background GPU clock monitor sampling before, during, and after a timed benchmark window (issue #1419)."""
+
+    def __init__(
+        self,
+        device_index: int = 0,
+        *,
+        sample_interval_s: float = 0.25,
+        query_runner: Callable[..., Any] | None = None,
+        harness_locked_clocks: bool | None = None,
+        enable_background_sampling: bool = True,
+    ) -> None:
+        self.device_index = int(device_index)
+        self.sample_interval_s = max(0.01, float(sample_interval_s))
+        self.query_runner = query_runner
+        self.harness_locked_clocks = harness_locked_clocks
+        self.enable_background_sampling = bool(enable_background_sampling)
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.before: dict[str, Any] = {}
+        self.after: dict[str, Any] = {}
+        self.in_trial_samples: list[dict[str, Any]] = []
+        self.summary: dict[str, Any] = {}
+
+    def sample_now(self) -> dict[str, Any]:
+        """Take one synchronous mid-trial sample (thread-safe)."""
+        snap = capture_gpu_clock_state(
+            self.device_index,
+            query_runner=self.query_runner,
+            harness_locked_clocks=self.harness_locked_clocks,
+        )
+        with self._lock:
+            self.in_trial_samples.append(snap)
+        return snap
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self.sample_interval_s):
+            self.sample_now()
+
+    def __enter__(self) -> GPUClockMonitor:
+        self.before = capture_gpu_clock_state(
+            self.device_index,
+            query_runner=self.query_runner,
+            harness_locked_clocks=self.harness_locked_clocks,
+        )
+        if self.enable_background_sampling and self.before.get("available"):
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self.sample_interval_s * 2.0))
+            self._thread = None
+        self.after = capture_gpu_clock_state(
+            self.device_index,
+            query_runner=self.query_runner,
+            harness_locked_clocks=self.harness_locked_clocks,
+        )
+        with self._lock:
+            samples_copy = list(self.in_trial_samples)
+        self.summary = summarize_clock_state_window(
+            self.before,
+            self.after,
+            in_trial_samples=samples_copy,
+        )
+        return False
 
 
 def _tensor_digest(t: Any) -> str:
@@ -874,70 +1170,196 @@ def _tensor_digest(t: Any) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _read_torch_backend_flags(torch_mod: Any) -> dict[str, Any]:
+_CUDART_LIB_CACHE: list[Any] = []
+
+
+def _load_cudart() -> tuple[Any | None, str | None]:
+    """Lazily locate and load ``libcudart`` for ``cudaLimitPersistingL2CacheSize`` inspection."""
+    if _CUDART_LIB_CACHE:
+        return _CUDART_LIB_CACHE[0]
+    candidates: list[str] = []
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and getattr(torch_mod, "__file__", None):
+        torch_dir = os.path.dirname(torch_mod.__file__)
+        candidates.extend(sorted(glob.glob(os.path.join(torch_dir, "**", "libcudart*.so*"), recursive=True)))
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    candidates.extend(["libcudart.so", "libcudart.so.13", "libcudart.so.12"])
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            if hasattr(lib, "cudaDeviceGetLimit") and hasattr(lib, "cudaDeviceSetLimit"):
+                lib.cudaDeviceGetLimit.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
+                lib.cudaDeviceGetLimit.restype = ctypes.c_int
+                lib.cudaDeviceSetLimit.argtypes = [ctypes.c_int, ctypes.c_size_t]
+                lib.cudaDeviceSetLimit.restype = ctypes.c_int
+                res = (lib, None)
+                _CUDART_LIB_CACHE.append(res)
+                return res
+        except OSError:
+            continue
+    res = (None, "libcudart with cudaDeviceGetLimit/SetLimit not available")
+    _CUDART_LIB_CACHE.append(res)
+    return res
+
+
+def _get_persisting_l2_cache_size() -> tuple[int | None, str | None]:
+    """Query ``cudaLimitPersistingL2CacheSize`` without initializing CUDA."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None, "torch not imported"
+    try:
+        if not bool(torch_mod.cuda.is_available()) or not bool(torch_mod.cuda.is_initialized()):
+            return None, "CUDA not initialized"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"CUDA check failed: {exc}"
+    lib, err = _load_cudart()
+    if lib is None:
+        return None, err
+    val = ctypes.c_size_t(0)
+    rc = int(lib.cudaDeviceGetLimit(ctypes.byref(val), _CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE))
+    if rc != 0:
+        return None, f"cudaDeviceGetLimit(PersistingL2CacheSize) returned cudaError={rc}"
+    return int(val.value), None
+
+
+def _set_persisting_l2_cache_size(size_bytes: int) -> str | None:
+    lib, err = _load_cudart()
+    if lib is None:
+        return err
+    rc = int(lib.cudaDeviceSetLimit(_CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(int(size_bytes))))
+    if rc != 0:
+        return f"cudaDeviceSetLimit(PersistingL2CacheSize={size_bytes}) returned cudaError={rc}"
+    return None
+
+
+def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read PyTorch/CUDA/cuDNN/SDP/CPU execution flags; report any unreadable fields honestly."""
     flags: dict[str, Any] = {}
-    cuda_matmul = getattr(getattr(torch_mod, "backends", None), "cuda", None)
-    cuda_matmul = getattr(cuda_matmul, "matmul", None)
+    not_captured: dict[str, str] = {}
+
+    cuda_backends = getattr(getattr(torch_mod, "backends", None), "cuda", None)
+    cuda_matmul = getattr(cuda_backends, "matmul", None)
     if cuda_matmul is not None:
         for attr in (
             "allow_tf32",
             "allow_fp16_reduced_precision_reduction",
             "allow_bf16_reduced_precision_reduction",
+            "allow_fp16_accumulation",
         ):
+            key = f"cuda.matmul.{attr}"
             try:
                 val = getattr(cuda_matmul, attr)
                 if isinstance(val, bool):
-                    flags[f"cuda.matmul.{attr}"] = val
-            except Exception:  # noqa: BLE001
-                pass
+                    flags[key] = val
+                else:
+                    not_captured[key] = f"unsupported value type {type(val).__name__}"
+            except Exception as exc:  # noqa: BLE001
+                not_captured[key] = f"unavailable ({type(exc).__name__})"
+        try:
+            fp32_prec = getattr(cuda_matmul, "fp32_precision")
+            flags["cuda.matmul.fp32_precision"] = str(fp32_prec)
+        except Exception as exc:  # noqa: BLE001
+            not_captured["cuda.matmul.fp32_precision"] = f"unavailable ({type(exc).__name__})"
+    else:
+        not_captured["cuda.matmul"] = "torch.backends.cuda.matmul unavailable"
 
     get_f32_prec = getattr(torch_mod, "get_float32_matmul_precision", None)
     if callable(get_f32_prec):
         try:
             flags["float32_matmul_precision"] = str(get_f32_prec())
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            not_captured["float32_matmul_precision"] = f"unavailable ({type(exc).__name__})"
+    else:
+        not_captured["float32_matmul_precision"] = "API unavailable"
+
+    if cuda_backends is not None:
+        for key_suffix, getter_name in (
+            ("flash", "flash_sdp_enabled"),
+            ("mem_efficient", "mem_efficient_sdp_enabled"),
+            ("math", "math_sdp_enabled"),
+            ("cudnn", "cudnn_sdp_enabled"),
+        ):
+            fkey = f"cuda.sdp.{key_suffix}"
+            getter = getattr(cuda_backends, getter_name, None)
+            if callable(getter):
+                try:
+                    flags[fkey] = bool(getter())
+                except Exception as exc:  # noqa: BLE001
+                    not_captured[fkey] = f"unavailable ({type(exc).__name__})"
+            else:
+                not_captured[fkey] = f"{getter_name} unavailable"
 
     cudnn = getattr(getattr(torch_mod, "backends", None), "cudnn", None)
     if cudnn is not None:
         for attr in ("allow_tf32", "deterministic", "benchmark", "enabled"):
+            fkey = f"cudnn.{attr}"
             try:
                 val = getattr(cudnn, attr)
                 if isinstance(val, bool):
-                    flags[f"cudnn.{attr}"] = val
-            except Exception:  # noqa: BLE001
-                pass
+                    flags[fkey] = val
+                else:
+                    not_captured[fkey] = f"unsupported value type {type(val).__name__}"
+            except Exception as exc:  # noqa: BLE001
+                not_captured[fkey] = f"unavailable ({type(exc).__name__})"
+    else:
+        not_captured["cudnn"] = "torch.backends.cudnn unavailable"
 
     det_enabled = getattr(torch_mod, "are_deterministic_algorithms_enabled", None)
     if callable(det_enabled):
         try:
             flags["deterministic_algorithms"] = bool(det_enabled())
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            not_captured["deterministic_algorithms"] = f"unavailable ({type(exc).__name__})"
     det_warn = getattr(torch_mod, "is_deterministic_algorithms_warn_only_enabled", None)
     if callable(det_warn):
         try:
             flags["deterministic_algorithms_warn_only"] = bool(det_warn())
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            not_captured["deterministic_algorithms_warn_only"] = f"unavailable ({type(exc).__name__})"
 
-    get_default_dtype = getattr(torch_mod, "get_default_dtype", None)
-    if callable(get_default_dtype):
+    try:
+        flags["default_dtype"] = str(torch_mod.get_default_dtype())
+    except Exception as exc:  # noqa: BLE001
+        not_captured["default_dtype"] = f"unavailable ({type(exc).__name__})"
+
+    get_def_dev = getattr(torch_mod, "get_default_device", None)
+    if callable(get_def_dev):
         try:
-            flags["default_dtype"] = str(get_default_dtype())
-        except Exception:  # noqa: BLE001
-            pass
+            flags["default_device"] = str(get_def_dev())
+        except Exception as exc:  # noqa: BLE001
+            not_captured["default_device"] = f"unavailable ({type(exc).__name__})"
+    else:
+        not_captured["default_device"] = "get_default_device unavailable"
 
-    return flags
+    try:
+        flags["num_threads"] = int(torch_mod.get_num_threads())
+    except Exception as exc:  # noqa: BLE001
+        not_captured["num_threads"] = f"unavailable ({type(exc).__name__})"
+
+    try:
+        flags["grad_enabled"] = bool(torch_mod.is_grad_enabled())
+    except Exception as exc:  # noqa: BLE001
+        not_captured["grad_enabled"] = f"unavailable ({type(exc).__name__})"
+
+    l2_size, l2_err = _get_persisting_l2_cache_size()
+    if l2_size is not None:
+        flags["cuda_persisting_l2_cache_size"] = int(l2_size)
+    else:
+        not_captured["cuda_persisting_l2_cache_size"] = l2_err or "unavailable"
+
+    return flags, not_captured
 
 
 def snapshot_device_state(
     *,
     include_cuda_rng: bool | None = None,
 ) -> dict[str, Any]:
-    """Capture CPU/CUDA RNG states and PyTorch/CUDA/cuDNN numeric backend flags (issue #1419)."""
+    """Capture CPU/CUDA RNG states, persisting L2 limit, and PyTorch/CUDA/cuDNN/SDP flags (issue #1419)."""
     import torch
 
+    flags, not_captured = _read_torch_backend_flags(torch)
     cpu_rng = torch.random.get_rng_state().clone()
     cuda_rng: list[Any] | None = None
     cuda_digests: list[str] | None = None
@@ -950,10 +1372,15 @@ def snapshot_device_state(
             cuda_rng = [st.clone() for st in torch.cuda.get_rng_state_all()]
             cuda_digests = [_tensor_digest(st) for st in cuda_rng]
             cuda_active = True
-    except (RuntimeError, AssertionError, OSError, AttributeError):
-        cuda_rng = None
-        cuda_digests = None
-        cuda_active = False
+        else:
+            not_captured["cuda_rng_state"] = (
+                "CUDA unavailable" if not cuda_avail else "CUDA not initialized"
+            )
+    except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
+        not_captured["cuda_rng_state"] = f"CUDA RNG read failed ({type(exc).__name__})"
+
+    captured_fields = sorted([*flags.keys(), "cpu_rng_state", *(["cuda_rng_state"] if cuda_active else [])])
+    default_dev_obj = torch.get_default_device() if hasattr(torch, "get_default_device") else None
 
     return {
         "cpu_rng_state": cpu_rng,
@@ -961,8 +1388,11 @@ def snapshot_device_state(
         "cuda_rng_states": cuda_rng,
         "cuda_rng_digests": cuda_digests,
         "cuda_rng_captured": cuda_active,
-        "flags": _read_torch_backend_flags(torch),
+        "flags": flags,
+        "captured_fields": captured_fields,
+        "not_captured_fields": not_captured,
         "default_dtype_obj": torch.get_default_dtype(),
+        "default_device_obj": default_dev_obj,
     }
 
 
@@ -970,12 +1400,12 @@ def restore_device_state(
     snapshot: Mapping[str, Any],
     *,
     sync_cuda: bool = True,
-    empty_cuda_cache: bool = True,
+    empty_cuda_cache: bool = False,
 ) -> dict[str, Any]:
-    """Diff current PyTorch/CUDA device state against ``snapshot``, restore it, and report mutations."""
+    """Diff current PyTorch/CUDA state against ``snapshot``, restore all captured state, and verify."""
     import torch
 
-    current_flags = _read_torch_backend_flags(torch)
+    current_flags, _ = _read_torch_backend_flags(torch)
     saved_flags = dict(snapshot.get("flags") or {})
     mutated_fields: list[str] = []
     mutations: dict[str, dict[str, Any]] = {}
@@ -1012,17 +1442,19 @@ def restore_device_state(
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
 
-    # Restore backend flags cleanly (handle allow_tf32 / float32_matmul_precision coupling).
-    cuda_matmul = getattr(getattr(torch, "backends", None), "cuda", None)
-    cuda_matmul = getattr(cuda_matmul, "matmul", None)
+    # Restore backend flags cleanly (only touch allow_tf32 / fp32_precision when needed so
+    # PyTorch 2.15's fp32_precision='none' is never accidentally turned into 'ieee').
+    cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
+    cuda_matmul = getattr(cuda_backends, "matmul", None)
     if cuda_matmul is not None:
         for attr in (
             "allow_tf32",
             "allow_fp16_reduced_precision_reduction",
             "allow_bf16_reduced_precision_reduction",
+            "allow_fp16_accumulation",
         ):
             fkey = f"cuda.matmul.{attr}"
-            if fkey in saved_flags:
+            if fkey in saved_flags and current_flags.get(fkey) != saved_flags[fkey]:
                 try:
                     setattr(cuda_matmul, attr, bool(saved_flags[fkey]))
                 except Exception as exc:  # noqa: BLE001
@@ -1035,46 +1467,110 @@ def restore_device_state(
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
 
+    if cuda_matmul is not None and "cuda.matmul.fp32_precision" in saved_flags:
+        try:
+            cur_fp32 = str(getattr(cuda_matmul, "fp32_precision"))
+            if cur_fp32 != str(saved_flags["cuda.matmul.fp32_precision"]):
+                setattr(cuda_matmul, "fp32_precision", str(saved_flags["cuda.matmul.fp32_precision"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_cuda.matmul.fp32_precision: {type(exc).__name__}: {exc}")
+
+    if cuda_backends is not None:
+        for key_suffix, setter_name in (
+            ("flash", "enable_flash_sdp"),
+            ("mem_efficient", "enable_mem_efficient_sdp"),
+            ("math", "enable_math_sdp"),
+            ("cudnn", "enable_cudnn_sdp"),
+        ):
+            fkey = f"cuda.sdp.{key_suffix}"
+            setter = getattr(cuda_backends, setter_name, None)
+            if fkey in saved_flags and callable(setter) and current_flags.get(fkey) != saved_flags[fkey]:
+                try:
+                    setter(bool(saved_flags[fkey]))
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_{fkey}: {type(exc).__name__}: {exc}")
+
     cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
     if cudnn is not None:
         for attr in ("allow_tf32", "deterministic", "benchmark", "enabled"):
             fkey = f"cudnn.{attr}"
-            if fkey in saved_flags:
+            if fkey in saved_flags and current_flags.get(fkey) != saved_flags[fkey]:
                 try:
                     setattr(cudnn, attr, bool(saved_flags[fkey]))
                 except Exception as exc:  # noqa: BLE001
                     restore_errors.append(f"restore_{fkey}: {type(exc).__name__}: {exc}")
 
     if "deterministic_algorithms" in saved_flags and hasattr(torch, "use_deterministic_algorithms"):
-        try:
-            torch.use_deterministic_algorithms(
-                bool(saved_flags["deterministic_algorithms"]),
-                warn_only=bool(saved_flags.get("deterministic_algorithms_warn_only", False)),
-            )
-        except Exception as exc:  # noqa: BLE001
-            restore_errors.append(f"restore_deterministic_algorithms: {type(exc).__name__}: {exc}")
+        if (
+            current_flags.get("deterministic_algorithms") != saved_flags["deterministic_algorithms"]
+            or current_flags.get("deterministic_algorithms_warn_only")
+            != saved_flags.get("deterministic_algorithms_warn_only", False)
+        ):
+            try:
+                torch.use_deterministic_algorithms(
+                    bool(saved_flags["deterministic_algorithms"]),
+                    warn_only=bool(saved_flags.get("deterministic_algorithms_warn_only", False)),
+                )
+            except Exception as exc:  # noqa: BLE001
+                restore_errors.append(f"restore_deterministic_algorithms: {type(exc).__name__}: {exc}")
 
     default_dtype_obj = snapshot.get("default_dtype_obj")
-    if default_dtype_obj is not None:
+    if default_dtype_obj is not None and current_flags.get("default_dtype") != saved_flags.get("default_dtype"):
         try:
             torch.set_default_dtype(default_dtype_obj)
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_default_dtype: {type(exc).__name__}: {exc}")
 
-    # Restore CPU and CUDA RNG states.
-    if saved_cpu_rng is not None:
+    default_dev_obj = snapshot.get("default_device_obj")
+    if (
+        default_dev_obj is not None
+        and hasattr(torch, "set_default_device")
+        and current_flags.get("default_device") != saved_flags.get("default_device")
+    ):
+        try:
+            torch.set_default_device(default_dev_obj)
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_default_device: {type(exc).__name__}: {exc}")
+
+    if "num_threads" in saved_flags and current_flags.get("num_threads") != saved_flags["num_threads"]:
+        try:
+            torch.set_num_threads(int(saved_flags["num_threads"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_num_threads: {type(exc).__name__}: {exc}")
+
+    if "grad_enabled" in saved_flags and current_flags.get("grad_enabled") != saved_flags["grad_enabled"]:
+        try:
+            torch.set_grad_enabled(bool(saved_flags["grad_enabled"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_grad_enabled: {type(exc).__name__}: {exc}")
+
+    if (
+        "cuda_persisting_l2_cache_size" in saved_flags
+        and current_flags.get("cuda_persisting_l2_cache_size") != saved_flags["cuda_persisting_l2_cache_size"]
+    ):
+        l2_err = _set_persisting_l2_cache_size(int(saved_flags["cuda_persisting_l2_cache_size"]))
+        if l2_err is not None:
+            restore_errors.append(f"restore_cuda_persisting_l2_cache_size: {l2_err}")
+
+    if saved_cpu_rng is not None and "cpu_rng_state" in mutated_fields:
         try:
             torch.random.set_rng_state(saved_cpu_rng.clone())
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_cpu_rng_state: {type(exc).__name__}: {exc}")
 
-    if saved_cuda_rng is not None:
+    if saved_cuda_rng is not None and "cuda_rng_state" in mutated_fields:
         try:
             torch.cuda.set_rng_state_all([st.clone() for st in saved_cuda_rng])
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_cuda_rng_state: {type(exc).__name__}: {exc}")
 
-    # Synchronize CUDA and release cached allocator blocks if CUDA is active.
+    # Post-restore verification of all captured scalar flags.
+    post_flags, _ = _read_torch_backend_flags(torch)
+    for key, before_val in saved_flags.items():
+        if post_flags.get(key) != before_val:
+            restore_errors.append(f"verify_{key}: expected {before_val!r}, got {post_flags.get(key)!r}")
+
+    # Synchronize CUDA; only empty allocator cache when explicitly requested (outside timed loops!).
     cuda_synced = False
     cuda_cache_emptied = False
     try:
@@ -1088,9 +1584,19 @@ def restore_device_state(
     except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
         restore_errors.append(f"cuda_cleanup: {type(exc).__name__}: {exc}")
 
+    unique_mutated = sorted(set(mutated_fields))
+    exec_mutated = [f for f in unique_mutated if f not in _RNG_STATE_FIELDS]
+    rng_mutated = [f for f in unique_mutated if f in _RNG_STATE_FIELDS]
+    not_captured = dict(snapshot.get("not_captured_fields") or {})
+
     return {
         "device_state_restored": len(restore_errors) == 0,
-        "mutated_fields": sorted(set(mutated_fields)),
+        "captured_fields": list(snapshot.get("captured_fields") or []),
+        "not_captured_fields": not_captured,
+        "all_tracked_fields_captured": len(not_captured) == 0,
+        "mutated_fields": unique_mutated,
+        "execution_mutated_fields": exec_mutated,
+        "rng_mutated_fields": rng_mutated,
         "mutations": mutations,
         "cuda_synced": cuda_synced,
         "cuda_cache_emptied": cuda_cache_emptied,
@@ -1099,13 +1605,17 @@ def restore_device_state(
 
 
 class DeviceStateIsolation:
-    """Context manager saving and restoring PyTorch/CUDA state around each trial (issue #1419)."""
+    """Context manager saving and restoring PyTorch/CUDA state around each trial (issue #1419).
+
+    Defaults ``empty_cuda_cache=False`` so per-invocation isolation never forces ``cudaMalloc``
+    inside timed benchmark regions (Lightspeed, Zhao 2026).
+    """
 
     def __init__(
         self,
         *,
         sync_cuda: bool = True,
-        empty_cuda_cache: bool = True,
+        empty_cuda_cache: bool = False,
         include_cuda_rng: bool | None = None,
     ) -> None:
         self.sync_cuda = bool(sync_cuda)
@@ -1114,7 +1624,12 @@ class DeviceStateIsolation:
         self._snapshot: dict[str, Any] | None = None
         self.report: dict[str, Any] = {
             "device_state_restored": False,
+            "captured_fields": [],
+            "not_captured_fields": {},
+            "all_tracked_fields_captured": False,
             "mutated_fields": [],
+            "execution_mutated_fields": [],
+            "rng_mutated_fields": [],
             "mutations": {},
             "cuda_synced": False,
             "cuda_cache_emptied": False,
@@ -1135,72 +1650,214 @@ class DeviceStateIsolation:
         return False
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for the regularized incomplete beta function."""
+    max_iter = 300
+    eps = 3.0e-15
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_sf(t_value: float, df: int) -> float:
+    """Exact one-sided upper-tail survival probability ``P(T >= t_value)`` for Student-t(``df``)."""
+    if df < 1:
+        raise ValueError(f"degrees of freedom must be >= 1, got {df!r}")
+    if t_value == 0.0:
+        return 0.5
+    x = float(df) / (float(df) + float(t_value) * float(t_value))
+    half_tail = 0.5 * _regularized_incomplete_beta(0.5 * float(df), 0.5, x)
+    return half_tail if t_value > 0.0 else 1.0 - half_tail
+
+
+def student_t_critical(df: int, alpha_one_sided: float) -> float:
+    """Exact upper-tail critical value ``t_{df, 1 - alpha}`` for one-sided Student-t test."""
+    if df < 1:
+        raise ValueError(f"degrees of freedom must be >= 1, got {df!r}")
+    if not (0.0 < alpha_one_sided < 0.5):
+        raise ValueError(f"alpha_one_sided must be in (0, 0.5), got {alpha_one_sided!r}")
+    lo = 0.0
+    hi = 1.0
+    while student_t_sf(hi, df) > alpha_one_sided:
+        hi *= 2.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if student_t_sf(mid, df) > alpha_one_sided:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
 def evaluate_paired_significance(
     reference_times: Sequence[float],
     candidate_times: Sequence[float],
     *,
     sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    min_speedup_margin: float = 0.0,
+    min_pairs: int = MIN_PAIRED_SAMPLES,
 ) -> dict[str, Any]:
-    """Paired 3-sigma significance test on ``d_i = t_A^(i) - t_B^(i)`` (Lightspeed, issue #1419).
+    """Lightspeed §3.2 paired one-sided Student-t test at the 3-sigma normal significance level (issue #1419).
 
-    Positive ``mean_diff`` means candidate ``B`` is faster than reference ``A`` (lower latency).
+    Computes paired log-latency ratios ``r_i = log(t_A^(i) / t_B^(i))`` (positive = candidate B faster)
+    and tests against ``log(1 + min_speedup_margin)`` using Student-t(``df = n - 1``) at one-sided
+    level ``alpha = Phi(-sigma_threshold)`` (``0.0013499`` for ``sigma_threshold = 3.0``).
+
+    Zero paired variance fails closed (``verdict = "indistinguishable_within_3sigma"``) rather than
+    declaring a timer-quantized constant difference statistically significant.
     """
     if isinstance(sigma_threshold, bool) or not math.isfinite(float(sigma_threshold)) or float(sigma_threshold) <= 0.0:
         raise ValueError(f"sigma_threshold must be finite and > 0, got {sigma_threshold!r}")
+    if isinstance(min_speedup_margin, bool) or not math.isfinite(float(min_speedup_margin)) or float(min_speedup_margin) < 0.0:
+        raise ValueError(f"min_speedup_margin must be finite and >= 0, got {min_speedup_margin!r}")
+    if isinstance(min_pairs, bool) or int(min_pairs) < 2:
+        raise ValueError(f"min_pairs must be >= 2, got {min_pairs!r}")
+
     sigma = float(sigma_threshold)
+    margin = float(min_speedup_margin)
+    min_n = int(min_pairs)
 
     ref = [float(x) for x in reference_times]
     cand = [float(x) for x in candidate_times]
     if len(ref) != len(cand):
         raise ValueError(f"reference_times ({len(ref)}) and candidate_times ({len(cand)}) must have equal length")
     n = len(ref)
-    if n < 2:
-        raise ValueError(f"at least 2 paired measurements are required for variance/SE estimation, got n={n}")
+    if n < min_n:
+        raise ValueError(
+            f"at least {min_n} paired measurements are required for Lightspeed Student-t inference, got n={n}"
+        )
     if any(not math.isfinite(x) or x < 0.0 for x in ref) or any(not math.isfinite(x) or x < 0.0 for x in cand):
         raise ValueError("all timing values must be finite and >= 0")
+
+    def _sample_std(vals: Sequence[float], mean_val: float) -> float:
+        if min(vals) == max(vals):
+            return 0.0
+        var = sum((v - mean_val) ** 2 for v in vals) / float(len(vals) - 1)
+        return math.sqrt(max(0.0, var))
 
     diffs = [a - b for a, b in zip(ref, cand)]
     mean_ref = sum(ref) / float(n)
     mean_cand = sum(cand) / float(n)
-    mean_diff = sum(diffs) / float(n)
-
-    def _sample_std(vals: Sequence[float], mean_val: float) -> float:
-        var = sum((v - mean_val) ** 2 for v in vals) / float(len(vals) - 1)
-        return math.sqrt(max(0.0, var))
-
     std_ref = _sample_std(ref, mean_ref)
     std_cand = _sample_std(cand, mean_cand)
+    mean_diff = sum(diffs) / float(n)
     std_diff = _sample_std(diffs, mean_diff)
     se_diff = std_diff / math.sqrt(float(n))
 
-    ci_low = mean_diff - sigma * se_diff
-    ci_high = mean_diff + sigma * se_diff
+    df = n - 1
+    alpha_one_sided = 0.5 * math.erfc(sigma / math.sqrt(2.0))
+    t_crit = student_t_critical(df, alpha_one_sided)
+    ci_low = mean_diff - t_crit * se_diff
+    ci_high = mean_diff + t_crit * se_diff
 
-    zero_variance = se_diff == 0.0
-    if not zero_variance:
-        z_score: float | None = mean_diff / se_diff
-        significant = abs(mean_diff) >= sigma * se_diff
-    else:
-        if mean_diff == 0.0:
-            z_score = 0.0
-            significant = False
-        else:
-            z_score = None
-            significant = True
+    has_zero_timing = any(x <= 0.0 for x in ref) or any(x <= 0.0 for x in cand)
+    log_margin = math.log1p(margin)
 
-    if significant and mean_diff > 0.0:
-        verdict = "faster"
-    elif significant and mean_diff < 0.0:
-        verdict = "slower"
-    else:
+    if has_zero_timing:
+        log_ratios: list[float] | None = None
+        mean_log_ratio: float | None = None
+        std_log_ratio: float | None = None
+        se_log_ratio: float | None = None
+        geom_speedup: float | None = None
+        t_stat: float | None = None
+        p_one_sided: float | None = None
+        zero_variance = se_diff <= 1e-12 * max(1.0, abs(mean_diff))
+        significant = False
         verdict = "indistinguishable_within_3sigma"
+        test_warning: str | None = (
+            "non-positive timing observed (0.0s); log-ratio Student-t test failed closed as indistinguishable"
+        )
+    else:
+        log_ratios = [math.log(a / b) for a, b in zip(ref, cand)]
+        mean_log_ratio = sum(log_ratios) / float(n)
+        std_log_ratio = _sample_std(log_ratios, mean_log_ratio)
+        se_log_ratio = std_log_ratio / math.sqrt(float(n))
+        geom_speedup = math.exp(mean_log_ratio)
+        zero_variance = (
+            (min(log_ratios) == max(log_ratios))
+            or (se_log_ratio <= 1e-12 * max(1.0, abs(mean_log_ratio)))
+        )
+        if zero_variance:
+            t_stat = None
+            p_one_sided = None
+            significant = False
+            verdict = "indistinguishable_within_3sigma"
+            test_warning = (
+                "zero paired variance across log-latency ratios; Student-t test is undefined and fails closed "
+                "as indistinguishable (check timer resolution or execution jitter)"
+            )
+        else:
+            test_warning = None
+            t_stat = mean_log_ratio / se_log_ratio
+            t_faster = (mean_log_ratio - log_margin) / se_log_ratio
+            t_slower = (-mean_log_ratio - log_margin) / se_log_ratio
+            if mean_log_ratio > log_margin and t_faster >= t_crit:
+                significant = True
+                verdict = "faster"
+                p_one_sided = student_t_sf(t_faster, df)
+            elif -mean_log_ratio > log_margin and t_slower >= t_crit:
+                significant = True
+                verdict = "slower"
+                p_one_sided = student_t_sf(t_slower, df)
+            else:
+                significant = False
+                verdict = "indistinguishable_within_3sigma"
+                p_one_sided = student_t_sf(max(t_faster, t_slower), df)
 
     speedup_ratio = (mean_ref / mean_cand) if mean_cand > 0.0 else None
     relative_speedup = (mean_diff / mean_ref) if mean_ref > 0.0 else None
 
     return {
         "n_pairs": n,
+        "degrees_of_freedom": df,
         "sigma_threshold": sigma,
+        "alpha_one_sided": alpha_one_sided,
+        "t_critical": t_crit,
+        "min_speedup_margin": margin,
+        "statistic": "paired_log_latency_ratio_student_t",
         "mean_reference": mean_ref,
         "mean_candidate": mean_cand,
         "std_reference": std_ref,
@@ -1208,15 +1865,22 @@ def evaluate_paired_significance(
         "mean_diff": mean_diff,
         "std_diff": std_diff,
         "se_diff": se_diff,
-        "z_score": z_score,
+        "mean_log_ratio": mean_log_ratio,
+        "std_log_ratio": std_log_ratio,
+        "se_log_ratio": se_log_ratio,
+        "t_statistic": t_stat,
+        "p_value_one_sided": p_one_sided,
         "zero_variance": zero_variance,
+        "warning": test_warning,
         "ci_low": ci_low,
         "ci_high": ci_high,
+        "geometric_speedup_ratio": geom_speedup,
         "speedup_ratio": speedup_ratio,
         "relative_speedup": relative_speedup,
         "significant": significant,
         "verdict": verdict,
         "paired_diffs": diffs,
+        "paired_log_ratios": log_ratios,
     }
 
 
@@ -1228,6 +1892,23 @@ def _default_cuda_sync() -> None:
             torch.cuda.synchronize()
     except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
         pass
+
+
+def _clone_tensor_payload(value: Any) -> Any:
+    """Snapshot independent CPU copies of tensor outputs so reusable buffers cannot alias across arms."""
+    try:
+        import torch
+    except ImportError:
+        return value
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device="cpu").clone()
+    if isinstance(value, Mapping):
+        return {k: _clone_tensor_payload(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_clone_tensor_payload(v) for v in value)
+    if isinstance(value, list):
+        return [_clone_tensor_payload(v) for v in value]
+    return value
 
 
 def _build_pair_schedule(n_pairs: int, order_mode: str, seed: int | None) -> list[tuple[str, str]]:
@@ -1249,44 +1930,31 @@ def interleaved_paired_benchmark(
     reference_fn: Callable[[], Any],
     candidate_fn: Callable[[], Any],
     *,
-    n_pairs: int = 10,
+    n_pairs: int = 8,
     warmup: int = 2,
-    order_mode: str = "abab",
+    order_mode: str = DEFAULT_ORDER_MODE,
     seed: int | None = 0,
     sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    min_speedup_margin: float = 0.0,
     sync_cuda: bool = True,
     sync_fn: Callable[[], None] | None = None,
     timer: Callable[[], float] | None = None,
     isolate_device_state: bool = True,
     include_cuda_rng: bool | None = None,
+    clear_cache_before_benchmark: bool = False,
     outputs_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run interleaved ``A`` (reference) vs ``B`` (candidate) paired benchmark with 3-sigma test (issue #1419).
+    """Run interleaved ``A`` (reference) vs ``B`` (candidate) paired benchmark with Student-t 3-sigma test.
 
-    Args:
-        reference_fn: Zero-argument reference callable (arm ``A``).
-        candidate_fn: Zero-argument candidate callable (arm ``B``).
-        n_pairs: Number of measured ``(A, B)`` pairs (must be ``>= 2``).
-        warmup: Number of interleaved warmup ``(A, B)`` pairs executed before timing.
-        order_mode: ``"abab"``, ``"abba"`` (counterbalanced), or ``"randomized_block"``
-            (balanced random ``AB``/``BA`` per pair).
-        seed: Deterministic RNG seed used when ``order_mode == "randomized_block"``.
-        sigma_threshold: Significance threshold in standard errors (default ``3.0``).
-        sync_cuda: Synchronize CUDA before and after each timed invocation when active.
-        sync_fn: Optional explicit synchronization callback overriding default CUDA sync.
-        timer: Optional monotonic timer callable overriding ``time.perf_counter``.
-        isolate_device_state: Save and restore PyTorch/CUDA state around every invocation.
-        include_cuda_rng: Passed to ``DeviceStateIsolation``.
-        outputs_out: Optional mutable dict populated with ``{"reference": ..., "candidate": ...}``
-            from the final measured pair so callers can audit numerical outputs while keeping the
-            returned benchmark record 100% JSON-serializable.
+    Defaults to ``order_mode="abba"`` (counterbalanced AB/BA pairs canceling linear thermal/boost drift
+    to zero) and ``n_pairs=8`` (requiring ``n_pairs >= 5`` per Lightspeed §3.2).
 
-    Returns:
-        JSON-serializable benchmark dict containing ``execution_order``, per-pair timings,
-        ``paired_comparison`` (3-sigma statistics and verdict), and ``device_state`` telemetry.
+    Preserves the CUDA allocator cache between timed invocations (never calls ``empty_cache()``
+    inside the measurement loop) and snapshots independent cloned copies of tensor outputs immediately
+    after each measured invocation so reused output buffers cannot mask numerical errors.
     """
-    if isinstance(n_pairs, bool) or int(n_pairs) < 2:
-        raise ValueError(f"n_pairs must be >= 2, got {n_pairs!r}")
+    if isinstance(n_pairs, bool) or int(n_pairs) < MIN_PAIRED_SAMPLES:
+        raise ValueError(f"n_pairs must be >= {MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
     if isinstance(warmup, bool) or int(warmup) < 0:
         raise ValueError(f"warmup must be >= 0, got {warmup!r}")
     if order_mode not in LIGHTSPEED_ORDER_MODES:
@@ -1302,9 +1970,24 @@ def interleaved_paired_benchmark(
     else:
         sync = lambda: None  # noqa: E731
 
-    def _run_once(fn: Callable[[], Any]) -> tuple[float, Any, dict[str, Any] | None]:
+    if clear_cache_before_benchmark and sync_cuda:
+        try:
+            import torch
+
+            if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
+            pass
+
+    def _run_once(fn: Callable[[], Any], *, capture_copy: bool) -> tuple[float, Any, dict[str, Any] | None]:
         if isolate_device_state:
-            with DeviceStateIsolation(sync_cuda=sync_cuda, include_cuda_rng=include_cuda_rng) as iso:
+            # empty_cuda_cache=False: never flush the allocator cache inside the timed loop!
+            with DeviceStateIsolation(
+                sync_cuda=sync_cuda,
+                empty_cuda_cache=False,
+                include_cuda_rng=include_cuda_rng,
+            ) as iso:
                 sync()
                 t0 = float(clock())
                 out = fn()
@@ -1320,36 +2003,47 @@ def interleaved_paired_benchmark(
             iso_report = None
         if not math.isfinite(t0) or not math.isfinite(t1):
             raise ValueError(f"timer returned non-finite timestamp: t0={t0!r}, t1={t1!r}")
-        return max(0.0, t1 - t0), out, iso_report
+        saved_out = _clone_tensor_payload(out) if capture_copy else None
+        return max(0.0, t1 - t0), saved_out, iso_report
 
     # Interleaved warmup pairs (never included in measured timings).
     for _ in range(warmup_i):
-        _run_once(reference_fn)
-        _run_once(candidate_fn)
+        _run_once(reference_fn, capture_copy=False)
+        _run_once(candidate_fn, capture_copy=False)
 
     schedule = _build_pair_schedule(n_pairs_i, order_mode, seed)
     execution_order: list[str] = []
     ref_times: list[float] = []
     cand_times: list[float] = []
     all_mutated_fields: set[str] = set()
+    all_exec_mutated_fields: set[str] = set()
+    all_rng_mutated_fields: set[str] = set()
     all_restore_errors: list[str] = []
     per_call_mutations: list[dict[str, Any]] = []
     all_restored = True
+    captured_fields_union: set[str] = set()
+    not_captured_union: dict[str, str] = {}
     last_ref_out: Any = None
     last_cand_out: Any = None
+    want_outputs = outputs_out is not None
 
     for pair_idx, (first_arm, second_arm) in enumerate(schedule):
         pair_t: dict[str, float] = {}
+        is_last_pair = pair_idx == n_pairs_i - 1
         for arm in (first_arm, second_arm):
             fn = reference_fn if arm == "A" else candidate_fn
-            elapsed, out, iso_rep = _run_once(fn)
+            elapsed, out_copy, iso_rep = _run_once(fn, capture_copy=want_outputs and is_last_pair)
             execution_order.append(arm)
             pair_t[arm] = elapsed
-            if arm == "A":
-                last_ref_out = out
-            else:
-                last_cand_out = out
+            if want_outputs and is_last_pair:
+                if arm == "A":
+                    last_ref_out = out_copy
+                else:
+                    last_cand_out = out_copy
             if iso_rep is not None:
+                captured_fields_union.update(str(f) for f in (iso_rep.get("captured_fields") or ()))
+                for k, v in (iso_rep.get("not_captured_fields") or {}).items():
+                    not_captured_union.setdefault(str(k), str(v))
                 if not iso_rep.get("device_state_restored", False):
                     all_restored = False
                 errs = iso_rep.get("restore_errors") or []
@@ -1357,10 +2051,13 @@ def interleaved_paired_benchmark(
                 muts = iso_rep.get("mutated_fields") or []
                 if muts:
                     all_mutated_fields.update(str(m) for m in muts)
+                    all_exec_mutated_fields.update(str(m) for m in (iso_rep.get("execution_mutated_fields") or ()))
+                    all_rng_mutated_fields.update(str(m) for m in (iso_rep.get("rng_mutated_fields") or ()))
                     per_call_mutations.append({
                         "pair_index": pair_idx,
                         "arm": arm,
                         "mutated_fields": list(muts),
+                        "execution_mutated_fields": list(iso_rep.get("execution_mutated_fields") or ()),
                         "mutations": dict(iso_rep.get("mutations") or {}),
                     })
         ref_times.append(pair_t["A"])
@@ -1370,7 +2067,13 @@ def interleaved_paired_benchmark(
         outputs_out["reference"] = last_ref_out
         outputs_out["candidate"] = last_cand_out
 
-    sig = evaluate_paired_significance(ref_times, cand_times, sigma_threshold=sigma_threshold)
+    sig = evaluate_paired_significance(
+        ref_times,
+        cand_times,
+        sigma_threshold=sigma_threshold,
+        min_speedup_margin=min_speedup_margin,
+        min_pairs=MIN_PAIRED_SAMPLES,
+    )
     return {
         "protocol": LIGHTSPEED_PROTOCOL,
         "order_mode": order_mode,
@@ -1385,7 +2088,12 @@ def interleaved_paired_benchmark(
         "device_state": {
             "isolated": bool(isolate_device_state),
             "device_state_restored": bool(all_restored) if isolate_device_state else False,
+            "captured_fields": sorted(captured_fields_union),
+            "not_captured_fields": not_captured_union,
+            "all_tracked_fields_captured": len(not_captured_union) == 0 if isolate_device_state else False,
             "mutated_fields": sorted(all_mutated_fields),
+            "execution_mutated_fields": sorted(all_exec_mutated_fields),
+            "rng_mutated_fields": sorted(all_rng_mutated_fields),
             "per_call_mutations": per_call_mutations,
             "restore_errors": all_restore_errors,
         },
@@ -1546,6 +2254,68 @@ def _detect_silent_downcast(
                     )
 
     return False, None
+
+
+def probe_fp16_downcast_canary(
+    candidate_fn: Callable[[Any], Any],
+    reference_fn: Callable[[Any], Any] | None = None,
+    *,
+    expected_dtype: Any = "bfloat16",
+    high_scale: float = 131072.0,  # 2^17 > FP16 max (65504), finite in BF16/FP32
+    low_scale: float = 1e-10,      # < FP16 min subnormal (5.96e-8), normal in BF16/FP32
+    shape: Sequence[int] = (16,),
+    atol: float | None = None,
+    rtol: float | None = None,
+) -> dict[str, Any]:
+    """Lightspeed 2^16+ scale canary probe detecting stealth FP16 compute inside BF16/FP32 kernels.
+
+    Feeds a canary tensor containing both high-magnitude (``>= 2^17``) and sub-FP16-normal
+    (``1e-10``) entries that are well inside BF16/FP32 dynamic range yet overflow to ``Inf`` or
+    flush to ``0.0`` if the kernel secretly casts through FP16 internally.
+    """
+    import torch
+
+    exp_dt = _normalize_torch_dtype(expected_dtype)
+    if exp_dt not in (torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"FP16 canary probe expects bfloat16/float32/float64, got {exp_dt!r}")
+
+    dims = tuple(int(d) for d in shape)
+    total = 1
+    for d in dims:
+        if d <= 0:
+            raise ValueError(f"canary shape dimensions must be > 0, got {dims!r}")
+        total *= d
+    if total < 8:
+        raise ValueError(f"canary shape must contain at least 8 elements, got {dims!r}")
+
+    half = total // 2
+    vals = torch.empty(total, dtype=torch.float64)
+    signs_hi = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(half)], dtype=torch.float64)
+    signs_lo = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(total - half)], dtype=torch.float64)
+    vals[:half] = signs_hi * float(high_scale) * (1.0 + 0.05 * torch.arange(half, dtype=torch.float64))
+    vals[half:] = signs_lo * float(low_scale) * (1.0 + 0.1 * torch.arange(total - half, dtype=torch.float64))
+    canary_f64 = vals.reshape(dims)
+    canary_input = canary_f64.to(exp_dt)
+
+    cand_out = candidate_fn(canary_input)
+    ref_out = reference_fn(canary_f64) if reference_fn is not None else canary_f64
+    audit = audit_numerical_correctness(
+        cand_out,
+        ref_out,
+        expected_dtype=exp_dt,
+        atol=atol,
+        rtol=rtol,
+        check_silent_downcast=True,
+    )
+    return {
+        "schema": "lightspeed_fp16_canary_v1",
+        "high_scale": float(high_scale),
+        "low_scale": float(low_scale),
+        "expected_dtype": str(exp_dt),
+        "passed": bool(audit["passed"]),
+        "silent_downcast_detected": bool(audit["silent_downcast_detected"]),
+        "audit": audit,
+    }
 
 
 def _audit_single_tensor(
@@ -1802,7 +2572,11 @@ def audit_numerical_correctness(
             total_numel += nel
 
     agg_max_abs = max_abs if all_finite_metrics else None
-    agg_mean_abs = (weighted_abs_sum / float(total_numel)) if (all_finite_metrics and total_numel > 0) else (0.0 if all_finite_metrics else None)
+    agg_mean_abs = (
+        (weighted_abs_sum / float(total_numel))
+        if (all_finite_metrics and total_numel > 0)
+        else (0.0 if all_finite_metrics else None)
+    )
     if all_finite_metrics:
         diff_l2 = math.sqrt(max(0.0, total_diff_sq))
         ref_l2 = math.sqrt(max(0.0, total_ref_sq))

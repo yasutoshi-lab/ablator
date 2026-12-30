@@ -12,10 +12,15 @@ The parent's own reading is not this script's reading. The labels a run prints a
 parent built with the adopted settings, and the run's record names which of the two produced them.
 
 Lightspeed protocol (issue #1419):
-  - Captures GPU clock/power/thermal state and lock provenance before and after measurement.
-  - Supports interleaved paired comparison (ABAB / ABBA / randomized_block) with 3-sigma significance testing.
-  - Audits candidate tensor outputs against float64 / BF16 ground truth with explicit silent-downcast guard.
-  - Isolates and restores PyTorch/CUDA device state (RNG, TF32, FP16/BF16 reduction, cuDNN flags) across trials.
+  - Monitors GPU clock/power/thermal state before, during, and after measurement (background sampling thread).
+  - Supports interleaved paired comparison (ABBA / ABAB / randomized_block) with exact Student-t 3-sigma
+    significance testing on paired log-latency ratios (n >= 5, Lightspeed §3.2).
+  - Audits candidate tensor outputs against float64 / BF16 ground truth with fail-closed silent-downcast
+    and 2^16-scale FP16 canary guards.
+  - Isolates, verifies, and restores PyTorch/CUDA/cuDNN/SDP/L2 device state across trials without flushing
+    the allocator cache inside timed loops, rejecting candidates that mutate execution/precision flags.
+  - Runs multi-engine vLLM backend comparisons across isolated child processes (`run_isolated_backend_comparison`),
+    never holding two vLLM engines simultaneously in one child process.
 
 Usage:
   python -I -m ablator.backend_trial --model Qwen/Qwen3-4B-Instruct-2507 \
@@ -54,6 +59,24 @@ def _is_tensor_payload(value: Any) -> bool:
     return False
 
 
+def _failed_numerical_audit(reason: str, *, expected_dtype: Any = None) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "shape_match": False,
+        "expected_dtype": str(expected_dtype) if expected_dtype is not None else None,
+        "max_abs_err": None,
+        "mean_abs_err": None,
+        "relative_l2_err": None,
+        "within_tolerance": False,
+        "has_nan": False,
+        "has_inf": False,
+        "reference_has_nonfinite": False,
+        "silent_downcast_detected": False,
+        "silent_downcast_reason": None,
+        "failures": [reason],
+    }
+
+
 def record_lightspeed_trial_to_manifest(
     manifest: dict[str, Any],
     trial_name: str,
@@ -80,81 +103,93 @@ def run_lightspeed_comparison(
     reference_fn: Callable[[], Any],
     candidate_fn: Callable[[], Any],
     *,
-    n_pairs: int = 10,
+    n_pairs: int = 8,
     warmup: int = 2,
-    order_mode: str = "abab",
+    order_mode: str = timing.DEFAULT_ORDER_MODE,
     seed: int | None = 0,
     sigma_threshold: float = timing.DEFAULT_SIGMA_THRESHOLD,
+    min_speedup_margin: float = 0.0,
     device_index: int = 0,
     sync_cuda: bool = True,
     sync_fn: Callable[[], None] | None = None,
     timer: Callable[[], float] | None = None,
     isolate_device_state: bool = True,
     include_cuda_rng: bool | None = None,
+    reject_rng_mutation: bool = False,
+    clear_cache_before_benchmark: bool = False,
     check_numerical: bool = True,
     reference_output: Any = None,
     expected_dtype: Any = None,
     atol: float | None = None,
     rtol: float | None = None,
     check_silent_downcast: bool = True,
+    fp16_canary_fn: Callable[[Any], Any] | None = None,
+    fp16_canary_reference_fn: Callable[[Any], Any] | None = None,
     clock_query_runner: Callable[..., Any] | None = None,
+    clock_sample_interval_s: float = 0.25,
+    enable_background_clock_sampling: bool = True,
+    harness_locked_clocks: bool | None = None,
     label_reference: str = "reference",
     label_candidate: str = "candidate",
     manifest: dict[str, Any] | None = None,
     trial_name: str | None = None,
 ) -> dict[str, Any]:
-    """Run a full Lightspeed paired benchmark comparing ``reference_fn`` (A) vs ``candidate_fn`` (B).
+    """Run a full Lightspeed paired benchmark comparing in-process ``reference_fn`` (A) vs ``candidate_fn`` (B).
 
     Combines all four Lightspeed defenses (Zhao, 2026, arXiv:2612.37458; issue #1419):
-      1. GPU clock / power / thermal / clock-lock state provenance before and after measurement.
-      2. Interleaved ``ABAB`` / ``ABBA`` / ``randomized_block`` paired execution with 3-sigma verdict.
-      3. Float64 / BF16 reference numerical correctness audit with explicit silent-downcast guard.
-      4. Per-invocation PyTorch/CUDA device state isolation, mutation detection, and restoration.
+      1. GPU clock / power / thermal / clock-lock provenance sampled before, during, and after timing.
+      2. Counterbalanced interleaved paired execution (default ``abba``, ``n_pairs >= 5``) with exact
+         one-sided Student-t 3-sigma significance testing on log-latency ratios.
+      3. Fail-closed float64 / BF16 reference numerical correctness audit with explicit silent-downcast
+         and optional 2^16-scale FP16 canary guards (using cloned per-call output snapshots).
+      4. Per-invocation PyTorch/CUDA/cuDNN/SDP/L2 device state isolation and restoration (without
+         flushing the allocator cache mid-benchmark), rejecting candidates that mutate execution flags.
     """
-    clock_before = timing.capture_gpu_clock_state(device_index, query_runner=clock_query_runner)
-
     captured_outputs: dict[str, Any] = {}
-    bench = timing.interleaved_paired_benchmark(
-        reference_fn,
-        candidate_fn,
-        n_pairs=n_pairs,
-        warmup=warmup,
-        order_mode=order_mode,
-        seed=seed,
-        sigma_threshold=sigma_threshold,
-        sync_cuda=sync_cuda,
-        sync_fn=sync_fn,
-        timer=timer,
-        isolate_device_state=isolate_device_state,
-        include_cuda_rng=include_cuda_rng,
-        outputs_out=captured_outputs if check_numerical else None,
+    monitor = timing.GPUClockMonitor(
+        device_index,
+        sample_interval_s=clock_sample_interval_s,
+        query_runner=clock_query_runner,
+        harness_locked_clocks=harness_locked_clocks,
+        enable_background_sampling=enable_background_clock_sampling,
     )
-
-    clock_after = timing.capture_gpu_clock_state(device_index, query_runner=clock_query_runner)
-    clock_window = timing.summarize_clock_state_window(clock_before, clock_after)
+    with monitor:
+        bench = timing.interleaved_paired_benchmark(
+            reference_fn,
+            candidate_fn,
+            n_pairs=n_pairs,
+            warmup=warmup,
+            order_mode=order_mode,
+            seed=seed,
+            sigma_threshold=sigma_threshold,
+            min_speedup_margin=min_speedup_margin,
+            sync_cuda=sync_cuda,
+            sync_fn=sync_fn,
+            timer=timer,
+            isolate_device_state=isolate_device_state,
+            include_cuda_rng=include_cuda_rng,
+            clear_cache_before_benchmark=clear_cache_before_benchmark,
+            outputs_out=captured_outputs if check_numerical else None,
+        )
+    clock_window = monitor.summary
 
     numerical_audit: dict[str, Any] | None = None
     if check_numerical:
         cand_out = captured_outputs.get("candidate")
         ref_out = reference_output if reference_output is not None else captured_outputs.get("reference")
-        if reference_output is not None:
-            if not _is_tensor_payload(cand_out):
-                numerical_audit = {
-                    "passed": False,
-                    "shape_match": False,
-                    "expected_dtype": str(expected_dtype) if expected_dtype is not None else None,
-                    "max_abs_err": None,
-                    "mean_abs_err": None,
-                    "relative_l2_err": None,
-                    "within_tolerance": False,
-                    "has_nan": False,
-                    "has_inf": False,
-                    "reference_has_nonfinite": False,
-                    "silent_downcast_detected": False,
-                    "silent_downcast_reason": None,
-                    "failures": ["candidate did not return tensor output matching reference_output"],
-                }
-            else:
+        if not _is_tensor_payload(ref_out):
+            numerical_audit = _failed_numerical_audit(
+                f"check_numerical=True requires tensor reference output (got {type(ref_out).__name__}); "
+                "pass reference_output=<Tensor> or check_numerical=False for non-tensor latency stubs",
+                expected_dtype=expected_dtype,
+            )
+        elif not _is_tensor_payload(cand_out):
+            numerical_audit = _failed_numerical_audit(
+                f"check_numerical=True requires tensor candidate output (got {type(cand_out).__name__})",
+                expected_dtype=expected_dtype,
+            )
+        else:
+            try:
                 numerical_audit = timing.audit_numerical_correctness(
                     cand_out,
                     ref_out,
@@ -163,46 +198,63 @@ def run_lightspeed_comparison(
                     rtol=rtol,
                     check_silent_downcast=check_silent_downcast,
                 )
-        elif _is_tensor_payload(ref_out) and not _is_tensor_payload(cand_out):
-            numerical_audit = {
-                "passed": False,
-                "shape_match": False,
-                "expected_dtype": str(expected_dtype) if expected_dtype is not None else None,
-                "max_abs_err": None,
-                "mean_abs_err": None,
-                "relative_l2_err": None,
-                "within_tolerance": False,
-                "has_nan": False,
-                "has_inf": False,
-                "reference_has_nonfinite": False,
-                "silent_downcast_detected": False,
-                "silent_downcast_reason": None,
-                "failures": ["candidate did not return tensor output matching reference tensor output"],
-            }
-        elif _is_tensor_payload(cand_out) and _is_tensor_payload(ref_out):
-            numerical_audit = timing.audit_numerical_correctness(
-                cand_out,
-                ref_out,
-                expected_dtype=expected_dtype,
+            except (TypeError, ValueError) as exc:
+                numerical_audit = _failed_numerical_audit(
+                    f"numerical audit failed: {type(exc).__name__}: {exc}",
+                    expected_dtype=expected_dtype,
+                )
+
+    fp16_canary_audit: dict[str, Any] | None = None
+    if fp16_canary_fn is not None:
+        canary_dtype = expected_dtype if expected_dtype is not None else "bfloat16"
+        try:
+            fp16_canary_audit = timing.probe_fp16_downcast_canary(
+                fp16_canary_fn,
+                fp16_canary_reference_fn,
+                expected_dtype=canary_dtype,
                 atol=atol,
                 rtol=rtol,
-                check_silent_downcast=check_silent_downcast,
             )
+        except Exception as exc:  # noqa: BLE001
+            fp16_canary_audit = {
+                "schema": "lightspeed_fp16_canary_v1",
+                "expected_dtype": str(canary_dtype),
+                "passed": False,
+                "silent_downcast_detected": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     verdict = str(bench["verdict"])
     device_state = dict(bench["device_state"])
     warnings: list[str] = list(clock_window.get("warnings") or [])
     rejection_reasons: list[str] = []
 
-    mutated = device_state.get("mutated_fields") or []
-    if mutated:
-        warnings.append(
-            f"Trial mutated PyTorch/CUDA device state ({', '.join(mutated)}); "
-            f"device_state_restored={device_state.get('device_state_restored')}."
+    if bench["paired_comparison"].get("warning"):
+        warnings.append(str(bench["paired_comparison"]["warning"]))
+
+    exec_mutated = list(device_state.get("execution_mutated_fields") or [])
+    rng_mutated = list(device_state.get("rng_mutated_fields") or [])
+
+    if exec_mutated:
+        rejection_reasons.append(
+            f"candidate/trial mutated execution or precision state during timing ({', '.join(exec_mutated)}); "
+            "measurements under altered precision/determinism flags are rejected (Lightspeed §3.4)"
         )
+    if rng_mutated:
+        msg = f"Trial mutated RNG state ({', '.join(rng_mutated)}); restored between invocations."
+        if reject_rng_mutation:
+            rejection_reasons.append(msg)
+        else:
+            warnings.append(msg)
 
     if numerical_audit is not None and not numerical_audit.get("passed", False):
         rejection_reasons.extend(str(f) for f in (numerical_audit.get("failures") or ["numerical audit failed"]))
+
+    if fp16_canary_audit is not None and not fp16_canary_audit.get("passed", False):
+        canary_failures = (fp16_canary_audit.get("audit") or {}).get("failures") or [
+            fp16_canary_audit.get("error") or "FP16 canary probe failed"
+        ]
+        rejection_reasons.extend(f"fp16_canary: {f}" for f in canary_failures)
 
     if isolate_device_state and not device_state.get("device_state_restored", False):
         errs = device_state.get("restore_errors") or ["device state restoration failed"]
@@ -211,7 +263,7 @@ def run_lightspeed_comparison(
     if verdict != "faster":
         rejection_reasons.append(
             f"candidate is not significantly faster than reference (verdict={verdict}, "
-            f"sigma_threshold={sigma_threshold})"
+            f"sigma_threshold={sigma_threshold}, min_speedup_margin={min_speedup_margin})"
         )
 
     accepted = len(rejection_reasons) == 0
@@ -231,8 +283,222 @@ def run_lightspeed_comparison(
         "paired_comparison": dict(bench["paired_comparison"]),
         "verdict": verdict,
         "numerical_audit": numerical_audit,
+        "numerical_audit_skipped": not bool(check_numerical),
+        "fp16_canary_audit": fp16_canary_audit,
         "gpu_clock_state": clock_window,
         "device_state": device_state,
+        "accepted": accepted,
+        "rejection_reasons": rejection_reasons,
+        "warnings": warnings,
+        "recorded_at": timing.utc_now_iso(),
+    }
+
+    if manifest is not None:
+        resolved_name = trial_name or f"{label_candidate}_vs_{label_reference}"
+        record_lightspeed_trial_to_manifest(manifest, resolved_name, record)
+
+    return record
+
+
+def run_isolated_backend_comparison(
+    model: str,
+    reference_settings: Mapping[str, Any],
+    candidate_settings: Mapping[str, Any],
+    prompts: Sequence[str],
+    budget: int,
+    *,
+    n_pairs: int = 5,
+    warmup: int = 1,
+    order_mode: str = timing.DEFAULT_ORDER_MODE,
+    seed: int | None = 0,
+    sigma_threshold: float = timing.DEFAULT_SIGMA_THRESHOLD,
+    min_speedup_margin: float = 0.0,
+    timeout: float | None = None,
+    logical_card: int | None = None,
+    emit_responses: bool = True,
+    require_exact_response_match: bool = False,
+    revision: str | None = None,
+    trial_runner: Callable[..., dict[str, Any]] | None = None,
+    clock_query_runner: Callable[..., Any] | None = None,
+    clock_sample_interval_s: float = 0.25,
+    enable_background_clock_sampling: bool = True,
+    harness_locked_clocks: bool | None = None,
+    label_reference: str = "reference_settings",
+    label_candidate: str = "candidate_settings",
+    manifest: dict[str, Any] | None = None,
+    trial_name: str | None = None,
+) -> dict[str, Any]:
+    """Compare two vLLM backend configs via interleaved, process-isolated child trials (issues #125, #1419).
+
+    Every invocation of arm ``A`` (``reference_settings``) and arm ``B`` (``candidate_settings``)
+    runs in its own isolated child process via ``backend.run_trial_child`` so two vLLM engines are
+    never resident on the GPU at the same time and each trial's VRAM ``held_bytes`` / ``put_back_bytes``
+    and KV-cache allocation remain completely uncontaminated.
+    """
+    if isinstance(n_pairs, bool) or int(n_pairs) < timing.MIN_PAIRED_SAMPLES:
+        raise ValueError(f"n_pairs must be >= {timing.MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
+    if order_mode not in timing.LIGHTSPEED_ORDER_MODES:
+        raise ValueError(f"order_mode must be one of {timing.LIGHTSPEED_ORDER_MODES}, got {order_mode!r}")
+
+    runner = trial_runner if trial_runner is not None else backend.run_trial_child
+    n_pairs_i = int(n_pairs)
+    schedule = timing._build_pair_schedule(n_pairs_i, order_mode, seed)
+    device_index = 0 if logical_card is None else int(logical_card)
+
+    ref_times: list[float] = []
+    cand_times: list[float] = []
+    execution_order: list[str] = []
+    child_records: list[dict[str, Any]] = []
+    rejection_reasons: list[str] = []
+    warnings: list[str] = []
+    last_ref_responses: list[str] | None = None
+    last_cand_responses: list[str] | None = None
+    all_children_measured = True
+    any_exec_state_mutated = False
+    all_device_states_restored = True
+
+    monitor = timing.GPUClockMonitor(
+        device_index,
+        sample_interval_s=clock_sample_interval_s,
+        query_runner=clock_query_runner,
+        harness_locked_clocks=harness_locked_clocks,
+        enable_background_sampling=enable_background_clock_sampling,
+    )
+    with monitor:
+        for pair_idx, (first_arm, second_arm) in enumerate(schedule):
+            pair_sec: dict[str, float] = {}
+            for arm in (first_arm, second_arm):
+                arm_settings = dict(reference_settings if arm == "A" else candidate_settings)
+                child = runner(
+                    model,
+                    arm_settings,
+                    list(prompts),
+                    int(budget),
+                    warmup=int(max(warmup, 0)),
+                    timeout=timeout,
+                    logical_card=logical_card,
+                    emit_responses=bool(emit_responses),
+                    revision=revision,
+                )
+                execution_order.append(arm)
+                child_records.append({
+                    "pair_index": pair_idx,
+                    "arm": arm,
+                    "status": child.get("status"),
+                    "seconds": child.get("seconds"),
+                    "tokens": child.get("tokens"),
+                    "tokens_per_s": child.get("tokens_per_s"),
+                    "reason": child.get("reason"),
+                    "held_bytes": child.get("held_bytes"),
+                    "put_back_bytes": child.get("put_back_bytes"),
+                    "device_state": child.get("device_state"),
+                })
+                if child.get("status") != "measured" or child.get("seconds") is None:
+                    all_children_measured = False
+                    rejection_reasons.append(
+                        f"pair {pair_idx} arm {arm} failed: {child.get('reason') or child.get('status')}"
+                    )
+                    pair_sec[arm] = 0.0
+                else:
+                    pair_sec[arm] = float(child["seconds"])
+                    if emit_responses:
+                        texts = child.get("responses") if child.get("responses") is not None else child.get("outputs")
+                        if isinstance(texts, list):
+                            if arm == "A":
+                                last_ref_responses = [str(t) for t in texts]
+                            else:
+                                last_cand_responses = [str(t) for t in texts]
+                ds = child.get("device_state")
+                if isinstance(ds, Mapping):
+                    if ds.get("execution_mutated_fields"):
+                        any_exec_state_mutated = True
+                        rejection_reasons.append(
+                            f"pair {pair_idx} arm {arm} mutated execution state: {ds.get('execution_mutated_fields')}"
+                        )
+                    if ds.get("device_state_restored") is False:
+                        all_device_states_restored = False
+                        rejection_reasons.append(f"pair {pair_idx} arm {arm} failed to restore device state")
+            ref_times.append(pair_sec["A"])
+            cand_times.append(pair_sec["B"])
+
+    clock_window = monitor.summary
+    warnings.extend(str(w) for w in (clock_window.get("warnings") or ()))
+
+    if all_children_measured:
+        paired = timing.evaluate_paired_significance(
+            ref_times,
+            cand_times,
+            sigma_threshold=sigma_threshold,
+            min_speedup_margin=min_speedup_margin,
+            min_pairs=timing.MIN_PAIRED_SAMPLES,
+        )
+        verdict = str(paired["verdict"])
+        if paired.get("warning"):
+            warnings.append(str(paired["warning"]))
+    else:
+        paired = {
+            "n_pairs": n_pairs_i,
+            "significant": False,
+            "verdict": "indistinguishable_within_3sigma",
+            "warning": "one or more isolated child trials failed; paired statistical test skipped",
+        }
+        verdict = "indistinguishable_within_3sigma"
+
+    response_audit: dict[str, Any] | None = None
+    if emit_responses:
+        if last_ref_responses is not None and last_cand_responses is not None:
+            same_len = len(last_ref_responses) == len(last_cand_responses)
+            n_match = (
+                sum(1 for a, b in zip(last_ref_responses, last_cand_responses) if a == b)
+                if same_len
+                else 0
+            )
+            total = max(len(last_ref_responses), len(last_cand_responses))
+            exact_rate = (float(n_match) / float(total)) if total > 0 else 1.0
+            response_audit = {
+                "compared_prompts": total,
+                "same_length": same_len,
+                "exact_match_count": n_match,
+                "exact_match_rate": exact_rate,
+                "all_exact_match": same_len and n_match == total,
+            }
+            if require_exact_response_match and not response_audit["all_exact_match"]:
+                rejection_reasons.append(
+                    f"candidate responses diverged from reference (exact_match_rate={exact_rate:.3f})"
+                )
+        elif require_exact_response_match:
+            rejection_reasons.append("emit_responses=True requested exact response audit, but outputs were missing")
+
+    if verdict != "faster":
+        rejection_reasons.append(
+            f"candidate backend is not significantly faster than reference (verdict={verdict}, "
+            f"sigma_threshold={sigma_threshold}, min_speedup_margin={min_speedup_margin})"
+        )
+
+    accepted = len(rejection_reasons) == 0 and all_children_measured and not any_exec_state_mutated and all_device_states_restored
+
+    record: dict[str, Any] = {
+        "schema": "lightspeed_isolated_backend_trial_v1",
+        "protocol": timing.LIGHTSPEED_PROTOCOL,
+        "process_isolated_per_trial": True,
+        "model": str(model),
+        "revision": revision,
+        "label_reference": str(label_reference),
+        "label_candidate": str(label_candidate),
+        "reference_settings": dict(reference_settings),
+        "candidate_settings": dict(candidate_settings),
+        "device_index": device_index,
+        "order_mode": str(order_mode),
+        "n_pairs": n_pairs_i,
+        "warmup": int(max(warmup, 0)),
+        "execution_order": execution_order,
+        "reference_times": ref_times,
+        "candidate_times": cand_times,
+        "paired_comparison": paired,
+        "verdict": verdict,
+        "response_audit": response_audit,
+        "gpu_clock_state": clock_window,
+        "child_trials": child_records,
         "accepted": accepted,
         "rejection_reasons": rejection_reasons,
         "warnings": warnings,
@@ -296,23 +562,10 @@ def main(argv: list[str] | None = None) -> int:
                              "parent, the card the parent resolved is this process's first device, so the parent "
                              "names the resolved card and this process reads memory at index 0 (issue #125, PR "
                              "#127 review round 10)")
-    parser.add_argument("--reference-settings-json", default=None,
-                        help="optional reference engine settings JSON to run an interleaved Lightspeed paired "
-                             "comparison (ABAB / ABBA / randomized_block) with 3-sigma verdict against "
-                             "--settings-json (issue #1419)")
-    parser.add_argument("--paired-repeats", type=int, default=4,
-                        help="number of interleaved (reference, candidate) pairs when --reference-settings-json "
-                             "is specified (must be >= 2; issue #1419)")
-    parser.add_argument("--order-mode", choices=list(timing.LIGHTSPEED_ORDER_MODES), default="abab",
-                        help="interleaved paired ordering mode when --reference-settings-json is specified "
-                             "(issue #1419)")
-    parser.add_argument("--sigma-threshold", type=float, default=timing.DEFAULT_SIGMA_THRESHOLD,
-                        help="paired significance threshold in standard errors (default 3.0; issue #1419)")
     args = parser.parse_args(argv)
 
     settings = json.loads(args.settings_json)
     prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
-    clock_before = timing.capture_gpu_clock_state(args.device_index)
     record: dict[str, Any] = {
         "pid": os.getpid(),
         "settings": settings,
@@ -325,69 +578,28 @@ def main(argv: list[str] | None = None) -> int:
         "free_before_bytes": backend.card_free(args.device_index),
     }
 
-    iso = timing.DeviceStateIsolation()
+    clock_monitor = timing.GPUClockMonitor(args.device_index, enable_background_sampling=True)
+    iso = timing.DeviceStateIsolation(empty_cuda_cache=False)
     try:
-        with iso:
+        with clock_monitor, iso:
             engine = backend.build_vllm_engine(settings, args.model, revision=args.revision)
             # The engine answers which tokenizer it reads through `get_tokenizer()`. The record names that path,
             # because the parent's tokenizer was loaded for the length count and is not the path the labels came from
             # (issue #159, PR #160 review round 1). An engine that answers nothing is named as not read, so a missing
             # tokenizer is not recorded as a successful slow-path read.
             record["tokenizer_read_through"] = _capture_tokenizer_provenance(engine, args.model, args.revision)
-
-            if args.reference_settings_json is not None:
-                ref_settings = json.loads(args.reference_settings_json)
-                ref_engine = backend.build_vllm_engine(ref_settings, args.model, revision=args.revision)
-                need_texts = bool(args.emit_responses or args.mode == "labels")
-                last_cand: dict[str, Any] = {"tokens": 0, "seconds": 0.0, "texts": []}
-
-                def _measure_ref():
-                    backend.generate_and_measure(ref_engine, prompts, args.budget, need_texts)
-
-                def _measure_cand():
-                    toks, secs, txts = backend.generate_and_measure(engine, prompts, args.budget, need_texts)
-                    last_cand["tokens"] = int(toks)
-                    last_cand["seconds"] = float(secs)
-                    last_cand["texts"] = txts
-
-                comparison = run_lightspeed_comparison(
-                    _measure_ref,
-                    _measure_cand,
-                    n_pairs=args.paired_repeats,
-                    warmup=max(args.warmup, 0),
-                    order_mode=args.order_mode,
-                    sigma_threshold=args.sigma_threshold,
-                    device_index=args.device_index,
-                    check_numerical=False,
-                    label_reference="reference_settings",
-                    label_candidate="candidate_settings",
-                )
-                tokens = int(last_cand["tokens"])
-                seconds = float(last_cand["seconds"])
-                texts = last_cand["texts"]
-                record.update({
-                    "status": "measured",
-                    "tokens": tokens,
-                    "seconds": round(seconds, 3),
-                    "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
-                    "warmup_trials": int(max(args.warmup, 0)),
-                    "reference_settings": ref_settings,
-                    "lightspeed_comparison": comparison,
-                })
-            else:
-                for _ in range(max(args.warmup, 0)):
-                    backend.generate_and_measure(engine, prompts[:1], args.budget)
-                tokens, seconds, texts = backend.generate_and_measure(
-                    engine, prompts, args.budget, args.emit_responses or args.mode == "labels"
-                )
-                record.update({
-                    "status": "measured",
-                    "tokens": int(tokens),
-                    "seconds": round(float(seconds), 3),
-                    "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
-                    "warmup_trials": int(max(args.warmup, 0)),
-                })
-
+            for _ in range(max(args.warmup, 0)):
+                backend.generate_and_measure(engine, prompts[:1], args.budget)
+            tokens, seconds, texts = backend.generate_and_measure(
+                engine, prompts, args.budget, args.emit_responses or args.mode == "labels"
+            )
+            record.update({
+                "status": "measured",
+                "tokens": int(tokens),
+                "seconds": round(float(seconds), 3),
+                "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
+                "warmup_trials": int(max(args.warmup, 0)),
+            })
             if args.emit_responses:
                 record["responses"] = texts
             if args.mode == "labels" or args.emit_responses:
@@ -395,8 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - the process records what it could not make
         record.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
 
-    clock_after = timing.capture_gpu_clock_state(args.device_index)
-    record["gpu_clock_state"] = timing.summarize_clock_state_window(clock_before, clock_after)
+    record["gpu_clock_state"] = clock_monitor.summary
     record["device_state"] = iso.report
 
     # The engine is still alive here, so this is what the trial held, not what it put back. The parent reads the
