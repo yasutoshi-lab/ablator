@@ -330,11 +330,23 @@ def _strip_nested_mxfp4_config(config: Any, plan: AutoDequantPlan) -> list[str]:
     return removed
 
 
-def _iter_offloaded_weights_map_entries(model: Any):
-    """Yield deduplicated `(full_name, tensor)` entries from accelerate `AlignDevicesHook.weights_map`.
+def _parse_torch_dtype(raw: Any) -> torch.dtype | None:
+    if isinstance(raw, torch.dtype):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().removeprefix("torch.")
+        dt = getattr(torch, norm, None)
+        if isinstance(dt, torch.dtype):
+            return dt
+    return None
+
+
+def _iter_offloaded_weights_map_dtypes(model: Any):
+    """Yield deduplicated `(full_name, dtype)` entries from accelerate `AlignDevicesHook.weights_map`.
 
     Handles accelerate's `PrefixedDataset` (whose keys already carry `prefix` while `__getitem__` prepends
-    `prefix` again) by reading directly from `wmap.dataset` filtered by `wmap.prefix`, as well as plain dicts.
+    `prefix` again) AND avoids materializing disk-offloaded weights from `OffloadedWeightsLoader` into RAM
+    by inspecting `state_dict` / `index[key]['dtype']` metadata directly when available.
     """
     seen: set[str] = set()
     for mod_name, mod in model.named_modules():
@@ -345,17 +357,27 @@ def _iter_offloaded_weights_map_entries(model: Any):
         dataset = getattr(wmap, "dataset", None)
         prefix = getattr(wmap, "prefix", None)
         if dataset is not None and isinstance(prefix, str) and hasattr(dataset, "keys"):
+            sd = getattr(dataset, "state_dict", None)
+            idx = getattr(dataset, "index", None)
             for full_key in dataset.keys():
                 key_str = str(full_key)
                 if not key_str.startswith(prefix) or key_str in seen:
                     continue
-                try:
-                    val = dataset[full_key]
-                except Exception:  # noqa: BLE001
-                    continue
-                if isinstance(val, torch.Tensor):
+                dt: torch.dtype | None = None
+                if isinstance(sd, dict) and full_key in sd and isinstance(sd[full_key], torch.Tensor):
+                    dt = sd[full_key].dtype
+                elif isinstance(idx, dict) and full_key in idx and isinstance(idx[full_key], dict):
+                    dt = _parse_torch_dtype(idx[full_key].get("dtype"))
+                if dt is None:
+                    try:
+                        val = dataset[full_key]
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(val, torch.Tensor):
+                        dt = val.dtype
+                if dt is not None:
                     seen.add(key_str)
-                    yield key_str, val
+                    yield key_str, dt
             continue
         if hasattr(wmap, "keys"):
             for local_name in wmap.keys():
@@ -373,7 +395,7 @@ def _iter_offloaded_weights_map_entries(model: Any):
                     continue
                 if isinstance(val, torch.Tensor):
                     seen.add(full_name)
-                    yield full_name, val
+                    yield full_name, val.dtype
 
 
 def verify_loading_info_for_dequant(
@@ -458,13 +480,13 @@ def verify_dequantized_bf16_model(
 
     # Also verify offloaded CPU/disk tensors stored in accelerate AlignDevicesHook weights_map / PrefixedDataset.
     offloaded_checked = 0
-    for full_name, val in _iter_offloaded_weights_map_entries(model):
+    for full_name, off_dtype in _iter_offloaded_weights_map_dtypes(model):
         offloaded_checked += 1
         is_param = full_name in all_param_names
         if full_name.endswith(MXFP4_TENSOR_SUFFIXES) or full_name.endswith(QUANTIZED_TENSOR_SUFFIXES):
-            bad_params.append(f"{full_name} (offloaded residual quantized tensor, dtype={val.dtype})")
-        elif is_param and (_is_quantized_tensor_dtype(val.dtype) or val.dtype != expected_dtype):
-            bad_params.append(f"{full_name} (offloaded dtype={val.dtype}, expected {expected_dtype})")
+            bad_params.append(f"{full_name} (offloaded residual quantized tensor, dtype={off_dtype})")
+        elif is_param and (_is_quantized_tensor_dtype(off_dtype) or off_dtype != expected_dtype):
+            bad_params.append(f"{full_name} (offloaded dtype={off_dtype}, expected {expected_dtype})")
 
     bad_buffers: list[str] = []
     for name, buf in model.named_buffers():
@@ -814,36 +836,77 @@ def finalize_loaded_model_quantization(
     return None, None
 
 
+def _read_config_json_path(cfg_path: Path | None) -> dict[str, Any] | None:
+    if cfg_path is None or not cfg_path.is_file():
+        return None
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def refuse_if_external_quantized_checkpoint(
     model: str | Path,
     revision: str | None = None,
     *,
     context: str,
+    provenance: dict[str, Any] | None = None,
+    fetch_remote_config: bool = True,
 ) -> None:
     """Refuse passing a raw quantized checkpoint (including MXFP4) directly to an external engine (vLLM / lm-eval).
 
     External engines load the raw checkpoint without ablator's `Mxfp4Config(dequantize=True)` path (vLLM stays
     MXFP4; lm-eval's HF backend varies by host `kernels`/`triton`), which would silently compare a quantized base
-    against a pure-BF16 edited artifact (issues #965, #1445). Performs local/cache-only checks with zero network
-    I/O so uncached or synthetic repo IDs never incur remote requests.
+    against a pure-BF16 edited artifact (issues #965, #1445).
+
+    Inspects (1) recorded `provenance["auto_dequantized"]` if supplied, (2) local directory or cached Hub
+    snapshot (`checkpoint_dir`), (3) individually cached `config.json` (`local_files_only=True`), and (4) remote
+    `config.json` via `hf_hub_download` when `fetch_remote_config=True` and online (honoring `HF_HUB_OFFLINE` /
+    `TRANSFORMERS_OFFLINE` and downloading only the small JSON config, never weights).
     """
+    from .artifacts import _hf_offline_enabled, _looks_like_hub_repo_id
     from .provenance import checkpoint_dir, quantization_named_by, quantized_files
 
     model_str = str(model)
+    if isinstance(provenance, dict):
+        auto_dq = provenance.get("auto_dequantized")
+        if isinstance(auto_dq, dict) and auto_dq.get("dequantized_on_load"):
+            src_fmt = str(auto_dq.get("source_format") or auto_dq.get("source_quant_method") or "quantized").upper()
+            raise ValueError(
+                f"{context} refuses to load raw {src_fmt} checkpoint {model_str!r} (recorded in provenance as "
+                f"auto-dequantized to BF16 on load; issue #1445): external engines do not enforce ablator's "
+                f"load-time {src_fmt} -> BF16 dequantization and would evaluate quantized weights against the "
+                "pure BF16 edited artifact. Materialize an unquantized BF16 copy of the base first (or evaluate "
+                "the saved BF16 edited artifact)."
+            )
+
     where = checkpoint_dir(model_str, revision)
-    if where is None:
-        return
-    cfg_path = where / "config.json"
     cfg_data: dict[str, Any] | None = None
-    if cfg_path.is_file():
+    if where is not None:
+        cfg_data = _read_config_json_path(where / "config.json")
+    elif _looks_like_hub_repo_id(model_str):
         try:
-            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                cfg_data = parsed
-        except (OSError, json.JSONDecodeError):
-            cfg_data = None
+            from huggingface_hub import hf_hub_download
+        except ImportError:
+            hf_hub_download = None
+        if hf_hub_download is not None:
+            for local_only in ((True,) if (not fetch_remote_config or _hf_offline_enabled()) else (True, False)):
+                try:
+                    downloaded = hf_hub_download(
+                        model_str,
+                        filename="config.json",
+                        revision=revision,
+                        local_files_only=local_only,
+                    )
+                    cfg_data = _read_config_json_path(Path(downloaded))
+                    if cfg_data is not None:
+                        break
+                except Exception:  # noqa: BLE001 - uncached offline / synthetic repo IDs
+                    continue
+
     q_named = quantization_named_by(cfg_data) if cfg_data is not None else None
-    if q_named is None:
+    if q_named is None and where is not None:
         q_named = quantized_files(model_str, revision)
     if q_named is None:
         return

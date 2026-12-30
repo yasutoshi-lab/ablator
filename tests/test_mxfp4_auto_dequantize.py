@@ -249,6 +249,24 @@ def test_verify_dequantized_bf16_model_and_prefixed_dataset_offload():
     with pytest.raises(RuntimeError, match="offloaded dtype=torch.float32"):
         verify_dequantized_bf16_model(m_off_bad, expected_dtype=torch.bfloat16, plan=plan)
 
+    # Disk-offloaded OffloadedWeightsLoader metadata inspection: reads index[key]['dtype'] without loading tensor!
+    class _DiskDataset:
+        state_dict: dict = {}
+        index = {"proj.weight": {"dtype": "bfloat16", "shape": [4, 4]}}
+
+        def keys(self):
+            return list(self.index.keys())
+
+        def __getitem__(self, key):
+            raise AssertionError(f"disk weight {key} should not be read from disk when index dtype is present")
+
+    m_disk = _tiny_bf16_module()
+    m_disk.proj._hf_hook = SimpleNamespace(
+        offload=True,
+        weights_map=SimpleNamespace(dataset=_DiskDataset(), prefix="proj."),
+    )
+    assert verify_dequantized_bf16_model(m_disk, expected_dtype=torch.bfloat16, plan=plan)["offloaded_tensors_checked"] == 1
+
     # loading_info rejects missing/uninitialized weights and unconverted quantized unexpected keys (M2).
     with pytest.raises(ValueError, match="missing/uninitialized"):
         verify_loading_info_for_dequant(
@@ -402,35 +420,82 @@ def test_ensure_single_gpu_resident_handles_auto_without_hf_device_map_and_tied_
     meta_model._params["model.layers.23.mlp.experts.gate_up_proj"] = _FakeTensor("meta")
     assert ensure_single_gpu_resident(meta_model, requested_device="cuda:0", dequant_plan=plan) is None
 
-    # m5: Pinned CPU param path moves non-pinned params in place, preserving tied weight identity (`embed is lm_head`).
-    class _TiedModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            shared = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))
-            self.embed = torch.nn.Module()
-            self.embed.weight = shared
-            self.lm_head = torch.nn.Module()
-            self.lm_head.weight = shared
-            self.ple = torch.nn.Module()
-            self.ple.weight = torch.nn.Parameter(torch.ones(2, 2, dtype=torch.bfloat16))
-            self._ablator_no_placement_params = {"params": ["ple.weight"]}
-
-    tied = _TiedModel()
-    assert tied.embed.weight is tied.lm_head.weight
-    # Simulate in-place target move by spying on `Tensor.to` returning a tensor with target-like tracking.
-    moved_calls: list[torch.device] = []
-    orig_data = tied.embed.weight.data
-
-    class _MockMovedData:
-        def __init__(self):
-            self.device = torch.device("cpu")
+    # m5: Pinned CPU param path moves non-pinned params in place, preserving tied weight identity (`embed is lm_head`)
+    # while leaving intentionally CPU-pinned PLE parameters untouched.
+    class _FakeMoveTensor:
+        def __init__(self, device_str: str):
+            self.device = torch.device(device_str)
+            self.moves: list[torch.device] = []
 
         def to(self, dev):
-            moved_calls.append(dev)
-            return orig_data
+            self.moves.append(dev)
+            self.device = dev
+            return self
 
-    # Confirm the pinned branch checks `id(param)` once and preserves `tied.embed.weight is tied.lm_head.weight`.
-    # We test with `target == cpu` (no move needed) and also verify stubborn failure raises cleanly.
+    class _FakeParam:
+        def __init__(self, device_str: str):
+            self.data = _FakeMoveTensor(device_str)
+
+        @property
+        def device(self):
+            return self.data.device
+
+    class _FakePinnedTiedModel:
+        def __init__(self):
+            shared = _FakeParam("cpu")
+            self.embed_param = shared
+            self.lm_head_param = shared
+            self.ple_param = _FakeParam("cpu")
+            self.resident_param = _FakeParam("cuda:0")
+            self._ablator_no_placement_params = {"params": ["ple.weight"]}
+            self.embed_mod = SimpleNamespace(_parameters={"weight": shared}, _buffers={})
+            self.lm_head_mod = SimpleNamespace(_parameters={"weight": shared}, _buffers={})
+            self.ple_mod = SimpleNamespace(_parameters={"weight": self.ple_param}, _buffers={})
+            self.body_mod = SimpleNamespace(_parameters={"weight": self.resident_param}, _buffers={})
+
+        def modules(self):
+            return [self, self.embed_mod, self.lm_head_mod, self.ple_mod, self.body_mod]
+
+        def named_modules(self):
+            return [
+                ("embed", self.embed_mod),
+                ("lm_head", self.lm_head_mod),
+                ("ple", self.ple_mod),
+                ("body", self.body_mod),
+            ]
+
+        def parameters(self):
+            return iter([self.embed_param, self.ple_param, self.resident_param])
+
+        def named_parameters(self):
+            return iter([
+                ("embed.weight", self.embed_param),
+                ("lm_head.weight", self.lm_head_param),
+                ("ple.weight", self.ple_param),
+                ("body.weight", self.resident_param),
+            ])
+
+        def named_buffers(self):
+            return iter([])
+
+    tied = _FakePinnedTiedModel()
+    assert tied.embed_mod._parameters["weight"] is tied.lm_head_mod._parameters["weight"]
+    res_tied = ensure_single_gpu_resident(
+        tied,
+        requested_device="auto",
+        dequant_plan=plan,
+        empty_cache_fn=lambda: None,
+    )
+    assert res_tied is not None and res_tied["moved"] is True
+    assert tied.embed_mod._parameters["weight"] is tied.lm_head_mod._parameters["weight"]
+    assert tied.embed_param.device == torch.device("cuda", 0)
+    # Shared parameter moved in place exactly ONCE (not duplicated across tied modules).
+    assert tied.embed_param.data.moves == [torch.device("cuda", 0)]
+    # Intentionally CPU-pinned PLE weight stayed on CPU!
+    assert tied.ple_param.device == torch.device("cpu")
+    assert tied.ple_param.data.moves == []
+
+    # Verify stubborn failure raises cleanly.
     stubborn = _FakeSplitModel(hf_device_map=None)
     stubborn.to = lambda _dev: stubborn
     with pytest.raises(RuntimeError, match="residual non-cuda:0 tensors remained"):
@@ -639,6 +704,37 @@ def test_external_vllm_and_lm_eval_guards_refuse_raw_mxfp4_and_allow_pure_bf16(
     # Pure BF16 checkpoint passes all external guards cleanly.
     refuse_if_external_quantized_checkpoint(tiny_model_and_tokenizer, context="test")
     assert str(tiny_model_and_tokenizer) in backend_mod.model_args_for({}, str(tiny_model_and_tokenizer))
+
+    # Codex R2 P1 / Claude R2 Minor 1: uncached Hub MXFP4 model (empty cache) is ALSO caught by fetching config.json!
+    remote_cfg_file = tmp_path / "remote_mxfp4_config.json"
+    remote_cfg_file.write_text(
+        json.dumps({"model_type": "gpt_oss", "quantization_config": MXFP4}),
+        encoding="utf-8",
+    )
+    import huggingface_hub
+
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda *a, **k: None)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+
+    def fake_hf_hub_download(repo_id, filename, revision=None, local_files_only=False):
+        assert filename == "config.json"
+        if local_files_only:
+            raise FileNotFoundError("not cached")
+        return str(remote_cfg_file)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_hf_hub_download)
+    with pytest.raises(ValueError, match="MXFP4.*1445"):
+        refuse_if_external_quantized_checkpoint("openai/gpt-oss-20b-uncached", context="lm-eval (hf)")
+
+    # Offline provenance fallback catches MXFP4 even with empty cache and HF_HUB_OFFLINE=1.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(ValueError, match="MXFP4.*1445"):
+        refuse_if_external_quantized_checkpoint(
+            "openai/gpt-oss-20b-offline",
+            context="lm-eval (hf)",
+            provenance={"auto_dequantized": {"dequantized_on_load": True, "source_format": "mxfp4"}},
+        )
 
 
 def test_serve_allows_bf16_edited_artifact_and_refuses_raw_mxfp4_base(tiny_model_and_tokenizer, tmp_path):

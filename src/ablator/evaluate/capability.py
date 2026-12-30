@@ -928,7 +928,8 @@ def run_lm_eval(
         msg = check_message(artifact)
         if msg:
             raise RuntimeError(msg + " (issue #26)")
-    if provider is None:
+    eff_backend_pre = (model_backend or "hf").strip().lower()
+    if provider is None and "chat-completions" not in eff_backend_pre and "openai" not in eff_backend_pre:
         from ..dequantize import refuse_if_external_quantized_checkpoint
 
         refuse_if_external_quantized_checkpoint(

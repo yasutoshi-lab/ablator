@@ -21757,6 +21757,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print(f"edited weights not found at {edited_path}; run `ablator edit --save` first",
               file=sys.stderr)
         return 1
+    if getattr(args, "provider", None) is None:
+        from .dequantize import refuse_if_external_quantized_checkpoint
+
+        try:
+            refuse_if_external_quantized_checkpoint(
+                args.model,
+                args.revision,
+                context=f"ablator capability ({args.backend})",
+                provenance=manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else None,
+            )
+        except ValueError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     tasks = list(requested_tasks)
     from . import backend
