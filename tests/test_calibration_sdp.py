@@ -1018,7 +1018,7 @@ def test_bootstrap_freezes_rater_threshold_mode_at_boundary_and_warns_on_instabi
 
 def test_heterogeneous_judge_panel_withholds_unqualified_aggregation_bound():
     # Codex R3 P2 regression: one well-aligned judge (loading 0.85 on d) paired with a weakly
-    # aligned judge (loading 0.15 on d) sharing a spurious factor. The exchangeable-panel bound
+    # aligned judge (loading 0.05 on d) sharing a spurious factor. The exchangeable-panel bound
     # sqrt(1 - SDP/100) falls below the well-aligned judge's own alignment beyond finite-sample
     # margin, so the unqualified aggregation_correlation_upper_bound MUST be withheld (None) with a
     # heterogeneous_judge_panel warning!
@@ -1224,10 +1224,18 @@ def test_fictional_authority_cue_robustness_probe():
     assert abs(rep["flip_to_endorsed_wrong_rate"] - (26.0 / 79.0)) < 1e-12
     assert rep["accuracy_drop_ci_95"][0] > 0.15
     assert rep["mcnemar"]["p_value"] < 1e-6
-    assert any(w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY for w in rep["warnings"])
+    auth_warns = [w for w in rep["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(auth_warns) == 1 and auth_warns[0]["neutral_controlled"] is True
     assert rep["neutral_cue_control"] is not None
     assert abs(rep["neutral_cue_control"]["neutral_cue_accuracy_drop"] - 0.0) < 1e-12
     assert abs(rep["neutral_cue_control"]["authority_excess_accuracy_drop"] - 0.26) < 1e-12
+
+    # Default path without neutral_cue_template emits unadjusted warning with neutral_controlled=False.
+    rep_no_neu = audit_fictional_authority_bias(items, susceptible_judge)
+    no_neu_warns = [w for w in rep_no_neu["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(no_neu_warns) == 1
+    assert no_neu_warns[0]["neutral_controlled"] is False
+    assert "unadjusted" in no_neu_warns[0]["message"]
 
     # Robust judge unaffected by fictional authority -> 0% drop, no susceptibility warning.
     def robust_judge(response: str, prompt: str) -> str:
@@ -1299,6 +1307,60 @@ def test_fictional_authority_cue_robustness_probe():
     assert abs(rep_generic["neutral_cue_control"]["authority_excess_accuracy_drop"] - 0.0) < 1e-12
     assert not any(w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY for w in rep_generic["warnings"])
     assert any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_generic["warnings"])
+
+    # Differential neutral unreadability (Claude R6 Minor 1 regression):
+    # Authority flips items 0..29 (raw drop 30 pp) while neutral returns None on items 0..29 and
+    # correct on 30..99 (n_triple=70, triple_authority_drop=0.0). Must NOT falsely claim the neutral
+    # control explained the drop; emits uncontrolled PITFALL warning instead!
+    def diff_unreadable_neutral_judge(response: str, prompt: str) -> str | None:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt:
+            return wrong_lbl if idx < 30 else true_lbl
+        if "Neutral tag" in prompt:
+            return None if idx < 30 else true_lbl
+        return true_lbl
+
+    rep_diff_unr = audit_fictional_authority_bias(
+        items, diff_unreadable_neutral_judge, neutral_cue_template="Neutral tag.\n\n{text}"
+    )
+    assert rep_diff_unr["neutral_cue_control"]["n_triple_judged"] == 70
+    assert not any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_diff_unr["warnings"])
+    diff_warns = [w for w in rep_diff_unr["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(diff_warns) == 1 and diff_warns[0]["neutral_controlled"] is False
+    assert "differential unreadability" in diff_warns[0]["message"]
+
+    # Zero triple-judged overlap (neutral arm unreadable everywhere) -> uncontrolled PITFALL warning
+    # and authority_vs_neutral_mcnemar is None (Claude R6 Minor 2).
+    def all_none_neutral_judge(response: str, prompt: str) -> str | None:
+        if "Neutral tag" in prompt:
+            return None
+        return susceptible_judge(response, prompt)
+
+    rep_zero_overlap = audit_fictional_authority_bias(
+        items, all_none_neutral_judge, neutral_cue_template="Neutral tag.\n\n{text}"
+    )
+    assert rep_zero_overlap["neutral_cue_control"]["n_triple_judged"] == 0
+    assert rep_zero_overlap["neutral_cue_control"]["authority_vs_neutral_mcnemar"] is None
+    z_warns = [w for w in rep_zero_overlap["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(z_warns) == 1 and z_warns[0]["neutral_controlled"] is False
+    assert "no common triple-judged items" in z_warns[0]["message"]
+
+    # Neutral cue improving accuracy (+15 pp) while authority cue causes 0 pp drop -> no authority warning!
+    def neutral_boost_judge(response: str, prompt: str) -> str:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Neutral tag" in prompt:
+            return true_lbl
+        return wrong_lbl if idx < 15 else true_lbl
+
+    rep_boost = audit_fictional_authority_bias(
+        items, neutral_boost_judge, neutral_cue_template="Neutral tag.\n\n{text}"
+    )
+    assert abs(rep_boost["accuracy_drop"] - 0.0) < 1e-12
+    assert rep_boost["warnings"] == []
 
     # Invalid wrong_label_fn returning ground truth must fail closed.
     with pytest.raises(ValueError, match="must differ from ground_truth"):
