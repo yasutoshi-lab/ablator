@@ -546,22 +546,22 @@ def test_dace_architecture_validation_and_rejection():
         discover_swiglu_layers(non_gated)
 
     # Real transformers activation classes: ONLY SiLUActivation passes; Gemma GELUTanh, AccurateGELU,
-    # ClippedGELU, Mish, XIELU, Linear, and Gemma config.hidden_activation="gelu_pytorch_tanh" are ALL rejected!
-    from transformers.activations import (
-        AccurateGELUActivation,
-        GELUTanh,
-        LinearActivation,
-        MishActivation,
-        SiLUActivation,
-        XIELUActivation,
-    )
+    # Mish, XIELU, Linear, and Gemma config.hidden_activation="gelu_pytorch_tanh" are ALL rejected!
+    # (Gate classes added in newer transformers so the test also runs cleanly on older PyTorch 2.1 / transformers <= 4.53.)
+    import transformers.activations as hf_acts
 
-    silu_model = DummyCustomActGatedCausalLM(SiLUActivation(), config=SimpleNamespace(hidden_act="silu"))
+    silu_model = DummyCustomActGatedCausalLM(hf_acts.SiLUActivation(), config=SimpleNamespace(hidden_act="silu"))
     _, silu_val = discover_swiglu_layers(silu_model)
     assert silu_val["supported"] is True
 
-    for bad_act in (GELUTanh(), AccurateGELUActivation(), MishActivation(), XIELUActivation(), LinearActivation()):
-        bad_model = DummyCustomActGatedCausalLM(bad_act, config=None)
+    bad_act_classes = [
+        getattr(hf_acts, cls_name)
+        for cls_name in ("GELUTanh", "AccurateGELUActivation", "MishActivation", "XIELUActivation", "LinearActivation")
+        if hasattr(hf_acts, cls_name)
+    ]
+    assert bad_act_classes
+    for bad_cls in bad_act_classes:
+        bad_model = DummyCustomActGatedCausalLM(bad_cls(), config=None)
         with pytest.raises(UnsupportedDACEArchitectureError, match="allowlist|SwiGLU"):
             discover_swiglu_layers(bad_model)
 
@@ -1200,6 +1200,34 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert bf16_bias_bad["within_tolerance"] is False
     assert bf16_bias_bad["passed"] is False
 
+    # 3b3. Complex tensors MUST preserve imaginary components (never silently cast complex -> real float64!).
+    c_ref = torch.complex(
+        torch.linspace(1.0, 4.0, 16, dtype=torch.float64),
+        torch.linspace(0.5, 2.5, 16, dtype=torch.float64),
+    )
+    c_wrong_imag = torch.complex(c_ref.real.clone(), torch.zeros_like(c_ref.imag))
+    c_bad = timing.audit_numerical_correctness(c_wrong_imag, c_ref, expected_dtype=torch.complex128)
+    assert c_bad["passed"] is False
+    assert c_bad["within_tolerance"] is False
+    assert c_bad["max_abs_err"] == pytest.approx(2.5)
+
+    c_ok64 = timing.audit_numerical_correctness(c_ref.to(torch.complex64), c_ref, expected_dtype=torch.complex64)
+    assert c_ok64["passed"] is True
+    assert c_ok64["silent_downcast_detected"] is False
+
+    c_downcast = timing.audit_numerical_correctness(c_ref.to(torch.complex64), c_ref, expected_dtype=torch.complex128)
+    assert c_downcast["silent_downcast_detected"] is True
+    assert c_downcast["passed"] is False
+
+    c_imag_nan = torch.complex(c_ref.real.clone(), torch.full_like(c_ref.imag, float("nan")))
+    c_nan_rep = timing.audit_numerical_correctness(c_imag_nan, c_ref, expected_dtype=torch.complex128)
+    assert c_nan_rep["has_nan"] is True
+    assert c_nan_rep["passed"] is False
+
+    c_real_dropped = timing.audit_numerical_correctness(c_ref.real.clone(), c_ref, expected_dtype=torch.complex128)
+    assert c_real_dropped["silent_downcast_detected"] is True
+    assert c_real_dropped["passed"] is False
+
     # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
         {0: ref_f64, 1: ref_f64 * 2.0},
@@ -1316,17 +1344,28 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert default_dt_rec["accepted"] is False
 
 
+def _has_attr(obj: Any, name: str) -> bool:
+    """Feature-detect backend attributes safely even on PyTorch 2.1 where cuBLASModule raises AssertionError."""
+    if obj is None:
+        return False
+    try:
+        getattr(obj, name)
+        return True
+    except (AttributeError, AssertionError):
+        return False
+
+
 def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutation(monkeypatch):
-    has_fp32_generic = hasattr(torch.backends, "fp32_precision")
-    has_cuda_mm_fp32 = hasattr(torch.backends.cuda.matmul, "fp32_precision")
-    has_fp16_acc = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
-    has_math_red_sdp = hasattr(torch.backends.cuda, "fp16_bf16_reduction_math_sdp_allowed") and hasattr(
+    has_fp32_generic = _has_attr(torch.backends, "fp32_precision")
+    has_cuda_mm_fp32 = _has_attr(torch.backends.cuda.matmul, "fp32_precision")
+    has_fp16_acc = _has_attr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+    has_math_red_sdp = _has_attr(torch.backends.cuda, "fp16_bf16_reduction_math_sdp_allowed") and _has_attr(
         torch.backends.cuda, "allow_fp16_bf16_reduction_math_sdp"
     )
-    has_default_dev = hasattr(torch, "get_default_device") and hasattr(torch, "set_default_device")
-    has_mode_stack = hasattr(torch, "overrides") and hasattr(torch.overrides, "_get_current_function_mode_stack")
-    has_mkldnn_mm_fp32 = hasattr(getattr(torch.backends.mkldnn, "matmul", None), "fp32_precision")
-    has_mkldnn_conv_rnn_fp32 = hasattr(getattr(torch.backends.mkldnn, "conv", None), "fp32_precision") and hasattr(
+    has_default_dev = _has_attr(torch, "get_default_device") and _has_attr(torch, "set_default_device")
+    has_mode_stack = _has_attr(torch, "overrides") and _has_attr(torch.overrides, "_get_current_function_mode_stack")
+    has_mkldnn_mm_fp32 = _has_attr(getattr(torch.backends.mkldnn, "matmul", None), "fp32_precision")
+    has_mkldnn_conv_rnn_fp32 = _has_attr(getattr(torch.backends.mkldnn, "conv", None), "fp32_precision") and _has_attr(
         getattr(torch.backends.mkldnn, "rnn", None), "fp32_precision"
     )
     try:
@@ -2088,7 +2127,11 @@ def test_lightspeed_multidevice_cuda_sync(monkeypatch):
     )
     assert set(synced_calls) == {0, 1}
 
-    # 2. Benchmarking solely on GPU 1 with default device_index=0 MUST NOT touch GPU 0 (no stray CUDA context!).
+    # 2. Benchmarking solely on GPU 1 with default device_index=0 MUST NOT touch GPU 0 (no stray CUDA context!),
+    #    AND when read-only primary-context query is available, output payloads are NOT scanned inside the timed window!
+    scan_calls = [0]
+    orig_extract = timing._extract_cuda_device_indices
+    monkeypatch.setattr(timing, "_extract_cuda_device_indices", lambda out: (scan_calls.__setitem__(0, scan_calls[0] + 1), orig_extract(out))[1])
     active_devs[:] = [1]
     synced_calls.clear()
     timing.interleaved_paired_benchmark(
@@ -2102,6 +2145,22 @@ def test_lightspeed_multidevice_cuda_sync(monkeypatch):
         timer=lambda: clk["t"],
     )
     assert set(synced_calls) == {1}
+    assert scan_calls[0] == 0
+
+    # 2b. When primary-context list is empty ([]), fall back to explicit device_index=2.
+    active_devs[:] = []
+    synced_calls.clear()
+    timing.interleaved_paired_benchmark(
+        _ref,
+        _cand,
+        n_pairs=5,
+        warmup=0,
+        device_index=2,
+        sync_cuda=True,
+        isolate_device_state=False,
+        timer=lambda: clk["t"],
+    )
+    assert set(synced_calls) == {2}
 
     # 3. Fallback path (no _primary_context_devices / _cuda_hasPrimaryContext): syncs current device,
     #    explicit device_index, and output tensor's device!
@@ -2182,6 +2241,39 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     )
     assert bench_w1["device_state"]["device_state_restored"] is True
     assert bench_w1["device_state"]["restore_errors"] == []
+    assert "cuda_rng_state" in bench_w1["device_state"]["rng_mutated_fields"]  # measured pairs DID draw RNG!
+
+    # 2b. Clean deterministic CUDA op (initializes CUDA in warmup, does NOT consume RNG!) with reject_rng_mutation=True
+    #     MUST have rng_mutated_fields == [] and accepted=True (no false RNG warning/rejection from warmup init!).
+    ref_t = torch.randn((4, 8), dtype=torch.float32)
+
+    def _det_cuda_ref():
+        clk["i"] += 1
+        clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
+        cuda_init_state["initialized"] = True
+        return ref_t
+
+    def _det_cuda_cand():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        cuda_init_state["initialized"] = True
+        return ref_t
+
+    cuda_init_state["initialized"] = False
+    cuda_init_state["rng"] = torch.tensor([4, 5, 6], dtype=torch.uint8)
+    det_rec = backend_trial.run_lightspeed_comparison(
+        _det_cuda_ref,
+        _det_cuda_cand,
+        n_pairs=5,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        reject_rng_mutation=True,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert det_rec["device_state"]["device_state_restored"] is True
+    assert det_rec["device_state"]["rng_mutated_fields"] == []
+    assert det_rec["accepted"] is True
 
     # 3. include_cuda_rng=True with warmup=0 captures upfront and restores cleanly!
     cuda_init_state["initialized"] = False
@@ -2198,3 +2290,10 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     )
     assert bench_explicit["device_state"]["device_state_restored"] is True
     assert torch.equal(cuda_init_state["rng"], torch.tensor([7, 8, 9], dtype=torch.uint8))
+
+    # 4. include_cuda_rng=False explicitly disables CUDA RNG failure even when CUDA lazily initializes inside block.
+    cuda_init_state["initialized"] = False
+    with timing.DeviceStateIsolation(sync_cuda=False, include_cuda_rng=False) as iso_off:
+        cuda_init_state["initialized"] = True
+    assert iso_off.report["device_state_restored"] is True
+    assert iso_off.report["restore_errors"] == []

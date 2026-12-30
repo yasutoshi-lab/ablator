@@ -2640,28 +2640,36 @@ def interleaved_paired_benchmark(
         for k, v in (iso_rep.get("not_captured_fields") or {}).items():
             not_captured_union.setdefault(str(k), str(v))
         errs = [str(e) for e in (iso_rep.get("restore_errors") or ())]
+        muts = [str(m) for m in (iso_rep.get("mutated_fields") or ())]
+        exec_muts = [str(m) for m in (iso_rep.get("execution_mutated_fields") or ())]
+        rng_muts = [str(m) for m in (iso_rep.get("rng_mutated_fields") or ())]
+        mut_dict = dict(iso_rep.get("mutations") or {})
         # During warmup, first-time lazy CUDA initialization prepares the CUDA context before measured
-        # pairs begin (where every pair captures & restores CUDA RNG cleanly). On measured pairs (e.g.
-        # warmup=0 without include_cuda_rng=True), lazy CUDA init MUST fail closed!
+        # pairs begin (where every pair captures & restores CUDA RNG cleanly). Strip the benign warmup
+        # lazy-init entry from restore_errors AND rng_mutated_fields (there was no prior CUDA RNG to
+        # mutate/restore), while still failing closed on measured pairs (e.g. warmup=0 without
+        # include_cuda_rng=True) and on any real execution-flag mutation during warmup!
         if phase == "warmup" and iso_rep.get("cuda_lazily_initialized"):
             errs = [e for e in errs if not e.startswith("cuda_rng_state: CUDA was lazily initialized")]
+            muts = [m for m in muts if m != "cuda_rng_state"]
+            rng_muts = [m for m in rng_muts if m != "cuda_rng_state"]
+            mut_dict.pop("cuda_rng_state", None)
             if errs:
                 all_restored = False
         elif not iso_rep.get("device_state_restored", False):
             all_restored = False
         all_restore_errors.extend(errs)
-        muts = iso_rep.get("mutated_fields") or []
         if muts:
-            all_mutated_fields.update(str(m) for m in muts)
-            all_exec_mutated_fields.update(str(m) for m in (iso_rep.get("execution_mutated_fields") or ()))
-            all_rng_mutated_fields.update(str(m) for m in (iso_rep.get("rng_mutated_fields") or ()))
+            all_mutated_fields.update(muts)
+            all_exec_mutated_fields.update(exec_muts)
+            all_rng_mutated_fields.update(rng_muts)
             per_call_mutations.append({
                 "phase": phase,
                 "pair_index": idx,
                 "arm": arm,
-                "mutated_fields": list(muts),
-                "execution_mutated_fields": list(iso_rep.get("execution_mutated_fields") or ()),
-                "mutations": dict(iso_rep.get("mutations") or {}),
+                "mutated_fields": muts,
+                "execution_mutated_fields": exec_muts,
+                "mutations": mut_dict,
             })
 
     # Interleaved warmup pairs (excluded from measured timings, INCLUDED in device-state isolation audit!).
@@ -2767,13 +2775,13 @@ def _normalize_torch_dtype(dtype: Any) -> Any:
 def _default_tolerances_for_dtype(dtype: Any) -> tuple[float, float]:
     import torch
 
-    if dtype == torch.float64:
+    if dtype in (torch.float64, torch.complex128):
         return 1e-7, 1e-7
-    if dtype == torch.float32:
+    if dtype in (torch.float32, torch.complex64):
         return 1e-4, 1e-4
     if dtype == torch.bfloat16:
         return 2e-2, 2e-2
-    if dtype == torch.float16:
+    if dtype == torch.float16 or dtype == getattr(torch, "complex32", None):
         return 1e-2, 1e-2
     return 1e-3, 1e-3
 
@@ -2794,11 +2802,24 @@ def _detect_silent_downcast(
         return False, None
 
     cand_dt = cand.dtype
-    # 1. Direct dtype downgrade or non-floating substitution check.
+    c32 = getattr(torch, "complex32", None)
+    # 1. Direct dtype downgrade or complex/real/non-floating substitution check.
+    if expected_dtype.is_complex and not cand_dt.is_complex:
+        return (
+            True,
+            f"candidate returned non-complex dtype {cand_dt} instead of expected {expected_dtype} "
+            "(imaginary component dropped)",
+        )
+    if expected_dtype.is_floating_point and cand_dt.is_complex:
+        return True, f"candidate returned complex dtype {cand_dt} instead of expected real {expected_dtype}"
     if expected_dtype.is_floating_point and not cand_dt.is_floating_point:
         return True, f"candidate returned non-floating dtype {cand_dt} instead of expected {expected_dtype}"
     if _is_float8_dtype(cand_dt) and not _is_float8_dtype(expected_dtype):
         return True, f"candidate returned {cand_dt} instead of expected {expected_dtype} (direct FP8 downcast)"
+    if expected_dtype == torch.complex128 and cand_dt in (torch.complex64, c32):
+        return True, f"candidate returned {cand_dt} instead of expected torch.complex128 (direct complex downcast)"
+    if expected_dtype == torch.complex64 and c32 is not None and cand_dt == c32:
+        return True, f"candidate returned {cand_dt} instead of expected torch.complex64 (direct complex downcast)"
     if expected_dtype == torch.float64 and cand_dt in (torch.float32, torch.bfloat16, torch.float16):
         return True, f"candidate returned {cand_dt} instead of expected torch.float64 (direct downcast)"
     if expected_dtype == torch.float32 and cand_dt in (torch.bfloat16, torch.float16):
@@ -2814,14 +2835,29 @@ def _detect_silent_downcast(
     if cand.numel() == 0 or cand.shape != ref.shape:
         return False, None
 
-    ref_f64 = ref.detach().to(device="cpu", dtype=torch.float64)
-    cand_f64 = cand.detach().to(device="cpu", dtype=torch.float64)
+    is_complex_pair = bool(cand.is_complex() or ref.is_complex() or expected_dtype.is_complex)
+    if is_complex_pair:
+        ref_f64 = torch.view_as_real(ref.detach().to(device="cpu", dtype=torch.complex128))
+        cand_f64 = torch.view_as_real(cand.detach().to(device="cpu", dtype=torch.complex128))
+        complex_to_real = {
+            torch.complex128: torch.float64,
+            torch.complex64: torch.float32,
+        }
+        if c32 is not None:
+            complex_to_real[c32] = torch.float16
+        eff_exp_real = complex_to_real.get(expected_dtype, expected_dtype)
+        eff_cand_real = complex_to_real.get(cand_dt, cand_dt)
+    else:
+        ref_f64 = ref.detach().to(device="cpu", dtype=torch.float64)
+        cand_f64 = cand.detach().to(device="cpu", dtype=torch.float64)
+        eff_exp_real = expected_dtype
+        eff_cand_real = cand_dt
     ref_finite = torch.isfinite(ref_f64)
     both_finite = ref_finite & torch.isfinite(cand_f64)
 
     # 2a. FP16 exponent overflow/clipping or subnormal underflow flush inside BF16/FP32/FP64.
-    if expected_dtype in (torch.bfloat16, torch.float32, torch.float64):
-        exp_ref = ref_f64.to(expected_dtype)
+    if eff_exp_real in (torch.bfloat16, torch.float32, torch.float64):
+        exp_ref = ref_f64.to(eff_exp_real)
         # Threshold >= 70000 avoids BF16 ULP rounding near 65536 (ULP=512 at 2^16).
         large_mask = ref_finite & (ref_f64.abs() >= 70000.0) & torch.isfinite(exp_ref)
         if int(large_mask.sum().item()) > 0:
@@ -2843,9 +2879,9 @@ def _detect_silent_downcast(
                     f"expected {expected_dtype} (stealth FP16 computation suspected)",
                 )
 
-    # 2b. Exact lower-precision mantissa grid-snapping inside FP32 / FP64 outputs.
+    # 2b. Exact lower-precision mantissa grid-snapping inside FP32 / FP64 (and complex64 / complex128) outputs.
     # Exclude exact zeros (0.0 lies on every floating-point grid and provides zero evidence of mantissa truncation).
-    if expected_dtype in (torch.float32, torch.float64) and cand_dt in (torch.float32, torch.float64):
+    if eff_exp_real in (torch.float32, torch.float64) and eff_cand_real in (torch.float32, torch.float64):
         ref_f32 = ref_f64.to(torch.float32)
         cand_f32 = cand_f64.to(torch.float32)
 
@@ -2882,7 +2918,7 @@ def _detect_silent_downcast(
                     "torch.float16 grid (stealth FP16 downcast + cast-back detected)",
                 )
 
-        if expected_dtype == torch.float64 and cand_dt == torch.float64:
+        if eff_exp_real == torch.float64 and eff_cand_real == torch.float64:
             ref_off_fp32 = (
                 both_finite
                 & (ref_f64 != 0.0)
@@ -2895,7 +2931,7 @@ def _detect_silent_downcast(
                 if bool(torch.equal(c_sel64, c_sel64.to(torch.float32).to(torch.float64))):
                     return (
                         True,
-                        f"all {n_off_fp32} non-FP32-grid elements in torch.float64 candidate lie strictly on the "
+                        f"all {n_off_fp32} non-FP32-grid elements in {cand_dt} candidate lie strictly on the "
                         "torch.float32 grid (stealth FP32 downcast + cast-back detected)",
                     )
 
@@ -2995,11 +3031,26 @@ def _audit_single_tensor(
     if not shape_match:
         failures.append(f"shape mismatch: candidate {tuple(candidate.shape)} != reference {tuple(reference.shape)}")
 
-    cand_f64 = candidate.detach().to(device="cpu", dtype=torch.float64)
-    ref_f64 = reference.detach().to(device="cpu", dtype=torch.float64)
-    has_nan = bool(torch.isnan(cand_f64).any().item()) if cand_f64.numel() > 0 else False
-    has_inf = bool(torch.isinf(cand_f64).any().item()) if cand_f64.numel() > 0 else False
-    ref_has_nonfinite = bool((~torch.isfinite(ref_f64)).any().item()) if ref_f64.numel() > 0 else False
+    is_complex_pair = bool(candidate.is_complex() or reference.is_complex())
+    if is_complex_pair:
+        cand_eval = candidate.detach().to(device="cpu", dtype=torch.complex128)
+        ref_eval = reference.detach().to(device="cpu", dtype=torch.complex128)
+        if cand_eval.numel() > 0:
+            has_nan = bool((torch.isnan(cand_eval.real) | torch.isnan(cand_eval.imag)).any().item())
+            has_inf = bool((torch.isinf(cand_eval.real) | torch.isinf(cand_eval.imag)).any().item())
+        else:
+            has_nan = False
+            has_inf = False
+        if ref_eval.numel() > 0:
+            ref_has_nonfinite = bool((~torch.isfinite(ref_eval.real) | ~torch.isfinite(ref_eval.imag)).any().item())
+        else:
+            ref_has_nonfinite = False
+    else:
+        cand_eval = candidate.detach().to(device="cpu", dtype=torch.float64)
+        ref_eval = reference.detach().to(device="cpu", dtype=torch.float64)
+        has_nan = bool(torch.isnan(cand_eval).any().item()) if cand_eval.numel() > 0 else False
+        has_inf = bool(torch.isinf(cand_eval).any().item()) if cand_eval.numel() > 0 else False
+        ref_has_nonfinite = bool((~torch.isfinite(ref_eval)).any().item()) if ref_eval.numel() > 0 else False
 
     if has_nan:
         failures.append("candidate contains NaN")
@@ -3030,12 +3081,13 @@ def _audit_single_tensor(
             relative_l2_err = 0.0
             within_tolerance = True
         else:
-            diff = cand_f64 - ref_f64
+            diff = cand_eval - ref_eval
             abs_diff = diff.abs()
+            ref_abs = ref_eval.abs()
             max_abs_err = float(abs_diff.max().item())
             mean_abs_err = float(abs_diff.mean().item())
-            diff_sq_sum = float((diff * diff).sum().item())
-            ref_sq_sum = float((ref_f64 * ref_f64).sum().item())
+            diff_sq_sum = float((abs_diff * abs_diff).sum().item())
+            ref_sq_sum = float((ref_abs * ref_abs).sum().item())
             diff_l2 = math.sqrt(max(0.0, diff_sq_sum))
             ref_l2 = math.sqrt(max(0.0, ref_sq_sum))
             atol_l2 = eff_atol * math.sqrt(float(numel))
@@ -3048,7 +3100,7 @@ def _audit_single_tensor(
             else:
                 relative_l2_err = 0.0 if diff_l2 == 0.0 else float(diff_l2)
                 within_rel = True
-            elem_tol = eff_atol + eff_rtol * ref_f64.abs()
+            elem_tol = eff_atol + eff_rtol * ref_abs
             within_elem = bool((abs_diff <= elem_tol).all().item())
             within_tolerance = bool(within_elem and within_rel)
             if not within_elem:
