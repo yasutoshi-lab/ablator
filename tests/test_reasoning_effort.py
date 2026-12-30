@@ -625,7 +625,8 @@ def test_probe_budget_by_effort_binds_each_level():
     assert seen[1]["ct"] == {"reasoning_effort": "xhigh"}
 
     seen.clear()
-    g_specs = parse_reasoning_efforts("none,high", "openai/gpt-oss-20b")
+    with pytest.warns(UserWarning, match="1443"):
+        g_specs = parse_reasoning_efforts("none,high", "openai/gpt-oss-20b")
     res_g = probe_budget_by_effort(None, None, ["p1"], g_specs, probe_fn=fake_probe)
     assert seen[0]["ct"] == {"reasoning_effort": "none"}
     assert seen[1]["ct"] == {"reasoning_effort": "high"}
@@ -755,6 +756,59 @@ def test_run_lm_eval_forwards_qwen4_and_gpt_oss_effort(tmp_path, monkeypatch):
     assert out_g["reasoning_effort"] == g_spec
     assert capability_mod.harness_settings(out_g)["reasoning_effort"] == g_spec
 
+    # Chat-completions API backend forwards BOTH chat_template_kwargs and top-level reasoning_effort for gpt_oss
+    # (Codex R2 P1 / issue #1443), refuses 'none' and conflicting --gen_kwargs, and leaves Qwen4 without top-level.
+    g_low = resolve_reasoning_effort("low", "openai/gpt-oss-20b")
+    capability_mod.run_lm_eval(
+        "openai/gpt-oss-20b",
+        tmp_path / "gptoss_api",
+        tasks=["gsm8k"],
+        model_backend="local-chat-completions",
+        model_args="model=openai/gpt-oss-20b,base_url=http://127.0.0.1:8000/v1/chat/completions",
+        reasoning_effort=g_low,
+    )
+    cmd_g_api = cmds[-1]
+    assert "--apply_chat_template" in cmd_g_api
+    gen_g_api = json.loads(cmd_g_api[cmd_g_api.index("--gen_kwargs") + 1])
+    assert gen_g_api["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert gen_g_api["reasoning_effort"] == "low"
+
+    with pytest.warns(UserWarning, match="1443"):
+        g_none_api = resolve_reasoning_effort("none", "openai/gpt-oss-20b")
+    with pytest.raises(ValueError, match="1443"):
+        capability_mod.run_lm_eval(
+            "openai/gpt-oss-20b",
+            tmp_path / "gptoss_api_none",
+            tasks=["gsm8k"],
+            model_backend="local-chat-completions",
+            model_args="model=openai/gpt-oss-20b,base_url=http://127.0.0.1:8000/v1/chat/completions",
+            reasoning_effort=g_none_api,
+        )
+
+    for conflict_gk in ('{"reasoning_effort": "high"}', "reasoning_effort=high"):
+        with pytest.raises(ValueError, match="1443"):
+            capability_mod.run_lm_eval(
+                "openai/gpt-oss-20b",
+                tmp_path / "gptoss_api_conflict",
+                tasks=["gsm8k"],
+                model_backend="local-chat-completions",
+                model_args="model=openai/gpt-oss-20b,base_url=http://127.0.0.1:8000/v1/chat/completions",
+                reasoning_effort=g_low,
+                extra_args=["--gen_kwargs", conflict_gk],
+            )
+
+    capability_mod.run_lm_eval(
+        "Qwen/Qwen4-7B",
+        tmp_path / "qwen4_api",
+        tasks=["gsm8k"],
+        model_backend="local-chat-completions",
+        model_args="model=Qwen/Qwen4-7B,base_url=http://127.0.0.1:8000/v1/chat/completions",
+        reasoning_effort=resolve_reasoning_effort("none", "Qwen/Qwen4-7B"),
+    )
+    gen_q_api = json.loads(cmds[-1][cmds[-1].index("--gen_kwargs") + 1])
+    assert gen_q_api["chat_template_kwargs"] == {"reasoning_effort": "off"}
+    assert "reasoning_effort" not in gen_q_api
+
     # Legacy harmony_system record still forwards --system_instruction for backward compatibility.
     legacy_g_spec = {
         "family": "gpt_oss",
@@ -829,6 +883,7 @@ def test_run_agentic_forwards_qwen4_and_gpt_oss_to_evalscope_and_refuses_unsuppo
     gc_idx = seen_cmds[-1].index("--generation-config")
     gc = json.loads(seen_cmds[-1][gc_idx + 1])
     assert gc["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    assert "reasoning_effort" not in gc["extra_body"]
     assert res["reasoning_effort"] == q_spec
 
     res_g = capability_mod.run_agentic(
@@ -863,11 +918,12 @@ def test_run_agentic_forwards_qwen4_and_gpt_oss_to_evalscope_and_refuses_unsuppo
             reasoning_effort=g_none, run=fake_evalscope,
         )
 
-    # Direct --chat-template-kwargs reasoning_effort on a gpt-oss model also forwards top-level reasoning_effort
-    # and rejects 'none'.
+    # Direct --chat-template-kwargs reasoning_effort on a gpt-oss model (including aliased served model name resolved
+    # via server metadata) also forwards top-level reasoning_effort and rejects 'none' / None cleanly.
     res_g_ct = capability_mod.run_agentic(
         "evalscope", "http://127.0.0.1:8000", tmp_path / "ag7",
-        tasks=["aa_lcr"], model_name="openai/gpt-oss-20b", judge={"model": "j"}, max_context=8192,
+        tasks=["aa_lcr"], model_name="oss20b", server={"model": "openai/gpt-oss-20b"},
+        judge={"model": "j"}, max_context=8192,
         chat_template_kwargs={"reasoning_effort": "medium"}, run=fake_evalscope,
     )
     gc_g_ct = json.loads(seen_cmds[-1][seen_cmds[-1].index("--generation-config") + 1])
@@ -880,6 +936,13 @@ def test_run_agentic_forwards_qwen4_and_gpt_oss_to_evalscope_and_refuses_unsuppo
             "evalscope", "http://127.0.0.1:8000", tmp_path / "ag8",
             tasks=["aa_lcr"], model_name="openai/gpt-oss-20b", judge={"model": "j"}, max_context=8192,
             chat_template_kwargs={"reasoning_effort": "none"}, run=fake_evalscope,
+        )
+
+    with pytest.raises(RuntimeError, match="non-empty string.*None"):
+        capability_mod.run_agentic(
+            "evalscope", "http://127.0.0.1:8000", tmp_path / "ag9",
+            tasks=["aa_lcr"], model_name="openai/gpt-oss-20b", judge={"model": "j"}, max_context=8192,
+            chat_template_kwargs={"reasoning_effort": None}, run=fake_evalscope,
         )
 
 

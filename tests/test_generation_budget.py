@@ -356,7 +356,11 @@ def test_effort_level_default_max_new_tokens_table_and_overrides():
         ("meta-models/Muse-Glimmer-1.5-30B", "high", 12288),
         ("meta-models/Muse-Glimmer-1.5-30B", "xhigh", 16384),
     ):
-        spec = resolve_reasoning_effort(lvl, model_id)
+        if model_id == "openai/gpt-oss-20b" and lvl == "none":
+            with pytest.warns(UserWarning, match="1443"):
+                spec = resolve_reasoning_effort(lvl, model_id)
+        else:
+            spec = resolve_reasoning_effort(lvl, model_id)
         with use_reasoning_effort(spec):
             got, why = gb.extract_budget(None, tok)
             assert got == want, (model_id, lvl, got, why)

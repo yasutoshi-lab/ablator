@@ -590,6 +590,8 @@ def merge_lm_eval_model_args(
     base_model_args: str | dict[str, Any] | None,
     chat_template_kwargs: dict[str, Any] | None,
     model_backend: str = "hf",
+    *,
+    top_level_reasoning_effort: str | None = None,
 ) -> tuple[str | None, list[str], dict[str, Any] | None]:
     """Merge `chat_template_kwargs` into a single lm-eval `--model_args` value plus optional CLI flags/API patch.
 
@@ -601,18 +603,27 @@ def merge_lm_eval_model_args(
       `enable_thinking` for `vllm`, working around `vllm_causallms.py`'s overwrite of `self.enable_thinking`) into
       the single `--model_args` JSON object so `pretrained`, `revision`, `dtype`, `parallelize`, etc. are preserved.
     - For OpenAI-compatible chat API backends (`local-chat-completions`, `openai-chat-completions`), leaves
-      `base_model_args` intact, adds `--apply_chat_template`, and returns `{"chat_template_kwargs": ...}` to
-      merge into request `gen_kwargs`.
+      `base_model_args` intact, adds `--apply_chat_template`, and returns `{"chat_template_kwargs": ...}` (plus
+      top-level `"reasoning_effort"` when `top_level_reasoning_effort` is provided for `gpt_oss` Harmony servers;
+      issue #1443) to merge into request `gen_kwargs`.
     """
     normalized = canonical_chat_template_kwargs(chat_template_kwargs)
-    if not normalized:
+    if not normalized and top_level_reasoning_effort is None:
         return (json.dumps(base_model_args, ensure_ascii=False, sort_keys=True)
                 if isinstance(base_model_args, dict) else base_model_args), [], None
     backend = (model_backend or "hf").strip().lower()
     if "chat-completions" in backend or "openai" in backend:
         preserved = (json.dumps(base_model_args, ensure_ascii=False, sort_keys=True)
                      if isinstance(base_model_args, dict) else base_model_args)
-        return preserved, ["--apply_chat_template"], {"chat_template_kwargs": dict(normalized)}
+        api_patch: dict[str, Any] = {}
+        if normalized:
+            api_patch["chat_template_kwargs"] = dict(normalized)
+        if top_level_reasoning_effort is not None:
+            api_patch["reasoning_effort"] = str(top_level_reasoning_effort).strip().lower()
+        return preserved, ["--apply_chat_template"], api_patch
+    if not normalized:
+        return (json.dumps(base_model_args, ensure_ascii=False, sort_keys=True)
+                if isinstance(base_model_args, dict) else base_model_args), [], None
     merged = _parse_lm_eval_model_args(base_model_args)
     existing_cta = merged.get("chat_template_args")
     if isinstance(existing_cta, dict):
