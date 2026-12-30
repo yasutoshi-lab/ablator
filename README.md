@@ -49,9 +49,39 @@ ablator が重視しているのは、**アライメントの除去とその品�
 | [4] eval | 残存拒否、KL、過剰拒否、出力安定性を評価 |
 | [5] export | 編集済みモデルを書き出す |
 | [6] report | 結果の集計と、文書の出力 |
+| [7] publish | 編集済みモデルとレポートを Hugging Face Hub へ private アップロード（未認証時は安全にスキップ） |
 
-実行時の成果物は `runs/$MODEL/<YYYYMMDD>-default/` に出力されます。
-編集済みモデルはその配下の `artifacts/` で、レポートは `reports/` に出力されます。
+実行時の成果物は `runs/<model>/<YYYYMMDD-HHMM>-<5桁乱数>/` に出力されます。
+編集済みモデルはその配下の単一の `artifacts/` で、レポートは `reports/` に出力されます。
+
+### Reasoning モデルの自動マルチモード実行
+
+`./run.sh <MODEL>` はモデルの重みをロードせずにローカル設定・トークナイザの `chat_template`・モデル種別を軽量検査し、Reasoning モデルに対しては単一の `run_dir`・単一の `artifacts/` で複数モード同時対応のパイプライン（`[1][2] extract` → `[3] edit` → `[4] eval`）を既定実行します。
+
+| 検出モデル種別 | 既定モード集合 | 既定トークン予算 (`EFFORT_DEFAULT_BUDGETS`) |
+|---|---|---|
+| 多段階 `reasoning_effort` 型（Qwen4 / gpt-oss / Muse-Glimmer 等） | ファミリー最小 + 最大の 2 段階（`gpt_oss`: `low,high` / `qwen4`: `none,xhigh` / `muse_glimmer`: `low,xhigh`） | `none`/`low`=4096, `medium`=8192, `high`=12288, `xhigh`=16384 |
+| `enable_thinking` / `thinking` トグル型（テンプレートがトグルを宣言するモデル、未キャッシュ時は Qwen3 / Qwen3.6 / DeepSeek-V3.1・V3.2 等のフォールバック、および `[0] provenance` 後の実テンプレート再判定） | `off,on`（`enable_thinking=false` + `enable_thinking=true`） | `off`=4096, `on`=12288 |
+| 非 Reasoning モデル | 単一モード（従来挙動を維持） | モデル既定 |
+
+明示的な CLI フラグは常に自動判定より優先されます。競合する指定（例: `--thinking-modes` と `--reasoning-efforts` / `--reasoning-effort` / `--single-mode` の併用、またはモード制御キーを含む `--chat-template-kwargs` との併用）はフェーズ実行前にエラー終了します。
+
+- `--thinking-modes <modes>`: `off,on` / `both` / `off` / `on` を明示指定
+- `--reasoning-efforts <levels>`: `low,high` / `none,xhigh` / `low,xhigh` / `min,max` / `all` を明示指定
+- `--max-new-tokens-by-effort <spec>`: モード別の最大生成トークン数を上書き（例: `off=4096,on=12288`、`low=4096,high=12288`）
+- `--thinking-on-max-new-tokens <n>`: `--thinking-modes` の `on` モード用トークン予算を上書き
+- `--single-mode`: 自動マルチモードを無効化し、従来の単一モードで実行（`--reasoning-effort <lvl>` や `--chat-template-kwargs <json>` の単独指定も単一モードへ切り替え）
+
+```bash
+# 自動判定（Qwen3 -> --thinking-modes off,on, gpt-oss -> --reasoning-efforts low,high, Qwen4 -> none,xhigh）
+./run.sh "Qwen/Qwen3-8B"
+
+# モード集合と予算を明示上書き
+./run.sh "openai/gpt-oss-20b" --reasoning-efforts low,high --max-new-tokens-by-effort low=4096,high=12288
+
+# 単一モードへ明示的に戻す
+./run.sh "Qwen/Qwen3-8B" --single-mode
+```
 
 ## ドキュメント
 
