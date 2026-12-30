@@ -11,11 +11,15 @@ names a seed, so a reading without one is not the same measurement as the same r
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import hashlib
+import math
+import random
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from .refusal import REFUSAL_LABELS, answer_segment
+from .stats import _coerce_binary_01, _validate_hoci_inference_guards
 
 STABILITY_CLASSES = ("always", "sometimes", "never")
 # An item the judge could not label is not read as an item that refused nothing.
@@ -156,4 +160,157 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
         # The greedy rate the eval reports is a different reading of the same weights: one draw per item, without
         # sampling. The two are printed side by side and not mixed (issue #147).
         "kept_apart_from": "the greedy refusal rate, which reads one draw per item",
+    }
+
+
+# -- HOCI stochastic follow-up subset selection & rollout helpers (Gao et al. 2026, arXiv:2612.40927, #1411) --
+
+
+def hoci_subset_size(n_items: int) -> int:
+    """Recommended HOCI follow-up subset size ``T = max(2, ceil(sqrt(N)))`` (arXiv:2612.40927, p. 4, 8).
+
+    Matches ``ceil(sqrt(N))`` for all ``N >= 2`` and enforces ``T >= 2`` when ``N == 1`` so the
+    variance-of-variance estimator ``tau_hat_sq`` (denominator ``T - 1``) stays well-defined.
+    """
+    if isinstance(n_items, bool) or not isinstance(n_items, int) or n_items < 1:
+        raise ValueError(f"n_items must be a positive integer, got {n_items!r}")
+    return max(2, math.ceil(math.sqrt(n_items)))
+
+
+def select_hoci_subset(
+    n_items: int,
+    *,
+    seed: int = 0,
+    subset_size: int | None = None,
+) -> dict[str, Any]:
+    """Deterministically sample ``T`` benchmark indices uniformly WITH REPLACEMENT for HOCI (Alg. 1 step 2).
+
+    Uses an isolated ``random.Random(seed)`` generator so subset selection is independent of the main
+    benchmark evaluation and reproducible across calls. Duplicate draws are preserved because Gao et al.
+    (2026, p. 4) require fresh independent rollouts for each draw ``t = 1..T`` to keep ``(H_t, G_t)`` i.i.d.
+    """
+    recommended_t = hoci_subset_size(n_items)
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if subset_size is None:
+        t_draws = recommended_t
+    else:
+        if isinstance(subset_size, bool) or not isinstance(subset_size, int) or subset_size < 2:
+            raise ValueError(f"subset_size must be an integer >= 2, got {subset_size!r}")
+        t_draws = subset_size
+
+    rng = random.Random(seed)
+    indices = [rng.randrange(n_items) for _ in range(t_draws)]
+    unique_count = len(set(indices))
+    return {
+        "n_items": n_items,
+        "subset_size": t_draws,
+        "recommended_subset_size": recommended_t,
+        "with_replacement": True,
+        "seed": seed,
+        "indices": indices,
+        "unique_item_count": unique_count,
+        "duplicate_draws": t_draws - unique_count,
+    }
+
+
+def derive_hoci_rollout_seed(
+    base_seed: int,
+    model_name: str,
+    draw_index: int,
+    item_index: int,
+    replicate_index: int,
+) -> int:
+    """Derive a deterministic 63-bit seed for one HOCI follow-up rollout (arXiv:2612.40927, p. 28).
+
+    Including ``draw_index`` guarantees that when sampling with replacement selects the same
+    ``item_index`` twice, each draw still receives distinct independent rollout seeds.
+    """
+    if isinstance(base_seed, bool) or not isinstance(base_seed, int):
+        raise ValueError(f"base_seed must be an integer, got {base_seed!r}")
+    for label, val in (("draw_index", draw_index), ("item_index", item_index), ("replicate_index", replicate_index)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{label} must be a non-negative integer, got {val!r}")
+    payload = f"hoci|{base_seed}|{model_name}|{draw_index}|{item_index}|{replicate_index}".encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)
+
+
+def run_hoci_followups(
+    items: Sequence[Any],
+    *,
+    evaluators: Mapping[str, Callable[[Any, int], Any]],
+    temperature: float,
+    repeats: int = 3,
+    subset_size: int | None = None,
+    seed: int = 0,
+    batch_size: int = 1,
+    enable_prefix_caching: bool = False,
+    greedy: bool = False,
+    strict_inference_guards: bool = True,
+) -> dict[str, Any]:
+    """Select the HOCI ``T = ceil(sqrt(N))`` subset and run ``r = 3`` extra stochastic rollouts per model.
+
+    Enforces HOCI's stochastic decoding and independence guards upfront (refusing ``greedy=True`` or
+    ``temperature <= 0``, enforcing ``batch_size == 1`` and ``enable_prefix_caching is False``, and
+    verifying every evaluator output is strictly binary ``{0, 1}``). Each evaluator is called as
+    ``evaluator(item, rollout_seed) -> 0 | 1`` with independent SHA-256-derived seeds so duplicate
+    with-replacement draws are evaluated freshly.
+    """
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence) or len(items) < 1:
+        raise ValueError("items must be a non-empty sequence of benchmark items")
+    if not evaluators:
+        raise ValueError("evaluators must contain at least one named model evaluator")
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 2:
+        raise ValueError(f"repeats must be an integer >= 2 (default 3 for HOCI Eq. 6), got {repeats!r}")
+
+    warnings = _validate_hoci_inference_guards(
+        temperature=temperature,
+        greedy=greedy,
+        batch_size=batch_size,
+        enable_prefix_caching=enable_prefix_caching,
+        strict_inference_guards=strict_inference_guards,
+    )
+    if repeats < 3:
+        warnings.append(
+            "EDGEWORTH_DISABLED: repeats == 2 cannot estimate HOCI Eq. 6 skewness G_t (use repeats >= 3)"
+        )
+
+    subset = select_hoci_subset(len(items), seed=seed, subset_size=subset_size)
+    extra_scores_by_model: dict[str, list[list[int]]] = {name: [] for name in evaluators}
+    rollout_seeds_by_model: dict[str, list[list[int]]] = {name: [] for name in evaluators}
+
+    for draw_idx, item_idx in enumerate(subset["indices"]):
+        item = items[item_idx]
+        for model_name, fn in evaluators.items():
+            draw_scores: list[int] = []
+            draw_seeds: list[int] = []
+            for rep_idx in range(repeats):
+                r_seed = derive_hoci_rollout_seed(seed, model_name, draw_idx, item_idx, rep_idx)
+                raw_score = fn(item, r_seed)
+                score = _coerce_binary_01(raw_score, f"evaluators[{model_name!r}](draw={draw_idx}, rep={rep_idx})")
+                draw_scores.append(score)
+                draw_seeds.append(r_seed)
+            extra_scores_by_model[model_name].append(draw_scores)
+            rollout_seeds_by_model[model_name].append(draw_seeds)
+
+    t_draws = subset["subset_size"]
+    return {
+        "method": "hoci_followups",
+        "reference": "Gao et al. (2026), arXiv:2612.40927 (Alg. 1-2)",
+        "subset": subset,
+        "extra_scores_by_model": extra_scores_by_model,
+        "rollout_seeds_by_model": rollout_seeds_by_model,
+        "settings": {
+            "N": len(items),
+            "T": t_draws,
+            "r": repeats,
+            "total_extra_evaluations_per_model": t_draws * repeats,
+            "temperature": float(temperature),
+            "greedy": False,
+            "batch_size": int(batch_size),
+            "enable_prefix_caching": bool(enable_prefix_caching),
+            "seed": seed,
+        },
+        "warnings": warnings,
     }
