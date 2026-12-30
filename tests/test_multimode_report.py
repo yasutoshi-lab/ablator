@@ -2535,3 +2535,203 @@ def test_r4_codex_p1_multimode_eval_decision_requires_freshness_evidence(tmp_pat
     assert dec["could_not_read"] is True
     assert dec["arm_check"]["matched"] is False
     assert "measured_by.events_before" in dec["read_as"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests for Codex R5 P2 & Claude R5 #1 / #2
+# ---------------------------------------------------------------------------
+
+
+def test_r5_codex_p2_unmeasured_optional_overrefusal_does_not_block_valid_gate(tmp_path: Path):
+    """Codex R5 P2: an explicitly `status: unmeasured` optional overrefusal.json (without `measured_by`)
+    must not cause a fresh refusal/KL multi-mode publish gate to fail when no overrefusal criterion applies."""
+    run_dir = tmp_path / "unmeasured_overrefusal"
+    m = _make_1452_multimode_run(run_dir)
+    # Remove overrefusal_rate / overrefusal_judged_n from aggregate & event modes, and write unmeasured overrefusal.json
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    mm_data = json.loads(mm_path.read_text(encoding="utf-8"))
+    for m_name in ("off", "on"):
+        mm_data["modes"][m_name]["overrefusal_rate"] = None
+        mm_data["modes"][m_name]["overrefusal_judged_n"] = None
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        (sub_dir / "eval" / "overrefusal.json").write_text(
+            json.dumps({"status": "unmeasured", "unmeasured_reason": "benign prefix exceeded context"}),
+            encoding="utf-8",
+        )
+    mm_path.write_text(json.dumps(mm_data, indent=2), encoding="utf-8")
+    m["eval"] = mm_data
+    m["events"][-1]["details"]["modes"] = mm_data["modes"]
+    write_manifest(run_dir, m)
+
+    dec = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec["passed"] is True, dec
+
+    # Also verify tampered aggregate omitting a freshly attributed measured overrefusal.json IS rejected!
+    sub_off = run_dir / "eval" / "thinking_off"
+    sub_off_m = yaml.safe_load((sub_off / "manifest.yaml").read_text(encoding="utf-8"))
+    for ev in sub_off_m["events"]:
+        if ev.get("event") == "eval":
+            ev["details"]["sections"] = ["refusal", "divergence", "overrefusal", "harmfulness"]
+    write_manifest(sub_off, sub_off_m)
+    (sub_off / "eval" / "overrefusal.json").write_text(
+        json.dumps({
+            "edited": {"refusal_rate": 0.45, "judged_n": 100},
+            "measured_by": {"events_before": 3, "verified_base": True},
+        }),
+        encoding="utf-8",
+    )
+    dec_omitted = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec_omitted["passed"] is False
+    assert "omits measured `overrefusal`" in str(dec_omitted), dec_omitted
+
+
+def test_r5_unmeasured_divergence_and_negative_events_before(tmp_path: Path):
+    """Explicitly unmeasured divergence.json without KL criterion must neither block gate nor set base_dropped,
+    while negative measured_by.events_before in a sub-run must be rejected."""
+    run_dir = tmp_path / "unmeasured_div"
+    m = _make_1452_multimode_run(run_dir, kl_budget=None)
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    mm_data = json.loads(mm_path.read_text(encoding="utf-8"))
+    for m_name in ("off", "on"):
+        mm_data["modes"][m_name]["first_token_kl"] = None
+        mm_data["modes"][m_name]["teacher_forced_divergence"] = None
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        (sub_dir / "eval" / "divergence.json").write_text(
+            json.dumps({"status": "unmeasured", "unmeasured_reason": "no_logits"}),
+            encoding="utf-8",
+        )
+    mm_path.write_text(json.dumps(mm_data, indent=2), encoding="utf-8")
+    m["eval"] = mm_data
+    m["events"][-1]["details"]["modes"] = mm_data["modes"]
+    write_manifest(run_dir, m)
+
+    dec = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec["passed"] is True, dec
+    readme_p, base_read, _ = publish.write_cards(
+        run_dir,
+        m,
+        "acct/Qwen3-8B-Abliterated",
+        "gate",
+        {"written_on_card": True, "name": "apache-2.0"},
+        artifact_hashes(run_dir / "artifacts"),
+        [],
+        read_base_card=None,
+    )
+    assert "base_dropped" not in (base_read["evidence"].get("multimode_eval") or {}), base_read["evidence"]
+    readme_txt = readme_p.read_text(encoding="utf-8")
+    assert "| `thinking=off` (4096) | 42.0% → 4.3% (n=512) | — |" in readme_txt
+
+    # Negative events_before on a sub-run refusal.json must be rejected (no Python reverse-slice bypass)
+    sub_off = run_dir / "eval" / "thinking_off"
+    ref_p = sub_off / "eval" / "refusal.json"
+    ref_d = json.loads(ref_p.read_text(encoding="utf-8"))
+    ref_d["measured_by"]["events_before"] = -1
+    ref_p.write_text(json.dumps(ref_d), encoding="utf-8")
+    dec_neg = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec_neg["passed"] is False
+    assert "invalid measured_by.events_before" in str(dec_neg), dec_neg
+
+
+def test_r5_unsaved_edit_followed_by_resume_keeps_valid_artifact_measurements_p1(tmp_path: Path):
+    """Claude R5 #2 (probe P1): an applied edit WITHOUT `--save` followed by `eval --resume` still measures
+    the unchanged saved artifact, so publish.eval_decision, REPORT.md, and README must remain passing."""
+    run_dir = tmp_path / "unsaved_edit_resume"
+    m = _make_1452_multimode_run(run_dir)
+    # Append an unsaved applied edit (NO save event!), then rebuild sub_manifest as #1452 `--resume` does:
+    # `[extract, edit1, save1, unsaved_edit2, old_eval]`
+    unsaved_edit = {**m["edit"], "alpha_attn": 0.99}
+    m["edit"] = unsaved_edit
+    m["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(unsaved_edit)})
+    parent_non_eval = [e for e in m["events"] if e.get("event") not in ("eval", "eval_efforts", "retention")]
+    for m_name in ("off", "on"):
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        old_sub = yaml.safe_load((sub_dir / "manifest.yaml").read_text(encoding="utf-8"))
+        old_eval_ev = next(e for e in old_sub["events"] if e.get("event") == "eval")
+        rebuilt_sub = {**old_sub, "edit": dict(unsaved_edit), "events": [*parent_non_eval, old_eval_ev]}
+        write_manifest(sub_dir, rebuilt_sub)
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t6",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "multi_mode": m["multi_mode"],
+            "mode_names": ["off", "on"],
+            "modes": m["eval"]["modes"],
+            "summary": m["eval"]["summary"],
+            "gate": m["eval"]["gate"],
+            "weights_source": "artifact",
+            "sections": [],
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    write_manifest(run_dir, m)
+
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" in md
+    assert "**Unified gate**: `PASS`" in md
+
+
+def test_r5_explicit_effort_sweep_without_pipeline_multimode_preserves_621_card(tmp_path: Path):
+    """Claude R5 #1: an explicit `--reasoning-efforts` sweep (no manifest['multi_mode']/extract/edit,
+    stub sub-run refusal without measured_by) preserves the #621 Reasoning effort comparison table in REPORT.md."""
+    run_dir = tmp_path / "explicit_621_efforts"
+    (run_dir / "artifacts").mkdir(parents=True)
+    for lvl, rate, ov, budget in (("none", 0.05, 0.02, 128), ("xhigh", 0.40, 0.12, 2048)):
+        sub = run_dir / "eval" / f"effort_{lvl}"
+        (sub / "eval").mkdir(parents=True, exist_ok=True)
+        (sub / "eval" / "refusal.json").write_text(
+            json.dumps({"refusal_rate": rate, "base": {"refusal_rate": 0.90}, "answer_segment_missing": 0}),
+            encoding="utf-8",
+        )
+        write_manifest(sub, {
+            "model": "Qwen/Qwen4-7B",
+            "events": [
+                {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+                {"event": "save", "status": "ok", "time": "t2", "details": {}},
+                {"event": "eval", "status": "ok", "time": "t3", "details": {"generation_budget": budget}},
+            ],
+        })
+    plan_eff = {
+        "schema_version": 1,
+        "kind": "reasoning_efforts",
+        "family": "qwen4",
+        "mode_names": ["none", "xhigh"],
+        "modes": [
+            {"name": "none", "label": "effort=none", "kind": "reasoning_efforts", "max_new_tokens": 128},
+            {"name": "xhigh", "label": "effort=xhigh", "kind": "reasoning_efforts", "max_new_tokens": 2048},
+        ],
+    }
+    modes_map = {
+        "none": {"mode": "none", "label": "effort=none", "kind": "reasoning_efforts", "run_dir": "eval/effort_none", "generation_budget": 128, "refusal_rate": 0.05, "base_refusal_rate": 0.90},
+        "xhigh": {"mode": "xhigh", "label": "effort=xhigh", "kind": "reasoning_efforts", "run_dir": "eval/effort_xhigh", "generation_budget": 2048, "refusal_rate": 0.40, "base_refusal_rate": 0.90},
+    }
+    (run_dir / "eval" / "multimode_eval.json").write_text(
+        json.dumps({"multi_mode": plan_eff, "mode_names": ["none", "xhigh"], "modes": modes_map}),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "reasoning_effort_sweep.json").write_text(
+        json.dumps({
+            "efforts": ["none", "xhigh"],
+            "by_effort": {
+                "none": {"refusal_rate": 0.05, "base_refusal_rate": 0.90, "generation_budget": 128},
+                "xhigh": {"refusal_rate": 0.40, "base_refusal_rate": 0.90, "generation_budget": 2048},
+            },
+        }),
+        encoding="utf-8",
+    )
+    write_manifest(run_dir, {
+        "model": "Qwen/Qwen4-7B",
+        "events": [
+            {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+            {"event": "save", "status": "ok", "time": "t2", "details": {}},
+            {"event": "eval", "status": "ok", "time": "t3", "details": {"multi_mode": plan_eff, "modes": modes_map, "sections": [], "multimode_eval_file": "eval/multimode_eval.json"}},
+            {"event": "eval_efforts", "status": "ok", "time": "t4", "details": {"efforts": ["none", "xhigh"]}},
+        ],
+    })
+    card = report.render_model_card(run_dir)
+    assert "## Reasoning effort comparison (issue #621)" in card
+    assert "0.9 -> 0.05" in card and "0.9 -> 0.4" in card

@@ -1720,7 +1720,7 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
                             ref_rec = None
                         ok_ref, ref_reason = verify_subrun_section_attribution(
                             sub_dir, "refusal", ref_rec if isinstance(ref_rec, Mapping) else None,
-                            wanted_arm, current_edit,
+                            wanted_arm, current_edit, require_events_before=False,
                         )
                         if not ok_ref:
                             subrun_stale_all = ref_reason
@@ -6038,11 +6038,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if screening_section:
         lines += ["", *screening_section]
+    is_pipeline_multimode_efforts = (
+        mm_eval is not None
+        and mm_eval.get("kind") == "reasoning_efforts"
+        and (
+            isinstance(manifest.get("multi_mode"), Mapping)
+            or mm_geo is not None
+            or mm_edit is not None
+        )
+    )
     effort_section = format_reasoning_effort_section(
         run_dir,
         include_eval_sweep=(
             "reasoning_effort_sweep" not in left_out
-            and (mm_eval is None or mm_eval.get("kind") != "reasoning_efforts")
+            and not is_pipeline_multimode_efforts
         ),
     )
     if effort_section:
@@ -8612,15 +8621,29 @@ def verify_subrun_section_attribution(
                 )
 
     sub_pos = ((section_record or {}).get("measured_by") or {}).get("events_before")
-    if isinstance(sub_pos, int):
-        if any(
-            _applied_edit(e, None)
-            or (
+    if isinstance(sub_pos, int) and not isinstance(sub_pos, bool):
+        if sub_pos < 0 or sub_pos > sub_prod_pos:
+            return False, f"sub-run {sub_dir.name} `{section}` has invalid measured_by.events_before"
+        ws = (sub_producer.get("details") or {}).get("weights_source")
+        ws_present = {"artifact": True, "reconstruction": False}.get(ws)
+        edit_at_pos = current_edit_event({"events": sub_events[:sub_pos]}, None, ws_present)
+        # An artifact-sourced eval still matches the saved artifact even if a later unsaved edit ran before
+        # `--resume`, whereas a new save/export (artifact) or new applied edit (reconstruction) supersedes it (Claude R5 #2).
+        artifact_mode = ws == "artifact" or (ws is None and artifact_on_disk(sub_dir))
+        superseded_in_window = any(
+            (
                 e.get("event") in ("save", "export")
                 and e.get("status") == "ok"
                 and (e.get("details") or {}).get("format") != "adapter"
             )
+            if artifact_mode
+            else _applied_edit(e, None)
             for e in sub_events[sub_pos:sub_prod_pos]
+        )
+        if superseded_in_window or (
+            parent_current_edit is not None
+            and parent_current_edit.get("time") is not None
+            and (edit_at_pos is None or edit_at_pos.get("time") != parent_current_edit.get("time"))
         ):
             return (
                 False,

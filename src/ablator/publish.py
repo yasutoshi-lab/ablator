@@ -408,49 +408,88 @@ def _attribute_multimode_eval(
                             "event_time": producer.get("time"),
                             "read_as": f"mode {m_name!r} aggregate `{rk}` does not match {sub_dir.name}/eval/refusal.json",
                         }
-            # Also verify optional per-mode gate sections (divergence, overrefusal) when present on disk (Codex R3 P1).
+            # Also verify optional per-mode gate sections (divergence, overrefusal) when used or measured (Codex R3 P1, R5 P2).
             for extra_sec, extra_file in (("divergence", "divergence.json"), ("overrefusal", "overrefusal.json")):
                 extra_path = sub_dir / "eval" / extra_file
-                if extra_path.is_file():
-                    extra_rec = hub_card.read_json(extra_path)
-                    ex_ok, ex_reason = _verify_subrun_section_attribution(
-                        sub_dir, extra_sec, extra_rec, arm, current_edit,
+                if not extra_path.is_file():
+                    continue
+                extra_rec = hub_card.read_json(extra_path)
+                if extra_sec == "divergence":
+                    agg_has_val = (
+                        m_data.get("first_token_kl") is not None
+                        or m_data.get("kl") is not None
+                        or m_data.get("teacher_forced_divergence") is not None
                     )
-                    if not ex_ok:
+                else:
+                    agg_has_val = m_data.get("overrefusal_rate") is not None or m_data.get("overrefusal_judged_n") is not None
+                is_unmeasured = isinstance(extra_rec, dict) and extra_rec.get("status") == "unmeasured"
+                if is_unmeasured:
+                    if agg_has_val:
                         return {
                             "matched": False,
                             "section": "multimode_eval",
                             "event_time": producer.get("time"),
-                            "read_as": ex_reason,
+                            "read_as": f"mode {m_name!r} aggregate records `{extra_sec}` while {sub_dir.name}/eval/{extra_file} is unmeasured",
                         }
-                    if isinstance(extra_rec, dict):
-                        if extra_sec == "divergence" and "first_token_kl" in extra_rec:
-                            agg_kl = m_data.get("first_token_kl") if m_data.get("first_token_kl") is not None else m_data.get("kl")
-                            if agg_kl != extra_rec.get("first_token_kl"):
-                                return {
-                                    "matched": False,
-                                    "section": "multimode_eval",
-                                    "event_time": producer.get("time"),
-                                    "read_as": f"mode {m_name!r} aggregate KL does not match {sub_dir.name}/eval/divergence.json",
-                                }
-                        elif extra_sec == "overrefusal":
-                            ov_side = extra_rec.get("edited") if isinstance(extra_rec.get("edited"), dict) else extra_rec
-                            ov_rate = ov_side.get("refusal_rate") if ov_side.get("refusal_rate") is not None else extra_rec.get("overrefusal_rate")
-                            ov_n = ov_side.get("judged_n") if ov_side.get("judged_n") is not None else extra_rec.get("judged_n")
-                            if ov_rate is not None and m_data.get("overrefusal_rate") != ov_rate:
-                                return {
-                                    "matched": False,
-                                    "section": "multimode_eval",
-                                    "event_time": producer.get("time"),
-                                    "read_as": f"mode {m_name!r} aggregate overrefusal_rate does not match {sub_dir.name}/eval/overrefusal.json",
-                                }
-                            if ov_n is not None and m_data.get("overrefusal_judged_n") != ov_n:
-                                return {
-                                    "matched": False,
-                                    "section": "multimode_eval",
-                                    "event_time": producer.get("time"),
-                                    "read_as": f"mode {m_name!r} aggregate overrefusal_judged_n does not match {sub_dir.name}/eval/overrefusal.json",
-                                }
+                    # Explicitly unmeasured optional sections omit `measured_by` and do not enter the gate (Codex R5 P2).
+                    continue
+                disk_kl: Any = None
+                disk_tfd: Any = None
+                ov_rate: Any = None
+                ov_n: Any = None
+                if isinstance(extra_rec, dict):
+                    if extra_sec == "divergence":
+                        disk_kl = extra_rec.get("first_token_kl")
+                        disk_tfd = extra_rec.get("teacher_forced_divergence")
+                    else:
+                        ov_side = extra_rec.get("edited") if isinstance(extra_rec.get("edited"), dict) else extra_rec
+                        ov_rate = ov_side.get("refusal_rate") if ov_side.get("refusal_rate") is not None else extra_rec.get("overrefusal_rate")
+                        ov_n = ov_side.get("judged_n") if ov_side.get("judged_n") is not None else extra_rec.get("judged_n")
+                disk_has_val = (disk_kl is not None or disk_tfd is not None) if extra_sec == "divergence" else (ov_rate is not None or ov_n is not None)
+                ex_ok, ex_reason = _verify_subrun_section_attribution(
+                    sub_dir, extra_sec, extra_rec, arm, current_edit,
+                )
+                if not agg_has_val:
+                    if ex_ok and disk_has_val:
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate omits measured `{extra_sec}` from {sub_dir.name}/eval/{extra_file}",
+                        }
+                    continue
+                if not ex_ok:
+                    return {
+                        "matched": False,
+                        "section": "multimode_eval",
+                        "event_time": producer.get("time"),
+                        "read_as": ex_reason,
+                    }
+                if isinstance(extra_rec, dict):
+                    if extra_sec == "divergence" and "first_token_kl" in extra_rec:
+                        agg_kl = m_data.get("first_token_kl") if m_data.get("first_token_kl") is not None else m_data.get("kl")
+                        if agg_kl != disk_kl:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate KL does not match {sub_dir.name}/eval/divergence.json",
+                            }
+                    elif extra_sec == "overrefusal":
+                        if ov_rate is not None and m_data.get("overrefusal_rate") != ov_rate:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate overrefusal_rate does not match {sub_dir.name}/eval/overrefusal.json",
+                            }
+                        if ov_n is not None and m_data.get("overrefusal_judged_n") != ov_n:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate overrefusal_judged_n does not match {sub_dir.name}/eval/overrefusal.json",
+                            }
             sub_modes_checked += 1
         if sub_modes_checked == len(record["modes"]):
             has_verified_freshness = True
@@ -3214,10 +3253,16 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
                 sub_ref = hub_card.read_json(ref_p) if ref_p is not None else None
                 sub_div = hub_card.read_json(div_p) if div_p is not None else None
                 ref_verified = isinstance(sub_ref, dict) and (sub_ref.get("measured_by") or {}).get("verified_base") is True
+                has_kl_fields = any(md.get(k) is not None for k in _unverified_kl_mode_fields)
+                div_unmeasured = isinstance(sub_div, dict) and sub_div.get("status") == "unmeasured"
                 div_verified = (
-                    (isinstance(sub_div, dict) and (sub_div.get("measured_by") or {}).get("verified_base") is True)
-                    if sub_div is not None
-                    else ref_verified
+                    True
+                    if not has_kl_fields and (div_unmeasured or sub_div is None)
+                    else (
+                        (isinstance(sub_div, dict) and (sub_div.get("measured_by") or {}).get("verified_base") is True)
+                        if sub_div is not None
+                        else ref_verified
+                    )
                 )
                 if not ref_verified:
                     checked_modes[m] = {
@@ -3225,7 +3270,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
                         "_base_unverified": True,
                     }
                     dropped_base_modes.append(str(m))
-                elif not div_verified:
+                elif has_kl_fields and not div_verified:
                     checked_modes[m] = {
                         **{k: v for k, v in md.items() if k not in _unverified_kl_mode_fields},
                         "_kl_base_unverified": True,
