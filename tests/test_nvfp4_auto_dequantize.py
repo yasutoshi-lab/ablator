@@ -869,8 +869,12 @@ def test_nvfp4_real_deepseek_v3_strict_fp32_router_e2e(tmp_path):
     ref_loaded.eval()
 
     loaded, _ = provenance.load_model_and_tokenizer(str(ckpt_dir), device="cpu")
-    assert loaded.model.layers[1].mlp.gate.weight.dtype == torch.float32
+    assert loaded.model.layers[1].mlp.gate.weight.dtype == ref_loaded.model.layers[1].mlp.gate.weight.dtype
     assert loaded.model.layers[1].mlp.gate.e_score_correction_bias.dtype == torch.float32
+    assert (
+        loaded.model.layers[1].mlp.gate.e_score_correction_bias.dtype
+        == ref_loaded.model.layers[1].mlp.gate.e_score_correction_bias.dtype
+    )
     inp = torch.tensor([[1, 3, 7]])
     with torch.no_grad():
         assert torch.equal(loaded(inp).logits, ref_loaded(inp).logits)
@@ -929,6 +933,51 @@ def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat
     assert "*.safetensors" in dl_kwargs[0]["allow_patterns"]
     assert "*.gguf" in dl_kwargs[0]["ignore_patterns"]
     assert "original/*" in dl_kwargs[0]["ignore_patterns"]
+    assert "consolidated*.safetensors" in dl_kwargs[0]["ignore_patterns"]
+
+    # 2b. Partially cached sharded Hub snapshot (index + shard 1 cached, shard 2 missing): preliminary
+    # `prepare_quantization_for_load` defers inspection instead of raising FileNotFoundError, allowing
+    # `load_nvfp4_model_to_bf16` to fetch the missing shard via `snapshot_download` and validate the full set (R2 P1).
+    partial_sha = "b" * 40
+    full_snap = tmp_path / "hub-full" / "models--org--nvfp4-sharded" / "snapshots" / partial_sha
+    _, sharded_expected = _build_nvfp4_llama_checkpoint(
+        full_snap, scheme="modelopt", hf_quant_only=True, sharded=True
+    )
+    partial_snap = tmp_path / "hub-partial" / "models--org--nvfp4-sharded" / "snapshots" / partial_sha
+    partial_snap.mkdir(parents=True)
+    for fname in (
+        "config.json",
+        "hf_quant_config.json",
+        "generation_config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+    ):
+        (partial_snap / fname).write_bytes((full_snap / fname).read_bytes())
+
+    sharded_cfg = AutoConfig.from_pretrained(str(partial_snap))
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda source, revision=None: partial_snap)
+    partial_plan, _ = dequantize.prepare_quantization_for_load("org/nvfp4-sharded", sharded_cfg)
+    assert partial_plan is not None and partial_plan.format == "nvfp4"
+
+    fetched_sharded = []
+
+    def _fetch_full_sharded(repo_id, **kw):
+        fetched_sharded.append(repo_id)
+        return str(full_snap)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fetch_full_sharded)
+    loaded_sharded, linfo_sharded, _ = dequantize.load_nvfp4_model_to_bf16(
+        AutoModelForCausalLM,
+        "org/nvfp4-sharded",
+        sharded_cfg,
+        partial_plan,
+        dtype=torch.bfloat16,
+        device_map="cpu",
+    )
+    assert fetched_sharded == ["org/nvfp4-sharded"]
+    assert not linfo_sharded["missing_keys"]
+    for k, ref_t in sharded_expected.items():
+        assert torch.equal(loaded_sharded.state_dict()[k], ref_t)
 
     # 3. Legacy transformers compat: missing add_generation_mixin_to_remote_model + eager state_dict fallback (Codex P1).
     monkeypatch.delattr(auto_factory, "add_generation_mixin_to_remote_model", raising=False)

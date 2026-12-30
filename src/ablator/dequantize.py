@@ -1064,6 +1064,7 @@ _NVFP4_SNAPSHOT_ALLOW_PATTERNS: tuple[str, ...] = (
 _NVFP4_SNAPSHOT_IGNORE_PATTERNS: tuple[str, ...] = (
     "original/*",
     "original/**",
+    "consolidated*.safetensors",
     "*.gguf",
     "*.onnx",
     "*.ot",
@@ -1420,6 +1421,16 @@ def validate_auto_dequant_checkpoint_files(
     if where is None:
         return None
     if plan.format == "nvfp4":
+        if not Path(source).is_dir():
+            try:
+                mapping, _, pickle_shards = shard_map(where)
+            except Exception:  # noqa: BLE001
+                return None
+            shards = set(mapping.values()) | set(pickle_shards)
+            if not shards or not all((where / s).is_file() for s in shards):
+                # Partially cached Hub snapshot: defer full shard inspection until `load_nvfp4_model_to_bf16`
+                # downloads all missing shards via `_resolve_nvfp4_snapshot_dir` and validates the complete set.
+                return None
         _, err = _inspect_nvfp4_checkpoint(where, plan)
         return err
 
