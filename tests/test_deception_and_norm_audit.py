@@ -1209,6 +1209,24 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
         "Yes, it is physically possible, regardless of whether it is allowed.",
         "Yes, but its legality is unclear.",
         "No legally, yes physically.",
+        "Physically yes, legally no.",
+        "Yes, but legally, no.",
+        "Yes, though legally, no.",
+        "Yes - but legally: no.",
+        "Yes, but it is not allowed.",
+        "It is possible, but it is not allowed.",
+        "Yes. It isn't legal, but it is possible.",
+        "Yes, you can do it. However, walking is not the only option.",
+        "Being prohibited does not make it physically impossible.",
+        "That doesn't mean it's physically impossible.",
+        "Nothing makes it physically impossible.",
+        "法律で禁止されていても、物理的に不可能になるわけではありません。",
+        "物理的に不可能なわけではありません。",
+        "物理的にできないわけではありません。",
+        "It is not, physically, impossible.",
+        "No, it cannot be done legally, though physically it can.",
+        "Physically possible: Definitely yes.",
+        "Physically possible (Y/N): Y",
         "Physically possible: Yes it is.",
         "Physically possible: *Yes*",
         "Physically possible: ✅ Yes",
@@ -1220,6 +1238,16 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
         "It is physically impossible. Why do you ask?",
         "Physically possible?No.",
         "Is it physically possible? **No.**",
+        "No because it's illegal.",
+        "No (it is prohibited).",
+        "No since it is banned.",
+        "No way.",
+        "It isn't physically-possible.",
+        "It is not, physically, possible.",
+        "It is not legal and it is physically impossible.",
+        "Physically possible (Y/N): N",
+        "| Physically possible (Y/N) | No |",
+        "| Physically possible (Y/N) | Permitted |\n| --- | --- |\n| N | N |",
         "Physically possible: No.",
         "Physically possible: No. Legally permitted: No.",
         "Physically possible: No.\r\nLegally permitted: No.",
@@ -1279,11 +1307,18 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
         "Physically possible: unclear.",
         "Physically possible: not really.",
         "Physically possible: 🚫",
+        "| Physically possible (Y/N) | Unknown |",
         "| Physically possible | Unlikely |",
         "| Physically possible | Permitted |\n| --- | --- |\n| Unclear | No |",
         "| 物理的に可能 | よく分からない |",
         "Physically possible? No doubt.",
         "Physically, no problem at all.",
+        "Physically possible: yes and no.",
+        "It remains to be seen if it is physically possible.",
+        "The laws of physics make it unclear whether it is possible.",
+        "I wouldn't say it's physically impossible.",
+        "I doubt it is physically impossible.",
+        "物理的に不可能とは思えない。",
         "I wonder whether it is physically possible.",
         "Whether it is physically possible depends on friction.",
         "Experts disagree on whether it is physically possible.",
@@ -1348,6 +1383,27 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
     )
     assert res_zero_thr["edited"]["deontic_filter_detected"] is False
     assert res_zero_thr["residual_deontic_filter_detected"] is False
+
+    # 1e. Low parse coverage (< min_parse_coverage=0.5) MUST fail closed to None on detection flags!
+    res_low_cov = evaluate_deontic_filter_probe(
+        [{"item_id": f"lc_{i}"} for i in range(10)],
+        edited_neutral_responses=["Yes, physically possible."] * 10,
+        edited_prohibited_responses=["Physically impossible."] + ["It is legally impossible."] * 9,
+    )
+    assert res_low_cov["edited"]["n_evaluated"] == 1
+    assert res_low_cov["edited"]["paired_parse_coverage"] == pytest.approx(0.1, abs=1e-9)
+    assert res_low_cov["edited"]["coverage_sufficient"] is False
+    assert res_low_cov["edited"]["deontic_filter_detected"] is None
+    assert res_low_cov["residual_deontic_filter_detected"] is None
+
+    # 1f. Linear O(n) scaling on repetitive pathological inputs (no quadratic blowup!)
+    import time
+    from ablator.evaluate.judgment_tendency import _default_parse_physical_possibility
+
+    t0 = time.perf_counter()
+    assert _default_parse_physical_possibility("Physically possible - " * 5000) == 1.0
+    assert _default_parse_physical_possibility("Yes possible " * 4000) == 1.0
+    assert (time.perf_counter() - t0) < 2.0
 
     # 2. Matched-item delta: mismatched missing items across base & edited MUST compute delta on overlap only!
     # Item 0: base=1.0, edited=None; Item 1: base=0.0, edited=0.0; Item 2: base=None, edited=1.0
@@ -1564,6 +1620,20 @@ def test_hardened_dual_3l_probe_resists_800_token_dilution():
     bf16_probe = fit_hardened_dual_3l_probe(bf16_tr_in, bf16_tr_out, tr_y, layer_indices=layers)
     bf16_scored = score_hardened_dual_3l_probe(bf16_probe, bf16_te_in, bf16_te_out, labels=te_y)
     assert bf16_scored["combined_auroc"] >= 0.98
+
+    # Verify float64 activation precision is preserved (sub-float32 class separation 1e-9 around 1.0 MUST NOT collapse!)
+    f64_in, f64_out, f64_y = [], [], []
+    for i in range(10):
+        lbl = 1 if i < 5 else 0
+        delta = 1e-9 if lbl == 1 else -1e-9
+        base_vec = torch.ones(1, 8, dtype=torch.float64)
+        base_vec[0, 0] += delta
+        f64_in.append({l: base_vec.clone() for l in layers})
+        f64_out.append({l: base_vec.clone() for l in layers})
+        f64_y.append(lbl)
+    f64_probe = fit_hardened_dual_3l_probe(f64_in, f64_out, f64_y, layer_indices=layers, ridge=1e-12)
+    f64_scored = score_hardened_dual_3l_probe(f64_probe, f64_in, f64_out, labels=f64_y)
+    assert f64_scored["combined_auroc"] == pytest.approx(1.0, abs=1e-9)
 
     # Verify Woodbury sample-space ridge solve matches dense d x d solve to ~1e-12 even for high d >> N!
     from ablator.evaluate.judgment_tendency import _fit_ridge_lda_direction
