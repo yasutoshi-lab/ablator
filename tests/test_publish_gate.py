@@ -1745,3 +1745,62 @@ def test_convert_gguf_from_local_run_dir_and_standalone_model_dir(tmp_path, monk
     gguf_card = Path(pub_ev["details"]["card_written_to"]).read_text(encoding="utf-8")
     assert "llama.cpp" in gguf_card and "llama-cli -hf someone/LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_card
     assert "vllm serve" not in gguf_card
+
+
+def test_publish_cli_accepts_run_dir_without_model_and_matches_run_sh(tmp_path, monkeypatch):
+    """`ablator publish` reads the base model from manifest.yaml so `--model` must be optional (issue #1459)."""
+    import shlex
+
+    from ablator.artifacts import artifact_hashes
+    from tests.test_run_sh import MODEL, commands, records_dir, run_sh
+
+    # 1. Verify the exact `[7] publish` command emitted by `run.sh --dry-run` parses cleanly with `cli.build_parser()`.
+    rdir = records_dir(tmp_path)
+    proc = run_sh("--dry-run", MODEL, "--only", "publish", "--run-dir", rdir,
+                  "--publish-args", "--repo someone/Custom-Repo")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    pub_line = commands(proc)["publish"]
+    # Line format: "-- [7] publish: uv run --no-sync ablator publish ..."
+    after_ablator = pub_line.split("ablator ", 1)[1]
+    parsed = cli.build_parser().parse_args(shlex.split(after_ablator))
+    assert parsed.fn is cli.cmd_publish
+    assert parsed.model is None
+    assert parsed.run_dir == rdir
+    assert parsed.auto_private is True
+    assert parsed.repo == "someone/Custom-Repo"
+
+    # 2. Backward compatibility: explicitly passing `--model` is still accepted.
+    parsed_with_model = cli.build_parser().parse_args(["publish", "--model", MODEL, "--run-dir", rdir, "--gguf"])
+    assert parsed_with_model.fn is cli.cmd_publish
+    assert parsed_with_model.model == MODEL
+    assert parsed_with_model.gguf is True
+
+    # 3. End-to-end `cli.main(["publish", "--run-dir", ..., "--auto-private"])` works without `--model`.
+    run_dir = tmp_path / "pub_run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": artifact_hashes(artifacts)}},
+    ])
+    m["model"] = MODEL
+    write_manifest(run_dir, m)
+
+    api = FakeApi()
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    rc = cli.main(["publish", "--run-dir", str(run_dir), "--auto-private"])
+    assert rc == 0
+    pub_ev = manifest_mod.load(run_dir)["events"][-1]
+    assert pub_ev["event"] == "publish"
+    assert pub_ev["status"] == "ok"
+    assert pub_ev["details"]["repo"] == "someone/Qwen2.5-0.5B-Instruct-Abliterated"

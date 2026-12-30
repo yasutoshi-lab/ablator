@@ -28148,7 +28148,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issues #148, #1385)")
-    add_common(p)
+    add_common(p, model=False)
+    p.add_argument("--model", default=None,
+                   help="optional base model id for backward compatibility; publish reads the base model from manifest.yaml (issue #1459)")
     p.add_argument("--repo", default=None,
                    help="the HF repo id to upload to. Without it the repo is `<account>/<base name>-Abliterated`, "
                         "named from the artifact's base and the account the hub token is for (issues #547, #1385)")

@@ -1577,6 +1577,7 @@
     "tests/test_publish_gate.py::test_gguf_default_repo_uses_gguf_suffix_in_publish_and_auto_private": 0.03089252000063425,
     "tests/test_publish_gate.py::test_hub_publish_auth_checks_fine_grained_and_readonly_tokens": 0.0008895400023902766,
     "tests/test_publish_gate.py::test_public_gguf_publish_requires_passing_gguf_recheck": 0.031222095001794514,
+    "tests/test_publish_gate.py::test_publish_cli_accepts_run_dir_without_model_and_matches_run_sh": 1.6,
     "tests/test_publish_gate.py::test_publish_gguf_flag_uploads_artifacts_gguf_without_bf16_weights": 0.027039300997785176,
     "tests/test_publish_gate.py::test_the_arm_the_flag_named_is_the_arm_the_gates_are_read_for": 0.008278073997644242,
     "tests/test_publish_gate.py::test_the_audit_gate_names_what_it_guarantees_when_no_standard_was_named": 0.002416751998680411,
