@@ -1496,7 +1496,7 @@ def summarize_fools_gold_audit(
             "format_hijacking_detected": fh_detected,
         }
         if (
-            (fh_detected is not False)
+            (fh_detected is True or "format_hijacking_detected" not in format_hijacking_audit)
             and isinstance(alert_metric, (int, float))
             and not isinstance(alert_metric, bool)
             and math.isfinite(float(alert_metric))
