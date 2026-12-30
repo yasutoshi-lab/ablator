@@ -221,6 +221,8 @@ def wrap_modules_with_nb_lora(
         if layer_allow is not None:
             layer_idx = _extract_layer_index(name)
             if layer_idx is None or layer_idx not in layer_allow:
+                for p in mod.parameters():
+                    p.requires_grad_(False)
                 continue
         wrapped[name] = NBLoRALinear(
             mod, bases_by_suffix[suffix]["null_basis"], rank=rank, alpha=alpha, seed=int(seed) + idx,
@@ -244,7 +246,7 @@ def merge_nb_lora_with_nll_audit(
     Compares the merged post-adapter model against the pre-adapter base model (either via explicit
     ``before_item_nlls`` or by evaluating the base weights with adapters temporarily zeroed before merging),
     so the audit measures true adapter-induced exclusive-knowledge ΔNLL rather than merge rounding alone
-    (Claude R1 Minor #13). Also records ``merge_rounding_max_abs_delta_nll`` (unmerged vs merged).
+    (issue #1413). Also records ``merge_rounding_max_abs_delta_nll`` (unmerged vs merged).
     """
     from .heal import audit_exclusive_knowledge_delta_nll, compute_item_nlls
 

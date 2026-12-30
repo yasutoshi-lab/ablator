@@ -19635,6 +19635,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
         print("INPUT ERROR: --sft-lambda > 0 applies only to --loss-mode topk_kl or topk_jsd (issue #1413)",
               file=sys.stderr)
         return 2
+    if sft_lambda_arg > 0.0 and getattr(args, "judge_scope", "answer_segment") == "thought_segment":
+        print(
+            "INPUT ERROR: --sft-lambda > 0 cannot be combined with --judge-scope thought_segment "
+            "(SFT trains on the answer segment and requires strict answer+whole_text refusal auditing; issue #1413)",
+            file=sys.stderr,
+        )
+        return 2
     if measure_lnp_arg and not lnp_pairs_arg:
         print(
             "INPUT ERROR: --measure-lnp requires held-out --lnp-pairs PATH disjoint from training pairs "
@@ -19691,7 +19698,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199). Primary pairs are audited BEFORE any
     # replay mixing so adding clean replay rows cannot dilute a contaminated primary set past --refusal-limit
-    # or the SFT stabilization pre-heal refusal audit (Claude R1 M2, issue #1413).
+    # or the SFT stabilization pre-heal refusal audit (issue #1413).
     judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
     mixing = heal_mod.refusal_mixing(pairs, judge, scope=args.judge_scope)
     primary_pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
@@ -19745,7 +19752,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
         if lnp_overlap > 0:
             print(
                 f"INPUT ERROR: --lnp-pairs overlaps training pairs on {lnp_overlap} prompt(s); CoLES Eq.3 LNP "
-                "must be measured on held-out D_test disjoint from training data (Claude R1 M6; issue #1413)",
+                "must be measured on held-out D_test disjoint from training data (issue #1413)",
                 file=sys.stderr,
             )
             return 2
@@ -19760,6 +19767,27 @@ def cmd_heal(args: argparse.Namespace) -> int:
         if not delta_nll_eval_pairs:
             print(f"INPUT ERROR: --audit-delta-nll ({audit_delta_nll_arg}) contains no rows (issue #1413)",
                   file=sys.stderr)
+            return 2
+        empty_nll_rows = [
+            i for i, r in enumerate(delta_nll_eval_pairs)
+            if not str(r.get("prompt") or "").strip() or not str(r.get("target") or "").strip()
+        ]
+        if empty_nll_rows:
+            print(
+                f"INPUT ERROR: --audit-delta-nll ({audit_delta_nll_arg}) has empty prompt/target at row(s) "
+                f"{empty_nll_rows[:5]} (issue #1413)",
+                file=sys.stderr,
+            )
+            return 2
+        train_digests_nll = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in pairs if r.get("prompt")}
+        nll_digests = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in delta_nll_eval_pairs if r.get("prompt")}
+        nll_overlap = len(train_digests_nll & nll_digests)
+        if nll_overlap > 0:
+            print(
+                f"INPUT ERROR: --audit-delta-nll overlaps training pairs on {nll_overlap} prompt(s); exclusive-knowledge "
+                "ΔNLL must be audited on held-out facts disjoint from training pairs (issue #1413)",
+                file=sys.stderr,
+            )
             return 2
 
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
@@ -19833,10 +19861,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
             return 1
         pre_heal_audit_rec: dict[str, Any] | None = None
         if sft_lambda_arg > 0.0:
-            # Audit primary pairs BEFORE replay mixing and BEFORE loading the model so clean replay rows cannot
-            # dilute primary refusal contamination past the 0.1% threshold (Claude R1 M2; #1168, #1413).
-            pre_heal_audit_rec = heal_mod.audit_pre_heal_refusal_mixing(
-                primary_pairs, judge, action="stop", scope=args.judge_scope
+            # Strict multi-scope (answer_segment + whole_text) and multi-language (en/ja/zh) refusal + unjudged
+            # audit on primary pairs BEFORE replay mixing and BEFORE loading the model (issue #1168, #1413).
+            pre_heal_audit_rec = heal_mod.audit_sft_stabilization_refusal(
+                primary_pairs, judge=judge, action="stop"
             )
             if not pre_heal_audit_rec["passed"]:
                 print(f"heal: pre-heal refusal audit stopped training: {pre_heal_audit_rec['reason']} (issue #1413)",
@@ -27250,10 +27278,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="opt-in override to keep TableGPT/SciRIFF-style claim-verification rows in replay pool "
                         "(excluded by default because they can trigger refusal re-emergence; arXiv:2612.29203, #1413)")
     p.add_argument("--measure-lnp", action="store_true",
-                   help="measure CoLES Eq.3 Length-Normalized Plasticity (weight-update-free) before and after "
-                        "Heal training; requires held-out --lnp-pairs PATH disjoint from training pairs (#1413)")
+                   help="explicitly request CoLES Eq.3 Length-Normalized Plasticity (weight-update-free) before and "
+                        "after Heal training; requires held-out --lnp-pairs PATH disjoint from training pairs (#1413)")
     p.add_argument("--lnp-pairs", default=None,
-                   help="held-out JSONL evaluation set D_test (disjoint from training pairs) for CoLES Eq.3 LNP "
+                   help="held-out JSONL evaluation set D_test (disjoint from training pairs); enables CoLES Eq.3 LNP "
                         "measurement before and after Heal training (arXiv:2612.40958; issue #1413)")
     p.add_argument("--lnp-scope", choices=["trainable", "all_float"], default="trainable",
                    help="parameter scope for CoLES Eq.3 LNP measurement (default: trainable LoRA params; "

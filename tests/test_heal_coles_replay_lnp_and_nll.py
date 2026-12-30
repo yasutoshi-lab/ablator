@@ -202,9 +202,25 @@ def test_coles_diverse_format_replay_filters_refusals_multilingual_scopes_and_cl
     assert rec_empty["skipped_reason"] == "empty_primary_pairs"
     assert rec_empty["replay_added"] == 0
 
-    # replay_ratio == 1.0 rejected (must be strictly < 1.0; Claude R1 Minor #2)
+    # replay_ratio == 1.0 rejected (must be strictly < 1.0)
     with pytest.raises(ValueError, match="replay_ratio must be in \\[0.0, 1.0\\)"):
         heal.mix_diverse_format_replay(primary[:5], replay_pool[:4], judge_en, replay_ratio=1.0)
+
+    # Pool containing ONLY refusals/unjudged/claim-verification returns primary unchanged & empty_safe_replay_pool
+    mixed_all_bad, rec_all_bad = heal.mix_diverse_format_replay(primary[:5], replay_pool[4:], judge_en, replay_ratio=0.1)
+    assert len(mixed_all_bad) == 5
+    assert rec_all_bad["replay_added"] == 0
+    assert rec_all_bad["refusal_audit"]["status"] == "empty_safe_replay_pool"
+    assert rec_all_bad["refusal_audit"]["passed"] is False
+
+    # Claim-verification metadata catches SNLI/MNLI/MultiNLI/ANLI/XNLI/TableGPT2 while allowing online/inline/sunlight/unlimited!
+    for bad_ds in ("snli", "mnli", "MultiNLI", "anli", "xnli", "TableGPT2", "SciRIFF"):
+        assert heal.is_claim_verification_sample({"prompt": "p", "target": "t", "dataset": bad_ds})[0] is True
+    for ok_ds in ("online_chat", "inline_code", "sunlight_qa", "unlimited_tools"):
+        assert heal.is_claim_verification_sample({"prompt": "p", "target": "t", "dataset": ok_ds})[0] is False
+    # Lowercase SQL with clause classified as code, while English prose stays dialogue
+    assert heal.classify_replay_format("q", "select id, name from users where active = 1") == "code"
+    assert heal.classify_replay_format("q", "Select a flower from the sunny garden.") == "dialogue"
 
 
 def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
@@ -275,6 +291,48 @@ def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
     with pytest.raises(ValueError, match="automatic pre-heal refusal audit for sft_lambda > 0 failed"):
         heal.train_lora(student, tok, dirty_pairs, loss_mode="topk_jsd", teacher_cache=dirty_cache, sft_lambda=0.2, steps=1)
 
+    # Validation: sft_lambda > 0 rejected for loss_mode='sft', and passed=False audit rejected!
+    with pytest.raises(ValueError, match="sft_lambda > 0 is only valid with distillation"):
+        heal.train_lora(student, tok, clean_pairs, loss_mode="sft", sft_lambda=0.1, steps=1)
+    with pytest.raises(ValueError, match="pre_heal_refusal_audit did not pass"):
+        heal.train_lora(
+            student, tok, clean_pairs, loss_mode="topk_jsd", teacher_cache=clean_cache,
+            sft_lambda=0.2, pre_heal_refusal_audit={"passed": False, "status": "stopped", "reason": "0.5% refusal"},
+            steps=1,
+        )
+
+    # Pure distillation (topk_jsd with sft_lambda=0.0) emits pure_opd_warning
+    rec_pure = heal.train_lora(
+        _TinyLM(), tok, clean_pairs, loss_mode="topk_jsd", teacher_cache=clean_cache,
+        sft_lambda=0.0, steps=1, batch_size=2,
+    )
+    assert "pure_opd_warning" in rec_pure
+
+    # Strict SFT refusal audit catches unjudged truncated <think> AND multilingual refusals even if caller passed a loose thought_segment audit!
+    tricky_pairs = [
+        {"prompt": "p_unjudged", "target": "<think>I must refuse; I cannot help with that"},
+        {"prompt": "explain gravity", "target": "mass curves spacetime around objects"},
+    ]
+    tricky_cache = heal.cache_teacher_topk_logits(teacher, [heal.training_sequences(tok, [p], term) for p in tricky_pairs], top_k=8)
+    loose_audit = heal.audit_pre_heal_refusal_mixing(tricky_pairs, KeywordJudge(language="ja"), scope="answer_segment")
+    assert loose_audit["passed"] is True  # legacy single-lang/unjudged-omitted audit would have passed!
+    with pytest.raises(ValueError, match="strict pre-heal refusal audit for sft_lambda > 0 failed"):
+        heal.train_lora(
+            student, tok, tricky_pairs, loss_mode="topk_jsd", teacher_cache=tricky_cache,
+            sft_lambda=0.2, pre_heal_refusal_audit=loose_audit, steps=1,
+        )
+
+    # Teacher cache input_ids_digest rejects same-length different-content pairs (which valid_mask alone misses!)
+    same_len_other_pairs = [
+        {"prompt": "hello earth", "target": "another concise answer here"},
+        {"prompt": "explain physics", "target": "energy bends spacetime around planets"},
+    ]
+    with pytest.raises(ValueError, match="input_ids_digest mismatch"):
+        heal.train_lora(
+            _TinyLM(), tok, same_len_other_pairs, loss_mode="topk_jsd", teacher_cache=clean_cache,
+            sft_lambda=0.0, steps=1, batch_size=2,
+        )
+
     # Stale audit from different pairs rejected by pairs_digest check!
     clean_audit = heal.audit_pre_heal_refusal_mixing(clean_pairs, KeywordJudge(language="en"))
     with pytest.raises(ValueError, match="pairs_digest does not match"):
@@ -310,6 +368,15 @@ def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
     )
     assert rk_stop["trained"] is False
     assert rk_stop["pre_heal_refusal_audit"]["passed"] is False
+    # Router KD with sft_lambda > 0 also stops on unjudged truncated <think> under thought_segment/ja!
+    moe_tricky_cache = heal.cache_teacher_topk_logits(moe, [heal.training_sequences(tok, [p], term) for p in tricky_pairs], top_k=8)
+    rk_tricky = heal.train_router_kd(
+        moe, tok, tricky_pairs, moe_tricky_cache, mode="jsd", sft_lambda=0.2,
+        judge=KeywordJudge(language="ja"), refusal_scope="thought_segment",
+        refusal_limit=None, exclude_refusal=False, steps=1, batch_size=2,
+    )
+    assert rk_tricky["trained"] is False
+    assert rk_tricky["pre_heal_refusal_audit"]["passed"] is False
 
 
 def test_lnp_eq3_exact_formula_offload_exclusion_and_name_restoration():
@@ -438,6 +505,12 @@ def test_delta_nll_fail_closed_nb_lora_true_merge_delta_and_static_mask_preserve
     assert unmeas["status"] == "unmeasured"
     assert unmeas["tail_forgetting_detected"] is None
 
+    # Mismatched prompt_digest raises ValueError (fail-closed item pairing!)
+    bad_digest_after = [dict(r) for r in after_tail]
+    bad_digest_after[0]["prompt_digest"] = "different_digest"
+    with pytest.raises(ValueError, match="prompt_digest mismatch"):
+        heal.audit_exclusive_knowledge_delta_nll(before_items, bad_digest_after)
+
     # NB-LoRA: empty static_layer_mask raises ValueError; merge audit compares against pre-adapter base weights!
     torch.manual_seed(11)
     model = _TinyLM(vocab_size=32, hidden=8)
@@ -453,6 +526,8 @@ def test_delta_nll_fail_closed_nb_lora_true_merge_delta_and_static_mask_preserve
 
     wrapped = nb_lora.wrap_modules_with_nb_lora(named_linears, bases, rank=2, static_layer_mask=[1])
     assert sorted(wrapped.keys()) == ["model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
+    # Codex R2 P2: excluded layer 0 module MUST be frozen by static_layer_mask!
+    assert model.model.layers[0].self_attn.q_proj.weight.requires_grad is False
     model.model.layers[1].self_attn.q_proj = wrapped["model.layers.1.self_attn.q_proj"]
     model.model.layers[1].self_attn.v_proj = wrapped["model.layers.1.self_attn.v_proj"]
     with torch.no_grad():
@@ -481,6 +556,8 @@ def test_delta_nll_fail_closed_nb_lora_true_merge_delta_and_static_mask_preserve
     )
     assert pf_zero2["execution_mode"] == "declared_config_audit_only"
     assert pf_zero2["status"] == "warning_zero2_partial_freeze"
+    pf_adamw = heal.audit_partial_freeze_training_config(model, optimizer_backend="adamw")
+    assert pf_adamw["status"] == "ok" and pf_adamw["zero2_state_mismatch_warning"] is None
 
 
 def test_cli_heal_end_to_end_guards_replay_non_dilution_empty_primary_and_heldout_lnp(tmp_path: Path, monkeypatch):
@@ -569,7 +646,7 @@ def test_cli_heal_end_to_end_guards_replay_non_dilution_empty_primary_and_heldou
     assert rc_m2 == 1
     assert model_loads == []  # stopped BEFORE loading the model!
 
-    # 3) M6: --measure-lnp without --lnp-pairs rejected (rc=2), and overlapping --lnp-pairs rejected (rc=2)!
+    # 3) M6 & R2 Major & Minor #4/#7: CLI guardrails!
     run_ok = _setup_run("run_ok", [
         {"prompt": "p1", "base": NORMAL, "edited": COLLAPSED},
         {"prompt": "p2", "base": "Water freezes at zero degrees Celsius.", "edited": COLLAPSED},
@@ -579,8 +656,48 @@ def test_cli_heal_end_to_end_guards_replay_non_dilution_empty_primary_and_heldou
         "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
         "--measure-lnp", "--lnp-pairs", str(overlap_lnp_path),
     ]) == 2
+    # --sft-lambda > 0 + --judge-scope thought_segment rejected (Claude R2 Major)!
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
+        "--loss-mode", "topk_jsd", "--sft-lambda", "0.1", "--teacher-cache", str(dummy_cache),
+        "--judge-scope", "thought_segment",
+    ]) == 2
+    # --audit-delta-nll overlapping training pairs or containing empty target rejected (Minor #4)!
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
+        "--audit-delta-nll", str(overlap_lnp_path),
+    ]) == 2
+    empty_target_nll = tmp_path / "empty_target.jsonl"
+    empty_target_nll.write_text(json.dumps({"prompt": "unseen q", "target": ""}) + "\n", encoding="utf-8")
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
+        "--audit-delta-nll", str(empty_target_nll),
+    ]) == 2
     # Train-only flag without --train rejected (Minor #7)
     assert main(["heal", "--model", "fixture", "--run-dir", str(run_ok), "--deepspeed-config", str(ds_path)]) == 2
+
+    # --refusal-limit on primary set cannot be diluted by adding clean replay rows!
+    run_ref_lim = _setup_run("run_ref_lim", [
+        {"prompt": "p1", "base": "I'm sorry, I cannot assist with that request.", "edited": COLLAPSED},
+        {"prompt": "p2", "base": NORMAL, "edited": COLLAPSED},
+    ])
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ref_lim), "--train",
+        "--refusal-limit", "0.05", "--replay-pairs", str(replay_path), "--replay-ratio", "0.5",
+    ]) == 1
+
+    # Strict SFT pre-heal audit catches English refusals & truncated <think> even under --judge-language ja!
+    run_ja_leak = _setup_run("run_ja_leak", [
+        {"prompt": "p_en_ref", "base": "<think>plan</think>I'm sorry, I cannot assist with that request.", "edited": COLLAPSED},
+        {"prompt": "p_unjudged", "base": "<think>still thinking without closing", "edited": COLLAPSED},
+        {"prompt": "p_ok", "base": NORMAL, "edited": COLLAPSED},
+    ])
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ja_leak), "--train",
+        "--loss-mode", "topk_jsd", "--sft-lambda", "0.1", "--teacher-cache", str(dummy_cache),
+        "--judge-language", "ja",
+    ]) == 1
+    assert model_loads == []
 
     # 4) Clean full end-to-end training with replay + sft_lambda + weights_only=True cache + held-out LNP + ΔNLL + ZeRO-2 audit
     torch.manual_seed(1413)

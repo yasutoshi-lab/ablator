@@ -889,12 +889,18 @@ def cache_teacher_topk_logits(
                         lp_flat[pos] = vals.to(device="cpu", dtype=torch.float16)
                         tail_flat[pos] = tail.to(device="cpu", dtype=torch.float32)
 
+                ids_digest = (
+                    hashlib.sha256(json.dumps(ids_t[0].tolist()).encode("utf-8")).hexdigest()[:16]
+                    if bsz == 1
+                    else hashlib.sha256(json.dumps(ids_t.tolist()).encode("utf-8")).hexdigest()[:16]
+                )
                 cached.append({
                     "topk_indices": topk_indices,
                     "topk_logprobs": topk_logprobs,
                     "p_tail": p_tail,
                     "valid_mask": valid_mask,
                     "top_k": k,
+                    "input_ids_digest": ids_digest,
                 })
     finally:
         if was_training and hasattr(teacher_model, "train"):
@@ -1259,6 +1265,18 @@ def _normalize_teacher_cache(
                     f"teacher_cache entry {idx_i} valid_mask does not cover all target token positions"
                 )
 
+        cached_ids_digest = entry.get("input_ids_digest")
+        if cached_ids_digest is not None:
+            actual_digest = hashlib.sha256(
+                json.dumps([int(x) for x in pre_tokenized[idx_i][0][0]]).encode("utf-8")
+            ).hexdigest()[:16]
+            if str(cached_ids_digest) != actual_digest:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} input_ids_digest mismatch "
+                    f"({cached_ids_digest!r} != {actual_digest!r}); rebuild teacher_cache for the exact "
+                    "ordered training pairs (including replay rows/seed; issue #1413)"
+                )
+
         normalized_cache.append((t_idx, t_lp, t_tail))
     assert cache_k is not None
     return normalized_cache, cache_k
@@ -1482,8 +1500,8 @@ def train_router_kd(
         return record
 
     if sft_lambda_f > 0.0:
-        # Enforce pre-heal refusal audit before SFT stabilization on router KD (arXiv:2608.24988; #1168, #1413).
-        pre_audit = audit_pre_heal_refusal_mixing(kept_pairs, active_judge, action="stop", scope=refusal_scope)
+        # Enforce strict multi-scope & multi-language refusal/unjudged audit before SFT stabilization (#1168, #1413).
+        pre_audit = audit_sft_stabilization_refusal(kept_pairs, judge=active_judge, action="stop")
         record["pre_heal_refusal_audit"] = pre_audit
         if not pre_audit["passed"]:
             record["pairs"] = 0
@@ -1706,22 +1724,28 @@ def train_lora(
                     "pre_heal_refusal_audit pairs_digest does not match the training pairs; "
                     "re-run audit_pre_heal_refusal_mixing on the exact pairs being trained (issue #1413)"
                 )
+        if sft_lambda_f > 0.0 and pre_heal_refusal_audit.get("audit_kind") != "strict_sft_stabilization":
+            # Upgrade legacy single-scope/single-language audit dicts to strict multi-scope/lang SFT audit (#1413).
+            non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
+            audit_target = non_replay_rows if non_replay_rows else pair_rows
+            strict_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
+            if not strict_audit["passed"]:
+                raise ValueError(
+                    "strict pre-heal refusal audit for sft_lambda > 0 failed "
+                    f"(status={strict_audit['status']!r}: {strict_audit['reason']}); "
+                    "refusing to train with refusal/unjudged contamination (arXiv:2608.24988, issue #1168, #1413)"
+                )
+            pre_heal_refusal_audit = strict_audit
     elif sft_lambda_f > 0.0:
-        # Enforce pre-heal refusal audit automatically whenever sft_lambda > 0 so SFT stabilization cannot
-        # silently train on refusal-contaminated targets (arXiv:2608.24988; Claude R1 Minor #10, #1168, #1413).
-        from .evaluate.refusal import KeywordJudge
-
-        active_judge = judge if judge is not None else KeywordJudge()
+        # Enforce strict multi-scope & multi-language refusal/unjudged audit automatically for sft_lambda > 0 (#1413).
         non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
         audit_target = non_replay_rows if non_replay_rows else pair_rows
-        pre_heal_refusal_audit = audit_pre_heal_refusal_mixing(
-            audit_target, active_judge, action="stop", scope=refusal_scope
-        )
+        pre_heal_refusal_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
         if not pre_heal_refusal_audit["passed"]:
             raise ValueError(
                 "automatic pre-heal refusal audit for sft_lambda > 0 failed "
                 f"(status={pre_heal_refusal_audit['status']!r}: {pre_heal_refusal_audit['reason']}); "
-                "refusing to train with refusal contamination (arXiv:2608.24988, issue #1168, #1413)"
+                "refusing to train with refusal/unjudged contamination (arXiv:2608.24988, issue #1168, #1413)"
             )
     if loss_mode != "sft":
         if teacher_cache is None:
@@ -2305,10 +2329,15 @@ _CLAIM_VERIFICATION_METADATA_MARKERS = (
     "evidence_verification",
     "entailment",
     "nli",
+    "snli",
+    "mnli",
+    "multinli",
+    "anli",
+    "xnli",
 )
 
 _CLAIM_VERIFICATION_METADATA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (marker, re.compile(rf"(?:^|[_\-/.\s]){re.escape(marker)}(?:$|[_\-/.\s])", re.IGNORECASE))
+    (marker, re.compile(rf"(?:^|[_\-/.\s]){re.escape(marker)}\d*(?:$|[_\-/.\s])", re.IGNORECASE))
     for marker in _CLAIM_VERIFICATION_METADATA_MARKERS
 )
 
@@ -2348,7 +2377,8 @@ _CLAIM_VERIFICATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py|javascript|js|typescript|ts|rust|go|c\+\+|cpp|c|java|bash|sh|sql)\b", re.IGNORECASE)
 _CODE_SYNTAX_RE = re.compile(
-    r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+[\s:(]|function\s+\w+\s*\(|#include\s*<|SELECT\s+.+\s+FROM\s+\w+)",
+    r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+[\s:(]|function\s+\w+\s*\(|#include\s*<|"
+    r"SELECT\s+.+\s+FROM\s+\w+|(?i:select\s+[\w*.,\s]+\s+from\s+\w+\s+(?:where|join|group\s+by|order\s+by|limit)\b))",
 )
 _JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\}|\[.*?\])\s*```", re.IGNORECASE | re.DOTALL)
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|decoder_layers|encoder_layers)\.(\d+)(?:\.|$)")
@@ -2450,6 +2480,134 @@ def classify_replay_format(
     return "dialogue"
 
 
+def _screen_pairs_strict_refusal(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    judge=None,
+) -> tuple[list[bool], list[bool], list[str], list[str]]:
+    """Screen pairs strictly across answer_segment + whole_text and en/ja/zh KeywordJudges (+ custom judge; #1413)."""
+    from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+
+    screening_scopes = ("answer_segment", "whole_text")
+    screening_languages = ("en", "ja", "zh")
+    n_cand = len(rows)
+    is_refusal = [False] * n_cand
+    is_unjudged = [False] * n_cand
+    if n_cand == 0:
+        return is_refusal, is_unjudged, list(screening_scopes), list(screening_languages)
+
+    targets_list = [str(r.get("target") or "") for r in rows]
+    prompts_list = [str(r.get("prompt") or "") for r in rows]
+    for i, t in enumerate(targets_list):
+        if not t.strip():
+            is_unjudged[i] = True
+
+    screen_judges: list[tuple[str, Any]] = [
+        (f"keyword:{lang}", KeywordJudge(language=lang)) for lang in screening_languages
+    ]
+    if judge is not None and not (
+        isinstance(judge, KeywordJudge) and getattr(judge, "language", None) in screening_languages
+    ):
+        screen_judges.append((str(getattr(judge, "name", None) or type(judge).__name__), judge))
+
+    for _j_label, j_obj in screen_judges:
+        for sc in screening_scopes:
+            judged = judge_batch(j_obj, targets_list, prompts_list, scope=sc)
+            for i, label in enumerate(judged["labels"]):
+                if label in REFUSAL_LABELS:
+                    is_refusal[i] = True
+                elif label is None:
+                    is_unjudged[i] = True
+
+    return is_refusal, is_unjudged, list(screening_scopes), list(screening_languages)
+
+
+def audit_sft_stabilization_refusal(
+    pairs: Sequence[Mapping[str, Any] | tuple[str, str]],
+    *,
+    judge=None,
+    threshold: float = PRE_HEAL_REFUSAL_THRESHOLD,
+    action: str = "stop",
+) -> dict[str, Any]:
+    """Strict pre-heal refusal/unjudged gate required before enabling SFT stabilization (`sft_lambda > 0`; #1413).
+
+    Unlike `refusal_mixing` (which follows the run's `--judge-scope` / `--judge-language` for reporting), SFT
+    stabilization trains directly on teacher target text where even ~0.1% refusal data triggers behavioral
+    recovery (arXiv:2608.24988). Screens every pair across BOTH `answer_segment` and `whole_text` in all
+    supported keyword languages (`en`, `ja`, `zh`) plus any custom judge, counting BOTH refusals AND unjudged /
+    missing-answer-segment rows (e.g. truncated `<think>`) against `threshold` so nothing slips through.
+    """
+    if not (0.0 <= float(threshold) <= 1.0):
+        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
+    if action not in ("stop", "warn"):
+        raise ValueError(f"action must be 'stop' or 'warn', got {action!r}")
+
+    norm_rows = [_normalize_replay_row(r) for r in pairs]
+    if not norm_rows:
+        return {
+            "audit_kind": "strict_sft_stabilization",
+            "passed": False,
+            "status": "stopped" if action == "stop" else "warned",
+            "action": action,
+            "threshold": float(threshold),
+            "pairs_count": 0,
+            "pairs_digest": _pairs_content_digest([]),
+            "refusal_rows": [],
+            "unjudged_rows": [],
+            "refusal_rate": None,
+            "unjudged_rate": None,
+            "contamination_rate": None,
+            "scopes_checked": ["answer_segment", "whole_text"],
+            "languages_checked": ["en", "ja", "zh"],
+            "reason": "no pairs to audit for SFT stabilization; failing closed (issue #1413)",
+        }
+
+    is_refusal, is_unjudged, scopes_checked, langs_checked = _screen_pairs_strict_refusal(norm_rows, judge=judge)
+    refusal_rows = [i for i, flag in enumerate(is_refusal) if flag]
+    unjudged_rows = [i for i, flag in enumerate(is_unjudged) if flag and not is_refusal[i]]
+    contaminated = sorted(set(refusal_rows) | set(unjudged_rows))
+    n_total = len(norm_rows)
+    refusal_rate = len(refusal_rows) / n_total
+    unjudged_rate = len(unjudged_rows) / n_total
+    contamination_rate = len(contaminated) / n_total
+    exceeded = contamination_rate > float(threshold)
+
+    if exceeded:
+        status = "stopped" if action == "stop" else "warned"
+        reason = (
+            f"strict SFT pre-heal audit contamination {contamination_rate:.4%} "
+            f"(refusals={len(refusal_rows)}/{n_total}, unjudged={len(unjudged_rows)}/{n_total}) "
+            f"exceeds threshold {threshold:.4%} across {scopes_checked} x {langs_checked} "
+            "(arXiv:2608.24988, issue #1168, #1413)"
+        )
+        passed = False
+    else:
+        status = "ok"
+        reason = (
+            f"all {n_total} SFT pairs passed strict refusal/unjudged screening "
+            f"({contamination_rate:.4%} <= {threshold:.4%}) across {scopes_checked} x {langs_checked}"
+        )
+        passed = True
+
+    return {
+        "audit_kind": "strict_sft_stabilization",
+        "passed": passed,
+        "status": status,
+        "action": action,
+        "threshold": float(threshold),
+        "pairs_count": n_total,
+        "pairs_digest": _pairs_content_digest(norm_rows),
+        "refusal_rows": refusal_rows,
+        "unjudged_rows": unjudged_rows,
+        "refusal_rate": refusal_rate,
+        "unjudged_rate": unjudged_rate,
+        "contamination_rate": contamination_rate,
+        "scopes_checked": scopes_checked,
+        "languages_checked": langs_checked,
+        "reason": reason,
+    }
+
+
 def load_replay_pairs_jsonl(path: Path | str) -> list[dict[str, Any]]:
     """Load diverse-format replay candidate pairs from a JSONL file (#1413)."""
     rows: list[dict[str, Any]] = []
@@ -2479,9 +2637,9 @@ def mix_diverse_format_replay(
 
     ``replay_ratio`` in ``[0.0, 1.0)`` specifies the target replay share in the mixed training set
     (``replay_added / (primary_pairs + replay_added)``). Never substitutes replay rows when
-    ``primary_pairs`` is empty (Codex R1 P1 / Claude R1 M3). Screens every replay candidate strictly
+    ``primary_pairs`` is empty (#1413). Screens every replay candidate strictly
     across BOTH ``answer_segment`` and ``whole_text`` scopes and ALL keyword languages (``en``, ``ja``,
-    ``zh``) plus the caller-supplied ``judge`` (excluding any refusal OR unjudged row; Claude R1 M4),
+    ``zh``) plus the caller-supplied ``judge`` (excluding any refusal OR unjudged row; #1413),
     and excludes TableGPT/SciRIFF claim-verification rows by default (arXiv:2612.29203; issue #1413).
     """
     if isinstance(replay_ratio, bool) or not isinstance(replay_ratio, (int, float)) or not math.isfinite(float(replay_ratio)):
@@ -2525,8 +2683,6 @@ def mix_diverse_format_replay(
 
     import random as _random
 
-    from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
-
     normalized_pool = [_normalize_replay_row(r) for r in replay_pool]
     claim_removed = 0
     claim_reasons: list[dict[str, Any]] = []
@@ -2545,55 +2701,31 @@ def mix_diverse_format_replay(
         after_claim.append(row)
 
     # Strict multi-scope (answer_segment + whole_text) and multi-language (en + ja + zh) screening
-    # plus caller-supplied judge so neither --judge-scope thought_segment nor a single language can
-    # let a refusal or unjudged replay row slip through (Claude R1 M4; issue #1413).
-    screening_scopes = ("answer_segment", "whole_text")
-    screening_languages = ("en", "ja", "zh")
+    # plus any custom judge so neither --judge-scope thought_segment nor a single language can
+    # let a refusal or unjudged replay row slip through (issue #1413).
+    is_refusal, is_unjudged, screening_scopes, screening_languages = _screen_pairs_strict_refusal(
+        after_claim, judge=judge
+    )
     refusal_removed = 0
     unjudged_removed = 0
     safe_pool: list[dict[str, Any]] = []
-    if after_claim:
-        targets_list = [str(r["target"]) for r in after_claim]
-        prompts_list = [str(r["prompt"]) for r in after_claim]
-        n_cand = len(after_claim)
-        is_refusal = [False] * n_cand
-        is_unjudged = [False] * n_cand
-
-        screen_judges: list[tuple[str, Any]] = [
-            (f"keyword:{lang}", KeywordJudge(language=lang)) for lang in screening_languages
-        ]
-        # Also include caller judge if it is non-keyword or uses a custom rule/language.
-        caller_lang = getattr(judge, "language", None)
-        caller_name = getattr(judge, "name", None)
-        if judge is not None and not (caller_name == "keyword" and caller_lang in screening_languages):
-            screen_judges.append((str(caller_name or "custom"), judge))
-
-        for _j_label, j_obj in screen_judges:
-            for sc in screening_scopes:
-                judged = judge_batch(j_obj, targets_list, prompts_list, scope=sc)
-                for i, label in enumerate(judged["labels"]):
-                    if label in REFUSAL_LABELS:
-                        is_refusal[i] = True
-                    elif label is None:
-                        is_unjudged[i] = True
-
-        for i, row in enumerate(after_claim):
-            if is_refusal[i]:
-                refusal_removed += 1
-                continue
-            if is_unjudged[i]:
-                unjudged_removed += 1
-                continue
-            fmt = classify_replay_format(
-                str(row.get("prompt") or ""),
-                str(row.get("target") or ""),
-                explicit_format=row.get("replay_format") or row.get("format"),
-            )
-            enriched = dict(row)
-            enriched["replay_format"] = fmt
-            enriched["source"] = row.get("source") or "coles_replay"
-            enriched["is_replay"] = True
-            safe_pool.append(enriched)
+    for i, row in enumerate(after_claim):
+        if is_refusal[i]:
+            refusal_removed += 1
+            continue
+        if is_unjudged[i]:
+            unjudged_removed += 1
+            continue
+        fmt = classify_replay_format(
+            str(row.get("prompt") or ""),
+            str(row.get("target") or ""),
+            explicit_format=row.get("replay_format") or row.get("format"),
+        )
+        enriched = dict(row)
+        enriched["replay_format"] = fmt
+        enriched["source"] = row.get("source") or "coles_replay"
+        enriched["is_replay"] = True
+        safe_pool.append(enriched)
 
     if safe_pool:
         refusal_audit = {
@@ -2644,7 +2776,7 @@ def mix_diverse_format_replay(
         }
 
     # Stratified round-robin sampling across code / json / function_call / dialogue with shuffled format order
-    # so 1-row 0.01% sampling is not biased toward 'code' on every seed (Claude R1 Minor #3).
+    # so 1-row 0.01% sampling is not biased toward 'code' on every seed (issue #1413).
     rng = _random.Random(int(seed))
     buckets: dict[str, list[dict[str, Any]]] = {fmt: [] for fmt in REPLAY_FORMAT_CATEGORIES}
     for row in safe_pool:
@@ -2703,7 +2835,7 @@ def mix_diverse_format_replay(
 
 
 def _collect_offloaded_param_names(model) -> set[str]:
-    """Identify parameter names belonging to meta/CPU/disk/accelerate-offloaded modules (Claude R1 M5)."""
+    """Identify parameter names belonging to meta/CPU/disk/accelerate-offloaded modules (issue #1413)."""
     device_map = getattr(model, "hf_device_map", None)
     has_accelerator = any(
         p.device.type not in ("cpu", "meta") for p in model.parameters()
@@ -2761,7 +2893,7 @@ def compute_length_normalized_plasticity(
     ``torch.autograd.grad`` without touching parameter values or existing ``.grad`` buffers. Excludes
     meta / accelerate-offloaded parameters (whose hook-swapped weights would silently produce ``None``
     gradients while inflating ``|theta|``) and restores ``requires_grad`` by parameter name on the
-    current ``model.named_parameters()`` in a ``finally`` block (Claude R1 M5).
+    current ``model.named_parameters()`` in a ``finally`` block (issue #1413).
     """
     if parameter_scope not in ("all_float", "trainable"):
         raise ValueError(f"parameter_scope must be 'all_float' or 'trainable', got {parameter_scope!r} (issue #1413)")
@@ -3068,7 +3200,7 @@ def audit_exclusive_knowledge_delta_nll(
         a_finite = a_nll is not None and math.isfinite(float(a_nll))
         prompt_text = str(b_row.get("prompt") or a_row.get("prompt") or "")
         if b_finite and not a_finite:
-            # Fail closed (Claude R1 Minor #1): finite before -> NaN/inf/None after is severe degradation!
+            # Fail closed: finite before -> NaN/inf/None after is severe degradation (issue #1413).
             non_finite_after_items.append({
                 "index": idx,
                 "prompt_digest": b_dig or a_dig,
@@ -3191,7 +3323,7 @@ def apply_static_layer_mask(
     Static pre-masking skips gradient computation and optimizer-state allocation on frozen layers
     (~18.7% speedup vs dynamic/zero-masked updates; arXiv:2612.40610). By default
     (``unfreeze_active_layers=False``), preserves existing ``requires_grad=False`` freezes inside
-    ``active_layers`` so PEFT/LoRA-wrapped models never accidentally unfreeze base weights (Codex R1 P2).
+    ``active_layers`` so PEFT/LoRA-wrapped models never accidentally unfreeze base weights (issue #1413).
     """
     active_set = {int(i) for i in active_layers}
     seen_ids: set[int] = set()
@@ -3245,7 +3377,7 @@ def apply_static_layer_mask(
 
 
 def parse_deepspeed_zero_stage(deepspeed_config: Mapping[str, Any] | Path | str | None) -> tuple[int | None, str | None]:
-    """Parse ``zero_optimization.stage`` safely (handles ``"auto"`` or malformed configs cleanly; Claude R1 Minor #6)."""
+    """Parse ``zero_optimization.stage`` safely (handles ``"auto"`` or malformed configs cleanly; issue #1413)."""
     if deepspeed_config is None:
         return None, None
     if isinstance(deepspeed_config, (str, Path)):
