@@ -1256,6 +1256,32 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert c_stealth_rep["silent_downcast_detected"] is True
     assert c_stealth_rep["passed"] is False
 
+    # 3b4. Large int64 tensors above 2^53 MUST NOT collapse to equal under float64 rounding!
+    big_int_ref = torch.tensor([2**53, 2**62, -(2**63)], dtype=torch.int64)
+    big_int_bad = torch.tensor([2**53 + 1, 2**62, -(2**63)], dtype=torch.int64)
+    big_int_ok = timing.audit_numerical_correctness(big_int_ref.clone(), big_int_ref)
+    assert big_int_ok["passed"] is True
+    assert big_int_ok["max_abs_err"] == 0.0
+    big_int_diff = timing.audit_numerical_correctness(big_int_bad, big_int_ref)
+    assert big_int_diff["passed"] is False
+    assert big_int_diff["within_tolerance"] is False
+    assert big_int_diff["max_abs_err"] == pytest.approx(1.0)
+    # Full int64 span (-2^63 vs 2^63 - 1) computes cleanly without int64 subtraction overflow!
+    span_bad = timing.audit_numerical_correctness(
+        torch.tensor([-(2**63)], dtype=torch.int64),
+        torch.tensor([2**63 - 1], dtype=torch.int64),
+    )
+    assert span_bad["passed"] is False
+    assert span_bad["max_abs_err"] > 1e18
+    # Narrowing integer downcast (int32 returned when int64 expected) caught!
+    int_downcast = timing.audit_numerical_correctness(
+        torch.tensor([1, 2, 3], dtype=torch.int32),
+        torch.tensor([1, 2, 3], dtype=torch.int64),
+        expected_dtype=torch.int64,
+    )
+    assert int_downcast["silent_downcast_detected"] is True
+    assert int_downcast["passed"] is False
+
     # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
         {0: ref_f64, 1: ref_f64 * 2.0},
@@ -2435,3 +2461,16 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     assert iso_new_gpu.report["device_state_restored"] is False
     assert iso_new_gpu.report["cuda_lazily_initialized"] is True
     assert any("device(s) [1]" in e for e in iso_new_gpu.report["restore_errors"])
+
+    # 6. include_cuda_rng=True with device_index=1 when GPU 0 is ALREADY active captures BOTH {0, 1} upfront!
+    cuda_init_state["initialized"] = True
+    cuda_init_state["active"] = [0]
+    cuda_init_state["touched_rng_devices"].clear()
+    cuda_init_state["rng"][1] = torch.tensor([11, 22, 33], dtype=torch.uint8)
+    with timing.DeviceStateIsolation(sync_cuda=False, include_cuda_rng=True, device_index=1) as iso_dev1:
+        cuda_init_state["active"] = [0, 1]
+        cuda_init_state["rng"][1] = cuda_init_state["rng"][1] + 5
+    assert iso_dev1.report["device_state_restored"] is True
+    assert iso_dev1.report["restore_errors"] == []
+    assert torch.equal(cuda_init_state["rng"][1], torch.tensor([11, 22, 33], dtype=torch.uint8))
+    assert set(cuda_init_state["touched_rng_devices"]) == {0, 1}

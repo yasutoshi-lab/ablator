@@ -1583,21 +1583,20 @@ def _cuda_rng_target_devices(
         return []
     active = _cuda_active_device_indices(torch_mod)
     if active is not None:
-        targets = sorted({int(d) for d in active if 0 <= int(d) < n_devs})
-        if targets:
-            return targets
+        targets_set = {int(d) for d in active if 0 <= int(d) < n_devs}
         if allow_initialize:
             if device_index is not None and not isinstance(device_index, bool):
                 d_idx = int(device_index)
                 if 0 <= d_idx < n_devs:
-                    return [d_idx]
-            try:
-                cur = int(torch_mod.cuda.current_device())
-                if 0 <= cur < n_devs:
-                    return [cur]
-            except Exception:  # noqa: BLE001
-                pass
-        return []
+                    targets_set.add(d_idx)
+            elif not targets_set:
+                try:
+                    cur = int(torch_mod.cuda.current_device())
+                    if 0 <= cur < n_devs:
+                        targets_set.add(cur)
+                except Exception:  # noqa: BLE001
+                    pass
+        return sorted(targets_set)
     # Fallback on older PyTorch without read-only primary-context query: capture ONLY the
     # benchmarked/current device rather than calling get_rng_state_all() across every visible GPU.
     targets_set: set[int] = set()
@@ -2861,6 +2860,9 @@ def _normalize_torch_dtype(dtype: Any) -> Any:
 def _default_tolerances_for_dtype(dtype: Any) -> tuple[float, float]:
     import torch
 
+    if isinstance(dtype, torch.dtype) and not dtype.is_floating_point and not dtype.is_complex:
+        # Discrete integer / boolean outputs (e.g. token IDs, argmax indices) require exact equality by default.
+        return 0.0, 0.0
     if dtype in (torch.float64, torch.complex128):
         return 1e-7, 1e-7
     if dtype in (torch.float32, torch.complex64):
@@ -2870,6 +2872,42 @@ def _default_tolerances_for_dtype(dtype: Any) -> tuple[float, float]:
     if dtype == torch.float16 or dtype == getattr(torch, "complex32", None):
         return 1e-2, 1e-2
     return 1e-3, 1e-3
+
+
+def _exact_discrete_abs_diff(cand_cpu: Any, ref_cpu: Any) -> tuple[Any, Any]:
+    """Compute exact, overflow-free ``(|cand - ref|, |ref|)`` for integer/bool tensors without float64 rounding."""
+    import torch
+
+    if cand_cpu.dtype == torch.bool and ref_cpu.dtype == torch.bool:
+        return (cand_cpu != ref_cpu).to(torch.float64), ref_cpu.to(torch.float64)
+
+    u64 = getattr(torch, "uint64", None)
+    if u64 is not None and (cand_cpu.dtype == u64 or ref_cpu.dtype == u64):
+        if cand_cpu.dtype == u64 and ref_cpu.dtype == u64:
+            hi = torch.maximum(cand_cpu, ref_cpu)
+            lo = torch.minimum(cand_cpu, ref_cpu)
+            return (hi - lo).to(torch.float64), ref_cpu.to(torch.float64)
+        # Mixed signed + uint64: compute exact integer diffs via Python int to avoid signed/unsigned wrap.
+        c_vals = cand_cpu.reshape(-1).tolist()
+        r_vals = ref_cpu.reshape(-1).tolist()
+        diffs = [float(abs(int(c) - int(r))) for c, r in zip(c_vals, r_vals)]
+        r_abs = [float(abs(int(r))) for r in r_vals]
+        return (
+            torch.tensor(diffs, dtype=torch.float64).reshape(cand_cpu.shape),
+            torch.tensor(r_abs, dtype=torch.float64).reshape(ref_cpu.shape),
+        )
+
+    c64 = cand_cpu.to(torch.int64)
+    r64 = ref_cpu.to(torch.int64)
+    hi = torch.maximum(c64, r64)
+    lo = torch.minimum(c64, r64)
+    # When hi and lo share the same sign, 0 <= hi - lo <= 2^63 - 1 (exact & overflow-free in int64,
+    # preserving 2^53 + 1 - 2^53 == 1 without float64 precision loss); when signs differ, hi - lo in
+    # float64 sums two non-negative magnitudes without cancellation or int64 overflow.
+    same_sign = (hi >= 0) == (lo >= 0)
+    abs_diff = torch.where(same_sign, (hi - lo).to(torch.float64), hi.to(torch.float64) - lo.to(torch.float64))
+    ref_abs = r64.to(torch.float64).abs()
+    return abs_diff, ref_abs
 
 
 def _is_float8_dtype(dtype: Any) -> bool:
@@ -2889,7 +2927,27 @@ def _detect_silent_downcast(
 
     cand_dt = cand.dtype
     c32 = getattr(torch, "complex32", None)
-    # 1. Direct dtype downgrade or complex/real/non-floating substitution check.
+    # 1. Direct dtype downgrade or complex/real/discrete substitution check.
+    if not expected_dtype.is_floating_point and not expected_dtype.is_complex:
+        if cand_dt.is_floating_point or cand_dt.is_complex:
+            return True, f"candidate returned {cand_dt} instead of expected discrete dtype {expected_dtype}"
+        if expected_dtype == torch.bool and cand_dt != torch.bool:
+            return True, f"candidate returned {cand_dt} instead of expected torch.bool"
+        if expected_dtype != torch.bool:
+            if cand_dt == torch.bool:
+                return True, f"candidate returned torch.bool instead of expected integer dtype {expected_dtype}"
+            try:
+                exp_bits = int(torch.iinfo(expected_dtype).bits)
+                cand_bits = int(torch.iinfo(cand_dt).bits)
+                if cand_bits < exp_bits:
+                    return (
+                        True,
+                        f"candidate returned narrower integer dtype {cand_dt} ({cand_bits}-bit) "
+                        f"instead of expected {expected_dtype} ({exp_bits}-bit)",
+                    )
+            except (TypeError, ValueError):
+                pass
+        return False, None
     if expected_dtype.is_complex and not cand_dt.is_complex:
         return (
             True,
@@ -3122,6 +3180,11 @@ def _audit_single_tensor(
         failures.append(f"shape mismatch: candidate {tuple(candidate.shape)} != reference {tuple(reference.shape)}")
 
     is_complex_pair = bool(candidate.is_complex() or reference.is_complex())
+    is_discrete_pair = bool(
+        not is_complex_pair
+        and not candidate.is_floating_point()
+        and not reference.is_floating_point()
+    )
     if is_complex_pair:
         cand_eval = candidate.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
         ref_eval = reference.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
@@ -3135,6 +3198,12 @@ def _audit_single_tensor(
             ref_has_nonfinite = bool((~torch.isfinite(ref_eval.real) | ~torch.isfinite(ref_eval.imag)).any().item())
         else:
             ref_has_nonfinite = False
+    elif is_discrete_pair:
+        cand_eval = candidate.detach().to(device="cpu")
+        ref_eval = reference.detach().to(device="cpu")
+        has_nan = False
+        has_inf = False
+        ref_has_nonfinite = False
     else:
         cand_eval = candidate.detach().to(device="cpu", dtype=torch.float64)
         ref_eval = reference.detach().to(device="cpu", dtype=torch.float64)
@@ -3171,9 +3240,12 @@ def _audit_single_tensor(
             relative_l2_err = 0.0
             within_tolerance = True
         else:
-            diff = cand_eval - ref_eval
-            abs_diff = diff.abs()
-            ref_abs = ref_eval.abs()
+            if is_discrete_pair:
+                abs_diff, ref_abs = _exact_discrete_abs_diff(cand_eval, ref_eval)
+            else:
+                diff = cand_eval - ref_eval
+                abs_diff = diff.abs()
+                ref_abs = ref_eval.abs()
             max_abs_err = float(abs_diff.max().item())
             mean_abs_err = float(abs_diff.mean().item())
             diff_sq_sum = float((abs_diff * abs_diff).sum().item())
