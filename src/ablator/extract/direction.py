@@ -1027,9 +1027,9 @@ def diagnose_direction_defenses(
     comparing the rank-1 DoM vector against the full-sample whitened LDA direction
     (``dom_vs_lda_cosine``) and summarizing whether rank-1 DoM extraction is reliable.
     """
-    from .spectrum import _fit_whitened_lda_direction, diagnose_defense_signatures
+    from .spectrum import diagnose_defense_signatures
 
-    diag = diagnose_defense_signatures(
+    return diagnose_defense_signatures(
         harmful,
         harmless,
         layer=layer,
@@ -1050,28 +1050,3 @@ def diagnose_direction_defenses(
         ddo_cosine_threshold=ddo_cosine_threshold,
         ddo_min_weight_outliers=ddo_min_weight_outliers,
     )
-
-    if harmful.ndim == 3:
-        assert layer is not None
-        h2 = harmful[layer].detach().to(device="cpu", dtype=torch.float64)
-        s2 = harmless[layer].detach().to(device="cpu", dtype=torch.float64)
-    else:
-        h2 = harmful.detach().to(device="cpu", dtype=torch.float64)
-        s2 = harmless.detach().to(device="cpu", dtype=torch.float64)
-
-    dom_vec = h2.mean(dim=0) - s2.mean(dim=0)
-    dom_norm = float(dom_vec.norm().item())
-    dom_vs_lda_cosine: float | None = None
-    if dom_norm > 1e-12 and int(h2.shape[0]) >= 2 and int(s2.shape[0]) >= 2:
-        dom_unit = dom_vec / dom_norm
-        lda_unit = _fit_whitened_lda_direction(h2, s2, ridge=float(lda_ridge))
-        lda_norm = float(lda_unit.norm().item())
-        if lda_norm > 1e-12:
-            dom_vs_lda_cosine = round(float(torch.dot(dom_unit, lda_unit / lda_norm).item()), 6)
-
-    return {
-        **diag,
-        "dom_norm": round(dom_norm, 6),
-        "dom_vs_lda_cosine": dom_vs_lda_cosine,
-        "rank1_dom_reliable": not bool(diag["any_detected"]),
-    }

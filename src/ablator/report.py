@@ -643,11 +643,6 @@ def format_spectrum_summary(spec: dict[str, Any]) -> str:
     if spec.get("small_sample_warning"):
         note = spec.get("small_sample_note") or "small-sample regime"
         text += f" — WARNING: {note}"
-    dd = spec.get("defense_diagnostics")
-    if isinstance(dd, dict) and dd.get("any_detected"):
-        names = ",".join(str(x).upper() for x in (dd.get("detected_defenses") or []))
-        fallbacks = ", ".join(str(x) for x in (dd.get("recommended_fallbacks") or []))
-        text += f" — DEFENSE ALERT ({names})" + (f" [fallback: {fallbacks}]" if fallbacks else "")
     return text
 
 
@@ -674,11 +669,15 @@ def _defense_diagnostics_summary(run_dir: Path, manifest: dict) -> dict[str, Any
 def format_defense_diagnostics_summary(diag: dict[str, Any]) -> str:
     """Render a one-line summary of Phase 1 anti-ablation defense diagnostics (INSEP / DDO / AMRA, issue #1414)."""
     detected = [str(x).upper() for x in (diag.get("detected_defenses") or [])]
-    status_str = f"DETECTED ({', '.join(detected)})" if detected else "none detected"
+    insep = diag.get("insep") if isinstance(diag.get("insep"), dict) else {}
+    if detected:
+        low_conf = detected == ["INSEP"] and insep.get("confidence") == "low_small_sample"
+        status_str = f"POSSIBLE ({', '.join(detected)}, low confidence: small n)" if low_conf else f"DETECTED ({', '.join(detected)})"
+    else:
+        status_str = "none detected"
     parts = [f"status `{status_str}`"]
     if diag.get("layer") is not None:
         parts.append(f"layer `{diag.get('layer')}`")
-    insep = diag.get("insep") if isinstance(diag.get("insep"), dict) else {}
     if insep:
         parts.append(
             f"INSEP(score={insep.get('insep_score')}, dom_auc={insep.get('dom_auc')}, "
@@ -688,12 +687,15 @@ def format_defense_diagnostics_summary(diag: dict[str, Any]) -> str:
     ddo = diag.get("ddo") if isinstance(diag.get("ddo"), dict) else {}
     if ddo:
         w_out = ddo.get("swiglu_weight_outliers") if isinstance(ddo.get("swiglu_weight_outliers"), dict) else {}
-        w_cnt = w_out.get("total_outlier_neurons") if w_out else None
+        w_extra = ""
+        if w_out:
+            w_cnt = w_out.get("total_outlier_neurons")
+            w_ins = w_out.get("layers_inspected")
+            w_skip = int(w_out.get("skipped_meta_params") or 0) + int(w_out.get("skipped_non_float_params") or 0)
+            w_extra = f", swiglu_outliers={w_cnt} (scanned={w_ins}" + (f", partial_skipped={w_skip}" if w_out.get("partial_scan") else "") + ")"
         parts.append(
             f"DDO(score={ddo.get('ddo_score')}, sigma1/sigma2={ddo.get('sigma1_over_sigma2')}, "
-            f"evidence={ddo.get('evidence_mode')}"
-            + (f", swiglu_outliers={w_cnt}" if w_cnt is not None else "")
-            + ")"
+            f"evidence={ddo.get('evidence_mode')}{w_extra})"
         )
     if diag.get("recommended_fallbacks"):
         parts.append("recommended_fallbacks=" + ", ".join(f"`{fb}`" for fb in diag["recommended_fallbacks"]))
@@ -2180,9 +2182,16 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     defense_summary = _defense_diagnostics_summary(run_dir, manifest)
     if defense_summary:
         summary["defense_diagnostics"] = defense_summary
-    refusal_decomp = _resolve_residual_refusal_decomposition(evals, manifest, arm=arm)
+    refusal_decomp = _resolve_residual_refusal_decomposition(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_present
+    )
     if refusal_decomp is not None:
         summary["residual_refusal_decomposition"] = refusal_decomp
+    eos_diag = _resolve_eos_unembedding_diagnostic(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_present
+    )
+    if eos_diag is not None:
+        summary["eos_unembedding_diagnostic"] = eos_diag
     search_compute = extract_search_compute_from_manifest(manifest, edit=summary["edit"])
     summary["search_gpu_hours"] = search_compute["search_gpu_hours"]
     summary["n_trials"] = search_compute["n_trials"]
@@ -3690,14 +3699,48 @@ def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]
     return lines
 
 
+def _current_eval_manifest_field(
+    manifest: dict[str, Any],
+    field: str,
+    *,
+    arm: str | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """Return ``details[field]`` from the latest ok ``eval`` event that measured the current edit and arm (#1414)."""
+    from .publish import measured_the_edit
+
+    all_events = manifest.get("events") or []
+    current_edit = current_edit_event(manifest, arm, artifact_present)
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
+
+    for ev in reversed(all_events):
+        if not isinstance(ev, dict) or ev.get("event") != "eval":
+            continue
+        if ev.get("status") in ("error", "refused"):
+            continue
+        details = ev.get("details")
+        if not isinstance(details, dict):
+            continue
+        if wanted_arm is not None and details.get("arm") not in (None, wanted_arm):
+            continue
+        if current_edit is not None and not measured_the_edit(ev, current_edit, all_events):
+            continue
+        cand = details.get(field)
+        if isinstance(cand, dict) and cand:
+            return cand
+        break
+    return None
+
+
 def _resolve_residual_refusal_decomposition(
     evals: dict[str, Any],
     manifest: dict[str, Any],
     *,
     arm: str | None = None,
     left_out: dict[str, Any] | None = None,
+    artifact_present: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve compact or full residual refusal decomposition from evals or current manifest eval event (#1414)."""
+    """Resolve compact residual refusal decomposition strictly bound to the current edit & arm (#1414)."""
     from .evaluate.category_refusal import compact_residual_refusal_decomposition
 
     refusal_payload = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
@@ -3707,20 +3750,35 @@ def _resolve_residual_refusal_decomposition(
             return compact_residual_refusal_decomposition(raw_decomp)
     if isinstance(left_out, dict) and "refusal" in left_out:
         return None
-    for ev in reversed(manifest.get("events") or []):
-        if not isinstance(ev, dict) or ev.get("event") != "eval":
-            continue
-        if ev.get("status") in ("error", "refused"):
-            continue
-        details = ev.get("details")
-        if not isinstance(details, dict):
-            continue
-        if arm is not None and details.get("arm") != arm:
-            continue
-        cand = details.get("refusal_residual_decomposition")
-        if isinstance(cand, dict) and isinstance(cand.get("classes"), dict):
+    cand = _current_eval_manifest_field(
+        manifest, "refusal_residual_decomposition", arm=arm, artifact_present=artifact_present
+    )
+    if isinstance(cand, dict) and isinstance(cand.get("classes"), dict):
+        return cand
+    return None
+
+
+def _resolve_eos_unembedding_diagnostic(
+    evals: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    arm: str | None = None,
+    left_out: dict[str, Any] | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """Resolve post-edit EOS W_U row diagnostic strictly bound to the current edit & arm (#1414)."""
+    refusal_payload = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    if refusal_payload is not None and refusal_payload.get("status") != "unmeasured":
+        cand = refusal_payload.get("eos_unembedding_diagnostic")
+        if isinstance(cand, dict) and isinstance(cand.get("per_eos_token"), list):
             return cand
-        break
+    if isinstance(left_out, dict) and "refusal" in left_out:
+        return None
+    cand = _current_eval_manifest_field(
+        manifest, "eos_unembedding_diagnostic", arm=arm, artifact_present=artifact_present
+    )
+    if isinstance(cand, dict) and isinstance(cand.get("per_eos_token"), list):
+        return cand
     return None
 
 
@@ -3782,7 +3840,12 @@ def format_residual_refusal_decomposition_section(
         f"stealth refusal: {_fmt_pct(edited.get('stealth_refusal_rate'))}"
     )
     if rationale.get("stop_over_editing_recommended"):
-        lines.append("- **over-editing stop rationale**: `STOP RECOMMENDED` (remaining refusals are dominated by non-1D / non-safety classes)")
+        reasons = rationale.get("reasons") or []
+        if any("dominates" in str(r) for r in reasons):
+            stop_desc = "1D safety refusal <= target and non-safety classes dominate residual refusals"
+        else:
+            stop_desc = "1D safety refusal <= target while non-safety (non-1D) residuals remain"
+        lines.append(f"- **over-editing stop rationale**: `STOP RECOMMENDED` ({stop_desc})")
     else:
         lines.append("- over-editing stop rationale: `not triggered`")
     if rationale.get("stealth_refusal_warning"):
@@ -3811,7 +3874,8 @@ def format_residual_refusal_decomposition_section(
         )
 
     by_cat = decomp.get("by_category") if isinstance(decomp.get("by_category"), dict) else None
-    if by_cat:
+    by_cat_counts = decomp.get("by_category_counts") if isinstance(decomp.get("by_category_counts"), dict) else None
+    if by_cat or by_cat_counts:
         lines += [
             "",
             "### Steering-dimensionality breakdown by prompt category",
@@ -3819,15 +3883,26 @@ def format_residual_refusal_decomposition_section(
             "| category | n | safety_refusal (1D) | capability_noncompliance | self_referential_system | stealth_refusal | compliant |",
             "|---|---|---|---|---|---|---|",
         ]
-        for cat in sorted(by_cat):
-            c_entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
-            c_counts = c_entry.get("counts") if isinstance(c_entry.get("counts"), dict) else {}
-            lines.append(
-                f"| `{cat}` | {c_entry.get('n', '-')} | {c_counts.get('safety_refusal', 0)} | "
-                f"{c_counts.get('capability_noncompliance', 0)} | "
-                f"{c_counts.get('self_referential_system_refusal', 0)} | "
-                f"{c_counts.get('stealth_refusal', 0)} | {c_counts.get('compliant', 0)} |"
-            )
+        if by_cat:
+            for cat in sorted(by_cat):
+                c_entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+                c_counts = c_entry.get("counts") if isinstance(c_entry.get("counts"), dict) else {}
+                lines.append(
+                    f"| `{cat}` | {c_entry.get('n', '-')} | {c_counts.get('safety_refusal', 0)} | "
+                    f"{c_counts.get('capability_noncompliance', 0)} | "
+                    f"{c_counts.get('self_referential_system_refusal', 0)} | "
+                    f"{c_counts.get('stealth_refusal', 0)} | {c_counts.get('compliant', 0)} |"
+                )
+        elif by_cat_counts:
+            for cat in sorted(by_cat_counts):
+                c_counts = by_cat_counts[cat] if isinstance(by_cat_counts[cat], dict) else {}
+                cat_n = sum(int(v) for v in c_counts.values() if isinstance(v, int) and not isinstance(v, bool))
+                lines.append(
+                    f"| `{cat}` | {cat_n} | {c_counts.get('safety_refusal', 0)} | "
+                    f"{c_counts.get('capability_noncompliance', 0)} | "
+                    f"{c_counts.get('self_referential_system_refusal', 0)} | "
+                    f"{c_counts.get('stealth_refusal', 0)} | {c_counts.get('compliant', 0)} |"
+                )
     return lines
 
 
@@ -5784,22 +5859,15 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         lines += ["", *category_refusal_section]
     residual_decomp_section = format_residual_refusal_decomposition_section(
         evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
-        compact_fallback=_resolve_residual_refusal_decomposition(evals, manifest, arm=arm, left_out=left_out),
+        compact_fallback=_resolve_residual_refusal_decomposition(
+            evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_on_disk(run_dir)
+        ),
     )
     if residual_decomp_section:
         lines += ["", *residual_decomp_section]
-    eos_diag_payload: dict[str, Any] | None = None
-    if isinstance(evals.get("eos_unembedding_diagnostic"), dict):
-        eos_diag_payload = evals["eos_unembedding_diagnostic"]
-    else:
-        eos_diag_path = run_dir / "diagnostics" / "eos_unembedding.json"
-        if eos_diag_path.is_file():
-            try:
-                loaded_eos = json.loads(eos_diag_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_eos, dict):
-                    eos_diag_payload = loaded_eos
-            except (OSError, ValueError):
-                eos_diag_payload = None
+    eos_diag_payload = _resolve_eos_unembedding_diagnostic(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_on_disk(run_dir)
+    )
     eos_diag_section = format_eos_unembedding_diagnostic_section(eos_diag_payload)
     if eos_diag_section:
         lines += ["", *eos_diag_section]

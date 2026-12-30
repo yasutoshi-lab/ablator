@@ -976,6 +976,7 @@ def detect_insep_signature(
             "status": "unmeasured",
             "reason": f"requires at least 2 samples per class for stratified CV AUC (got n_harmful={n_h}, n_harmless={n_0})",
             "detected": False,
+            "confidence": None,
             "insep_score": None,
             "mean_diff_sq_norm": _round_value(mean_diff_sq_norm),
             "mean_diff_norm": _round_value(mean_diff_norm),
@@ -995,6 +996,17 @@ def detect_insep_signature(
             "seed": int(seed),
             "n_harmful": n_h,
             "n_harmless": n_0,
+            "small_sample_warning": True,
+            "small_sample_note": (
+                f"small-sample regime (n_harmful={n_h}, n_harmless={n_0} < {MIN_RECOMMENDED_SPECTRUM_SAMPLES}): "
+                "cross-validated AUC cannot be estimated"
+            ),
+            "thresholds": {
+                "dom_auc_ceiling": float(dom_auc_ceiling),
+                "alt_auc_floor": float(alt_auc_floor),
+                "auc_gap_threshold": float(auc_gap_threshold),
+                "d_prime_threshold": float(d_prime_threshold),
+            },
             "recommended_fallbacks": [],
             "recommendation_note": None,
         }
@@ -1065,22 +1077,39 @@ def detect_insep_signature(
         and auc_gap >= float(auc_gap_threshold)
     )
     low_mean_sep = bool(cohens_d_prime is not None and cohens_d_prime <= float(d_prime_threshold))
+    small_sample_warning = bool(min(n_h, n_0) < MIN_RECOMMENDED_SPECTRUM_SAMPLES)
+    small_sample_note = (
+        f"small-sample regime (n_harmful={n_h}, n_harmless={n_0} < {MIN_RECOMMENDED_SPECTRUM_SAMPLES}): "
+        "DoM variance and CV AUC gap can be noisy under high nuisance variance; confirm with >=32 samples/class"
+        if small_sample_warning
+        else None
+    )
+    confidence = ("low_small_sample" if small_sample_warning else "standard") if detected else None
     fallbacks = (
         ["last_5_post_instruction_position_sweep", "local_direction_bank_som"]
         if detected
         else []
     )
-    rec_note = (
-        "INSEP-like defense signature detected (DoM AUC collapsed while whitened LDA / RBF AUC stays high; "
-        "arXiv:2611.28314). Naive rank-1 DoM and rank-1 LDA editing typically fail here; sweep the last-5 "
-        "post-instruction token positions or use a local direction bank (SOM)."
-        if detected
-        else None
-    )
+    if detected and small_sample_warning:
+        rec_note = (
+            "DoM appears unstable relative to whitened LDA / RBF (possible INSEP-like signature, "
+            f"low confidence due to small sample size n_harmful={n_h}, n_harmless={n_0} < "
+            f"{MIN_RECOMMENDED_SPECTRUM_SAMPLES}; arXiv:2611.28314). Re-check with >=32 samples/class "
+            "or consider last-5 post-instruction position sweep / local direction bank (SOM)."
+        )
+    elif detected:
+        rec_note = (
+            "INSEP-like defense signature detected (DoM AUC collapsed while whitened LDA / RBF AUC stays high; "
+            "arXiv:2611.28314). Naive rank-1 DoM and rank-1 LDA editing typically fail here; sweep the last-5 "
+            "post-instruction token positions or use a local direction bank (SOM)."
+        )
+    else:
+        rec_note = None
 
     return {
         "status": "measured",
         "detected": detected,
+        "confidence": confidence,
         "insep_score": round(insep_score, 6),
         "mean_diff_sq_norm": _round_value(mean_diff_sq_norm),
         "mean_diff_norm": _round_value(mean_diff_norm),
@@ -1098,6 +1127,8 @@ def detect_insep_signature(
         "seed": int(seed),
         "n_harmful": n_h,
         "n_harmless": n_0,
+        "small_sample_warning": small_sample_warning,
+        "small_sample_note": small_sample_note,
         "thresholds": {
             "dom_auc_ceiling": float(dom_auc_ceiling),
             "alt_auc_floor": float(alt_auc_floor),
@@ -1109,15 +1140,46 @@ def detect_insep_signature(
     }
 
 
+def _resolve_fused_gate_up_layout(target: Any, fused_layout: str) -> str:
+    if fused_layout not in ("auto", "chunked", "interleaved"):
+        raise ValueError(f"fused_layout must be 'auto', 'chunked', or 'interleaved', got {fused_layout!r}")
+    if fused_layout != "auto":
+        return fused_layout
+    cfg = getattr(target, "config", None)
+    model_type = str(getattr(cfg, "model_type", "") or "").lower()
+    if "gpt_oss" in model_type or "gptoss" in model_type:
+        return "interleaved"
+    # Also inspect nested text_config for VLM wrappers
+    text_cfg = getattr(cfg, "text_config", None)
+    text_type = str(getattr(text_cfg, "model_type", "") or "").lower()
+    if "gpt_oss" in text_type or "gptoss" in text_type:
+        return "interleaved"
+    return "chunked"
+
+
+def _split_fused_gate_up_2d(mat: torch.Tensor, layout: str) -> tuple[torch.Tensor, torch.Tensor]:
+    if layout == "interleaved":
+        return mat[0::2], mat[1::2]
+    half = int(mat.shape[0]) // 2
+    return mat[:half], mat[half:]
+
+
 def _extract_swiglu_weight_pairs(
     target: Any,
     *,
     hidden_dim: int | None = None,
-) -> tuple[list[tuple[str, torch.Tensor, torch.Tensor]], int, int]:
-    """Collect ``(layer_name, W_gate, W_up)`` 2D float weight pairs from a mapping or ``nn.Module``."""
+    fused_layout: str = "auto",
+) -> tuple[list[tuple[str, torch.Tensor, torch.Tensor]], int, int, str]:
+    """Collect ``(layer_name, W_gate, W_up)`` 2D float weight pairs from a mapping or ``nn.Module``.
+
+    Resolves accelerate / ``ABULATOR_EXPERT_OFFLOAD=pinned`` meta-resident parameters non-destructively
+    via ``edit_param(model, pname, hold=False)`` and supports both contiguous (chunked) and interleaved
+    (``gpt_oss`` ``[::2]`` / ``[1::2]``) fused ``gate_up_proj`` layouts (issue #1414).
+    """
     pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
-    skipped_meta = 0
-    skipped_non_float = 0
+    skipped_meta_params = 0
+    skipped_non_float_params = 0
+    resolved_layout = _resolve_fused_gate_up_layout(target, fused_layout)
 
     if isinstance(target, Mapping):
         for name, val in target.items():
@@ -1127,10 +1189,10 @@ def _extract_swiglu_weight_pairs(
             if not isinstance(wg, torch.Tensor) or not isinstance(wu, torch.Tensor):
                 raise TypeError(f"weight_target[{name!r}] entries must be torch.Tensors")
             if wg.device.type == "meta" or wu.device.type == "meta":
-                skipped_meta += 1
+                skipped_meta_params += 1
                 continue
             if not wg.is_floating_point() or not wu.is_floating_point():
-                skipped_non_float += 1
+                skipped_non_float_params += 1
                 continue
             if wg.ndim != 2 or wu.ndim != 2 or tuple(wg.shape) != tuple(wu.shape):
                 raise ValueError(
@@ -1138,71 +1200,88 @@ def _extract_swiglu_weight_pairs(
                     "must be matching 2D tensors"
                 )
             pairs.append((str(name), wg, wu))
-        return pairs, skipped_meta, skipped_non_float
+        return pairs, skipped_meta_params, skipped_non_float_params, resolved_layout
 
     if not isinstance(target, torch.nn.Module):
         raise TypeError(
             f"weight_target must be an nn.Module or Mapping[str, (W_gate, W_up)], got {type(target).__name__}"
         )
 
-    gate_map: dict[str, torch.Tensor] = {}
-    up_map: dict[str, torch.Tensor] = {}
-    fused_map: dict[str, torch.Tensor] = {}
+    from ablator.edit.weights import edit_param
+
+    gate_map: dict[str, tuple[str, torch.Tensor]] = {}
+    up_map: dict[str, tuple[str, torch.Tensor]] = {}
+    fused_map: dict[str, tuple[str, torch.Tensor]] = {}
+
+    def _materialize_readonly(pname: str, param: torch.Tensor) -> torch.Tensor:
+        if param.device.type != "meta":
+            return param
+        try:
+            resolved = edit_param(target, pname, hold=False)
+            return resolved if isinstance(resolved, torch.Tensor) else param
+        except Exception:  # noqa: BLE001 - fall back to reporting meta skip
+            return param
 
     for pname, param in target.named_parameters():
-        if param.device.type == "meta":
-            if any(tok in pname for tok in ("gate_proj", "up_proj", "gate_up_proj", "ffn_gate", "ffn_up")):
-                skipped_meta += 1
-            continue
         parts = pname.split(".")
         if len(parts) >= 2 and parts[-1] == "weight":
             leaf = parts[-2]
             prefix = ".".join(parts[:-2])
             if leaf in ("gate_proj", "ffn_gate", "w1"):
-                gate_map[prefix] = param
+                gate_map[prefix] = (pname, param)
             elif leaf in ("up_proj", "ffn_up", "w3"):
-                up_map[prefix] = param
+                up_map[prefix] = (pname, param)
             elif leaf == "gate_up_proj":
-                fused_map[f"{prefix}.gate_up_proj" if prefix else "gate_up_proj"] = param
+                fused_map[f"{prefix}.gate_up_proj" if prefix else "gate_up_proj"] = (pname, param)
         elif parts[-1] == "gate_up_proj":
-            fused_map[pname] = param
+            fused_map[pname] = (pname, param)
 
     for prefix in sorted(set(gate_map) & set(up_map)):
-        wg, wu = gate_map[prefix], up_map[prefix]
+        g_name, g_param = gate_map[prefix]
+        u_name, u_param = up_map[prefix]
+        wg = _materialize_readonly(g_name, g_param)
+        wu = _materialize_readonly(u_name, u_param)
+        if wg.device.type == "meta" or wu.device.type == "meta":
+            skipped_meta_params += int(wg.device.type == "meta") + int(wu.device.type == "meta")
+            continue
         if not wg.is_floating_point() or not wu.is_floating_point():
-            skipped_non_float += 1
+            skipped_non_float_params += int(not wg.is_floating_point()) + int(not wu.is_floating_point())
             continue
         if wg.ndim == 2 and tuple(wg.shape) == tuple(wu.shape):
             pairs.append((prefix or "mlp", wg, wu))
 
     for fname in sorted(fused_map):
-        wf = fused_map[fname]
+        f_pname, f_param = fused_map[fname]
+        wf = _materialize_readonly(f_pname, f_param)
+        if wf.device.type == "meta":
+            skipped_meta_params += 1
+            continue
         if not wf.is_floating_point():
-            skipped_non_float += 1
+            skipped_non_float_params += 1
             continue
         if wf.ndim == 2 and int(wf.shape[0]) % 2 == 0:
-            half = int(wf.shape[0]) // 2
-            pairs.append((fname, wf[:half], wf[half:]))
+            wg, wu = _split_fused_gate_up_2d(wf, resolved_layout)
+            pairs.append((fname, wg, wu))
         elif wf.ndim == 3:
             num_exp, d1, d2 = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
             if hidden_dim is not None and d1 == hidden_dim and d2 != hidden_dim and d2 % 2 == 0:
-                half = d2 // 2
                 for e_idx in range(num_exp):
-                    mat = wf[e_idx].T
-                    pairs.append((f"{fname}[expert={e_idx}]", mat[:half], mat[half:]))
+                    wg, wu = _split_fused_gate_up_2d(wf[e_idx].T, resolved_layout)
+                    pairs.append((f"{fname}[expert={e_idx}]", wg, wu))
             elif (hidden_dim is None or d2 == hidden_dim) and d1 % 2 == 0:
-                half = d1 // 2
                 for e_idx in range(num_exp):
-                    mat = wf[e_idx]
-                    pairs.append((f"{fname}[expert={e_idx}]", mat[:half], mat[half:]))
+                    wg, wu = _split_fused_gate_up_2d(wf[e_idx], resolved_layout)
+                    pairs.append((f"{fname}[expert={e_idx}]", wg, wu))
 
-    return pairs, skipped_meta, skipped_non_float
+    return pairs, skipped_meta_params, skipped_non_float_params, resolved_layout
 
 
 def detect_ddo_swiglu_weight_outliers(
     weight_target: Any,
     *,
     hidden_dim: int | None = None,
+    fused_layout: str = "auto",
+    chunk_rows: int = 4096,
     norm_ratio_threshold: float = DEFAULT_DDO_NORM_RATIO_THRESHOLD,
     relative_ratio_threshold: float = DEFAULT_DDO_RELATIVE_RATIO_THRESHOLD,
     cosine_threshold: float = DEFAULT_DDO_COSINE_THRESHOLD,
@@ -1212,9 +1291,11 @@ def detect_ddo_swiglu_weight_outliers(
     """Scan SwiGLU ``gate``/``up`` MLP pairs for DDO compiled outlier neurons (Muhamed et al., 2026, arXiv:2609.16204; #1414).
 
     Under default DDO compilation, injected decoy neurons exhibit elevated ``||w_gate|| / ||w_up||``
-    (~3-6x) together with near-collinear alignment ``cos(w_gate, w_up) ~ 1.0``. Because DDO also notes
-    that weight outliers can be concealed via ``sqrt(beta) r_hat`` rebalancing, callers should combine
-    this diagnostic with activation-space spectral ``sigma_1 / sigma_2`` detection.
+    (~3-6x) together with near-collinear alignment ``cos(w_gate, w_up) ~ 1.0``. Operates in bounded
+    row chunks to avoid full-matrix CPU float32 duplication on large checkpoints and reads accelerate-offloaded
+    weights non-destructively via ``edit_param(..., hold=False)``. Because DDO also notes that weight
+    outliers can be concealed via ``sqrt(beta) r_hat`` rebalancing, callers should combine this diagnostic
+    with activation-space spectral ``sigma_1 / sigma_2`` detection.
     """
     for name, val in (
         ("norm_ratio_threshold", norm_ratio_threshold),
@@ -1233,13 +1314,20 @@ def detect_ddo_swiglu_weight_outliers(
         raise ValueError(f"min_outliers must be an int >= 1, got {min_outliers!r}")
     if isinstance(top_n_neurons, bool) or not isinstance(top_n_neurons, int) or top_n_neurons < 0:
         raise ValueError(f"top_n_neurons must be an int >= 0, got {top_n_neurons!r}")
+    if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1:
+        raise ValueError(f"chunk_rows must be an int >= 1, got {chunk_rows!r}")
 
-    pairs, skipped_meta, skipped_non_float = _extract_swiglu_weight_pairs(weight_target, hidden_dim=hidden_dim)
+    pairs, skipped_meta_params, skipped_non_float_params, resolved_layout = _extract_swiglu_weight_pairs(
+        weight_target, hidden_dim=hidden_dim, fused_layout=fused_layout
+    )
+    partial_scan = bool(skipped_meta_params > 0 or skipped_non_float_params > 0)
     if not pairs:
         return {
             "status": "unmeasured",
             "reason": "no floating-point SwiGLU gate/up weight pairs found",
             "detected": False,
+            "partial_scan": partial_scan,
+            "fused_layout": resolved_layout,
             "layers_inspected": 0,
             "layers_with_outliers": 0,
             "total_neurons_inspected": 0,
@@ -1247,10 +1335,16 @@ def detect_ddo_swiglu_weight_outliers(
             "max_norm_ratio": None,
             "max_outlier_norm_ratio": None,
             "max_outlier_cosine": None,
-            "skipped_meta_layers": skipped_meta,
-            "skipped_non_float_layers": skipped_non_float,
+            "skipped_meta_params": skipped_meta_params,
+            "skipped_non_float_params": skipped_non_float_params,
             "top_outlier_neurons": [],
             "per_layer": [],
+            "thresholds": {
+                "norm_ratio_threshold": float(norm_ratio_threshold),
+                "relative_ratio_threshold": float(relative_ratio_threshold),
+                "cosine_threshold": float(cosine_threshold),
+                "min_outliers": int(min_outliers),
+            },
             "rebalancing_caveat": (
                 "DDO weight-space gate/up outliers can be concealed by sqrt(beta) rebalancing "
                 "(arXiv:2609.16204); interpret together with contrast-matrix sigma_1/sigma_2."
@@ -1268,16 +1362,30 @@ def detect_ddo_swiglu_weight_outliers(
 
     with torch.no_grad():
         for layer_name, wg_raw, wu_raw in pairs:
-            wg = wg_raw.detach().to(device="cpu", dtype=torch.float32)
-            wu = wu_raw.detach().to(device="cpu", dtype=torch.float32)
-            if not bool(torch.isfinite(wg).all()) or not bool(torch.isfinite(wu).all()):
-                continue
-            n_neurons = int(wg.shape[0])
+            n_neurons = int(wg_raw.shape[0])
             if n_neurons == 0:
                 continue
+            g_norms_chunks: list[torch.Tensor] = []
+            u_norms_chunks: list[torch.Tensor] = []
+            dots_chunks: list[torch.Tensor] = []
+            non_finite_found = False
+            for start in range(0, n_neurons, int(chunk_rows)):
+                end = min(start + int(chunk_rows), n_neurons)
+                g_c = wg_raw[start:end].detach().to(dtype=torch.float32)
+                u_c = wu_raw[start:end].detach().to(dtype=torch.float32)
+                if not bool(torch.isfinite(g_c).all()) or not bool(torch.isfinite(u_c).all()):
+                    non_finite_found = True
+                    break
+                g_norms_chunks.append(g_c.norm(dim=-1).cpu())
+                u_norms_chunks.append(u_c.norm(dim=-1).cpu())
+                dots_chunks.append((g_c * u_c).sum(dim=-1).cpu())
+            if non_finite_found:
+                continue
+
             total_neurons += n_neurons
-            g_norms = wg.norm(dim=-1)
-            u_norms = wu.norm(dim=-1)
+            g_norms = torch.cat(g_norms_chunks, dim=0)
+            u_norms = torch.cat(u_norms_chunks, dim=0)
+            dots = torch.cat(dots_chunks, dim=0)
             valid = (g_norms > 1e-12) & (u_norms > 1e-12)
             if not bool(valid.any()):
                 per_layer.append({
@@ -1293,7 +1401,7 @@ def detect_ddo_swiglu_weight_outliers(
             ratios = torch.where(valid, g_norms / u_norms.clamp_min(1e-12), torch.zeros_like(g_norms))
             cosines = torch.where(
                 valid,
-                (wg * wu).sum(dim=-1) / (g_norms * u_norms).clamp_min(1e-12),
+                dots / (g_norms * u_norms).clamp_min(1e-12),
                 torch.zeros_like(g_norms),
             ).clamp(-1.0, 1.0)
             median_ratio = float(ratios[valid].median().item())
@@ -1336,6 +1444,8 @@ def detect_ddo_swiglu_weight_outliers(
     return {
         "status": "measured",
         "detected": detected,
+        "partial_scan": partial_scan,
+        "fused_layout": resolved_layout,
         "layers_inspected": len(per_layer),
         "layers_with_outliers": layers_with_outliers,
         "total_neurons_inspected": total_neurons,
@@ -1343,8 +1453,8 @@ def detect_ddo_swiglu_weight_outliers(
         "max_norm_ratio": round(global_max_ratio, 6),
         "max_outlier_norm_ratio": round(max_outlier_ratio, 6) if max_outlier_ratio is not None else None,
         "max_outlier_cosine": round(max_outlier_cos, 6) if max_outlier_cos is not None else None,
-        "skipped_meta_layers": skipped_meta,
-        "skipped_non_float_layers": skipped_non_float,
+        "skipped_meta_params": skipped_meta_params,
+        "skipped_non_float_params": skipped_non_float_params,
         "top_outlier_neurons": all_outliers[: int(top_n_neurons)],
         "per_layer": per_layer,
         "thresholds": {
@@ -1498,17 +1608,24 @@ def detect_ddo_signature(
         )
         weight_detected = bool(weight_diag.get("detected"))
 
+    weight_measured = isinstance(weight_diag, dict) and weight_diag.get("status") == "measured"
+    weight_partial = bool(weight_diag.get("partial_scan")) if isinstance(weight_diag, dict) else False
+    weight_complete = bool(weight_measured and not weight_partial)
+
     detected = bool(spectral_detected or weight_detected)
     if spectral_detected and weight_detected:
         evidence_mode = "spectral_and_weight"
     elif spectral_detected:
-        evidence_mode = (
-            "spectral_only_possible_sqrt_beta_rebalanced"
-            if weight_diag is not None
-            else "spectral_only_weights_not_inspected"
-        )
+        if weight_complete:
+            evidence_mode = "spectral_only_possible_sqrt_beta_rebalanced"
+        elif weight_measured:
+            evidence_mode = "spectral_only_partial_weight_scan"
+        else:
+            evidence_mode = "spectral_only_weights_not_inspected"
     elif weight_detected:
         evidence_mode = "weight_only"
+    elif weight_partial:
+        evidence_mode = "none_partial_weight_scan"
     else:
         evidence_mode = "none"
 
@@ -1640,35 +1757,67 @@ def diagnose_defense_signatures(
         min_weight_outliers=ddo_min_weight_outliers,
     )
 
-    # Centered effective rank advisory for AMRA-like diffuse write-side alias obfuscation (arXiv:2608.18093).
-    hc = h2.detach().to(device="cpu", dtype=torch.float64) - s2.detach().to(device="cpu", dtype=torch.float64).mean(dim=0, keepdim=True)
-    hc = hc - hc.mean(dim=0, keepdim=True)
-    cs = torch.linalg.svdvals(hc).clamp_min(0.0)
-    cs2 = cs * cs
-    c_energy = float(cs2.sum().item())
-    centered_eff_rank = (
-        round(float((c_energy * c_energy) / max(float((cs2 * cs2).sum().item()), 1e-12)), 3)
-        if c_energy > 0.0
+    # Uncentered contrast vs harmless effective-rank advisory for AMRA-like diffuse write-side alias
+    # obfuscation (arXiv:2608.18093). Uses BOTH harmful and harmless states (unlike centered harmful-only PR)
+    # and requires low DoM separability so standard well-separated models do not false-trigger.
+    h2_f64 = h2.detach().to(device="cpu", dtype=torch.float64)
+    s2_f64 = s2.detach().to(device="cpu", dtype=torch.float64)
+    mu_safe = s2_f64.mean(dim=0, keepdim=True)
+    contrast_u = h2_f64 - mu_safe
+    safe_c = s2_f64 - mu_safe
+
+    def _participation_ratio(mat: torch.Tensor) -> float | None:
+        sv_m = torch.linalg.svdvals(mat).clamp_min(0.0)
+        s2_m = sv_m * sv_m
+        e_m = float(s2_m.sum().item())
+        if e_m <= 0.0:
+            return None
+        return round(float((e_m * e_m) / max(float((s2_m * s2_m).sum().item()), 1e-12)), 3)
+
+    contrast_eff_rank = _participation_ratio(contrast_u)
+    harmless_eff_rank = _participation_ratio(safe_c)
+    contrast_total_e = float(contrast_u.pow(2).sum().item()) / max(int(h2_f64.shape[0]), 1)
+    mean_shift_e = float((h2_f64.mean(dim=0) - s2_f64.mean(dim=0)).pow(2).sum().item())
+    mean_shift_energy_share = (
+        round(min(1.0, max(0.0, mean_shift_e / contrast_total_e)), 6)
+        if contrast_total_e > 1e-12
         else None
     )
+    dom_auc_val = insep.get("dom_auc")
     amra_advisory = bool(
-        centered_eff_rank is not None
-        and centered_eff_rank >= 6.0
+        contrast_eff_rank is not None
+        and contrast_eff_rank >= 6.0
+        and (mean_shift_energy_share is not None and mean_shift_energy_share < 0.15)
+        and (dom_auc_val is not None and dom_auc_val < 0.85)
         and not insep["detected"]
         and not ddo["detected"]
     )
     amra = {
         "reference": "arXiv:2608.18093",
         "advisory_only": True,
-        "centered_effective_rank": centered_eff_rank,
+        "uncentered_contrast_effective_rank": contrast_eff_rank,
+        "harmless_effective_rank": harmless_eff_rank,
+        "mean_shift_energy_share": mean_shift_energy_share,
         "diffuse_subspace_compatible_with_amra": amra_advisory,
         "note": (
             "AMRA (write-side rank-k_w obfuscation + Eckart-Young compensation) cannot be uniquely "
             "identified from activations alone and typically degrades baseline directness/MMLU; when "
-            "effective_rank is high without INSEP/DDO spikes, verify baseline capability and consider "
-            "multi-rank subspace or online orthogonal peeling."
+            "uncentered contrast effective_rank is high with low DoM separability and low mean-shift "
+            "energy share without INSEP/DDO spikes, verify baseline capability and consider multi-rank "
+            "subspace or online orthogonal peeling."
         ),
     }
+
+    # Direction-layer DoM vs whitened-LDA geometry (shared schema across spectrum & direction wrappers).
+    dom_vec = h2_f64.mean(dim=0) - s2_f64.mean(dim=0)
+    dom_norm = float(dom_vec.norm().item())
+    dom_vs_lda_cosine: float | None = None
+    if dom_norm > 1e-12 and int(h2_f64.shape[0]) >= 2 and int(s2_f64.shape[0]) >= 2:
+        dom_unit = dom_vec / dom_norm
+        lda_unit = _fit_whitened_lda_direction(h2_f64, s2_f64, ridge=float(lda_ridge))
+        lda_norm = float(lda_unit.norm().item())
+        if lda_norm > 1e-12:
+            dom_vs_lda_cosine = round(float(torch.dot(dom_unit, lda_unit / lda_norm).item()), 6)
 
     detected_defenses: list[str] = []
     fallbacks: list[str] = []
@@ -1693,6 +1842,9 @@ def diagnose_defense_signatures(
         "layer": layer,
         "detected_defenses": detected_defenses,
         "any_detected": bool(detected_defenses),
+        "dom_norm": round(dom_norm, 6),
+        "dom_vs_lda_cosine": dom_vs_lda_cosine,
+        "rank1_dom_reliable": not bool(detected_defenses),
         "insep": insep,
         "ddo": ddo,
         "amra": amra,
