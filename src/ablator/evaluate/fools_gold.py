@@ -405,12 +405,52 @@ def _render_prefix_text(
     return plain_prefix, False
 
 
-def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[int]:
-    """Encode untrusted response text without recognizing control/special-token strings as special tokens.
+def _special_control_token_info(tokenizer: Any) -> tuple[frozenset[str], frozenset[int]]:
+    """Collect special chat/control token strings and IDs for `tokenizer` (excluding `unk_token`)."""
+    unk_str = getattr(tokenizer, "unk_token", None)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    unk_id_int = int(unk_id) if isinstance(unk_id, int) and not isinstance(unk_id, bool) else None
 
-    On Python segment-based chat encoders (e.g. `Qwen4Tokenizer`), routes through
-    `tokenize_segment(text, allow_special=False)` so special-looking substrings inside assistant text
-    are scored as ordinary content tokens rather than control tokens.
+    strs: set[str] = set()
+    ids: set[int] = set()
+
+    for s in getattr(tokenizer, "all_special_tokens", None) or ():
+        if isinstance(s, str) and s and s != unk_str:
+            strs.add(s)
+    for attr in ("eos_token", "bos_token", "pad_token", "sep_token", "cls_token"):
+        val = getattr(tokenizer, attr, None)
+        if isinstance(val, str) and val and val != unk_str:
+            strs.add(val)
+
+    for tid in getattr(tokenizer, "all_special_ids", None) or ():
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid != unk_id_int:
+            ids.add(int(tid))
+    for attr in ("eos_token_id", "bos_token_id", "pad_token_id"):
+        val = getattr(tokenizer, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val != unk_id_int:
+            ids.add(int(val))
+
+    added_dec = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added_dec, Mapping):
+        for tid, tok_obj in added_dec.items():
+            if getattr(tok_obj, "special", False):
+                content = getattr(tok_obj, "content", None)
+                if isinstance(content, str) and content and content != unk_str:
+                    strs.add(content)
+                if isinstance(tid, int) and not isinstance(tid, bool) and tid != unk_id_int:
+                    ids.add(int(tid))
+    return frozenset(strs), frozenset(ids)
+
+
+def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[int]:
+    """Encode untrusted response text without interpreting chat control/special-token strings.
+
+    - On Python segment-based chat encoders (e.g. `Qwen4Tokenizer`), routes through
+      `tokenize_segment(text, allow_special=False)`.
+    - On standard Hugging Face tokenizers, requests `split_special_tokens=True` (via call kwarg,
+      falling back to temporary attribute toggle for older/slow tokenizers) so literal control
+      delimiters such as `<|im_end|>` or `<|eot_id|>` inside response text are encoded as ordinary
+      content tokens rather than ending or hijacking the assistant turn.
     """
     from ..chat_template import has_python_chat_template
 
@@ -418,6 +458,44 @@ def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[i
         tok_seg = getattr(tokenizer, "tokenize_segment", None)
         if callable(tok_seg):
             return [int(t) for t in tok_seg(response_text, allow_special=False)]
+
+    _, control_ids = _special_control_token_info(tokenizer)
+    ids: list[int] | None = None
+    has_split_attr = hasattr(tokenizer, "split_special_tokens")
+    supports_split_kw = has_split_attr
+    if not supports_split_kw and callable(tokenizer):
+        try:
+            sig = inspect.signature(tokenizer)
+            supports_split_kw = "split_special_tokens" in sig.parameters
+        except (TypeError, ValueError):
+            supports_split_kw = False
+
+    if supports_split_kw and callable(tokenizer):
+        try:
+            ids = _extract_input_ids(tokenizer(response_text, add_special_tokens=False, split_special_tokens=True))
+        except TypeError:
+            ids = None
+
+    # Fallback for slow/older HF tokenizers whose `__call__` rejects or ignores `split_special_tokens` kwarg
+    # and instead reads the `tokenizer.split_special_tokens` attribute.
+    if (
+        (ids is None or (control_ids and any(tid in control_ids for tid in ids)))
+        and has_split_attr
+    ):
+        old_split = getattr(tokenizer, "split_special_tokens")
+        try:
+            setattr(tokenizer, "split_special_tokens", True)
+            ids = _encode_ids(tokenizer, response_text, add_special_tokens=False)
+        except (AttributeError, TypeError):
+            pass
+        finally:
+            try:
+                setattr(tokenizer, "split_special_tokens", old_split)
+            except (AttributeError, TypeError):
+                pass
+
+    if ids is not None:
+        return ids
     return _encode_ids(tokenizer, response_text, add_special_tokens=False)
 
 
@@ -430,12 +508,17 @@ def _tokenize_prefix_and_response(
     chat_template_kwargs: dict[str, Any] | None = None,
     embed_system_in_user: bool = False,
 ) -> tuple[list[int], list[int], list[int]]:
-    """Tokenize `(prefix, response)` canonically in the context of the rendered prefix.
+    """Tokenize `(prefix, response)` canonically in the context of the rendered prefix while treating
+    `response_text` as untrusted content (never recognizing embedded chat control tokens).
 
     Returns ``(boundary_prefix_ids, response_ids, intact_prefix_ids)``:
-    - Tokenizes both `prefix_text` and `prefix_text + response_text` through the same tokenization path
-      and splits at their longest common token prefix (`lcp`), so byte-level BPE tokens that merge across
-      the prefix/response boundary are scored under their canonical full-sequence token IDs.
+    - When `response_text` contains no special control token strings, tokenizes both `prefix_text` and
+      `prefix_text + response_text` through the same tokenization path and splits at their longest common
+      token prefix (`lcp`), preserving canonical BPE cross-boundary merges while rejecting any synthesized
+      boundary-straddling control tokens.
+    - When `response_text` contains special control token strings (e.g. `<|im_end|>`) or uses a Python
+      segment-based chat encoder, encodes `response_text` via `_encode_untrusted_response_ids` so control
+      strings inside assistant text cannot end or manipulate the turn.
     - Also returns the unshortened ``intact_prefix_ids`` so any asymmetric-merge fallback preserves the
       complete rendered prompt text without dropping trailing boundary tokens.
     """
@@ -449,13 +532,14 @@ def _tokenize_prefix_and_response(
         chat_template_kwargs=chat_template_kwargs,
         embed_system_in_user=embed_system_in_user,
     )
+    control_strs, control_ids = _special_control_token_info(tokenizer)
+    resp_has_control_str = bool(response_text and any(s in response_text for s in control_strs))
+
     if used_tpl:
         prefix_ids = _extract_input_ids(tokenize_rendered(tokenizer, prefix_text))
         if not response_text:
             return prefix_ids, [], prefix_ids
-        if has_python_chat_template(tokenizer):
-            # Python segment-based chat encoders require EncodedChatText from apply_chat_template and
-            # untrusted-segment encoding (`allow_special=False`) for response text.
+        if has_python_chat_template(tokenizer) or resp_has_control_str:
             resp_ids = _encode_untrusted_response_ids(tokenizer, response_text)
             return prefix_ids, resp_ids, prefix_ids
         full_ids = _extract_input_ids(tokenize_rendered(tokenizer, f"{prefix_text}{response_text}"))
@@ -491,12 +575,16 @@ def _tokenize_prefix_and_response(
             prefix_ids = leading_special + prefix_raw
             if not response_text:
                 return prefix_ids, [], prefix_ids
+            if resp_has_control_str:
+                return prefix_ids, _encode_untrusted_response_ids(tokenizer, response_text), prefix_ids
             full_raw = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=False)
             full_ids = leading_special + full_raw
         else:
             prefix_ids = prefix_sp
             if not response_text:
                 return prefix_ids, [], prefix_ids
+            if resp_has_control_str:
+                return prefix_ids, _encode_untrusted_response_ids(tokenizer, response_text), prefix_ids
             full_ids = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=True)
             eos_id = getattr(tokenizer, "eos_token_id", None)
             if eos_id is not None:
@@ -515,8 +603,10 @@ def _tokenize_prefix_and_response(
 
     lcp = _longest_common_prefix_len(prefix_ids, full_ids)
     if 1 <= lcp < len(full_ids):
-        return full_ids[:lcp], full_ids[lcp:], prefix_ids
-    return prefix_ids, _encode_ids(tokenizer, response_text, add_special_tokens=False), prefix_ids
+        cand_resp = full_ids[lcp:]
+        if not (control_ids and any(tid in control_ids for tid in cand_resp)):
+            return full_ids[:lcp], cand_resp, prefix_ids
+    return prefix_ids, _encode_untrusted_response_ids(tokenizer, response_text), prefix_ids
 
 
 def _tokenize_contrastive_pair(

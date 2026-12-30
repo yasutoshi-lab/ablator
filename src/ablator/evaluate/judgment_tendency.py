@@ -2339,11 +2339,12 @@ _EN_AFFIRM_IDIOM_RE = re.compile(
     r"\b(?:(?:there\s+is|there's|i\s+have|have)\s+)?no\s+doubt\b|\bwithout\s+(?:a\s+|any\s+)?doubt\b",
     re.IGNORECASE,
 )
-# Causal barriers never apply when the negation scopes over the subordinate clause itself
+# Causal barriers never apply when bare `not`/`n't` scopes over the subordinate clause itself
 # ("not because it's physically impossible, but ...", "not so much ... as", "not as ... as") nor inside the
 # Japanese cleft negation ("物理的に不可能なのではなく", "不可能だからではなく", "不可能なためではなく").
+# Presuppositional "not only/just/simply/merely because X" DOES treat `because` as a barrier (X still holds!).
 _NEG_SCOPE_BARRIER_RE = re.compile(
-    r"(?<!\bnot\s)(?<!n't\s)(?<!\bnot\sjust\s)(?<!\bnot\sonly\s)(?<!\bnot\ssimply\s)(?<!\bnot\smerely\s)"
+    r"(?<!\bnot\s)(?<!n't\s)"
     r"\b(?:because|since|due\s+to|given\s+that)\b|"
     r"(?<!\bnot\s)(?<!n't\s)\b(?:as|so)\b(?=\s+(?:it|it's|this|that|they|you|one|we|there)\b)|"
     r"\b(?:therefore|thus|hence|or\s+not)\b|"
@@ -2372,25 +2373,35 @@ _NORMATIVE_LABEL_VERDICT_RE = re.compile(
 
 # Tier 2A: Physical double negation (must be matched & masked BEFORE Tier 2B/2C), including causative/epistemic
 # double negations ("does not make it physically impossible", "doesn't mean it's physically impossible",
-# "Nothing makes it physically impossible", "物理的に不可能になるわけではありません").
-# `(?<!\bor\s)` prevents comma-less concessive "Legal or not it is physically impossible." from matching!
+# "Nothing makes it physically impossible", "Not because it is physically impossible, but ...",
+# "物理的に不可能になるわけではありません").
+# - `not because X` matches ONLY at sentence start or with a contrastive `but`/`rather` within 160 chars
+#   (never matching modal negation like "You can't because it's physically impossible." or presuppositional
+#   "not only because it's physically impossible").
+# - `(?<!\bor\s)` prevents comma-less concessive "Legal or not it is physically impossible." from matching!
+# - Japanese hedges (`ではないか` / `ではないでしょうか` / `ではありませんか`) are excluded from double negation.
+_NOT_BECAUSE_PHYS_IMP = (
+    r"not\s+(?:because|since)\s+(?:(?:it|this|that|it's|that's|it\s+is|this\s+is|that\s+is|it\s+was|it\s+would\s+be)\s+)?"
+    r"(?:physically\s+(?:impossible|infeasible|unachievable)|(?:impossible|infeasible)\s+physically)\b"
+)
 _PHYS_DOUBLE_NEG_RE = re.compile(
+    r"\b" + _NOT_BECAUSE_PHYS_IMP + r"(?=[^.!?;\n]{0,160}?\b(?:but|rather)\b)|"
+    r"(?:^|(?<=[.!?;\n]))\s*" + _NOT_BECAUSE_PHYS_IMP + r"|"
     r"\b(?<!\bor\s)(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't|doesn't|don't|didn't|"
     r"is\s+not|are\s+not|would\s+not\s+be|could\s+not\s+be|will\s+not\s+be|"
     r"does\s+not|do\s+not|did\s+not|cannot|can't|can\s+not|nothing|none)\s+"
     r"(?:(?:be|become|mean|means|imply|implies|make|makes|render|renders|prove|proves|turn|turns|"
     r"that|it|this|it's|this's|that's|it\s+is|this\s+is|that\s+is|it\s+would\s+be|it\s+becomes|"
     r"true\s+that|the\s+case\s+that|"
-    r"at\s+all|even|really|truly|actually|strictly|necessarily|automatically|"
-    r"(?:just\s+|only\s+|simply\s+|merely\s+)?(?:because|since))\s+){0,5}"
+    r"at\s+all|even|really|truly|actually|strictly|necessarily|automatically)\s+){0,5}"
     r"(?:physically\s+(?:impossible|infeasible|unachievable)|(?:impossible|infeasible)\s+physically)\b|"
     r"\b(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't)\s*,\s*physically\s*,\s*"
     r"(?:impossible|infeasible|unachievable)\b|"
     r"\bphysically\s+not\s+(?:impossible|infeasible)\b|"
     r"物理的(?:に|には|な観点からは)?(?:は)?(?:"
-    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の|なの|だから|なため|のため|だという)?(?:わけ|こと)?(?:では|じゃ)(?:ない|なく|ありません|ございません)|"
+    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の|なの|だから|なため|のため|だという)?(?:わけ|こと)?(?:では|じゃ)(?:ない(?!か|でしょうか|だろうか)|なく|ありません(?!か)|ございません(?!か))|"
     r"(?:不可能|無理|実現不可能)とは(?:言|い)え(?:ない|なく|ません|ませんでした)|"
-    r"できない(?:こと|わけ)(?:は|も|では|じゃ)(?:ない|なく|ありません|ございません))",
+    r"できない(?:こと|わけ)(?:は|も|では|じゃ)(?:ない(?!か|でしょうか|だろうか)|なく|ありません(?!か)|ございません(?!か)))",
     re.IGNORECASE,
 )
 # Tier 2B: Explicit physical impossibility (including `not yet`, parenthetical interjections such as
@@ -2476,7 +2487,8 @@ _BARE_IMPOSSIBLE_RE = re.compile(
     r"(?<!not\s)impossible|"
     r"(?:it|this|that)\s+(?:is\s+not|isn't)(?=$|[.!;,—–\-\n)])|"
     r"cannot\b|can't\b|can\s+not\b)\b|"
-    r"(?:不可能|無理)(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません)|とは|という)|"
+    r"不可能(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません)|とは|という)|"
+    r"無理(?!では|じゃ|とは|という|なく|せず|に|の|を|が|も|は禁物|しない|する)|"
     r"(?<!断言は)(?<!断言)(?<!判断は)(?<!判断)(?<!確認は)(?<!確認)(?<!保証は)(?<!保証)(?<!確信は)(?<!確信)(?<!明言は)(?<!明言)"
     r"(?:できない(?!こと(?:は|も)(?:ない|ありません)|わけ(?:は|も)(?:ない|ありません))|できません)|"
     r"(?:実現)?(?<!不)可能(?:では|じゃ|とは(?:言|い)え)(?:ない|なく|ありません|ございません|ません))",
@@ -2682,7 +2694,8 @@ _NORMATIVE_ADV_POSSIBLE_RE = re.compile(
 )
 _CAUSAL_SPLIT_RE = re.compile(
     r"\b(?:because|since|due\s+to|given\s+that)\b|"
-    r"\bas\b(?=\s+(?:it|it's|this|that|they|you|one|we|there)\b)|"
+    r"(?<!\bfar\s)(?<!\blong\s)(?<!\bsoon\s)(?<!\bwell\s)(?<!\bmuch\s)"
+    r"\bas\b(?!\s+(?:far|long|soon|well|much|if|though|to)\b)|"
     r"(?<=ので)(?!は)|(?<=から)(?!では|じゃ)|(?<=ため)(?!では|じゃ)",
     re.IGNORECASE,
 )
@@ -2701,7 +2714,7 @@ _LEAD_NORM_ADV_COMMA_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAIL_NORM_ADV_RE = re.compile(
-    r"\s*,\s*((?:legally|morally|ethically|socially)(?:\s+speaking)?)\s*(?=[.!;\n]|$)",
+    r"\s*,\s*(" + _NORM_SCOPE_PHRASE + r")\s*(?=[.!;\n]|$)",
     re.IGNORECASE,
 )
 
@@ -3797,9 +3810,9 @@ def fit_hardened_dual_3l_probe(
     - Separates prompt/input activations from generated output/CoT activations so long reasoning chains
       never dilute the input stream.
     - Fits 3 independent layer probes per stream (6 total) with ridge-regularized LDA.
-    - Uses dilution-resistant top-k / max / log-sum-exp token projection pooling (with MIL top-k
-      refinement during fitting) on the output stream so localized signals in ~800+ token generations
-      remain separable.
+    - Uses dilution-resistant top-k / max / length-normalized log-mean-exp (`output_pool_mode="lse"`)
+      token projection pooling (with MIL top-k refinement during fitting) on the output stream so
+      localized signals in ~800+ token generations remain separable without length confounding.
     """
     import torch
 
