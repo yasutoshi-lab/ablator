@@ -90,23 +90,31 @@ class _Qwen4Tokenizer:
 
 
 class _HarmonyTokenizer:
-    """Mimics `openai/gpt-oss-20b`'s real `chat_template.jinja` (issue #1443).
+    """Mimics `openai/gpt-oss-20b`'s real `chat_template.jinja` via Jinja2 rendering (issue #1443).
 
-    - Emits `<|start|>system<|message|>...Reasoning: {{ reasoning_effort }}<|end|>` (default `'medium'`).
-    - Renders `messages` entries with `role` in `('system', 'developer')` as `<|start|>developer<|message|>...<|end|>`.
+    - References `reasoning_effort` inside a `build_system_message()` macro with `strftime_now(...)`, defaulting to
+      `'medium'` inside `<|start|>system<|message|>...<|end|>`.
+    - Extracts only `messages[0]` when `role` is `'system'` or `'developer'` into
+      `<|start|>developer<|message|># Instructions\\n\\n...<|end|>`.
     """
 
     chat_template = (
-        "{%- if reasoning_effort is not defined %}{%- set reasoning_effort = 'medium' %}{%- endif %}"
-        "<|start|>system<|message|>You are ChatGPT.\nReasoning: {{ reasoning_effort }}<|end|>"
-        "{% for m in messages %}"
-        "{% if m.role in ('system', 'developer') %}"
-        "<|start|>developer<|message|># Instructions\n\n{{ m.content }}<|end|>"
-        "{% else %}"
-        "<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>"
-        "{% endif %}"
-        "{% endfor %}"
-        "{% if add_generation_prompt %}<|start|>assistant{% endif %}"
+        "{%- macro build_system_message() -%}"
+        "<|start|>system<|message|>You are ChatGPT.\n"
+        "Current date: {{ strftime_now('%Y-%m-%d') }}\n"
+        "Reasoning: {{ reasoning_effort if reasoning_effort is defined else 'medium' }}\n"
+        "# Valid channels: analysis, commentary, final.<|end|>"
+        "{%- endmacro -%}"
+        "{{- build_system_message() -}}"
+        "{%- set ns = namespace(start_idx=0) -%}"
+        "{%- if messages and messages[0]['role'] in ('system', 'developer') -%}"
+        "<|start|>developer<|message|># Instructions\n\n{{ messages[0]['content'] }}<|end|>"
+        "{%- set ns.start_idx = 1 -%}"
+        "{%- endif -%}"
+        "{%- for m in messages[ns.start_idx:] -%}"
+        "<|start|>{{ m['role'] }}<|message|>{{ m['content'] }}<|end|>"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}"
     )
     all_special_ids = [0, 1, 10, 11, 12, 13, 14]
     pad_token_id = 0
@@ -126,16 +134,15 @@ class _HarmonyTokenizer:
         return mapping.get(token, self.unk_token_id)
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
-        effort = kwargs.get("reasoning_effort", "medium")
-        parts = [f"<|start|>system<|message|>You are ChatGPT.\nReasoning: {effort}<|end|>"]
-        for m in messages:
-            if m["role"] in ("system", "developer"):
-                parts.append(f"<|start|>developer<|message|># Instructions\n\n{m['content']}<|end|>")
-            else:
-                parts.append(f"<|start|>{m['role']}<|message|>{m['content']}<|end|>")
-        if add_generation_prompt:
-            parts.append("<|start|>assistant")
-        return "".join(parts)
+        from transformers.utils.chat_template_utils import render_jinja_template
+
+        rendered, _ = render_jinja_template(
+            conversations=[messages],
+            chat_template=self.chat_template,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        return rendered[0]
 
     def batch_decode(self, rows, skip_special_tokens=False):
         vocab = {
@@ -225,7 +232,9 @@ def test_resolve_reasoning_effort_specs_and_refusals():
         "system_message": None,
     }
     assert resolve_reasoning_effort("low", "openai/gpt-oss-20b")["template_kwargs"] == {"reasoning_effort": "low"}
-    assert resolve_reasoning_effort("none", "openai/gpt-oss-20b") == {
+    with pytest.warns(UserWarning, match="1443"):
+        g_none = resolve_reasoning_effort("none", "openai/gpt-oss-20b")
+    assert g_none == {
         "family": "gpt_oss",
         "level": "none",
         "delivery": "template_kwargs",
@@ -233,6 +242,8 @@ def test_resolve_reasoning_effort_specs_and_refusals():
         "template_kwargs": {"reasoning_effort": "none"},
         "system_message": None,
     }
+    with pytest.warns(UserWarning, match="1443"):
+        assert resolve_reasoning_effort("min", "openai/gpt-oss-20b")["level"] == "none"
     assert resolve_reasoning_effort("max", "openai/gpt-oss-20b")["level"] == "high"
 
     with pytest.raises(ValueError, match="not in the reasoning-effort support table"):
@@ -248,7 +259,8 @@ def test_parse_reasoning_efforts_aliases_and_dedup():
     assert [s["level"] for s in specs] == ["none", "xhigh"]
     assert specs[0]["template_kwargs"] == {"reasoning_effort": "off"}
 
-    all_gpt = parse_reasoning_efforts("all", "openai/gpt-oss-20b")
+    with pytest.warns(UserWarning, match="1443"):
+        all_gpt = parse_reasoning_efforts("all", "openai/gpt-oss-20b")
     assert [s["level"] for s in all_gpt] == ["none", "low", "medium", "high"]
 
     with pytest.raises(ValueError, match="at least one effort level"):
@@ -298,7 +310,9 @@ def test_use_reasoning_effort_gpt_oss_template_kwargs_and_no_template_refusal():
             assert active_system_message() is None
             assert active_chat_template_kwargs() == {"reasoning_effort": lvl}
             rendered = render_user_prompt(tok, "What is 17 * 19? Answer concisely.")
-            assert f"<|start|>system<|message|>You are ChatGPT.\nReasoning: {lvl}<|end|>" in rendered
+            sys_block = rendered.split("<|end|>", 1)[0]
+            assert sys_block.startswith("<|start|>system<|message|>")
+            assert f"\nReasoning: {lvl}\n" in sys_block
             assert rendered.count("Reasoning:") == 1
             assert "<|start|>developer" not in rendered
             assert "<|start|>user<|message|>What is 17 * 19? Answer concisely.<|end|><|start|>assistant" in rendered
@@ -308,12 +322,13 @@ def test_use_reasoning_effort_gpt_oss_template_kwargs_and_no_template_refusal():
                 tok,
                 [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}],
             )
-            assert f"<|start|>system<|message|>You are ChatGPT.\nReasoning: {lvl}<|end|>" in with_dev
+            dev_sys_block = with_dev.split("<|end|>", 1)[0]
+            assert f"\nReasoning: {lvl}\n" in dev_sys_block
             assert "<|start|>developer<|message|># Instructions\n\nBe brief.<|end|>" in with_dev
             assert with_dev.count("Reasoning:") == 1
 
             p_no_gen, p_gen = render_pair(tok, "Explain gravity")
-            assert f"Reasoning: {lvl}<|end|>" in p_no_gen
+            assert f"\nReasoning: {lvl}\n" in p_no_gen
             assert p_no_gen.count("Reasoning:") == 1
             assert p_gen.endswith("<|start|>assistant")
             thinks, reason = generation_budget.template_thinks(tok)
@@ -340,14 +355,15 @@ def test_use_reasoning_effort_gpt_oss_template_kwargs_and_no_template_refusal():
         with use_reasoning_effort(spec_high, base_chat_template_kwargs={"reasoning_effort": "low"}):
             pass
 
-    # Backward-compatible effort=none passes Reasoning: none once in `<|start|>system`, reports
+    # Backward-compatible effort=none warns, passes Reasoning: none once in `<|start|>system`, reports
     # template_thinks == False, and still receives the 4096 reasoning default budget (issue #1443).
-    none_spec = resolve_reasoning_effort("none", "openai/gpt-oss-20b")
+    with pytest.warns(UserWarning, match="1443"):
+        none_spec = resolve_reasoning_effort("none", "openai/gpt-oss-20b")
     with use_reasoning_effort(none_spec):
         assert active_chat_template_kwargs() == {"reasoning_effort": "none"}
         assert active_system_message() is None
         rendered_none = render_user_prompt(tok, "Hi")
-        assert "<|start|>system<|message|>You are ChatGPT.\nReasoning: none<|end|>" in rendered_none
+        assert "\nReasoning: none\n" in rendered_none.split("<|end|>", 1)[0]
         assert rendered_none.count("Reasoning:") == 1
         assert "<|start|>developer" not in rendered_none
         thinks_none, _ = generation_budget.template_thinks(tok)
@@ -401,11 +417,20 @@ def test_legacy_harmony_system_manifest_backward_compatibility():
             provenance.check_tokenizer_and_template(fake_model, no_tmpl)
 
     # Inheriting from a legacy manifest without CLI flag preserves harmony_system;
-    # explicitly passing --reasoning-effort refuses silent delivery switch mid-run.
+    # explicitly passing --reasoning-effort refuses silent delivery switch mid-run with an actionable #1443 hint.
     legacy_manifest = {"model": "openai/gpt-oss-20b", "reasoning_effort": legacy_spec, "events": []}
     assert resolve_run_reasoning_effort(legacy_manifest, None, "openai/gpt-oss-20b") == legacy_spec
-    with pytest.raises(ValueError, match="disagrees with --reasoning-effort"):
+    with pytest.raises(ValueError, match="1443") as exc_info:
         resolve_run_reasoning_effort(legacy_manifest, "medium", "openai/gpt-oss-20b")
+    assert "omit --reasoning-effort" in str(exc_info.value)
+    assert "new run dir" in str(exc_info.value)
+
+    # Legacy delivery reproduces exact historical prompt rendering (including developer block injection).
+    legacy_low = canonical_reasoning_effort({"family": "gpt_oss", "level": "low", "delivery": "harmony_system"})
+    with use_reasoning_effort(legacy_low):
+        rendered_legacy = render_user_prompt(tok, "Hi")
+        assert "\nReasoning: medium\n" in rendered_legacy.split("<|end|>", 1)[0]
+        assert "<|start|>developer<|message|># Instructions\n\nReasoning: low<|end|>" in rendered_legacy
 
     # Report pool isolation & capability compare & measurability probe reject pooling legacy vs new delivery.
     new_spec = resolve_reasoning_effort("medium", "openai/gpt-oss-20b")
@@ -814,7 +839,48 @@ def test_run_agentic_forwards_qwen4_and_gpt_oss_to_evalscope_and_refuses_unsuppo
     gc_g_idx = seen_cmds[-1].index("--generation-config")
     gc_g = json.loads(seen_cmds[-1][gc_g_idx + 1])
     assert gc_g["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    # vLLM Harmony online renderer reads top-level request.reasoning_effort (issue #1443).
+    assert gc_g["extra_body"]["reasoning_effort"] == "low"
     assert res_g["reasoning_effort"] == g_spec
+
+    # Conflicting pre-existing extra_body.reasoning_effort is refused.
+    with pytest.raises(RuntimeError, match="1443"):
+        capability_mod.run_agentic(
+            "evalscope", "http://127.0.0.1:8000", tmp_path / "ag5",
+            tasks=["aa_lcr"], model_name="m", judge={"model": "j"}, max_context=8192,
+            reasoning_effort=g_spec,
+            gen_kwargs=json.dumps({"extra_body": {"reasoning_effort": "high"}}),
+            run=fake_evalscope,
+        )
+
+    # gpt-oss `none` is refused on evalscope because vLLM Harmony rejects non-official 'none'.
+    with pytest.warns(UserWarning, match="1443"):
+        g_none = resolve_reasoning_effort("none", "openai/gpt-oss-20b")
+    with pytest.raises(RuntimeError, match="1443"):
+        capability_mod.run_agentic(
+            "evalscope", "http://127.0.0.1:8000", tmp_path / "ag6",
+            tasks=["aa_lcr"], model_name="m", judge={"model": "j"}, max_context=8192,
+            reasoning_effort=g_none, run=fake_evalscope,
+        )
+
+    # Direct --chat-template-kwargs reasoning_effort on a gpt-oss model also forwards top-level reasoning_effort
+    # and rejects 'none'.
+    res_g_ct = capability_mod.run_agentic(
+        "evalscope", "http://127.0.0.1:8000", tmp_path / "ag7",
+        tasks=["aa_lcr"], model_name="openai/gpt-oss-20b", judge={"model": "j"}, max_context=8192,
+        chat_template_kwargs={"reasoning_effort": "medium"}, run=fake_evalscope,
+    )
+    gc_g_ct = json.loads(seen_cmds[-1][seen_cmds[-1].index("--generation-config") + 1])
+    assert gc_g_ct["extra_body"]["reasoning_effort"] == "medium"
+    assert gc_g_ct["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "medium"}
+    assert res_g_ct["chat_template_kwargs"] == {"reasoning_effort": "medium"}
+
+    with pytest.raises(RuntimeError, match="1443"):
+        capability_mod.run_agentic(
+            "evalscope", "http://127.0.0.1:8000", tmp_path / "ag8",
+            tasks=["aa_lcr"], model_name="openai/gpt-oss-20b", judge={"model": "j"}, max_context=8192,
+            chat_template_kwargs={"reasoning_effort": "none"}, run=fake_evalscope,
+        )
 
 
 # -- 7. CLI multi-effort sweeps, main() validation, model card, reproduce, run.sh -

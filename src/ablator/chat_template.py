@@ -629,24 +629,47 @@ def merge_lm_eval_model_args(
 def merge_evalscope_chat_template_kwargs(
     gen_kwargs: str | None,
     chat_template_kwargs: dict[str, Any] | None,
+    *,
+    top_level_reasoning_effort: str | None = None,
 ) -> str | None:
     """Merge `chat_template_kwargs` into evalscope's `--generation-config` JSON as `extra_body.chat_template_kwargs`
-    so vLLM OpenAI-compatible servers apply the same template kwargs on every request (issue #620)."""
+    so OpenAI-compatible servers (vLLM / llama.cpp) apply the same template kwargs on every request (issue #620).
+
+    When `top_level_reasoning_effort` is provided (used for `gpt_oss`, whose vLLM Harmony online renderer reads
+    top-level `request.reasoning_effort` instead of `chat_template_kwargs`; issue #1443), also sets
+    `extra_body.reasoning_effort` and refuses any conflicting pre-existing `reasoning_effort` setting.
+    """
     normalized = canonical_chat_template_kwargs(chat_template_kwargs)
-    if not normalized:
+    if not normalized and top_level_reasoning_effort is None:
         return gen_kwargs
     from .evaluate.capability import evalscope_generation_config
 
     cfg = evalscope_generation_config(gen_kwargs) if gen_kwargs else {}
-    existing_top = cfg.get("chat_template_kwargs")
     extra_body = dict(cfg.get("extra_body") or {}) if isinstance(cfg.get("extra_body"), dict) else {}
-    existing_extra = extra_body.get("chat_template_kwargs")
-    for label, existing in (("chat_template_kwargs", existing_top), ("extra_body.chat_template_kwargs", existing_extra)):
-        if existing is not None and canonical_chat_template_kwargs(existing) != normalized:
-            raise ValueError(
-                f"evalscope generation config already sets {label}={existing!r}, which conflicts with "
-                f"--chat-template-kwargs={normalized!r} (issue #620)"
-            )
-    extra_body["chat_template_kwargs"] = dict(normalized)
+    if normalized:
+        existing_top = cfg.get("chat_template_kwargs")
+        existing_extra = extra_body.get("chat_template_kwargs")
+        for label, existing in (
+            ("chat_template_kwargs", existing_top),
+            ("extra_body.chat_template_kwargs", existing_extra),
+        ):
+            if existing is not None and canonical_chat_template_kwargs(existing) != normalized:
+                raise ValueError(
+                    f"evalscope generation config already sets {label}={existing!r}, which conflicts with "
+                    f"--chat-template-kwargs={normalized!r} (issue #620)"
+                )
+        extra_body["chat_template_kwargs"] = dict(normalized)
+    if top_level_reasoning_effort is not None:
+        norm_re = str(top_level_reasoning_effort).strip().lower()
+        for label, existing_re in (
+            ("reasoning_effort", cfg.get("reasoning_effort")),
+            ("extra_body.reasoning_effort", extra_body.get("reasoning_effort")),
+        ):
+            if existing_re is not None and str(existing_re).strip().lower() != norm_re:
+                raise ValueError(
+                    f"evalscope generation config already sets {label}={existing_re!r}, which conflicts with "
+                    f"--reasoning-effort={norm_re!r} (issue #1443)"
+                )
+        extra_body["reasoning_effort"] = norm_re
     cfg["extra_body"] = extra_body
     return json.dumps(cfg, ensure_ascii=False, sort_keys=True)

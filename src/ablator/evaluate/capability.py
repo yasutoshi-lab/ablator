@@ -2236,6 +2236,7 @@ def run_agentic(
             f"Runner '{runner}' is not supported with commercial API --provider={provider!r}; "
             "use evalscope or harbor (issue #914)"
         )
+    gpt_oss_top_effort: str | None = None
     if effective_effort is not None:
         if effective_effort.get("delivery") == "harmony_system":
             raise RuntimeError(
@@ -2252,14 +2253,34 @@ def run_agentic(
                     )
                 merged_ct[k] = v
             effective_ct_kwargs = merged_ct
-    if effective_ct_kwargs is not None:
+            if effective_effort.get("family") == "gpt_oss":
+                gpt_oss_top_effort = str(
+                    (effective_effort.get("template_kwargs") or {}).get("reasoning_effort")
+                    or effective_effort["level"]
+                ).strip().lower()
+    elif effective_ct_kwargs and "reasoning_effort" in effective_ct_kwargs:
+        from ..reasoning_effort import resolve_family as _resolve_effort_family
+
+        if _resolve_effort_family(model_name) == "gpt_oss":
+            gpt_oss_top_effort = str(effective_ct_kwargs["reasoning_effort"]).strip().lower()
+    if effective_ct_kwargs is not None or gpt_oss_top_effort is not None:
         if runner != "evalscope":
             raise RuntimeError(
                 f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
                 "refusing to run rather than recording an unapplied template setting (issue #620)"
             )
+        if gpt_oss_top_effort is not None and gpt_oss_top_effort not in ("low", "medium", "high"):
+            raise RuntimeError(
+                f"Runner '{runner}' does not support gpt-oss reasoning_effort={gpt_oss_top_effort!r}: "
+                "vLLM's Harmony online renderer only accepts official levels (low, medium, high) and rejects "
+                f"{gpt_oss_top_effort!r}; pass low, medium, or high instead (issue #1443)"
+            )
         try:
-            gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+            gen_kwargs = merge_evalscope_chat_template_kwargs(
+                gen_kwargs,
+                effective_ct_kwargs,
+                top_level_reasoning_effort=gpt_oss_top_effort,
+            )
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
