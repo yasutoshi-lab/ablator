@@ -21,6 +21,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .artifacts import check_message
 from .dequantize import (
     finalize_loaded_model_quantization,
+    load_nvfp4_model_to_bf16,
     prepare_quantization_for_load,
     unpack_from_pretrained_result,
 )
@@ -1423,9 +1424,21 @@ def offload_pin_record(model) -> dict[str, Any] | None:
 
 
 # The tensor names a quantized checkpoint carries beside its weights: the block scales of finegrained FP8
-# (`weight_scale_inv`), the per-tensor scales of compressed-tensors and FBGEMM (`weight_scale`, `input_scale`), and the
-# packed weights and zero points of GPTQ and AWQ (`qweight`, `qzeros`, `scales`) (issue #965).
-QUANTIZED_TENSOR_SUFFIXES = ("weight_scale_inv", "weight_scale", "input_scale", "qweight", "qzeros", ".scales")
+# (`weight_scale_inv`), the per-tensor/group scales and packed weights of NVFP4, compressed-tensors and FBGEMM
+# (`weight_scale`, `weight_scale_2`, `weight_packed`, `weight_global_scale`, `input_scale`, `input_global_scale`),
+# and the packed weights and zero points of GPTQ and AWQ (`qweight`, `qzeros`, `scales`) (issues #965, #1444).
+QUANTIZED_TENSOR_SUFFIXES = (
+    "weight_scale_inv",
+    "weight_scale",
+    "weight_scale_2",
+    "weight_packed",
+    "weight_global_scale",
+    "input_scale",
+    "input_global_scale",
+    "qweight",
+    "qzeros",
+    ".scales",
+)
 
 
 def quantization_named_by(config: Any) -> str | None:
@@ -1463,14 +1476,22 @@ def checkpoint_dir(source: str, revision: str | None = None) -> Path | None:
 
 
 def quantized_files(source: str, revision: str | None = None) -> str | None:
-    """Where the checkpoint's files name a quantization: a scale or packed tensor, or a projection weight stored as
-    float8 or integers, read from the headers (issue #965, PR review round 1). A checkpoint whose config names no
-    quantization loads its float8 values cast to BF16, without their scales."""
+    """Where the checkpoint's files name a quantization: `hf_quant_config.json`, a scale or packed tensor, or a
+    projection weight stored as float8 or integers, read from the headers (issues #965, #1444). A checkpoint whose
+    config names no quantization loads its float8 values cast to BF16, without their scales."""
+    from .dequantize import load_hf_quant_config, quantization_named_by_hf_quant_config
     from .shard_export import quantized_checkpoint, quantized_dtype, shard_map
 
     where = checkpoint_dir(source, revision)
     if where is None:
         return None
+    try:
+        hf_qcfg = load_hf_quant_config(where)
+    except ValueError as exc:
+        return str(exc)
+    hf_q_named = quantization_named_by_hf_quant_config(hf_qcfg)
+    if hf_q_named:
+        return hf_q_named
     try:
         mapping, _, pickle_shards = shard_map(where)
     except Exception:  # noqa: BLE001 - files that cannot be listed are left to the load, which names them
@@ -1517,9 +1538,10 @@ def load_model_and_tokenizer(
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer).
 
-    Supported pre-quantized checkpoints (e.g. MXFP4; issue #1445) are automatically dequantized to BF16 on load and
-    verified to hold unquantized BF16 parameters with no remaining `quantization_config`. Unsupported quantized
-    checkpoints (FP8, AWQ, GPTQ, BNB, etc.) are refused fail-closed before their weights load (issue #965).
+    Supported pre-quantized checkpoints (MXFP4 `gpt_oss` in #1445; NVFP4 ModelOpt / `compressed-tensors` in #1444)
+    are automatically dequantized to BF16 on load and verified to hold unquantized BF16 parameters with no remaining
+    `quantization_config`. Unsupported quantized checkpoints (FP8, AWQ, GPTQ, BNB, etc.) are refused fail-closed
+    before their weights load (issue #965).
     """
     from transformers import AutoConfig
 
@@ -1554,8 +1576,25 @@ def load_model_and_tokenizer(
         if folder:
             kwargs["offload_folder"] = folder
     loading_info_box: list[dict[str, Any] | None] = [None]
+    dequant_stats_box: list[dict[str, Any] | None] = [None]
 
     def _run_from_pretrained():
+        if dequant_plan is not None and dequant_plan.requires_custom_loader:
+            mdl, linfo, lstats = load_nvfp4_model_to_bf16(
+                auto_cls,
+                source,
+                config,
+                dequant_plan,
+                revision=revision,
+                dtype=dtype,
+                device_map=device,
+                max_memory=(cap if cap and not isinstance(device, dict) else None),
+                offload_folder=kwargs.get("offload_folder"),
+                trust_remote_code=trust_remote_code_enabled(trust_remote_code),
+            )
+            loading_info_box[0] = linfo
+            dequant_stats_box[0] = lstats
+            return mdl
         raw = auto_cls.from_pretrained(source, revision=revision, dtype=dtype, **kwargs)
         mdl, linfo = unpack_from_pretrained_result(raw, expect_loading_info=bool(kwargs.get("output_loading_info")))
         loading_info_box[0] = linfo
@@ -1563,6 +1602,7 @@ def load_model_and_tokenizer(
 
     model = load_checked(_run_from_pretrained, gpu_only)
     loading_info = loading_info_box[0]
+    dequant_stats = dequant_stats_box[0]
     from .artifacts import (
         _is_qwen4_model_type,
         resolve_companion_files,
@@ -1637,6 +1677,7 @@ def load_model_and_tokenizer(
         gpu_only=gpu_only,
         plan=dequant_plan,
         loading_info=loading_info,
+        extra_meta=dequant_stats,
     )
     # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
     # it (issue #763). Remaining offloaded AlignDevicesHooks are patched to avoid per-parameter empty_cache() stalls
@@ -1721,9 +1762,10 @@ def unresolved_loader(*, named_by: str, reason: str,
             "output_embedding_answered": None, "logits_can_be_read": None, "reason": reason}
 
 
-HASHED_SIDE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
-                     "special_tokens_map.json", "added_tokens.json", "chat_template.jinja", "chat_template.json",
-                     "tokenizer.model", "vocab.json", "merges.txt", "vocab.txt", "spiece.model")
+HASHED_SIDE_FILES = ("config.json", "hf_quant_config.json", "generation_config.json", "tokenizer.json",
+                     "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+                     "chat_template.jinja", "chat_template.json", "tokenizer.model", "vocab.json", "merges.txt",
+                     "vocab.txt", "spiece.model")
 
 # The checkpoint transformers reads from a dir, in the order it prefers them: a safetensors checkpoint before a
 # PyTorch one, and within a format the single file before the shards its index names (PR #360 review rounds 1

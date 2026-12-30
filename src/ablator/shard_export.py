@@ -419,13 +419,23 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
 
 
 def quantized_checkpoint(artifact: Path, mapping: dict[str, str]) -> str | None:
-    """Where the checkpoint names a quantization, or None (issue #965): its config, a scale or packed tensor beside the
-    weights, or a projection weight stored in float8 or as integers. The headers are read, not the tensors."""
+    """Where the checkpoint names a quantization, or None (issues #965, #1444): its config, `hf_quant_config.json`,
+    a scale or packed tensor beside the weights, or a projection weight stored in float8 or as integers. The headers
+    are read, not the tensors."""
+    from .dequantize import load_hf_quant_config, quantization_named_by_hf_quant_config
+
     config_path = Path(artifact) / "config.json"
     if config_path.exists():
         named_by = quantization_named_by(json.loads(config_path.read_text(encoding="utf-8")))
         if named_by:
             return named_by
+    try:
+        hf_qcfg = load_hf_quant_config(Path(artifact))
+    except ValueError as exc:
+        return str(exc)
+    hf_q_named = quantization_named_by_hf_quant_config(hf_qcfg)
+    if hf_q_named:
+        return hf_q_named
     scale = next((name for name in sorted(mapping) if name.endswith(QUANTIZED_TENSOR_SUFFIXES)), None)
     if scale:
         return f"the checkpoint holds {scale}, a quantization tensor"
@@ -585,10 +595,15 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     quantized = quantized_checkpoint(artifact, mapping)
     if quantized:
-        from .dequantize import detect_auto_dequant_plan
+        from .dequantize import detect_auto_dequant_plan, load_hf_quant_config
 
-        auto_plan = detect_auto_dequant_plan(shard_cfg)
+        try:
+            shard_hf_qcfg = load_hf_quant_config(artifact)
+        except ValueError:
+            shard_hf_qcfg = None
+        auto_plan = detect_auto_dequant_plan(shard_cfg, hf_quant_config=shard_hf_qcfg)
         if auto_plan is not None:
+            issue_tag = "#1444" if auto_plan.format == "nvfp4" else "#1445"
             return {
                 "path": str(out),
                 "streamed": False,
@@ -597,7 +612,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     f"the checkpoint is {auto_plan.format.upper()}-quantized ({quantized}) and cannot be edited "
                     "shard-by-shard in place; use whole-model export (`ablator export` without `--streaming`) or "
                     "`ablator edit --save` so ablator auto-dequantizes the weights to BF16 before editing and writes "
-                    "an unquantized BF16 checkpoint (issue #1445)"
+                    f"an unquantized BF16 checkpoint (issue {issue_tag})"
                 ),
             }
         # The shard path writes the stored values as BF16: a quantized tensor's values without its scales are not the
