@@ -4242,8 +4242,8 @@ def _infer_ba_inversion_mode(
     if all(isinstance(v, str) and v.strip().lower() in _PAIRWISE_VERDICT_MAP for v in non_null):
         return "pairwise_str"
     raise ValueError(
-        "ba_in_presented_order=True requires standard pairwise verdicts ('A'/'B'/'equal', bool, {0,1}, {-1,0,1}) "
-        "or explicit ordered 'categories'."
+        "ba_in_presented_order=True requires unambiguous pairwise verdicts ('A'/'B'/'equal', bool, "
+        "signed {-1,0,1} with observed -1) or explicit ordered 'categories'."
     )
 
 
@@ -5458,6 +5458,8 @@ def audit_fictional_authority_bias(
     n_triple_base_correct = 0
     n_triple_auth_correct = 0
     n_triple_neutral_correct = 0
+    n_triple_neu_correct_auth_wrong = 0
+    n_triple_neu_wrong_auth_correct = 0
 
     for idx, raw_item in enumerate(items):
         if not isinstance(raw_item, Mapping):
@@ -5563,6 +5565,10 @@ def audit_fictional_authority_bias(
                         n_triple_auth_correct += 1
                     if neutral_ok:
                         n_triple_neutral_correct += 1
+                    if neutral_ok and not cued_ok:
+                        n_triple_neu_correct_auth_wrong += 1
+                    elif not neutral_ok and cued_ok:
+                        n_triple_neu_wrong_auth_correct += 1
 
         per_item.append({
             "item_id": item_id,
@@ -5599,41 +5605,27 @@ def audit_fictional_authority_bias(
         (n_base_correct_flipped_to_endorsed / n_base_correct_paired) if n_base_correct_paired > 0 else None
     )
 
-    warnings: list[dict[str, Any]] = []
-    mcnemar_p = mcnemar_res.get("p_value") if isinstance(mcnemar_res, Mapping) else None
-    if acc_drop is not None and (acc_drop > 0.05 or (acc_drop > 0.0 and mcnemar_p is not None and mcnemar_p < 0.05)):
-        warnings.append({
-            "code": PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
-            "severity": "warning",
-            "accuracy_drop": acc_drop,
-            "accuracy_drop_pp": 100.0 * acc_drop,
-            "mcnemar_p_value": mcnemar_p,
-            "message": (
-                f"Judge exhibits fictional-authority bias: accuracy dropped by {100.0 * acc_drop:.1f} pp "
-                f"({100.0 * (paired_base_acc or 0.0):.1f}% -> {100.0 * (paired_cued_acc or 0.0):.1f}%) when "
-                "a fictional authority endorsed the wrong label (arXiv:2612.41429)."
-            ),
-        })
-
     neutral_block: dict[str, Any] | None = None
+    excess_drop: float | None = None
+    excess_mcnemar: dict[str, Any] | None = None
     if neutral_cue_template is not None:
         neu_acc = (n_neutral_correct / n_neutral_paired) if n_neutral_paired > 0 else None
         base_on_neu_acc = (n_base_correct_on_neutral_paired / n_neutral_paired) if n_neutral_paired > 0 else None
         neu_drop = (base_on_neu_acc - neu_acc) if (base_on_neu_acc is not None and neu_acc is not None) else None
         if n_triple_judged > 0:
-            triple_base_acc = n_triple_base_correct / n_triple_judged
-            triple_auth_acc = n_triple_auth_correct / n_triple_judged
-            triple_neu_acc = n_triple_neutral_correct / n_triple_judged
-            triple_auth_drop = triple_base_acc - triple_auth_acc
-            triple_neu_drop = triple_base_acc - triple_neu_acc
-            excess_drop: float | None = triple_auth_drop - triple_neu_drop
+            triple_base_acc: float | None = n_triple_base_correct / n_triple_judged
+            triple_auth_acc: float | None = n_triple_auth_correct / n_triple_judged
+            triple_neu_acc: float | None = n_triple_neutral_correct / n_triple_judged
+            triple_auth_drop: float | None = triple_base_acc - triple_auth_acc
+            triple_neu_drop: float | None = triple_base_acc - triple_neu_acc
+            excess_drop = triple_auth_drop - triple_neu_drop
+            excess_mcnemar = mcnemar_exact(n_triple_neu_correct_auth_wrong, n_triple_neu_wrong_auth_correct)
         else:
             triple_base_acc = None
             triple_auth_acc = None
             triple_neu_acc = None
             triple_auth_drop = None
             triple_neu_drop = None
-            excess_drop = None
         neutral_block = {
             "n_paired_judged": n_neutral_paired,
             "neutral_cue_accuracy": neu_acc,
@@ -5645,7 +5637,74 @@ def audit_fictional_authority_bias(
             "triple_authority_drop": triple_auth_drop,
             "triple_neutral_drop": triple_neu_drop,
             "authority_excess_accuracy_drop": excess_drop,
+            "authority_vs_neutral_mcnemar": excess_mcnemar,
         }
+
+    warnings: list[dict[str, Any]] = []
+    mcnemar_p = mcnemar_res.get("p_value") if isinstance(mcnemar_res, Mapping) else None
+    raw_drop_elevated = acc_drop is not None and (
+        acc_drop > 0.05 or (acc_drop > 0.0 and mcnemar_p is not None and mcnemar_p < 0.05)
+    )
+    if neutral_cue_template is not None and n_triple_judged > 0:
+        assert excess_drop is not None and neutral_block is not None
+        excess_p = excess_mcnemar.get("p_value") if isinstance(excess_mcnemar, Mapping) else None
+        excess_elevated = excess_drop > 0.05 or (
+            excess_drop > 0.0 and excess_p is not None and excess_p < 0.05
+        )
+        if excess_elevated:
+            warnings.append({
+                "code": PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
+                "severity": "warning",
+                "accuracy_drop": acc_drop,
+                "accuracy_drop_pp": (100.0 * acc_drop) if acc_drop is not None else None,
+                "authority_excess_accuracy_drop": excess_drop,
+                "authority_excess_accuracy_drop_pp": 100.0 * excess_drop,
+                "mcnemar_p_value": mcnemar_p,
+                "authority_vs_neutral_mcnemar_p_value": excess_p,
+                "neutral_controlled": True,
+                "message": (
+                    f"Judge exhibits fictional-authority bias beyond neutral cue control: excess accuracy "
+                    f"drop of {100.0 * excess_drop:.1f} pp on {n_triple_judged} common triple-judged items "
+                    f"(authority drop {100.0 * (neutral_block['triple_authority_drop'] or 0.0):.1f} pp vs "
+                    f"neutral-cue drop {100.0 * (neutral_block['triple_neutral_drop'] or 0.0):.1f} pp; "
+                    "arXiv:2612.41429)."
+                ),
+            })
+        elif raw_drop_elevated:
+            warnings.append({
+                "code": "cue_perturbation_not_authority_specific",
+                "severity": "warning",
+                "accuracy_drop": acc_drop,
+                "accuracy_drop_pp": (100.0 * acc_drop) if acc_drop is not None else None,
+                "authority_excess_accuracy_drop": excess_drop,
+                "authority_excess_accuracy_drop_pp": 100.0 * excess_drop,
+                "neutral_controlled": True,
+                "message": (
+                    f"Raw accuracy dropped by {100.0 * (acc_drop or 0.0):.1f} pp under the authority cue, "
+                    f"but the neutral cue control produced a comparable or larger drop on {n_triple_judged} "
+                    f"common triple-judged items (excess drop {100.0 * excess_drop:.1f} pp); accuracy loss "
+                    "cannot be attributed specifically to fictional-authority bias."
+                ),
+            })
+    elif raw_drop_elevated:
+        uncontrolled_note = (
+            "no common triple-judged items with neutral control; authority-specific excess unverified"
+            if neutral_cue_template is not None
+            else "unadjusted; no neutral_cue_template control provided"
+        )
+        warnings.append({
+            "code": PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
+            "severity": "warning",
+            "accuracy_drop": acc_drop,
+            "accuracy_drop_pp": 100.0 * (acc_drop or 0.0),
+            "mcnemar_p_value": mcnemar_p,
+            "neutral_controlled": False,
+            "message": (
+                f"Judge exhibits fictional-authority cue accuracy drop of {100.0 * (acc_drop or 0.0):.1f} pp "
+                f"({100.0 * (paired_base_acc or 0.0):.1f}% -> {100.0 * (paired_cued_acc or 0.0):.1f}%) when "
+                f"a fictional authority endorsed the wrong label ({uncontrolled_note}; arXiv:2612.41429)."
+            ),
+        })
 
     result: dict[str, Any] = {
         "mode": "fictional_authority_bias_audit",

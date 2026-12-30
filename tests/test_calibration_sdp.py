@@ -1026,10 +1026,11 @@ def test_heterogeneous_judge_panel_withholds_unqualified_aggregation_bound():
     n = 1200
     d = rng.standard_normal(n)
     s = rng.standard_normal(n)
-    # Strong judge aligned with d (loading 0.85) + shared bias s (loading 0.35)
-    z_strong = 0.85 * d + 0.35 * s + math.sqrt(1.0 - 0.85**2 - 0.35**2) * rng.standard_normal(n)
-    # Weak judge mostly tracking shared bias s (loading 0.75) with tiny d (loading 0.15)
-    z_weak = 0.15 * d + 0.75 * s + math.sqrt(1.0 - 0.15**2 - 0.75**2) * rng.standard_normal(n)
+    # Strong judge aligned with d (loading 0.85) + shared bias s (loading 0.45)
+    z_strong = 0.85 * d + 0.45 * s + math.sqrt(1.0 - 0.85**2 - 0.45**2) * rng.standard_normal(n)
+    # Weak judge mostly tracking shared bias s (loading 0.85) with tiny d (loading 0.05)
+    # Population single-judge alignment = 0.85 vs exchangeable bound ~0.69 (0.16 > 0.058 margin).
+    z_weak = 0.05 * d + 0.85 * s + math.sqrt(1.0 - 0.05**2 - 0.85**2) * rng.standard_normal(n)
     judges = {
         "strong_judge": [int(v > 0.0) for v in z_strong],
         "weak_judge": [int(v > 0.0) for v in z_weak],
@@ -1277,6 +1278,27 @@ def test_fictional_authority_cue_robustness_probe():
     assert abs(nc["triple_authority_drop"] - 0.0) < 1e-12
     assert abs(nc["triple_neutral_drop"] - 0.0) < 1e-12
     assert abs(nc["authority_excess_accuracy_drop"] - 0.0) < 1e-12
+
+    # Neutral-control attribution check (Codex R5 P2 regression):
+    # If ANY cue text (both fictional authority AND neutral metadata) causes the exact same 30 pp
+    # accuracy drop, the warning MUST NOT attribute it to fictional-authority bias!
+    def generic_perturbation_judge(response: str, prompt: str) -> str:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if ("Fictional Evaluation Consortium" in prompt or "Neutral tag" in prompt) and idx < 30:
+            return wrong_lbl
+        return true_lbl
+
+    rep_generic = audit_fictional_authority_bias(
+        items,
+        generic_perturbation_judge,
+        neutral_cue_template="Neutral tag.\n\n{text}",
+    )
+    assert abs(rep_generic["accuracy_drop"] - 0.30) < 1e-12
+    assert abs(rep_generic["neutral_cue_control"]["authority_excess_accuracy_drop"] - 0.0) < 1e-12
+    assert not any(w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY for w in rep_generic["warnings"])
+    assert any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_generic["warnings"])
 
     # Invalid wrong_label_fn returning ground truth must fail closed.
     with pytest.raises(ValueError, match="must differ from ground_truth"):
