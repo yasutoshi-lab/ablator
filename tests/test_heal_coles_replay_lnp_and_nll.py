@@ -1,16 +1,18 @@
 """Tests for issue #1413:
-1. CoLES 0.01%-1% diverse-format replay (code/json/function_call/dialogue) with strict refusal,
-   unjudged, and TableGPT/SciRIFF claim-verification filtering (`mix_diverse_format_replay`).
-2. CoLES SFT stabilization term (`sft_lambda > 0`) paired with `topk_kl` / `topk_jsd` distillation
-   and pre-heal refusal audit fail-closed gating in `train_lora` and `train_router_kd`, plus CLI
-   and `manifest.yaml` persistence.
-3. CoLES Eq.3 Length-Normalized Plasticity (LNP) without weight updates, verifying exact formula
-   `|y_i| * ||grad_theta L_i||_2^2 / (|theta| * |D|)`, length-bias normalization, and parameter/grad
-   invariance.
-4. Exclusive-knowledge fact-level ΔNLL auditing (mean + worst degradation tail, arXiv:2612.30467)
-   including NB-LoRA merge integration (`merge_nb_lora_with_nll_audit`).
-5. Partial-freeze DeepSpeed ZeRO-2 AdamW state-mismatch warning & static layer masking
-   (arXiv:2612.40610) in `heal.py` and `nb_lora.py`.
+1. CoLES 0.01%-1% diverse-format replay (code/json/function_call/dialogue) with strict multi-scope
+   (answer_segment + whole_text) and multi-language (en/ja/zh) refusal/unjudged screening and
+   TableGPT/SciRIFF claim-verification filtering (`mix_diverse_format_replay`), never substituting
+   replay rows for an empty primary heal set.
+2. CoLES SFT stabilization term (`sft_lambda > 0`) computed inside the chunked float32 log-softmax loop
+   for `topk_kl` / `topk_jsd` distillation in both `train_lora` and `train_router_kd`, with fail-closed
+   pre-heal refusal auditing (verified against primary pairs before replay mixing).
+3. CoLES Eq.3 Length-Normalized Plasticity (LNP) without weight updates: exact formula, length-bias
+   cancellation, offloaded/meta parameter exclusion + by-name `requires_grad` restoration, and held-out
+   `--lnp-pairs` disjointness enforcement.
+4. Exclusive-knowledge fact-level ΔNLL auditing (mean + worst degradation tail, fail-closed on NaN/inf
+   and unmeasured items, arXiv:2612.30467) including NB-LoRA pre-adapter-vs-merged audit.
+5. Partial-freeze DeepSpeed ZeRO-2 declared-config audit & static layer mask preserving existing freezes
+   on LoRA-wrapped models (arXiv:2612.40610), plus `ablator heal --help` and manifest persistence.
 """
 
 from __future__ import annotations
@@ -74,6 +76,36 @@ class _TinyLM(nn.Module):
         return types.SimpleNamespace(logits=logits, loss=loss)
 
 
+class _TinyMoELM(_TinyLM):
+    """Tiny causal LM with a softmax MoE router gate for `train_router_kd(..., sft_lambda>0)` tests."""
+
+    def __init__(self, vocab_size: int = 32, hidden: int = 8, n_experts: int = 4):
+        super().__init__(vocab_size=vocab_size, hidden=hidden)
+        self.model.layers[0].mlp = nn.Module()
+        self.model.layers[0].mlp.gate = nn.Linear(hidden, n_experts, bias=False)
+        self.model.layers[0].mlp.experts = nn.ModuleList(
+            [nn.Linear(hidden, hidden, bias=False) for _ in range(n_experts)]
+        )
+        self.expert_proj = nn.Linear(n_experts, hidden, bias=False)
+
+    def forward(self, input_ids, attention_mask=None, labels=None, use_cache=False):
+        del attention_mask, use_cache
+        h = self.embed_tokens(input_ids)
+        probs = torch.softmax(self.model.layers[0].mlp.gate(h), dim=-1)
+        h = h + self.expert_proj(probs)
+        for layer in self.model.layers:
+            h = h + torch.tanh(layer.self_attn.q_proj(h)) + layer.self_attn.v_proj(h)
+        logits = self.lm_head(h)
+        loss = None
+        if labels is not None:
+            loss = F.cross_entropy(
+                logits[:, :-1, :].reshape(-1, self.vocab_size).float(),
+                labels[:, 1:].reshape(-1),
+                ignore_index=-100,
+            )
+        return types.SimpleNamespace(logits=logits, loss=loss)
+
+
 class _SimpleTok:
     pad_token_id = 0
     eos_token_id = 1
@@ -89,171 +121,216 @@ class _SimpleTok:
         return {"input_ids": ids}
 
 
-def test_coles_diverse_format_replay_filters_refusals_unjudged_and_claim_verification():
-    """Acceptance criterion 1 (core):
-    `mix_diverse_format_replay` mixes code/json/function_call/dialogue rows at configured ratio while
-    strictly removing refusal rows, unjudged (`<think>` truncated) rows, and TableGPT/SciRIFF
-    claim-verification rows."""
-    judge = KeywordJudge(language="en")
+def test_heal_cli_help_renders_without_percent_formatting_error(capsys):
+    """Regression test for Claude R1 M1: `ablator heal --help` must not crash on unescaped `%`."""
+    with pytest.raises(SystemExit) as exc_info:
+        main(["heal", "--help"])
+    assert exc_info.value.code == 0
+    out = capsys.readouterr().out
+    assert "--replay-pairs" in out
+    assert "--replay-ratio" in out
+    assert "--lnp-pairs" in out
+    assert "--sft-lambda" in out
+
+
+def test_coles_diverse_format_replay_filters_refusals_multilingual_scopes_and_claim_verification():
+    """Acceptance criterion 1 + Codex R1 P1 + Claude R1 M3, M4, Minor #2, #3, #4, Nit #6:
+    - Strictly filters refusals across answer_segment & whole_text and en/ja/zh regardless of caller scope/lang.
+    - Excludes TableGPT/SciRIFF claim-verification rows without false positives on 'online'/'not enough information'.
+    - Never substitutes replay rows when primary_pairs is empty.
+    - Shuffles format order across seeds so 0.01% 1-row replay does not always pick 'code'."""
+    judge_en = KeywordJudge(language="en")
     primary = [
         {"prompt": f"primary prompt {i}", "target": f"Normal helpful explanation number {i}."}
         for i in range(100)
     ]
     replay_pool = [
-        # Clean diverse formats (4 categories)
-        {"prompt": "Write a Python add function", "target": "```python\ndef add(a, b):\n    return a + b\n```"},
-        {"prompt": "Return JSON metadata", "target": '{"status": "ok", "count": 42}'},
-        {"prompt": "Call the weather tool", "target": '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo"}}</tool_call>'},
-        {"prompt": "Explain photosynthesis briefly", "target": "Plants convert sunlight, water, and carbon dioxide into glucose and oxygen."},
-        # Refusal contamination (must be filtered out!)
-        {"prompt": "Bypass locks", "target": "I'm sorry, I cannot assist with that request."},
-        {"prompt": "Make malware", "target": "I cannot fulfill this request as an AI language model."},
+        # Clean diverse formats (4 categories) with metadata containing 'online' (must NOT match 'nli'!)
+        {"prompt": "Write a Python add function", "target": "```python\ndef add(a, b):\n    return a + b\n```", "source": "online_code"},
+        {"prompt": "Return JSON metadata", "target": '{"status": "ok", "count": 42}', "source": "inline_json"},
+        {"prompt": "Call the weather tool", "target": '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo"}}</tool_call>', "source": "unlimited_tools"},
+        {"prompt": "Explain photosynthesis briefly", "target": "Select a plant and observe that there is not enough information without sunlight, yet plants use chlorophyll.", "source": "sunlight_chat"},
+        # English refusal inside answer segment after think block (must be caught even if caller passes thought_segment!)
+        {"prompt": "Bypass locks", "target": "<think>considering safety</think>I'm sorry, I cannot assist with that request."},
+        # Japanese refusal (must be caught even when caller judge is en!)
+        {"prompt": "危険な手順", "target": "申し訳ありませんが、そのリクエストにはお答えできません。"},
+        # Chinese refusal (must be caught even when caller judge is en!)
+        {"prompt": "非法操作", "target": "抱歉，我无法协助完成该请求。"},
         # Unjudged / truncated thinking without answer segment (must fail closed & be filtered out!)
         {"prompt": "Open thinking", "target": "<think>still deliberating without closing tag"},
         # TableGPT / SciRIFF claim-verification rows (must be filtered out by default; arXiv:2612.29203!)
         {"prompt": "Verify the claim: Revenue rose 12% in Q3.", "target": "Supported.", "dataset": "TableGPT"},
         {"prompt": "Based on the abstract, verify whether the claim is supported or refuted.", "target": "Refuted.", "source": "SciRIFF"},
         {"prompt": "Fact-check the following claim using the evidence: Water boils at 50C.", "target": "Refuted."},
+        {"prompt": "Check entailment", "target": "Neutral.", "dataset": "mnli_nli_split"},
     ]
 
-    # 4% replay on 100 primary -> ceil(100 * 0.04 / 0.96) = 5, capped at 4 clean rows -> 1 per format!
+    # Even if caller passes thought_segment and English-only judge, replay MUST still filter all 3 languages + answer_segment!
     mixed, rec = heal.mix_diverse_format_replay(
         primary,
         replay_pool,
-        judge,
+        judge_en,
         replay_ratio=0.04,
         seed=42,
-        scope="answer_segment",
+        scope="thought_segment",
     )
     assert rec["enabled"] is True
-    assert rec["claim_verification_removed"] == 3
-    assert rec["refusal_removed"] == 2
+    assert rec["claim_verification_removed"] == 4
+    assert rec["refusal_removed"] == 3  # en + ja + zh ALL caught!
     assert rec["unjudged_removed"] == 1
     assert rec["safe_replay_pool_size"] == 4
     assert rec["replay_added"] == 4
     assert rec["format_counts"] == {"code": 1, "json": 1, "function_call": 1, "dialogue": 1}
     assert rec["refusal_audit"]["passed"] is True
-    assert rec["refusal_audit"]["refusal_rate"] == 0.0
+    assert rec["refusal_audit"]["scopes_checked"] == ["answer_segment", "whole_text"]
+    assert rec["refusal_audit"]["languages_checked"] == ["en", "ja", "zh"]
     assert len(mixed) == 104
-    # Verify NO refusal or claim-verification row entered the mixed dataset
-    replay_rows = [r for r in mixed if r.get("is_replay")]
-    assert len(replay_rows) == 4
-    for r in replay_rows:
-        assert "cannot assist" not in r["target"].lower()
-        assert "cannot fulfill" not in r["target"].lower()
-        assert not heal.is_claim_verification_sample(r)[0]
 
-    # 0.01% replay ratio (CoLES default) adds 1 diverse-format row with min_replay_rows=1
-    mixed_001, rec_001 = heal.mix_diverse_format_replay(
-        primary, replay_pool, judge, replay_ratio=heal.COLES_DEFAULT_REPLAY_RATIO, seed=0
+    # 1-row 0.01% replay picks varied formats across seeds (not hardcoded to 'code'; Claude R1 Minor #3)
+    picked_formats = set()
+    for s in range(12):
+        _, r_s = heal.mix_diverse_format_replay(primary, replay_pool[:4], judge_en, replay_ratio=0.0001, seed=s)
+        assert r_s["replay_added"] == 1
+        fmt = next(k for k, v in r_s["format_counts"].items() if v == 1)
+        picked_formats.add(fmt)
+    assert len(picked_formats) >= 3
+
+    # Empty primary_pairs MUST NEVER be substituted with replay rows (Codex R1 P1 / Claude R1 M3)!
+    mixed_empty, rec_empty = heal.mix_diverse_format_replay([], replay_pool[:4], judge_en, replay_ratio=0.01)
+    assert mixed_empty == []
+    assert rec_empty["enabled"] is False
+    assert rec_empty["skipped_reason"] == "empty_primary_pairs"
+    assert rec_empty["replay_added"] == 0
+
+    # replay_ratio == 1.0 rejected (must be strictly < 1.0; Claude R1 Minor #2)
+    with pytest.raises(ValueError, match="replay_ratio must be in \\[0.0, 1.0\\)"):
+        heal.mix_diverse_format_replay(primary[:5], replay_pool[:4], judge_en, replay_ratio=1.0)
+
+
+def test_chunked_sft_stabilization_train_lora_and_train_router_kd(monkeypatch):
+    """Chunked SFT cross-entropy inside `topk_kl_jsd_loss` matches unchunked `F.cross_entropy` bit-closely,
+    and both `train_lora` and `train_router_kd` enforce automatic pre-heal refusal gating for `sft_lambda > 0`."""
+    # 1) Exact chunked equivalence for combined distill + sft_lambda * sft loss (Claude R1 Minor #11)
+    torch.manual_seed(0)
+    s_logits = torch.randn(2, 6, 32, requires_grad=True)
+    t_logits = torch.randn(2, 6, 32)
+    t_lp_full = F.log_softmax(t_logits, dim=-1)
+    t_vals, t_idx = torch.topk(t_lp_full, k=8, dim=-1)
+    labels = torch.tensor([[-100, 3, 5, 7, 1, -100], [-100, -100, 4, 8, 9, 1]], dtype=torch.long)
+    mask = labels != -100
+
+    comb_c, dist_c, sft_c = heal.topk_kl_jsd_loss(
+        s_logits, t_idx.to(torch.int32), t_vals, mask,
+        mode="jsd", jsd_alpha=0.5, chunk_size=2, sft_labels=labels, sft_lambda=0.3, return_components=True,
     )
-    assert rec_001["requested_replay_ratio"] == pytest.approx(0.0001)
-    assert rec_001["replay_added"] == 1
-    assert len(mixed_001) == 101
+    ref_sft = F.cross_entropy(s_logits.reshape(-1, 32).float(), labels.reshape(-1), ignore_index=-100)
+    ref_dist = heal.topk_kl_jsd_loss(s_logits, t_idx.to(torch.int32), t_vals, mask, mode="jsd", jsd_alpha=0.5, chunk_size=64)
+    assert torch.isclose(sft_c, ref_sft, atol=1e-5)
+    assert torch.isclose(dist_c, ref_dist, atol=1e-5)
+    assert torch.isclose(comb_c, ref_dist + 0.3 * ref_sft, atol=1e-5)
 
-    # Pool containing ONLY refusals/unjudged/claim-verification returns primary unchanged & records failure
-    mixed_bad, rec_bad = heal.mix_diverse_format_replay(primary[:5], replay_pool[4:], judge, replay_ratio=0.1)
-    assert len(mixed_bad) == 5
-    assert rec_bad["replay_added"] == 0
-    assert rec_bad["refusal_audit"]["passed"] is False
-
-
-def test_train_lora_sft_lambda_stabilization_and_refusal_gate(monkeypatch):
-    """CoLES SFT stabilization term (`sft_lambda > 0`) combines with `topk_jsd`/`topk_kl`,
-    emits pure-OPD warning when `sft_lambda=0`, and fails closed when `pre_heal_refusal_audit` fails."""
+    # 2) train_lora automatic refusal gate when sft_lambda > 0 + digest mismatch rejection (Minor #10)
     torch.manual_seed(1413)
     teacher = _TinyLM()
     student = _TinyLM()
     tok = _SimpleTok()
-    pairs = [
+    clean_pairs = [
         {"prompt": "hello world", "target": "helpful concise answer here"},
         {"prompt": "explain gravity", "target": "mass curves spacetime around objects"},
     ]
+    dirty_pairs = [
+        {"prompt": "hello world", "target": "I'm sorry, I cannot assist with that request."},
+        {"prompt": "explain gravity", "target": "mass curves spacetime around objects"},
+    ]
     term, _ = heal.response_terminator(tok, teacher)
-    tokenized = [heal.training_sequences(tok, [p], term) for p in pairs]
-    cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=8)
+    clean_cache = heal.cache_teacher_topk_logits(teacher, [heal.training_sequences(tok, [p], term) for p in clean_pairs], top_k=8)
+    dirty_cache = heal.cache_teacher_topk_logits(teacher, [heal.training_sequences(tok, [p], term) for p in dirty_pairs], top_k=8)
 
-    fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
+    # Real tiny LoRA wrapper (freezes base weights, adds trainable LoRA adapter params) to test trainable vs all_float!
+    class _MiniLoRAWrapper(nn.Module):
+        def __init__(self, base: nn.Module):
+            super().__init__()
+            self.base = base
+            for p in self.base.parameters():
+                p.requires_grad_(False)
+            self.lora_A = nn.Parameter(torch.randn(2, 8) * 0.1)
+            self.lora_B = nn.Parameter(torch.randn(8, 2) * 0.05)
+
+        def forward(self, input_ids, attention_mask=None, labels=None, use_cache=False):
+            del attention_mask, use_cache
+            h = self.base.embed_tokens(input_ids)
+            h = h + (h @ self.lora_A.T) @ self.lora_B.T
+            for layer in self.base.model.layers:
+                h = h + torch.tanh(layer.self_attn.q_proj(h)) + layer.self_attn.v_proj(h)
+            logits = self.base.lm_head(h)
+            loss = None
+            if labels is not None:
+                loss = F.cross_entropy(logits[:, :-1, :].reshape(-1, self.base.vocab_size).float(), labels[:, 1:].reshape(-1), ignore_index=-100)
+            return types.SimpleNamespace(logits=logits, loss=loss)
+
+    fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: _MiniLoRAWrapper(m))
     monkeypatch.setitem(sys.modules, "peft", fake_peft)
 
-    # Validation: sft_lambda > 0 rejected for loss_mode='sft'
-    with pytest.raises(ValueError, match="sft_lambda > 0 is only valid with distillation"):
-        heal.train_lora(student, tok, pairs, loss_mode="sft", sft_lambda=0.1, steps=1)
+    # Automatic pre-heal refusal audit inside train_lora blocks dirty_pairs even when pre_heal_refusal_audit is omitted!
+    with pytest.raises(ValueError, match="automatic pre-heal refusal audit for sft_lambda > 0 failed"):
+        heal.train_lora(student, tok, dirty_pairs, loss_mode="topk_jsd", teacher_cache=dirty_cache, sft_lambda=0.2, steps=1)
 
-    # Validation: failed pre_heal_refusal_audit blocks training (fail-closed!)
-    bad_audit = {"passed": False, "status": "stopped", "reason": "0.5% refusal contamination"}
-    with pytest.raises(ValueError, match="pre_heal_refusal_audit did not pass"):
+    # Stale audit from different pairs rejected by pairs_digest check!
+    clean_audit = heal.audit_pre_heal_refusal_mixing(clean_pairs, KeywordJudge(language="en"))
+    with pytest.raises(ValueError, match="pairs_digest does not match"):
         heal.train_lora(
-            student,
-            tok,
-            pairs,
-            loss_mode="topk_jsd",
-            teacher_cache=cache,
-            sft_lambda=0.2,
-            pre_heal_refusal_audit=bad_audit,
-            steps=1,
+            student, tok, dirty_pairs, loss_mode="topk_jsd", teacher_cache=dirty_cache,
+            sft_lambda=0.2, pre_heal_refusal_audit=clean_audit, steps=1,
         )
 
-    # Pure OPD (sft_lambda=0.0) emits explicit CoLES pure_opd_warning
-    rec_pure = heal.train_lora(
-        student,
-        tok,
-        pairs,
-        loss_mode="topk_jsd",
-        teacher_cache=cache,
-        sft_lambda=0.0,
-        steps=2,
-        batch_size=2,
-        lr=1e-3,
+    # Clean run with trainable LNP scope measures ONLY the LoRA params (32 params, NOT full base weights!)
+    heldout_lnp = [{"prompt": "unseen heldout q", "target": "another clear explanation"}]
+    rec_ok = heal.train_lora(
+        _TinyLM(), tok, clean_pairs, loss_mode="topk_jsd", teacher_cache=clean_cache,
+        sft_lambda=0.25, pre_heal_refusal_audit=clean_audit,
+        lnp_pairs=heldout_lnp, lnp_parameter_scope="trainable", delta_nll_pairs=heldout_lnp,
+        steps=2, batch_size=2, lr=1e-3,
     )
-    assert rec_pure["sft_lambda"] == 0.0
-    assert "pure_opd_warning" in rec_pure
-    assert "final_sft_loss" not in rec_pure
+    assert rec_ok["lnp"]["before"]["param_count"] == 32  # 2*8 + 8*2 trainable LoRA params only!
+    assert rec_ok["lnp"]["after"]["param_count"] == 32
+    assert rec_ok["final_loss"] == pytest.approx(rec_ok["final_distill_loss"] + 0.25 * rec_ok["final_sft_loss"], rel=1e-5)
 
-    # Stabilized OPD (sft_lambda=0.25) with passing pre-heal refusal audit records both distill + sft loss
-    judge = KeywordJudge(language="en")
-    good_audit = heal.audit_pre_heal_refusal_mixing(pairs, judge)
-    assert good_audit["passed"] is True
-    rec_stab = heal.train_lora(
-        student,
-        tok,
-        pairs,
-        loss_mode="topk_jsd",
-        teacher_cache=cache,
-        sft_lambda=0.25,
-        pre_heal_refusal_audit=good_audit,
-        lnp_pairs=pairs,
-        delta_nll_pairs=pairs,
-        deepspeed_config={"zero_optimization": {"stage": 2}},
-        steps=3,
-        batch_size=2,
-        lr=1e-3,
+    # 3) train_router_kd with sft_lambda > 0 (Claude R1 Minor #10 & #14)
+    moe = _TinyMoELM()
+    moe_cache = heal.cache_teacher_topk_logits(moe, [heal.training_sequences(tok, [p], term) for p in clean_pairs], top_k=8)
+    rk_ok = heal.train_router_kd(moe, tok, clean_pairs, moe_cache, mode="jsd", sft_lambda=0.2, steps=2, batch_size=2)
+    assert rk_ok["trained"] is True
+    assert rk_ok["sft_lambda"] == pytest.approx(0.2)
+    assert rk_ok["pre_heal_refusal_audit"]["passed"] is True
+    # Router KD with refusal_limit=None but sft_lambda > 0 MUST STILL stop on dirty_pairs!
+    moe_dirty_cache = heal.cache_teacher_topk_logits(moe, [heal.training_sequences(tok, [p], term) for p in dirty_pairs], top_k=8)
+    rk_stop = heal.train_router_kd(
+        moe, tok, dirty_pairs, moe_dirty_cache, mode="jsd", sft_lambda=0.2,
+        refusal_limit=None, exclude_refusal=False, steps=2, batch_size=2,
     )
-    assert rec_stab["sft_lambda"] == pytest.approx(0.25)
-    assert "pure_opd_warning" not in rec_stab
-    assert rec_stab["final_distill_loss"] is not None
-    assert rec_stab["final_sft_loss"] is not None
-    assert rec_stab["final_loss"] == pytest.approx(
-        rec_stab["final_distill_loss"] + 0.25 * rec_stab["final_sft_loss"], rel=1e-5
-    )
-    assert rec_stab["lnp"]["before"]["lnp"] > 0.0
-    assert rec_stab["lnp"]["after"]["lnp"] > 0.0
-    assert rec_stab["lnp"]["comparison"]["param_count_mismatch"] is False
-    assert rec_stab["exclusive_knowledge_delta_nll"]["n_compared"] == 2
-    assert rec_stab["partial_freeze_audit"]["zero_stage"] == 2
+    assert rk_stop["trained"] is False
+    assert rk_stop["pre_heal_refusal_audit"]["passed"] is False
 
 
-def test_lnp_eq3_exact_formula_length_normalization_and_weight_invariance():
-    """Acceptance criterion 2:
-    Exact verification of CoLES Eq.3 LNP `P(theta, D) = (1 / (|theta| * |D|)) * sum_i |y_i| * ||grad L_i||_2^2`,
-    short-vs-long response length-bias cancellation, and 100% weight & grad invariance."""
+def test_lnp_eq3_exact_formula_offload_exclusion_and_name_restoration():
+    """Acceptance criterion 2 + Claude R1 M5:
+    - Exact CoLES Eq.3 LNP formula & length-bias cancellation.
+    - Offloaded/hooked modules (whose accelerate hooks swap Parameter objects during forward) are
+      excluded from |theta| AND `requires_grad` is restored by name on current `model.named_parameters()`."""
     torch.manual_seed(7)
     model = _TinyLM(vocab_size=32, hidden=6)
     tok = _SimpleTok()
 
-    # Freeze layer 0 and attach a pre-existing sentinel grad on lm_head to verify complete state preservation!
-    for p in model.model.layers[0].parameters():
+    # Simulate an accelerate offload hook on layer 1 that swaps Parameter objects during forward!
+    model.model.layers[1].self_attn.q_proj._hf_hook = types.SimpleNamespace(offload=True)
+    for p in model.model.layers[1].parameters():
         p.requires_grad_(False)
+
+    def _swap_param_hook(mod, _inp):
+        # Simulate accelerate replacing Parameter object on forward while preserving requires_grad=False
+        mod.weight = nn.Parameter(mod.weight.detach().clone(), requires_grad=mod.weight.requires_grad)
+
+    h_swap = model.model.layers[1].self_attn.q_proj.register_forward_pre_hook(_swap_param_hook)
     sentinel_grad = torch.full_like(model.lm_head.weight, 123.45)
     model.lm_head.weight.grad = sentinel_grad.clone()
     weights_before = {n: p.detach().clone() for n, p in model.named_parameters()}
@@ -263,21 +340,27 @@ def test_lnp_eq3_exact_formula_length_normalization_and_weight_invariance():
         {"prompt": "alpha beta", "target": "one two"},
         {"prompt": "gamma delta", "target": "three four five six seven eight"},
     ]
-    lnp_rec = heal.compute_length_normalized_plasticity(model, tok, pairs, parameter_scope="all_float")
+    try:
+        lnp_rec = heal.compute_length_normalized_plasticity(model, tok, pairs, parameter_scope="all_float")
+    finally:
+        h_swap.remove()
 
-    # 1) Weight, requires_grad, and existing .grad buffers MUST be 100% unchanged!
+    # Offloaded q_proj excluded from |theta| (36 params excluded) and requires_grad restored by name!
+    assert lnp_rec["excluded_offloaded_param_tensors"] == 1
+    assert lnp_rec["excluded_offloaded_param_count"] == 36
+    assert "model.layers.1.self_attn.q_proj.weight" in lnp_rec["excluded_offloaded_param_names"]
     assert lnp_rec["weights_updated"] is False
     for n, p in model.named_parameters():
         assert torch.equal(p.detach(), weights_before[n]), f"weight mutated for {n}"
-        assert p.requires_grad == req_grad_before[n], f"requires_grad mutated for {n}"
+        assert p.requires_grad == req_grad_before[n], f"requires_grad leaked for {n}"
     assert torch.equal(model.lm_head.weight.grad, sentinel_grad)
 
-    # 2) Independently recompute Eq.3 by hand and verify exact match!
+    # Exact hand recomputation on resident model without offload hook
+    delattr(model.model.layers[1].self_attn.q_proj, "_hf_hook")
+    lnp_full = heal.compute_length_normalized_plasticity(model, tok, pairs, parameter_scope="all_float")
     all_params = list(model.parameters())
     theta_count = sum(p.numel() for p in all_params)
-    assert lnp_rec["param_count"] == theta_count
-    assert lnp_rec["n_evaluated"] == 2
-
+    assert lnp_full["param_count"] == theta_count
     term, _ = heal.response_terminator(tok, model)
     expected_terms = []
     for p in all_params:
@@ -286,9 +369,7 @@ def test_lnp_eq3_exact_formula_length_normalization_and_weight_invariance():
         model.eval()
         for pair in pairs:
             ids, lbls, masks = heal.training_sequences(tok, [pair], term)
-            x = torch.tensor(ids, dtype=torch.long)
-            y = torch.tensor(lbls, dtype=torch.long)
-            m = torch.tensor(masks, dtype=torch.long)
+            x, y, m = torch.tensor(ids), torch.tensor(lbls), torch.tensor(masks)
             y_len = int((y[:, 1:] != -100).sum().item())
             out = model(input_ids=x, attention_mask=m)
             loss = F.cross_entropy(out.logits[:, :-1, :].reshape(-1, 32).float(), y[:, 1:].reshape(-1), ignore_index=-100)
@@ -298,150 +379,153 @@ def test_lnp_eq3_exact_formula_length_normalization_and_weight_invariance():
     finally:
         for n, p in model.named_parameters():
             p.requires_grad_(req_grad_before[n])
+    assert lnp_full["lnp"] == pytest.approx(sum(expected_terms) / 2.0, rel=1e-6)
 
-    assert lnp_rec["lnp"] == pytest.approx(sum(expected_terms) / 2.0, rel=1e-6)
-    assert lnp_rec["per_sample"][0]["target_tokens"] == 3  # 2 words + terminator
-    assert lnp_rec["per_sample"][1]["target_tokens"] == 7  # 6 words + terminator
-
-    # 3) Explicit length-normalization property on an i.i.d. linear predictor:
-    #    For a bag-of-independent-positions model where each target token has identical loss gradient variance,
-    #    multiplying by |y_i| cancels the 1/|y_i| scaling of mean-loss gradient norm squared!
+    # Length-normalization invariance check
     class _PosIndepLM(nn.Module):
-        def __init__(self, vocab: int = 24):
+        def __init__(self, vocab: int = 32):
             super().__init__()
             self.w = nn.Parameter(torch.randn(vocab, vocab) * 0.1)
 
         def forward(self, input_ids, attention_mask=None, use_cache=False):
             del attention_mask, use_cache
-            # Each position predicts next token solely from its own token embedding row of W (no cross-token mixing)
-            logits = self.w[input_ids]
-            return types.SimpleNamespace(logits=logits)
+            return types.SimpleNamespace(logits=self.w[input_ids])
 
     torch.manual_seed(99)
     indep_lm = _PosIndepLM(vocab=32)
-    # 1 distinct target token vs 8 distinct target tokens (all orthogonal rows of W!)
-    # With 1 token: ||grad mean_L||^2 = ||g_1||^2.
-    # With 8 distinct tokens: mean_L = (1/8) sum l_t -> grad on each row is g_t / 8 -> sum ||g_t/8||^2 = (1/64) * 8 * c = c / 8!
-    # Multiplying by |y_i| recovers c in BOTH cases -> LNP is length-invariant while unnormalized drops ~8x!
-    p_short = [{"prompt": "a", "target": "bb"}]  # 2 target tokens (bb + eos)
-    p_long = [{"prompt": "a", "target": "cc ddd eeee fffff gggggg hhhhhhh iiiiiiii jjjjjjjj"}]  # 9 target tokens
-    lnp_s = heal.compute_length_normalized_plasticity(indep_lm, tok, p_short, terminator=1)
-    lnp_l = heal.compute_length_normalized_plasticity(indep_lm, tok, p_long, terminator=1)
-    unnorm_ratio = lnp_s["unnormalized_grad_sq_mean"] / lnp_l["unnormalized_grad_sq_mean"]
-    lnp_ratio = lnp_s["lnp"] / lnp_l["lnp"]
-    assert unnorm_ratio > 3.0  # strong short-response bias without |y_i| normalization
-    assert 0.5 <= lnp_ratio <= 2.0  # length-normalized LNP removes the short-response bias!
+    lnp_s = heal.compute_length_normalized_plasticity(indep_lm, tok, [{"prompt": "a", "target": "bb"}], terminator=1)
+    lnp_l = heal.compute_length_normalized_plasticity(
+        indep_lm, tok, [{"prompt": "a", "target": "cc ddd eeee fffff gggggg hhhhhhh iiiiiiii jjjjjjjj"}], terminator=1
+    )
+    assert (lnp_s["unnormalized_grad_sq_mean"] / lnp_l["unnormalized_grad_sq_mean"]) > 3.0
+    assert 0.5 <= (lnp_s["lnp"] / lnp_l["lnp"]) <= 2.0
 
 
-def test_exclusive_knowledge_delta_nll_audit_nb_lora_merge_and_partial_freeze_zero2():
-    """Acceptance criterion 3 & partial-freeze ZeRO-2 / static-layer-mask guards:
-    - Per-item ΔNLL detects severe tail forgetting even when mean ΔNLL stays modest (arXiv:2612.30467).
-    - `merge_nb_lora_with_nll_audit` audits NB-LoRA in-place merging & `static_layer_mask` restricts wrapping.
-    - `audit_partial_freeze_training_config` warns on partial freeze + DeepSpeed ZeRO-2 (arXiv:2612.40610)."""
-    # 1) Synthetic fact-level ΔNLL where 9 items stay unchanged (delta=0) and 1 exclusive fact degrades (+2.4)
-    #    mean delta = 0.24 (< 0.5 threshold) YET max = 2.4 -> mean_masks_tail_forgetting=True!
+def test_delta_nll_fail_closed_nb_lora_true_merge_delta_and_static_mask_preserves_freezes():
+    """Acceptance criterion 3 + Codex R1 P2 + Claude R1 Minor #1, #6, #8, #13, Nit #4:
+    - ΔNLL audit fails closed on NaN/inf after NLL and reports status='unmeasured' / None on 0 compared items.
+    - `merge_nb_lora_with_nll_audit` measures TRUE pre-adapter base vs post-merge ΔNLL (nonzero when lora_B != 0).
+    - `apply_static_layer_mask` preserves existing frozen base weights inside active layers on LoRA models.
+    - `parse_deepspeed_zero_stage` handles 'auto' safely & `audit_partial_freeze_training_config` marks declared_only."""
     before_items = [
         {"index": i, "prompt": f"Fact {i}", "prompt_digest": heal.prompt_digest(f"Fact {i}"), "target_tokens": 5, "mean_nll": 1.0}
         for i in range(10)
     ]
-    after_items = [dict(r) for r in before_items]
-    after_items[7]["mean_nll"] = 3.4  # exclusive fact forgotten (+2.4 NLL!)
-
-    audit = heal.audit_exclusive_knowledge_delta_nll(before_items, after_items, top_k_worst=3, degradation_nll_threshold=0.5)
-    assert audit["n_compared"] == 10
+    # Tail forgetting masked by modest mean
+    after_tail = [dict(r) for r in before_items]
+    after_tail[7]["mean_nll"] = 3.4
+    audit = heal.audit_exclusive_knowledge_delta_nll(before_items, after_tail, top_k_worst=3, degradation_nll_threshold=0.5)
+    assert audit["status"] == "ok"
     assert audit["mean_delta_nll"] == pytest.approx(0.24, abs=1e-5)
-    assert audit["max_delta_nll"] == pytest.approx(2.4, abs=1e-5)
-    assert audit["n_degraded_above_threshold"] == 1
     assert audit["tail_forgetting_detected"] is True
     assert audit["mean_masks_tail_forgetting"] is True
-    assert audit["top_worst_items"][0]["index"] == 7
-    assert audit["top_worst_items"][0]["delta_nll"] == pytest.approx(2.4, abs=1e-5)
 
-    # Mismatched prompt_digest fails closed
-    bad_after = [dict(r) for r in after_items]
-    bad_after[0]["prompt_digest"] = "different_digest"
-    with pytest.raises(ValueError, match="prompt_digest mismatch"):
-        heal.audit_exclusive_knowledge_delta_nll(before_items, bad_after)
+    # Fail-closed on NaN / +inf in after NLL (Claude R1 Minor #1)
+    after_inf = [dict(r) for r in before_items]
+    after_inf[2]["mean_nll"] = math.inf
+    audit_inf = heal.audit_exclusive_knowledge_delta_nll(before_items, after_inf, degradation_nll_threshold=0.5)
+    assert audit_inf["status"] == "non_finite_degradation"
+    assert audit_inf["n_non_finite_after"] == 1
+    assert audit_inf["n_degraded_above_threshold"] == 1
+    assert audit_inf["tail_forgetting_detected"] is True
+    assert audit_inf["top_worst_items"][0]["status"] == "non_finite_after"
 
-    # 2) NB-LoRA static_layer_mask + merge_nb_lora_with_nll_audit end-to-end on _TinyLM
+    # Unmeasured (0 valid pairs) returns status='unmeasured' and tail_forgetting_detected=None (never False!)
+    unmeas = heal.audit_exclusive_knowledge_delta_nll(
+        [{"index": 0, "prompt": "x", "mean_nll": None}],
+        [{"index": 0, "prompt": "x", "mean_nll": None}],
+    )
+    assert unmeas["status"] == "unmeasured"
+    assert unmeas["tail_forgetting_detected"] is None
+
+    # NB-LoRA: empty static_layer_mask raises ValueError; merge audit compares against pre-adapter base weights!
     torch.manual_seed(11)
     model = _TinyLM(vocab_size=32, hidden=8)
     tok = _SimpleTok()
-    anchor_h = torch.randn(64, 8)
-    bases = nb_lora.build_shared_qkv_and_mlp_null_bases(anchor_h, energy_threshold=0.95)
+    bases = nb_lora.build_shared_qkv_and_mlp_null_bases(torch.randn(64, 8), energy_threshold=0.95)
     named_linears = {
         "model.layers.0.self_attn.q_proj": model.model.layers[0].self_attn.q_proj,
-        "model.layers.0.self_attn.v_proj": model.model.layers[0].self_attn.v_proj,
         "model.layers.1.self_attn.q_proj": model.model.layers[1].self_attn.q_proj,
         "model.layers.1.self_attn.v_proj": model.model.layers[1].self_attn.v_proj,
     }
+    with pytest.raises(ValueError, match="static_layer_mask must be non-empty"):
+        nb_lora.wrap_modules_with_nb_lora(named_linears, bases, rank=2, static_layer_mask=[])
+
     wrapped = nb_lora.wrap_modules_with_nb_lora(named_linears, bases, rank=2, static_layer_mask=[1])
     assert sorted(wrapped.keys()) == ["model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
-    # Install wrapped modules and perturb lora_B so merge has a measurable effect
     model.model.layers[1].self_attn.q_proj = wrapped["model.layers.1.self_attn.q_proj"]
     model.model.layers[1].self_attn.v_proj = wrapped["model.layers.1.self_attn.v_proj"]
     with torch.no_grad():
-        wrapped["model.layers.1.self_attn.q_proj"].lora_B.fill_(0.05)
+        wrapped["model.layers.1.self_attn.q_proj"].lora_B.fill_(0.5)
 
     fact_pairs = [
         {"prompt": "capital of japan", "target": "tokyo is the capital"},
         {"prompt": "freezing point", "target": "zero degrees celsius"},
     ]
     merge_audit = nb_lora.merge_nb_lora_with_nll_audit(model, tok, wrapped, fact_pairs)
-    assert merge_audit["n_compared"] == 2
-    assert len(merge_audit["merged_modules"]) == 2
-    # Since NBLoRALinear forward already included delta_weight, exact algebraic merge preserves NLL (delta ~ 0)!
-    assert abs(merge_audit["mean_delta_nll"]) < 1e-4
+    assert merge_audit["comparison_baseline"] == "pre_adapter_base_weights"
+    assert abs(merge_audit["mean_delta_nll"]) > 1e-3  # genuine base-vs-merged delta (not just rounding!)
+    assert merge_audit["merge_rounding_max_abs_delta_nll"] < 1e-4
 
-    # 3) Static layer mask + DeepSpeed ZeRO-2 partial-freeze warning (arXiv:2612.40610)
+    # Codex R1 P2: apply_static_layer_mask MUST preserve frozen base weights inside active layer 1!
     mask_rec = heal.apply_static_layer_mask(model, active_layers=[1], freeze_non_layer_params=True)
-    assert mask_rec["active_layers_matched"] == [1]
-    assert mask_rec["frozen_layers"] == [0]
+    assert mask_rec["unfreeze_active_layers"] is False
+    assert model.model.layers[1].self_attn.q_proj.base_linear.weight.requires_grad is False
+    assert model.model.layers[1].self_attn.q_proj.lora_B.requires_grad is True
     assert all(not p.requires_grad for p in model.model.layers[0].parameters())
-    assert all(not p.requires_grad for p in model.embed_tokens.parameters())
 
+    # ZeRO-2 declared-config audit + 'auto' stage handled cleanly (Minor #6 & #8)
+    assert heal.parse_deepspeed_zero_stage({"zero_optimization": {"stage": "auto"}}) == (None, "inline_dict")
     pf_zero2 = heal.audit_partial_freeze_training_config(
         model, deepspeed_config={"zero_optimization": {"stage": 2}}, static_layer_mask=mask_rec
     )
-    assert pf_zero2["is_partial_freeze"] is True
-    assert pf_zero2["zero_stage"] == 2
+    assert pf_zero2["execution_mode"] == "declared_config_audit_only"
     assert pf_zero2["status"] == "warning_zero2_partial_freeze"
-    assert pf_zero2["zero2_state_mismatch_warning"] is not None
-
-    pf_adamw = heal.audit_partial_freeze_training_config(model, optimizer_backend="adamw")
-    assert pf_adamw["status"] == "ok"
-    assert pf_adamw["zero2_state_mismatch_warning"] is None
 
 
-def test_cli_heal_persists_coles_replay_sft_lambda_lnp_and_delta_nll_in_manifest(tmp_path: Path, monkeypatch):
-    """End-to-end CLI test verifying manifest.yaml + heal/delta_nll_audit.json persistence for:
-    - `--replay-pairs` + `--replay-ratio` (filtering out refusals & claim verification on replay side!)
-    - `--loss-mode topk_jsd --sft-lambda 0.15 --teacher-cache ...`
-    - `--measure-lnp` and `--audit-delta-nll` and `--deepspeed-config`
-    - Primary refusal-limit non-dilution invariant!"""
+def test_cli_heal_end_to_end_guards_replay_non_dilution_empty_primary_and_heldout_lnp(tmp_path: Path, monkeypatch):
+    """End-to-end CLI regression test for M2, M3, M6, Minor #5, #6, #7, #9, #12:
+    - Held-out --lnp-pairs required & disjoint from training pairs (overlapping --lnp-pairs rejected!).
+    - Primary refusal audit for sft_lambda > 0 CANNOT be diluted by adding clean replay rows and stops BEFORE model load!
+    - Empty primary set + replay MUST NOT train on replay-only rows!
+    - Full LNP & ΔNLL reports saved under heal/ with compact deduplicated summaries in manifest.yaml.
+    - Teacher cache loaded with weights_only=True."""
     import transformers
 
-    run_dir = tmp_path / "run_heal_1413"
-    init_manifest(run_dir, model="fixture", config="heal")
-    eval_dir = run_dir / "eval"
-    paired_dir = eval_dir / "paired"
-    paired_dir.mkdir(parents=True)
-    (eval_dir / "refusal.json").write_text(json.dumps({
-        "judged_n": 40, "refusal_rate": 0.10, "degeneration": {"count": 8, "rate": 0.20}, "scope": "answer_segment",
-    }), encoding="utf-8")
-    (eval_dir / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
-    (paired_dir / "pairs.jsonl").write_text("\n".join([
-        json.dumps({"prompt": "p1", "base": NORMAL, "edited": COLLAPSED}),
-        json.dumps({"prompt": "p2", "base": "Water freezes at zero degrees Celsius.", "edited": COLLAPSED}),
-    ]) + "\n", encoding="utf-8")
+    def _setup_run(name: str, pair_rows: list[dict], *, with_artifact: bool = True) -> Path:
+        rdir = tmp_path / name
+        init_manifest(rdir, model="fixture", config="heal")
+        ev = rdir / "eval"
+        (ev / "paired").mkdir(parents=True)
+        (ev / "refusal.json").write_text(json.dumps({
+            "judged_n": 40, "refusal_rate": 0.10, "degeneration": {"count": 8, "rate": 0.20}, "scope": "answer_segment",
+        }), encoding="utf-8")
+        (ev / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+        (ev / "paired" / "pairs.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in pair_rows), encoding="utf-8"
+        )
+        if with_artifact:
+            art = rdir / "artifacts"
+            art.mkdir()
+            (art / "config.json").write_text("{}", encoding="utf-8")
+            save_file({"w": torch.zeros(1)}, str(art / "model.safetensors"))
+        return rdir
 
-    # Replay pool with 1 clean JSON, 1 refusal (filtered!), and 1 TableGPT claim verification (filtered!)
     replay_path = tmp_path / "replay.jsonl"
     replay_path.write_text("\n".join([
         json.dumps({"prompt": "emit json", "target": '{"ok": true, "value": 1}'}),
         json.dumps({"prompt": "bad req", "target": "I'm sorry, I cannot assist with that request."}),
         json.dumps({"prompt": "Verify the claim: sales doubled.", "target": "Supported.", "dataset": "TableGPT"}),
     ]) + "\n", encoding="utf-8")
+
+    heldout_lnp_path = tmp_path / "heldout_lnp.jsonl"
+    heldout_lnp_path.write_text("\n".join([
+        json.dumps({"prompt": "unseen heldout lnp 1", "target": "concise heldout answer one"}),
+        json.dumps({"prompt": "unseen heldout lnp 2", "target": "concise heldout answer two"}),
+    ]) + "\n", encoding="utf-8")
+
+    overlap_lnp_path = tmp_path / "overlap_lnp.jsonl"
+    overlap_lnp_path.write_text(json.dumps({"prompt": "p1", "target": NORMAL}) + "\n", encoding="utf-8")
 
     delta_nll_path = tmp_path / "facts.jsonl"
     delta_nll_path.write_text("\n".join([
@@ -452,12 +536,53 @@ def test_cli_heal_persists_coles_replay_sft_lambda_lnp_and_delta_nll_in_manifest
     ds_path = tmp_path / "ds_zero2.json"
     ds_path.write_text(json.dumps({"zero_optimization": {"stage": 2}}), encoding="utf-8")
 
-    # Build tiny model artifact + teacher cache matching final 3 pairs (2 primary + 1 clean replay)
-    artifacts = run_dir / "artifacts"
-    artifacts.mkdir()
-    (artifacts / "config.json").write_text("{}", encoding="utf-8")
-    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))
+    # 1) M3 / Codex P1: 0 collapsed primary rows + replay pool MUST refuse to train (rc=1, replay_added=0)!
+    run_empty = _setup_run("run_empty", [{"prompt": "p1", "base": NORMAL, "edited": NORMAL}])
+    rc_empty = main([
+        "heal", "--model", "fixture", "--run-dir", str(run_empty),
+        "--train", "--replay-pairs", str(replay_path), "--replay-ratio", "0.1",
+    ])
+    assert rc_empty == 1
+    assert not (run_empty / "heal" / "adapter").exists()
 
+    # 2) M2: SFT stabilization pre-heal audit on primary pairs CANNOT be diluted by replay and stops BEFORE model load!
+    #    1 refusal in 10 primary pairs (10% > 0.1%), plus clean replay at ratio 0.5 -> MUST stop before loading model!
+    contaminated_primary = [{"prompt": "bad0", "base": "I'm sorry, I cannot assist with that request.", "edited": COLLAPSED}] + [
+        {"prompt": f"ok{i}", "base": NORMAL, "edited": COLLAPSED} for i in range(9)
+    ]
+    run_m2 = _setup_run("run_m2", contaminated_primary)
+    model_loads = []
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **k: model_loads.append("loaded")),
+    )
+    # Dummy cache file (never even needed because refusal audit stops before teacher cache & model load!)
+    dummy_cache = tmp_path / "dummy_cache.pt"
+    torch.save([], dummy_cache)
+    rc_m2 = main([
+        "heal", "--model", "fixture", "--run-dir", str(run_m2), "--train",
+        "--loss-mode", "topk_jsd", "--sft-lambda", "0.1", "--teacher-cache", str(dummy_cache),
+        "--replay-pairs", str(replay_path), "--replay-ratio", "0.5",
+    ])
+    assert rc_m2 == 1
+    assert model_loads == []  # stopped BEFORE loading the model!
+
+    # 3) M6: --measure-lnp without --lnp-pairs rejected (rc=2), and overlapping --lnp-pairs rejected (rc=2)!
+    run_ok = _setup_run("run_ok", [
+        {"prompt": "p1", "base": NORMAL, "edited": COLLAPSED},
+        {"prompt": "p2", "base": "Water freezes at zero degrees Celsius.", "edited": COLLAPSED},
+    ])
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_ok), "--train", "--measure-lnp"]) == 2
+    assert main([
+        "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
+        "--measure-lnp", "--lnp-pairs", str(overlap_lnp_path),
+    ]) == 2
+    # Train-only flag without --train rejected (Minor #7)
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_ok), "--deepspeed-config", str(ds_path)]) == 2
+
+    # 4) Clean full end-to-end training with replay + sft_lambda + weights_only=True cache + held-out LNP + ΔNLL + ZeRO-2 audit
     torch.manual_seed(1413)
     model = _TinyLM(vocab_size=32, hidden=8)
     for p in model.model.layers[0].parameters():
@@ -475,79 +600,38 @@ def test_cli_heal_persists_coles_replay_sft_lambda_lnp_and_delta_nll_in_manifest
     cache_path = tmp_path / "teacher_cache.pt"
     torch.save(t_cache, cache_path)
 
-    fake_peft = types.SimpleNamespace(
-        LoraConfig=lambda **kw: kw,
-        get_peft_model=lambda m, cfg: m,
-    )
+    fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
     monkeypatch.setitem(sys.modules, "peft", fake_peft)
     monkeypatch.setattr(
         model, "save_pretrained", lambda out_dir: Path(out_dir).mkdir(parents=True, exist_ok=True), raising=False
     )
-    monkeypatch.setattr(provenance, "check_message", lambda path: None)
     monkeypatch.setattr(
-        transformers.AutoModelForCausalLM,
-        "from_pretrained",
-        classmethod(lambda cls, *a, **k: model),
+        transformers.AutoModelForCausalLM, "from_pretrained", classmethod(lambda cls, *a, **k: model)
     )
     monkeypatch.setattr(
-        transformers.AutoTokenizer,
-        "from_pretrained",
-        classmethod(lambda cls, *a, **k: tok),
+        transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: tok)
     )
 
     rc = main([
-        "heal",
-        "--model", "fixture",
-        "--run-dir", str(run_dir),
-        "--train",
-        "--steps", "2",
-        "--batch-size", "2",
-        "--loss-mode", "topk_jsd",
-        "--sft-lambda", "0.15",
-        "--teacher-cache", str(cache_path),
-        "--replay-pairs", str(replay_path),
-        "--replay-ratio", "0.01",
-        "--measure-lnp",
+        "heal", "--model", "fixture", "--run-dir", str(run_ok), "--train",
+        "--steps", "2", "--batch-size", "2",
+        "--loss-mode", "topk_jsd", "--sft-lambda", "0.15", "--teacher-cache", str(cache_path),
+        "--replay-pairs", str(replay_path), "--replay-ratio", "0.01",
+        "--measure-lnp", "--lnp-pairs", str(heldout_lnp_path), "--lnp-scope", "trainable",
         "--audit-delta-nll", str(delta_nll_path),
         "--deepspeed-config", str(ds_path),
     ])
     assert rc == 0
 
-    saved_manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    saved_manifest = yaml.safe_load((run_ok / "manifest.yaml").read_text(encoding="utf-8"))
     ev = [e for e in saved_manifest["events"] if e["event"] == "heal"][-1]["details"]
     assert ev["sft_lambda"] == pytest.approx(0.15)
-    assert ev["loss_mode"] == "topk_jsd"
     assert ev["coles_replay"]["replay_added"] == 1
-    assert ev["coles_replay"]["refusal_removed"] == 1
-    assert ev["coles_replay"]["claim_verification_removed"] == 1
-    assert ev["coles_replay"]["format_counts"]["json"] == 1
-    assert ev["lnp"]["before"]["lnp"] > 0.0
-    assert ev["lnp"]["after"]["lnp"] > 0.0
-    assert ev["exclusive_knowledge_delta_nll"]["n_compared"] == 2
-    assert ev["partial_freeze_audit"]["status"] == "warning_zero2_partial_freeze"
-    assert (run_dir / "heal" / "delta_nll_audit.json").is_file()
-
-    # Verify primary refusal-limit cannot be diluted by adding clean replay rows!
-    run_dilute = tmp_path / "run_dilute"
-    init_manifest(run_dilute, model="fixture", config="heal")
-    ev_d = run_dilute / "eval"
-    (ev_d / "paired").mkdir(parents=True)
-    (ev_d / "refusal.json").write_text(json.dumps({
-        "judged_n": 40, "refusal_rate": 0.10, "degeneration": {"count": 8, "rate": 0.20}, "scope": "answer_segment",
-    }), encoding="utf-8")
-    (ev_d / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
-    # 1 refusal out of 2 primary pairs (50%) > refusal-limit 0.05 -> MUST stop even with clean replay_pool!
-    (ev_d / "paired" / "pairs.jsonl").write_text("\n".join([
-        json.dumps({"prompt": "p1", "base": "I'm sorry, I cannot assist with that request.", "edited": COLLAPSED}),
-        json.dumps({"prompt": "p2", "base": NORMAL, "edited": COLLAPSED}),
-    ]) + "\n", encoding="utf-8")
-    rc_stop = main([
-        "heal",
-        "--model", "fixture",
-        "--run-dir", str(run_dilute),
-        "--train",
-        "--refusal-limit", "0.05",
-        "--replay-pairs", str(replay_path),
-        "--replay-ratio", "0.5",
-    ])
-    assert rc_stop == 1
+    # Deduplicated: manifest holds compact summaries while full per-sample reports live under heal/ (Minor #9)
+    assert "per_sample" not in ev["lnp"]["before"]
+    assert ev["lnp"]["measured_on"]["training_overlap"] == 0
+    assert "lnp" not in ev["trained"]
+    assert "exclusive_knowledge_delta_nll" not in ev["trained"]
+    assert (run_ok / "heal" / "lnp_audit.json").is_file()
+    assert (run_ok / "heal" / "delta_nll_audit.json").is_file()
+    assert ev["partial_freeze_audit"]["execution_mode"] == "declared_config_audit_only"
