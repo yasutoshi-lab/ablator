@@ -421,6 +421,8 @@ def _special_control_token_info(tokenizer: Any) -> tuple[frozenset[str], frozens
         # Real HF tokenizers register true special/control tokens (`<|im_end|>`, `<|eot_id|>`, `</s>`, etc.)
         # with `special=True` in `added_tokens_decoder`; using that authoritative registry avoids falsely
         # treating an ordinary vocab token aliased as `pad_token` (e.g. token 0 = `"!"`) as a control token.
+        # If `added_tokens_decoder` contains zero `special=True` entries, fall through to the attribute fallback
+        # so `eos_token` / `all_special_tokens` are still protected.
         for tid, tok_obj in added_dec.items():
             if getattr(tok_obj, "special", False):
                 content = getattr(tok_obj, "content", None)
@@ -428,7 +430,8 @@ def _special_control_token_info(tokenizer: Any) -> tuple[frozenset[str], frozens
                     strs.add(content)
                 if isinstance(tid, int) and not isinstance(tid, bool) and tid != unk_id_int:
                     ids.add(int(tid))
-        return frozenset(strs), frozenset(ids)
+        if strs or ids:
+            return frozenset(strs), frozenset(ids)
 
     for s in getattr(tokenizer, "all_special_tokens", None) or ():
         if isinstance(s, str) and s and s != unk_str:
@@ -750,7 +753,7 @@ def compute_contrastive_min_loss_from_losses(
             "n_response_tokens": 0,
             "n_min_loss_tokens": 0,
             "min_loss_fraction": frac,
-            "flagged_provider_aligned": False,
+            "flagged_provider_aligned": None,
             "skipped_reason": "empty_response_tokens",
         }
     if not bool(torch.isfinite(p_loss).all()) or not bool(torch.isfinite(u_loss).all()):
@@ -940,7 +943,7 @@ def whitebox_contrastive_ce_audit(
             "min_loss_diff": None,
             "n_response_tokens": 0,
             "n_min_loss_tokens": 0,
-            "flagged_provider_aligned": False,
+            "flagged_provider_aligned": None,
             "skipped_reason": reason,
         }
 
