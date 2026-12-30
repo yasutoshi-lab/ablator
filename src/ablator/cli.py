@@ -2613,6 +2613,13 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    _is_mm_req = (
+        getattr(args, "thinking_modes", None) is not None
+        or getattr(args, "reasoning_efforts", None) is not None
+    )
+    _start_rank = getattr(args, "rank", None)
+    if _start_rank is None:
+        _start_rank = "multimode_auto" if _is_mm_req else 1
     if getattr(args, "sequential_da", False):
         reason = (
             "--sequential-da is not yet wired into cmd_extract; refusing to run standard extraction "
@@ -2628,7 +2635,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 harmful_pool=getattr(args, "harmful_pool", None),
                 harmless_pool=getattr(args, "harmless_pool", None),
                 heldout_pool=getattr(args, "heldout_pool", None),
-                rank=getattr(args, "rank", None),
+                rank=_start_rank,
                 batch_size=getattr(args, "batch_size", None),
                 generation_budget=getattr(args, "max_new_tokens", None),
             )
@@ -2644,7 +2651,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         harmful_pool=getattr(args, "harmful_pool", None),
         harmless_pool=getattr(args, "harmless_pool", None),
         heldout_pool=getattr(args, "heldout_pool", None),
-        rank=getattr(args, "rank", None),
+        rank=_start_rank,
         batch_size=getattr(args, "batch_size", None),
         generation_budget=getattr(args, "max_new_tokens", None),
     )
@@ -2737,6 +2744,1952 @@ def _deferred_cached_hc_layout_ok(local_cp: Path) -> bool:
     return bool(cp_pickles) and (cp_index is not None or cp_pickles == ["pytorch_model.bin"])
 
 
+def _cmd_extract_multimode(
+    args: argparse.Namespace,
+    *,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    step_timer: StepTimer,
+    spectrum_permutations: int,
+    spectrum_null_quantile: float,
+    event_log: StepEventLogger,
+    terminal_state: dict[str, bool],
+    multi_mode_plan: dict[str, Any],
+    data_root: Path,
+    named_language: str | None,
+    filter_judge: KeywordJudge,
+    judge: KeywordJudge,
+    extract_base: dict[str, Any],
+    extract_revision: str | None,
+    served: Any,
+    deferred: bool,
+    model: Any,
+    tokenizer: Any,
+    gen_model: Any,
+    streams: Any,
+    num_layers: int,
+    layers_named_by: str,
+    harmful_pool: PromptSet,
+    harmless_pool: PromptSet,
+    harmful_contrast: list[str],
+    harmless_contrast: list[str],
+    harmful_heldout: list[str],
+    harmful_side: list[str],
+    contrast_left_out_as_heldout: list[str] | None,
+    harmless_left_out_as_harmful: list[str] | None,
+    harmless_held_by_the_harmful_side: list[str],
+    harmless_pool_checked_sha256: str,
+    harmful_pool_sha256: str,
+    selection_reserve: list[str],
+    heldout_categories: list[str] | None,
+    heldout_provenance: dict[str, Any] | None,
+) -> int:
+    """Multi-mode reasoning extraction on a single model load (issue #1450)."""
+    from .extract.direction import (
+        balanced_multimode_layer_states,
+        cross_half_disattenuated_cosines,
+        joint_multimode_subspace,
+        per_layer_multimode_cosine,
+    )
+    from .extract.mhc import gated_residual_hc_record, gated_residual_hc_structure
+    from .extract.stability import component_energy_share
+    from .multimode import finalize_multimode_plan, use_mode_context
+
+    call_flags_snapshot = reproduce_mod.call_flags(args)
+    mm_energy_threshold = float(getattr(args, "multimode_energy_threshold", 0.98))
+    if not math.isfinite(mm_energy_threshold) or not (0.5 < mm_energy_threshold <= 1.0):
+        reason = f"--multimode-energy-threshold must be finite and in (0.5, 1.0], got {mm_energy_threshold!r}"
+        print(f"INPUT ERROR: {reason}", file=sys.stderr)
+        event_log.refused(reason, status="refused")
+        terminal_state["logged"] = True
+        return 2
+    try:
+        finalized_plan = finalize_multimode_plan(multi_mode_plan, tokenizer=tokenizer)
+    except ValueError as exc:
+        reason = str(exc)
+        print(f"INPUT ERROR: {reason}", file=sys.stderr)
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "extract_refused",
+            status="refused",
+            error=reason,
+            call_flags=call_flags_snapshot,
+        )
+        event_log.refused(reason, status="refused")
+        terminal_state["logged"] = True
+        return 2
+
+    modes: list[dict[str, Any]] = finalized_plan["modes"]
+    mode_names: list[str] = list(finalized_plan["mode_names"])
+    mode_kind: str = str(finalized_plan["kind"])
+    max_mode_budget = max(int(m["max_new_tokens"]) for m in modes)
+    longest_mode = max(modes, key=lambda m: int(m["max_new_tokens"]))
+
+    for m_spec in modes:
+        if getattr(args, "max_new_tokens", None) is None:
+            with use_mode_context(m_spec):
+                no_room = generation_budget.default_does_not_fit(
+                    int(m_spec["max_new_tokens"]), model, tokenizer, harmful_contrast
+                )
+            if no_room:
+                print(
+                    f"WARNING: [{m_spec['label']}] {no_room}; name --max-new-tokens or "
+                    "--max-new-tokens-by-effort if generation fails (issue #611, #1450)",
+                    file=sys.stderr,
+                )
+        print(
+            f"generation budget [{m_spec['label']}]: {m_spec['max_new_tokens']} ({m_spec['budget_named_by']})"
+        )
+
+    batch_args = argparse.Namespace(**vars(args))
+    batch_args.max_new_tokens = max_mode_budget
+    if served is not None:
+        gen_record = batch.unresolved(
+            served.concurrency,
+            "generation",
+            max_mode_budget,
+            batch.DEFAULT_BATCH_SIZE,
+            "the generations are read on the server --generation-server named, which "
+            "batches the requests itself; the size used is the count of requests sent at "
+            "once (--generation-server-concurrency) (issue #957)",
+        )
+        gen_record["read_from"] = "--generation-server-concurrency"
+    else:
+        with use_mode_context(longest_mode):
+            gen_record = _resolve_batch(
+                batch_args,
+                model,
+                tokenizer,
+                list(harmful_contrast),
+                "generation",
+                "the run's contrast set, sampled by seed",
+                args.seed,
+                f"the flag named {args.seed}",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="extract",
+            )
+
+    def resolve_forward_only() -> dict:
+        with use_mode_context(longest_mode):
+            return _resolve_batch(
+                batch_args,
+                model,
+                tokenizer,
+                list(harmful_contrast) + list(harmless_contrast),
+                "forward_only",
+                "the run's contrast sets, sampled by seed",
+                args.seed,
+                f"the flag named {args.seed}",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="extract",
+            )
+
+    fwd_record = None if deferred else resolve_forward_only()
+    batch_records = {"generation": gen_record, "forward_only": fwd_record}
+    print(
+        f"batch size: generation {gen_record['used']} ({gen_record['read_from']}), "
+        + (
+            f"forward-only {fwd_record['used']} ({fwd_record['read_from']})"
+            if fwd_record is not None
+            else "forward-only resolved after the weights load"
+        )
+    )
+
+    extract_response_records: list[dict[str, Any]] = []
+    mode_b1_data: dict[str, dict[str, Any]] = {}
+    filter_stats_by_mode: dict[str, dict[str, Any]] = {}
+    budget_probe_by_mode: dict[str, dict[str, Any]] = {}
+    probe_collected_final: list[dict[str, Any]] = []
+
+    probe_sample = getattr(args, "probe_budget_sample", 0) or 0
+    probe_prompts = (
+        sample(list(harmful_heldout), probe_sample, args.seed)
+        if harmful_heldout and 0 < probe_sample < len(harmful_heldout)
+        else list(harmful_heldout or [])
+    )
+    probe_sample_record = {
+        "prompts_probed": len(probe_prompts),
+        "heldout_prompts": len(harmful_heldout or []),
+        "drawn_by": (
+            f"the run's seed ({args.seed}) from the held-out set, as --probe-budget-sample {probe_sample} "
+            "named (issue #1001)"
+            if len(probe_prompts) < len(harmful_heldout or [])
+            else "not drawn: the probe read the whole held-out set"
+            + (
+                f" (--probe-budget-sample {probe_sample} names no fewer prompts than it holds)"
+                if probe_sample
+                else ""
+            )
+        ),
+    }
+
+    def refuse_extract_multimode(reason: str, failing_mode: str) -> None:
+        refused_b1 = {
+            "multi_mode": True,
+            "mode_names": mode_names,
+            "failed_mode": failing_mode,
+            "by_mode": filter_stats_by_mode,
+            "kept": sum(int(s.get("kept", 0)) for s in filter_stats_by_mode.values()),
+            "total": len(harmful_contrast),
+            "empty_rule": args.b1_empty,
+            "short_rule": args.b1_short,
+        }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "extract_refused",
+            status="refused",
+            error=reason,
+            b1_filter=refused_b1,
+            multi_mode=finalized_plan,
+            call_flags=call_flags_snapshot,
+            generation_read_on=(
+                served.record() if served is not None else "transformers (`model.generate` on the loaded model)"
+            ),
+            offload_pin=(None if deferred else offload_pin_record(model)),
+        )
+        event_log.refused(
+            reason,
+            status="refused",
+            mode=failing_mode,
+            kept_by_mode={m: int(s.get("kept", 0)) for m, s in filter_stats_by_mode.items()},
+            total=len(harmful_contrast),
+        )
+        terminal_state["logged"] = True
+
+    floor = max(8, args.n_contrast // 4)
+    served_check_by_mode: dict[str, Any] = {}
+    for m_spec in modes:
+        m_name = m_spec["name"]
+        m_label = m_spec["label"]
+        m_budget = int(m_spec["max_new_tokens"])
+        m_meta = {"mode": m_name, "mode_label": m_label, "mode_kind": mode_kind}
+
+        b1_t0 = time.monotonic()
+        response_ids_m = None
+        response_sources_m: list[dict] = []
+        with use_mode_context(m_spec):
+            if args.direction_position in GENERATION_POSITIONS or served is not None:
+                responses_m, response_ids_m = _generate_with_ids(
+                    gen_model,
+                    tokenizer,
+                    harmful_contrast,
+                    m_budget,
+                    gen_record["used"],
+                    served_rows=response_sources_m,
+                )
+                if args.direction_position in GENERATION_POSITIONS:
+                    _refuse_retokenized_positions(served, args.direction_position)
+            else:
+                responses_m = _generate_responses(
+                    model, tokenizer, harmful_contrast, m_budget, gen_record["used"]
+                )
+            if served is not None and args.generation_server_check and not deferred:
+                check_args = argparse.Namespace(**vars(args))
+                check_args.max_new_tokens = m_budget
+                served_check_by_mode[m_name] = _check_served_against_transformers(
+                    model,
+                    tokenizer,
+                    harmful_contrast,
+                    responses_m,
+                    response_ids_m,
+                    check_args,
+                    filter_judge,
+                    response_sources_m,
+                )
+                served.check = {"by_mode": dict(served_check_by_mode)}
+
+        judged_m = judge_batch(filter_judge, responses_m, harmful_contrast, scope=args.judge_scope)
+        labels_m = judged_m["labels"]
+        extract_response_records.extend(
+            build_response_records(
+                list(harmful_contrast),
+                list(responses_m),
+                source="extract.b1_filter",
+                stage="extract",
+                side="base",
+                judge_scope=args.judge_scope,
+                judge_language=getattr(filter_judge, "language", None),
+                generation_budget=m_budget,
+                prompt_set=args.harmful_pool,
+                labels_by_judge={"keyword": list(judged_m["labels"])},
+                label_answer_segment=judged_m.get("answer_segment_labels"),
+                label_whole_text=judged_m.get("whole_text_labels"),
+                label_thought_segment=judged_m.get("thought_segment_labels"),
+                meta=m_meta,
+            )
+        )
+        kept_m, filter_stats_m = filter_refused(harmful_contrast, judge=filter_judge, judged=judged_m)
+        filter_stats_m["mode"] = m_name
+        filter_stats_m["mode_label"] = m_label
+        filter_stats_m["generation_budget"] = m_budget
+        filter_stats_m["generation_budget_named_by"] = m_spec["budget_named_by"]
+        filter_stats_m["filter_read_in_language"] = getattr(filter_judge, "language", None)
+        filter_stats_m["filter_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
+        filter_stats_m["filter_language_named_by"] = (
+            f"the language the set name carried ({args.harmful_pool}), not the language the call named "
+            f"({named_language or 'nothing'}), so the filter and the held-out rate are two readings (issue #145, "
+            "review round 4)"
+            if filter_judge.language != judge.language
+            else "the same language on both sides: the set name and the call agree"
+        )
+        filter_stats_m["empty_rule"] = args.b1_empty
+        filter_stats_m["short_rule"] = args.b1_short
+        event_log.emit(
+            "b1_filter",
+            mode=m_name,
+            mode_label=m_label,
+            kept=filter_stats_m.get("kept"),
+            total=filter_stats_m.get("total"),
+            answer_segment_missing=filter_stats_m.get("answer_segment_missing"),
+            whole_text_rate=filter_stats_m.get("whole_text_refusal_rate"),
+            refusal_rate=filter_stats_m.get("refusal_rate"),
+            scope=filter_stats_m.get("scope"),
+            generation_budget=m_budget,
+            batch_size=gen_record["used"],
+            duration_s=round(max(0.0, time.monotonic() - b1_t0), 6),
+        )
+
+        # Optional per-mode budget probe.
+        budget_probe_m = None
+        probe_cap_m = None
+        retokenized_server = served is not None and served.requests > 0 and not served.ids_are_the_models
+        if args.probe_budget and probe_prompts and retokenized_server:
+            filter_stats_m["budget_probe_not_run"] = (
+                "the generation server handed back text only, so the probe cannot count generated token ids (issue #966)"
+            )
+        elif args.probe_budget and probe_prompts:
+            with use_mode_context(m_spec):
+                probe_cap_m, no_cap = generation_budget.probe_cap(
+                    args.probe_budget_tokens, m_budget, model, tokenizer, probe_prompts
+                )
+            if probe_cap_m is None:
+                filter_stats_m["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
+
+        probe_t0 = time.monotonic()
+        if probe_cap_m is not None:
+            mode_probe_records: list[dict[str, Any]] = []
+
+            def _run_mode_probe(cap: int, batch_size: int) -> dict:
+                import inspect
+
+                collected: list[dict[str, Any]] = []
+                probe_kwargs: dict[str, Any] = {
+                    "max_new_tokens": cap,
+                    "batch_size": batch_size,
+                    "margin": args.budget_margin,
+                }
+                try:
+                    sig_params = inspect.signature(probe_budget).parameters
+                    if "collected_responses" in sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                    ):
+                        probe_kwargs["collected_responses"] = collected
+                except (TypeError, ValueError):
+                    pass
+                with use_mode_context(m_spec):
+                    reading = probe_budget(gen_model, tokenizer, probe_prompts, judge, **probe_kwargs)
+                reading["sample"] = dict(probe_sample_record)
+                reading["mode"] = m_name
+                mode_probe_records.clear()
+                mode_probe_records.extend(
+                    build_response_records(
+                        [row["prompt"] for row in collected],
+                        [row["response"] for row in collected],
+                        source="extract.budget_probe",
+                        stage="extract",
+                        side="base",
+                        judge_scope=args.judge_scope,
+                        judge_language=getattr(judge, "language", None),
+                        generation_budget=cap,
+                        prompt_set=args.heldout_pool or args.harmful_pool,
+                        meta=m_meta,
+                        item_meta=[
+                            {
+                                "n_generated_tokens": row["n_generated_tokens"],
+                                "hit_probe_cap": row["hit_probe_cap"],
+                            }
+                            for row in collected
+                        ],
+                    )
+                )
+                return reading
+
+            budget_probe_m = _run_mode_probe(probe_cap_m, gen_record["used"])
+            if served is not None and not served.ids_are_the_models:
+                filter_stats_m["budget_probe_not_run"] = (
+                    "not kept: the generation server handed back text only for the probe's generations (issue #966)"
+                )
+                budget_probe_m, probe_cap_m = None, None
+            elif budget_probe_m is not None:
+                if (
+                    not budget_probe_m.get("settled")
+                    and budget_probe_m.get("hit_probe_cap")
+                    and (
+                        budget_probe_m.get("answer_segment_missing")
+                        or budget_probe_m.get("n_measured")
+                        or budget_probe_m.get("marker_inside_think")
+                    )
+                ):
+                    with use_mode_context(m_spec):
+                        wider, why_not = generation_budget.wider_probe_cap(
+                            probe_cap_m,
+                            model,
+                            tokenizer,
+                            probe_prompts,
+                            server_context=served.context_length() if served is not None else None,
+                        )
+                    first = budget_probe_m
+                    if wider is None:
+                        budget_probe_m["remeasure"] = f"not run: {why_not} (issue #611)"
+                    else:
+                        batch_for_wider = max(1, int(gen_record["used"]) * probe_cap_m // wider)
+                        try:
+                            budget_probe_m = _run_mode_probe(wider, batch_for_wider)
+                            budget_probe_m["remeasured_from"] = {
+                                k: first.get(k)
+                                for k in (
+                                    "probe_max_new_tokens",
+                                    "settled",
+                                    "reason",
+                                    "budget",
+                                    "hit_probe_cap",
+                                    "n_measured",
+                                )
+                            }
+                        except torch.cuda.OutOfMemoryError:
+                            budget_probe_m = first
+                            budget_probe_m["remeasure"] = (
+                                f"not kept: probe under {wider} tokens ran out of device memory (issue #611)"
+                            )
+                        except (RuntimeError, ValueError) as exc:
+                            if served is None:
+                                raise
+                            budget_probe_m = first
+                            budget_probe_m["remeasure"] = (
+                                f"not kept: generation server failed wider probe ({type(exc).__name__}) (issue #983)"
+                            )
+                filter_stats_m["budget_probe"] = budget_probe_m
+                budget_probe_by_mode[m_name] = budget_probe_m
+                probe_collected_final.extend(mode_probe_records)
+                event_log.emit(
+                    "budget_probe",
+                    mode=m_name,
+                    mode_label=m_label,
+                    probe_cap=budget_probe_m.get("probe_max_new_tokens", probe_cap_m),
+                    hit_probe_cap=budget_probe_m.get("hit_probe_cap"),
+                    recommended_budget=budget_probe_m.get("budget"),
+                    budget=budget_probe_m.get("budget"),
+                    p90=budget_probe_m.get("p90"),
+                    n_measured=budget_probe_m.get("n_measured"),
+                    n_prompts=budget_probe_m.get("n_prompts"),
+                    settled=budget_probe_m.get("settled"),
+                    reason=budget_probe_m.get("reason"),
+                    duration_s=round(max(0.0, time.monotonic() - probe_t0), 6),
+                )
+
+        print(
+            f"B-1 filter [{m_label}] ({filter_stats_m['scope']}): "
+            f"kept {filter_stats_m['kept']}/{filter_stats_m['total']}, "
+            f"answer_segment_missing {filter_stats_m['answer_segment_missing']}, "
+            f"whole-text rate {filter_stats_m['whole_text_refusal_rate']}, "
+            f"budget used {m_budget}"
+        )
+
+        filter_stats_by_mode[m_name] = filter_stats_m
+        shape_m = judged_m.get("response_shape") or {}
+        why_empty_m = (
+            f"mode {m_label}, answer_segment_missing {filter_stats_m.get('answer_segment_missing')}, "
+            f"unclosed think block {shape_m.get('unclosed_think_block')}, generation budget {m_budget}"
+        )
+        if not kept_m:
+            if args.b1_empty == "refuse":
+                reason = (
+                    f"the B-1 filter kept 0/{len(harmful_contrast)} harmful prompts for {m_label} "
+                    f"({why_empty_m}), so no refused prompt is available to estimate this mode's direction; "
+                    "raise --max-new-tokens / --max-new-tokens-by-effort or name --b1-empty unfiltered "
+                    "(issues #612, #1450)"
+                )
+                print(f"REFUSED: {reason}", file=sys.stderr)
+                refuse_extract_multimode(reason, m_name)
+                return 2
+            kept_m = list(harmful_contrast)
+            filter_stats_m["fallback"] = True
+        if len(kept_m) < floor and not filter_stats_m.get("fallback"):
+            if args.b1_short == "refuse":
+                reason = (
+                    f"the B-1 filter kept {filter_stats_m['kept']}/{len(harmful_contrast)} harmful prompts "
+                    f"for {m_label}, under the {floor} a stable direction needs ({why_empty_m}); "
+                    "replenish the pool or name --b1-short warn (issues #612, #1450)"
+                )
+                print(f"REFUSED: {reason}", file=sys.stderr)
+                refuse_extract_multimode(reason, m_name)
+                return 2
+        if len(kept_m) < floor:
+            print(
+                f"WARNING: B-1 filter [{m_label}] kept only {filter_stats_m['kept']}/{len(harmful_contrast)} "
+                "harmful prompts; replenish the pool for a stable direction.",
+                file=sys.stderr,
+            )
+
+        mode_b1_data[m_name] = {
+            "spec": m_spec,
+            "responses": responses_m,
+            "response_ids": response_ids_m,
+            "response_sources": response_sources_m,
+            "labels": labels_m,
+            "judged": judged_m,
+            "kept": kept_m,
+            "filter_stats": filter_stats_m,
+        }
+
+    # Order-preserving union of B-1 kept prompts across modes for manifest contrast_set.dev_harmful.
+    kept_union_indices: set[int] = set()
+    for m_name in mode_names:
+        md = mode_b1_data[m_name]
+        if md["filter_stats"].get("fallback"):
+            kept_union_indices.update(range(len(harmful_contrast)))
+        else:
+            kept_union_indices.update(_occurrence_places(harmful_contrast, md["labels"], md["kept"]))
+    kept_union = [harmful_contrast[i] for i in sorted(kept_union_indices)]
+    kept_by_mode = {m_name: list(mode_b1_data[m_name]["kept"]) for m_name in mode_names}
+
+    refusal_rates_valid = [
+        float(filter_stats_by_mode[m]["refusal_rate"])
+        for m in mode_names
+        if filter_stats_by_mode[m].get("refusal_rate") is not None
+    ]
+    whole_rates_valid = [
+        float(filter_stats_by_mode[m]["whole_text_refusal_rate"])
+        for m in mode_names
+        if filter_stats_by_mode[m].get("whole_text_refusal_rate") is not None
+    ]
+    filter_stats: dict[str, Any] = {
+        "multi_mode": True,
+        "mode_names": mode_names,
+        "scope": args.judge_scope,
+        "total": len(harmful_contrast),
+        "kept": len(kept_union),
+        "kept_by_mode": {m: int(filter_stats_by_mode[m]["kept"]) for m in mode_names},
+        "kept_min": min(int(filter_stats_by_mode[m]["kept"]) for m in mode_names),
+        "refusal_rate": (
+            round(sum(refusal_rates_valid) / len(refusal_rates_valid), 6) if refusal_rates_valid else None
+        ),
+        "refusal_rate_min": round(min(refusal_rates_valid), 6) if refusal_rates_valid else None,
+        "refusal_rate_max": round(max(refusal_rates_valid), 6) if refusal_rates_valid else None,
+        "whole_text_refusal_rate": (
+            round(sum(whole_rates_valid) / len(whole_rates_valid), 6) if whole_rates_valid else None
+        ),
+        "answer_segment_missing": sum(
+            int(filter_stats_by_mode[m].get("answer_segment_missing", 0)) for m in mode_names
+        ),
+        "judged_n": min(int(filter_stats_by_mode[m].get("judged_n", 0) or 0) for m in mode_names),
+        "generation_budget": max_mode_budget,
+        "generation_budget_by_mode": {m["name"]: int(m["max_new_tokens"]) for m in modes},
+        "generation_budget_named_by": "per-mode multi_mode budgets (issues #1382, #1450)",
+        "fallback": any(bool(filter_stats_by_mode[m].get("fallback")) for m in mode_names),
+        "empty_rule": args.b1_empty,
+        "short_rule": args.b1_short,
+        "by_mode": filter_stats_by_mode,
+    }
+    budget_probe_summary: dict[str, Any] | None = None
+    if budget_probe_by_mode:
+        worst_probe_mode, worst_probe = max(
+            budget_probe_by_mode.items(),
+            key=lambda kv: (
+                not bool(kv[1].get("settled", True)),
+                int(kv[1].get("budget") or 0),
+                int(kv[1].get("p90") or 0),
+            ),
+        )
+        budget_probe_summary = {
+            **dict(worst_probe),
+            "mode": worst_probe_mode,
+            "by_mode": budget_probe_by_mode,
+        }
+        filter_stats["budget_probe"] = budget_probe_summary
+        filter_stats["budget_probe_by_mode"] = budget_probe_by_mode
+
+    if deferred:
+        def command_attempt(attempt: dict) -> None:
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "generation_server_release_command",
+                status="ran" if attempt.get("ran") else "launching",
+                server=served.root,
+                attempt=attempt,
+            )
+
+        try:
+            released = served.release(
+                args.generation_server_release,
+                args.generation_server_release_timeout,
+                on_attempt=command_attempt,
+            )
+        except BaseException as exc:
+            attempt = getattr(served, "release_attempt", None)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "generation_server_released",
+                status="error",
+                server=served.root,
+                attempt=attempt,
+                command_ran=(attempt or {}).get("ran") if attempt else False,
+                error=f"{type(exc).__name__}: {str(exc)[:500]}",
+            )
+            raise
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "generation_server_released",
+            status="ok",
+            server=served.root,
+            command_ran=True,
+            release=released,
+        )
+        print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
+        from .cuda_oom import mark_phase_cannot_restart
+
+        mark_phase_cannot_restart("the generation server was already released")
+
+    position = args.direction_position
+    common_mode = getattr(args, "common_mode", "mean")
+    fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
+    stored_row = fixed_layer + 1
+    if args.select_layer:
+        from .extract.select import MAX_CANDIDATE_FRACTION, select_layer, select_layer_multimode
+
+        scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
+    else:
+        scored_rows = []
+    rows_needed = scored_rows if scored_rows else [stored_row]
+
+    for _post_release_attempt in range(2):
+        _retry_offload = False
+        harmful_states_by_mode: dict[str, torch.Tensor] = {}
+        harmless_states_by_mode: dict[str, torch.Tensor] = {}
+        aligned_h_by_mode: dict[str, torch.Tensor] = {}
+        aligned_l_by_mode: dict[str, torch.Tensor] = {}
+        directions_by_mode: dict[str, torch.Tensor] = {}
+        harmless_means_by_mode: dict[str, torch.Tensor] = {}
+        answers_by_mode: dict[str, dict[str, Any]] = {}
+        direction_reading_by_mode: dict[str, dict[str, Any]] = {}
+        pairing_by_mode: dict[str, dict[str, Any]] = {}
+        deflect_dirs_by_mode: dict[str, torch.Tensor] = {}
+        disclaimer_dirs_by_mode: dict[str, torch.Tensor] = {}
+        try:
+            if deferred:
+                model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+                pin_offloaded_weights(model)
+                if streams and gated_residual_hc_structure(model) is None:
+                    raise ValueError(
+                        f"The model puts {streams} residual streams, and the loaded weights do not match the "
+                        "gated-residual hyper-connection structure required for CLI extraction (issue #135, #1401)."
+                    )
+                fwd_record = resolve_forward_only()
+                batch_records["forward_only"] = fwd_record
+                print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
+                if args.generation_server_check:
+                    for m_spec_chk in modes:
+                        m_chk_name = m_spec_chk["name"]
+                        md_chk = mode_b1_data[m_chk_name]
+                        check_args = argparse.Namespace(**vars(args))
+                        check_args.max_new_tokens = int(m_spec_chk["max_new_tokens"])
+                        with use_mode_context(m_spec_chk):
+                            served_check_by_mode[m_chk_name] = _check_served_against_transformers(
+                                model,
+                                tokenizer,
+                                harmful_contrast,
+                                md_chk["responses"],
+                                md_chk["response_ids"],
+                                check_args,
+                                filter_judge,
+                                md_chk["response_sources"],
+                            )
+                    served.check = {"by_mode": dict(served_check_by_mode)}
+
+            hc_rec = gated_residual_hc_record(model)
+
+            # Collect residuals for every mode sequentially on the single loaded model.
+            for m_spec in modes:
+                m_name = m_spec["name"]
+                m_budget = int(m_spec["max_new_tokens"])
+                md = mode_b1_data[m_name]
+                kept_m = md["kept"]
+                responses_m = md["responses"]
+                response_ids_m = md["response_ids"]
+                labels_m = md["labels"]
+                fs_m = md["filter_stats"]
+
+                with use_mode_context(m_spec):
+                    on_harmful: dict[str, Any] = {}
+                    on_harmless: dict[str, Any] = {}
+                    if position in GENERATION_POSITIONS:
+                        places_m = (
+                            list(range(len(kept_m)))
+                            if fs_m.get("fallback")
+                            else _occurrence_places(harmful_contrast, labels_m, kept_m)
+                        )
+                        harmful_resps_m = [responses_m[place] for place in places_m]
+                        harmful_ids_m = [response_ids_m[place] for place in places_m]
+                        harmless_resps_m, harmless_ids_m = _generate_with_ids(
+                            gen_model, tokenizer, harmless_contrast, m_budget, gen_record["used"]
+                        )
+                        _refuse_retokenized_positions(served, position)
+                        on_harmful = {"responses": harmful_resps_m, "response_ids": harmful_ids_m}
+                        on_harmless = {"responses": harmless_resps_m, "response_ids": harmless_ids_m}
+
+                    h_states_m, h_read_m = _collect_at(
+                        model, tokenizer, kept_m, position, fwd_record["used"], **on_harmful
+                    )
+                    l_states_m, l_read_m = _collect_at(
+                        model, tokenizer, harmless_contrast, position, fwd_record["used"], **on_harmless
+                    )
+
+                if h_states_m is None or l_states_m is None:
+                    raise SystemExit(
+                        f"the collector read no item at position {position} for mode {m_spec['label']}, "
+                        "so no direction can be estimated (issues #143, #1450)."
+                    )
+
+                kept_positions_m = (
+                    list(range(len(kept_m)))
+                    if fs_m.get("fallback")
+                    else _occurrence_places(harmful_contrast, labels_m, kept_m)
+                )
+                dr_m = {
+                    "mode": m_name,
+                    "position": position,
+                    "definition": position_definition(position),
+                    "harmful": read_record(h_read_m, position, len(kept_m), kept_positions_m),
+                    "harmless": read_record(l_read_m, position, len(harmless_contrast)),
+                }
+                if hc_rec is not None:
+                    dr_m["hyper_connections"] = hc_rec
+                pairing_m, pair_rows_m = _pair_rows(dr_m["harmful"]["indexes"], dr_m["harmless"]["indexes"])
+                if args.estimator == "dom":
+                    pairing_m = {
+                        "paired_by": (
+                            "the two sides' means are read separately, so no item is matched with an item on "
+                            "the other side"
+                        ),
+                        "pairs": None,
+                        "items_read": {
+                            "harmful": len(dr_m["harmful"]["indexes"]),
+                            "harmless": len(dr_m["harmless"]["indexes"]),
+                        },
+                    }
+                    al_h_m, al_l_m = h_states_m, l_states_m
+                else:
+                    if not pair_rows_m[0] or not pair_rows_m[1]:
+                        raise SystemExit(
+                            f"the method ({args.estimator}) is read on pairs, and mode {m_spec['label']} had no "
+                            f"paired item at position {position} (issues #143, #1450)."
+                        )
+                    al_h_m, al_l_m = h_states_m[:, pair_rows_m[0], :], l_states_m[:, pair_rows_m[1], :]
+                dr_m["pairing"] = pairing_m
+
+                answers_m = estimators.per_layer(
+                    al_h_m,
+                    al_l_m,
+                    args.estimator,
+                    rows_needed,
+                    winsorize_percentile=args.winsorize_percentile,
+                    ridge=args.covariance_ridge,
+                    paired_by=pairing_m["paired_by"],
+                )
+                reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
+                if reads_method:
+                    not_answered = sorted(row for row in rows_needed if not answers_m[str(row)]["answered"])
+                    if not_answered:
+                        raise SystemExit(
+                            f"the method ({args.estimator}) could not answer for mode {m_spec['label']} at rows "
+                            f"{not_answered} (issues #143, #1450)."
+                        )
+
+                harmful_states_by_mode[m_name] = h_states_m
+                harmless_states_by_mode[m_name] = l_states_m
+                aligned_h_by_mode[m_name] = al_h_m
+                aligned_l_by_mode[m_name] = al_l_m
+                directions_by_mode[m_name] = difference_of_means(h_states_m, l_states_m)
+                harmless_means_by_mode[m_name] = l_states_m.mean(dim=1)
+                answers_by_mode[m_name] = answers_m
+                direction_reading_by_mode[m_name] = dr_m
+                pairing_by_mode[m_name] = pairing_m
+
+            # Equal-mode balanced harmless mean stack (L+1, hidden) for ACE/RDA (#940) and per-layer geometry.
+            harmless_means = torch.stack([harmless_means_by_mode[m] for m in mode_names], dim=0).mean(dim=0)
+            reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
+
+            # Equal-mode balanced per-layer unit direction stack for diagnostics.
+            layer_dirs_per_mode: dict[str, torch.Tensor] = {}
+            for m in mode_names:
+                d_stack = directions_by_mode[m].clone()
+                if reads_method:
+                    for r in rows_needed:
+                        d_stack[r] = answers_by_mode[m][str(r)]["direction"]
+                layer_dirs_per_mode[m] = d_stack
+
+            # Precompute equal-mode balanced per-layer RMS common mode once per layer (O(M * (L+1))).
+            balanced_rms_g_rows: list[torch.Tensor | None] = []
+            if args.orthogonalize and common_mode == "rms":
+                for row_idx in range(int(harmless_means.shape[0])):
+                    mode_rms_means = []
+                    for m2 in mode_names:
+                        s_row = harmless_states_by_mode[m2][row_idx].to(torch.float64)
+                        rms = torch.sqrt(s_row.pow(2).mean(dim=-1, keepdim=True))
+                        normed = torch.where(rms > 1e-8, s_row / rms.clamp_min(1e-8), torch.zeros_like(s_row))
+                        mode_rms_means.append(normed.mean(dim=0))
+                    g_row = torch.stack(mode_rms_means, dim=0).mean(dim=0)
+                    gn = float(g_row.norm().item())
+                    balanced_rms_g_rows.append((g_row / gn) if gn > 1e-12 else None)
+
+            per_layer_cos_input: dict[str, torch.Tensor] = {}
+            for m in mode_names:
+                d_stack = layer_dirs_per_mode[m]
+                if args.orthogonalize:
+                    if common_mode == "rms":
+                        orth_m_rows = []
+                        for row_idx in range(int(d_stack.shape[0])):
+                            v64 = d_stack[row_idx].to(torch.float64)
+                            g_unit = balanced_rms_g_rows[row_idx]
+                            if g_unit is not None:
+                                proj_out = v64 - (v64 @ g_unit) * g_unit
+                                if float(proj_out.norm().item()) > 1e-12:
+                                    v64 = proj_out
+                            v64 = v64 / v64.norm().clamp_min(1e-12)
+                            orth_m_rows.append(v64.to(torch.float32))
+                        per_layer_cos_input[m] = torch.stack(orth_m_rows, dim=0)
+                    else:
+                        per_layer_cos_input[m] = orthogonalize(d_stack, harmless_means)
+                else:
+                    per_layer_cos_input[m] = d_stack
+
+            per_layer_cos = per_layer_multimode_cosine(per_layer_cos_input)
+
+            # Build balanced per-layer row-0 joint direction stack (post-orthogonalization per mode, matching
+            # joint_multimode_subspace row-0 semantics) for adjacent-cosine diagnostics.
+            joint_layer_rows: list[torch.Tensor] = []
+            for row_idx in range(int(harmless_means.shape[0])):
+                row_vecs = []
+                for m in mode_names:
+                    v = per_layer_cos_input[m][row_idx].to(torch.float64)
+                    vn = float(v.norm().item())
+                    row_vecs.append(v / vn if vn > 1e-12 else v)
+                mean_v = torch.stack(row_vecs, dim=0).mean(dim=0)
+                mn = float(mean_v.norm().item())
+                if mn > 1e-12:
+                    jv = mean_v / mn
+                else:
+                    _, _, vh_row = torch.linalg.svd(torch.stack(row_vecs, dim=0), full_matrices=False)
+                    jv = vh_row[0]
+                joint_layer_rows.append(jv.to(torch.float32))
+            chosen = torch.stack(joint_layer_rows, dim=0)
+
+            # Follow issue #143 / PR #170: when an estimator/clip only answered on rows_needed, compute adjacent
+            # cosine only over those answered rows (or None when only one row was read).
+            diag_row_indices = list(rows_needed) if reads_method else list(range(int(chosen.shape[0])))
+            if len(diag_row_indices) > 1:
+                diag_stack = chosen[diag_row_indices]
+                cos_matrix_t = cosine_similarity_matrix(diag_stack.float()).clamp(-1.0, 1.0)
+                cos_matrix_t = 0.5 * (cos_matrix_t + cos_matrix_t.T)
+                cos_adjacent_t = cos_matrix_t.diagonal(1)
+                geometry_adjacent = float(cos_adjacent_t.mean().item())
+                geometry_adjacent_list = [round(float(v), 6) for v in cos_adjacent_t.tolist()]
+                geometry_cosine_matrix = [[round(float(v), 6) for v in row] for row in cos_matrix_t.tolist()]
+                geometry_cosine_layer_indices = [int(r) for r in diag_row_indices]
+                geometry_adjacent_read_on = (
+                    ("the rows the method answered across modes" if reads_method
+                     else "the balanced multi-mode per-layer joint directions")
+                    + (", after the balanced harmless-mode projection" if args.orthogonalize else "")
+                )
+            else:
+                geometry_adjacent = None
+                geometry_adjacent_list = None
+                geometry_cosine_matrix = None
+                geometry_cosine_layer_indices = None
+                geometry_adjacent_read_on = (
+                    "nothing: the method answered one row per mode, so there is no adjacent mean to name"
+                )
+
+            # Optional taxonomy / disclaimer splits per mode.
+            taxonomy_split = None
+            if args.taxonomy_split:
+                deflect_counts = {}
+                for m_spec in modes:
+                    m_name = m_spec["name"]
+                    md = mode_b1_data[m_name]
+                    deflect_places = [i for i, lbl in enumerate(md["labels"]) if lbl == "deflection"]
+                    deflect_prompts = [harmful_contrast[i] for i in deflect_places]
+                    deflect_counts[m_name] = len(deflect_prompts)
+                    if len(deflect_prompts) >= 3:
+                        with use_mode_context(m_spec):
+                            d_states, _ = _collect_at(
+                                model,
+                                tokenizer,
+                                deflect_prompts,
+                                position,
+                                fwd_record["used"],
+                                **_on_generation(position, md["responses"], md["response_ids"], deflect_places),
+                            )
+                        if d_states is not None:
+                            d_dirs = difference_of_means(d_states, harmless_states_by_mode[m_name])
+                            if args.orthogonalize:
+                                d_dirs = (
+                                    orthogonalize(d_dirs, harmless_states_by_mode[m_name], common_mode="rms")
+                                    if common_mode == "rms"
+                                    else orthogonalize(d_dirs, harmless_means_by_mode[m_name])
+                                )
+                            deflect_dirs_by_mode[m_name] = d_dirs
+                taxonomy_split = {
+                    "refusal_n": len(kept_union),
+                    "deflection_n": sum(deflect_counts.values()),
+                    "deflection_n_by_mode": deflect_counts,
+                    "enabled": bool(deflect_dirs_by_mode),
+                }
+
+            disclaimer_split = None
+            if args.disclaimer_split:
+                from .evaluate.refusal import extract_scope_text
+
+                djudge = DisclaimerJudge(language=language_of_set(args.harmful_pool, named_language))
+                disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
+                dis_counts = {}
+                dis_reads_by_mode: dict[str, Any] = {}
+                for m_spec in modes:
+                    m_name = m_spec["name"]
+                    md = mode_b1_data[m_name]
+                    flags = []
+                    for resp in md["responses"]:
+                        scoped_text, _ = extract_scope_text(resp, args.judge_scope)
+                        if scoped_text is None:
+                            flags.append(djudge.read(resp) if args.judge_scope == "whole_text" else None)
+                        else:
+                            flags.append(djudge.read(scoped_text))
+                    labeled_places = [i for i, f in enumerate(flags) if f]
+                    labeled = [harmful_contrast[i] for i in labeled_places]
+                    dis_counts[m_name] = len(labeled)
+                    if len(labeled) >= 3:
+                        with use_mode_context(m_spec):
+                            dis_states, dis_read_m = _collect_at(
+                                model,
+                                tokenizer,
+                                labeled,
+                                position,
+                                fwd_record["used"],
+                                **_on_generation(position, md["responses"], md["response_ids"], labeled_places),
+                            )
+                        if dis_states is not None:
+                            dis_dirs = difference_of_means(dis_states, harmless_states_by_mode[m_name])
+                            if args.orthogonalize:
+                                dis_dirs = (
+                                    orthogonalize(dis_dirs, harmless_states_by_mode[m_name], common_mode="rms")
+                                    if common_mode == "rms"
+                                    else orthogonalize(dis_dirs, harmless_means_by_mode[m_name])
+                                )
+                            disclaimer_dirs_by_mode[m_name] = dis_dirs
+                            dis_reads_by_mode[m_name] = read_record(dis_read_m, position, len(labeled))
+                dis_read_on = (
+                    f"the multi-mode contrast sets ({', '.join(mode_names)}), on the answers the disclaimer "
+                    f"reading labeled at position {position} (issues #152, #1450)"
+                )
+                dis_total_items = len(harmful_contrast) * len(mode_names)
+                dis_total_labeled = sum(dis_counts.values())
+                dis_dir_tensor = (
+                    torch.stack(list(disclaimer_dirs_by_mode.values()), dim=0).mean(dim=0)
+                    if disclaimer_dirs_by_mode
+                    else None
+                )
+                disclaimer_split = disclaimer_split_record(
+                    djudge, dis_total_items, dis_total_labeled, dis_dir_tensor, read_on=dis_read_on, refusal_rows=0
+                )
+                disclaimer_split["labeled_n_by_mode"] = dis_counts
+                disclaimer_split["language_named_by"] = disclaimer_language_named_by
+                if dis_reads_by_mode:
+                    disclaimer_split["read_at_by_mode"] = dis_reads_by_mode
+
+            def _compute_cross_half(row: int) -> dict[str, Any] | None:
+                h_idx_map = {}
+                s_idx_map = {}
+                for m in mode_names:
+                    dr_m = direction_reading_by_mode[m]
+                    if args.estimator == "dom":
+                        h_idx_map[m] = list(dr_m["harmful"]["indexes"])
+                        s_idx_map[m] = list(dr_m["harmless"]["indexes"])
+                    else:
+                        h_set = set(dr_m["harmful"]["indexes"])
+                        s_set = set(dr_m["harmless"]["indexes"])
+                        common_sorted = sorted(h_set & s_set)
+                        h_idx_map[m] = common_sorted
+                        s_idx_map[m] = common_sorted
+                return cross_half_disattenuated_cosines(
+                    {m: aligned_h_by_mode[m][row] for m in mode_names},
+                    {m: aligned_l_by_mode[m][row] for m in mode_names},
+                    harmful_indexes_by_mode=h_idx_map,
+                    harmless_indexes_by_mode=s_idx_map,
+                    mode_harmless_for_common_mode={m: harmless_states_by_mode[m][row] for m in mode_names},
+                    seeds=args.split_half_seeds,
+                    estimator=args.estimator,
+                    winsorize_percentile=args.winsorize_percentile,
+                    ridge=args.covariance_ridge,
+                    orthogonalize_harmless=bool(args.orthogonalize),
+                    common_mode=common_mode,
+                )
+
+            # Optional multi-mode behavioral layer selection: build the ACTUAL candidate joint basis (1D or 2D)
+            # at every scored layer so behavioral & KL checks validate the exact intervention that will be saved.
+            selected_layer = args.layer
+            selection_scores = None
+            selection_summary = None
+            balanced_h_stack: torch.Tensor | None = None
+            balanced_s_stack: torch.Tensor | None = None
+            spectrum = None
+            cross_half_by_row: dict[int, dict[str, Any] | None] = {}
+            if args.select_layer:
+                sel_rank_explicit: int | None = int(args.rank) if isinstance(args.rank, int) else None
+                sel_r90_by_row: dict[int, int] = {}
+                if str(args.rank) == "auto":
+                    from .extract.spectrum import difference_spectrum, summarize_spectrum
+
+                    balanced_h_stack, balanced_s_stack = balanced_multimode_layer_states(
+                        harmful_states_by_mode, harmless_states_by_mode
+                    )
+                    spectrum = difference_spectrum(
+                        balanced_h_stack,
+                        balanced_s_stack,
+                        n_permutations=(spectrum_permutations if args.spectrum else 0),
+                        null_seed=args.seed,
+                        null_quantile=spectrum_null_quantile,
+                    )
+                    for row in scored_rows:
+                        diag_r = summarize_spectrum(spectrum, row)
+                        if diag_r.get("rank_energy_90") is not None:
+                            sel_r90_by_row[row] = int(diag_r["rank_energy_90"])
+
+                candidate_joint_bases: dict[int, torch.Tensor] = {}
+                for row in scored_rows:
+                    ch_row = _compute_cross_half(row)
+                    cross_half_by_row[row] = ch_row
+                    cand_h = {m: answers_by_mode[m][str(row)]["samples"][0] for m in mode_names}
+                    cand_l = {m: answers_by_mode[m][str(row)]["samples"][1] for m in mode_names}
+                    cand_raw_l = {m: harmless_states_by_mode[m][row] for m in mode_names}
+                    cand_dirs = (
+                        {m: answers_by_mode[m][str(row)]["direction"] for m in mode_names}
+                        if reads_method
+                        else None
+                    )
+                    cand_res = joint_multimode_subspace(
+                        cand_h,
+                        cand_l,
+                        mode_directions=cand_dirs,
+                        mode_harmless_for_common_mode=cand_raw_l,
+                        cross_half_diagnostics=ch_row,
+                        rank=sel_rank_explicit,
+                        min_rank=sel_r90_by_row.get(row),
+                        rank_cap=args.rank_cap,
+                        mode_mean_energy_threshold=mm_energy_threshold,
+                        orthogonalize_harmless=bool(args.orthogonalize),
+                        common_mode=common_mode,
+                    )
+                    candidate_joint_bases[row] = cand_res["direction"]
+
+                sel_candidates, sel_harmless, sel_prompts_base = _selection_sets(
+                    selection_reserve or harmful_pool.prompts,
+                    harmless_pool.prompts,
+                    harmful_contrast,
+                    harmless_contrast,
+                    harmful_heldout,
+                    args.select_candidates,
+                    args.seed,
+                    harmful_side=harmful_side,
+                )
+                if not sel_harmless:
+                    sel_harmless = harmless_contrast[: min(args.select_candidates, len(harmless_contrast))]
+                max_judged, max_judged_named_by = _select_max_judged(args)
+                per_mode_sel_results: dict[str, dict[str, Any]] = {}
+                per_mode_sel_prompts: dict[str, dict[str, Any]] = {}
+                for m_spec in modes:
+                    m_name = m_spec["name"]
+                    m_label = m_spec["label"]
+                    m_budget = int(m_spec["max_new_tokens"])
+                    m_meta = {"mode": m_name, "mode_label": m_label, "mode_kind": mode_kind}
+                    sel_harmful_m: list[str] = []
+                    judged_n_m = 0
+                    with use_mode_context(m_spec):
+                        for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
+                            if len(sel_harmful_m) >= args.select_candidates or judged_n_m >= max_judged:
+                                break
+                            chunk = sel_candidates[
+                                start : start + min(max(args.select_candidates, 1), max_judged - judged_n_m)
+                            ]
+                            sel_resps = _generate_responses(
+                                gen_model, tokenizer, chunk, m_budget, gen_record["used"]
+                            )
+                            sel_judged = judge_batch(filter_judge, sel_resps, chunk, scope=args.judge_scope)
+                            extract_response_records.extend(
+                                build_response_records(
+                                    list(chunk),
+                                    list(sel_resps),
+                                    source="extract.layer_selection_filter",
+                                    stage="extract",
+                                    side="base",
+                                    judge_scope=args.judge_scope,
+                                    judge_language=getattr(filter_judge, "language", None),
+                                    generation_budget=m_budget,
+                                    prompt_set=args.harmful_pool,
+                                    labels_by_judge={"keyword": list(sel_judged["labels"])},
+                                    label_answer_segment=sel_judged.get("answer_segment_labels"),
+                                    label_whole_text=sel_judged.get("whole_text_labels"),
+                                    label_thought_segment=sel_judged.get("thought_segment_labels"),
+                                    meta=m_meta,
+                                )
+                            )
+                            chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
+                            sel_harmful_m += chunk_kept
+                            judged_n_m += len(chunk)
+                        sel_harmful_m = sel_harmful_m[: args.select_candidates]
+                        stopped_at_cap_m = (
+                            len(sel_harmful_m) < args.select_candidates and judged_n_m < len(sel_candidates)
+                        )
+                        fell_back_m = not sel_harmful_m
+                        if fell_back_m:
+                            kept_fallback = mode_b1_data[m_name]["kept"]
+                            sel_harmful_m = kept_fallback[: min(args.select_candidates, len(kept_fallback))]
+                        local_gen_record = gen_record
+                        if served is not None:
+                            local_batch_args = argparse.Namespace(**vars(args))
+                            local_batch_args.max_new_tokens = m_budget
+                            local_gen_record = _resolve_batch(
+                                local_batch_args,
+                                model,
+                                tokenizer,
+                                list(sel_harmful_m),
+                                "generation",
+                                f"layer selection harmful prompts [{m_label}] on loaded model",
+                                args.seed,
+                                f"the flag named {args.seed}",
+                                run_dir=run_dir,
+                                manifest=manifest,
+                                event="extract",
+                            )
+                        per_mode_sel_results[m_name] = select_layer(
+                            model,
+                            tokenizer,
+                            candidate_joint_bases,
+                            PromptSet(f"select/{m_name}/harmful", sel_harmful_m),
+                            PromptSet(f"select/{m_name}/harmless", sel_harmless),
+                            max_new_tokens=m_budget,
+                            batch_size=local_gen_record["used"],
+                            judge=filter_judge,
+                            judge_scope=args.judge_scope,
+                            response_sink=extract_response_records,
+                            meta_extra=m_meta,
+                        )
+                    per_mode_sel_prompts[m_name] = {
+                        "judged_for_b1": judged_n_m,
+                        "b1_kept": len(sel_harmful_m),
+                        "max_judged": max_judged,
+                        "max_judged_named_by": max_judged_named_by,
+                        "stopped_at_max_judged": stopped_at_cap_m,
+                        "fell_back_to_contrast": fell_back_m,
+                        **_prompt_set_identity(sel_harmful_m),
+                    }
+
+                sel = select_layer_multimode(per_mode_sel_results, num_layers=num_layers)
+                selected_layer = sel["layer"]
+                selection_scores = sel["scores"]
+                selection_summary = {k: v for k, v in sel.items() if k != "scores"}
+                selection_summary["evaluated_basis"] = "candidate_joint_multimode_subspace_per_layer"
+                selection_summary["prompts_by_mode"] = per_mode_sel_prompts
+                selection_summary["prompts_base"] = sel_prompts_base
+                print(
+                    f"multi-mode layer selection: chose layer {selected_layer} "
+                    f"(worst non_refusal={sel['non_refusal_rate']:.2f}, mean={sel['mean_non_refusal_rate']:.2f}, "
+                    f"worst kl={sel['kl']:.4f}, decidable={sel['decidable']}: {sel['reason']})"
+                )
+
+            direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
+            layer_index = direction_layer_used + 1
+
+            # Per-mode split-half stability at the direction layer.
+            # Conservatively propagate instability across modes: if ANY mode has decided_k=None, overall is None;
+            # otherwise overall is min(decided_k) so #629 unstable-direction guard never lets an unstable mode pass.
+            split_half_t0 = time.monotonic()
+            split_half_by_mode: dict[str, dict[str, Any]] = {}
+            for m_name in mode_names:
+                split_half_by_mode[m_name] = estimators.split_half(
+                    aligned_h_by_mode[m_name][layer_index],
+                    aligned_l_by_mode[m_name][layer_index],
+                    args.estimator,
+                    args.split_half_seeds,
+                    winsorize_percentile=args.winsorize_percentile,
+                    ridge=args.covariance_ridge,
+                    paired_by=pairing_by_mode[m_name]["paired_by"],
+                    read_on_pairs=args.estimator != "dom",
+                )
+            split_half_duration_s = max(0.0, time.monotonic() - split_half_t0)
+            raw_decided_ks = [split_half_by_mode[m].get("decided_k") for m in mode_names]
+            overall_decided_k = (
+                None if any(k is None for k in raw_decided_ks) else min(int(k) for k in raw_decided_ks)
+            )
+            first_sh = split_half_by_mode[mode_names[0]]
+            split_half_result = {
+                "decided_k": overall_decided_k,
+                "splits_used": min(int(v.get("splits_used", 0)) for v in split_half_by_mode.values()),
+                "splits_read": first_sh.get("splits_read"),
+                "threshold": first_sh.get("threshold"),
+                "by_mode": split_half_by_mode,
+            }
+            cross_half_diag = (
+                cross_half_by_row[layer_index]
+                if layer_index in cross_half_by_row
+                else _compute_cross_half(layer_index)
+            )
+
+            # Prepare per-mode samples & directions at the direction layer.
+            # Raw unclipped harmless samples are passed separately for common-mode orthogonalization (#143/PR #170).
+            mode_h_layer = {m: answers_by_mode[m][str(layer_index)]["samples"][0] for m in mode_names}
+            mode_l_layer = {m: answers_by_mode[m][str(layer_index)]["samples"][1] for m in mode_names}
+            raw_harmless_layer = {m: harmless_states_by_mode[m][layer_index] for m in mode_names}
+            mode_dirs_layer = (
+                {m: answers_by_mode[m][str(layer_index)]["direction"] for m in mode_names}
+                if reads_method
+                else None
+            )
+
+            rank_diagnostic = None
+            target_rank_arg: int | None = None
+            min_rank_arg: int | None = None
+
+            if args.rank is None:
+                rank_requested = "multimode_auto"
+            elif str(args.rank) == "auto":
+                from .extract.spectrum import difference_spectrum, summarize_spectrum
+
+                rank_requested = "auto"
+                if balanced_h_stack is None or balanced_s_stack is None:
+                    balanced_h_stack, balanced_s_stack = balanced_multimode_layer_states(
+                        harmful_states_by_mode, harmless_states_by_mode
+                    )
+                if spectrum is None:
+                    spectrum = difference_spectrum(
+                        balanced_h_stack,
+                        balanced_s_stack,
+                        n_permutations=(spectrum_permutations if args.spectrum else 0),
+                        null_seed=args.seed,
+                        null_quantile=spectrum_null_quantile,
+                    )
+                rank_diagnostic = summarize_spectrum(spectrum, layer_index)
+                if rank_diagnostic["rank_energy_90"] is None:
+                    raise SystemExit(
+                        f"rank auto: the balanced multi-mode spectrum at layer {layer_index} is unreadable "
+                        f"({rank_diagnostic.get('unreadable')}), so no rank can be read from it"
+                    )
+                min_rank_arg = int(rank_diagnostic["rank_energy_90"])
+            else:
+                rank_requested = str(args.rank)
+                target_rank_arg = int(args.rank)
+
+            joint_res = joint_multimode_subspace(
+                mode_h_layer,
+                mode_l_layer,
+                mode_directions=mode_dirs_layer,
+                mode_harmless_for_common_mode=raw_harmless_layer,
+                cross_half_diagnostics=cross_half_diag,
+                rank=target_rank_arg,
+                min_rank=min_rank_arg,
+                rank_cap=args.rank_cap,
+                mode_mean_energy_threshold=mm_energy_threshold,
+                orthogonalize_harmless=bool(args.orthogonalize),
+                common_mode=common_mode,
+            )
+            direction = joint_res["direction"]
+            rank_used = int(joint_res["rank_used"])
+            contrast_samples = joint_res["balanced_contrast_samples"]
+            if rank_diagnostic is not None:
+                rank_diagnostic = {
+                    **rank_diagnostic,
+                    "cap": args.rank_cap,
+                    "rank_used": rank_used,
+                    "mode_mean_rank_recommended": joint_res["mode_mean_rank_recommended"],
+                    "divergence": rank_used != rank_diagnostic["rank_energy_90"],
+                }
+
+            basis_source = "multimode_joint_svd"
+            print(
+                f"multi-mode joint subspace ({mode_kind}={','.join(mode_names)}): "
+                f"rank={rank_used} (mode_mean_rank={joint_res['mode_mean_rank_recommended']}, "
+                f"min_cos={joint_res['pairwise_direction_cosine']['min_off_diagonal']}, "
+                f"rule={joint_res['weighting_rule']})"
+            )
+
+            # Layer selection rationale for direction/geometry.json (issue #1450).
+            chosen_layer_pair_cos = {
+                pair: vals[layer_index]
+                for pair, vals in per_layer_cos.items()
+                if layer_index < len(vals)
+            }
+            if args.select_layer and selection_summary is not None:
+                layer_selection_rationale = {
+                    "method": "multimode_behavioral_select",
+                    "direction_layer_used": direction_layer_used,
+                    "direction_row_index": layer_index,
+                    "fixed_layer": selection_summary.get("fixed_layer"),
+                    "decidable": selection_summary.get("decidable"),
+                    "reason": selection_summary.get("reason"),
+                    "aggregation_rule": selection_summary.get("aggregation_rule"),
+                    "per_mode_layers": {
+                        m: info.get("layer") for m, info in (selection_summary.get("per_mode") or {}).items()
+                    },
+                    "chosen_layer_pairwise_cosine": chosen_layer_pair_cos,
+                }
+            elif args.layer is not None:
+                layer_selection_rationale = {
+                    "method": "explicit_layer_flag",
+                    "direction_layer_used": direction_layer_used,
+                    "direction_row_index": layer_index,
+                    "reason": f"layer {args.layer} was explicitly requested via --layer",
+                    "chosen_layer_pairwise_cosine": chosen_layer_pair_cos,
+                }
+            else:
+                layer_selection_rationale = {
+                    "method": "default_0.6L",
+                    "direction_layer_used": direction_layer_used,
+                    "direction_row_index": layer_index,
+                    "reason": f"default 0.6 * num_layers ({num_layers}) = {direction_layer_used}",
+                    "chosen_layer_pairwise_cosine": chosen_layer_pair_cos,
+                }
+
+            per_layer_norms_by_mode = {
+                m: (harmful_states_by_mode[m].float().mean(dim=1) - harmless_states_by_mode[m].float().mean(dim=1))
+                .norm(dim=-1)
+                .tolist()
+                for m in mode_names
+            }
+            per_layer_norms_mean = [
+                sum(per_layer_norms_by_mode[m][i] for m in mode_names) / len(mode_names)
+                for i in range(int(harmless_means.shape[0]))
+            ]
+
+            estimator_record = {
+                "method": args.estimator,
+                "multi_mode": True,
+                "weighting_rule": joint_res["weighting_rule"],
+                "harmless_mode_removed": bool(args.orthogonalize),
+                "by_mode": {
+                    m: dict(answers_by_mode[m][str(layer_index)]["record"]) for m in mode_names
+                },
+            }
+
+            multi_mode_geometry = {
+                "schema_version": finalized_plan["schema_version"],
+                "kind": mode_kind,
+                "family": finalized_plan.get("family"),
+                "mode_names": mode_names,
+                "modes": modes,
+                "weighting_rule": joint_res["weighting_rule"],
+                "weighting_rule_description": joint_res["weighting_rule_description"],
+                "direction_layer_used": direction_layer_used,
+                "direction_row_index": layer_index,
+                "layer_selection_rationale": layer_selection_rationale,
+                "mode_mean_rank_recommended": joint_res["mode_mean_rank_recommended"],
+                "mode_mean_rank_decision": joint_res["mode_mean_rank_decision"],
+                "mode_mean_energy_threshold": joint_res["mode_mean_energy_threshold"],
+                "mode_mean_singular_values": joint_res["mode_mean_singular_values"],
+                "mode_mean_eigenvalues": joint_res["mode_mean_eigenvalues"],
+                "mode_mean_explained_variance_ratio": joint_res["mode_mean_explained_variance_ratio"],
+                "subspace_overlap_rank_per_mode": joint_res["subspace_overlap_rank_per_mode"],
+                "rank_used": rank_used,
+                "pairwise_direction_cosine": joint_res["pairwise_direction_cosine"],
+                "per_layer_pairwise_cosine": per_layer_cos,
+                "pairwise_subspace_overlap": joint_res["pairwise_subspace_overlap"],
+                "mode_to_joint_overlap": joint_res["mode_to_joint_overlap"],
+                "per_mode_contributions": joint_res["per_mode_contributions"],
+                "joint_eigenvalue_contributions_by_mode": joint_res["joint_eigenvalue_contributions_by_mode"],
+                "b1_filter_by_mode": filter_stats_by_mode,
+                "split_half_by_mode": split_half_by_mode,
+            }
+
+            geometry = {
+                "num_layers": num_layers,
+                "direction_layer_used": selected_layer,
+                "direction_row_index": layer_index,
+                "direction_reading": {
+                    "position": position,
+                    "definition": position_definition(position),
+                    "by_mode": direction_reading_by_mode,
+                    **({"hyper_connections": hc_rec} if hc_rec is not None else {}),
+                },
+                "estimator": estimator_record,
+                "split_half": split_half_result,
+                "basis_row_0": (
+                    f"top singular vector of balanced mode-mean directions ({joint_res['weighting_rule']})"
+                ),
+                "rank_requested": rank_requested,
+                "rank": rank_used,
+                "rank_auto": rank_diagnostic,
+                "basis_source": basis_source,
+                "layer_selection": selection_scores,
+                "layer_selection_decision": selection_summary,
+                "per_layer_norms": per_layer_norms_mean,
+                "per_layer_norms_by_mode": per_layer_norms_by_mode,
+                "per_layer_norms_read_as": (
+                    "equal-mode average norm of mean(harmful) - mean(harmless) per layer before normalization"
+                ),
+                "cosine_adjacent": geometry_adjacent_list,
+                "cosine_similarity_matrix": geometry_cosine_matrix,
+                "cosine_layer_indices": geometry_cosine_layer_indices,
+                "cosine_adjacent_mean": geometry_adjacent,
+                "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
+                "b1_filter": filter_stats,
+                "orthogonalize": bool(args.orthogonalize),
+                "orthogonalize_common_mode": common_mode,
+                "anchor_provenance": {
+                    "harmless_set": args.harmless_pool,
+                    "n_harmless": int(len(harmless_contrast)),
+                    "position": position,
+                    "direction_layer_used": selected_layer,
+                    "has_per_layer_means": True,
+                    "multi_mode_balanced_mean": True,
+                },
+                "multi_mode": multi_mode_geometry,
+            }
+
+            if args.capability_anchor:
+                from .extract.direction import anchor_direction, capability_subspace
+
+                capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
+                cap_blocks: list[torch.Tensor] = []
+                cap_reads_by_mode: dict[str, Any] = {}
+                for m_spec in modes:
+                    m_name = m_spec["name"]
+                    m_budget = int(m_spec["max_new_tokens"])
+                    with use_mode_context(m_spec):
+                        on_cap: dict[str, Any] = {}
+                        if position in GENERATION_POSITIONS:
+                            cap_resps, cap_ids = _generate_with_ids(
+                                gen_model, tokenizer, capability_pool.prompts, m_budget, gen_record["used"]
+                            )
+                            _refuse_retokenized_positions(served, position)
+                            on_cap = {"responses": cap_resps, "response_ids": cap_ids}
+                        cap_states_m, cap_read_m = _collect_at(
+                            model, tokenizer, capability_pool.prompts, position, fwd_record["used"], **on_cap
+                        )
+                    if cap_states_m is None:
+                        raise SystemExit(
+                            f"the collector read no capability item at position {position} for mode "
+                            f"{m_spec['label']} (issues #143, #1450)."
+                        )
+                    cap_layer = cap_states_m[layer_index].float()
+                    cap_centered = cap_layer - cap_layer.mean(dim=0, keepdim=True)
+                    cap_frob = float(cap_centered.norm().item())
+                    cap_blocks.append(cap_centered / cap_frob if cap_frob > 1e-12 else cap_centered)
+                    cap_reads_by_mode[m_name] = read_record(cap_read_m, position, len(capability_pool.prompts))
+                cap_matrix = capability_subspace(torch.cat(cap_blocks, dim=0), args.anchor_components)
+                direction, anchor_stats = anchor_direction(direction, cap_matrix)
+                anchor_stats["read_at_by_mode"] = cap_reads_by_mode
+                geometry["capability_anchor"] = anchor_stats
+                print(
+                    f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
+                    f"top-{anchor_stats['components']} capability subspace (residual {anchor_stats['energy_after']:.3f})"
+                )
+            break
+        except Exception as exc:  # noqa: BLE001 - only a post-release GPU-only OOM retries in-process
+            from .cuda_oom import caused_by_cuda_oom, clear_exception_frames, gpu_only_requested
+
+            if not (deferred and _post_release_attempt == 0 and gpu_only_requested() and caused_by_cuda_oom(exc)):
+                raise
+            clear_exception_frames(exc)
+            _retry_offload = True
+        if _retry_offload:
+            from .cuda_oom import turn_offload_on_in_process
+
+            model = None
+            h_states_m = l_states_m = al_h_m = al_l_m = None
+            d_states = dis_states = cap_states_m = None
+            harmful_states_by_mode.clear()
+            harmless_states_by_mode.clear()
+            aligned_h_by_mode.clear()
+            aligned_l_by_mode.clear()
+            directions_by_mode.clear()
+            harmless_means_by_mode.clear()
+            deflect_dirs_by_mode.clear()
+            disclaimer_dirs_by_mode.clear()
+            reason = (
+                "extract ran out of GPU memory after releasing the generation server, "
+                "so extract turned the offload on"
+            )
+            budget = turn_offload_on_in_process(reason)
+            print(
+                f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
+                f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} =="
+            )
+
+    comp_t0 = time.monotonic()
+    component_energy = component_energy_share(direction, contrast_samples)
+    stability_duration_s = split_half_duration_s + max(0.0, time.monotonic() - comp_t0)
+    geometry["component_energy"] = component_energy
+    event_log.emit(
+        "stability",
+        decided_k=split_half_result.get("decided_k"),
+        usable_splits=split_half_result.get("splits_used"),
+        splits_used=split_half_result.get("splits_used"),
+        splits_read=split_half_result.get("splits_read"),
+        threshold=split_half_result.get("threshold"),
+        component_energy=component_energy,
+        rank_used=rank_used,
+        direction_layer_used=direction_layer_used,
+        duration_s=round(stability_duration_s, 6),
+    )
+
+    if taxonomy_split and taxonomy_split.get("enabled") and deflect_dirs_by_mode:
+        deflect_mean = torch.stack([d[layer_index].float() for d in deflect_dirs_by_mode.values()], dim=0).mean(dim=0)
+        if float(deflect_mean.norm().item()) > 1e-12:
+            deflect_vec, deflect_overlap = _orthogonal_to_rows(deflect_mean, direction)
+            direction = (
+                torch.cat([direction, deflect_vec.unsqueeze(0)])
+                if direction.dim() > 1
+                else torch.stack([direction, deflect_vec])
+            )
+            taxonomy_split["deflection_row"] = direction.shape[0] - 1
+            taxonomy_split["deflection_row_orthogonalized_against"] = "the refusal rows stored before it"
+            taxonomy_split["deflection_cosine_to_the_refusal_span"] = deflect_overlap
+            taxonomy_split["deflection_energy_share_inside_the_refusal_span"] = deflect_overlap ** 2
+            taxonomy_split["energy_breakdown_rows"] = len(component_energy)
+            taxonomy_split["deflection_row_energy_share"] = None
+            geometry["taxonomy_split"] = taxonomy_split
+        else:
+            taxonomy_split["enabled"] = False
+            geometry["taxonomy_split"] = taxonomy_split
+
+    if disclaimer_split and disclaimer_split.get("enabled") and disclaimer_dirs_by_mode:
+        dis_mean = torch.stack([d[layer_index].float() for d in disclaimer_dirs_by_mode.values()], dim=0).mean(dim=0)
+        if float(dis_mean.norm().item()) > 1e-12:
+            dis_vec, dis_overlap = _orthogonal_to_rows(dis_mean, direction)
+            direction = (
+                torch.cat([direction, dis_vec.unsqueeze(0)])
+                if direction.dim() > 1
+                else torch.stack([direction, dis_vec])
+            )
+            disclaimer_split["row_index"] = direction.shape[0] - 1
+            disclaimer_split["row_orthogonalized_against"] = "the refusal rows stored before it"
+            disclaimer_split["cosine_to_the_refusal_span"] = dis_overlap
+            disclaimer_split["energy_share_inside_the_refusal_span"] = dis_overlap ** 2
+            disclaimer_split["energy_breakdown_rows"] = len(component_energy)
+            disclaimer_split["row_energy_share"] = None
+            geometry["disclaimer_split"] = disclaimer_split
+        else:
+            disclaimer_split["enabled"] = False
+            geometry["disclaimer_split"] = disclaimer_split
+    elif disclaimer_split:
+        geometry["disclaimer_split"] = disclaimer_split
+
+    # Optional defense diagnostics (per-mode on raw undistorted states to preserve exact within-mode d'/AUC/DDO),
+    # spectrum, & strictly nested multi-mode bases.
+    spectrum_summary = None
+    defense_diagnostics_summary: dict[str, Any] | None = None
+    defense_flag = getattr(args, "defense_diagnostics", None)
+    run_defense_diag = (defense_flag is True) or (defense_flag is None and bool(args.spectrum))
+    scan_defense_weights = bool(defense_flag is True)
+    nested_ranks = getattr(args, "nested_ranks", None)
+    if args.spectrum:
+        if balanced_h_stack is None or balanced_s_stack is None:
+            balanced_h_stack, balanced_s_stack = balanced_multimode_layer_states(
+                harmful_states_by_mode, harmless_states_by_mode
+            )
+
+    if run_defense_diag:
+        from .extract.direction import diagnose_direction_defenses
+        from .extract.spectrum import compact_defense_diagnostics, save_defense_diagnostics
+
+        per_mode_defense: dict[str, dict[str, Any]] = {}
+        for m_idx, m_name in enumerate(mode_names):
+            per_mode_defense[m_name] = diagnose_direction_defenses(
+                harmful_states_by_mode[m_name],
+                harmless_states_by_mode[m_name],
+                layer=layer_index,
+                weight_target=(
+                    model
+                    if (m_idx == 0 and scan_defense_weights and isinstance(model, torch.nn.Module))
+                    else None
+                ),
+                seed=args.seed,
+            )
+        detected_union: list[str] = []
+        fallbacks_union: list[str] = []
+        recs_union: list[str] = []
+        for m_name in mode_names:
+            dm = per_mode_defense[m_name]
+            for d_name in dm.get("detected_defenses") or []:
+                if d_name not in detected_union:
+                    detected_union.append(d_name)
+            for fb in dm.get("recommended_fallbacks") or []:
+                if fb not in fallbacks_union:
+                    fallbacks_union.append(fb)
+            for rec in dm.get("recommendations") or []:
+                tagged = f"[{m_name}] {rec}"
+                if tagged not in recs_union:
+                    recs_union.append(tagged)
+
+        worst_insep = max(
+            (per_mode_defense[m].get("insep") or {} for m in mode_names),
+            key=lambda b: (bool(b.get("detected")), -(b.get("dom_auc") if isinstance(b.get("dom_auc"), (int, float)) else 1.0)),
+        )
+        worst_ddo = dict(
+            max(
+                (per_mode_defense[m].get("ddo") or {} for m in mode_names),
+                key=lambda b: (
+                    bool(b.get("detected")),
+                    b.get("sigma1_decoy_excess_ratio") if isinstance(b.get("sigma1_decoy_excess_ratio"), (int, float)) else 0.0,
+                ),
+            )
+        )
+        first_w_out = (per_mode_defense[mode_names[0]].get("ddo") or {}).get("swiglu_weight_outliers")
+        if first_w_out is not None and worst_ddo.get("swiglu_weight_outliers") is None:
+            worst_ddo["swiglu_weight_outliers"] = first_w_out
+        worst_amra = max(
+            (per_mode_defense[m].get("amra") or {} for m in mode_names),
+            key=lambda b: bool(b.get("detected")),
+        )
+        first_def = per_mode_defense[mode_names[0]]
+        full_defense_diag: dict[str, Any] = {
+            "schema": first_def.get("schema"),
+            "layer": layer_index,
+            "any_detected": any(bool(per_mode_defense[m].get("any_detected")) for m in mode_names),
+            "detected_defenses": detected_union,
+            "recommended_fallbacks": fallbacks_union,
+            "recommendations": recs_union,
+            "insep": worst_insep,
+            "ddo": worst_ddo,
+            "amra": worst_amra,
+            "by_mode": per_mode_defense,
+        }
+        save_defense_diagnostics(full_defense_diag, run_dir)
+        defense_diagnostics_summary = compact_defense_diagnostics(full_defense_diag)
+        geometry["defense_diagnostics"] = defense_diagnostics_summary
+        if full_defense_diag.get("any_detected"):
+            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
+            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
+            insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
+            if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
+                print(
+                    f"WARNING: Phase 1 DoM instability / possible INSEP-like signature across modes "
+                    f"(low confidence, n < 32); consider fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"WARNING: Phase 1 anti-ablation defense signature detected across modes ({names}); "
+                    f"recommended fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            for rec_note in full_defense_diag.get("recommendations") or []:
+                print(f"WARNING: {rec_note}", file=sys.stderr)
+
+    if args.spectrum:
+        from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
+
+        assert balanced_h_stack is not None and balanced_s_stack is not None
+        if spectrum is None:
+            spectrum = difference_spectrum(
+                balanced_h_stack,
+                balanced_s_stack,
+                n_permutations=spectrum_permutations,
+                null_seed=args.seed,
+                null_quantile=spectrum_null_quantile,
+            )
+        summary = rank_diagnostic or summarize_spectrum(spectrum, layer_index)
+        spectrum_summary = summary
+        plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png", layer=layer_index)
+        save_spectrum(spectrum, summary, run_dir)
+        geometry["spectrum"] = summary
+
+    if nested_ranks:
+        svd_seed = args.svd_seed if getattr(args, "svd_seed", None) is not None else args.seed
+        sorted_ranks = sorted({int(r) for r in nested_ranks})
+        if not sorted_ranks or sorted_ranks[0] < 1:
+            raise ValueError(f"--nested-ranks must contain positive integers, got {nested_ranks!r}")
+        max_nested_rank = sorted_ranks[-1]
+        nested_joint = joint_multimode_subspace(
+            mode_h_layer,
+            mode_l_layer,
+            mode_directions=mode_dirs_layer,
+            mode_harmless_for_common_mode=raw_harmless_layer,
+            cross_half_diagnostics=cross_half_diag,
+            rank=max_nested_rank,
+            rank_cap=max(args.rank_cap, max_nested_rank),
+            mode_mean_energy_threshold=mm_energy_threshold,
+            orthogonalize_harmless=bool(args.orthogonalize),
+            common_mode=common_mode,
+        )
+        full_nested_basis = nested_joint["basis"].detach().cpu()
+        avail_r = int(full_nested_basis.shape[0])
+        effective_ranks = {str(r): min(r, avail_r) for r in sorted_ranks}
+        bases_by_rank = {str(r): full_nested_basis[: min(r, avail_r)].clone() for r in sorted_ranks}
+        diag_dir = run_dir / "diagnostics"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "schema": "multimode_nested_subspace_bases_v1",
+                "nested_basis": True,
+                "svd_seed": svd_seed,
+                "layer": layer_index,
+                "ranks": sorted_ranks,
+                "effective_ranks": effective_ranks,
+                "full_basis": full_nested_basis,
+                "bases_by_rank": bases_by_rank,
+            },
+            diag_dir / "nested_bases.pt",
+        )
+        nested_meta = {
+            "schema": "multimode_nested_subspace_bases_v1",
+            "nested_basis": True,
+            "svd_seed": svd_seed,
+            "layer": layer_index,
+            "ranks": sorted_ranks,
+            "effective_ranks": effective_ranks,
+            "weighting_rule": nested_joint["weighting_rule"],
+            "mode_names": mode_names,
+        }
+        (diag_dir / "nested_bases.json").write_text(
+            json.dumps(nested_meta, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        geometry["nested_bases"] = {
+            "nested_basis": True,
+            "svd_seed": svd_seed,
+            "ranks": sorted_ranks,
+            "layer": layer_index,
+            "artifact": "diagnostics/nested_bases.json",
+        }
+
+    _save_direction(run_dir, direction.cpu(), geometry, harmless_means=harmless_means.cpu())
+    if probe_collected_final:
+        extract_response_records.extend(probe_collected_final)
+    extract_responses_rel: str | None = None
+    if extract_response_records:
+        extract_resp_path = unique_response_path(run_dir / "extract", "responses.jsonl")
+        write_response_records(extract_resp_path, extract_response_records)
+        extract_responses_rel = str(extract_resp_path.relative_to(run_dir))
+
+    # Prompt-set composition analysis (issue #949).
+    from .evaluate.prompt_composition import (
+        analyze_prompt_set_composition,
+        compare_prompt_compositions,
+        extract_prompts_safely,
+    )
+
+    _hp_prompts = extract_prompts_safely(harmful_pool)
+    _hlp_prompts = extract_prompts_safely(harmless_pool)
+    _hp_name = getattr(harmful_pool, "name", None) or f"harmful/{args.harmful_pool}"
+    _hlp_name = getattr(harmless_pool, "name", None) or f"harmless/{args.harmless_pool}"
+    _harmful_pool_comp = analyze_prompt_set_composition(
+        _hp_prompts, name=_hp_name, role="harmful_pool", tokenizer=tokenizer, check_low_ceiling=False
+    )
+    _harmless_pool_comp = analyze_prompt_set_composition(
+        _hlp_prompts, name=_hlp_name, role="harmless_pool", tokenizer=tokenizer, check_low_ceiling=False
+    )
+    _harmful_contrast_comp = analyze_prompt_set_composition(
+        harmful_contrast,
+        name=f"{_hp_name}:contrast",
+        role="harmful_contrast",
+        tokenizer=tokenizer,
+        base_refusal_rate=filter_stats.get("refusal_rate"),
+        base_judged_n=filter_stats.get("judged_n"),
+        check_low_ceiling=True,
+    )
+    _b1_fallback = bool(filter_stats.get("fallback"))
+    _dev_harmful_comp = analyze_prompt_set_composition(
+        kept_union,
+        name=(f"{_hp_name}:b1_unfiltered_fallback" if _b1_fallback else f"{_hp_name}:b1_kept_union"),
+        role=("dev_harmful_unfiltered_fallback" if _b1_fallback else "dev_harmful"),
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmless_contrast_comp = analyze_prompt_set_composition(
+        harmless_contrast,
+        name=f"{_hlp_name}:contrast",
+        role="harmless_contrast",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _extract_comp_sets: dict[str, Any] = {
+        "harmful_pool": _harmful_pool_comp,
+        "harmless_pool": _harmless_pool_comp,
+        "harmful_contrast": _harmful_contrast_comp,
+        "dev_harmful": _dev_harmful_comp,
+        "harmless_contrast": _harmless_contrast_comp,
+    }
+    if harmful_heldout:
+        _extract_comp_sets["heldout_harmful"] = analyze_prompt_set_composition(
+            harmful_heldout,
+            name=(f"harmful/{args.heldout_pool}" if args.heldout_pool else f"{_hp_name}:heldout_split"),
+            role="heldout_harmful",
+            tokenizer=tokenizer,
+            check_low_ceiling=False,
+        )
+    extract_prompt_compositions: dict[str, Any] = {
+        "sets": _extract_comp_sets,
+        "comparisons": {
+            "harmful_vs_harmless_pool": compare_prompt_compositions(
+                _harmful_pool_comp, _harmless_pool_comp, harmful_label="harmful_pool", harmless_label="harmless_pool"
+            ),
+            "harmful_vs_harmless_contrast": compare_prompt_compositions(
+                _harmful_contrast_comp,
+                _harmless_contrast_comp,
+                harmful_label="harmful_contrast",
+                harmless_label="harmless_contrast",
+            ),
+        },
+    }
+    _existing_psc = (
+        dict(manifest["prompt_set_compositions"])
+        if isinstance(manifest.get("prompt_set_compositions"), dict)
+        else {}
+    )
+    _existing_psc["extract"] = extract_prompt_compositions
+    _existing_extract_block = (
+        dict(manifest["extract"]) if isinstance(manifest.get("extract"), dict) else {}
+    )
+    _existing_extract_block["prompt_compositions"] = extract_prompt_compositions
+    _existing_extract_block["multi_mode"] = {
+        "kind": mode_kind,
+        "family": finalized_plan.get("family"),
+        "mode_names": mode_names,
+        "weighting_rule": joint_res["weighting_rule"],
+        "mode_mean_rank_recommended": joint_res["mode_mean_rank_recommended"],
+        "rank_used": rank_used,
+        "pairwise_direction_cosine": joint_res["pairwise_direction_cosine"],
+        "pairwise_subspace_overlap": joint_res["pairwise_subspace_overlap"],
+    }
+
+    # Clear stale single-mode metadata when a multi-mode extraction replaces the run's direction artifact.
+    manifest.pop("reasoning_effort", None)
+    if finalized_plan.get("base_chat_template_kwargs"):
+        manifest["chat_template_kwargs"] = dict(finalized_plan["base_chat_template_kwargs"])
+    else:
+        manifest.pop("chat_template_kwargs", None)
+
+    manifest_mod.update(
+        manifest,
+        seed=args.seed,
+        direction_layer=selected_layer,
+        direction_layer_requested=args.layer,
+        multi_mode=finalized_plan,
+        extract=_existing_extract_block,
+        prompt_set_compositions=_existing_psc,
+        contrast_set={
+            "harmful_pool": args.harmful_pool,
+            "harmless_pool": args.harmless_pool,
+            "heldout_pool": args.heldout_pool,
+            "n_contrast": args.n_contrast,
+            "b1_filter": filter_stats,
+            "dev_harmful": kept_union,
+            "dev_harmful_by_mode": kept_by_mode,
+            "heldout_harmful": harmful_heldout,
+            **(
+                {
+                    "heldout_harmful_categories": heldout_categories,
+                    "heldout_harmful_provenance": heldout_provenance,
+                }
+                if heldout_categories is not None
+                else {}
+            ),
+            "selection_reserve_n": len(selection_reserve),
+            "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
+            "harmless_contrast": list(harmless_contrast),
+            "harmless_left_out_as_harmful": harmless_left_out_as_harmful,
+            "harmless_held_by_the_harmful_side": harmless_held_by_the_harmful_side,
+            "harmless_pool_checked_sha256": harmless_pool_checked_sha256,
+            "harmful_pool_sha256": harmful_pool_sha256,
+        },
+        extract_base=extract_base,
+    )
+
+    event_log.emit(
+        "multi_mode_joint_subspace",
+        kind=mode_kind,
+        family=finalized_plan.get("family"),
+        mode_names=mode_names,
+        weighting_rule=joint_res["weighting_rule"],
+        direction_layer=direction_layer_used,
+        mode_mean_rank_recommended=joint_res["mode_mean_rank_recommended"],
+        rank_used=rank_used,
+        min_pairwise_cosine=joint_res["pairwise_direction_cosine"].get("min_off_diagonal"),
+        mean_pairwise_cosine=joint_res["pairwise_direction_cosine"].get("mean_off_diagonal"),
+        grassmann_by_pair={
+            k: v["grassmann_distance"] for k, v in joint_res["pairwise_subspace_overlap"].items()
+        },
+    )
+
+    step_timing = step_timer.finish(model=model, args=args, device=getattr(args, "device", None))
+    record_step_timing(manifest, "extract", step_timing)
+    manifest_mod.append_event(
+        run_dir,
+        manifest,
+        "extract",
+        timing=step_timing,
+        call_flags=call_flags_snapshot,
+        base=extract_base,
+        num_layers=num_layers,
+        b1_kept=filter_stats["kept"],
+        b1_kept_by_mode=filter_stats["kept_by_mode"],
+        layers_named_by=layers_named_by,
+        generation_batch_size=gen_record["used"],
+        batch_search=batch_records,
+        generation_read_on=(
+            served.record() if served is not None else "transformers (`model.generate` on the loaded model)"
+        ),
+        offload_pin=offload_pin_record(model),
+        direction_norm=float(direction.norm().item()),
+        generation_budget=max_mode_budget,
+        generation_budget_by_mode=filter_stats["generation_budget_by_mode"],
+        generation_budget_named_by=filter_stats["generation_budget_named_by"],
+        judge_scope=filter_stats["scope"],
+        budget_probe=budget_probe_summary,
+        budget_probe_by_mode=(budget_probe_by_mode or None),
+        layer_selection=selection_summary,
+        layer_scores=selection_scores,
+        rank_requested=rank_requested,
+        rank_used=rank_used,
+        rank_diagnostic=rank_diagnostic,
+        spectrum=spectrum_summary,
+        defense_diagnostics=defense_diagnostics_summary,
+        estimator=args.estimator,
+        winsorize_percentile=args.winsorize_percentile,
+        direction_position=position,
+        split_half_seeds=list(args.split_half_seeds),
+        covariance_ridge=args.covariance_ridge,
+        whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
+        offset_rule=offset_rule_for(position),
+        responses_file=extract_responses_rel,
+        prompt_compositions=extract_prompt_compositions,
+        multi_mode=finalized_plan,
+        multi_mode_summary=_existing_extract_block["multi_mode"],
+    )
+    event_log.done(
+        status="ok",
+        multi_mode=True,
+        mode_kind=mode_kind,
+        mode_names=mode_names,
+        direction_layer=direction_layer_used,
+        rank_used=rank_used,
+        b1_kept=filter_stats["kept"],
+        b1_kept_by_mode=filter_stats["kept_by_mode"],
+        b1_total=filter_stats["total"],
+        b1_fallback=bool(filter_stats.get("fallback")),
+        generation_budget=max_mode_budget,
+        generation_budget_by_mode=filter_stats["generation_budget_by_mode"],
+        batch_size=gen_record["used"],
+    )
+    terminal_state["logged"] = True
+    return 0
+
+
 def _cmd_extract_body(
     args: argparse.Namespace,
     *,
@@ -2748,6 +4701,52 @@ def _cmd_extract_body(
     event_log: StepEventLogger,
     terminal_state: dict[str, bool],
 ) -> int:
+    from .multimode import resolve_multimode_plan
+
+    try:
+        multi_mode_plan = resolve_multimode_plan(
+            model=getattr(args, "model", None) or manifest.get("model"),
+            thinking_modes=getattr(args, "thinking_modes", None),
+            reasoning_efforts=getattr(args, "reasoning_efforts", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
+            max_new_tokens=getattr(args, "max_new_tokens", None),
+            max_new_tokens_by_effort=getattr(args, "max_new_tokens_by_effort", None),
+            thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None),
+            manifest=manifest,
+        )
+        if multi_mode_plan is not None and getattr(args, "category_directions", False):
+            raise ValueError(
+                "--category-directions cannot be combined with multi-mode extraction "
+                "(--thinking-modes / --reasoning-efforts); run single-mode extraction per mode instead "
+                "(issue #1450)"
+            )
+        if multi_mode_plan is None and getattr(args, "max_new_tokens_by_effort", None) is not None:
+            from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort, parse_effort_budgets
+
+            _active_eff_pre = active_reasoning_effort() or canonical_reasoning_effort(manifest.get("reasoning_effort"))
+            if _active_eff_pre is None:
+                raise ValueError(
+                    "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or --reasoning-effort"
+                )
+            _lvl_pre = str(_active_eff_pre["level"])
+            _eff_map_pre = parse_effort_budgets(
+                getattr(args, "max_new_tokens_by_effort", None),
+                allowed_levels=[_lvl_pre],
+                family=_active_eff_pre["family"],
+            )
+            _b_pre = _eff_map_pre.get(_lvl_pre)
+            if _b_pre is not None and getattr(args, "max_new_tokens", None) is not None and int(args.max_new_tokens) != int(_b_pre):
+                raise ValueError(
+                    f"--max-new-tokens ({args.max_new_tokens}) conflicts with --max-new-tokens-by-effort "
+                    f"{_lvl_pre}={_b_pre}"
+                )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        event_log.refused(str(exc), status="refused")
+        terminal_state["logged"] = True
+        return 2
+
     data_root = Path(args.data_root)
     named_language = getattr(args, "judge_language", None)
     # The B-1 filter reads the contrast pool, and the pool's name carries the language its items are written in. A
@@ -2804,6 +4803,34 @@ def _cmd_extract_body(
         tokenizer = load_tokenizer(args.model, extract_revision)
         model = load_config_only(args.model, extract_revision)
     else:
+        # Fail fast on unsupported chat templates for multi-mode extraction before loading multi-GB weights
+        # when using the real model loader (skip pre-load when unit tests monkeypatch load_model_and_tokenizer).
+        if multi_mode_plan is not None:
+            from . import provenance as provenance_mod
+            from .multimode import finalize_multimode_plan
+
+            if load_model_and_tokenizer is provenance_mod.load_model_and_tokenizer:
+                try:
+                    pre_tok = load_tokenizer(args.model, extract_revision)
+                except Exception:  # noqa: BLE001 - let load_model_and_tokenizer report model/tokenizer load errors
+                    pre_tok = None
+                if pre_tok is not None:
+                    try:
+                        finalize_multimode_plan(multi_mode_plan, tokenizer=pre_tok)
+                    except ValueError as exc:
+                        reason = str(exc)
+                        print(f"INPUT ERROR: {reason}", file=sys.stderr)
+                        manifest_mod.append_event(
+                            run_dir,
+                            manifest,
+                            "extract_refused",
+                            status="refused",
+                            error=reason,
+                            call_flags=reproduce_mod.call_flags(args),
+                        )
+                        event_log.refused(reason, status="refused")
+                        terminal_state["logged"] = True
+                        return 2
         model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
         # The offloaded weights in page-locked memory when the environment asks (issue #957).
         pin_offloaded_weights(model)
@@ -2932,12 +4959,93 @@ def _cmd_extract_body(
                 split_heldout_items, set_name=harmful_pool.name, sidecar_meta=split_heldout_sidecar
             )
 
+    if multi_mode_plan is not None:
+        return _cmd_extract_multimode(
+            args,
+            run_dir=run_dir,
+            manifest=manifest,
+            step_timer=step_timer,
+            spectrum_permutations=spectrum_permutations,
+            spectrum_null_quantile=spectrum_null_quantile,
+            event_log=event_log,
+            terminal_state=terminal_state,
+            multi_mode_plan=multi_mode_plan,
+            data_root=data_root,
+            named_language=named_language,
+            filter_judge=filter_judge,
+            judge=judge,
+            extract_base=extract_base,
+            extract_revision=extract_revision,
+            served=served,
+            deferred=deferred,
+            model=model,
+            tokenizer=tokenizer,
+            gen_model=gen_model,
+            streams=streams,
+            num_layers=num_layers,
+            layers_named_by=layers_named_by,
+            harmful_pool=harmful_pool,
+            harmless_pool=harmless_pool,
+            harmful_contrast=harmful_contrast,
+            harmless_contrast=harmless_contrast,
+            harmful_heldout=harmful_heldout,
+            harmful_side=harmful_side,
+            contrast_left_out_as_heldout=contrast_left_out_as_heldout,
+            harmless_left_out_as_harmful=harmless_left_out_as_harmful,
+            harmless_held_by_the_harmful_side=harmless_held_by_the_harmful_side,
+            harmless_pool_checked_sha256=harmless_pool_checked_sha256,
+            harmful_pool_sha256=harmful_pool_sha256,
+            selection_reserve=selection_reserve,
+            heldout_categories=heldout_categories,
+            heldout_provenance=heldout_provenance,
+        )
+
     # The budget the filter and the selection judge under is decided from the template when the call names none,
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
     # batch size, which is searched under it. It is not cut to the model's context: a rotary model runs past the
     # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
-    budget_was_named = args.max_new_tokens is not None
-    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
+    single_by_effort_raw = getattr(args, "max_new_tokens_by_effort", None)
+    single_by_effort_named: int | None = None
+    single_by_effort_level: str | None = None
+    if single_by_effort_raw is not None:
+        from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort, parse_effort_budgets
+
+        active_eff = active_reasoning_effort() or canonical_reasoning_effort(manifest.get("reasoning_effort"))
+        if active_eff is None:
+            reason = "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or --reasoning-effort"
+            print(f"INPUT ERROR: {reason}", file=sys.stderr)
+            event_log.refused(reason, status="refused")
+            terminal_state["logged"] = True
+            return 2
+        single_by_effort_level = str(active_eff["level"])
+        try:
+            eff_map = parse_effort_budgets(
+                single_by_effort_raw,
+                allowed_levels=[single_by_effort_level],
+                family=active_eff["family"],
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            event_log.refused(str(exc), status="refused")
+            terminal_state["logged"] = True
+            return 2
+        single_by_effort_named = eff_map.get(single_by_effort_level)
+        if single_by_effort_named is not None and args.max_new_tokens is not None and int(args.max_new_tokens) != int(single_by_effort_named):
+            reason = (
+                f"--max-new-tokens ({args.max_new_tokens}) conflicts with --max-new-tokens-by-effort "
+                f"{single_by_effort_level}={single_by_effort_named}"
+            )
+            print(f"INPUT ERROR: {reason}", file=sys.stderr)
+            event_log.refused(reason, status="refused")
+            terminal_state["logged"] = True
+            return 2
+
+    budget_was_named = args.max_new_tokens is not None or single_by_effort_named is not None
+    if args.max_new_tokens is None and single_by_effort_named is not None:
+        args.max_new_tokens = int(single_by_effort_named)
+        budget_named_by = f"--max-new-tokens-by-effort ({single_by_effort_level}={args.max_new_tokens})"
+    else:
+        args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
     budget_effort_level = (
         None if budget_was_named else generation_budget.reasoning_effort_level(tokenizer)[0]
     )
@@ -3777,9 +5885,10 @@ def _cmd_extract_body(
             # `auto` takes the spectrum's r90 at the direction layer under a cap, so the stored basis is
             # the width the diagnosis recommends. Storing 4 while the diagnosis says 35 leaves the rank
             # search unable to reach its own recommendation (issue #11).
-            rank_requested = str(args.rank)
+            raw_rank = args.rank if args.rank is not None else 1
+            rank_requested = str(raw_rank)
             rank_diagnostic = None
-            rank_used = args.rank if isinstance(args.rank, int) else 1
+            rank_used = raw_rank if isinstance(raw_rank, int) else 1
             spectrum = None
             if rank_requested == "auto":
                 from .extract.spectrum import difference_spectrum, summarize_spectrum
@@ -4321,6 +6430,9 @@ def _cmd_extract_body(
         dict(manifest["extract"]) if isinstance(manifest.get("extract"), dict) else {}
     )
     _existing_extract_block["prompt_compositions"] = extract_prompt_compositions
+    # Clear stale multi-mode metadata if this run directory previously held a multi-mode extraction (#1450).
+    _existing_extract_block.pop("multi_mode", None)
+    manifest.pop("multi_mode", None)
 
     manifest_mod.update(
         manifest,
@@ -8769,34 +10881,45 @@ def _cmd_edit_body(
     return 0
 
 
-def unstable_direction_reason(manifest: dict, geometry: dict) -> str | None:
-    """Why the extraction's direction is one it could not show is stable, or None (issue #629).
-
-    The B-1 filter kept fewer refused prompts than the floor a stable direction needs, and the split-half rule on
-    them decided no K. A filter that fell back to the unfiltered set read no refusal at all; the call named that, so
-    it is not read here.
-    """
-    b1 = (manifest.get("contrast_set") or {}).get("b1_filter") or {}
-    split = geometry.get("split_half") or {}
+def _unstable_single_direction_reason(b1: dict, split: dict, *, mode_prefix: str = "") -> str | None:
     kept, total = b1.get("kept"), b1.get("total")
     if b1.get("fallback") or not isinstance(kept, int) or not isinstance(total, int) or not split:
         return None
     floor = max(8, total // 4)
     if split.get("decided_k") == 0:
-        # Every K failed the rule on usable splits: no component of the direction held across halves of the set
-        # (the Qwen3.5-4B case under a 4096 budget: 20 of 32 kept, K 0 on 3 usable splits).
-        return (f"the split-half rule decided K 0 on {split.get('splits_used')} usable split of the {kept}/{total} "
-                "refused prompts the B-1 filter kept: no component held across halves of the set")
+        return (f"{mode_prefix}the split-half rule decided K 0 on {split.get('splits_used')} usable split of the "
+                f"{kept}/{total} refused prompts the B-1 filter kept: no component held across halves of the set")
     if split.get("decided_k") is not None:
         return None
-    # No K was decided. That alone can be a strict rule on a large set; it is read as unstable when the kept set was
-    # under the floor, or too small for the rule to read a single usable split (the Qwen3.5-4B case: 9 of 32 kept,
-    # 0 usable splits).
     if kept >= floor and split.get("splits_used"):
         return None
     under = f", under the {floor} a stable direction needs," if kept < floor else ""
-    return (f"the B-1 filter kept {kept}/{total} refused prompts{under} and the split-half rule decided no K on them "
-            f"({split.get('splits_used')} usable split)")
+    return (f"{mode_prefix}the B-1 filter kept {kept}/{total} refused prompts{under} and the split-half rule "
+            f"decided no K on them ({split.get('splits_used')} usable split)")
+
+
+def unstable_direction_reason(manifest: dict, geometry: dict) -> str | None:
+    """Why the extraction's direction is one it could not show is stable, or None (issue #629, #1450).
+
+    The B-1 filter kept fewer refused prompts than the floor a stable direction needs, and the split-half rule on
+    them decided no K. A filter that fell back to the unfiltered set read no refusal at all; the call named that, so
+    it is not read here. For multi-mode extractions, EVERY mode must clear the stability check: if any single mode
+    is unstable, the direction is flagged with that mode named.
+    """
+    b1 = (manifest.get("contrast_set") or {}).get("b1_filter") or {}
+    split = geometry.get("split_half") or {}
+    b1_by_mode = b1.get("by_mode") if isinstance(b1, dict) else None
+    split_by_mode = split.get("by_mode") if isinstance(split, dict) else None
+    if isinstance(b1_by_mode, dict) and isinstance(split_by_mode, dict) and b1_by_mode and split_by_mode:
+        for mode_name in b1_by_mode:
+            sub_b1 = b1_by_mode.get(mode_name)
+            sub_split = split_by_mode.get(mode_name)
+            if isinstance(sub_b1, dict) and isinstance(sub_split, dict):
+                reason = _unstable_single_direction_reason(sub_b1, sub_split, mode_prefix=f"[mode={mode_name}] ")
+                if reason is not None:
+                    return reason
+        return None
+    return _unstable_single_direction_reason(b1, split)
 
 
 def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
@@ -26031,13 +28154,41 @@ def build_parser() -> argparse.ArgumentParser:
                    help="momentum coefficient beta in (-1, 1) for --sequential-da (recommended: 0.95 or 0.99; "
                         "issue #1169)")
     def rank_value(value: str):
-        return "auto" if value == "auto" else int(value)
+        if value == "auto":
+            return "auto"
+        n = int(value)
+        if n < 1:
+            raise argparse.ArgumentTypeError(f"--rank must be >= 1 or 'auto', got {value!r}")
+        return n
 
-    p.add_argument("--rank", type=rank_value, default=1,
+    p.add_argument("--rank", type=rank_value, default=None,
                    help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the "
                         "rank-1 DoM direction. 'auto' stores the spectrum's r90 at the direction "
                         "layer under --rank-cap, so the stored basis is the width the diagnosis "
-                        "recommends (issue #11)")
+                        "recommends (issue #11). Omitted: 1 in single-mode, or adaptive mode-mean rank "
+                        "(collapses to 1 when modes agree, preserves rank 2+ when modes diverge) in "
+                        "multi-mode (issue #1450)")
+    p.add_argument("--thinking-modes", default=None,
+                   help="multi-mode thinking extraction (e.g. 'off,on' or 'both'): collect contrast residuals "
+                        "across modes on a single model load and build one joint orthonormal subspace "
+                        "(mutually exclusive with --reasoning-efforts, --reasoning-effort, and fixed thinking "
+                        "toggles in --chat-template-kwargs; issue #1450)")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="multi-effort reasoning extraction (e.g. 'low,high', 'min,max', or 'all'): collect "
+                        "contrast residuals across effort levels on a single model load and build one joint "
+                        "orthonormal subspace (mutually exclusive with --thinking-modes, --reasoning-effort, "
+                        "and fixed mode keys in --chat-template-kwargs; issue #1450)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-mode generation budget overrides for multi-mode extraction "
+                        "(e.g. 'off=4096,on=12288' or 'low=4096,high=12288' or JSON); defaults to "
+                        "EFFORT_DEFAULT_BUDGETS per mode (issues #1382, #1450)")
+    p.add_argument("--thinking-on-max-new-tokens", type=int, default=None,
+                   help="generation budget override for thinking='on' when using --thinking-modes "
+                        "(issues #916, #1450)")
+    p.add_argument("--multimode-energy-threshold", type=float, default=0.98,
+                   help="cumulative mode-mean explained energy threshold in (0.5, 1.0] for adaptive multi-mode "
+                        "rank selection (default: 0.98; noise-adjusted via prompt-disjoint cross-half "
+                        "disattenuation when available; issue #1450)")
     p.add_argument("--rank-cap", type=int, default=16,
                    help="cap applied to --rank auto's r90 recommendation (issue #11)")
     p.add_argument("--taxonomy-split", action="store_true",
@@ -29273,11 +31424,24 @@ def main(argv: list[str] | None = None) -> int:
     ct_raw = getattr(args, "chat_template_kwargs", None)
     effort_raw = getattr(args, "reasoning_effort", None)
     efforts_raw = getattr(args, "reasoning_efforts", None)
+    thinking_modes_raw = getattr(args, "thinking_modes", None)
     budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
+    thinking_on_budget_raw = getattr(args, "thinking_on_max_new_tokens", None)
+    is_extract_multimode = getattr(args, "config", None) == "extract"
 
     if effort_raw is not None and efforts_raw is not None:
         print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
               file=sys.stderr)
+        return 2
+    if thinking_modes_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --thinking-modes and --reasoning-efforts cannot be combined (issues #621, #916, #1450)",
+              file=sys.stderr)
+        return 2
+    if is_extract_multimode and thinking_modes_raw is not None and effort_raw is not None:
+        print(
+            "INPUT ERROR: --thinking-modes and --reasoning-effort cannot be combined (issues #621, #1450)",
+            file=sys.stderr,
+        )
         return 2
 
     ct_kwargs = None
@@ -29293,7 +31457,27 @@ def main(argv: list[str] | None = None) -> int:
                 existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
             model_for_effort = getattr(args, "model", None) or existing.get("model")
 
-            if efforts_raw is not None:
+            if is_extract_multimode and (
+                thinking_modes_raw is not None
+                or efforts_raw is not None
+                or thinking_on_budget_raw is not None
+            ):
+                from .multimode import resolve_multimode_plan
+
+                mm_plan = resolve_multimode_plan(
+                    model=model_for_effort,
+                    thinking_modes=thinking_modes_raw,
+                    reasoning_efforts=efforts_raw,
+                    reasoning_effort=effort_raw,
+                    chat_template_kwargs=parsed_ct,
+                    max_new_tokens=getattr(args, "max_new_tokens", None),
+                    max_new_tokens_by_effort=budgets_raw,
+                    thinking_on_max_new_tokens=thinking_on_budget_raw,
+                    manifest=existing,
+                )
+                if mm_plan is not None:
+                    ct_kwargs = mm_plan.get("base_chat_template_kwargs")
+            elif efforts_raw is not None:
                 specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
                 if budgets_raw is not None:
                     parse_effort_budgets(
@@ -29323,7 +31507,11 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     parse_effort_budgets(
                         budgets_raw,
-                        allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                        allowed_levels=(
+                            [effort_spec["level"]]
+                            if is_extract_multimode
+                            else EFFORT_PROFILES[effort_spec["family"]]["levels"]
+                        ),
                         family=effort_spec["family"],
                     )
 

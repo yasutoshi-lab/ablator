@@ -51,6 +51,13 @@ def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
             "principal_angle_cosines": angles_by_k[str(gram.shape[0])]}
 
 
+def multimode_subspace_overlap(a: torch.Tensor, b: torch.Tensor) -> dict:
+    """Principal angles, Grassmann distance, and projection overlap between two mode subspaces (issue #1450)."""
+    from .direction import principal_angles_and_grassmann
+
+    return principal_angles_and_grassmann(a, b)
+
+
 def split_indices(n: int, seed: int) -> tuple[list[int], list[int]]:
     """The two halves one seed gives, in the order the draw put them (issue #31, issue #195).
 

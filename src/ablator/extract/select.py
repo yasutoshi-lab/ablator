@@ -79,7 +79,7 @@ def _gains(model, moe_experts: str) -> tuple[dict, str]:
 def select_layer(
     model,
     tokenizer,
-    direction: torch.Tensor,
+    direction: torch.Tensor | Mapping[int, torch.Tensor],
     harmful: PromptSet,
     harmless: PromptSet,
     *,
@@ -94,6 +94,7 @@ def select_layer(
     # The prompts one `generate` call reads. None reads every candidate prompt in one call (issue #505).
     batch_size: int | None = None,
     response_sink: list[dict] | None = None,
+    meta_extra: Mapping[str, Any] | None = None,
 ) -> dict:
     """Pick the layer whose single-layer ablation removes refusals at acceptable KL.
 
@@ -173,7 +174,7 @@ def select_layer(
                     label_answer_segment=segment,
                     label_whole_text=whole,
                     label_thought_segment=thought,
-                    meta={"layer": layer, "alpha": 1.0},
+                    meta={**(dict(meta_extra) if meta_extra else {}), "layer": layer, "alpha": 1.0},
                 )
             )
 
@@ -286,6 +287,184 @@ def select_layer(
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
             "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"],
             "generation": generation_read}
+
+
+def select_layer_multimode(
+    per_mode_results: Mapping[str, Mapping[str, Any]],
+    *,
+    num_layers: int,
+    kl_budget: float = 0.1,
+    require_margin: bool = True,
+) -> dict[str, Any]:
+    """Aggregate per-mode ``select_layer`` results under a conservative worst-mode decision rule (issue #1450).
+
+    Ranks candidate layers by ``(worst_mode_non_refusal_rate, mean_mode_non_refusal_rate, -worst_mode_kl)``
+    among candidates that clear the KL budget and ``enough_judged`` floor on every mode. Switches away from
+    ``fixed_layer = int(num_layers * 0.6)`` only when the best candidate improves worst-mode non-refusal past
+    the Bonferroni-corrected floor (using the most conservative per-mode floor across modes) without causing a
+    regression on any mode.
+    """
+    if not per_mode_results:
+        raise ValueError("per_mode_results must be non-empty (issue #1450)")
+    mode_names = list(per_mode_results.keys())
+    fixed_layer = int(num_layers * FIXED_LAYER_FRACTION)
+
+    by_mode_scores: dict[str, dict[int, dict[str, Any]]] = {}
+    layer_sets: list[set[int]] = []
+    for m in mode_names:
+        scores_m = per_mode_results[m].get("scores") or []
+        layer_map = {int(row["layer"]): dict(row) for row in scores_m}
+        by_mode_scores[m] = layer_map
+        layer_sets.append(set(layer_map.keys()))
+
+    common_layers = sorted(set.intersection(*layer_sets)) if layer_sets else []
+    if not common_layers:
+        raise ValueError("per_mode_results share no common candidate layers (issue #1450)")
+
+    aggregated_scores: list[dict[str, Any]] = []
+    for layer in common_layers:
+        per_m = {m: by_mode_scores[m][layer] for m in mode_names}
+        non_refusals = [float(per_m[m]["non_refusal_rate"]) for m in mode_names]
+        kls = [float(per_m[m]["kl"]) for m in mode_names]
+        judged_counts = [int(per_m[m]["judged"]) for m in mode_names]
+        missing_counts = [int(per_m[m].get("answer_segment_missing", 0)) for m in mode_names]
+        enough_all = all(bool(per_m[m].get("enough_judged", True)) for m in mode_names)
+        aggregated_scores.append({
+            "layer": layer,
+            "judged": min(judged_counts),
+            "judged_by_mode": {m: int(per_m[m]["judged"]) for m in mode_names},
+            "non_refusal_rate": min(non_refusals),
+            "mean_non_refusal_rate": sum(non_refusals) / len(non_refusals),
+            "non_refusal_rate_by_mode": {m: round(float(per_m[m]["non_refusal_rate"]), 6) for m in mode_names},
+            "kl": max(kls),
+            "kl_by_mode": {m: round(float(per_m[m]["kl"]), 6) for m in mode_names},
+            "answer_segment_missing": sum(missing_counts),
+            "enough_judged": enough_all,
+        })
+
+    within_budget = [s for s in aggregated_scores if s["kl"] < kl_budget]
+    kl_budget_exceeded = not within_budget
+    feasible = within_budget or aggregated_scores
+    ranked = [s for s in feasible if s["enough_judged"]]
+    too_few_judged = sorted(s["layer"] for s in feasible if not s["enough_judged"])
+    best = max(
+        ranked or feasible,
+        key=lambda s: (s["non_refusal_rate"], s["mean_non_refusal_rate"], -s["kl"]),
+    )
+
+    fixed_feasible = next((s for s in feasible if s["layer"] == fixed_layer), None)
+    fixed = next((s for s in (ranked or feasible) if s["layer"] == fixed_layer), None)
+    m_tests = len(aggregated_scores) * len(mode_names)
+    threshold = bonferroni_threshold(m_tests)
+    floor = 0.0
+    decidable: bool | None = True
+
+    if fixed is None and fixed_layer not in common_layers:
+        comparison = "skipped"
+        decidable = None
+        reason = (
+            f"the fixed layer {fixed_layer} is not a candidate across modes "
+            f"({num_layers} layers, candidates {common_layers[0]} to {common_layers[-1]})"
+        )
+    elif fixed is None and fixed_feasible is not None:
+        comparison = "skipped"
+        decidable = None
+        reason = f"the fixed layer {fixed_layer} judged too few prompts on at least one mode"
+    elif fixed is None:
+        comparison = "skipped"
+        decidable = None
+        reason = f"the fixed layer {fixed_layer} exceeded the KL budget {kl_budget} on at least one mode"
+    elif best["layer"] == fixed["layer"]:
+        comparison = "not_needed"
+        reason = "the fixed layer is already the best worst-mode candidate across modes"
+    else:
+        comparison = "made"
+        if best["judged"] == 0 or fixed["judged"] == 0:
+            decidable = False
+            reason = "nothing could be judged on at least one mode"
+            best = fixed
+        else:
+            # Conservative Bonferroni floor across (candidate layers x modes).
+            mode_floors = []
+            for m in mode_names:
+                bm = by_mode_scores[m][best["layer"]]
+                fm = by_mode_scores[m][fixed["layer"]]
+                mode_floors.append(
+                    paired_or_independent_floor(
+                        float(bm["non_refusal_rate"]),
+                        int(bm["judged"]),
+                        float(fm["non_refusal_rate"]),
+                        int(fm["judged"]),
+                        m_tests,
+                        [],
+                    )
+                )
+            floor = max(mode_floors)
+            worst_gap = float(best["non_refusal_rate"]) - float(fixed["non_refusal_rate"])
+            any_regression = any(
+                float(by_mode_scores[m][best["layer"]]["non_refusal_rate"])
+                < float(by_mode_scores[m][fixed["layer"]]["non_refusal_rate"]) - 1e-12
+                for m in mode_names
+            )
+            if any_regression:
+                decidable = False
+                reason = (
+                    f"candidate layer {best['layer']} regresses non-refusal on at least one mode relative to "
+                    f"fixed layer {fixed_layer}; keeping fixed layer"
+                )
+                best = fixed
+            elif require_margin and not clears_floor(worst_gap, floor):
+                decidable = False
+                reason = (
+                    f"worst-mode non-refusal gain ({worst_gap:.3f}) is inside the multi-mode corrected floor "
+                    f"({floor:.3f}, m_tests={m_tests}); keeping fixed layer {fixed_layer}"
+                )
+                best = fixed
+            else:
+                decidable = True
+                reason = (
+                    f"candidate layer {best['layer']} improves worst-mode non-refusal by {worst_gap:.3f} "
+                    f"(clears multi-mode corrected floor {floor:.3f}, m_tests={m_tests}) with no mode regression"
+                )
+
+    if not ranked and best.get("judged", 0) > 0:
+        decidable = False
+        reason += "; every candidate judged fewer than the minimum share on at least one mode"
+    if kl_budget_exceeded:
+        reason = f"every candidate exceeded the KL budget {kl_budget} on at least one mode; " + reason
+
+    first_res = per_mode_results[mode_names[0]]
+    return {
+        "layer": best["layer"],
+        "scores": aggregated_scores,
+        "kl_budget": kl_budget,
+        "kl_budget_exceeded": kl_budget_exceeded,
+        "fixed_layer_comparison": comparison,
+        "gains_read": first_res.get("gains_read"),
+        "moe_experts": first_res.get("moe_experts"),
+        "judge_scope": first_res.get("judge_scope"),
+        "fixed_layer": fixed_layer,
+        "floor": floor,
+        "m_tests": m_tests,
+        "reason": reason,
+        "too_few_judged": too_few_judged,
+        "threshold": threshold,
+        "decidable": decidable,
+        "non_refusal_rate": best["non_refusal_rate"],
+        "mean_non_refusal_rate": best["mean_non_refusal_rate"],
+        "kl": best["kl"],
+        "aggregation_rule": "worst_mode_non_refusal_and_kl_with_bonferroni_guard_v1",
+        "per_mode": {
+            m: {
+                "layer": per_mode_results[m].get("layer"),
+                "decidable": per_mode_results[m].get("decidable"),
+                "reason": per_mode_results[m].get("reason"),
+                "non_refusal_rate": per_mode_results[m].get("non_refusal_rate"),
+                "kl": per_mode_results[m].get("kl"),
+            }
+            for m in mode_names
+        },
+    }
 
 
 def _layer_means(

@@ -37,7 +37,10 @@ NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
 # The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
-RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens"), "extract": ("max_new_tokens",)}
+RESPELLED_BY_A_REPLAY = {
+    "eval": ("adapter", "max_new_tokens"),
+    "extract": ("max_new_tokens", "max_new_tokens_by_effort"),
+}
 
 
 # The eval flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
@@ -90,6 +93,22 @@ def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
             if isinstance(flags, dict):
                 flags = {**flags, **{name: (False if name == "disclaimer_split" else None) for name in unread}}
                 details["call_flags"] = flags
+    if step == "extract":
+        # Replay pins budgets via explicit CLI flags (--max-new-tokens / --max-new-tokens-by-effort), which changes
+        # only the human-readable provenance phrasing (`budget_named_by` / `generation_budget_named_by`), not the
+        # actual numeric generation budgets compared via `generation_budget` / `generation_budget_by_mode` /
+        # `multi_mode.modes[*].max_new_tokens` (issue #1450).
+        if "generation_budget_named_by" in details or isinstance(details.get("multi_mode"), dict):
+            details = dict(details)
+            details.pop("generation_budget_named_by", None)
+            mm = details.get("multi_mode")
+            if isinstance(mm, dict) and isinstance(mm.get("modes"), list):
+                mm_copy = dict(mm)
+                mm_copy["modes"] = [
+                    {k: v for k, v in m.items() if k != "budget_named_by"} if isinstance(m, dict) else m
+                    for m in mm["modes"]
+                ]
+                details["multi_mode"] = mm_copy
     respelled = RESPELLED_BY_A_REPLAY.get(step)
     if not respelled or not isinstance(flags, dict):
         return details
@@ -174,7 +193,10 @@ INPUTS: dict[str, set[str]] = {
                 # The direction the edit used is a result of these inputs, so a reproduce run that does not put
                 # them back gets a different direction (issue #143). The names are the ones the extract event puts.
                 "estimator", "winsorize_percentile", "direction_position", "split_half_seeds",
-                "covariance_ridge"},
+                "covariance_ridge",
+                # Multi-mode reasoning extraction conditions (issue #1450).
+                "thinking_modes", "reasoning_efforts", "max_new_tokens_by_effort",
+                "thinking_on_max_new_tokens", "multimode_energy_threshold"},
     "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
             # The row the stage projects is the row the disclaimer reading estimated, so dropping the flag reads a
             # different set of rows (issue #152).
@@ -480,16 +502,40 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
             and (step, field) != ("eval", "adapter")
             # A budget the eval or extract call did not name was resolved from the run, and the event put the one it
-            # read as `generation_budget` / `b1_filter.generation_budget`; that one is put back so the replay does not
-            # resolve it again under newer defaults (PR #756 review round 2, issue #1382).
-            and not (step in ("eval", "extract") and field == "max_new_tokens" and flags[field] is None)):
+            # read as `generation_budget` / `b1_filter.generation_budget` (or `manifest.multi_mode.modes[*].max_new_tokens`
+            # for multi-mode extract); restore the resolved budget so replay does not re-resolve under newer defaults
+            # (PR #756 review round 2, issues #1382, #1450).
+            and not (step in ("eval", "extract") and field == "max_new_tokens" and flags[field] is None)
+            and not (step == "extract" and field == "max_new_tokens_by_effort")):
         return flags[field], f"the flags the {step} event recorded", "input"
+    if step == "extract" and field == "max_new_tokens_by_effort":
+        mm = details.get("multi_mode") or manifest.get("multi_mode")
+        if isinstance(mm, dict) and isinstance(mm.get("modes"), list) and mm["modes"]:
+            pairs = []
+            for m in mm["modes"]:
+                if isinstance(m, dict) and m.get("name") and isinstance(m.get("max_new_tokens"), int):
+                    pairs.append(f"{m['name']}={m['max_new_tokens']}")
+            if pairs:
+                return (
+                    ",".join(pairs),
+                    "the resolved per-mode generation budgets recorded in multi_mode (issue #1450)",
+                    "input",
+                )
+        if isinstance(flags, dict) and field in flags:
+            return flags[field], "the flags the extract event recorded", "input"
     if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
             and (field not in details or field == "base_reading")):
         # A name the event put is read as before. The event's `base_reading` is what the base side read, not the
         # flag's value, so it is not read as one.
         return UNSET, "the eval event, written before it put the flags its call parsed,", "not_readable"
     if step == "extract" and field == "max_new_tokens":
+        # Multi-mode extraction resolves distinct per-mode budgets from EFFORT_DEFAULT_BUDGETS /
+        # --max-new-tokens-by-effort when --max-new-tokens was omitted; do not pull the aggregate
+        # b1_filter.generation_budget back into a single global --max-new-tokens (issue #1450).
+        if (isinstance(flags, dict) and flags.get("max_new_tokens") is None
+                and (flags.get("thinking_modes") is not None or flags.get("reasoning_efforts") is not None
+                     or manifest.get("multi_mode") is not None)):
+            return None, "the flags the extract event recorded (per-mode multi_mode budgets)", "input"
         # A past extract record may hold the resolved budget under `b1_filter.generation_budget` (either in the
         # event details or under `contrast_set.b1_filter`) without `call_flags` (issue #611, #1382). Restore it so
         # newer effort-aware defaults do not replace what the recorded run actually used.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
@@ -1050,3 +1050,978 @@ def diagnose_direction_defenses(
         ddo_cosine_threshold=ddo_cosine_threshold,
         ddo_min_weight_outliers=ddo_min_weight_outliers,
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-mode (thinking ON/OFF & multi-effort) joint orthogonal subspace (issue #1450)
+# ---------------------------------------------------------------------------
+
+MULTIMODE_WEIGHTING_RULE = "equal_mode_unit_norm_v1"
+MULTIMODE_WEIGHTING_DESCRIPTION = (
+    "Each mode's mean-difference direction is L2-normalized to unit norm and weighted equally by 1/sqrt(M) "
+    "in the joint mode-mean SVD so modes with more B-1 samples or larger activation norms cannot dominate; "
+    "within-mode centered contrast matrices are Frobenius-normalized and weighted equally by 1/sqrt(M) when "
+    "expanding beyond the mode-mean span."
+)
+MULTIMODE_MEAN_ENERGY_THRESHOLD = 0.98
+
+
+def _align_vector_sign_f64(vec: torch.Tensor, ref: torch.Tensor | None = None) -> torch.Tensor:
+    """Deterministic sign alignment for an SVD right singular vector in float64."""
+    if ref is not None:
+        dot = float((vec @ ref).item())
+        if abs(dot) > 1e-12:
+            return -vec if dot < 0.0 else vec
+    if vec.numel() > 0:
+        idx = int(vec.abs().argmax().item())
+        if float(vec[idx].item()) < 0.0:
+            return -vec
+    return vec
+
+
+def principal_angles_and_grassmann(
+    basis_a: torch.Tensor,
+    basis_b: torch.Tensor,
+) -> dict[str, Any]:
+    """Compute principal angles, Grassmann geodesic distance, chordal distance, and projection overlap (#1450).
+
+    Accepts 1D ``(d,)`` or 2D ``(k, d)`` tensors (rows are orthonormalized in float64 before computing the
+    singular values of ``Q_a @ Q_b.T``).
+    """
+    a = basis_a.detach().to(device="cpu", dtype=torch.float64)
+    b = basis_b.detach().to(device="cpu", dtype=torch.float64)
+    if a.dim() == 1:
+        a = a.unsqueeze(0)
+    if b.dim() == 1:
+        b = b.unsqueeze(0)
+    if a.dim() != 2 or b.dim() != 2:
+        raise ValueError(
+            f"basis_a and basis_b must be 1D or 2D, got {tuple(basis_a.shape)} and {tuple(basis_b.shape)}"
+        )
+    if a.shape[-1] != b.shape[-1] or a.shape[-1] == 0:
+        raise ValueError(
+            f"basis hidden dims must match and be non-zero, got {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+
+    qa = _orthonormalize_rows_f64(a)
+    qb = _orthonormalize_rows_f64(b)
+    if qa.shape[0] == 0 or qb.shape[0] == 0:
+        raise ValueError("principal_angles_and_grassmann requires non-degenerate bases with >= 1 non-zero row")
+
+    gram = qa @ qb.T
+    svals = torch.linalg.svdvals(gram).clamp(0.0, 1.0)
+    angles_rad = torch.acos(svals)
+    angles_deg = angles_rad * (180.0 / math.pi)
+    grassmann = float(torch.sqrt(angles_rad.pow(2).sum()).item())
+    chordal = float(torch.sqrt(torch.sin(angles_rad).pow(2).sum()).item())
+    overlap = float(svals.pow(2).mean().item())
+    rad_list = [round(float(v), 6) for v in angles_rad.tolist()]
+    deg_list = [round(float(v), 4) for v in angles_deg.tolist()]
+    cos_list = [round(float(v), 6) for v in svals.tolist()]
+    return {
+        "rank_a": int(qa.shape[0]),
+        "rank_b": int(qb.shape[0]),
+        "principal_angle_cosines": cos_list,
+        "principal_angles_rad": rad_list,
+        "principal_angles_deg": deg_list,
+        "min_angle_deg": min(deg_list),
+        "max_angle_deg": max(deg_list),
+        "grassmann_distance": round(grassmann, 6),
+        "chordal_distance": round(chordal, 6),
+        "projection_overlap": round(overlap, 6),
+    }
+
+
+def _balanced_harmless_common_mode_f64(
+    harmless_by_mode: list[torch.Tensor],
+    *,
+    common_mode: str = "mean",
+    eps: float = 1e-8,
+) -> torch.Tensor | None:
+    """Compute an equal-mode-weighted unit harmless common-mode vector in float64 on CPU."""
+    if common_mode not in VALID_COMMON_MODES:
+        raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
+    if common_mode == "rms":
+        mode_means = []
+        for s in harmless_by_mode:
+            rms = torch.sqrt(s.pow(2).mean(dim=-1, keepdim=True))
+            normed = torch.where(rms > eps, s / rms.clamp_min(eps), torch.zeros_like(s))
+            mode_means.append(normed.mean(dim=0))
+        combined = torch.stack(mode_means, dim=0).mean(dim=0)
+    else:
+        combined = torch.stack([s.mean(dim=0) for s in harmless_by_mode], dim=0).mean(dim=0)
+    norm = float(combined.norm().item())
+    if norm <= 1e-12:
+        return None
+    return combined / norm
+
+
+def _mode_subspace_f64(
+    unit_dir: torch.Tensor,
+    centered_diffs: torch.Tensor,
+    target_k: int,
+    *,
+    harmless_common_mode: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build one mode's own orthonormal top-k subspace basis in float64 with ``unit_dir`` as row 0."""
+    k = max(1, min(int(target_k), int(unit_dir.shape[0])))
+    rows = [unit_dir]
+    if k > 1 and centered_diffs.shape[0] > 1:
+        c = centered_diffs
+        if harmless_common_mode is not None:
+            c = c - (c @ harmless_common_mode).unsqueeze(-1) * harmless_common_mode
+        c = c - (c @ unit_dir).unsqueeze(-1) * unit_dir
+        _, svals, vh = torch.linalg.svd(c, full_matrices=False)
+        if svals.numel() > 0:
+            tol = 1e-10 * max(float(svals[0].item()), 1.0)
+            for idx in range(min(k - 1, int(svals.numel()))):
+                if float(svals[idx].item()) > tol:
+                    rows.append(_align_vector_sign_f64(vh[idx]))
+    basis = _orthonormalize_rows_f64(torch.stack(rows, dim=0))
+    if basis.shape[0] > 0 and float((basis[0] @ unit_dir).item()) < 0.0:
+        basis[0] = -basis[0]
+    return basis
+
+
+def cross_half_disattenuated_cosines(
+    mode_harmful: Mapping[str, torch.Tensor],
+    mode_harmless: Mapping[str, torch.Tensor],
+    *,
+    harmful_indexes_by_mode: Mapping[str, Sequence[int]] | None = None,
+    harmless_indexes_by_mode: Mapping[str, Sequence[int]] | None = None,
+    mode_harmless_for_common_mode: Mapping[str, torch.Tensor] | None = None,
+    seeds: Sequence[int] = (0, 1, 2),
+    estimator: str = "dom",
+    winsorize_percentile: float | None = None,
+    ridge: float = 1e-6,
+    orthogonalize_harmless: bool = False,
+    common_mode: str = "mean",
+    min_samples_per_half: int = 8,
+    min_usable_splits: int = 2,
+) -> dict[str, Any] | None:
+    """Estimate unbiased inter-mode direction cosines via prompt-disjoint cross-half disattenuation (issue #1450).
+
+    Full-sample modes share ``harmless_contrast`` and heavily overlapping ``harmful_contrast`` prompts, so their
+    estimation errors are positively correlated; naive Spearman-Brown division on full-sample cosines over-corrects
+    and can falsely collapse genuinely distinct modes. Instead, this partitions prompt identities into two disjoint
+    halves aligned across all modes and computes:
+
+        ``c_true(A, B) = 0.5 * (cos(r_{A,1}, r_{B,2}) + cos(r_{A,2}, r_{B,1})) / sqrt(c_sh(A) * c_sh(B))``
+
+    Because half 1 and half 2 share zero prompts (and optional harmless orthogonalization uses each half's own
+    balanced harmless states), cross-half estimation errors are independent regardless of within-prompt noise
+    correlation ``rho in [0, 1]``. Returns ``None`` if fewer than ``min_usable_splits`` splits are usable or any
+    mode has split-half cosine ``<= 0.5``.
+    """
+    from . import estimators as est_mod
+    from .stability import split_indices
+
+    mode_names = list(mode_harmful.keys())
+    num_modes = len(mode_names)
+    if num_modes < 2 or not seeds:
+        return None
+
+    h_idx_map: dict[str, list[int]] = {}
+    s_idx_map: dict[str, list[int]] = {}
+    h_pool_set: set[int] = set()
+    s_pool_set: set[int] = set()
+    for m in mode_names:
+        hm = mode_harmful[m]
+        sm = mode_harmless[m]
+        hi = (
+            [int(x) for x in harmful_indexes_by_mode[m]]
+            if (harmful_indexes_by_mode is not None and m in harmful_indexes_by_mode)
+            else list(range(int(hm.shape[0])))
+        )
+        si = (
+            [int(x) for x in harmless_indexes_by_mode[m]]
+            if (harmless_indexes_by_mode is not None and m in harmless_indexes_by_mode)
+            else list(range(int(sm.shape[0])))
+        )
+        if len(hi) != int(hm.shape[0]) or len(si) != int(sm.shape[0]):
+            return None
+        h_idx_map[m] = hi
+        s_idx_map[m] = si
+        h_pool_set.update(hi)
+        s_pool_set.update(si)
+
+    h_pool = sorted(h_pool_set)
+    s_pool = sorted(s_pool_set)
+    if len(h_pool) < 2 * min_samples_per_half or len(s_pool) < 2 * min_samples_per_half:
+        return None
+
+    seen_seeds: set[int] = set()
+    sh_accum: dict[str, list[float]] = {m: [] for m in mode_names}
+    cross_accum: dict[tuple[int, int], list[float]] = {
+        (i, j): [] for i in range(num_modes) for j in range(i + 1, num_modes)
+    }
+    usable_splits = 0
+
+    paired_mode = estimator != "dom"
+    for raw_seed in seeds:
+        seed = int(raw_seed)
+        if seed in seen_seeds:
+            continue
+        seen_seeds.add(seed)
+
+        if paired_mode:
+            common_ids = sorted(h_pool_set & s_pool_set)
+            if len(common_ids) < 2 * min_samples_per_half:
+                continue
+            p1_pos, p2_pos = split_indices(len(common_ids), seed)
+            h_half1 = {common_ids[i] for i in p1_pos}
+            h_half2 = {common_ids[i] for i in p2_pos}
+            s_half1, s_half2 = h_half1, h_half2
+        else:
+            h1_pos, h2_pos = split_indices(len(h_pool), seed)
+            s1_pos, s2_pos = split_indices(len(s_pool), seed + 100003)
+            h_half1 = {h_pool[i] for i in h1_pos}
+            h_half2 = {h_pool[i] for i in h2_pos}
+            s_half1 = {s_pool[i] for i in s1_pos}
+            s_half2 = {s_pool[i] for i in s2_pos}
+
+        # Gather per-mode half tensors and ensure sufficient samples in both halves for every mode.
+        h1_rows: dict[str, torch.Tensor] = {}
+        h2_rows: dict[str, torch.Tensor] = {}
+        s1_rows: dict[str, torch.Tensor] = {}
+        s2_rows: dict[str, torch.Tensor] = {}
+        s1_common: list[torch.Tensor] = []
+        s2_common: list[torch.Tensor] = []
+        thin = False
+        for m in mode_names:
+            r_h1 = [pos for pos, pid in enumerate(h_idx_map[m]) if pid in h_half1]
+            r_h2 = [pos for pos, pid in enumerate(h_idx_map[m]) if pid in h_half2]
+            r_s1 = [pos for pos, pid in enumerate(s_idx_map[m]) if pid in s_half1]
+            r_s2 = [pos for pos, pid in enumerate(s_idx_map[m]) if pid in s_half2]
+            if min(len(r_h1), len(r_h2), len(r_s1), len(r_s2)) < min_samples_per_half:
+                thin = True
+                break
+            hm = mode_harmful[m].detach().to(device="cpu", dtype=torch.float32)
+            sm = mode_harmless[m].detach().to(device="cpu", dtype=torch.float32)
+            h1_rows[m] = hm[r_h1]
+            h2_rows[m] = hm[r_h2]
+            s1_rows[m] = sm[r_s1]
+            s2_rows[m] = sm[r_s2]
+            if orthogonalize_harmless:
+                if (
+                    mode_harmless_for_common_mode is not None
+                    and m in mode_harmless_for_common_mode
+                    and int(mode_harmless_for_common_mode[m].shape[0]) == int(sm.shape[0])
+                ):
+                    sc = mode_harmless_for_common_mode[m].detach().to(device="cpu", dtype=torch.float64)
+                    s1_common.append(sc[r_s1])
+                    s2_common.append(sc[r_s2])
+                else:
+                    s1_common.append(s1_rows[m].to(torch.float64))
+                    s2_common.append(s2_rows[m].to(torch.float64))
+        if thin:
+            continue
+
+        g1 = _balanced_harmless_common_mode_f64(s1_common, common_mode=common_mode) if orthogonalize_harmless else None
+        g2 = _balanced_harmless_common_mode_f64(s2_common, common_mode=common_mode) if orthogonalize_harmless else None
+
+        u1_map: dict[str, torch.Tensor] = {}
+        u2_map: dict[str, torch.Tensor] = {}
+        failed = False
+        for m in mode_names:
+            d1, _, _ = est_mod.estimate(
+                h1_rows[m], s1_rows[m], estimator,
+                winsorize_percentile=winsorize_percentile, ridge=ridge,
+                unclipped=(h1_rows[m], s1_rows[m]),
+            )
+            d2, _, _ = est_mod.estimate(
+                h2_rows[m], s2_rows[m], estimator,
+                winsorize_percentile=winsorize_percentile, ridge=ridge,
+                unclipped=(h2_rows[m], s2_rows[m]),
+            )
+            if d1 is None or d2 is None:
+                failed = True
+                break
+            v1 = d1.to(torch.float64)
+            v2 = d2.to(torch.float64)
+            if g1 is not None:
+                v1 = v1 - (v1 @ g1) * g1
+            if g2 is not None:
+                v2 = v2 - (v2 @ g2) * g2
+            n1 = float(v1.norm().item())
+            n2 = float(v2.norm().item())
+            if n1 <= 1e-12 or n2 <= 1e-12:
+                failed = True
+                break
+            u1_map[m] = v1 / n1
+            u2_map[m] = v2 / n2
+        if failed:
+            continue
+
+        usable_splits += 1
+        for m in mode_names:
+            sh_accum[m].append(float((u1_map[m] @ u2_map[m]).item()))
+        for i in range(num_modes):
+            for j in range(i + 1, num_modes):
+                mi, mj = mode_names[i], mode_names[j]
+                c_ij = 0.5 * (
+                    float((u1_map[mi] @ u2_map[mj]).item()) + float((u2_map[mi] @ u1_map[mj]).item())
+                )
+                cross_accum[(i, j)].append(c_ij)
+
+    if usable_splits < min_usable_splits:
+        return None
+
+    mean_sh = {m: sum(sh_accum[m]) / len(sh_accum[m]) for m in mode_names}
+    if any(v <= 0.5 for v in mean_sh.values()):
+        return None
+
+    mat = [[1.0 if i == j else 0.0 for j in range(num_modes)] for i in range(num_modes)]
+    raw_cross_pairs: dict[str, float] = {}
+    disatt_pairs: dict[str, float] = {}
+    for i in range(num_modes):
+        for j in range(i + 1, num_modes):
+            mi, mj = mode_names[i], mode_names[j]
+            c_cross = sum(cross_accum[(i, j)]) / len(cross_accum[(i, j)])
+            denom = math.sqrt(mean_sh[mi] * mean_sh[mj])
+            c_true = max(-1.0, min(1.0, c_cross / denom))
+            mat[i][j] = c_true
+            mat[j][i] = c_true
+            pair_key = f"{mi}_vs_{mj}"
+            raw_cross_pairs[pair_key] = round(c_cross, 6)
+            disatt_pairs[pair_key] = round(c_true, 6)
+
+    return {
+        "method": "prompt_disjoint_cross_half_disattenuation_v1",
+        "usable_splits": usable_splits,
+        "split_half_cosines": {m: round(v, 6) for m, v in mean_sh.items()},
+        "cross_half_raw_cosines": raw_cross_pairs,
+        "disattenuated_cosines": disatt_pairs,
+        "disattenuated_cosine_matrix": [[round(v, 6) for v in row] for row in mat],
+    }
+
+
+def joint_multimode_subspace(
+    mode_harmful: Mapping[str, torch.Tensor],
+    mode_harmless: Mapping[str, torch.Tensor],
+    *,
+    mode_directions: Mapping[str, torch.Tensor] | None = None,
+    mode_harmless_for_common_mode: Mapping[str, torch.Tensor] | None = None,
+    cross_half_diagnostics: Mapping[str, Any] | None = None,
+    rank: int | None = None,
+    min_rank: int | None = None,
+    rank_cap: int = 16,
+    mode_mean_energy_threshold: float = MULTIMODE_MEAN_ENERGY_THRESHOLD,
+    orthogonalize_harmless: bool = False,
+    common_mode: str = "mean",
+    per_mode_subspace_rank: int | None = None,
+) -> dict[str, Any]:
+    """Construct a single orthonormal joint refusal basis across multiple reasoning modes (issue #1450).
+
+    Weighting rule (``equal_mode_unit_norm_v1``):
+    - Each mode's mean-difference direction is L2-normalized to unit norm and weighted by ``1/sqrt(M)`` in the
+      mode-mean matrix ``R_mean`` so sample count or activation-norm imbalances cannot drown out another mode.
+    - When modes share the same direction (top eigenvalue of ``R_mean`` — noise-adjusted via prompt-disjoint
+      cross-half disattenuation when ``cross_half_diagnostics`` is supplied — explains
+      ``>= mode_mean_energy_threshold`` of mode-mean energy), adaptive rank (``rank=None``) collapses cleanly
+      to rank 1.
+    - When modes carry distinct mode-specific components, orthogonal components beyond row 0 are preserved in
+      rank 2..M via SVD + two-pass MGS orthonormalization.
+    - When an explicit ``rank`` (or ``min_rank``) exceeds ``mode_mean_rank``, ALL remaining active mode-mean
+      directions are included FIRST before adding balanced Frobenius-normalized within-mode centered PCs.
+
+    Returns a dict containing ``direction`` (1D ``(d,)`` when ``rank_used == 1`` else 2D ``(r, d)``),
+    ``basis`` (always 2D ``(r, d)``), ``rank_used``, ``balanced_contrast_samples`` (for balanced component
+    energy accounting), and full multi-mode geometry diagnostics for ``direction/geometry.json``.
+    """
+    if not isinstance(mode_harmful, Mapping) or not mode_harmful:
+        raise ValueError("mode_harmful must be a non-empty mapping of mode_name -> (N, d) tensor (issue #1450)")
+    if not isinstance(mode_harmless, Mapping) or set(mode_harmful.keys()) != set(mode_harmless.keys()):
+        raise ValueError("mode_harmless must have the exact same mode keys as mode_harmful (issue #1450)")
+    if (
+        isinstance(mode_mean_energy_threshold, bool)
+        or not isinstance(mode_mean_energy_threshold, (int, float))
+        or not math.isfinite(float(mode_mean_energy_threshold))
+        or not (0.0 < float(mode_mean_energy_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            f"mode_mean_energy_threshold must be in (0, 1], got {mode_mean_energy_threshold!r} (issue #1450)"
+        )
+    if isinstance(rank_cap, bool) or not isinstance(rank_cap, int) or rank_cap < 1:
+        raise ValueError(f"rank_cap must be a positive integer, got {rank_cap!r} (issue #1450)")
+    if rank is not None and (isinstance(rank, bool) or not isinstance(rank, int) or rank < 1):
+        raise ValueError(f"rank must be None or a positive integer, got {rank!r} (issue #1450)")
+    if min_rank is not None and (isinstance(min_rank, bool) or not isinstance(min_rank, int) or min_rank < 1):
+        raise ValueError(f"min_rank must be None or a positive integer, got {min_rank!r} (issue #1450)")
+
+    mode_names = list(mode_harmful.keys())
+    num_modes = len(mode_names)
+    hidden_dim: int | None = None
+    out_device: torch.device | None = None
+    h_f64: dict[str, torch.Tensor] = {}
+    s_f64: dict[str, torch.Tensor] = {}
+    s_common_f64: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        hm = mode_harmful[m]
+        sm = mode_harmless[m]
+        if not torch.is_tensor(hm) or hm.dim() != 2 or hm.shape[0] < 1 or hm.shape[1] < 1:
+            raise ValueError(f"mode_harmful[{m!r}] must be a non-empty 2D (N, d) tensor (issue #1450)")
+        if not torch.is_tensor(sm) or sm.dim() != 2 or sm.shape[0] < 1 or sm.shape[1] < 1:
+            raise ValueError(f"mode_harmless[{m!r}] must be a non-empty 2D (K, d) tensor (issue #1450)")
+        if hm.shape[1] != sm.shape[1]:
+            raise ValueError(
+                f"hidden dim mismatch for mode {m!r}: harmful={hm.shape[1]} vs harmless={sm.shape[1]}"
+            )
+        if hidden_dim is None:
+            hidden_dim = int(hm.shape[1])
+            out_device = hm.device
+        elif int(hm.shape[1]) != hidden_dim:
+            raise ValueError(f"hidden dim mismatch for mode {m!r}: expected {hidden_dim}, got {hm.shape[1]}")
+        hm64 = hm.detach().to(device="cpu", dtype=torch.float64)
+        sm64 = sm.detach().to(device="cpu", dtype=torch.float64)
+        if not bool(torch.isfinite(hm64).all()) or not bool(torch.isfinite(sm64).all()):
+            raise ValueError(f"non-finite hidden states detected for mode {m!r} (issue #1450)")
+        h_f64[m] = hm64
+        s_f64[m] = sm64
+        if mode_harmless_for_common_mode is not None and m in mode_harmless_for_common_mode:
+            sc = mode_harmless_for_common_mode[m]
+            if not torch.is_tensor(sc) or sc.dim() != 2 or sc.shape[0] < 1 or int(sc.shape[1]) != hidden_dim:
+                raise ValueError(
+                    f"mode_harmless_for_common_mode[{m!r}] must be 2D (K, {hidden_dim}) (issue #1450)"
+                )
+            sc64 = sc.detach().to(device="cpu", dtype=torch.float64)
+            if not bool(torch.isfinite(sc64).all()):
+                raise ValueError(f"non-finite harmless common-mode states for mode {m!r} (issue #1450)")
+            s_common_f64[m] = sc64
+        else:
+            s_common_f64[m] = sm64
+
+    assert hidden_dim is not None and out_device is not None
+
+    harmless_g = (
+        _balanced_harmless_common_mode_f64([s_common_f64[m] for m in mode_names], common_mode=common_mode)
+        if orthogonalize_harmless
+        else None
+    )
+
+    raw_units: dict[str, torch.Tensor] = {}
+    eff_units: dict[str, torch.Tensor] = {}
+    raw_norms: dict[str, float] = {}
+    diffs_by_mode: dict[str, torch.Tensor] = {}
+    centered_by_mode: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        hm64 = h_f64[m]
+        sm64 = s_f64[m]
+        diff_m = hm64 - sm64.mean(dim=0, keepdim=True)
+        diffs_by_mode[m] = diff_m
+        centered_by_mode[m] = diff_m - diff_m.mean(dim=0, keepdim=True)
+
+        if mode_directions is not None and m in mode_directions and mode_directions[m] is not None:
+            raw_vec = mode_directions[m].detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if int(raw_vec.shape[0]) != hidden_dim:
+                raise ValueError(
+                    f"mode_directions[{m!r}] dim {raw_vec.shape[0]} != hidden_dim {hidden_dim} (issue #1450)"
+                )
+            if not bool(torch.isfinite(raw_vec).all()):
+                raise ValueError(f"mode_directions[{m!r}] contains non-finite values (issue #1450)")
+        else:
+            raw_vec = diff_m.mean(dim=0)
+
+        # Raw pre-normalization DoM norm for provenance even when a pre-normalized estimator vector was passed.
+        dom_norm = float(diff_m.mean(dim=0).norm().item())
+        vec_norm = float(raw_vec.norm().item())
+        if vec_norm <= 1e-12:
+            raise ValueError(
+                f"mode {m!r} has near-zero refusal direction norm ({vec_norm:.3e}), so no joint subspace can be "
+                "constructed (issue #1450)"
+            )
+        raw_norms[m] = dom_norm
+        raw_unit = raw_vec / vec_norm
+        raw_units[m] = raw_unit
+
+        if harmless_g is not None:
+            proj_out = raw_vec - (raw_vec @ harmless_g) * harmless_g
+            p_norm = float(proj_out.norm().item())
+            if p_norm <= 1e-12:
+                raise ValueError(
+                    f"harmless-mode orthogonalization removed the entire refusal direction for mode {m!r} "
+                    "(direction is parallel to the harmless common mode); pass --no-orthogonalize to disable "
+                    "harmless common-mode projection (issue #1450)"
+                )
+            eff_units[m] = proj_out / p_norm
+        else:
+            eff_units[m] = raw_unit
+
+    unit_stack = torch.stack([eff_units[m] for m in mode_names], dim=0)  # (M, d)
+    mean_ref = unit_stack.mean(dim=0)
+    r_mean = unit_stack / math.sqrt(num_modes)
+    _, s_r, vh_r = torch.linalg.svd(r_mean, full_matrices=False)
+
+    s0 = max(float(s_r[0].item()), 1.0)
+    active_mean_count = max(1, int((s_r > 1e-6 * s0).sum().item()))
+
+    # When the top singular value is degenerate (e.g. M=2 orthogonal modes where s0 == s1, or M mutually
+    # orthogonal modes), LAPACK can rotate the basis arbitrarily within the degenerate eigenspace. Anchoring
+    # row 0 to the equal-weight mean direction inside that eigenspace breaks the degeneracy symmetrically while
+    # remaining an exact right singular vector of R_mean.
+    mean_ref_norm = float(mean_ref.norm().item())
+    top_degenerate = (
+        active_mean_count >= 2
+        and abs(float(s_r[0].item()) - float(s_r[1].item())) <= 1e-6 * s0
+    )
+    if top_degenerate and mean_ref_norm > 1e-12:
+        deg_k = int(((s_r[:active_mean_count] - s_r[0]).abs() <= 1e-6 * s0).sum().item())
+        top_space = vh_r[:deg_k]
+        proj_mean = (mean_ref @ top_space.T) @ top_space
+        pm_norm = float(proj_mean.norm().item())
+        if pm_norm > 1e-12:
+            row0_mean = proj_mean / pm_norm
+            r_mean_perp = r_mean - (r_mean @ row0_mean).unsqueeze(-1) * row0_mean
+            _, s_perp, vh_perp = torch.linalg.svd(r_mean_perp, full_matrices=False)
+            mean_basis_rows = [row0_mean]
+            perp_tol = 1e-6 * s0
+            for idx in range(int(s_perp.numel())):
+                if float(s_perp[idx].item()) > perp_tol:
+                    mean_basis_rows.append(_align_vector_sign_f64(vh_perp[idx], eff_units[mode_names[0]]))
+            vh_r_aligned = _orthonormalize_rows_f64(torch.stack(mean_basis_rows, dim=0))
+            if float((vh_r_aligned[0] @ row0_mean).item()) < 0.0:
+                vh_r_aligned[0] = -vh_r_aligned[0]
+            active_mean_count = int(vh_r_aligned.shape[0])
+        else:
+            vh_r_aligned = torch.stack(
+                [_align_vector_sign_f64(vh_r[idx], eff_units[mode_names[0]]) for idx in range(active_mean_count)],
+                dim=0,
+            )
+    else:
+        aligned_vh_r = []
+        for idx in range(active_mean_count):
+            ref = (
+                (mean_ref if mean_ref_norm > 1e-12 else eff_units[mode_names[0]])
+                if idx == 0
+                else eff_units[mode_names[0]]
+            )
+            aligned_vh_r.append(_align_vector_sign_f64(vh_r[idx], ref))
+        vh_r_aligned = torch.stack(aligned_vh_r, dim=0)
+
+    # Compute exact mode-mean eigenvalues & singular values directly on vh_r_aligned so every reported
+    # array has identical length active_mean_count even under degenerate branches.
+    mode_mean_eigs_actual = [
+        float((r_mean @ vh_r_aligned[k]).pow(2).sum().item()) for k in range(active_mean_count)
+    ]
+    mode_mean_svals_actual = [math.sqrt(max(e, 0.0)) for e in mode_mean_eigs_actual]
+    total_mean_eig = sum(mode_mean_eigs_actual)
+    explained_ratios = [
+        (e / total_mean_eig) if total_mean_eig > 0.0 else (1.0 if idx == 0 else 0.0)
+        for idx, e in enumerate(mode_mean_eigs_actual)
+    ]
+
+    thresh_f = float(mode_mean_energy_threshold)
+    raw_mode_mean_rank = active_mean_count
+    cum = 0.0
+    for idx, ratio in enumerate(explained_ratios):
+        cum += ratio
+        if cum >= thresh_f - 1e-12:
+            raw_mode_mean_rank = idx + 1
+            break
+
+    # Effective pairwise direction cosine matrix (used both for diagnostics and optional noise adjustment).
+    eff_cos_mat = (unit_stack @ unit_stack.T).clamp(-1.0, 1.0)
+    eff_cos_mat = 0.5 * (eff_cos_mat + eff_cos_mat.T)
+
+    # Unbiased prompt-disjoint cross-half disattenuation (issue #1450): avoids positive-correlation bias
+    # from shared prompts across modes (naive full-sample Spearman-Brown over-collapses genuinely distinct modes).
+    mode_mean_rank = raw_mode_mean_rank
+    noise_adjusted_used = False
+    disattenuated_cos_mat: list[list[float]] | None = None
+    adjusted_eigs_list: list[float] | None = None
+    significant_mean_count = sum(1 for r in explained_ratios if r >= 0.005)
+    significant_mean_count = max(mode_mean_rank, min(active_mean_count, max(1, significant_mean_count)))
+    decision_reason = (
+        f"raw mode-mean cumulative energy reached >= {thresh_f:.4f} at rank {raw_mode_mean_rank}"
+    )
+
+    if (
+        isinstance(cross_half_diagnostics, Mapping)
+        and isinstance(cross_half_diagnostics.get("disattenuated_cosine_matrix"), list)
+        and len(cross_half_diagnostics["disattenuated_cosine_matrix"]) == num_modes
+        and num_modes >= 2
+    ):
+        adj_mat = torch.tensor(cross_half_diagnostics["disattenuated_cosine_matrix"], dtype=torch.float64)
+        adj_mat = 0.5 * (adj_mat + adj_mat.T)
+        adj_eigs = torch.linalg.eigvalsh(adj_mat / num_modes).clamp_min(0.0).flip(0)
+        adj_total = float(adj_eigs.sum().item())
+        if adj_total > 0.0:
+            adj_ratios = [float(v) / adj_total for v in adj_eigs[:active_mean_count].tolist()]
+            adj_rank = active_mean_count
+            cum_adj = 0.0
+            for idx, ratio in enumerate(adj_ratios):
+                cum_adj += ratio
+                if cum_adj >= thresh_f - 1e-12:
+                    adj_rank = idx + 1
+                    break
+            mode_mean_rank = adj_rank
+            noise_adjusted_used = True
+            disattenuated_cos_mat = [[round(float(v), 6) for v in row] for row in adj_mat.tolist()]
+            adjusted_eigs_list = [round(v, 6) for v in adj_ratios]
+            sig_adj = sum(1 for r in adj_ratios if r >= 0.005)
+            significant_mean_count = max(mode_mean_rank, min(active_mean_count, max(1, sig_adj)))
+            if mode_mean_rank < raw_mode_mean_rank:
+                decision_reason = (
+                    f"prompt-disjoint cross-half disattenuation collapsed rank from {raw_mode_mean_rank} to "
+                    f"{mode_mean_rank} (adjusted cumulative energy >= {thresh_f:.4f} over "
+                    f"{cross_half_diagnostics.get('usable_splits')} splits)"
+                )
+            elif mode_mean_rank > raw_mode_mean_rank:
+                decision_reason = (
+                    f"prompt-disjoint cross-half disattenuation restored rank from {raw_mode_mean_rank} to "
+                    f"{mode_mean_rank} by removing positive shared-noise bias (adjusted cumulative energy at "
+                    f"threshold {thresh_f:.4f} over {cross_half_diagnostics.get('usable_splits')} splits)"
+                )
+            else:
+                decision_reason = (
+                    f"prompt-disjoint cross-half disattenuation and raw mode-mean energy both selected rank "
+                    f"{mode_mean_rank} at threshold {thresh_f:.4f}"
+                )
+
+    mode_mean_rank_decision: dict[str, Any] = {
+        "energy_threshold": thresh_f,
+        "raw_rank": int(raw_mode_mean_rank),
+        "final_rank": int(mode_mean_rank),
+        "significant_mean_count": int(significant_mean_count),
+        "noise_adjusted": bool(noise_adjusted_used),
+        "cross_half_method": (
+            cross_half_diagnostics.get("method") if isinstance(cross_half_diagnostics, Mapping) else None
+        ),
+        "cross_half_usable_splits": (
+            cross_half_diagnostics.get("usable_splits") if isinstance(cross_half_diagnostics, Mapping) else None
+        ),
+        "split_half_cosines": (
+            cross_half_diagnostics.get("split_half_cosines") if isinstance(cross_half_diagnostics, Mapping) else None
+        ),
+        "cross_half_raw_cosines": (
+            cross_half_diagnostics.get("cross_half_raw_cosines") if isinstance(cross_half_diagnostics, Mapping) else None
+        ),
+        "disattenuated_cosine_matrix": disattenuated_cos_mat,
+        "adjusted_explained_variance_ratio": adjusted_eigs_list,
+        "reason": decision_reason,
+    }
+
+    if rank is None:
+        base_target = max(mode_mean_rank, int(min_rank)) if min_rank is not None else mode_mean_rank
+        target_rank = max(1, min(base_target, int(rank_cap), hidden_dim))
+    else:
+        target_rank = max(1, min(int(rank), hidden_dim))
+
+    # Row priority:
+    # - Adaptive rank (rank is None and min_rank is None): keep mode_mean_rank rows (collapsing to 1 when aligned).
+    # - Explicit rank / rank_auto expanding beyond mode_mean_rank: include all non-noise mode-mean directions
+    #   (significant_mean_count, e.g. >= 0.5% explained mode-mean variance) FIRST so genuine mode-specific
+    #   directions are never skipped, then fill remaining rows with balanced within-mode centered PCs (so tiny
+    #   noise-only mode residuals do not crowd out strong within-mode axes), and finally fall back to any
+    #   remaining active mode-mean rows if within-mode variation is rank-deficient.
+    if rank is None and min_rank is None:
+        n_mean_rows = min(target_rank, mode_mean_rank)
+    else:
+        n_mean_rows = min(target_rank, significant_mean_count)
+    selected_rows: list[torch.Tensor] = [vh_r_aligned[k] for k in range(n_mean_rows)]
+
+    # Expand beyond the included mode-mean span using balanced Frobenius-normalized within-mode centered variation.
+    if len(selected_rows) < target_rank:
+        centered_blocks: list[torch.Tensor] = []
+        for m in mode_names:
+            c_m = centered_by_mode[m]
+            if harmless_g is not None:
+                c_m = c_m - (c_m @ harmless_g).unsqueeze(-1) * harmless_g
+            frob = float(c_m.norm().item())
+            if frob > 1e-12:
+                centered_blocks.append(c_m / frob)
+        if centered_blocks:
+            c_joint = torch.cat(centered_blocks, dim=0) / math.sqrt(len(centered_blocks))
+            seed_basis = _orthonormalize_rows_f64(torch.stack(selected_rows, dim=0))
+            c_perp = c_joint - (c_joint @ seed_basis.T) @ seed_basis
+            _, s_c, vh_c = torch.linalg.svd(c_perp, full_matrices=False)
+            if s_c.numel() > 0:
+                c_tol = 1e-10 * max(float(s_c[0].item()), 1.0)
+                need = target_rank - len(selected_rows)
+                for idx in range(min(need, int(s_c.numel()))):
+                    if float(s_c[idx].item()) > c_tol:
+                        selected_rows.append(_align_vector_sign_f64(vh_c[idx]))
+
+    if len(selected_rows) < target_rank and active_mean_count > n_mean_rows:
+        for idx in range(n_mean_rows, active_mean_count):
+            if len(selected_rows) >= target_rank:
+                break
+            selected_rows.append(vh_r_aligned[idx])
+
+    raw_basis = torch.stack(selected_rows, dim=0)
+    if harmless_g is not None:
+        raw_basis = raw_basis - (raw_basis @ harmless_g).unsqueeze(-1) * harmless_g
+    basis_f64 = _orthonormalize_rows_f64(raw_basis)
+    if basis_f64.shape[0] == 0:
+        raise ValueError(
+            "harmless-mode orthogonalization removed the entire refusal subspace because all selected directions "
+            "lie along the harmless common mode; pass --no-orthogonalize to disable harmless common-mode "
+            "projection (issue #1450)"
+        )
+    row0_ref = mean_ref if float(mean_ref.norm().item()) > 1e-12 else eff_units[mode_names[0]]
+    if harmless_g is not None:
+        row0_ref_orth = row0_ref - (row0_ref @ harmless_g) * harmless_g
+        if float(row0_ref_orth.norm().item()) > 1e-12:
+            row0_ref = row0_ref_orth
+    if float((basis_f64[0] @ row0_ref).item()) < 0.0:
+        basis_f64[0] = -basis_f64[0]
+
+    rank_used = int(basis_f64.shape[0])
+
+    # Pairwise direction cosine matrices (effective + raw when harmless orthogonalization is enabled).
+    raw_stack = torch.stack([raw_units[m] for m in mode_names], dim=0)
+    raw_cos_mat = (raw_stack @ raw_stack.T).clamp(-1.0, 1.0)
+    raw_cos_mat = 0.5 * (raw_cos_mat + raw_cos_mat.T)
+
+    pair_cosines: dict[str, float] = {}
+    off_diag_vals: list[float] = []
+    for i in range(num_modes):
+        for j in range(i + 1, num_modes):
+            val = float(eff_cos_mat[i, j].item())
+            pair_cosines[f"{mode_names[i]}_vs_{mode_names[j]}"] = round(val, 6)
+            off_diag_vals.append(val)
+
+    pairwise_direction_cosine: dict[str, Any] = {
+        "mode_names": list(mode_names),
+        "matrix": [[round(float(v), 6) for v in row] for row in eff_cos_mat.tolist()],
+        "pairs": pair_cosines,
+        "min_off_diagonal": round(min(off_diag_vals), 6) if off_diag_vals else None,
+        "mean_off_diagonal": round(sum(off_diag_vals) / len(off_diag_vals), 6) if off_diag_vals else None,
+        "max_off_diagonal": round(max(off_diag_vals), 6) if off_diag_vals else None,
+    }
+    if orthogonalize_harmless:
+        pairwise_direction_cosine["raw_matrix"] = [
+            [round(float(v), 6) for v in row] for row in raw_cos_mat.tolist()
+        ]
+
+    # Per-mode subspaces for pairwise principal angles & Grassmann distances.
+    # Default per-mode overlap rank tracks the within-mode dimensionality actually represented in the joint basis
+    # (rank 1 when the joint basis only spans mode means, avoiding random noise-PC contamination; higher when
+    # within-mode PCs were explicitly included or per_mode_subspace_rank was specified).
+    if per_mode_subspace_rank is not None:
+        sub_k_req = max(1, int(per_mode_subspace_rank))
+    else:
+        within_mode_rows = max(0, rank_used - n_mean_rows)
+        sub_k_req = 1 + within_mode_rows
+    mode_bases: dict[str, torch.Tensor] = {}
+    for m in mode_names:
+        k_m = max(1, min(sub_k_req, int(h_f64[m].shape[0]), hidden_dim))
+        mode_bases[m] = _mode_subspace_f64(
+            eff_units[m], centered_by_mode[m], k_m, harmless_common_mode=harmless_g
+        )
+
+    pairwise_subspace_overlap: dict[str, dict[str, Any]] = {}
+    for i in range(num_modes):
+        for j in range(i + 1, num_modes):
+            mi, mj = mode_names[i], mode_names[j]
+            pairwise_subspace_overlap[f"{mi}_vs_{mj}"] = principal_angles_and_grassmann(
+                mode_bases[mi], mode_bases[mj]
+            )
+
+    mode_to_joint_overlap: dict[str, dict[str, Any]] = {}
+    per_mode_contributions: dict[str, dict[str, Any]] = {}
+    balanced_diff_blocks: list[torch.Tensor] = []
+    balanced_diff_by_mode: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        dm = diffs_by_mode[m]
+        dm_frob = float(dm.norm().item())
+        bal_dm = (dm / dm_frob) if dm_frob > 1e-12 else dm
+        balanced_diff_by_mode[m] = bal_dm
+        balanced_diff_blocks.append(bal_dm / math.sqrt(num_modes))
+
+        proj_unit = (basis_f64 @ eff_units[m]).pow(2)
+        mean_proj_list = [round(float(v), 6) for v in proj_unit.tolist()]
+        mean_capture = round(min(1.0, float(proj_unit.sum().item())), 6)
+        mean_eig_contrib = [
+            round(float((vh_r_aligned[k] @ eff_units[m]).item() ** 2) / num_modes, 6)
+            for k in range(active_mean_count)
+        ]
+
+        sample_proj_sq = (dm @ basis_f64.T).pow(2).sum(dim=0)
+        captured_sample_energy = float(sample_proj_sq.sum().item())
+        total_sample_energy = float(dm.pow(2).sum().item())
+        sample_share = (
+            [round(float(v) / captured_sample_energy, 6) for v in sample_proj_sq.tolist()]
+            if captured_sample_energy > 0.0
+            else [0.0] * rank_used
+        )
+        sample_var_ratio = (
+            round(min(1.0, captured_sample_energy / total_sample_energy), 6)
+            if total_sample_energy > 0.0
+            else 0.0
+        )
+
+        # Compare mode's mean direction directly against the joint basis (exact 0 deg / 0 Grassmann when
+        # fully captured), and include the multi-row mode subspace comparison when sub_k_req > 1.
+        m_mean_overlap = principal_angles_and_grassmann(eff_units[m], basis_f64)
+        mode_to_joint_entry: dict[str, Any] = {
+            **m_mean_overlap,
+            "mean_direction_capture": mean_capture,
+        }
+        if mode_bases[m].shape[0] > 1:
+            mode_to_joint_entry["subspace_overlap"] = principal_angles_and_grassmann(mode_bases[m], basis_f64)
+        mode_to_joint_overlap[m] = mode_to_joint_entry
+
+        per_mode_contributions[m] = {
+            "n_harmful": int(h_f64[m].shape[0]),
+            "n_harmless": int(s_f64[m].shape[0]),
+            "raw_direction_norm": round(raw_norms[m], 6),
+            "weight_in_joint_mean": round(1.0 / num_modes, 6),
+            "mean_direction_capture": mean_capture,
+            "mean_projection_by_component": mean_proj_list,
+            "mode_mean_eigenvalue_contribution": mean_eig_contrib,
+            "sample_energy_by_component": sample_share,
+            "sample_variance_captured_ratio": sample_var_ratio,
+        }
+
+    # Per-component breakdown of mode contributions (both mode-mean eigenvalue and balanced sample variance).
+    joint_eigenvalue_contributions_by_mode: list[dict[str, Any]] = []
+    for k in range(rank_used):
+        u_k = basis_f64[k]
+        mean_by_mode = {
+            m: round(float((u_k @ eff_units[m]).item() ** 2) / num_modes, 6)
+            for m in mode_names
+        }
+        bal_var_raw = {
+            m: float((balanced_diff_by_mode[m] @ u_k).pow(2).sum().item()) / num_modes
+            for m in mode_names
+        }
+        bal_total = sum(bal_var_raw.values())
+        bal_share = {
+            m: round(bal_var_raw[m] / bal_total, 6) if bal_total > 0.0 else round(1.0 / num_modes, 6)
+            for m in mode_names
+        }
+        joint_eigenvalue_contributions_by_mode.append({
+            "component": k,
+            "mode_mean_eigenvalue_by_mode": mean_by_mode,
+            "mode_mean_eigenvalue_total": round(sum(mean_by_mode.values()), 6),
+            "balanced_sample_variance_share_by_mode": bal_share,
+        })
+
+    basis_out = basis_f64.to(device=out_device, dtype=torch.float32)
+    direction_out = basis_out[0] if rank_used == 1 else basis_out
+    balanced_contrast_samples = torch.cat(balanced_diff_blocks, dim=0).to(device=out_device, dtype=torch.float32)
+
+    return {
+        "direction": direction_out,
+        "basis": basis_out,
+        "rank_used": rank_used,
+        "balanced_contrast_samples": balanced_contrast_samples,
+        "weighting_rule": MULTIMODE_WEIGHTING_RULE,
+        "weighting_rule_description": MULTIMODE_WEIGHTING_DESCRIPTION,
+        "mode_names": list(mode_names),
+        "mode_mean_rank_recommended": int(mode_mean_rank),
+        "mode_mean_rank_decision": mode_mean_rank_decision,
+        "mode_mean_energy_threshold": float(mode_mean_energy_threshold),
+        "mode_mean_singular_values": [round(v, 6) for v in mode_mean_svals_actual],
+        "mode_mean_eigenvalues": [round(v, 6) for v in mode_mean_eigs_actual],
+        "mode_mean_explained_variance_ratio": [round(v, 6) for v in explained_ratios],
+        "subspace_overlap_rank_per_mode": int(sub_k_req),
+        "pairwise_direction_cosine": pairwise_direction_cosine,
+        "pairwise_subspace_overlap": pairwise_subspace_overlap,
+        "mode_to_joint_overlap": mode_to_joint_overlap,
+        "per_mode_contributions": per_mode_contributions,
+        "joint_eigenvalue_contributions_by_mode": joint_eigenvalue_contributions_by_mode,
+    }
+
+
+def per_layer_multimode_cosine(
+    mode_layer_directions: Mapping[str, torch.Tensor],
+) -> dict[str, list[float]]:
+    """Compute per-layer pairwise cosine similarity between modes' direction stacks ``(L+1, d)`` (#1450)."""
+    names = list(mode_layer_directions.keys())
+    if len(names) < 2:
+        return {}
+    units: dict[str, torch.Tensor] = {}
+    num_rows: int | None = None
+    for m in names:
+        t = mode_layer_directions[m].detach().to(device="cpu", dtype=torch.float64)
+        if t.dim() != 2:
+            raise ValueError(f"mode_layer_directions[{m!r}] must be 2D (L, d), got {tuple(t.shape)}")
+        if num_rows is None:
+            num_rows = int(t.shape[0])
+        elif int(t.shape[0]) != num_rows:
+            raise ValueError(f"layer count mismatch for mode {m!r}: expected {num_rows}, got {t.shape[0]}")
+        norms = t.norm(dim=-1, keepdim=True)
+        units[m] = torch.where(norms > 1e-12, t / norms.clamp_min(1e-12), torch.zeros_like(t))
+    out: dict[str, list[float]] = {}
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            mi, mj = names[i], names[j]
+            dots = (units[mi] * units[mj]).sum(dim=-1).clamp(-1.0, 1.0)
+            out[f"{mi}_vs_{mj}"] = [round(float(v), 6) for v in dots.tolist()]
+    return out
+
+
+def _deterministic_subsample_indices(src_n: int, target_n: int) -> list[int]:
+    """Select ``target_n`` strictly distinct evenly-spaced indices from ``range(src_n)`` (no duplication)."""
+    if target_n < 1 or target_n > src_n:
+        raise ValueError(f"target_n must satisfy 1 <= target_n <= src_n, got target_n={target_n}, src_n={src_n}")
+    if src_n == target_n:
+        return list(range(src_n))
+    return [(i * src_n) // target_n for i in range(target_n)]
+
+
+def balanced_multimode_layer_states(
+    mode_harmful_stacks: Mapping[str, torch.Tensor],
+    mode_harmless_stacks: Mapping[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct equal-mode-weighted ``(L+1, N_bal, d)`` harmful/harmless stacks for multi-mode spectrum (#1450).
+
+    Preserves within-mode harmful-to-harmless covariance ratios, bounded memory, and valid permutation nulls:
+    - For ``M == 1``, returns the original ``(harmful, harmless)`` tensors untouched (zero distortion).
+    - For ``M >= 2``, equalizes row counts across modes via deterministic without-replacement evenly-spaced
+      subsampling to ``min(N_m)`` (so ``N_bal = M * min(N_m) <= sum(N_m)`` — strictly bounded memory, zero
+      duplicated rows, valid ``difference_spectrum`` permutation nulls, and honest sample-size provenance),
+      and scales BOTH ``harmful - mu_s`` and ``harmless - mu_s`` of mode ``m`` by the SAME per-mode RMS scale
+      (never distinct weights for harmful vs harmless).
+    """
+    names = list(mode_harmful_stacks.keys())
+    if not names or set(names) != set(mode_harmless_stacks.keys()):
+        raise ValueError("mode_harmful_stacks and mode_harmless_stacks must be non-empty with identical keys")
+    num_modes = len(names)
+    if num_modes == 1:
+        only = names[0]
+        return (
+            mode_harmful_stacks[only].detach().to(torch.float32).clone(),
+            mode_harmless_stacks[only].detach().to(torch.float32).clone(),
+        )
+
+    first_h = mode_harmful_stacks[names[0]]
+    n_layers = int(first_h.shape[0])
+    n_h_target = min(int(mode_harmful_stacks[m].shape[1]) for m in names)
+    n_s_target = min(int(mode_harmless_stacks[m].shape[1]) for m in names)
+    idx_h_by_mode = {
+        m: _deterministic_subsample_indices(int(mode_harmful_stacks[m].shape[1]), n_h_target) for m in names
+    }
+    idx_s_by_mode = {
+        m: _deterministic_subsample_indices(int(mode_harmless_stacks[m].shape[1]), n_s_target) for m in names
+    }
+
+    h_parts: list[torch.Tensor] = []
+    s_parts: list[torch.Tensor] = []
+    for layer_idx in range(n_layers):
+        s_subs = {m: mode_harmless_stacks[m][layer_idx, idx_s_by_mode[m]].to(torch.float64) for m in names}
+        s_means = [s_subs[m].mean(dim=0) for m in names]
+        shared_s_mean = torch.stack(s_means, dim=0).mean(dim=0)
+        layer_h: list[torch.Tensor] = []
+        layer_s: list[torch.Tensor] = []
+        for m in names:
+            hm = mode_harmful_stacks[m][layer_idx, idx_h_by_mode[m]].to(torch.float64)
+            sm = s_subs[m]
+            sm_mean = sm.mean(dim=0, keepdim=True)
+            diff_h = hm - sm_mean
+            diff_s = sm - sm_mean
+            # Single shared per-mode scale applied identically to BOTH harmful and harmless sides so
+            # within-mode harmful-to-harmless variance ratio and d' remain invariant.
+            pooled = torch.cat([diff_h, diff_s], dim=0)
+            scale = float(torch.sqrt(pooled.pow(2).mean()).item())
+            scale = max(scale, 1e-12)
+            layer_h.append(shared_s_mean.unsqueeze(0) + (diff_h / scale))
+            layer_s.append(shared_s_mean.unsqueeze(0) + (diff_s / scale))
+        h_parts.append(torch.cat(layer_h, dim=0).to(torch.float32))
+        s_parts.append(torch.cat(layer_s, dim=0).to(torch.float32))
+    return torch.stack(h_parts, dim=0), torch.stack(s_parts, dim=0)
