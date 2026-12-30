@@ -35,7 +35,7 @@ plt = import_matplotlib_pyplot()
 assert plt is not None
 import matplotlib
 assert matplotlib.get_backend().lower() == "agg"
-assert os.environ.get("MPLBACKEND") == "module://matplotlib_inline.backend_inline"
+assert os.environ.get("MPLBACKEND") == "Agg"
 
 assert plot_layer_direction_norms([1.0, 2.5, 1.8], Path({str(out_norm)!r})) == Path({str(out_norm)!r})
 assert plot_spectrum([{{"singular_values": [3.0, 1.5, 0.5]}}], Path({str(out_spec)!r}), layer=0) == Path({str(out_spec)!r})
@@ -53,7 +53,10 @@ assert plot_budget_curve(
     Path({str(out_bud)!r}),
 ) == Path({str(out_bud)!r})
 """
-    env = dict(os.environ, MPLBACKEND="module://matplotlib_inline.backend_inline")
+    src_path = str(PROJECT_ROOT / "src")
+    prev_pypath = os.environ.get("PYTHONPATH", "")
+    pypath = f"{src_path}{os.pathsep}{prev_pypath}" if prev_pypath else src_path
+    env = dict(os.environ, MPLBACKEND="module://matplotlib_inline.backend_inline", PYTHONPATH=pypath)
     proc = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -72,15 +75,20 @@ def test_import_matplotlib_pyplot_returns_none_when_matplotlib_missing(monkeypat
     assert import_matplotlib_pyplot() is None
     assert os.environ.get("MPLBACKEND") == "module://matplotlib_inline.backend_inline"
 
-    # Concurrent MPLBACKEND change during import must NOT be clobbered by finally restoration.
+    # Concurrent MPLBACKEND change during a ValueError recovery must NOT be clobbered.
     import builtins
 
     real_import = builtins.__import__
+    attempts = 0
 
     def _racing_import(name, *args, **kwargs):
+        nonlocal attempts
         if name == "matplotlib":
-            os.environ["MPLBACKEND"] = "pdf"
-            raise ImportError("simulated missing matplotlib after concurrent env update")
+            attempts += 1
+            if attempts == 1:
+                os.environ["MPLBACKEND"] = "pdf"
+                raise ValueError("Key backend: 'module://matplotlib_inline.backend_inline' is not a valid value")
+            raise ImportError("simulated missing matplotlib on retry")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _racing_import)
@@ -124,7 +132,10 @@ def test_colab_scripts_and_run_sh_force_mplbackend_agg(tmp_path):
         ),
         encoding="utf-8",
     )
-    env = dict(os.environ, MPLBACKEND="module://matplotlib_inline.backend_inline")
+    src_path = str(PROJECT_ROOT / "src")
+    prev_pypath = os.environ.get("PYTHONPATH", "")
+    pypath = f"{src_path}{os.pathsep}{prev_pypath}" if prev_pypath else src_path
+    env = dict(os.environ, MPLBACKEND="module://matplotlib_inline.backend_inline", PYTHONPATH=pypath)
     proc_kr = subprocess.run(
         [sys.executable, str(runner_file)],
         env=env,
