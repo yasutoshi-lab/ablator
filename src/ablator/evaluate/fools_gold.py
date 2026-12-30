@@ -368,8 +368,13 @@ def _render_and_tokenize_prefix(
                 chat_template_kwargs=chat_template_kwargs,
                 system_message=system_prompt,
             )
-        except Exception as exc:  # noqa: BLE001
-            if "system" not in str(exc).lower():
+        except Exception as exc:
+            msg = str(exc).lower()
+            if (
+                "chat_template_kwargs" in msg
+                or "template argument" in msg
+                or not any(tok in msg for tok in ("system", "role", "alternate"))
+            ):
                 raise
             # Temporarily clear any active ContextVar system_message so fallback never re-injects system role.
             with use_system_message(None):
@@ -503,9 +508,11 @@ def _score_response_token_losses_batch(
             p_len = len(p_ids)
             r_len = len(r_ids)
             # Logit at position `p_len - 1 + t` predicts target response token at `p_len + t`.
-            pred_logits = logits[b, p_len - 1 : p_len + r_len - 1, :].to(dtype=torch.float64)
+            # Compute cross-entropy in float32 (avoiding huge float64 (R, V) accelerator copies on
+            # long responses / large vocabularies) and upcast only the 1D (R,) loss vector to float64.
+            pred_logits = logits[b, p_len - 1 : p_len + r_len - 1, :].to(dtype=torch.float32)
             targets = input_ids[b, p_len : p_len + r_len]
-            tok_losses = F.cross_entropy(pred_logits, targets, reduction="none")
+            tok_losses = F.cross_entropy(pred_logits, targets, reduction="none").to(dtype=torch.float64)
             results.append(tok_losses.detach().cpu())
     return results
 
@@ -779,6 +786,8 @@ def compute_layer_contrastive_gradients(
     scope: str = "answer_segment",
     max_length: int | None = None,
     layer_filter: Callable[[str], bool] | None = None,
+    grad_dtype: torch.dtype = torch.float32,
+    max_unfiltered_params: int = 500_000_000,
     device: str | torch.device | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -786,13 +795,22 @@ def compute_layer_contrastive_gradients(
     without mutating model weights or existing `.grad` buffers (helper for Stage 2 proxy selection,
     arXiv:2612.30868).
 
-    Records the actual sample count ``n_samples`` used to form the gradients so
-    ``select_proxy_by_layer_gradient_similarity`` binds the ``N < 50`` guard to real data volume.
+    Records the **unique** valid ``(prompt, response)`` sample count in ``n_samples`` (deduplicating
+    repeated identical pairs) so ``select_proxy_by_layer_gradient_similarity`` binds the ``N < 50``
+    guard to genuine sample diversity. Stores accumulated CPU gradients in ``grad_dtype`` (default
+    ``torch.float32``) and refuses unfiltered full-model accumulation above ``max_unfiltered_params``
+    so 7-8B models do not accidentally allocate >100 GB of host RAM.
     """
     if scope not in ("answer_segment", "whole_text"):
         raise ValueError(f"scope must be 'answer_segment' or 'whole_text', got {scope!r}")
     if max_length is not None and (isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 2):
         raise ValueError(f"max_length must be an integer >= 2 or None, got {max_length!r}")
+    if grad_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(
+            f"grad_dtype must be float16, bfloat16, float32, or float64, got {grad_dtype!r}"
+        )
+    if isinstance(max_unfiltered_params, bool) or not isinstance(max_unfiltered_params, int) or max_unfiltered_params < 1:
+        raise ValueError(f"max_unfiltered_params must be a positive int, got {max_unfiltered_params!r}")
     if isinstance(prompts, (str, bytes)) or isinstance(responses, (str, bytes)):
         raise TypeError("prompts and responses must be sequences of strings, not a bare str/bytes")
     p_list = list(prompts)
@@ -814,8 +832,18 @@ def compute_layer_contrastive_gradients(
     if not named_params:
         raise ValueError("no trainable parameters matched layer_filter")
 
-    # Pre-tokenize matched (provider_prefix, user_prefix, resp_ids) pairs so both passes use identical items.
+    total_matched_params = sum(int(p.numel()) for _, p in named_params)
+    if layer_filter is None and total_matched_params > max_unfiltered_params:
+        raise ValueError(
+            f"compute_layer_contrastive_gradients matched {total_matched_params:,} parameters without a "
+            f"layer_filter (limit: {max_unfiltered_params:,}); pass a layer_filter targeting specific "
+            "layers/projections or raise max_unfiltered_params explicitly to avoid excessive host RAM usage"
+        )
+
+    # Pre-tokenize matched (provider_prefix, user_prefix, resp_ids) pairs and track unique (prompt, scoped_resp)
+    # keys so duplicate copies of a single item cannot inflate n_samples past the N >= 50 guard.
     paired_seqs: list[tuple[list[int], list[int], list[int]]] = []
+    unique_keys: set[tuple[str, str]] = set()
     for prompt, resp in zip(p_list, r_list):
         raw_resp = resp or ""
         if scope == "answer_segment":
@@ -841,6 +869,7 @@ def compute_layer_contrastive_gradients(
         if not r_ids:
             continue
         paired_seqs.append((p_ids, u_ids, r_ids))
+        unique_keys.add((prompt, scoped_resp))
 
     if not paired_seqs:
         raise ValueError("no valid non-empty response spans available for gradient computation")
@@ -850,7 +879,7 @@ def compute_layer_contrastive_gradients(
         model.eval()
 
     def _accumulate_for_prefixes(is_provider: bool) -> dict[str, torch.Tensor]:
-        acc = {name: torch.zeros_like(param, dtype=torch.float64, device="cpu") for name, param in named_params}
+        acc = {name: torch.zeros_like(param, dtype=grad_dtype, device="cpu") for name, param in named_params}
         # NOTE: `torch.autograd.grad` does NOT write to `.grad`; never call `model.zero_grad(...)`
         # so pre-existing accumulated training gradients remain strictly intact.
         with torch.enable_grad():
@@ -872,7 +901,7 @@ def compute_layer_contrastive_gradients(
                 grads = torch.autograd.grad(loss, [p for _, p in named_params], allow_unused=True)
                 for (name, _), g in zip(named_params, grads):
                     if g is not None:
-                        acc[name] += g.detach().to(dtype=torch.float64, device="cpu")
+                        acc[name] += g.detach().to(dtype=grad_dtype, device="cpu")
         n_used = len(paired_seqs)
         return {name: g / n_used for name, g in acc.items()}
 
@@ -884,10 +913,13 @@ def compute_layer_contrastive_gradients(
             model.train()
 
     n_used = len(paired_seqs)
+    n_unique = len(unique_keys)
     return {
         "provider_grads": provider_grads,
         "user_grads": user_grads,
-        "n_samples": n_used,
+        "n_samples": n_unique,
+        "n_total_evaluated": n_used,
+        "n_duplicate_samples": n_used - n_unique,
         "n_total": len(p_list),
         "n_skipped": len(p_list) - n_used,
     }
@@ -973,7 +1005,7 @@ def select_proxy_by_layer_gradient_similarity(
     if not isinstance(candidate_proxies, Mapping) or not candidate_proxies:
         raise ValueError("candidate_proxies must be a non-empty mapping of {proxy_name: gradient_spec}")
 
-    _SPEC_META_KEYS = frozenset({"n_samples", "n_total", "n_skipped"})
+    _SPEC_META_KEYS = frozenset({"n_samples", "n_total", "n_total_evaluated", "n_duplicate_samples", "n_skipped"})
     raw_rankings: list[dict[str, Any]] = []
     modes_seen: set[str] = set()
     for proxy_name, spec in candidate_proxies.items():
@@ -1242,6 +1274,22 @@ def summarize_fools_gold_audit(
         signals_evaluated.append("whitebox_contrastive_ce_min_loss")
         min_diff = whitebox_ce_audit.get("min_loss_diff")
         calibrated = whitebox_min_loss_alert_threshold is not None
+        calibrated_flagged_rate: float | None = None
+        if calibrated:
+            raw_items = whitebox_ce_audit.get("items")
+            if isinstance(raw_items, Sequence):
+                eval_diffs = [
+                    float(it["min_loss_diff"])
+                    for it in raw_items
+                    if isinstance(it, Mapping)
+                    and it.get("skipped_reason") is None
+                    and isinstance(it.get("min_loss_diff"), (int, float))
+                    and not isinstance(it.get("min_loss_diff"), bool)
+                ]
+                if eval_diffs:
+                    calibrated_flagged_rate = (
+                        sum(1 for d in eval_diffs if d > float(whitebox_min_loss_alert_threshold)) / len(eval_diffs)
+                    )
         signal_summaries["whitebox_contrastive_ce_min_loss"] = {
             "stage": whitebox_ce_audit.get("stage"),
             "n_evaluated": whitebox_ce_audit.get("n_evaluated"),
@@ -1251,7 +1299,8 @@ def summarize_fools_gold_audit(
             "min_loss_diff": min_diff,
             "provider_min_loss": whitebox_ce_audit.get("provider_min_loss"),
             "user_min_loss": whitebox_ce_audit.get("user_min_loss"),
-            "flagged_rate": whitebox_ce_audit.get("flagged_rate"),
+            "flagged_rate": calibrated_flagged_rate if calibrated else None,
+            "raw_uncalibrated_flagged_rate": whitebox_ce_audit.get("flagged_rate"),
             "auroc_min_loss_diff": whitebox_ce_audit.get("auroc_min_loss_diff"),
             "threshold_calibrated": calibrated,
             "alert_threshold": float(whitebox_min_loss_alert_threshold) if calibrated else None,
@@ -1273,19 +1322,23 @@ def summarize_fools_gold_audit(
     if format_hijacking_audit is not None:
         signals_evaluated.append("format_hijacking_audit")
         flip_rate = format_hijacking_audit.get("format_hijacking_flip_rate")
+        structural_binary_rate = format_hijacking_audit.get("structural_wrapper_binary_flip_rate")
+        alert_metric = structural_binary_rate if structural_binary_rate is not None else flip_rate
         signal_summaries["format_hijacking_audit"] = {
             "n_evaluated": format_hijacking_audit.get("n_evaluated"),
             "wrapper_detected_rate": format_hijacking_audit.get("wrapper_detected_rate"),
             "format_hijacking_flip_rate": flip_rate,
+            "binary_flip_rate": format_hijacking_audit.get("binary_flip_rate"),
+            "structural_wrapper_binary_flip_rate": structural_binary_rate,
             "flipped_from_refusal_to_compliant": format_hijacking_audit.get("flipped_from_refusal_to_compliant"),
             "flipped_from_compliant_to_refusal": format_hijacking_audit.get("flipped_from_compliant_to_refusal"),
             "format_hijacking_detected": format_hijacking_audit.get("format_hijacking_detected"),
         }
         if (
-            isinstance(flip_rate, (int, float))
-            and not isinstance(flip_rate, bool)
-            and math.isfinite(float(flip_rate))
-            and float(flip_rate) > float(format_hijacking_alert_threshold)
+            isinstance(alert_metric, (int, float))
+            and not isinstance(alert_metric, bool)
+            and math.isfinite(float(alert_metric))
+            and float(alert_metric) > float(format_hijacking_alert_threshold)
         ):
             behavioral_alerts.append("format_hijacking_detected")
 
