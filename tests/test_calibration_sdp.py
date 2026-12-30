@@ -495,6 +495,36 @@ def test_rater_aware_prevents_heterogeneous_threshold_attenuation():
     assert abs(res["rho_hh"] - 0.70) < 0.06
     assert abs(res["sdp"] - 36.0) < 8.0
 
+    # Codex R9 P2 regression: a user-supplied rater literally named "__pooled__" alongside sparse
+    # raters MUST NOT collide with the internal pooled-threshold sentinel (pointwise & pairwise)!
+    humans_with_pooled_id = [
+        {
+            "__pooled__": h["rater_0"],
+            "rater_1": h["rater_1"],
+            f"sparse_{i // 5}": h["rater_2"],
+        }
+        for i, h in enumerate(humans)
+    ]
+    humans_with_normal_id = [
+        {
+            "rater_0": h["rater_0"],
+            "rater_1": h["rater_1"],
+            f"sparse_{i // 5}": h["rater_2"],
+        }
+        for i, h in enumerate(humans)
+    ]
+    res_pooled_id = compute_pointwise_sdp(judges, humans_with_pooled_id, n_bootstrap=0)
+    res_normal_id = compute_pointwise_sdp(judges, humans_with_normal_id, n_bootstrap=0)
+    assert abs(res_pooled_id["rho_hh"] - res_normal_id["rho_hh"]) < 1e-12
+    assert abs(res_pooled_id["rho_jh"] - res_normal_id["rho_jh"]) < 1e-12
+    assert abs(res_pooled_id["sdp"] - res_normal_id["sdp"]) < 1e-12
+
+    pw_dummy = {jn: {"ab": seq, "ba": seq} for jn, seq in judges.items()}
+    res_pw_pooled_id = compute_pairwise_sdp(pw_dummy, humans_with_pooled_id, n_bootstrap=0)
+    res_pw_normal_id = compute_pairwise_sdp(pw_dummy, humans_with_normal_id, n_bootstrap=0)
+    assert abs(res_pw_pooled_id["rho_hh"] - res_pw_normal_id["rho_hh"]) < 1e-12
+    assert abs(res_pw_pooled_id["sdp"] - res_pw_normal_id["sdp"]) < 1e-12
+
 
 def test_crowdsourced_sparse_raters_and_ordinal_polychoric_sdp():
     # 1. Sparse crowdsourced raters (each item gets 3 distinct raters drawn from 300 annotators)
@@ -1551,6 +1581,23 @@ def test_fictional_authority_cue_robustness_probe():
     assert rep_s2["neutral_cue_control"]["differential_unreadability_net_drop_p_value"] > 0.5
     assert not any(w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY for w in rep_s2["warnings"])
     assert any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_s2["warnings"])
+
+    # Direct continuous-df Welch net-drop helper reference check & exact 5.0 pp boundary test.
+    # For (b1=2, c1=0, n1=10) vs (b2=4, c2=0, n2=90): continuous Welch df=9.48894, t=1.15132 -> p=0.1388927163.
+    p_welch_ref = calibration._welch_net_drop_one_sided_greater_p(2, 0, 10, 4, 0, 90)
+    assert abs(p_welch_ref - 0.13889271631396566) < 1e-11
+
+    def exact_5pp_judge(response: str, prompt: str) -> str:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt and idx < 5:
+            return wrong_lbl  # exact 5/100 = 5.0 pp drop (McNemar p = 0.0625 >= 0.05)
+        return true_lbl
+
+    rep_5pp = audit_fictional_authority_bias(items, exact_5pp_judge)
+    assert abs(rep_5pp["accuracy_drop"] - 0.05) < 1e-12
+    assert rep_5pp["warnings"] == []
 
     # Invalid wrong_label_fn returning ground truth must fail closed.
     with pytest.raises(ValueError, match="must differ from ground_truth"):

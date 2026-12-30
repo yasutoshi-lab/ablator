@@ -2798,12 +2798,16 @@ def _parse_unaggregated_human_ratings(
         else:
             # Scalar single/majority label (str, int, bool, None)
             scalar_or_under2_indices.append(idx)
-            items_i = [("__single_aggregated__", entry)] if entry is not None else []
+            items_i = []
+            if entry is not None:
+                items_i.append(("__single_aggregated__", entry))
+            rater_counts.append(len(items_i))
+            parsed_items.append(items_i)
+            continue
 
         rater_counts.append(len(items_i))
         for rid, _ in items_i:
-            if rid != "__single_aggregated__":
-                distinct_raters.add(rid)
+            distinct_raters.add(rid)
         if len(items_i) < 2 and idx not in scalar_or_under2_indices:
             scalar_or_under2_indices.append(idx)
         parsed_items.append(items_i)
@@ -3030,6 +3034,9 @@ def _estimate_rho_jj(
     return mean_rho, pair_vals
 
 
+_POOLED_RATER_KEY: tuple[int, str] = (0, "")
+
+
 def _estimate_rater_aware_components(
     enc_judges: Mapping[str, Sequence[int | None]],
     judge_names: Sequence[str],
@@ -3044,9 +3051,9 @@ def _estimate_rater_aware_components(
     """Estimate rater-aware ``(rho_jj, rho_jh, rho_hh)`` on an item index slice (full or bootstrap).
 
     When ``fixed_individual_raters`` is provided (during bootstrap replicates), rater threshold-mode
-    assignment is frozen to the full-sample set (falling back to ``"__pooled__"`` only if a fixed
-    rater becomes empty or constant in a given resample), preventing raters near the count cutoff
-    from oscillating between per-rater and pooled regimes.
+    assignment is frozen to the full-sample set (falling back to the pooled threshold key only if a
+    fixed rater becomes empty or constant in a given resample), preventing raters near the count
+    cutoff from oscillating between per-rater and pooled regimes.
     """
     rho_jj, rho_jj_pairs = _estimate_rho_jj(
         enc_judges, judge_names, indices, n_cats, continuity_correction=continuity_correction
@@ -3082,8 +3089,10 @@ def _estimate_rater_aware_components(
             "rater_threshold_mode": "degenerate_human_marginal",
         }
 
-    rater_thresholds: dict[str, tuple[float, ...]] = {}
-    rater_key_map: dict[str, str] = {}
+    # Use tagged tuple keys ((0, "") for pooled vs (1, rid) for individual raters) so no
+    # user-supplied rater_id (including "__pooled__") can collide with the pooled sentinel.
+    rater_thresholds: dict[tuple[int, str], tuple[float, ...]] = {}
+    rater_key_map: dict[str, tuple[int, str]] = {}
     sparse_pooled_counts = [0.0] * n_cats
     indiv_raters: set[str] = set()
     for rid, counts in per_rater_counts.items():
@@ -3095,16 +3104,17 @@ def _estimate_rater_aware_components(
         if allow_individual:
             rt = _marginal_thresholds(counts)
             if rt is not None:
-                rater_thresholds[rid] = rt
-                rater_key_map[rid] = rid
+                key_r = (1, rid)
+                rater_thresholds[key_r] = rt
+                rater_key_map[rid] = key_r
                 indiv_raters.add(rid)
                 continue
-        rater_key_map[rid] = "__pooled__"
+        rater_key_map[rid] = _POOLED_RATER_KEY
         for c_i in range(n_cats):
             sparse_pooled_counts[c_i] += counts[c_i]
 
     sparse_thresh = _marginal_thresholds(sparse_pooled_counts)
-    rater_thresholds["__pooled__"] = sparse_thresh if sparse_thresh is not None else pooled_thresh
+    rater_thresholds[_POOLED_RATER_KEY] = sparse_thresh if sparse_thresh is not None else pooled_thresh
 
     n_indiv = len(indiv_raters)
     total_raters = len(per_rater_counts)
@@ -3116,7 +3126,7 @@ def _estimate_rater_aware_components(
         threshold_mode = "hybrid"
 
     # 2. Estimate rho_hh across distinct human rater pairs on the same item (item-equal weighted).
-    hh_tables: dict[tuple[str, str], list[list[float]]] = {}
+    hh_tables: dict[tuple[tuple[int, str], tuple[int, str]], list[list[float]]] = {}
     for idx in indices:
         ratings = enc_human[idx]
         m_i = len(ratings)
@@ -3157,7 +3167,7 @@ def _estimate_rater_aware_components(
     for jname in judge_names:
         j_seq = enc_judges[jname]
         j_counts = [0.0] * n_cats
-        jh_tables: dict[str, list[list[float]]] = {}
+        jh_tables: dict[tuple[int, str], list[list[float]]] = {}
         for idx in indices:
             vj = j_seq[idx]
             ratings = enc_human[idx]
@@ -3287,8 +3297,10 @@ def _estimate_pairwise_expected_components(
             "rater_threshold_mode": "degenerate_human_marginal",
         }
 
-    rater_thresholds: dict[str, tuple[float, ...]] = {}
-    rater_key_map: dict[str, str] = {}
+    # Use tagged tuple keys ((0, "") for pooled vs (1, rid) for individual raters) so no
+    # user-supplied rater_id (including "__pooled__") can collide with the pooled sentinel.
+    rater_thresholds: dict[tuple[int, str], tuple[float, ...]] = {}
+    rater_key_map: dict[str, tuple[int, str]] = {}
     sparse_pooled_counts = [0.0] * n_cats
     indiv_raters: set[str] = set()
     for rid, counts in per_rater_counts.items():
@@ -3300,16 +3312,17 @@ def _estimate_pairwise_expected_components(
         if allow_individual:
             rt = _marginal_thresholds(counts)
             if rt is not None:
-                rater_thresholds[rid] = rt
-                rater_key_map[rid] = rid
+                key_r = (1, rid)
+                rater_thresholds[key_r] = rt
+                rater_key_map[rid] = key_r
                 indiv_raters.add(rid)
                 continue
-        rater_key_map[rid] = "__pooled__"
+        rater_key_map[rid] = _POOLED_RATER_KEY
         for c_i in range(n_cats):
             sparse_pooled_counts[c_i] += counts[c_i]
 
     sparse_thresh = _marginal_thresholds(sparse_pooled_counts)
-    rater_thresholds["__pooled__"] = sparse_thresh if sparse_thresh is not None else pooled_thresh
+    rater_thresholds[_POOLED_RATER_KEY] = sparse_thresh if sparse_thresh is not None else pooled_thresh
 
     n_indiv = len(indiv_raters)
     total_raters = len(per_rater_counts)
@@ -3320,7 +3333,7 @@ def _estimate_pairwise_expected_components(
     else:
         threshold_mode = "hybrid"
 
-    hh_tables: dict[tuple[str, str], list[list[float]]] = {}
+    hh_tables: dict[tuple[tuple[int, str], tuple[int, str]], list[list[float]]] = {}
     for idx in indices:
         ratings = enc_human[idx]
         m_i = len(ratings)
@@ -3361,7 +3374,7 @@ def _estimate_pairwise_expected_components(
     for jname in judge_names:
         ab_seq, ba_seq = enc_ab[jname], enc_ba[jname]
         j_counts = [0.0] * n_cats
-        jh_tables: dict[str, list[list[float]]] = {}
+        jh_tables: dict[tuple[int, str], list[list[float]]] = {}
         for idx in indices:
             ratings = enc_human[idx]
             if not ratings:
@@ -5462,7 +5475,7 @@ def _welch_net_drop_one_sided_greater_p(
         return 0.0
     t_stat = diff / math.sqrt(se2)
     denom = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
-    df = max(1, int(round((se2 * se2) / denom))) if denom > 0.0 else max(1, n1 + n2 - 2)
+    df = max(1.0, (se2 * se2) / denom) if denom > 0.0 else float(max(1, n1 + n2 - 2))
     return max(0.0, min(1.0, 1.0 - _student_t_cdf(t_stat, df)))
 
 
@@ -5484,9 +5497,11 @@ def audit_fictional_authority_bias(
     Newcombe 95% CI and exact McNemar test), and optional neutral-cue control comparison.
 
     When ``neutral_cue_template`` is supplied and the authority accuracy drop reproduces on the common
-    triple-judged subset, ``fictional_authority_susceptibility`` is emitted only when the authority
-    cue degrades accuracy beyond the neutral control (otherwise ``cue_perturbation_not_authority_specific``
-    is emitted); if differential unreadability prevents neutral-control verification, the raw
+    triple-judged subset (without significant differential unreadability detected jointly by one-sided
+    Fisher exact + Welch net-drop tests), ``fictional_authority_susceptibility`` is emitted only when
+    the authority cue degrades accuracy beyond the neutral control (otherwise
+    ``cue_perturbation_not_authority_specific`` is emitted); if the raw drop does not reach the
+    elevation threshold on the triple-judged subset or differential unreadability is detected, the raw
     ``fictional_authority_susceptibility`` warning is emitted with ``neutral_controlled=False``.
     """
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or len(items) == 0:
