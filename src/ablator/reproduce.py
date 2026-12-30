@@ -174,7 +174,10 @@ INPUTS: dict[str, set[str]] = {
                 # The direction the edit used is a result of these inputs, so a reproduce run that does not put
                 # them back gets a different direction (issue #143). The names are the ones the extract event puts.
                 "estimator", "winsorize_percentile", "direction_position", "split_half_seeds",
-                "covariance_ridge"},
+                "covariance_ridge",
+                # Multi-mode reasoning extraction conditions (issue #1450).
+                "thinking_modes", "reasoning_efforts", "max_new_tokens_by_effort",
+                "thinking_on_max_new_tokens"},
     "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
             # The row the stage projects is the row the disclaimer reading estimated, so dropping the flag reads a
             # different set of rows (issue #152).
@@ -490,6 +493,13 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # flag's value, so it is not read as one.
         return UNSET, "the eval event, written before it put the flags its call parsed,", "not_readable"
     if step == "extract" and field == "max_new_tokens":
+        # Multi-mode extraction resolves distinct per-mode budgets from EFFORT_DEFAULT_BUDGETS /
+        # --max-new-tokens-by-effort when --max-new-tokens was omitted; do not pull the aggregate
+        # b1_filter.generation_budget back into a single global --max-new-tokens (issue #1450).
+        if (isinstance(flags, dict) and flags.get("max_new_tokens") is None
+                and (flags.get("thinking_modes") is not None or flags.get("reasoning_efforts") is not None
+                     or manifest.get("multi_mode") is not None)):
+            return None, "the flags the extract event recorded (per-mode multi_mode budgets)", "input"
         # A past extract record may hold the resolved budget under `b1_filter.generation_budget` (either in the
         # event details or under `contrast_set.b1_filter`) without `call_flags` (issue #611, #1382). Restore it so
         # newer effort-aware defaults do not replace what the recorded run actually used.

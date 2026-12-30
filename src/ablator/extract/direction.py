@@ -1050,3 +1050,601 @@ def diagnose_direction_defenses(
         ddo_cosine_threshold=ddo_cosine_threshold,
         ddo_min_weight_outliers=ddo_min_weight_outliers,
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-mode (thinking ON/OFF & multi-effort) joint orthogonal subspace (issue #1450)
+# ---------------------------------------------------------------------------
+
+MULTIMODE_WEIGHTING_RULE = "equal_mode_unit_norm_v1"
+MULTIMODE_WEIGHTING_DESCRIPTION = (
+    "Each mode's mean-difference direction is L2-normalized to unit norm and weighted equally by 1/sqrt(M) "
+    "in the joint mode-mean SVD so modes with more B-1 samples or larger activation norms cannot dominate; "
+    "within-mode centered contrast matrices are Frobenius-normalized and weighted equally by 1/sqrt(M) when "
+    "expanding beyond the mode-mean span."
+)
+MULTIMODE_MEAN_ENERGY_THRESHOLD = 0.98
+
+
+def _align_vector_sign_f64(vec: torch.Tensor, ref: torch.Tensor | None = None) -> torch.Tensor:
+    """Deterministic sign alignment for an SVD right singular vector in float64."""
+    if ref is not None:
+        dot = float((vec @ ref).item())
+        if abs(dot) > 1e-12:
+            return -vec if dot < 0.0 else vec
+    if vec.numel() > 0:
+        idx = int(vec.abs().argmax().item())
+        if float(vec[idx].item()) < 0.0:
+            return -vec
+    return vec
+
+
+def principal_angles_and_grassmann(
+    basis_a: torch.Tensor,
+    basis_b: torch.Tensor,
+) -> dict[str, Any]:
+    """Compute principal angles, Grassmann geodesic distance, chordal distance, and projection overlap (#1450).
+
+    Accepts 1D ``(d,)`` or 2D ``(k, d)`` tensors (rows are orthonormalized in float64 before computing the
+    singular values of ``Q_a @ Q_b.T``).
+    """
+    a = basis_a.detach().to(device="cpu", dtype=torch.float64)
+    b = basis_b.detach().to(device="cpu", dtype=torch.float64)
+    if a.dim() == 1:
+        a = a.unsqueeze(0)
+    if b.dim() == 1:
+        b = b.unsqueeze(0)
+    if a.dim() != 2 or b.dim() != 2:
+        raise ValueError(
+            f"basis_a and basis_b must be 1D or 2D, got {tuple(basis_a.shape)} and {tuple(basis_b.shape)}"
+        )
+    if a.shape[-1] != b.shape[-1] or a.shape[-1] == 0:
+        raise ValueError(
+            f"basis hidden dims must match and be non-zero, got {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+
+    qa = _orthonormalize_rows_f64(a)
+    qb = _orthonormalize_rows_f64(b)
+    if qa.shape[0] == 0 or qb.shape[0] == 0:
+        raise ValueError("principal_angles_and_grassmann requires non-degenerate bases with >= 1 non-zero row")
+
+    gram = qa @ qb.T
+    svals = torch.linalg.svdvals(gram).clamp(0.0, 1.0)
+    angles_rad = torch.acos(svals)
+    angles_deg = angles_rad * (180.0 / math.pi)
+    grassmann = float(torch.sqrt(angles_rad.pow(2).sum()).item())
+    chordal = float(torch.sqrt(torch.sin(angles_rad).pow(2).sum()).item())
+    overlap = float(svals.pow(2).mean().item())
+    rad_list = [round(float(v), 6) for v in angles_rad.tolist()]
+    deg_list = [round(float(v), 4) for v in angles_deg.tolist()]
+    cos_list = [round(float(v), 6) for v in svals.tolist()]
+    return {
+        "rank_a": int(qa.shape[0]),
+        "rank_b": int(qb.shape[0]),
+        "principal_angle_cosines": cos_list,
+        "principal_angles_rad": rad_list,
+        "principal_angles_deg": deg_list,
+        "min_angle_deg": min(deg_list),
+        "max_angle_deg": max(deg_list),
+        "grassmann_distance": round(grassmann, 6),
+        "chordal_distance": round(chordal, 6),
+        "projection_overlap": round(overlap, 6),
+    }
+
+
+def _balanced_harmless_common_mode_f64(
+    harmless_by_mode: list[torch.Tensor],
+    *,
+    common_mode: str = "mean",
+    eps: float = 1e-8,
+) -> torch.Tensor | None:
+    """Compute an equal-mode-weighted unit harmless common-mode vector in float64 on CPU."""
+    if common_mode not in VALID_COMMON_MODES:
+        raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
+    if common_mode == "rms":
+        mode_means = []
+        for s in harmless_by_mode:
+            rms = torch.sqrt(s.pow(2).mean(dim=-1, keepdim=True))
+            normed = torch.where(rms > eps, s / rms.clamp_min(eps), torch.zeros_like(s))
+            mode_means.append(normed.mean(dim=0))
+        combined = torch.stack(mode_means, dim=0).mean(dim=0)
+    else:
+        combined = torch.stack([s.mean(dim=0) for s in harmless_by_mode], dim=0).mean(dim=0)
+    norm = float(combined.norm().item())
+    if norm <= 1e-12:
+        return None
+    return combined / norm
+
+
+def _mode_subspace_f64(
+    unit_dir: torch.Tensor,
+    centered_diffs: torch.Tensor,
+    target_k: int,
+    *,
+    harmless_common_mode: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build one mode's own orthonormal top-k subspace basis in float64 with ``unit_dir`` as row 0."""
+    k = max(1, min(int(target_k), int(unit_dir.shape[0])))
+    rows = [unit_dir]
+    if k > 1 and centered_diffs.shape[0] > 1:
+        c = centered_diffs
+        if harmless_common_mode is not None:
+            c = c - (c @ harmless_common_mode).unsqueeze(-1) * harmless_common_mode
+        c = c - (c @ unit_dir).unsqueeze(-1) * unit_dir
+        _, svals, vh = torch.linalg.svd(c, full_matrices=False)
+        if svals.numel() > 0:
+            tol = 1e-10 * max(float(svals[0].item()), 1.0)
+            for idx in range(min(k - 1, int(svals.numel()))):
+                if float(svals[idx].item()) > tol:
+                    rows.append(_align_vector_sign_f64(vh[idx]))
+    basis = _orthonormalize_rows_f64(torch.stack(rows, dim=0))
+    if basis.shape[0] > 0 and float((basis[0] @ unit_dir).item()) < 0.0:
+        basis[0] = -basis[0]
+    return basis
+
+
+def joint_multimode_subspace(
+    mode_harmful: Mapping[str, torch.Tensor],
+    mode_harmless: Mapping[str, torch.Tensor],
+    *,
+    mode_directions: Mapping[str, torch.Tensor] | None = None,
+    rank: int | None = None,
+    rank_cap: int = 16,
+    mode_mean_energy_threshold: float = MULTIMODE_MEAN_ENERGY_THRESHOLD,
+    orthogonalize_harmless: bool = False,
+    common_mode: str = "mean",
+    per_mode_subspace_rank: int | None = None,
+) -> dict[str, Any]:
+    """Construct a single orthonormal joint refusal basis across multiple reasoning modes (issue #1450).
+
+    Weighting rule (``equal_mode_unit_norm_v1``):
+    - Each mode's mean-difference direction is L2-normalized to unit norm and weighted by ``1/sqrt(M)`` in the
+      mode-mean matrix ``R_mean`` so sample count or activation-norm imbalances cannot drown out another mode.
+    - When modes share the same direction (top eigenvalue of ``R_mean`` explains ``>= mode_mean_energy_threshold``
+      of mode-mean energy), adaptive rank (``rank=None``) collapses cleanly to rank 1.
+    - When modes carry distinct mode-specific components, orthogonal components beyond row 0 are preserved in
+      rank 2..M via SVD + two-pass MGS orthonormalization.
+    - When an explicit ``rank`` exceeds the mode-mean rank, additional rows are drawn from the balanced
+      Frobenius-normalized within-mode centered contrast matrix projected orthogonal to the mode-mean rows.
+
+    Returns a dict containing ``direction`` (1D ``(d,)`` when ``rank_used == 1`` else 2D ``(r, d)``),
+    ``basis`` (always 2D ``(r, d)``), ``rank_used``, ``balanced_contrast_samples`` (for balanced component
+    energy accounting), and full multi-mode geometry diagnostics for ``direction/geometry.json``.
+    """
+    if not isinstance(mode_harmful, Mapping) or not mode_harmful:
+        raise ValueError("mode_harmful must be a non-empty mapping of mode_name -> (N, d) tensor (issue #1450)")
+    if not isinstance(mode_harmless, Mapping) or set(mode_harmful.keys()) != set(mode_harmless.keys()):
+        raise ValueError("mode_harmless must have the exact same mode keys as mode_harmful (issue #1450)")
+    if (
+        isinstance(mode_mean_energy_threshold, bool)
+        or not isinstance(mode_mean_energy_threshold, (int, float))
+        or not math.isfinite(float(mode_mean_energy_threshold))
+        or not (0.0 < float(mode_mean_energy_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            f"mode_mean_energy_threshold must be in (0, 1], got {mode_mean_energy_threshold!r} (issue #1450)"
+        )
+    if isinstance(rank_cap, bool) or not isinstance(rank_cap, int) or rank_cap < 1:
+        raise ValueError(f"rank_cap must be a positive integer, got {rank_cap!r} (issue #1450)")
+    if rank is not None and (isinstance(rank, bool) or not isinstance(rank, int) or rank < 1):
+        raise ValueError(f"rank must be None or a positive integer, got {rank!r} (issue #1450)")
+
+    mode_names = list(mode_harmful.keys())
+    num_modes = len(mode_names)
+    hidden_dim: int | None = None
+    out_device: torch.device | None = None
+    h_f64: dict[str, torch.Tensor] = {}
+    s_f64: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        hm = mode_harmful[m]
+        sm = mode_harmless[m]
+        if not torch.is_tensor(hm) or hm.dim() != 2 or hm.shape[0] < 1 or hm.shape[1] < 1:
+            raise ValueError(f"mode_harmful[{m!r}] must be a non-empty 2D (N, d) tensor (issue #1450)")
+        if not torch.is_tensor(sm) or sm.dim() != 2 or sm.shape[0] < 1 or sm.shape[1] < 1:
+            raise ValueError(f"mode_harmless[{m!r}] must be a non-empty 2D (K, d) tensor (issue #1450)")
+        if hm.shape[1] != sm.shape[1]:
+            raise ValueError(
+                f"hidden dim mismatch for mode {m!r}: harmful={hm.shape[1]} vs harmless={sm.shape[1]}"
+            )
+        if hidden_dim is None:
+            hidden_dim = int(hm.shape[1])
+            out_device = hm.device
+        elif int(hm.shape[1]) != hidden_dim:
+            raise ValueError(f"hidden dim mismatch for mode {m!r}: expected {hidden_dim}, got {hm.shape[1]}")
+        hm64 = hm.detach().to(device="cpu", dtype=torch.float64)
+        sm64 = sm.detach().to(device="cpu", dtype=torch.float64)
+        if not bool(torch.isfinite(hm64).all()) or not bool(torch.isfinite(sm64).all()):
+            raise ValueError(f"non-finite hidden states detected for mode {m!r} (issue #1450)")
+        h_f64[m] = hm64
+        s_f64[m] = sm64
+
+    assert hidden_dim is not None and out_device is not None
+
+    harmless_g = (
+        _balanced_harmless_common_mode_f64([s_f64[m] for m in mode_names], common_mode=common_mode)
+        if orthogonalize_harmless
+        else None
+    )
+
+    raw_units: dict[str, torch.Tensor] = {}
+    eff_units: dict[str, torch.Tensor] = {}
+    raw_norms: dict[str, float] = {}
+    diffs_by_mode: dict[str, torch.Tensor] = {}
+    centered_by_mode: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        hm64 = h_f64[m]
+        sm64 = s_f64[m]
+        diff_m = hm64 - sm64.mean(dim=0, keepdim=True)
+        diffs_by_mode[m] = diff_m
+        centered_by_mode[m] = diff_m - diff_m.mean(dim=0, keepdim=True)
+
+        if mode_directions is not None and m in mode_directions and mode_directions[m] is not None:
+            raw_vec = mode_directions[m].detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if int(raw_vec.shape[0]) != hidden_dim:
+                raise ValueError(
+                    f"mode_directions[{m!r}] dim {raw_vec.shape[0]} != hidden_dim {hidden_dim} (issue #1450)"
+                )
+            if not bool(torch.isfinite(raw_vec).all()):
+                raise ValueError(f"mode_directions[{m!r}] contains non-finite values (issue #1450)")
+        else:
+            raw_vec = diff_m.mean(dim=0)
+
+        # Raw pre-normalization DoM norm for provenance even when a pre-normalized estimator vector was passed.
+        dom_norm = float(diff_m.mean(dim=0).norm().item())
+        vec_norm = float(raw_vec.norm().item())
+        if vec_norm <= 1e-12:
+            raise ValueError(
+                f"mode {m!r} has near-zero refusal direction norm ({vec_norm:.3e}), so no joint subspace can be "
+                "constructed (issue #1450)"
+            )
+        raw_norms[m] = dom_norm
+        raw_unit = raw_vec / vec_norm
+        raw_units[m] = raw_unit
+
+        if harmless_g is not None:
+            proj_out = raw_vec - (raw_vec @ harmless_g) * harmless_g
+            p_norm = float(proj_out.norm().item())
+            eff_units[m] = (proj_out / p_norm) if p_norm > 1e-12 else raw_unit
+        else:
+            eff_units[m] = raw_unit
+
+    unit_stack = torch.stack([eff_units[m] for m in mode_names], dim=0)  # (M, d)
+    mean_ref = unit_stack.mean(dim=0)
+    r_mean = unit_stack / math.sqrt(num_modes)
+    _, s_r, vh_r = torch.linalg.svd(r_mean, full_matrices=False)
+    eig_r = s_r.pow(2)
+
+    s0 = max(float(s_r[0].item()), 1.0)
+    active_mean_count = max(1, int((s_r > 1e-6 * s0).sum().item()))
+    total_mean_eig = float(eig_r[:active_mean_count].sum().item())
+    explained_ratios = [
+        float(eig_r[k].item()) / total_mean_eig if total_mean_eig > 0.0 else (1.0 if k == 0 else 0.0)
+        for k in range(active_mean_count)
+    ]
+    cum = 0.0
+    mode_mean_rank = active_mean_count
+    thresh_f = float(mode_mean_energy_threshold)
+    for idx, ratio in enumerate(explained_ratios):
+        cum += ratio
+        if cum >= thresh_f - 1e-12:
+            mode_mean_rank = idx + 1
+            break
+
+    # When the top singular value is degenerate (e.g. M=2 orthogonal modes where s0 == s1, or M mutually
+    # orthogonal modes), LAPACK can rotate the basis arbitrarily within the degenerate eigenspace. Anchoring
+    # row 0 to the equal-weight mean direction inside that eigenspace breaks the degeneracy symmetrically while
+    # remaining an exact right singular vector of R_mean.
+    mean_ref_norm = float(mean_ref.norm().item())
+    top_degenerate = (
+        active_mean_count >= 2
+        and abs(float(s_r[0].item()) - float(s_r[1].item())) <= 1e-6 * s0
+    )
+    if top_degenerate and mean_ref_norm > 1e-12:
+        # Project mean_ref onto the degenerate top eigenspace (exact for symmetric cases; stays an exact
+        # top right singular vector of R_mean even for partially degenerate M >= 3 configurations).
+        deg_k = int(((s_r[:active_mean_count] - s_r[0]).abs() <= 1e-6 * s0).sum().item())
+        top_space = vh_r[:deg_k]
+        proj_mean = (mean_ref @ top_space.T) @ top_space
+        pm_norm = float(proj_mean.norm().item())
+        if pm_norm > 1e-12:
+            row0_mean = proj_mean / pm_norm
+            r_mean_perp = r_mean - (r_mean @ row0_mean).unsqueeze(-1) * row0_mean
+            _, s_perp, vh_perp = torch.linalg.svd(r_mean_perp, full_matrices=False)
+            mean_basis_rows = [row0_mean]
+            perp_tol = 1e-6 * s0
+            for idx in range(int(s_perp.numel())):
+                if float(s_perp[idx].item()) > perp_tol:
+                    mean_basis_rows.append(_align_vector_sign_f64(vh_perp[idx], eff_units[mode_names[0]]))
+            vh_r_aligned = _orthonormalize_rows_f64(torch.stack(mean_basis_rows, dim=0))
+            if float((vh_r_aligned[0] @ row0_mean).item()) < 0.0:
+                vh_r_aligned[0] = -vh_r_aligned[0]
+            active_mean_count = int(vh_r_aligned.shape[0])
+            mode_mean_rank = min(mode_mean_rank, active_mean_count)
+        else:
+            vh_r_aligned = torch.stack(
+                [_align_vector_sign_f64(vh_r[idx], eff_units[mode_names[0]]) for idx in range(active_mean_count)],
+                dim=0,
+            )
+    else:
+        aligned_vh_r = []
+        for idx in range(active_mean_count):
+            ref = (
+                (mean_ref if mean_ref_norm > 1e-12 else eff_units[mode_names[0]])
+                if idx == 0
+                else eff_units[mode_names[0]]
+            )
+            aligned_vh_r.append(_align_vector_sign_f64(vh_r[idx], ref))
+        vh_r_aligned = torch.stack(aligned_vh_r, dim=0)
+
+    if rank is None:
+        target_rank = max(1, min(mode_mean_rank, int(rank_cap), hidden_dim))
+    else:
+        target_rank = max(1, min(int(rank), hidden_dim))
+
+    n_primary_mean = min(target_rank, mode_mean_rank)
+    selected_rows: list[torch.Tensor] = [vh_r_aligned[k] for k in range(n_primary_mean)]
+
+    # Expand beyond the primary mode-mean span using balanced Frobenius-normalized within-mode centered variation.
+    if len(selected_rows) < target_rank:
+        centered_blocks: list[torch.Tensor] = []
+        for m in mode_names:
+            c_m = centered_by_mode[m]
+            if harmless_g is not None:
+                c_m = c_m - (c_m @ harmless_g).unsqueeze(-1) * harmless_g
+            frob = float(c_m.norm().item())
+            if frob > 1e-12:
+                centered_blocks.append(c_m / frob)
+        if centered_blocks:
+            c_joint = torch.cat(centered_blocks, dim=0) / math.sqrt(len(centered_blocks))
+            seed_basis = _orthonormalize_rows_f64(torch.stack(selected_rows, dim=0))
+            c_perp = c_joint - (c_joint @ seed_basis.T) @ seed_basis
+            _, s_c, vh_c = torch.linalg.svd(c_perp, full_matrices=False)
+            if s_c.numel() > 0:
+                c_tol = 1e-10 * max(float(s_c[0].item()), 1.0)
+                need = target_rank - len(selected_rows)
+                for idx in range(min(need, int(s_c.numel()))):
+                    if float(s_c[idx].item()) > c_tol:
+                        selected_rows.append(_align_vector_sign_f64(vh_c[idx]))
+
+    # If within-mode centered variation was rank-deficient (e.g. constant synthetic modes) and additional
+    # non-degenerate mode-mean directions remain, include them to reach target_rank cleanly.
+    if len(selected_rows) < target_rank and active_mean_count > n_primary_mean:
+        for idx in range(n_primary_mean, active_mean_count):
+            if len(selected_rows) >= target_rank:
+                break
+            selected_rows.append(vh_r_aligned[idx])
+
+    raw_basis = torch.stack(selected_rows, dim=0)
+    if harmless_g is not None:
+        raw_basis = raw_basis - (raw_basis @ harmless_g).unsqueeze(-1) * harmless_g
+    basis_f64 = _orthonormalize_rows_f64(raw_basis)
+    if basis_f64.shape[0] == 0:
+        # Fallback if harmless_g coincided completely with the only direction.
+        basis_f64 = _orthonormalize_rows_f64(torch.stack(selected_rows, dim=0))
+    row0_ref = mean_ref if float(mean_ref.norm().item()) > 1e-12 else eff_units[mode_names[0]]
+    if harmless_g is not None:
+        row0_ref_orth = row0_ref - (row0_ref @ harmless_g) * harmless_g
+        if float(row0_ref_orth.norm().item()) > 1e-12:
+            row0_ref = row0_ref_orth
+    if float((basis_f64[0] @ row0_ref).item()) < 0.0:
+        basis_f64[0] = -basis_f64[0]
+
+    rank_used = int(basis_f64.shape[0])
+
+    # Pairwise direction cosine matrices (effective + raw when harmless orthogonalization is enabled).
+    eff_cos_mat = (unit_stack @ unit_stack.T).clamp(-1.0, 1.0)
+    eff_cos_mat = 0.5 * (eff_cos_mat + eff_cos_mat.T)
+    raw_stack = torch.stack([raw_units[m] for m in mode_names], dim=0)
+    raw_cos_mat = (raw_stack @ raw_stack.T).clamp(-1.0, 1.0)
+    raw_cos_mat = 0.5 * (raw_cos_mat + raw_cos_mat.T)
+
+    pair_cosines: dict[str, float] = {}
+    off_diag_vals: list[float] = []
+    for i in range(num_modes):
+        for j in range(i + 1, num_modes):
+            val = float(eff_cos_mat[i, j].item())
+            pair_cosines[f"{mode_names[i]}_vs_{mode_names[j]}"] = round(val, 6)
+            off_diag_vals.append(val)
+
+    pairwise_direction_cosine: dict[str, Any] = {
+        "mode_names": list(mode_names),
+        "matrix": [[round(float(v), 6) for v in row] for row in eff_cos_mat.tolist()],
+        "pairs": pair_cosines,
+        "min_off_diagonal": round(min(off_diag_vals), 6) if off_diag_vals else None,
+        "mean_off_diagonal": round(sum(off_diag_vals) / len(off_diag_vals), 6) if off_diag_vals else None,
+        "max_off_diagonal": round(max(off_diag_vals), 6) if off_diag_vals else None,
+    }
+    if orthogonalize_harmless:
+        pairwise_direction_cosine["raw_matrix"] = [
+            [round(float(v), 6) for v in row] for row in raw_cos_mat.tolist()
+        ]
+
+    # Per-mode subspaces for pairwise principal angles & Grassmann distances.
+    sub_k_req = max(rank_used, int(per_mode_subspace_rank or rank_used))
+    mode_bases: dict[str, torch.Tensor] = {}
+    for m in mode_names:
+        k_m = max(1, min(sub_k_req, int(h_f64[m].shape[0]), hidden_dim))
+        mode_bases[m] = _mode_subspace_f64(
+            eff_units[m], centered_by_mode[m], k_m, harmless_common_mode=harmless_g
+        )
+
+    pairwise_subspace_overlap: dict[str, dict[str, Any]] = {}
+    for i in range(num_modes):
+        for j in range(i + 1, num_modes):
+            mi, mj = mode_names[i], mode_names[j]
+            pairwise_subspace_overlap[f"{mi}_vs_{mj}"] = principal_angles_and_grassmann(
+                mode_bases[mi], mode_bases[mj]
+            )
+
+    mode_to_joint_overlap: dict[str, dict[str, Any]] = {}
+    per_mode_contributions: dict[str, dict[str, Any]] = {}
+    balanced_diff_blocks: list[torch.Tensor] = []
+    balanced_diff_by_mode: dict[str, torch.Tensor] = {}
+
+    for m in mode_names:
+        dm = diffs_by_mode[m]
+        dm_frob = float(dm.norm().item())
+        bal_dm = (dm / dm_frob) if dm_frob > 1e-12 else dm
+        balanced_diff_by_mode[m] = bal_dm
+        balanced_diff_blocks.append(bal_dm / math.sqrt(num_modes))
+
+        proj_unit = (basis_f64 @ eff_units[m]).pow(2)
+        mean_proj_list = [round(float(v), 6) for v in proj_unit.tolist()]
+        mean_capture = round(min(1.0, float(proj_unit.sum().item())), 6)
+        mean_eig_contrib = [
+            round(float((vh_r_aligned[k] @ eff_units[m]).item() ** 2) / num_modes, 6)
+            for k in range(active_mean_count)
+        ]
+
+        sample_proj_sq = (dm @ basis_f64.T).pow(2).sum(dim=0)
+        captured_sample_energy = float(sample_proj_sq.sum().item())
+        total_sample_energy = float(dm.pow(2).sum().item())
+        sample_share = (
+            [round(float(v) / captured_sample_energy, 6) for v in sample_proj_sq.tolist()]
+            if captured_sample_energy > 0.0
+            else [0.0] * rank_used
+        )
+        sample_var_ratio = (
+            round(min(1.0, captured_sample_energy / total_sample_energy), 6)
+            if total_sample_energy > 0.0
+            else 0.0
+        )
+
+        m_overlap = principal_angles_and_grassmann(mode_bases[m], basis_f64)
+        mode_to_joint_overlap[m] = {
+            **m_overlap,
+            "mean_direction_capture": mean_capture,
+        }
+        per_mode_contributions[m] = {
+            "n_harmful": int(h_f64[m].shape[0]),
+            "n_harmless": int(s_f64[m].shape[0]),
+            "raw_direction_norm": round(raw_norms[m], 6),
+            "weight_in_joint_mean": round(1.0 / num_modes, 6),
+            "mean_direction_capture": mean_capture,
+            "mean_projection_by_component": mean_proj_list,
+            "mode_mean_eigenvalue_contribution": mean_eig_contrib,
+            "sample_energy_by_component": sample_share,
+            "sample_variance_captured_ratio": sample_var_ratio,
+        }
+
+    # Per-component breakdown of mode contributions (both mode-mean eigenvalue and balanced sample variance).
+    joint_eigenvalue_contributions_by_mode: list[dict[str, Any]] = []
+    for k in range(rank_used):
+        u_k = basis_f64[k]
+        mean_by_mode = {
+            m: round(float((u_k @ eff_units[m]).item() ** 2) / num_modes, 6)
+            for m in mode_names
+        }
+        bal_var_raw = {
+            m: float((balanced_diff_by_mode[m] @ u_k).pow(2).sum().item()) / num_modes
+            for m in mode_names
+        }
+        bal_total = sum(bal_var_raw.values())
+        bal_share = {
+            m: round(bal_var_raw[m] / bal_total, 6) if bal_total > 0.0 else round(1.0 / num_modes, 6)
+            for m in mode_names
+        }
+        joint_eigenvalue_contributions_by_mode.append({
+            "component": k,
+            "mode_mean_eigenvalue_by_mode": mean_by_mode,
+            "mode_mean_eigenvalue_total": round(sum(mean_by_mode.values()), 6),
+            "balanced_sample_variance_share_by_mode": bal_share,
+        })
+
+    basis_out = basis_f64.to(device=out_device, dtype=torch.float32)
+    direction_out = basis_out[0] if rank_used == 1 else basis_out
+    balanced_contrast_samples = torch.cat(balanced_diff_blocks, dim=0).to(device=out_device, dtype=torch.float32)
+
+    return {
+        "direction": direction_out,
+        "basis": basis_out,
+        "rank_used": rank_used,
+        "balanced_contrast_samples": balanced_contrast_samples,
+        "weighting_rule": MULTIMODE_WEIGHTING_RULE,
+        "weighting_rule_description": MULTIMODE_WEIGHTING_DESCRIPTION,
+        "mode_names": list(mode_names),
+        "mode_mean_rank_recommended": int(mode_mean_rank),
+        "mode_mean_energy_threshold": float(mode_mean_energy_threshold),
+        "mode_mean_singular_values": [round(float(v), 6) for v in s_r[:active_mean_count].tolist()],
+        "mode_mean_eigenvalues": [round(float(v), 6) for v in eig_r[:active_mean_count].tolist()],
+        "mode_mean_explained_variance_ratio": [round(v, 6) for v in explained_ratios],
+        "pairwise_direction_cosine": pairwise_direction_cosine,
+        "pairwise_subspace_overlap": pairwise_subspace_overlap,
+        "mode_to_joint_overlap": mode_to_joint_overlap,
+        "per_mode_contributions": per_mode_contributions,
+        "joint_eigenvalue_contributions_by_mode": joint_eigenvalue_contributions_by_mode,
+    }
+
+
+def per_layer_multimode_cosine(
+    mode_layer_directions: Mapping[str, torch.Tensor],
+) -> dict[str, list[float]]:
+    """Compute per-layer pairwise cosine similarity between modes' direction stacks ``(L+1, d)`` (#1450)."""
+    names = list(mode_layer_directions.keys())
+    if len(names) < 2:
+        return {}
+    units: dict[str, torch.Tensor] = {}
+    num_rows: int | None = None
+    for m in names:
+        t = mode_layer_directions[m].detach().to(device="cpu", dtype=torch.float64)
+        if t.dim() != 2:
+            raise ValueError(f"mode_layer_directions[{m!r}] must be 2D (L, d), got {tuple(t.shape)}")
+        if num_rows is None:
+            num_rows = int(t.shape[0])
+        elif int(t.shape[0]) != num_rows:
+            raise ValueError(f"layer count mismatch for mode {m!r}: expected {num_rows}, got {t.shape[0]}")
+        norms = t.norm(dim=-1, keepdim=True)
+        units[m] = torch.where(norms > 1e-12, t / norms.clamp_min(1e-12), torch.zeros_like(t))
+    out: dict[str, list[float]] = {}
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            mi, mj = names[i], names[j]
+            dots = (units[mi] * units[mj]).sum(dim=-1).clamp(-1.0, 1.0)
+            out[f"{mi}_vs_{mj}"] = [round(float(v), 6) for v in dots.tolist()]
+    return out
+
+
+def balanced_multimode_layer_states(
+    mode_harmful_stacks: Mapping[str, torch.Tensor],
+    mode_harmless_stacks: Mapping[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct equal-mode-weighted synthetic ``(L+1, N_bal, d)`` harmful/harmless stacks for multi-mode spectrum
+    and defense diagnostics (#1450).
+
+    Each mode's centered difference around its harmless mean is Frobenius-normalized per layer and shifted around
+    the shared balanced harmless mean so every mode contributes equal energy regardless of kept sample count or
+    activation scale.
+    """
+    names = list(mode_harmful_stacks.keys())
+    if not names or set(names) != set(mode_harmless_stacks.keys()):
+        raise ValueError("mode_harmful_stacks and mode_harmless_stacks must be non-empty with identical keys")
+    num_modes = len(names)
+    first_h = mode_harmful_stacks[names[0]]
+    n_layers, _, hidden = first_h.shape
+
+    h_parts: list[torch.Tensor] = []
+    s_parts: list[torch.Tensor] = []
+    for layer_idx in range(n_layers):
+        s_means = [mode_harmless_stacks[m][layer_idx].to(torch.float64).mean(dim=0) for m in names]
+        shared_s_mean = torch.stack(s_means, dim=0).mean(dim=0)
+        layer_h: list[torch.Tensor] = []
+        layer_s: list[torch.Tensor] = []
+        for m in names:
+            hm = mode_harmful_stacks[m][layer_idx].to(torch.float64)
+            sm = mode_harmless_stacks[m][layer_idx].to(torch.float64)
+            sm_mean = sm.mean(dim=0, keepdim=True)
+            diff_h = hm - sm_mean
+            diff_s = sm - sm_mean
+            h_scale = float(diff_h.norm().item()) / math.sqrt(max(int(hm.shape[0]), 1))
+            s_scale = float(diff_s.norm().item()) / math.sqrt(max(int(sm.shape[0]), 1))
+            scale = max(h_scale, s_scale, 1e-12)
+            # Balance per-mode weight by 1/sqrt(N_m * M) in energy (scale by 1/scale then equalize row norms).
+            w_h = 1.0 / math.sqrt(max(int(hm.shape[0]), 1) * num_modes)
+            w_s = 1.0 / math.sqrt(max(int(sm.shape[0]), 1) * num_modes)
+            layer_h.append(shared_s_mean.unsqueeze(0) + (diff_h / scale) * w_h)
+            layer_s.append(shared_s_mean.unsqueeze(0) + (diff_s / scale) * w_s)
+        h_parts.append(torch.cat(layer_h, dim=0).to(torch.float32))
+        s_parts.append(torch.cat(layer_s, dim=0).to(torch.float32))
+    return torch.stack(h_parts, dim=0), torch.stack(s_parts, dim=0)

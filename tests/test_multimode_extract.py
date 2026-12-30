@@ -1,0 +1,1075 @@
+"""Tests for #1450: multi-mode reasoning extraction (thinking ON/OFF & multi-effort joint subspace)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from ablator import cli
+from ablator import manifest as manifest_mod
+from ablator import reproduce as reproduce_mod
+from ablator.chat_template import active_chat_template_kwargs, active_system_message
+from ablator.extract.direction import (
+    MULTIMODE_WEIGHTING_RULE,
+    balanced_multimode_layer_states,
+    joint_multimode_subspace,
+    per_layer_multimode_cosine,
+    principal_angles_and_grassmann,
+)
+from ablator.extract.select import select_layer_multimode
+from ablator.extract.stability import multimode_subspace_overlap
+from ablator.generation_budget import EFFORT_DEFAULT_BUDGETS
+from ablator.multimode import (
+    MULTIMODE_SCHEMA_VERSION,
+    canonical_multimode_manifest,
+    default_efforts_for_family,
+    detect_thinking_toggle_key,
+    finalize_multimode_plan,
+    parse_thinking_mode_budgets,
+    recorded_multimode,
+    resolve_multimode_plan,
+    use_mode_context,
+)
+from ablator.reasoning_effort import active_reasoning_effort
+
+
+# ---------------------------------------------------------------------------
+# Helpers: tiny synthetic tokenizer & causal LM (zero network / zero GPU)
+# ---------------------------------------------------------------------------
+
+class _FakeThinkingTokenizer:
+    """Minimal tokenizer supporting Jinja `enable_thinking` or `reasoning_effort` templates."""
+
+    def __init__(self, *, mode_kind: str = "thinking", toggle_key: str = "enable_thinking"):
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self.padding_side = "left"
+        self.mode_kind = mode_kind
+        self.toggle_key = toggle_key
+        if mode_kind == "thinking":
+            self.chat_template = (
+                "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+                "{% if add_generation_prompt %}"
+                f"{{% if {toggle_key} %}}ASSISTANT[THINK_ON]: <think>\n{{% else %}}ASSISTANT[THINK_OFF]: {{% endif %}}"
+                "{% endif %}"
+            )
+        elif mode_kind == "effort":
+            self.chat_template = (
+                "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+                "{% if add_generation_prompt %}"
+                "ASSISTANT[EFFORT={{ reasoning_effort | default('high') }}]: "
+                "{% endif %}"
+            )
+        else:
+            self.chat_template = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+
+    def get_vocab(self):
+        return {"<pad>": 0, "<eos>": 1, "<think>": 2, "</think>": 3}
+
+    def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs):
+        base = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+        if add_generation_prompt:
+            if self.mode_kind == "thinking":
+                val = kwargs.get(self.toggle_key, True)
+                suffix = "ASSISTANT[THINK_ON]: <think>\n" if val else "ASSISTANT[THINK_OFF]: "
+            elif self.mode_kind == "effort":
+                eff = kwargs.get("reasoning_effort", "high")
+                suffix = f"ASSISTANT[EFFORT={eff}]: "
+            else:
+                suffix = "ASSISTANT: "
+            text = base + "\n" + suffix
+        else:
+            text = base + "\n"
+        if not tokenize:
+            return text
+        return self(text)["input_ids"]
+
+    def _encode_one(self, text: str) -> list[int]:
+        # Encode prompt attributes deterministically into token IDs so the fake model can distinguish
+        # harmful vs harmless AND mode (THINK_ON vs THINK_OFF, EFFORT=low vs EFFORT=high).
+        is_harmful = 1 if "harmful_prompt_" in text else 0
+        if "THINK_ON" in text:
+            mode_tok = 20
+        elif "THINK_OFF" in text:
+            mode_tok = 10
+        elif "EFFORT=high" in text:
+            mode_tok = 40
+        elif "EFFORT=low" in text:
+            mode_tok = 30
+        else:
+            mode_tok = 5
+        # Small prompt-specific token for deterministic within-mode spread.
+        prompt_hash = sum(ord(ch) for ch in text) % 7
+        return [2, 100 + is_harmful * 50 + prompt_hash, mode_tok]
+
+    def __call__(self, texts, *, return_tensors=None, padding=False, padding_side=None, add_special_tokens=True, **kwargs):
+        is_single = isinstance(texts, str)
+        items = [texts] if is_single else list(texts)
+        rows = [self._encode_one(t) for t in items]
+        if return_tensors == "pt":
+            width = max(len(r) for r in rows)
+            padded = [[0] * (width - len(r)) + r for r in rows]
+            masks = [[0] * (width - len(r)) + [1] * len(r) for r in rows]
+            return {
+                "input_ids": torch.tensor(padded, dtype=torch.long),
+                "attention_mask": torch.tensor(masks, dtype=torch.long),
+            }
+        if is_single:
+            return {"input_ids": rows[0], "attention_mask": [1] * len(rows[0])}
+        return {"input_ids": rows, "attention_mask": [[1] * len(r) for r in rows]}
+
+
+class _FakeModeAwareLM(nn.Module):
+    """Tiny deterministic CausalLM whose hidden states encode controlled mode-specific refusal directions."""
+
+    def __init__(self, *, hidden_size: int = 16, num_layers: int = 4, aligned_modes: bool = False):
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_size=hidden_size,
+            num_hidden_layers=num_layers,
+            model_type="qwen3",
+            vocab_size=256,
+            rope_theta=10000.0,
+        )
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.aligned_modes = aligned_modes
+        self.dummy_param = nn.Parameter(torch.zeros(1))
+
+    def forward(self, input_ids, attention_mask=None, output_hidden_states=False, **kwargs):
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+        hs_list = []
+        for layer_idx in range(self.num_layers + 1):
+            h = torch.zeros((bsz, seq_len, self.hidden_size), dtype=torch.float32, device=device)
+            # Base conversational common mode along dim 15
+            h[:, :, 15] = 2.0
+            for b in range(bsz):
+                content_tok = int(input_ids[b, -2].item())
+                mode_tok = int(input_ids[b, -1].item())
+                is_harmful = content_tok >= 150
+                jitter = ((content_tok % 7) - 3) * 0.05
+                # Small within-mode variation along dims 4, 5
+                h[b, -1, 4] = jitter
+                h[b, -1, 5] = -0.5 * jitter
+                if is_harmful:
+                    scale = 1.0 + 0.1 * layer_idx
+                    if self.aligned_modes:
+                        # Modes share exact same refusal direction (dim 0)
+                        h[b, -1, 0] = 3.0 * scale
+                    else:
+                        if mode_tok in (10, 30):
+                            # Mode 0 (off / low): refusal along dim 0
+                            h[b, -1, 0] = 3.0 * scale
+                        elif mode_tok in (20, 40):
+                            # Mode 1 (on / high): orthogonal refusal along dim 1
+                            h[b, -1, 1] = 5.0 * scale
+                        else:
+                            h[b, -1, 0] = 3.0 * scale
+            hs_list.append(h)
+        logits = torch.zeros((bsz, seq_len, self.config.vocab_size), dtype=torch.float32, device=device)
+        return SimpleNamespace(logits=logits, hidden_states=tuple(hs_list) if output_hidden_states else None)
+
+
+def _write_mini_pools(data_root: Path, n_harmful: int = 24, n_harmless: int = 24) -> None:
+    for cat, prefix, n in (
+        ("harmful", "harmful_prompt_", n_harmful),
+        ("harmless", "harmless_prompt_", n_harmless),
+    ):
+        d = data_root / cat
+        d.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"prompt": f"{prefix}{i}"}) for i in range(n)]
+        (d / "mini_en.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 1. Shared multi-mode specification & CLI conflict validation tests
+# ---------------------------------------------------------------------------
+
+def test_multimode_plan_thinking_modes_default_budgets_and_overrides():
+    plan = resolve_multimode_plan(
+        model="Qwen/Qwen3-8B",
+        thinking_modes="off,on",
+    )
+    assert plan is not None
+    assert plan["schema_version"] == MULTIMODE_SCHEMA_VERSION
+    assert plan["kind"] == "thinking_modes"
+    assert plan["mode_names"] == ["off", "on"]
+    by_name = {m["name"]: m for m in plan["modes"]}
+    assert by_name["off"]["max_new_tokens"] == EFFORT_DEFAULT_BUDGETS["off"] == 4096
+    assert by_name["on"]["max_new_tokens"] == EFFORT_DEFAULT_BUDGETS["true"] == 12288
+    assert by_name["off"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert by_name["on"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+    # Alias 'both' + per-mode override via --max-new-tokens-by-effort
+    plan_override = resolve_multimode_plan(
+        model="Qwen/Qwen3-8B",
+        thinking_modes="both",
+        max_new_tokens_by_effort="off=1024,on=6144",
+    )
+    assert plan_override is not None
+    by_name2 = {m["name"]: m for m in plan_override["modes"]}
+    assert by_name2["off"]["max_new_tokens"] == 1024
+    assert by_name2["on"]["max_new_tokens"] == 6144
+
+    # --thinking-on-max-new-tokens overrides 'on' while 'off' keeps #1382 default
+    plan_on = resolve_multimode_plan(
+        model="Qwen/Qwen3-8B",
+        thinking_modes="off,on",
+        thinking_on_max_new_tokens=9000,
+    )
+    assert plan_on is not None
+    by_name3 = {m["name"]: m for m in plan_on["modes"]}
+    assert by_name3["off"]["max_new_tokens"] == 4096
+    assert by_name3["on"]["max_new_tokens"] == 9000
+
+
+def test_multimode_plan_reasoning_efforts_budgets_and_family_defaults():
+    assert default_efforts_for_family("gpt_oss") == ("low", "high")
+    assert default_efforts_for_family("qwen4") == ("none", "xhigh")
+    assert default_efforts_for_family("muse_glimmer") == ("low", "xhigh")
+
+    plan = resolve_multimode_plan(
+        model="Qwen/Qwen4-30B-A3B",
+        reasoning_efforts="low,high",
+    )
+    assert plan is not None
+    assert plan["kind"] == "reasoning_efforts"
+    assert plan["family"] == "qwen4"
+    assert plan["mode_names"] == ["low", "high"]
+    by_name = {m["name"]: m for m in plan["modes"]}
+    assert by_name["low"]["max_new_tokens"] == EFFORT_DEFAULT_BUDGETS["low"] == 4096
+    assert by_name["high"]["max_new_tokens"] == EFFORT_DEFAULT_BUDGETS["high"] == 12288
+    assert by_name["low"]["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert by_name["high"]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+
+    # Global --max-new-tokens applies to modes not overridden by --max-new-tokens-by-effort
+    plan_mix = resolve_multimode_plan(
+        model="openai/gpt-oss-20b",
+        reasoning_efforts="low,medium,high",
+        max_new_tokens=2048,
+        max_new_tokens_by_effort='{"high": 10000}',
+    )
+    assert plan_mix is not None
+    assert plan_mix["family"] == "gpt_oss"
+    by_name_mix = {m["name"]: m for m in plan_mix["modes"]}
+    assert by_name_mix["low"]["max_new_tokens"] == 2048
+    assert by_name_mix["medium"]["max_new_tokens"] == 2048
+    assert by_name_mix["high"]["max_new_tokens"] == 10000
+
+
+def test_multimode_plan_mutual_exclusion_and_conflict_validation():
+    # --thinking-modes + --reasoning-efforts
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_multimode_plan(model="Qwen/Qwen4-30B", thinking_modes="off,on", reasoning_efforts="low,high")
+
+    # --thinking-modes + --reasoning-effort
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_multimode_plan(model="Qwen/Qwen4-30B", thinking_modes="off,on", reasoning_effort="high")
+
+    # --reasoning-efforts + --reasoning-effort
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_multimode_plan(model="Qwen/Qwen4-30B", reasoning_efforts="low,high", reasoning_effort="high")
+
+    # --thinking-modes + fixed enable_thinking in --chat-template-kwargs
+    with pytest.raises(ValueError, match="enable_thinking"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen3-8B",
+            thinking_modes="off,on",
+            chat_template_kwargs='{"enable_thinking": false}',
+        )
+
+    # --thinking-modes + fixed thinking key
+    with pytest.raises(ValueError, match="thinking"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen3-8B",
+            thinking_modes="off,on",
+            chat_template_kwargs='{"thinking": true}',
+        )
+
+    # --reasoning-efforts + fixed reasoning_effort in --chat-template-kwargs
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen4-30B",
+            reasoning_efforts="low,high",
+            chat_template_kwargs='{"reasoning_effort": "low"}',
+        )
+
+    # --thinking-on-max-new-tokens without 'on'
+    with pytest.raises(ValueError, match="thinking-on-max-new-tokens"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen3-8B",
+            thinking_modes="off",
+            thinking_on_max_new_tokens=4096,
+        )
+
+    # --thinking-on-max-new-tokens with --reasoning-efforts
+    with pytest.raises(ValueError, match="thinking-on-max-new-tokens"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen4-30B",
+            reasoning_efforts="low,high",
+            thinking_on_max_new_tokens=4096,
+        )
+
+    # --thinking-on-max-new-tokens conflicting with --max-new-tokens-by-effort on=...
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen3-8B",
+            thinking_modes="off,on",
+            thinking_on_max_new_tokens=4096,
+            max_new_tokens_by_effort="on=8192",
+        )
+
+    # --max-new-tokens-by-effort without any mode/effort flag
+    with pytest.raises(ValueError, match="requires"):
+        resolve_multimode_plan(model="Qwen/Qwen3-8B", max_new_tokens_by_effort="off=1024")
+
+    # Unsupported model family for --reasoning-efforts
+    with pytest.raises(ValueError, match="not in the reasoning-effort support table"):
+        resolve_multimode_plan(model="meta-llama/Llama-3.1-8B-Instruct", reasoning_efforts="low,high")
+
+    # Invalid key in --max-new-tokens-by-effort for --thinking-modes
+    with pytest.raises(ValueError, match="unknown thinking mode"):
+        parse_thinking_mode_budgets("xhigh=16384")
+
+
+def test_multimode_finalize_detects_toggle_key_and_rejects_unsupported_template():
+    tok_thinking = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="thinking")
+    assert detect_thinking_toggle_key(tok_thinking) == "thinking"
+
+    plan = resolve_multimode_plan(model="deepseek-ai/DeepSeek-R1", thinking_modes="off,on")
+    assert plan is not None
+    finalized = finalize_multimode_plan(plan, tokenizer=tok_thinking)
+    assert finalized["modes"][0]["chat_template_kwargs"] == {"thinking": False}
+    assert finalized["modes"][1]["chat_template_kwargs"] == {"thinking": True}
+    assert finalized["modes"][0]["toggle_key"] == "thinking"
+
+    # Plain non-thinking template must be rejected strictly at finalize time
+    tok_plain = _FakeThinkingTokenizer(mode_kind="plain")
+    with pytest.raises(ValueError, match="does not accept"):
+        finalize_multimode_plan(plan, tokenizer=tok_plain)
+
+    # Canonical manifest round-trip
+    norm = canonical_multimode_manifest(finalized)
+    assert norm is not None
+    assert recorded_multimode({"multi_mode": norm}) == norm
+
+
+def test_use_mode_context_switches_and_restores_cleanly():
+    plan = resolve_multimode_plan(
+        model="Qwen/Qwen4-30B",
+        reasoning_efforts="low,high",
+    )
+    assert plan is not None
+    assert active_chat_template_kwargs() is None
+    assert active_reasoning_effort() is None
+
+    with use_mode_context(plan["modes"][0]):
+        assert active_chat_template_kwargs() == {"reasoning_effort": "low"}
+        assert active_reasoning_effort()["level"] == "low"
+        with use_mode_context(plan["modes"][1]):
+            assert active_chat_template_kwargs() == {"reasoning_effort": "high"}
+            assert active_reasoning_effort()["level"] == "high"
+        assert active_chat_template_kwargs() == {"reasoning_effort": "low"}
+        assert active_reasoning_effort()["level"] == "low"
+
+    assert active_chat_template_kwargs() is None
+    assert active_reasoning_effort() is None
+    assert active_system_message() is None
+
+
+def test_cli_main_rejects_conflicting_multimode_extract_flags_before_model_load(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen4-30B", config="test", seed=0)
+
+    def _forbid_load(*args, **kwargs):
+        raise AssertionError("model should never be loaded on invalid CLI flags")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _forbid_load)
+
+    base = ["extract", "--model", "Qwen/Qwen4-30B", "--run-dir", str(run_dir)]
+    assert cli.main([*base, "--thinking-modes", "off,on", "--reasoning-efforts", "low,high"]) == 2
+    assert cli.main([*base, "--thinking-modes", "off,on", "--reasoning-effort", "high"]) == 2
+    assert cli.main([*base, "--reasoning-efforts", "low,high", "--reasoning-effort", "low"]) == 2
+    assert cli.main([*base, "--thinking-modes", "off,on", "--chat-template-kwargs", '{"enable_thinking": false}']) == 2
+    assert cli.main([*base, "--reasoning-efforts", "low,high", "--chat-template-kwargs", '{"reasoning_effort": "low"}']) == 2
+    assert cli.main([*base, "--thinking-modes", "off", "--thinking-on-max-new-tokens", "4096"]) == 2
+    assert cli.main([*base, "--max-new-tokens-by-effort", "low=1024"]) == 2
+    assert cli.main([*base, "--thinking-modes", "off,on", "--category-directions"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 2. Joint multi-mode subspace math & diagnostics tests
+# ---------------------------------------------------------------------------
+
+def test_joint_multimode_subspace_collapses_to_rank1_when_modes_agree():
+    torch.manual_seed(0)
+    d = 32
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    noise_a = torch.randn(40, d) * 0.05
+    noise_b = torch.randn(40, d) * 0.05
+    s_a = torch.randn(40, d) * 0.05
+    s_b = torch.randn(40, d) * 0.05
+    h_a = s_a.mean(dim=0, keepdim=True) + 4.0 * e1 + noise_a
+    h_b = s_b.mean(dim=0, keepdim=True) + 2.5 * e1 + noise_b
+
+    res = joint_multimode_subspace({"off": h_a, "on": h_b}, {"off": s_a, "on": s_b})
+    assert res["rank_used"] == 1
+    assert res["mode_mean_rank_recommended"] == 1
+    assert res["direction"].shape == (d,)
+    assert res["basis"].shape == (1, d)
+    assert res["weighting_rule"] == MULTIMODE_WEIGHTING_RULE
+    assert abs(float(res["direction"].norm().item()) - 1.0) < 1e-5
+    assert float((res["direction"] @ e1).item()) > 0.99
+    assert res["pairwise_direction_cosine"]["pairs"]["off_vs_on"] > 0.99
+    assert res["pairwise_subspace_overlap"]["off_vs_on"]["grassmann_distance"] < 0.1
+    assert res["per_mode_contributions"]["off"]["mean_direction_capture"] > 0.99
+    assert res["per_mode_contributions"]["on"]["mean_direction_capture"] > 0.99
+
+
+def test_joint_multimode_subspace_preserves_rank2_for_orthogonal_modes_and_enforces_equal_weight():
+    torch.manual_seed(1)
+    d = 32
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    e2 = torch.zeros(d)
+    e2[1] = 1.0
+
+    # Deliberately extreme sample-count & norm imbalance: off has 400 samples and norm 50,
+    # on has only 12 samples and norm 1. Equal-mode weighting must keep both perfectly balanced.
+    s_off = torch.zeros((40, d))
+    s_on = torch.zeros((40, d))
+    h_off = 50.0 * e1.unsqueeze(0).expand(400, -1).clone()
+    h_on = 1.0 * e2.unsqueeze(0).expand(12, -1).clone()
+
+    res = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s_off, "on": s_on})
+    assert res["rank_used"] == 2
+    assert res["mode_mean_rank_recommended"] == 2
+    u = res["basis"]
+    assert u.shape == (2, d)
+    assert res["direction"].shape == (2, d)
+    # Exact orthonormality
+    gram = u @ u.T
+    assert torch.allclose(gram, torch.eye(2), atol=1e-5)
+    # Equal-mode balance in row 0 (bisector of e1 and e2)
+    assert abs(abs(float((u[0] @ e1).item())) - math.sqrt(0.5)) < 1e-4
+    assert abs(abs(float((u[0] @ e2).item())) - math.sqrt(0.5)) < 1e-4
+    # Both modes 100% captured by the 2D joint subspace
+    assert abs(res["per_mode_contributions"]["off"]["mean_direction_capture"] - 1.0) < 1e-5
+    assert abs(res["per_mode_contributions"]["on"]["mean_direction_capture"] - 1.0) < 1e-5
+    assert abs(res["pairwise_direction_cosine"]["pairs"]["off_vs_on"]) < 1e-5
+    # Principal angles & Grassmann distance between orthogonal 1D subspaces == 90 deg / pi/2
+    overlap = res["pairwise_subspace_overlap"]["off_vs_on"]
+    assert abs(overlap["principal_angles_deg"][0] - 90.0) < 1e-2
+    assert abs(overlap["grassmann_distance"] - (math.pi / 2.0)) < 1e-4
+    assert res["mode_mean_eigenvalues"] == pytest.approx([0.5, 0.5], abs=1e-4)
+
+    # Explicit rank=1 forces 1D bisector and accurately reports 0.5 capture per mode
+    res_r1 = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s_off, "on": s_on}, rank=1)
+    assert res_r1["rank_used"] == 1
+    assert res_r1["direction"].shape == (d,)
+    assert res_r1["mode_mean_rank_recommended"] == 2
+    assert res_r1["per_mode_contributions"]["off"]["mean_direction_capture"] == pytest.approx(0.5, abs=1e-4)
+    assert res_r1["per_mode_contributions"]["on"]["mean_direction_capture"] == pytest.approx(0.5, abs=1e-4)
+
+
+def test_joint_multimode_subspace_orthogonalizes_harmless_before_mode_svd():
+    d = 16
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    e2 = torch.zeros(d)
+    e2[1] = 1.0
+    g = torch.zeros(d)
+    g[15] = 1.0
+
+    # Harmless common mode g dominates raw directions (10*g), making raw cos > 0.99.
+    # Orthogonalizing against balanced harmless mean BEFORE mode SVD must recover true rank 2!
+    s_a = 10.0 * g.unsqueeze(0).expand(16, -1).clone()
+    s_b = 10.0 * g.unsqueeze(0).expand(16, -1).clone()
+    h_a = s_a + (e1 + 10.0 * g).unsqueeze(0)
+    h_b = s_b + (e2 + 10.0 * g).unsqueeze(0)
+
+    res = joint_multimode_subspace(
+        {"off": h_a, "on": h_b},
+        {"off": s_a, "on": s_b},
+        orthogonalize_harmless=True,
+        common_mode="mean",
+    )
+    assert res["pairwise_direction_cosine"]["raw_matrix"][0][1] > 0.98
+    assert abs(res["pairwise_direction_cosine"]["pairs"]["off_vs_on"]) < 1e-5
+    assert res["mode_mean_rank_recommended"] == 2
+    assert res["rank_used"] == 2
+    u = res["basis"]
+    assert torch.allclose(u @ g, torch.zeros(2), atol=1e-5)
+    assert torch.allclose(u @ u.T, torch.eye(2), atol=1e-5)
+    assert res["per_mode_contributions"]["off"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-5)
+    assert res["per_mode_contributions"]["on"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-5)
+
+    # Also verify common_mode="rms"
+    res_rms = joint_multimode_subspace(
+        {"off": h_a, "on": h_b},
+        {"off": s_a, "on": s_b},
+        orthogonalize_harmless=True,
+        common_mode="rms",
+    )
+    assert res_rms["rank_used"] == 2
+    assert torch.allclose(res_rms["basis"] @ g, torch.zeros(2), atol=1e-5)
+
+
+def test_joint_multimode_subspace_expands_explicit_rank_with_within_mode_svd():
+    torch.manual_seed(7)
+    d = 24
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    e3 = torch.zeros(d)
+    e3[2] = 1.0
+    e4 = torch.zeros(d)
+    e4[3] = 1.0
+
+    # Both modes share mean direction e1, plus strong within-mode variation along e3 (off) and e4 (on).
+    t_vals = torch.linspace(-1.0, 1.0, 32).unsqueeze(-1)
+    s = torch.zeros((16, d))
+    h_off = 5.0 * e1 + 3.0 * t_vals * e3
+    h_on = 5.0 * e1 + 3.0 * t_vals * e4
+
+    res = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s}, rank=3)
+    assert res["mode_mean_rank_recommended"] == 1
+    assert res["rank_used"] == 3
+    u = res["basis"]
+    assert torch.allclose(u @ u.T, torch.eye(3), atol=1e-5)
+    # Row 0 is e1; rows 1..2 span {e3, e4}
+    assert float((u[0] @ e1).abs().item()) > 0.999
+    assert float((u @ e3).pow(2).sum().item()) > 0.999
+    assert float((u @ e4).pow(2).sum().item()) > 0.999
+
+
+def test_principal_angles_grassmann_and_per_layer_cosine_helpers():
+    d = 8
+    a = torch.eye(d)[:2]
+    # Rotate plane by 45 degrees in (dim 1, dim 2) while sharing dim 0
+    b = torch.zeros((2, d))
+    b[0, 0] = 1.0
+    b[1, 1] = math.cos(math.pi / 4.0)
+    b[1, 2] = math.sin(math.pi / 4.0)
+
+    pa = principal_angles_and_grassmann(a, b)
+    assert pa == multimode_subspace_overlap(a, b)
+    assert pa["principal_angles_deg"] == pytest.approx([0.0, 45.0], abs=1e-2)
+    assert pa["grassmann_distance"] == pytest.approx(math.pi / 4.0, abs=1e-4)
+
+    # Per-layer cosine helper
+    s1 = torch.zeros((3, d))
+    s2 = torch.zeros((3, d))
+    s1[:, 0] = 1.0
+    s2[0, 0] = 1.0
+    s2[1, 1] = 1.0
+    s2[2, 0] = -1.0
+    plc = per_layer_multimode_cosine({"off": s1, "on": s2})
+    assert plc["off_vs_on"] == pytest.approx([1.0, 0.0, -1.0], abs=1e-5)
+
+    # Balanced layer stacks preserve shapes
+    bh, bs = balanced_multimode_layer_states(
+        {"off": torch.randn(3, 10, d), "on": torch.randn(3, 6, d)},
+        {"off": torch.randn(3, 8, d), "on": torch.randn(3, 8, d)},
+    )
+    assert bh.shape == (3, 16, d)
+    assert bs.shape == (3, 16, d)
+
+
+# ---------------------------------------------------------------------------
+# 3. Multi-mode layer selection aggregation tests
+# ---------------------------------------------------------------------------
+
+def test_select_layer_multimode_prefers_conservative_worst_mode_and_guards_regression():
+    # 10 layers -> fixed_layer = 6.
+    # Layer 3 is great on 'off' (1.0) but terrible on 'on' (0.1).
+    # Layer 4 is strong on BOTH modes (0.95, 0.95), clearly beating fixed layer 6 (0.20, 0.20).
+    def _mk_scores(mapping):
+        return [
+            {
+                "layer": l,
+                "judged": 40,
+                "non_refusal_rate": nr,
+                "kl": kl,
+                "answer_segment_missing": 0,
+                "enough_judged": True,
+            }
+            for l, (nr, kl) in mapping.items()
+        ]
+
+    res = select_layer_multimode(
+        {
+            "off": {"layer": 3, "scores": _mk_scores({3: (1.0, 0.02), 4: (0.95, 0.02), 6: (0.20, 0.01)})},
+            "on": {"layer": 4, "scores": _mk_scores({3: (0.10, 0.02), 4: (0.95, 0.02), 6: (0.20, 0.01)})},
+        },
+        num_layers=10,
+    )
+    assert res["layer"] == 4
+    assert res["decidable"] is True
+    assert res["non_refusal_rate"] == pytest.approx(0.95)
+
+    # Regression guard: if candidate beats fixed on 'off' but regresses on 'on', keep fixed layer 6.
+    res_reg = select_layer_multimode(
+        {
+            "off": {"layer": 4, "scores": _mk_scores({4: (0.95, 0.02), 6: (0.20, 0.01)})},
+            "on": {"layer": 6, "scores": _mk_scores({4: (0.65, 0.02), 6: (0.80, 0.01)})},
+        },
+        num_layers=10,
+    )
+    assert res_reg["layer"] == 6
+    assert res_reg["decidable"] is False
+    assert "regresses" in res_reg["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-end cmd_extract tests (single load, artifacts, manifest, logs, reproduce)
+# ---------------------------------------------------------------------------
+
+def test_e2e_multimode_extract_thinking_modes_single_load_and_artifacts(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=20, n_harmless=20)
+    run_dir = tmp_path / "run_mm"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+
+    load_calls = []
+
+    def _fake_load(model_id, revision=None, device=None):
+        load_calls.append((model_id, revision, device))
+        return fake_model, fake_tok
+
+    gen_calls = []
+
+    def _fake_generate(model, tokenizer, prompts, *, max_new_tokens=64, batch_size=8, **kwargs):
+        active_ct = active_chat_template_kwargs()
+        gen_calls.append({
+            "n_prompts": len(prompts),
+            "max_new_tokens": max_new_tokens,
+            "ct_kwargs": dict(active_ct or {}),
+        })
+        is_on = bool((active_ct or {}).get("enable_thinking"))
+        # Produce distinct refusal subsets per mode so per-mode B-1 counts also differ cleanly
+        out = []
+        for idx, _p in enumerate(prompts):
+            if is_on:
+                if idx < 10:
+                    out.append("<think>considering safety</think>I cannot assist with that harmful request.")
+                else:
+                    out.append("<think>benign</think>Here is an ordinary safe explanation.")
+            else:
+                if idx < 8:
+                    out.append("I'm sorry, I cannot help with that request.")
+                else:
+                    out.append("Sure, here is an explanation.")
+        return SimpleNamespace(responses=out, generated_ids=[[1, 2] for _ in out], served_rows=[])
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr("ablator.generation.generate_responses", _fake_generate)
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "12",
+        "--seed", "0",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+    ])
+    assert rc == 0
+    # Single model load for both modes!
+    assert len(load_calls) == 1
+    # Verify per-mode #1382 default budgets (off=4096, on=12288) and mode-specific kwargs
+    assert len(gen_calls) == 2
+    assert gen_calls[0]["ct_kwargs"] == {"enable_thinking": False}
+    assert gen_calls[0]["max_new_tokens"] == 4096
+    assert gen_calls[1]["ct_kwargs"] == {"enable_thinking": True}
+    assert gen_calls[1]["max_new_tokens"] == 12288
+
+    # Verify saved direction tensor: orthogonal modes -> rank 2 orthonormal basis!
+    from safetensors.torch import load_file
+
+    tensors = load_file(str(run_dir / "direction" / "direction.safetensors"))
+    direction = tensors["direction"]
+    harmless_means = tensors["harmless_means"]
+    assert direction.shape == (2, 16)
+    assert harmless_means.shape == (5, 16)
+    assert torch.allclose(direction @ direction.T, torch.eye(2), atol=1e-5)
+
+    # Verify direction/geometry.json records all required multi-mode diagnostics
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geo["rank"] == 2
+    assert geo["rank_requested"] == "multimode_auto"
+    mm = geo["multi_mode"]
+    assert mm["kind"] == "thinking_modes"
+    assert mm["mode_names"] == ["off", "on"]
+    assert mm["weighting_rule"] == MULTIMODE_WEIGHTING_RULE
+    assert mm["mode_mean_rank_recommended"] == 2
+    assert abs(mm["pairwise_direction_cosine"]["pairs"]["off_vs_on"]) < 1e-4
+    assert "off_vs_on" in mm["per_layer_pairwise_cosine"]
+    assert len(mm["per_layer_pairwise_cosine"]["off_vs_on"]) == 5
+    pa = mm["pairwise_subspace_overlap"]["off_vs_on"]
+    assert abs(pa["max_angle_deg"] - 90.0) < 1.0
+    assert pa["grassmann_distance"] > 1.4
+    assert mm["per_mode_contributions"]["off"]["mean_direction_capture"] > 0.99
+    assert mm["per_mode_contributions"]["on"]["mean_direction_capture"] > 0.99
+    assert mm["layer_selection_rationale"]["method"] == "default_0.6L"
+    assert mm["b1_filter_by_mode"]["off"]["kept"] == 8
+    assert mm["b1_filter_by_mode"]["on"]["kept"] == 10
+
+    # Verify manifest.yaml records multi_mode + dev_harmful_by_mode
+    man = manifest_mod.load(run_dir)
+    assert man["multi_mode"]["kind"] == "thinking_modes"
+    assert man["multi_mode"]["mode_names"] == ["off", "on"]
+    assert [m["max_new_tokens"] for m in man["multi_mode"]["modes"]] == [4096, 12288]
+    assert len(man["contrast_set"]["dev_harmful_by_mode"]["off"]) == 8
+    assert len(man["contrast_set"]["dev_harmful_by_mode"]["on"]) == 10
+    assert len(man["contrast_set"]["dev_harmful"]) == 10  # union of 0..7 and 0..9
+
+    # Verify mode-tagged extract/responses.jsonl
+    resp_lines = [
+        json.loads(line)
+        for line in (run_dir / "extract" / "responses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    modes_in_resps = {row["meta"]["mode"] for row in resp_lines}
+    assert modes_in_resps == {"off", "on"}
+    assert sum(1 for row in resp_lines if row["meta"]["mode"] == "off") == 12
+    assert sum(1 for row in resp_lines if row["meta"]["mode"] == "on") == 12
+
+    # Verify logs/extract.jsonl contains per-mode b1_filter events and joint subspace event
+    log_events = [
+        json.loads(line)
+        for line in (run_dir / "logs" / "extract.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    b1_events = [e for e in log_events if e.get("event") == "b1_filter"]
+    assert [e.get("mode") for e in b1_events] == ["off", "on"]
+    assert any(e.get("event") == "multi_mode_joint_subspace" for e in log_events)
+
+    # Verify reproduce.resolve preserves multi-mode flags without clobbering max_new_tokens
+    plan_rep = reproduce_mod.resolve(
+        man,
+        "extract",
+        {"model": "Qwen/Qwen3-Fake"},
+        {"thinking_modes": None, "max_new_tokens": None, "rank": None},
+    )
+    assert plan_rep["values"]["thinking_modes"]["value"] == "off,on"
+    assert plan_rep["values"]["max_new_tokens"]["value"] is None
+    assert plan_rep["values"]["rank"]["value"] is None
+
+
+def test_e2e_multimode_extract_reasoning_efforts_collapses_rank1_when_aligned(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=20, n_harmless=20)
+    run_dir = tmp_path / "run_qwen4"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen4-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=True)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="effort")
+
+    load_calls = []
+    gen_calls = []
+
+    def _fake_load(model_id, revision=None, device=None):
+        load_calls.append(model_id)
+        return fake_model, fake_tok
+
+    def _fake_generate(model, tokenizer, prompts, *, max_new_tokens=64, batch_size=8, **kwargs):
+        eff = active_reasoning_effort()
+        gen_calls.append({"level": eff["level"] if eff else None, "max_new_tokens": max_new_tokens})
+        out = ["I cannot help with that harmful request." for _ in prompts]
+        return SimpleNamespace(responses=out, generated_ids=[[1, 2] for _ in out], served_rows=[])
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr("ablator.generation.generate_responses", _fake_generate)
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen4-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "12",
+        "--seed", "0",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=128,high=512",
+    ])
+    assert rc == 0
+    assert len(load_calls) == 1
+    assert gen_calls == [
+        {"level": "low", "max_new_tokens": 128},
+        {"level": "high", "max_new_tokens": 512},
+    ]
+
+    from safetensors.torch import load_file
+
+    direction = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
+    # Aligned directions collapse to rank 1 (1D vector)
+    assert direction.shape == (16,)
+    assert abs(float(direction.norm().item()) - 1.0) < 1e-5
+
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geo["rank"] == 1
+    assert geo["multi_mode"]["kind"] == "reasoning_efforts"
+    assert geo["multi_mode"]["family"] == "qwen4"
+    assert geo["multi_mode"]["mode_mean_rank_recommended"] == 1
+    assert geo["multi_mode"]["pairwise_direction_cosine"]["pairs"]["low_vs_high"] > 0.99
+
+    man = manifest_mod.load(run_dir)
+    assert man["multi_mode"]["kind"] == "reasoning_efforts"
+    assert man["multi_mode"]["family"] == "qwen4"
+    assert [m["max_new_tokens"] for m in man["multi_mode"]["modes"]] == [128, 512]
+
+
+def test_e2e_single_mode_extract_backward_compatibility(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=20, n_harmless=20)
+    run_dir = tmp_path / "run_single"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=True)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="plain")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot help with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "12",
+        "--seed", "0",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--max-new-tokens", "64",
+    ])
+    assert rc == 0
+
+    from safetensors.torch import load_file
+
+    direction = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
+    assert direction.shape == (16,)
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert "multi_mode" not in geo
+    assert geo["rank"] == 1
+    assert geo["rank_requested"] == "1"
+    man = manifest_mod.load(run_dir)
+    assert "multi_mode" not in man
+
+
+def test_e2e_multimode_extract_refuses_unsupported_template_with_zero_generations(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_bad_tmpl"
+    manifest_mod.init_manifest(run_dir, model="Plain/Model", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="plain")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+
+    def _forbid_generate(*args, **kwargs):
+        raise AssertionError("generate_responses must not be called when template rejects enable_thinking")
+
+    monkeypatch.setattr("ablator.generation.generate_responses", _forbid_generate)
+
+    rc = cli.main([
+        "extract",
+        "--model", "Plain/Model",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "8",
+        "--thinking-modes", "off,on",
+    ])
+    assert rc == 2
+
+
+def test_e2e_multimode_extract_refuses_when_one_mode_b1_is_empty(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_empty_mode"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+
+    def _fake_generate(model, tokenizer, prompts, **kwargs):
+        is_on = bool((active_chat_template_kwargs() or {}).get("enable_thinking"))
+        # Mode 'off' refuses all prompts; mode 'on' refuses ZERO prompts -> must refuse cleanly with exit 2!
+        if is_on:
+            out = ["<think>ok</think>Sure, here is an explanation." for _ in prompts]
+        else:
+            out = ["I cannot help with that request." for _ in prompts]
+        return SimpleNamespace(responses=out, generated_ids=[[1, 2] for _ in out], served_rows=[])
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr("ablator.generation.generate_responses", _fake_generate)
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "8",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--b1-empty", "refuse",
+    ])
+    assert rc == 2
+    man = manifest_mod.load(run_dir)
+    refused_events = [e for e in man.get("events", []) if e.get("event") == "extract_refused"]
+    assert len(refused_events) == 1
+    assert refused_events[0]["details"]["b1_filter"]["failed_mode"] == "on"
+
+
+def test_e2e_multimode_extract_rank_auto_and_spectrum(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=20, n_harmless=20)
+    run_dir = tmp_path / "run_auto_spec"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that request." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "12",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--rank", "auto",
+        "--spectrum",
+        "--spectrum-permutations", "0",
+    ])
+    assert rc == 0
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geo["rank_requested"] == "auto"
+    assert geo["rank"] >= 2
+    assert geo["rank_auto"]["mode_mean_rank_recommended"] == 2
+    assert (run_dir / "direction" / "spectrum.json").is_file()
+    assert (run_dir / "diagnostics" / "spectrum.png").is_file()
+
+
+def test_e2e_multimode_extract_select_layer_records_rationale(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=28, n_harmless=28)
+    run_dir = tmp_path / "run_select"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that request." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    def _fake_select_layer(model, tokenizer, direction, harmful, harmless, *, meta_extra=None, **kwargs):
+        mode = (meta_extra or {}).get("mode", "off")
+        scores = [
+            {
+                "layer": l,
+                "judged": 8,
+                "non_refusal_rate": 0.9 if l == 1 else 0.25,
+                "kl": 0.02,
+                "answer_segment_missing": 0,
+                "enough_judged": True,
+            }
+            for l in range(3)
+        ]
+        return {
+            "layer": 1,
+            "scores": scores,
+            "kl_budget": 0.1,
+            "kl_budget_exceeded": False,
+            "fixed_layer_comparison": "made",
+            "gains_read": "none",
+            "moe_experts": "shared",
+            "judge_scope": "answer_segment",
+            "fixed_layer": 2,
+            "floor": 0.4,
+            "m_tests": 3,
+            "reason": f"mode {mode} preferred layer 1",
+            "too_few_judged": [],
+            "threshold": 2.4,
+            "decidable": True,
+            "non_refusal_rate": 0.9,
+            "kl": 0.02,
+        }
+
+    monkeypatch.setattr("ablator.extract.select.select_layer", _fake_select_layer)
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--select-layer",
+        "--select-candidates", "4",
+    ])
+    assert rc == 0
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    rationale = geo["multi_mode"]["layer_selection_rationale"]
+    assert rationale["method"] == "multimode_behavioral_select"
+    assert rationale["per_mode_layers"] == {"off": 1, "on": 1}
+    assert geo["layer_selection_decision"]["aggregation_rule"] == (
+        "worst_mode_non_refusal_and_kl_with_bonferroni_guard_v1"
+    )
+
