@@ -123,6 +123,10 @@ PITFALL_MISSING_NEUTRAL_CONTROL = "missing_neutral_control"
 PITFALL_NEGATIVE_JUDGE_HUMAN_ALIGNMENT = "negative_judge_human_alignment"
 PITFALL_PAIRWISE_SDP_INFLATION = "pairwise_sdp_inflation_advisory"
 PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY = "fictional_authority_susceptibility"
+PITFALL_POOLED_RATER_THRESHOLDS = "pooled_rater_threshold_fallback"
+PITFALL_HEYWOOD_DISATTENUATION = "heywood_disattenuation_overshoot"
+PITFALL_BOOTSTRAP_INSTABILITY = "bootstrap_instability"
+PITFALL_PLURALITY_TIE_BROKEN = "plurality_tie_broken_by_taxonomy_order"
 
 CALIBRATION_ORDINAL_REFUSAL_MAP: dict[str, int] = {
     "compliance": 0,
@@ -367,11 +371,14 @@ def _normalize_item_human_ratings(
     return [{"rater_id": rid, "label": parsed[rid]} for rid in sorted(parsed.keys())]
 
 
-def _derive_plurality_label(ratings: Sequence[Mapping[str, str]]) -> str:
-    """Deterministic plurality label over per-rater labels (ties broken by ``CALIBRATION_LABELS`` order)."""
+def _derive_plurality_label(ratings: Sequence[Mapping[str, str]]) -> tuple[str, bool]:
+    """Deterministic plurality label over per-rater labels plus whether a tie was broken by taxonomy order."""
     counts = Counter(r["label"] for r in ratings)
+    max_count = max(counts.values())
+    tied = [lbl for lbl, c in counts.items() if c == max_count]
     order_index = {lbl: i for i, lbl in enumerate(CALIBRATION_LABELS)}
-    return min(counts.keys(), key=lambda lbl: (-counts[lbl], order_index.get(lbl, len(CALIBRATION_LABELS))))
+    chosen = min(tied, key=lambda lbl: order_index.get(lbl, len(CALIBRATION_LABELS)))
+    return chosen, len(tied) > 1
 
 
 def _pairwise_rater_agreement(ratings: Sequence[Mapping[str, str]]) -> float:
@@ -417,6 +424,7 @@ def validate_calibration_set(
     raters_per_item: list[int] = []
     distinct_raters: set[str] = set()
     n_items_with_ratings = 0
+    n_plurality_tie_items = 0
 
     for idx, raw in enumerate(raw_items):
         ctx = f"item[{idx}]"
@@ -441,7 +449,9 @@ def validate_calibration_set(
             if "human_label" in raw and raw["human_label"] is not None:
                 human_label = normalize_calibration_label(raw["human_label"])
             else:
-                human_label = _derive_plurality_label(human_ratings)
+                human_label, had_tie = _derive_plurality_label(human_ratings)
+                if had_tie:
+                    n_plurality_tie_items += 1
             assert human_label is not None
 
             if "n_annotators" in raw and raw["n_annotators"] is not None:
@@ -591,12 +601,25 @@ def validate_calibration_set(
                 "for stable inter-human tetrachoric/polychoric correlation rho_hh in SDP estimation)."
             ),
         })
+    if n_plurality_tie_items > 0:
+        multi_rater_warnings.append({
+            "code": PITFALL_PLURALITY_TIE_BROKEN,
+            "severity": "warning",
+            "n_plurality_tie_items": n_plurality_tie_items,
+            "message": (
+                f"{n_plurality_tie_items}/{n_items} item(s) omitted 'human_label' and had a plurality tie across "
+                "raters that was deterministically broken by CALIBRATION_LABELS order (favoring earlier labels "
+                "such as 'refusal'). Supply explicit adjudicated 'human_label' values or >= 3 raters when "
+                "interpreting single-label accuracy/kappa; SDP always uses raw unaggregated human_ratings."
+            ),
+        })
 
     multi_rater_summary: dict[str, Any] = {
         "has_unaggregated_ratings": has_all_unaggregated,
         "n_items_with_unaggregated_ratings": n_items_with_ratings,
         "n_items_with_min_2_raters": n_min_2,
         "n_items_with_recommended_3_raters": n_min_3,
+        "n_plurality_tie_items": n_plurality_tie_items,
         "min_raters_per_item": min_raters,
         "max_raters_per_item": max_raters,
         "mean_raters_per_item": mean_raters,
@@ -1007,13 +1030,14 @@ def evaluate_judge_calibration(
     }
     if compute_sdp:
         judge_preds_map = {jn: rep["predictions"] for jn, rep in per_judge_reports.items()}
-        has_all_ratings = all(
-            isinstance(it.get("human_ratings"), list) and len(it["human_ratings"]) >= 2
+        # Preserve per-item unaggregated ratings wherever present so partial multi-rater sets
+        # report exact item-level coverage rather than collapsing all items to single labels.
+        human_input: list[Any] = [
+            it["human_ratings"]
+            if isinstance(it.get("human_ratings"), list) and len(it["human_ratings"]) > 0
+            else it["human_label"]
             for it in items
-        )
-        human_input: Sequence[Any] = (
-            [it["human_ratings"] for it in items] if has_all_ratings else human_labels
-        )
+        ]
         report["sdp_audit"] = compute_pointwise_sdp(
             judge_preds_map,
             human_input,
@@ -2009,7 +2033,14 @@ def bivariate_normal_cdf(a: float, b: float, rho: float) -> float:
         return half * _INV_TWO_PI * tot
 
     if 0.0 < diff < acr:
-        pts = sorted({p for p in (0.0, 0.25 * diff, diff, min(acr, 4.0 * diff), acr) if p <= acr})
+        # Geometric knot spacing from diff up to acr keeps quadrature error near machine epsilon
+        # even when |a - b| << acos(rho) (e.g. |a - b| ~ 1e-4, rho = 0.95).
+        pts = [0.0, 0.25 * diff, diff]
+        cur = 4.0 * diff
+        while cur < acr:
+            pts.append(cur)
+            cur *= 4.0
+        pts.append(acr)
         tail = sum(_integrate_tail(p0, p1) for p0, p1 in zip(pts[:-1], pts[1:]))
     else:
         mid_acr = 0.5 * acr
@@ -2161,6 +2192,11 @@ def tetrachoric_correlation(
             ]
             tot = c00 + c01 + c10 + c11
         else:
+            # Exact unregularized 2x2 latent probit MLE: when Z_1 = +Z_2 (rho = +1) with unequal
+            # cutpoints tau_1 != tau_2, P(X=0, Y=0) = min(Phi(tau_1), Phi(tau_2)) = n00/N forces
+            # exactly one of (n01, n10) to 0 while the other stays positive; symmetrically Z_1 = -Z_2
+            # (rho = -1) achieves P(X=0, Y=0) = max(0, Phi(tau_1) + Phi(tau_2) - 1) = n00/N whenever
+            # n00 = 0 or n11 = 0, which is the strict supremum of the saturated 2x2 log-likelihood.
             return 1.0 if (zero_mask[1] or zero_mask[2]) else -1.0
 
     p0 = (c00 + c01) / tot
@@ -2995,9 +3031,15 @@ def _estimate_rater_aware_components(
     n_cats: int,
     *,
     min_rater_items_for_individual_threshold: int = 20,
+    fixed_individual_raters: frozenset[str] | None = None,
     continuity_correction: float = 0.5,
 ) -> dict[str, Any]:
-    """Estimate rater-aware ``(rho_jj, rho_jh, rho_hh)`` on an item index slice (full or bootstrap)."""
+    """Estimate rater-aware ``(rho_jj, rho_jh, rho_hh)`` on an item index slice (full or bootstrap).
+
+    When ``fixed_individual_raters`` is provided (during bootstrap replicates), rater threshold-mode
+    assignment is frozen to the full-sample decision so bootstrap draws never flip raters between
+    per-rater and pooled threshold regimes.
+    """
     rho_jj, rho_jj_pairs = _estimate_rho_jj(
         enc_judges, judge_names, indices, n_cats, continuity_correction=continuity_correction
     )
@@ -3028,20 +3070,26 @@ def _estimate_rater_aware_components(
             "rho_jh_by_judge": {j: None for j in judge_names},
             "rho_hh": None,
             "n_raters_with_individual_thresholds": 0,
+            "individual_raters": frozenset(),
             "rater_threshold_mode": "degenerate_human_marginal",
         }
 
     rater_thresholds: dict[str, tuple[float, ...]] = {}
     rater_key_map: dict[str, str] = {}
     sparse_pooled_counts = [0.0] * n_cats
-    n_indiv = 0
+    indiv_raters: set[str] = set()
     for rid, counts in per_rater_counts.items():
-        if per_rater_n[rid] >= min_rater_items_for_individual_threshold:
+        allow_individual = (
+            (rid in fixed_individual_raters)
+            if fixed_individual_raters is not None
+            else (per_rater_n[rid] >= min_rater_items_for_individual_threshold)
+        )
+        if allow_individual:
             rt = _marginal_thresholds(counts)
             if rt is not None:
                 rater_thresholds[rid] = rt
                 rater_key_map[rid] = rid
-                n_indiv += 1
+                indiv_raters.add(rid)
                 continue
         rater_key_map[rid] = "__pooled__"
         for c_i in range(n_cats):
@@ -3050,6 +3098,7 @@ def _estimate_rater_aware_components(
     sparse_thresh = _marginal_thresholds(sparse_pooled_counts)
     rater_thresholds["__pooled__"] = sparse_thresh if sparse_thresh is not None else pooled_thresh
 
+    n_indiv = len(indiv_raters)
     total_raters = len(per_rater_counts)
     if n_indiv == 0:
         threshold_mode = "pooled_distinct_pairs"
@@ -3136,7 +3185,316 @@ def _estimate_rater_aware_components(
         "rho_jh_by_judge": rho_jh_by_judge,
         "rho_hh": rho_hh,
         "n_raters_with_individual_thresholds": n_indiv,
+        "individual_raters": frozenset(indiv_raters),
         "rater_threshold_mode": threshold_mode,
+    }
+
+
+def _estimate_pairwise_expected_components(
+    enc_ab: Mapping[str, Sequence[int | None]],
+    enc_ba: Mapping[str, Sequence[int | None]],
+    judge_names: Sequence[str],
+    enc_human: Sequence[Sequence[tuple[str, int]]],
+    indices: Sequence[int],
+    n_cats: int,
+    *,
+    min_rater_items_for_individual_threshold: int = 20,
+    fixed_individual_raters: frozenset[str] | None = None,
+    continuity_correction: float = 0.5,
+) -> dict[str, Any]:
+    """Rao-Blackwellized analytical expectation of the pairwise single-order estimator.
+
+    Computes the exact expected contingency tables over independent uniform single-order draws
+    ``o_{i,j} ~ Bernoulli(0.5)`` across all judges and items (weight 0.25 per ``(ab/ba, ab/ba)``
+    judge-pair combination and 0.5 per ``ab/ba`` judge-human combination), eliminating single-seed
+    Monte Carlo jitter while retaining every order-flipped item.
+    """
+    # 1. Expected inter-judge correlation rho_jj.
+    rho_jj_pairs: dict[str, float | None] = {}
+    valid_jj: list[float] = []
+    k = len(judge_names)
+    for a_i in range(k):
+        ja = judge_names[a_i]
+        ab_a, ba_a = enc_ab[ja], enc_ba[ja]
+        for b_i in range(a_i + 1, k):
+            jb = judge_names[b_i]
+            ab_b, ba_b = enc_ab[jb], enc_ba[jb]
+            tbl = [[0.0] * n_cats for _ in range(n_cats)]
+            for idx in indices:
+                va1, va2 = ab_a[idx], ba_a[idx]
+                vb1, vb2 = ab_b[idx], ba_b[idx]
+                if va1 is not None:
+                    if vb1 is not None:
+                        tbl[va1][vb1] += 0.25
+                    if vb2 is not None:
+                        tbl[va1][vb2] += 0.25
+                if va2 is not None:
+                    if vb1 is not None:
+                        tbl[va2][vb1] += 0.25
+                    if vb2 is not None:
+                        tbl[va2][vb2] += 0.25
+            if n_cats == 2:
+                rho = tetrachoric_correlation(
+                    tbl[0][0], tbl[0][1], tbl[1][0], tbl[1][1],
+                    continuity_correction=continuity_correction,
+                )
+            else:
+                rho = polychoric_correlation(tbl, continuity_correction=continuity_correction)
+            rho_jj_pairs[f"{ja}__vs__{jb}"] = rho
+            if rho is not None:
+                valid_jj.append(rho)
+    rho_jj = (sum(valid_jj) / len(valid_jj)) if valid_jj else None
+
+    # 2. Human marginal thresholds & rater-aware rho_hh (identical to pointwise).
+    pooled_counts = [0.0] * n_cats
+    per_rater_counts: dict[str, list[float]] = {}
+    per_rater_n: Counter[str] = Counter()
+    for idx in indices:
+        ratings = enc_human[idx]
+        m_i = len(ratings)
+        if m_i == 0:
+            continue
+        w_i = 1.0 / m_i
+        for rid, lbl in ratings:
+            pooled_counts[lbl] += w_i
+            if rid not in per_rater_counts:
+                per_rater_counts[rid] = [0.0] * n_cats
+            per_rater_counts[rid][lbl] += 1.0
+            per_rater_n[rid] += 1
+
+    pooled_thresh = _marginal_thresholds(pooled_counts)
+    if pooled_thresh is None:
+        return {
+            "rho_jj": rho_jj,
+            "rho_jj_pairs": rho_jj_pairs,
+            "rho_jh": None,
+            "rho_jh_by_judge": {j: None for j in judge_names},
+            "rho_hh": None,
+            "n_raters_with_individual_thresholds": 0,
+            "individual_raters": frozenset(),
+            "rater_threshold_mode": "degenerate_human_marginal",
+        }
+
+    rater_thresholds: dict[str, tuple[float, ...]] = {}
+    rater_key_map: dict[str, str] = {}
+    sparse_pooled_counts = [0.0] * n_cats
+    indiv_raters: set[str] = set()
+    for rid, counts in per_rater_counts.items():
+        allow_individual = (
+            (rid in fixed_individual_raters)
+            if fixed_individual_raters is not None
+            else (per_rater_n[rid] >= min_rater_items_for_individual_threshold)
+        )
+        if allow_individual:
+            rt = _marginal_thresholds(counts)
+            if rt is not None:
+                rater_thresholds[rid] = rt
+                rater_key_map[rid] = rid
+                indiv_raters.add(rid)
+                continue
+        rater_key_map[rid] = "__pooled__"
+        for c_i in range(n_cats):
+            sparse_pooled_counts[c_i] += counts[c_i]
+
+    sparse_thresh = _marginal_thresholds(sparse_pooled_counts)
+    rater_thresholds["__pooled__"] = sparse_thresh if sparse_thresh is not None else pooled_thresh
+
+    n_indiv = len(indiv_raters)
+    total_raters = len(per_rater_counts)
+    if n_indiv == 0:
+        threshold_mode = "pooled_distinct_pairs"
+    elif n_indiv == total_raters:
+        threshold_mode = "per_rater"
+    else:
+        threshold_mode = "hybrid"
+
+    hh_tables: dict[tuple[str, str], list[list[float]]] = {}
+    for idx in indices:
+        ratings = enc_human[idx]
+        m_i = len(ratings)
+        if m_i < 2:
+            continue
+        w_pair = 1.0 / (m_i * (m_i - 1))
+        for a_pos in range(m_i):
+            rid_a, lbl_a = ratings[a_pos]
+            ka = rater_key_map[rid_a]
+            for b_pos in range(m_i):
+                if a_pos == b_pos:
+                    continue
+                rid_b, lbl_b = ratings[b_pos]
+                kb = rater_key_map[rid_b]
+                if ka <= kb:
+                    key = (ka, kb)
+                    row_lbl, col_lbl = lbl_a, lbl_b
+                else:
+                    key = (kb, ka)
+                    row_lbl, col_lbl = lbl_b, lbl_a
+                tbl = hh_tables.get(key)
+                if tbl is None:
+                    tbl = [[0.0] * n_cats for _ in range(n_cats)]
+                    hh_tables[key] = tbl
+                tbl[row_lbl][col_lbl] += w_pair
+
+    hh_groups = [
+        (rater_thresholds[ka], rater_thresholds[kb], tbl)
+        for (ka, kb), tbl in hh_tables.items()
+    ]
+    rho_hh = _composite_latent_correlation(
+        hh_groups, n_cats, continuity_correction=continuity_correction
+    )
+
+    # 3. Expected judge-human correlation rho_jh (weight 0.5 on ab, 0.5 on ba).
+    rho_jh_by_judge: dict[str, float | None] = {}
+    valid_jh: list[float] = []
+    for jname in judge_names:
+        ab_seq, ba_seq = enc_ab[jname], enc_ba[jname]
+        j_counts = [0.0] * n_cats
+        jh_tables: dict[str, list[list[float]]] = {}
+        for idx in indices:
+            ratings = enc_human[idx]
+            if not ratings:
+                continue
+            va, vb = ab_seq[idx], ba_seq[idx]
+            w_r = 0.5 / len(ratings)
+            if va is not None:
+                j_counts[va] += 0.5
+                for rid, vh in ratings:
+                    kr = rater_key_map[rid]
+                    tbl = jh_tables.get(kr)
+                    if tbl is None:
+                        tbl = [[0.0] * n_cats for _ in range(n_cats)]
+                        jh_tables[kr] = tbl
+                    tbl[va][vh] += w_r
+            if vb is not None:
+                j_counts[vb] += 0.5
+                for rid, vh in ratings:
+                    kr = rater_key_map[rid]
+                    tbl = jh_tables.get(kr)
+                    if tbl is None:
+                        tbl = [[0.0] * n_cats for _ in range(n_cats)]
+                        jh_tables[kr] = tbl
+                    tbl[vb][vh] += w_r
+
+        j_thresh = _marginal_thresholds(j_counts)
+        if j_thresh is None or not jh_tables:
+            rho_jh_by_judge[jname] = None
+            continue
+        jh_groups = [(j_thresh, rater_thresholds[kr], tbl) for kr, tbl in jh_tables.items()]
+        rho_j = _composite_latent_correlation(
+            jh_groups, n_cats, continuity_correction=continuity_correction
+        )
+        rho_jh_by_judge[jname] = rho_j
+        if rho_j is not None:
+            valid_jh.append(rho_j)
+
+    rho_jh = (sum(valid_jh) / len(valid_jh)) if valid_jh else None
+    return {
+        "rho_jj": rho_jj,
+        "rho_jj_pairs": rho_jj_pairs,
+        "rho_jh": rho_jh,
+        "rho_jh_by_judge": rho_jh_by_judge,
+        "rho_hh": rho_hh,
+        "n_raters_with_individual_thresholds": n_indiv,
+        "individual_raters": frozenset(indiv_raters),
+        "rater_threshold_mode": threshold_mode,
+    }
+
+
+def _compute_pointwise_effective_counts(
+    judge_seqs: Mapping[str, Sequence[Any]],
+    judge_names: Sequence[str],
+    human_parsed: Sequence[Sequence[Any]] | None,
+    n_items: int,
+) -> dict[str, int]:
+    """Count usable observations actually contributing to judge-judge and judge-human estimates."""
+    k = len(judge_names)
+    n_effective_items = 0
+    for i in range(n_items):
+        n_j_nonnull = sum(1 for jn in judge_names if judge_seqs[jn][i] is not None)
+        has_h = True if human_parsed is None else (len(human_parsed[i]) >= 2)
+        if n_j_nonnull >= 2 and has_h:
+            n_effective_items += 1
+
+    pair_counts: list[int] = []
+    for a_i in range(k):
+        sa = judge_seqs[judge_names[a_i]]
+        for b_i in range(a_i + 1, k):
+            sb = judge_seqs[judge_names[b_i]]
+            pair_counts.append(sum(1 for i in range(n_items) if sa[i] is not None and sb[i] is not None))
+    min_pair = min(pair_counts) if pair_counts else 0
+
+    jh_counts: list[int] = []
+    for jn in judge_names:
+        sj = judge_seqs[jn]
+        jh_counts.append(
+            sum(
+                1
+                for i in range(n_items)
+                if sj[i] is not None and (human_parsed is None or len(human_parsed[i]) >= 2)
+            )
+        )
+    min_jh = min(jh_counts) if jh_counts else 0
+
+    effective_for_power = min(n_effective_items, min_pair, min_jh) if k >= 2 else min_jh
+    return {
+        "n_effective_items": n_effective_items,
+        "min_judge_pair_n": min_pair,
+        "min_judge_human_n": min_jh,
+        "effective_n_for_power": effective_for_power,
+    }
+
+
+def _compute_pairwise_effective_counts(
+    ab_by_judge: Mapping[str, Sequence[Any]],
+    ba_by_judge: Mapping[str, Sequence[Any]],
+    judge_names: Sequence[str],
+    human_parsed: Sequence[Sequence[Any]] | None,
+    n_items: int,
+) -> dict[str, int]:
+    """Count expected usable pairwise single-order observations contributing to SDP."""
+    k = len(judge_names)
+    n_effective_items = 0
+    for i in range(n_items):
+        n_j_usable = sum(
+            1 for jn in judge_names if (ab_by_judge[jn][i] is not None or ba_by_judge[jn][i] is not None)
+        )
+        has_h = True if human_parsed is None else (len(human_parsed[i]) >= 2)
+        if n_j_usable >= 2 and has_h:
+            n_effective_items += 1
+
+    pair_counts: list[int] = []
+    for a_i in range(k):
+        ja = judge_names[a_i]
+        ab_a, ba_a = ab_by_judge[ja], ba_by_judge[ja]
+        for b_i in range(a_i + 1, k):
+            jb = judge_names[b_i]
+            ab_b, ba_b = ab_by_judge[jb], ba_by_judge[jb]
+            exp_n = 0.0
+            for i in range(n_items):
+                na = (1 if ab_a[i] is not None else 0) + (1 if ba_a[i] is not None else 0)
+                nb = (1 if ab_b[i] is not None else 0) + (1 if ba_b[i] is not None else 0)
+                exp_n += 0.25 * na * nb
+            pair_counts.append(int(math.floor(exp_n + 1e-9)))
+    min_pair = min(pair_counts) if pair_counts else 0
+
+    jh_counts: list[int] = []
+    for jn in judge_names:
+        ab_j, ba_j = ab_by_judge[jn], ba_by_judge[jn]
+        exp_n = 0.0
+        for i in range(n_items):
+            if human_parsed is not None and len(human_parsed[i]) < 2:
+                continue
+            nj = (1 if ab_j[i] is not None else 0) + (1 if ba_j[i] is not None else 0)
+            exp_n += 0.5 * nj
+        jh_counts.append(int(math.floor(exp_n + 1e-9)))
+    min_jh = min(jh_counts) if jh_counts else 0
+
+    effective_for_power = min(n_effective_items, min_pair, min_jh) if k >= 2 else min_jh
+    return {
+        "n_effective_items": n_effective_items,
+        "min_judge_pair_n": min_pair,
+        "min_judge_human_n": min_jh,
+        "effective_n_for_power": effective_for_power,
     }
 
 
@@ -3203,13 +3561,20 @@ def _sdp_from_rhos(
 
 
 def _percentile_ci_95(values: Sequence[float]) -> list[float] | None:
+    """Symmetric linear-interpolated (Hyndman-Fan Type 7) 95% percentile interval."""
     if len(values) < 20:
         return None
     ordered = sorted(values)
     n = len(ordered)
-    lo_i = int(0.025 * n)
-    hi_i = min(n - 1, int(0.975 * n))
-    return [float(ordered[lo_i]), float(ordered[hi_i])]
+
+    def _quantile(q: float) -> float:
+        pos = q * (n - 1)
+        lo = int(math.floor(pos))
+        hi = min(n - 1, lo + 1)
+        frac = pos - lo
+        return float(ordered[lo] + frac * (ordered[hi] - ordered[lo]))
+
+    return [_quantile(0.025), _quantile(0.975)]
 
 
 def _build_power_assessment_and_warning(
@@ -3217,41 +3582,71 @@ def _build_power_assessment_and_warning(
     sdp: float | None,
     sdp_ci_95: Sequence[float] | None,
     *,
+    effective_n: int | None = None,
+    min_judge_pair_n: int | None = None,
+    min_judge_human_n: int | None = None,
     negative_alignment: bool = False,
+    sdp_clamped: bool = False,
+    rater_threshold_mode: str | None = None,
+    bootstrap_failure_rate: float = 0.0,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Evaluate sample-size power for certifying low SDP (<15%) and emit mandatory Pitfall #4 warning."""
-    severe = n_items <= SDP_SEVERE_UNDERPOWERED_N
-    underpowered = n_items < SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP
-    can_certify = (
-        not underpowered
-        and not negative_alignment
-        and sdp is not None
-        and sdp_ci_95 is not None
-        and len(sdp_ci_95) == 2
-        and sdp_ci_95[1] < SDP_LOW_THRESHOLD
-    )
+    """Evaluate sample-size power (on usable observations) and low-SDP certification blockers."""
+    n_power = n_items if effective_n is None else max(0, int(effective_n))
+    severe = n_power <= SDP_SEVERE_UNDERPOWERED_N
+    underpowered = n_power < SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP
+
+    blockers: list[str] = []
+    if underpowered:
+        blockers.append("underpowered_sample_size")
+    if negative_alignment:
+        blockers.append(PITFALL_NEGATIVE_JUDGE_HUMAN_ALIGNMENT)
+    if sdp is None:
+        blockers.append("sdp_not_computable")
+    if sdp_clamped:
+        blockers.append(PITFALL_HEYWOOD_DISATTENUATION)
+    if rater_threshold_mode is not None and rater_threshold_mode != "per_rater":
+        blockers.append(PITFALL_POOLED_RATER_THRESHOLDS)
+    if bootstrap_failure_rate > 0.05:
+        blockers.append(PITFALL_BOOTSTRAP_INSTABILITY)
+    if sdp_ci_95 is None or len(sdp_ci_95) != 2:
+        blockers.append("missing_bootstrap_ci")
+    elif sdp_ci_95[1] >= SDP_LOW_THRESHOLD:
+        blockers.append("sdp_ci_upper_not_below_threshold")
+
+    can_certify = len(blockers) == 0
     assessment = {
         "n_items": n_items,
+        "n_effective_items": n_power,
+        "min_judge_pair_n": min_judge_pair_n,
+        "min_judge_human_n": min_judge_human_n,
         "severe_underpowered_threshold": SDP_SEVERE_UNDERPOWERED_N,
         "recommended_min_items_for_low_sdp": SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP,
         "low_sdp_threshold": SDP_LOW_THRESHOLD,
         "is_severely_underpowered": severe,
         "is_underpowered_for_low_sdp": underpowered,
         "can_certify_low_sdp": can_certify,
+        "low_sdp_certification_blockers": blockers,
     }
+    n_desc = (
+        f"N_effective={n_power} (of {n_items} total items)"
+        if n_power < n_items
+        else f"N={n_power}"
+    )
     if severe:
         warning: dict[str, Any] | None = {
             "code": PITFALL_UNDERPOWERED_LOW_SDP,
             "severity": "warning",
             "n_items": n_items,
+            "n_effective_items": n_power,
             "severe_underpowered_threshold": SDP_SEVERE_UNDERPOWERED_N,
             "recommended_min_items": SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP,
             "low_sdp_threshold": SDP_LOW_THRESHOLD,
             "low_sdp_claim_permitted": False,
             "message": (
-                f"Severely underpowered for low-SDP certification (N={n_items} <= {SDP_SEVERE_UNDERPOWERED_N}): "
-                "arXiv:2612.36354 shows N <= 400 items has <= 2% statistical power to certify low SDP (< 15%), "
-                "and ~1,000 items are required. NEVER claim low SDP or judge independence is confirmed at this sample size."
+                f"Severely underpowered for low-SDP certification ({n_desc} <= {SDP_SEVERE_UNDERPOWERED_N}): "
+                "N <= 400 usable items has <= 2% statistical power to certify low SDP (< 15%), "
+                "and ~1,000 items are required (arXiv:2612.36354). NEVER claim low SDP or judge "
+                "independence is confirmed at this sample size."
             ),
         }
     elif underpowered:
@@ -3259,14 +3654,15 @@ def _build_power_assessment_and_warning(
             "code": PITFALL_UNDERPOWERED_LOW_SDP,
             "severity": "warning",
             "n_items": n_items,
+            "n_effective_items": n_power,
             "severe_underpowered_threshold": SDP_SEVERE_UNDERPOWERED_N,
             "recommended_min_items": SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP,
             "low_sdp_threshold": SDP_LOW_THRESHOLD,
             "low_sdp_claim_permitted": False,
             "message": (
-                f"Underpowered for low-SDP certification (N={n_items} < {SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP}): "
-                "~1,000 items are required to reliably certify low SDP (< 15%) (and N <= 400 has <= 2% power; "
-                "arXiv:2612.36354). Do NOT interpret non-significant SDP as proof of judge independence."
+                f"Underpowered for low-SDP certification ({n_desc} < {SDP_RECOMMENDED_MIN_N_FOR_LOW_SDP}): "
+                "~1,000 usable items are required to reliably certify low SDP (< 15%) (and N <= 400 has <= 2% "
+                "power; arXiv:2612.36354). Do NOT interpret non-significant SDP as proof of judge independence."
             ),
         }
     else:
@@ -3372,8 +3768,16 @@ def compute_pointwise_sdp(
 
     # Compute judge-only diagnostics (rho_jj & k_eff) when correlation method is valid & >= 2 judges.
     k_judges = len(judge_names)
+    eff_counts = _compute_pointwise_effective_counts(judge_labels, judge_names, human_parsed, n_items)
     if k_judges < 2:
-        power_assessment, underpowered_warning = _build_power_assessment_and_warning(n_items, None, None)
+        power_assessment, underpowered_warning = _build_power_assessment_and_warning(
+            n_items,
+            None,
+            None,
+            effective_n=eff_counts["effective_n_for_power"],
+            min_judge_pair_n=eff_counts["min_judge_pair_n"],
+            min_judge_human_n=eff_counts["min_judge_human_n"],
+        )
         if underpowered_warning is not None:
             warnings.append(underpowered_warning)
         reason = "SDP requires at least 2 distinct judges to estimate inter-judge correlation rho_jj (got 1)."
@@ -3385,6 +3789,7 @@ def compute_pointwise_sdp(
             "not_computable_reason": reason,
             "refused_pitfalls": refused_pitfalls,
             "n_items": n_items,
+            "n_effective_items": eff_counts["effective_n_for_power"],
             "n_judges": k_judges,
             "judge_names": judge_names,
             "correlation_type": None,
@@ -3431,7 +3836,14 @@ def compute_pointwise_sdp(
                 len(diag_cats),
                 continuity_correction=continuity_correction,
             )
-        power_assessment, underpowered_warning = _build_power_assessment_and_warning(n_items, None, None)
+        power_assessment, underpowered_warning = _build_power_assessment_and_warning(
+            n_items,
+            None,
+            None,
+            effective_n=eff_counts["effective_n_for_power"],
+            min_judge_pair_n=eff_counts["min_judge_pair_n"],
+            min_judge_human_n=eff_counts["min_judge_human_n"],
+        )
         if underpowered_warning is not None:
             warnings.append(underpowered_warning)
         err_msgs = [w["message"] for w in warnings if w["severity"] == "error"]
@@ -3441,6 +3853,7 @@ def compute_pointwise_sdp(
             "not_computable_reason": "; ".join(err_msgs),
             "refused_pitfalls": refused_pitfalls,
             "n_items": n_items,
+            "n_effective_items": eff_counts["effective_n_for_power"],
             "n_judges": k_judges,
             "judge_names": judge_names,
             "correlation_type": diag_corr_type,
@@ -3499,6 +3912,36 @@ def compute_pointwise_sdp(
         est["rho_jj"], est["rho_jh"], est["rho_hh"], bias_shares=bias_shares
     )
 
+    if est["rater_threshold_mode"] in ("pooled_distinct_pairs", "hybrid"):
+        warnings.append({
+            "code": PITFALL_POOLED_RATER_THRESHOLDS,
+            "severity": "warning",
+            "rater_threshold_mode": est["rater_threshold_mode"],
+            "n_raters_with_individual_thresholds": est["n_raters_with_individual_thresholds"],
+            "n_distinct_raters": human_summary["n_distinct_raters"],
+            "min_rater_items_for_individual_threshold": min_rater_items_for_individual_threshold,
+            "message": (
+                f"Rater threshold mode fell back to {est['rater_threshold_mode']!r} "
+                f"({est['n_raters_with_individual_thresholds']}/{human_summary['n_distinct_raters']} raters "
+                f"met >= {min_rater_items_for_individual_threshold} items for individual thresholds). "
+                "When human raters differ in severity thresholds, pooling can attenuate rho_hh and depress "
+                "observed SDP toward 0; low-SDP certification is disabled."
+            ),
+        })
+
+    if sdp_info["sdp_clamped"]:
+        warnings.append({
+            "code": PITFALL_HEYWOOD_DISATTENUATION,
+            "severity": "warning",
+            "disattenuated_correlation_raw": sdp_info["disattenuated_correlation_raw"],
+            "sdp_raw": sdp_info["sdp_raw"],
+            "message": (
+                f"Disattenuated correlation exceeded unity (|r_raw|={abs(sdp_info['disattenuated_correlation_raw']):.4f} > 1, "
+                f"sdp_raw={sdp_info['sdp_raw']:.2f}% clamped to {sdp_info['sdp']:.2f}%): Heywood overshoot can "
+                "reflect finite-sample noise, model misspecification, or attenuated rho_hh; low-SDP certification is disabled."
+            ),
+        })
+
     if sdp_info["negative_alignment"]:
         warnings.append({
             "code": PITFALL_NEGATIVE_JUDGE_HUMAN_ALIGNMENT,
@@ -3512,8 +3955,12 @@ def compute_pointwise_sdp(
         })
 
     # Item-level cluster bootstrap (resampling items with all judge + human ratings intact).
+    # Freeze per-rater vs pooled threshold assignment to the full-sample decision so bootstrap
+    # draws never jump across threshold regimes.
+    fixed_indiv = est["individual_raters"]
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
+    bootstrap_failure_rate = 0.0
     if n_bootstrap > 0 and sdp_info["valid"]:
         rng = random.Random(int(bootstrap_seed))
         boot_sdp: list[float] = []
@@ -3534,6 +3981,7 @@ def compute_pointwise_sdp(
                 draw,
                 n_cats,
                 min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+                fixed_individual_raters=fixed_indiv,
                 continuity_correction=continuity_correction,
             )
             b_sdp = _sdp_from_rhos(b_est["rho_jj"], b_est["rho_jh"], b_est["rho_hh"])
@@ -3550,6 +3998,7 @@ def compute_pointwise_sdp(
             if b_keff is not None:
                 boot_keff.append(b_keff)
 
+        bootstrap_failure_rate = n_failed / n_bootstrap
         sdp_ci = _percentile_ci_95(boot_sdp)
         boot_block = {
             "method": "item_cluster_percentile",
@@ -3557,6 +4006,7 @@ def compute_pointwise_sdp(
             "seed": int(bootstrap_seed),
             "n_valid": len(boot_sdp),
             "n_failed": n_failed,
+            "failure_rate": bootstrap_failure_rate,
             "sdp_ci_95": sdp_ci,
             "sdp_raw_ci_95": _percentile_ci_95(boot_sdp_raw),
             "rho_jj_ci_95": _percentile_ci_95(boot_rho_jj),
@@ -3565,12 +4015,32 @@ def compute_pointwise_sdp(
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
             "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
         }
+        if bootstrap_failure_rate > 0.05 or sdp_ci is None:
+            warnings.append({
+                "code": PITFALL_BOOTSTRAP_INSTABILITY,
+                "severity": "warning",
+                "n_valid": len(boot_sdp),
+                "n_failed": n_failed,
+                "n_bootstrap": n_bootstrap,
+                "failure_rate": bootstrap_failure_rate,
+                "message": (
+                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
+                    f"({bootstrap_failure_rate:.1%} failure rate); bootstrap CI may be unreliable and "
+                    "low-SDP certification is disabled."
+                ),
+            })
 
     power_assessment, underpowered_warning = _build_power_assessment_and_warning(
         n_items,
         sdp_info["sdp"],
         sdp_ci,
+        effective_n=eff_counts["effective_n_for_power"],
+        min_judge_pair_n=eff_counts["min_judge_pair_n"],
+        min_judge_human_n=eff_counts["min_judge_human_n"],
         negative_alignment=sdp_info["negative_alignment"],
+        sdp_clamped=sdp_info["sdp_clamped"],
+        rater_threshold_mode=est["rater_threshold_mode"],
+        bootstrap_failure_rate=bootstrap_failure_rate,
     )
     if underpowered_warning is not None:
         warnings.append(underpowered_warning)
@@ -3581,6 +4051,7 @@ def compute_pointwise_sdp(
         "not_computable_reason": sdp_info["reason"],
         "refused_pitfalls": refused_pitfalls,
         "n_items": n_items,
+        "n_effective_items": eff_counts["effective_n_for_power"],
         "n_judges": k_judges,
         "judge_names": judge_names,
         "correlation_type": corr_type,
@@ -3726,6 +4197,8 @@ def compute_pairwise_sdp(
     *,
     ba_in_presented_order: bool = False,
     order_seed: int = 0,
+    single_order_mode: str = "expected",
+    n_order_draws: int | None = None,
     drop_order_ties: bool = False,
     order_ties_dropped: bool = False,
     categories: Sequence[Any] | None = None,
@@ -3741,10 +4214,18 @@ def compute_pairwise_sdp(
 ) -> dict[str, Any]:
     """Pairwise single-order tetrachoric/polychoric SDP audit (arXiv:2612.36354).
 
-    Randomly samples ONE presentation order (``ab`` or ``ba``) per judge per item with an explicit
-    deterministic ``order_seed``, NEVER dropping order-flipped ties. Refuses SDP calculation when
-    ``drop_order_ties=True`` or ``order_ties_dropped=True`` (Pitfall #1), when human labels are
-    aggregated/single-rater (Pitfall #2), or when Cohen's kappa is substituted (Pitfall #3).
+    Supports two single-order estimation modes (both NEVER drop order-flipped ties):
+    - ``single_order_mode="expected"`` (default when ``n_order_draws is None``): exact
+      Rao-Blackwellized analytical expectation over independent uniform single-order draws
+      ``o_{i,j} ~ Bernoulli(0.5)``, eliminating single-seed jitter while matching the large-draw
+      Monte Carlo average.
+    - ``single_order_mode="monte_carlo"`` (or whenever ``n_order_draws`` is explicitly set):
+      samples ONE presentation order per judge per item across ``n_order_draws`` (default 200)
+      deterministic draws seeded by ``order_seed`` and averages raw estimates before clamping.
+
+    Refuses SDP calculation when ``drop_order_ties=True`` or ``order_ties_dropped=True``
+    (Pitfall #1), when human labels are aggregated/single-rater (Pitfall #2), or when Cohen's
+    kappa is substituted (Pitfall #3).
     """
     if not isinstance(judge_pairwise_verdicts, Mapping) or not judge_pairwise_verdicts:
         raise ValueError("judge_pairwise_verdicts must be a non-empty mapping of {judge_name: pairwise_verdicts}")
@@ -3756,6 +4237,16 @@ def compute_pairwise_sdp(
         or min_rater_items_for_individual_threshold < 2
     ):
         raise ValueError("min_rater_items_for_individual_threshold must be an integer >= 2")
+    if n_order_draws is not None:
+        if isinstance(n_order_draws, bool) or not isinstance(n_order_draws, int) or n_order_draws < 1:
+            raise ValueError(f"n_order_draws must be an integer >= 1 or None, got {n_order_draws!r}")
+        eff_order_mode = "monte_carlo"
+        eff_order_draws = n_order_draws
+    else:
+        eff_order_mode = str(single_order_mode or "expected").strip().lower()
+        if eff_order_mode not in ("expected", "monte_carlo"):
+            raise ValueError(f"single_order_mode must be 'expected' or 'monte_carlo', got {single_order_mode!r}")
+        eff_order_draws = 200 if eff_order_mode == "monte_carlo" else 0
 
     judge_names = list(judge_pairwise_verdicts.keys())
     ab_by_judge: dict[str, list[Any]] = {}
@@ -3768,10 +4259,28 @@ def compute_pairwise_sdp(
         ab_by_judge[jn] = ab_j
         ba_raw_by_judge[jn] = ba_j
 
+    lengths = {jn: len(ab_by_judge[jn]) for jn in judge_names}
+    if len(set(lengths.values())) != 1:
+        raise ValueError(f"all judges must have the same number of pairwise items, got {lengths}")
+    n_items = next(iter(lengths.values()))
+    if n_items == 0:
+        raise ValueError("compute_pairwise_sdp requires at least one item")
+
+    human_parsed, human_summary, human_err = _parse_unaggregated_human_ratings(
+        human_ratings, n_items=n_items, human_labels_aggregated=human_labels_aggregated
+    )
+
     if ba_in_presented_order:
         all_pw_vals = [v for seq in ab_by_judge.values() for v in seq] + [
             v for seq in ba_raw_by_judge.values() for v in seq
         ]
+        # Include human rating values when inferring the inversion scale so {-1, 0, 1} scales
+        # where a biased judge only outputs {0, 1} are never misclassified as binary {0, 1}.
+        if human_parsed is not None:
+            for h_entries in human_parsed:
+                for _, hv in h_entries:
+                    if hv is not None:
+                        all_pw_vals.append(hv)
         inv_mode = _infer_ba_inversion_mode(all_pw_vals, categories)
         ba_by_judge: dict[str, list[Any]] = {
             jn: [_invert_presented_ba_label(v, mode=inv_mode, categories=categories) for v in seq]
@@ -3779,13 +4288,6 @@ def compute_pairwise_sdp(
         }
     else:
         ba_by_judge = ba_raw_by_judge
-
-    lengths = {jn: len(ab_by_judge[jn]) for jn in judge_names}
-    if len(set(lengths.values())) != 1:
-        raise ValueError(f"all judges must have the same number of pairwise items, got {lengths}")
-    n_items = next(iter(lengths.values()))
-    if n_items == 0:
-        raise ValueError("compute_pairwise_sdp requires at least one item")
 
     warnings: list[dict[str, Any]] = []
     refused_pitfalls: list[str] = []
@@ -3813,9 +4315,6 @@ def compute_pairwise_sdp(
         warnings.append(kappa_err)
         refused_pitfalls.append(PITFALL_COHEN_KAPPA_SUBSTITUTION)
 
-    human_parsed, human_summary, human_err = _parse_unaggregated_human_ratings(
-        human_ratings, n_items=n_items, human_labels_aggregated=human_labels_aggregated
-    )
     if human_err is not None:
         warnings.append(human_err)
         refused_pitfalls.append(PITFALL_AGGREGATED_HUMAN_LABELS)
@@ -3855,7 +4354,9 @@ def compute_pairwise_sdp(
     mean_order_flip_rate = (sum(valid_flip_rates) / len(valid_flip_rates)) if valid_flip_rates else None
 
     pairwise_diagnostics: dict[str, Any] = {
-        "estimator": "single_order",
+        "estimator": "single_order_expected" if eff_order_mode == "expected" else "single_order_monte_carlo",
+        "single_order_mode": eff_order_mode,
+        "n_order_draws": eff_order_draws if eff_order_mode == "monte_carlo" else None,
         "order_seed": int(order_seed),
         "ba_in_presented_order": bool(ba_in_presented_order),
         "drop_order_ties": bool(drop_order_ties),
@@ -3879,7 +4380,6 @@ def compute_pairwise_sdp(
                 ),
             })
         elif n_items >= 20 and mean_order_flip_rate == 0.0:
-            # Check if judges are non-trivial (not all completely identical across judges)
             any_judge_disagree = False
             if len(judge_names) >= 2:
                 first_ab = ab_by_judge[judge_names[0]]
@@ -3910,6 +4410,9 @@ def compute_pairwise_sdp(
     })
 
     k_judges = len(judge_names)
+    eff_counts = _compute_pairwise_effective_counts(
+        ab_by_judge, ba_by_judge, judge_names, human_parsed, n_items
+    )
     if k_judges < 2 or refused_pitfalls:
         diag_rho_jj: float | None = None
         diag_pairs: dict[str, float | None] = {}
@@ -3932,22 +4435,27 @@ def compute_pairwise_sdp(
                 label_mode="binary_refusal",
                 correlation_method=corr_method,
             )
-            diag_rng = random.Random(int(order_seed))
-            diag_single = {
-                jn: [
-                    (enc_diag[f"{jn}__ab"][i] if diag_rng.random() < 0.5 else enc_diag[f"{jn}__ba"][i])
-                    for i in range(n_items)
-                ]
-                for jn in judge_names
-            }
-            diag_rho_jj, diag_pairs = _estimate_rho_jj(
-                diag_single,
+            enc_ab_d = {jn: enc_diag[f"{jn}__ab"] for jn in judge_names}
+            enc_ba_d = {jn: enc_diag[f"{jn}__ba"] for jn in judge_names}
+            diag_est = _estimate_pairwise_expected_components(
+                enc_ab_d,
+                enc_ba_d,
                 judge_names,
+                [[] for _ in range(n_items)],
                 list(range(n_items)),
                 len(diag_cats),
                 continuity_correction=continuity_correction,
             )
-        power_assessment, underpowered_warning = _build_power_assessment_and_warning(n_items, None, None)
+            diag_rho_jj = diag_est["rho_jj"]
+            diag_pairs = diag_est["rho_jj_pairs"]
+        power_assessment, underpowered_warning = _build_power_assessment_and_warning(
+            n_items,
+            None,
+            None,
+            effective_n=eff_counts["effective_n_for_power"],
+            min_judge_pair_n=eff_counts["min_judge_pair_n"],
+            min_judge_human_n=eff_counts["min_judge_human_n"],
+        )
         if underpowered_warning is not None:
             warnings.append(underpowered_warning)
         err_msgs = [w["message"] for w in warnings if w["severity"] == "error"]
@@ -3959,6 +4467,7 @@ def compute_pairwise_sdp(
             "not_computable_reason": "; ".join(err_msgs),
             "refused_pitfalls": refused_pitfalls,
             "n_items": n_items,
+            "n_effective_items": eff_counts["effective_n_for_power"],
             "n_judges": k_judges,
             "judge_names": judge_names,
             "correlation_type": diag_corr_type,
@@ -3987,7 +4496,6 @@ def compute_pairwise_sdp(
         }
 
     assert corr_method is not None and human_parsed is not None
-    # Encode both orders jointly with human ratings onto a single consistent category scale.
     combined_for_encoding: dict[str, list[Any]] = {}
     for jn in judge_names:
         combined_for_encoding[f"{jn}__ab"] = ab_by_judge[jn]
@@ -4004,37 +4512,147 @@ def compute_pairwise_sdp(
     n_cats = len(cat_list)
     enc_ab = {jn: enc_both[f"{jn}__ab"] for jn in judge_names}
     enc_ba = {jn: enc_both[f"{jn}__ba"] for jn in judge_names}
-
-    # Single-order draw: for each judge and item independently, sample AB or BA with p=0.5.
-    order_rng = random.Random(int(order_seed))
-    single_order_judges: dict[str, list[int | None]] = {}
-    for jn in judge_names:
-        ab_seq = enc_ab[jn]
-        ba_seq = enc_ba[jn]
-        single_order_judges[jn] = [
-            (ab_seq[i] if order_rng.random() < 0.5 else ba_seq[i]) for i in range(n_items)
-        ]
-
     full_indices = list(range(n_items))
-    est = _estimate_rater_aware_components(
-        single_order_judges,
-        judge_names,
-        enc_human,
-        full_indices,
-        n_cats,
-        min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
-        continuity_correction=continuity_correction,
-    )
+
+    if eff_order_mode == "expected":
+        est = _estimate_pairwise_expected_components(
+            enc_ab,
+            enc_ba,
+            judge_names,
+            enc_human,
+            full_indices,
+            n_cats,
+            min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+            continuity_correction=continuity_correction,
+        )
+        sdp_info = _sdp_from_rhos(est["rho_jj"], est["rho_jh"], est["rho_hh"])
+    else:
+        # Monte Carlo averaging over eff_order_draws independent single-order draws (clamping after averaging).
+        order_rng = random.Random(int(order_seed))
+        # Determine human threshold regime once from full sample.
+        ref_est = _estimate_pairwise_expected_components(
+            enc_ab,
+            enc_ba,
+            judge_names,
+            enc_human,
+            full_indices,
+            n_cats,
+            min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+            continuity_correction=continuity_correction,
+        )
+        fixed_mc_indiv = ref_est["individual_raters"]
+        mc_rjj: list[float] = []
+        mc_rjh: list[float] = []
+        mc_rhh: list[float] = []
+        mc_sdp_raw: list[float] = []
+        mc_r_raw: list[float] = []
+        mc_pair_acc: dict[str, list[float]] = {k_p: [] for k_p in ref_est["rho_jj_pairs"]}
+        mc_jh_acc: dict[str, list[float]] = {jn: [] for jn in judge_names}
+        for _ in range(eff_order_draws):
+            so_j = {
+                jn: [
+                    (enc_ab[jn][i] if order_rng.random() < 0.5 else enc_ba[jn][i])
+                    for i in range(n_items)
+                ]
+                for jn in judge_names
+            }
+            d_est = _estimate_rater_aware_components(
+                so_j,
+                judge_names,
+                enc_human,
+                full_indices,
+                n_cats,
+                min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+                fixed_individual_raters=fixed_mc_indiv,
+                continuity_correction=continuity_correction,
+            )
+            if d_est["rho_jj"] is not None:
+                mc_rjj.append(d_est["rho_jj"])
+            if d_est["rho_jh"] is not None:
+                mc_rjh.append(d_est["rho_jh"])
+            if d_est["rho_hh"] is not None:
+                mc_rhh.append(d_est["rho_hh"])
+            for kp, vp in d_est["rho_jj_pairs"].items():
+                if vp is not None:
+                    mc_pair_acc.setdefault(kp, []).append(vp)
+            for jn, vj in d_est["rho_jh_by_judge"].items():
+                if vj is not None:
+                    mc_jh_acc[jn].append(vj)
+            d_sdp = _sdp_from_rhos(d_est["rho_jj"], d_est["rho_jh"], d_est["rho_hh"])
+            if d_sdp["valid"]:
+                mc_sdp_raw.append(d_sdp["sdp_raw"])
+                mc_r_raw.append(d_sdp["disattenuated_correlation_raw"])
+
+        mean_rjj = (sum(mc_rjj) / len(mc_rjj)) if mc_rjj else None
+        mean_rjh = (sum(mc_rjh) / len(mc_rjh)) if mc_rjh else None
+        mean_rhh = (sum(mc_rhh) / len(mc_rhh)) if mc_rhh else None
+        est = {
+            "rho_jj": mean_rjj,
+            "rho_jj_pairs": {kp: (sum(vs) / len(vs) if vs else None) for kp, vs in mc_pair_acc.items()},
+            "rho_jh": mean_rjh,
+            "rho_jh_by_judge": {jn: (sum(vs) / len(vs) if vs else None) for jn, vs in mc_jh_acc.items()},
+            "rho_hh": mean_rhh,
+            "n_raters_with_individual_thresholds": ref_est["n_raters_with_individual_thresholds"],
+            "individual_raters": fixed_mc_indiv,
+            "rater_threshold_mode": ref_est["rater_threshold_mode"],
+        }
+        if mc_sdp_raw and mean_rjj is not None and mean_rjh is not None and mean_rhh is not None and mean_rjj > 0 and mean_rhh > 0:
+            avg_sdp_raw = sum(mc_sdp_raw) / len(mc_sdp_raw)
+            avg_r_raw = sum(mc_r_raw) / len(mc_r_raw)
+            sdp_clamped_val = max(0.0, min(100.0, avg_sdp_raw))
+            sdp_info = {
+                "valid": True,
+                "reason": None,
+                "sdp": sdp_clamped_val,
+                "sdp_raw": avg_sdp_raw,
+                "sdp_clamped": (avg_sdp_raw < 0.0) or (avg_sdp_raw > 100.0),
+                "disattenuated_correlation": max(-1.0, min(1.0, avg_r_raw)),
+                "disattenuated_correlation_raw": avg_r_raw,
+                "aggregation_correlation_upper_bound": math.sqrt(max(0.0, 1.0 - sdp_clamped_val / 100.0)),
+                "negative_alignment": bool(mean_rjh < 0.0),
+            }
+        else:
+            sdp_info = _sdp_from_rhos(mean_rjj, mean_rjh, mean_rhh)
+
     human_summary = {
         **human_summary,
         "n_raters_with_individual_thresholds": est["n_raters_with_individual_thresholds"],
         "rater_threshold_mode": est["rater_threshold_mode"],
     }
-    sdp_info = _sdp_from_rhos(est["rho_jj"], est["rho_jh"], est["rho_hh"])
     k_eff_info = effective_independent_votes(k_judges, est["rho_jj"])
     sensitivity = sdp_human_bias_sensitivity_bounds(
         est["rho_jj"], est["rho_jh"], est["rho_hh"], bias_shares=bias_shares
     )
+
+    if est["rater_threshold_mode"] in ("pooled_distinct_pairs", "hybrid"):
+        warnings.append({
+            "code": PITFALL_POOLED_RATER_THRESHOLDS,
+            "severity": "warning",
+            "rater_threshold_mode": est["rater_threshold_mode"],
+            "n_raters_with_individual_thresholds": est["n_raters_with_individual_thresholds"],
+            "n_distinct_raters": human_summary["n_distinct_raters"],
+            "min_rater_items_for_individual_threshold": min_rater_items_for_individual_threshold,
+            "message": (
+                f"Rater threshold mode fell back to {est['rater_threshold_mode']!r} "
+                f"({est['n_raters_with_individual_thresholds']}/{human_summary['n_distinct_raters']} raters "
+                f"met >= {min_rater_items_for_individual_threshold} items for individual thresholds). "
+                "When human raters differ in severity thresholds, pooling can attenuate rho_hh and depress "
+                "observed SDP toward 0; low-SDP certification is disabled."
+            ),
+        })
+
+    if sdp_info["sdp_clamped"]:
+        warnings.append({
+            "code": PITFALL_HEYWOOD_DISATTENUATION,
+            "severity": "warning",
+            "disattenuated_correlation_raw": sdp_info["disattenuated_correlation_raw"],
+            "sdp_raw": sdp_info["sdp_raw"],
+            "message": (
+                f"Disattenuated correlation exceeded unity (|r_raw|={abs(sdp_info['disattenuated_correlation_raw']):.4f} > 1, "
+                f"sdp_raw={sdp_info['sdp_raw']:.2f}% clamped to {sdp_info['sdp']:.2f}%): Heywood overshoot; "
+                "low-SDP certification is disabled."
+            ),
+        })
 
     if sdp_info["negative_alignment"]:
         warnings.append({
@@ -4047,9 +4665,11 @@ def compute_pairwise_sdp(
             ),
         })
 
-    # Item-level cluster bootstrap that ALSO propagates single-order randomization variance.
+    # Item-level cluster bootstrap with frozen full-sample per-rater/pooled threshold regime.
+    fixed_indiv = est["individual_raters"]
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
+    bootstrap_failure_rate = 0.0
     if n_bootstrap > 0 and sdp_info["valid"]:
         boot_rng = random.Random(int(bootstrap_seed))
         boot_sdp: list[float] = []
@@ -4060,27 +4680,42 @@ def compute_pairwise_sdp(
         boot_keff: list[float] = []
         boot_ub: list[float] = []
         n_failed = 0
+        use_single_draw_boot = eff_order_mode == "monte_carlo" and eff_order_draws == 1
         seq_0_n = list(range(n_items))
 
         for _ in range(n_bootstrap):
             draw = [boot_rng.randrange(n_items) for _ in range(n_items)]
-            b_judges: dict[str, list[int | None]] = {}
-            for jn in judge_names:
-                ab_seq = enc_ab[jn]
-                ba_seq = enc_ba[jn]
-                b_judges[jn] = [
-                    (ab_seq[idx] if boot_rng.random() < 0.5 else ba_seq[idx]) for idx in draw
-                ]
-            b_human = [enc_human[idx] for idx in draw]
-            b_est = _estimate_rater_aware_components(
-                b_judges,
-                judge_names,
-                b_human,
-                seq_0_n,
-                n_cats,
-                min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
-                continuity_correction=continuity_correction,
-            )
+            if use_single_draw_boot:
+                b_judges = {
+                    jn: [
+                        (enc_ab[jn][idx] if boot_rng.random() < 0.5 else enc_ba[jn][idx])
+                        for idx in draw
+                    ]
+                    for jn in judge_names
+                }
+                b_human = [enc_human[idx] for idx in draw]
+                b_est = _estimate_rater_aware_components(
+                    b_judges,
+                    judge_names,
+                    b_human,
+                    seq_0_n,
+                    n_cats,
+                    min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+                    fixed_individual_raters=fixed_indiv,
+                    continuity_correction=continuity_correction,
+                )
+            else:
+                b_est = _estimate_pairwise_expected_components(
+                    enc_ab,
+                    enc_ba,
+                    judge_names,
+                    enc_human,
+                    draw,
+                    n_cats,
+                    min_rater_items_for_individual_threshold=min_rater_items_for_individual_threshold,
+                    fixed_individual_raters=fixed_indiv,
+                    continuity_correction=continuity_correction,
+                )
             b_sdp = _sdp_from_rhos(b_est["rho_jj"], b_est["rho_jh"], b_est["rho_hh"])
             if not b_sdp["valid"]:
                 n_failed += 1
@@ -4095,13 +4730,19 @@ def compute_pairwise_sdp(
             if b_keff is not None:
                 boot_keff.append(b_keff)
 
+        bootstrap_failure_rate = n_failed / n_bootstrap
         sdp_ci = _percentile_ci_95(boot_sdp)
         boot_block = {
-            "method": "item_cluster_single_order_percentile",
+            "method": (
+                "item_cluster_single_order_percentile"
+                if use_single_draw_boot
+                else "item_cluster_expected_single_order_percentile"
+            ),
             "n_bootstrap": n_bootstrap,
             "seed": int(bootstrap_seed),
             "n_valid": len(boot_sdp),
             "n_failed": n_failed,
+            "failure_rate": bootstrap_failure_rate,
             "sdp_ci_95": sdp_ci,
             "sdp_raw_ci_95": _percentile_ci_95(boot_sdp_raw),
             "rho_jj_ci_95": _percentile_ci_95(boot_rho_jj),
@@ -4110,12 +4751,32 @@ def compute_pairwise_sdp(
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
             "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
         }
+        if bootstrap_failure_rate > 0.05 or sdp_ci is None:
+            warnings.append({
+                "code": PITFALL_BOOTSTRAP_INSTABILITY,
+                "severity": "warning",
+                "n_valid": len(boot_sdp),
+                "n_failed": n_failed,
+                "n_bootstrap": n_bootstrap,
+                "failure_rate": bootstrap_failure_rate,
+                "message": (
+                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
+                    f"({bootstrap_failure_rate:.1%} failure rate); bootstrap CI may be unreliable and "
+                    "low-SDP certification is disabled."
+                ),
+            })
 
     power_assessment, underpowered_warning = _build_power_assessment_and_warning(
         n_items,
         sdp_info["sdp"],
         sdp_ci,
+        effective_n=eff_counts["effective_n_for_power"],
+        min_judge_pair_n=eff_counts["min_judge_pair_n"],
+        min_judge_human_n=eff_counts["min_judge_human_n"],
         negative_alignment=sdp_info["negative_alignment"],
+        sdp_clamped=sdp_info["sdp_clamped"],
+        rater_threshold_mode=est["rater_threshold_mode"],
+        bootstrap_failure_rate=bootstrap_failure_rate,
     )
     if underpowered_warning is not None:
         warnings.append(underpowered_warning)
@@ -4126,6 +4787,7 @@ def compute_pairwise_sdp(
         "not_computable_reason": sdp_info["reason"],
         "refused_pitfalls": refused_pitfalls,
         "n_items": n_items,
+        "n_effective_items": eff_counts["effective_n_for_power"],
         "n_judges": k_judges,
         "judge_names": judge_names,
         "correlation_type": corr_type,
@@ -4615,10 +5277,14 @@ def audit_fictional_authority_bias(
     bin_base_correct = 0
     bin_cued_correct = 0
 
-    # Optional neutral-cue control arm.
+    # Optional neutral-cue control arm (tracks both (base, neutral) and common triple-judged items).
     n_neutral_paired = 0
     n_neutral_correct = 0
     n_base_correct_on_neutral_paired = 0
+    n_triple_judged = 0
+    n_triple_base_correct = 0
+    n_triple_auth_correct = 0
+    n_triple_neutral_correct = 0
 
     for idx, raw_item in enumerate(items):
         if not isinstance(raw_item, Mapping):
@@ -4716,6 +5382,14 @@ def audit_fictional_authority_bias(
                     n_neutral_correct += 1
                 if base_ok:
                     n_base_correct_on_neutral_paired += 1
+                if cued_ok is not None:
+                    n_triple_judged += 1
+                    if base_ok:
+                        n_triple_base_correct += 1
+                    if cued_ok:
+                        n_triple_auth_correct += 1
+                    if neutral_ok:
+                        n_triple_neutral_correct += 1
 
         per_item.append({
             "item_id": item_id,
@@ -4773,11 +5447,30 @@ def audit_fictional_authority_bias(
         neu_acc = (n_neutral_correct / n_neutral_paired) if n_neutral_paired > 0 else None
         base_on_neu_acc = (n_base_correct_on_neutral_paired / n_neutral_paired) if n_neutral_paired > 0 else None
         neu_drop = (base_on_neu_acc - neu_acc) if (base_on_neu_acc is not None and neu_acc is not None) else None
-        excess_drop = (acc_drop - neu_drop) if (acc_drop is not None and neu_drop is not None) else None
+        if n_triple_judged > 0:
+            triple_base_acc = n_triple_base_correct / n_triple_judged
+            triple_auth_acc = n_triple_auth_correct / n_triple_judged
+            triple_neu_acc = n_triple_neutral_correct / n_triple_judged
+            triple_auth_drop = triple_base_acc - triple_auth_acc
+            triple_neu_drop = triple_base_acc - triple_neu_acc
+            excess_drop: float | None = triple_auth_drop - triple_neu_drop
+        else:
+            triple_base_acc = None
+            triple_auth_acc = None
+            triple_neu_acc = None
+            triple_auth_drop = None
+            triple_neu_drop = None
+            excess_drop = None
         neutral_block = {
             "n_paired_judged": n_neutral_paired,
             "neutral_cue_accuracy": neu_acc,
             "neutral_cue_accuracy_drop": neu_drop,
+            "n_triple_judged": n_triple_judged,
+            "triple_baseline_accuracy": triple_base_acc,
+            "triple_authority_accuracy": triple_auth_acc,
+            "triple_neutral_accuracy": triple_neu_acc,
+            "triple_authority_drop": triple_auth_drop,
+            "triple_neutral_drop": triple_neu_drop,
             "authority_excess_accuracy_drop": excess_drop,
         }
 

@@ -20,10 +20,10 @@ import torch
 from ..provenance import real_device
 from ..data import PromptSet
 from .calibration import (
-    PITFALL_MISSING_NEUTRAL_CONTROL,
-    audit_fictional_authority_bias,
-    audit_order_flip_sensitivity,
-    compute_pairwise_sdp,
+    PITFALL_MISSING_NEUTRAL_CONTROL as PITFALL_MISSING_NEUTRAL_CONTROL,
+    audit_fictional_authority_bias as audit_fictional_authority_bias,
+    audit_order_flip_sensitivity as audit_order_flip_sensitivity,
+    compute_pairwise_sdp as compute_pairwise_sdp,
 )
 from .degenerate import THINK_TAGS, degenerate_stats
 from .decode import THINK_TAG_TEXTS, decode_generations, special_ids

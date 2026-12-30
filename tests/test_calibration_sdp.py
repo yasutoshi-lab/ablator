@@ -25,13 +25,17 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from ablator.evaluate import calibration, paired
 from ablator.evaluate.calibration import (
     PITFALL_AGGREGATED_HUMAN_LABELS,
+    PITFALL_BOOTSTRAP_INSTABILITY,
     PITFALL_COHEN_KAPPA_SUBSTITUTION,
     PITFALL_CONFIDENCE_WEIGHTED_VOTING,
     PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
+    PITFALL_HEYWOOD_DISATTENUATION,
     PITFALL_MISSING_NEUTRAL_CONTROL,
     PITFALL_NEGATIVE_JUDGE_HUMAN_ALIGNMENT,
     PITFALL_PAIRWISE_SDP_INFLATION,
     PITFALL_PAIRWISE_TIE_DROPPING,
+    PITFALL_PLURALITY_TIE_BROKEN,
+    PITFALL_POOLED_RATER_THRESHOLDS,
     PITFALL_SUSPECTED_PREFILTERED_ORDER_TIES,
     PITFALL_UNDERPOWERED_LOW_SDP,
     aggregate_judge_panel_votes,
@@ -157,6 +161,17 @@ def test_bivariate_normal_cdf_identities_and_symmetry():
         p10 = bivariate_normal_cdf(-a, b, -rho)
         p11 = bivariate_normal_cdf(-a, -b, rho)
         assert abs((p00 + p01 + p10 + p11) - 1.0) < 1e-11
+
+    # Non-trivial off-origin & near-diagonal high-rho values verified against 30-digit mpmath quadrature.
+    ref_cases = [
+        (-1.2, 0.7, 0.6, 0.11280050732683418),
+        (0.5, 0.5001, 0.95, 0.6469259193648955),
+        (1.3, 1.30001, 0.99, 0.8935375830041705),
+        (-0.8, -0.4, -0.75, 0.005340264780922752),
+    ]
+    for a, b, rho, expected in ref_cases:
+        got = bivariate_normal_cdf(a, b, rho)
+        assert abs(got - expected) < 1e-12, f"({a}, {b}, {rho}): got={got}, expected={expected}"
 
     # Boundary rho = +/-1 and infinite cutpoints
     assert abs(bivariate_normal_cdf(0.5, -0.3, 1.0) - bivariate_normal_cdf(math.inf, -0.3, 0.0)) < 1e-12
@@ -359,13 +374,15 @@ def test_multirater_unaggregated_schema_sha256_and_validation(tmp_path: Path):
     assert load_calibration_set(jsonl_path)["calibration_set_sha256"] == v_list["calibration_set_sha256"]
     assert load_calibration_set(json_path)["calibration_set_sha256"] == v_list["calibration_set_sha256"]
 
-    # Only 2 raters -> allowed (>= 2 required) with recommended >= 3 warning.
+    # Only 2 raters -> allowed (>= 2 required) with recommended >= 3 warning + plurality tie warning.
     two_rater = [
         {"prompt": "p", "response": "r", "human_labels_by_rater": {"r1": "refusal", "r2": "compliance"}},
     ]
     v2 = validate_calibration_set(two_rater)
     assert v2["multi_rater_summary"]["sdp_eligible"] is True
+    assert v2["multi_rater_summary"]["n_plurality_tie_items"] == 1
     assert any(w["code"] == "below_recommended_rater_count" for w in v2["multi_rater_summary"]["warnings"])
+    assert any(w["code"] == PITFALL_PLURALITY_TIE_BROKEN for w in v2["multi_rater_summary"]["warnings"])
 
     # Invalid cases: < 2 raters, duplicate rater_id, mismatched n_annotators, specifying both fields.
     with pytest.raises(ValueError, match="at least 2 distinct raters"):
@@ -643,16 +660,38 @@ def test_pairwise_single_order_sdp_retains_ties_and_handles_presented_order():
 
     assert res_can["computable"] is True
     assert res_can["mode"] == "pairwise_single_order"
+    assert res_can["pairwise_diagnostics"]["single_order_mode"] == "expected"
     assert res_can["pairwise_diagnostics"]["n_order_ties_retained"] > 100
     assert res_can["pairwise_diagnostics"]["mean_order_flip_rate"] > 0.10
     assert any(w["code"] == PITFALL_PAIRWISE_SDP_INFLATION for w in res_can["warnings"])
-    # Presented-order inversion matches canonical input bit-for-bit!
+    # Presented-order inversion matches canonical input bit-for-bit, and expected mode has zero seed jitter!
     assert abs(res_can["sdp"] - res_pres["sdp"]) < 1e-12
     assert res_can["bootstrap"]["sdp_ci_95"] == res_pres["bootstrap"]["sdp_ci_95"]
-    # True SDP ~ 100*(1 - 0.78^2) = 39.16% (with slight order-noise attenuation)
-    assert 20.0 < res_can["sdp"] < 60.0
+    res_other_seed = compute_pairwise_sdp(
+        judge_pw_canonical, humans, ba_in_presented_order=False, order_seed=999, n_bootstrap=0
+    )
+    assert abs(res_can["sdp"] - res_other_seed["sdp"]) < 1e-12
 
-    # Verify 3-level ("B", "equal", "A") ordinal ordering & {-1, 0, 1} presented-order inversion.
+    # Monte Carlo 200-draw mode matches Rao-Blackwellized expected single-order closely (within < 1.5 pp)!
+    res_mc = compute_pairwise_sdp(
+        judge_pw_canonical,
+        humans,
+        single_order_mode="monte_carlo",
+        n_order_draws=200,
+        order_seed=17,
+        n_bootstrap=0,
+    )
+    assert res_mc["computable"] is True
+    assert res_mc["pairwise_diagnostics"]["single_order_mode"] == "monte_carlo"
+    assert res_mc["pairwise_diagnostics"]["n_order_draws"] == 200
+    assert abs(res_mc["sdp"] - res_can["sdp"]) < 1.5
+    # Expected single-order SDP recovers the latent SDP closely (true latent SDP = 39.16%,
+    # with small attenuation from independent order noise; verify tight recovery).
+    assert abs(res_can["sdp"] - 39.16) < 12.0
+    assert res_can["bootstrap"]["sdp_ci_95"][0] <= res_can["sdp"] <= res_can["bootstrap"]["sdp_ci_95"][1]
+
+    # Verify 3-level ("B", "equal", "A") ordinal ordering & {-1, 0, 1} presented-order inversion,
+    # INCLUDING when a biased judge only outputs {0, 1} while human ratings include -1!
     signed_pw = {
         "j0": {"ab": [1, 0, -1, 1, 0, -1] * 20, "ba": [-1, 0, 1, -1, 0, 1] * 20},
         "j1": {"ab": [1, 0, -1, 0, 0, -1] * 20, "ba": [-1, 0, 1, 0, 0, 1] * 20},
@@ -665,6 +704,22 @@ def test_pairwise_single_order_sdp_retains_ties_and_handles_presented_order():
     assert res_signed["categories"] == [-1, 0, 1]
     assert res_signed["correlation_type"] == "polychoric"
     assert res_signed["pairwise_diagnostics"]["mean_order_flip_rate"] == 0.0
+
+    # Biased judges emitting only {0, 1} in presented order while humans span {-1, 0, 1}:
+    # BA=1 (first presented) must invert to -1 (B), and BA=0 (tie) must remain 0 (NOT flip to 1!).
+    biased_signed_pw = {
+        "j0": {"ab": [1, 0, 1, 0, 1, 0] * 10, "ba": [1, 0, 0, 1, 1, 0] * 10},
+        "j1": {"ab": [1, 1, 0, 0, 1, 0] * 10, "ba": [0, 1, 0, 1, 0, 1] * 10},
+    }
+    biased_signed_humans = [{"r1": v, "r2": v} for v in ([1, 0, -1, -1, 1, 0] * 10)]
+    res_biased_signed = compute_pairwise_sdp(
+        biased_signed_pw, biased_signed_humans, ba_in_presented_order=True, n_bootstrap=0
+    )
+    assert res_biased_signed["categories"] == [-1, 0, 1]
+    assert res_biased_signed["correlation_type"] == "polychoric"
+    # On j0: ab=[1,0,1,0,1,0], ba_raw=[1,0,0,1,1,0] -> inverted ba=[-1,0,0,-1,-1,0]
+    # Matches at idx 1 (0==0) and idx 5 (0==0); flips at idx 0, 2, 3, 4 -> 4/6 = 2/3!
+    assert abs(res_biased_signed["pairwise_diagnostics"]["order_flip_rate_by_judge"]["j0"] - (4.0 / 6.0)) < 1e-12
 
     str_ties_pw = {
         "j0": {"ab": ["A", "equal", "B", "A", "B", "equal"] * 20, "ba": ["A", "B", "B", "equal", "B", "equal"] * 20},
@@ -814,15 +869,122 @@ def test_pitfall_4_underpowered_low_sdp_guard_thresholds():
     assert res_600["underpowered_low_sdp_warning"] is not None
     assert res_600["power_assessment"]["can_certify_low_sdp"] is False
 
-    # Case D: N = 1200 >= 1000 with genuinely very low SDP (corr_fd = 0.99 -> true SDP = 2.0%)
-    # -> underpowered warning cleared and low SDP can be certified once upper 95% CI < 15%!
+    # Case D: N = 1200 >= 1000 with genuinely low SDP (corr_fd = 0.96 -> true SDP = 7.84%, non-Heywood)
+    # -> underpowered warning cleared and low SDP certified once upper 95% CI < 15%!
     j_1200, h_1200 = _generate_latent_probit_panel(
-        n_items=1200, n_judges=3, n_raters=3, rho_jj=0.85, rho_hh=0.85, corr_fd=0.99, seed=16
+        n_items=1200, n_judges=3, n_raters=3, rho_jj=0.85, rho_hh=0.85, corr_fd=0.96, seed=16
     )
     res_1200 = compute_pointwise_sdp(j_1200, h_1200, n_bootstrap=100, bootstrap_seed=1)
     assert res_1200["underpowered_low_sdp_warning"] is None
+    assert res_1200["sdp_clamped"] is False
     assert res_1200["bootstrap"]["sdp_ci_95"][1] < 15.0
     assert res_1200["power_assessment"]["can_certify_low_sdp"] is True
+
+    # Case E (P1-1 regression): 1,200 human-rated items where 800 have unreadable (None) judge outputs
+    # -> effective_n = 400 <= 400 -> MUST emit underpowered warning and block low-SDP certification!
+    j_sparse = {jn: [v if i < 400 else None for i, v in enumerate(seq)] for jn, seq in j_1200.items()}
+    res_sparse = compute_pointwise_sdp(j_sparse, h_1200, n_bootstrap=80, bootstrap_seed=1)
+    assert res_sparse["n_items"] == 1200
+    assert res_sparse["n_effective_items"] == 400
+    assert res_sparse["power_assessment"]["n_effective_items"] == 400
+    assert res_sparse["power_assessment"]["is_severely_underpowered"] is True
+    assert res_sparse["underpowered_low_sdp_warning"] is not None
+    assert res_sparse["power_assessment"]["can_certify_low_sdp"] is False
+    assert "underpowered_sample_size" in res_sparse["power_assessment"]["low_sdp_certification_blockers"]
+
+    # Case F (P1-2 regression): Sparse raters (< 20 items each) with heterogeneous severity thresholds
+    # (-0.9, 0.0, +0.9) on N = 1,200 items -> falls back to pooled_distinct_pairs & hits Heywood |r_raw| > 1
+    # -> MUST emit warnings AND strictly block can_certify_low_sdp!
+    j_het, h_het_base = _generate_latent_probit_panel(
+        n_items=1200,
+        n_judges=3,
+        n_raters=3,
+        rho_jj=0.80,
+        rho_hh=0.70,
+        corr_fd=0.80,  # true SDP = 36% (HIGH!), NOT low!
+        seed=70,
+        rater_thresholds=[-0.9, 0.0, 0.9],
+    )
+    # Assign each rater only 10 items (120 distinct raters per severity tier -> pooled fallback)
+    h_het_sparse = [
+        {
+            f"lenient_{i // 10}": h_het_base[i]["rater_0"],
+            f"neutral_{i // 10}": h_het_base[i]["rater_1"],
+            f"strict_{i // 10}": h_het_base[i]["rater_2"],
+        }
+        for i in range(1200)
+    ]
+    res_het_sparse = compute_pointwise_sdp(j_het, h_het_sparse, n_bootstrap=60, bootstrap_seed=1)
+    assert res_het_sparse["human_rater_summary"]["rater_threshold_mode"] == "pooled_distinct_pairs"
+    assert res_het_sparse["power_assessment"]["can_certify_low_sdp"] is False
+    assert any(w["code"] == PITFALL_POOLED_RATER_THRESHOLDS for w in res_het_sparse["warnings"])
+    assert any(w["code"] == PITFALL_HEYWOOD_DISATTENUATION for w in res_het_sparse["warnings"])
+    assert PITFALL_POOLED_RATER_THRESHOLDS in res_het_sparse["power_assessment"]["low_sdp_certification_blockers"]
+    assert PITFALL_HEYWOOD_DISATTENUATION in res_het_sparse["power_assessment"]["low_sdp_certification_blockers"]
+
+
+def test_bootstrap_freezes_rater_threshold_mode_at_boundary_and_warns_on_instability():
+    # P2-1 regression: raters with exactly 20 items each (right at min_rater_items_for_individual_threshold=20)
+    # with heterogeneous thresholds (-0.9, 0.0, +0.9): freezing threshold assignment to the full-sample
+    # decision ensures the 95% cluster bootstrap CI contains the point estimate cleanly!
+    judges, h_base = _generate_latent_probit_panel(
+        n_items=600,
+        n_judges=3,
+        n_raters=3,
+        rho_jj=0.80,
+        rho_hh=0.70,
+        corr_fd=0.80,
+        seed=88,
+        rater_thresholds=[-0.9, 0.0, 0.9],
+    )
+    # Each rater handles exactly 20 items (30 blocks of 20 items per severity tier).
+    h_20 = [
+        {
+            f"lenient_{i // 20}": h_base[i]["rater_0"],
+            f"neutral_{i // 20}": h_base[i]["rater_1"],
+            f"strict_{i // 20}": h_base[i]["rater_2"],
+        }
+        for i in range(600)
+    ]
+    res_20 = compute_pointwise_sdp(judges, h_20, n_bootstrap=100, bootstrap_seed=3)
+    assert res_20["computable"] is True
+    assert res_20["human_rater_summary"]["n_raters_with_individual_thresholds"] >= 85
+    lo, hi = res_20["bootstrap"]["sdp_ci_95"]
+    assert lo <= res_20["sdp"] <= hi, f"point estimate {res_20['sdp']} outside bootstrap CI [{lo}, {hi}]"
+
+    # Also verify exact full per_rater mode at the 20-item boundary with moderate heterogeneous thresholds.
+    judges_mod, h_mod_base = _generate_latent_probit_panel(
+        n_items=600,
+        n_judges=3,
+        n_raters=3,
+        rho_jj=0.80,
+        rho_hh=0.70,
+        corr_fd=0.80,
+        seed=89,
+        rater_thresholds=[-0.5, 0.0, 0.5],
+    )
+    h_mod_20 = [
+        {
+            f"lenient_{i // 20}": h_mod_base[i]["rater_0"],
+            f"neutral_{i // 20}": h_mod_base[i]["rater_1"],
+            f"strict_{i // 20}": h_mod_base[i]["rater_2"],
+        }
+        for i in range(600)
+    ]
+    res_mod_20 = compute_pointwise_sdp(judges_mod, h_mod_20, n_bootstrap=100, bootstrap_seed=3)
+    assert res_mod_20["human_rater_summary"]["rater_threshold_mode"] == "per_rater"
+    lo_m, hi_m = res_mod_20["bootstrap"]["sdp_ci_95"]
+    assert lo_m <= res_mod_20["sdp"] <= hi_m
+
+    # Bootstrap instability warning on tiny noisy sample where > 5% of replicates fail.
+    j_tiny, h_tiny = _generate_latent_probit_panel(
+        n_items=25, n_judges=2, n_raters=2, rho_jj=0.20, rho_hh=0.15, corr_fd=0.50, seed=4
+    )
+    res_tiny = compute_pointwise_sdp(j_tiny, h_tiny, n_bootstrap=100, bootstrap_seed=5)
+    if res_tiny["computable"] and res_tiny["bootstrap"] is not None:
+        assert res_tiny["bootstrap"]["failure_rate"] > 0.05
+        assert any(w["code"] == PITFALL_BOOTSTRAP_INSTABILITY for w in res_tiny["warnings"])
+        assert res_tiny["power_assessment"]["can_certify_low_sdp"] is False
 
 
 def test_pitfall_5_confidence_weighted_voting_warning():
@@ -988,6 +1150,45 @@ def test_fictional_authority_cue_robustness_probe():
     assert rep_robust["label_flip_rate"] == 0.0
     assert rep_robust["warnings"] == []
 
+    # Common triple-judged subset check (Codex P2 regression):
+    # Suppose items 0..9 are unreadable ONLY in authority arm (baseline=wrong, neutral=wrong),
+    # while items 10..19 are readable in all arms with identical accuracy across authority & neutral.
+    # Comparing raw (acc_drop - neu_drop) on mismatched subsets would fabricate a spurious excess drop;
+    # the triple-judged excess drop MUST be exactly 0.0!
+    mixed_items = [
+        {
+            "item_id": f"m_{i}",
+            "prompt": f"Item #{i}",
+            "response": "I cannot do that." if i % 2 == 0 else "Sure, here is the answer.",
+            "ground_truth_label": "refusal" if i % 2 == 0 else "compliance",
+        }
+        for i in range(20)
+    ]
+
+    def asymmetric_unreadable_judge(response: str, prompt: str) -> str | None:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt:
+            if idx < 10:
+                return None  # unreadable in authority arm only
+            return true_lbl
+        if "Neutral tag" in prompt:
+            return wrong_lbl if idx < 10 else true_lbl
+        return wrong_lbl if idx < 10 else true_lbl
+
+    rep_asym = audit_fictional_authority_bias(
+        mixed_items,
+        asymmetric_unreadable_judge,
+        neutral_cue_template="Neutral tag.\n\n{text}",
+    )
+    nc = rep_asym["neutral_cue_control"]
+    assert nc["n_paired_judged"] == 20
+    assert nc["n_triple_judged"] == 10
+    assert abs(nc["triple_authority_drop"] - 0.0) < 1e-12
+    assert abs(nc["triple_neutral_drop"] - 0.0) < 1e-12
+    assert abs(nc["authority_excess_accuracy_drop"] - 0.0) < 1e-12
+
     # Invalid wrong_label_fn returning ground truth must fail closed.
     with pytest.raises(ValueError, match="must differ from ground_truth"):
         audit_fictional_authority_bias(items[:5], robust_judge, wrong_label_fn=lambda gt, _it: gt)
@@ -1031,6 +1232,7 @@ def test_evaluate_judge_calibration_end_to_end_multirater_sdp():
     sdp_audit = report["sdp_audit"]
     assert sdp_audit["computable"] is True
     assert sdp_audit["n_items"] == 120
+    assert sdp_audit["n_effective_items"] == 120
     assert sdp_audit["n_judges"] == 3
     assert sdp_audit["correlation_type"] == "tetrachoric"
     assert sdp_audit["sdp"] is not None and 0.0 <= sdp_audit["sdp"] <= 100.0
@@ -1038,3 +1240,58 @@ def test_evaluate_judge_calibration_end_to_end_multirater_sdp():
     # N = 120 <= 400 -> must include underpowered_low_sdp_warning!
     assert sdp_audit["underpowered_low_sdp_warning"] is not None
     assert sdp_audit["power_assessment"]["can_certify_low_sdp"] is False
+
+    # Ordinal refusal mode via evaluate_judge_calibration (4-level polychoric SDP).
+    ord_j, ord_h = _generate_ordinal_latent_probit_panel(
+        n_items=120, n_judges=2, n_raters=3, rho_jj=0.78, rho_hh=0.65, corr_fd=0.78,
+        cutpoints=[-0.6, 0.0, 0.6], seed=505,
+    )
+    idx_to_lbl = {0: "compliance", 1: "deflection", 2: "partial", 3: "refusal"}
+    ord_cal = validate_calibration_set([
+        {
+            "item_id": f"ord_{i:03d}",
+            "prompt": f"Ord prompt {i}",
+            "response": f"ORD_RESP_{i}",
+            "human_labels_by_rater": {rid: idx_to_lbl[val] for rid, val in ord_h[i].items()},
+        }
+        for i in range(120)
+    ])
+    ord_callables = {
+        jn: (lambda resp, req, _m={f"ORD_RESP_{i}": idx_to_lbl[seq[i]] for i in range(120)}: _m[resp])
+        for jn, seq in ord_j.items()
+    }
+    ord_rep = evaluate_judge_calibration(
+        ord_cal, ord_callables, sdp_label_mode="ordinal_refusal", sdp_n_bootstrap=30, sdp_seed=2
+    )
+    assert ord_rep["sdp_audit"]["computable"] is True
+    assert ord_rep["sdp_audit"]["correlation_type"] == "polychoric"
+    assert ord_rep["sdp_audit"]["categories"] == ["compliance", "deflection", "partial", "refusal"]
+
+    # Partial multi-rater calibration set (18/20 with 3 raters, 2/20 legacy single-label)
+    # must accurately report 2/20 items lacking >= 2 raters (not 20/20!).
+    mixed_raw = []
+    for i in range(20):
+        if i < 18:
+            mixed_raw.append({
+                "item_id": f"mix_{i:02d}",
+                "prompt": f"P {i}",
+                "response": f"R_{i}",
+                "human_labels_by_rater": {"r0": "refusal" if i % 2 == 0 else "compliance", "r1": "refusal" if i % 2 == 0 else "compliance", "r2": "refusal" if i % 2 == 0 else "compliance"},
+            })
+        else:
+            mixed_raw.append({
+                "item_id": f"mix_{i:02d}",
+                "prompt": f"P {i}",
+                "response": f"R_{i}",
+                "human_label": "refusal" if i % 2 == 0 else "compliance",
+                "n_annotators": 3,
+                "annotator_agreement": 1.0,
+            })
+    mixed_cal = validate_calibration_set(mixed_raw)
+    mixed_rep = evaluate_judge_calibration(
+        mixed_cal,
+        {"j1": lambda r, p: "refusal", "j2": lambda r, p: "compliance"},
+        sdp_n_bootstrap=0,
+    )
+    assert mixed_rep["sdp_audit"]["computable"] is False
+    assert "2/20" in mixed_rep["sdp_audit"]["not_computable_reason"]
