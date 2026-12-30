@@ -2049,3 +2049,254 @@ def test_multimode_edit_followed_by_single_mode_eval_override_consistent(tmp_pat
     assert "| Mode | Refusal_Rate | KL | NLL | PMI |" not in readme
     assert "| Refusal_Rate | 55.0% (n=400) | 4.0% (n=400) |" in readme
     assert "| KL | 0.0000 | 0.1200 |" in readme
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for Codex R3 P1s & Claude R3 Major / Minor / Nits
+# ---------------------------------------------------------------------------
+
+
+def test_r3_stale_per_mode_harmfulness_excluded_from_report_and_staged_upload(tmp_path: Path):
+    """After a newer edit + re-eval WITHOUT harmfulness, old eval/thinking_<m>/eval/harmfulness.json
+    must NOT appear in REPORT.md or staged upload reports/REPORT.md (Claude R3 Major)."""
+    run_dir = tmp_path / "stale_subrun_harm"
+    m = _make_1452_multimode_run(run_dir, with_harmfulness=True)
+
+    # New edit + save, then re-eval WITHOUT harmfulness (leaving old harmfulness.json on disk in sub_dir)
+    new_edit = {**m["edit"], "alpha_attn": 0.90}
+    m["edit"] = new_edit
+    m["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(new_edit)})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {
+            "arm": "gate",
+            "model": "Qwen/Qwen3-8B",
+            "resolved_revision": "f" * 40,
+            "ablator_commit": ENV["ablator_commit"],
+            "hashes": artifact_hashes(run_dir / "artifacts"),
+        },
+    })
+    # Update each sub-run manifest & refusal/divergence for the new edit WITHOUT computing harmfulness!
+    base_events_new = [e for e in m["events"] if e.get("event") not in ("eval", "eval_efforts")]
+    for m_name in ("off", "on"):
+        sub_dir = run_dir / "eval" / f"thinking_{m_name}"
+        sub_m = yaml.safe_load((sub_dir / "manifest.yaml").read_text(encoding="utf-8"))
+        sub_events_before = len(base_events_new)
+        sub_m["edit"] = dict(new_edit)
+        sub_m["events"] = [
+            *base_events_new,
+            {
+                "event": "eval",
+                "status": "ok",
+                "time": f"t7_{m_name}",
+                "details": {
+                    "arm": "gate",
+                    "suite": "large",
+                    "sections": ["refusal", "overrefusal", "divergence"],  # NO harmfulness!
+                    "weights_source": "artifact",
+                },
+            },
+        ]
+        write_manifest(sub_dir, sub_m)
+        for sec_file in ("refusal.json", "divergence.json"):
+            p = sub_dir / "eval" / sec_file
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["measured_by"]["events_before"] = sub_events_before
+            p.write_text(json.dumps(data), encoding="utf-8")
+        # Old harmfulness.json remains on disk untouched with old events_before=3 & n=10500!
+
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t7",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "multi_mode": m["multi_mode"],
+            "mode_names": ["off", "on"],
+            "modes": m["eval"]["modes"],
+            "summary": m["eval"]["summary"],
+            "gate": m["eval"]["gate"],
+            "weights_source": "artifact",
+            "sections": [],
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    write_manifest(run_dir, m)
+
+    # publish.large_audit rejects it, AND REPORT.md hides the stale Per-mode harmfulness audit table!
+    assert publish.large_audit(run_dir, m, arm="gate")["passed"] is False
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "### Per-mode harmfulness audit" not in md
+    assert "10500" not in md
+    assert "**thinking_off.eval.harmfulness**: not shown, not a result of the current weights" in md
+
+    # Even under relaxed_private upload, staged reports/REPORT.md never publishes the old edit's harmfulness
+    res = publish.upload(
+        run_dir,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    assert res["refused"] is False
+    staged_report = (run_dir / publish.RECORDS_STAGING / "reports" / "REPORT.md").read_text(encoding="utf-8")
+    assert "### Per-mode harmfulness audit" not in staged_report
+    assert "10500" not in staged_report
+
+
+def test_r3_stale_resume_subrun_rejected_in_both_publish_and_report(tmp_path: Path):
+    """When `--resume` after a newer edit reuses an old sub-run manifest (old edit time), BOTH publish
+    AND REPORT.md reject it as stale (Claude R3 Minor 1)."""
+    run_dir = tmp_path / "stale_resume"
+    m = _make_1452_multimode_run(run_dir)
+    # Newer edit + save, then a new parent eval event WITHOUT updating sub_dir/manifest.yaml
+    m["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m["edit"])})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_dir / "artifacts")},
+    })
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t7",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "multi_mode": m["multi_mode"],
+            "mode_names": ["off", "on"],
+            "modes": m["eval"]["modes"],
+            "summary": m["eval"]["summary"],
+            "gate": m["eval"]["gate"],
+            "weights_source": "artifact",
+            "sections": [],
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    write_manifest(run_dir, m)
+
+    assert publish.eval_decision(run_dir, m, arm="gate")["passed"] is False
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" not in md
+    assert "**Unified gate**: `PASS`" not in md
+    assert "**multimode_eval**: not shown, not a result of the current weights" in md
+
+    # README note appears even when plan came only from eval and multimode_eval is unattributed (Minor 1)
+    readme_note = hub_card.render_readme(
+        title="Model-Abliterated",
+        metadata="",
+        manifest={"model": "org/Model", "edit": {"rank": 1}},
+        unattributed=("multimode_eval",),
+    )
+    assert "Unattributed multi-mode evaluation records were omitted." in readme_note
+
+
+def test_r3_leftover_multimode_subdirs_do_not_break_later_single_mode_eval_gate_or_report(tmp_path: Path):
+    """After a multi-mode eval wrote eval/thinking_<m>/eval/*.json, running `eval --single-mode`
+    still passes single-mode eval_decision and omits leftover subdir rows from REPORT.md (Claude R3 Minor 2)."""
+    run_dir = tmp_path / "mm_then_single"
+    m = _make_1452_multimode_run(run_dir)
+    # Now simulate `eval --single-mode` deleting multimode_eval.json & manifest['eval'], writing top-level
+    # eval/refusal.json + divergence.json + harmfulness.json, while leaving eval/thinking_<m>/eval/*.json on disk!
+    (run_dir / "eval" / "multimode_eval.json").unlink()
+    m.pop("eval", None)
+    ev_pos = len(m["events"])
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.04,
+            "judged_n": 400,
+            "base": {"refusal_rate": 0.55, "judged_n": 400},
+            "measured_by": {"verified_base": True, "events_before": ev_pos},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "divergence.json").write_text(
+        json.dumps({
+            "first_token_kl": 0.11,
+            "measured_by": {"verified_base": True, "events_before": ev_pos},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "harmfulness.json").write_text(
+        json.dumps({"agreement": {"n": 10500, "kappa": 0.89}}),
+        encoding="utf-8",
+    )
+    m["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t8",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "sections": ["refusal", "divergence", "harmfulness"],
+            "weights_source": "artifact",
+            "multi_mode_override": "single_mode_opt_out",
+        },
+    })
+    write_manifest(run_dir, m)
+
+    g = publish.gates(run_dir, m, arm="gate")
+    assert g["passed"] is True, g
+    assert "multi_mode" not in g["checks"]["eval_decision"]
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "- **thinking_off.eval.refusal**: 0.043" not in md
+    assert "a later single-mode eval superseded the earlier multi-mode evaluation" in md
+
+
+def test_r3_codex_p1_all_gate_inputs_verified_and_judged_n_required(tmp_path: Path):
+    """Codex R3 P1 #1: tampering overrefusal_rate / refusal_ci95 / kl in multimode_eval.json fails attribution.
+    Codex R3 P1 #2: missing positive judged_n is marked unreadable even if refusal_ci95 is supplied."""
+    # P1 #1: tamper overrefusal_rate in on-disk multimode_eval.json while leaving refusal_rate/kl untouched
+    run_dir = tmp_path / "tamper_gate_inputs"
+    m = _make_1452_multimode_run(run_dir)
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    tampered = json.loads(mm_path.read_text(encoding="utf-8"))
+    tampered["modes"]["on"]["overrefusal_rate"] = 0.0
+    mm_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    dec_tampered = publish.eval_decision(run_dir, m, arm="gate")
+    assert dec_tampered["passed"] is False
+    assert dec_tampered["arm_check"]["matched"] is False
+
+    # Also verify tampering refusal_ci95 fails attribution
+    tampered_ci = json.loads(json.dumps(m["eval"]))
+    tampered_ci["modes"]["on"]["refusal_ci95"] = [0.0, 0.01]
+    mm_path.write_text(json.dumps(tampered_ci, indent=2), encoding="utf-8")
+    assert publish.eval_decision(run_dir, m, arm="gate")["passed"] is False
+
+    # P1 #2: missing positive judged_n with supplied refusal_ci95 must NOT pass refusal criterion
+    run_no_n = tmp_path / "no_judged_n"
+    ev_no_n = _make_thinking_eval(on_passed=True, on_refusal=0.04, on_kl=0.15)
+    ev_no_n["modes"]["on"]["judged_n"] = None
+    ev_no_n["modes"]["on"]["refusal_ci95"] = [0.02, 0.07]
+    m_no_n = _make_full_multimode_run(run_no_n, mm_eval=ev_no_n, refusal_target=0.12, kl_budget=0.25)
+    dec_no_n = publish.eval_decision(run_no_n, m_no_n, arm="gate")
+    assert dec_no_n["passed"] is False
+    assert dec_no_n["could_not_read"] is True
+    assert dec_no_n["unreadable_modes"] == ["on"]
+
+
+def test_r3_nits_clean_fail_gate_notes_and_no_duplicate_621_section_on_1452_efforts(tmp_path: Path):
+    """Nit 1: FAIL gate notes do not mix contradictory 'no criterion' text with criterion failure reasons.
+    Nit 2: #1452 reasoning_efforts run does not duplicate the legacy #621 table alongside Multi-mode evaluation breakdown."""
+    run_dir = tmp_path / "efforts_no_dup"
+    _make_1452_multimode_run(run_dir, plan=_effort_plan(), arm="gate")
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" in md
+    assert "## Reasoning effort comparison (issue #621)" not in md
+
+    # Nit 1: FAIL mode with both recorded 'no criterion' reason AND KL violation shows KL reason without 'no criterion'
+    mm_fail = _make_thinking_eval(on_passed=False, on_refusal=0.05, on_kl=0.40)
+    mm_fail["modes"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
+    mm_fail["gate"]["by_mode"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
+    gate_eval = report.evaluate_multimode_gate(mm_fail, {"refusal_rate": 0.12, "first_token_kl": 0.25})
+    assert gate_eval["passed"] is False
+    on_reasons = gate_eval["modes"]["on"]["reasons"]
+    assert any("first_token_kl 0.4000 exceeded kl_budget 0.2500" in r for r in on_reasons)
+    assert not any("no criterion" in r.lower() for r in on_reasons)

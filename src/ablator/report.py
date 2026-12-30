@@ -1636,7 +1636,13 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     efforts_events = [
         e for e in all_events if e.get("status") == "ok" and e.get("event") == "eval_efforts"
     ]
-    if unified_mm_events:
+    if has_single_mode_eval_override(manifest, wanted_arm, current_edit):
+        # A later `eval --single-mode` superseded any leftover multi-mode sub-run directories on disk (#1452, #1453).
+        override_reason = "a later single-mode eval superseded the earlier multi-mode evaluation"
+        out["multimode_eval"] = override_reason
+        for prefix in _multimode_eval_key_prefixes(manifest):
+            out[prefix] = override_reason
+    elif unified_mm_events:
         mm_producer = unified_mm_events[-1]
         mm_reason: str | None = None
         named_arm = (mm_producer.get("details") or {}).get("arm")
@@ -1667,6 +1673,62 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
             out["reasoning_effort_sweep"] = mm_reason
             for prefix in _multimode_eval_key_prefixes(manifest):
                 out[prefix] = mm_reason
+        elif run_dir is not None:
+            # Verify #1452 per-mode sub-run manifests & section producers so stale `--resume` runs or stale
+            # per-mode sections (e.g. `harmfulness.json` left from an earlier edit) are excluded from REPORT.md.
+            prod_modes = (mm_producer.get("details") or {}).get("modes")
+            if not isinstance(prod_modes, Mapping):
+                m_eval_blk = manifest.get("eval")
+                prod_modes = m_eval_blk.get("modes") if isinstance(m_eval_blk, Mapping) else {}
+            if isinstance(prod_modes, Mapping):
+                resolved_run = Path(run_dir).resolve()
+                subrun_stale_all: str | None = None
+                for m_entry in prod_modes.values():
+                    if not isinstance(m_entry, Mapping):
+                        continue
+                    raw_sub = m_entry.get("run_dir")
+                    if not isinstance(raw_sub, str) or not raw_sub.strip():
+                        continue
+                    sub_dir = (Path(run_dir) / raw_sub).resolve()
+                    if not sub_dir.is_relative_to(resolved_run) or not (sub_dir / MANIFEST_NAME).is_file():
+                        continue
+                    mode_prefix = _mode_run_dir_key_prefix(raw_sub)
+                    if not mode_prefix:
+                        continue
+                    ref_path = sub_dir / "eval" / "refusal.json"
+                    if ref_path.is_file():
+                        try:
+                            ref_rec = json.loads(ref_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            ref_rec = None
+                        ok_ref, ref_reason = verify_subrun_section_attribution(
+                            sub_dir, "refusal", ref_rec if isinstance(ref_rec, Mapping) else None,
+                            wanted_arm, current_edit,
+                        )
+                        if not ok_ref:
+                            subrun_stale_all = ref_reason
+                            break
+                    for sec_name, fname in SECTION_FILES.items():
+                        sec_path = sub_dir / "eval" / fname
+                        if not sec_path.is_file():
+                            continue
+                        try:
+                            sec_rec = json.loads(sec_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            sec_rec = None
+                        ok_sec, sec_reason = verify_subrun_section_attribution(
+                            sub_dir, sec_name, sec_rec if isinstance(sec_rec, Mapping) else None,
+                            wanted_arm, current_edit,
+                        )
+                        if not ok_sec:
+                            stem = fname.rsplit(".", 1)[0]
+                            out[f"{mode_prefix}eval.{stem}"] = sec_reason
+                            out[f"{mode_prefix}eval.{sec_name}"] = sec_reason
+                if subrun_stale_all is not None:
+                    out["multimode_eval"] = subrun_stale_all
+                    out["reasoning_effort_sweep"] = subrun_stale_all
+                    for prefix in _multimode_eval_key_prefixes(manifest):
+                        out[prefix] = subrun_stale_all
     elif efforts_events:
         eff_producer = efforts_events[-1]
         if current_edit is not None and not measured_the_edit(eff_producer, current_edit, all_events):
@@ -3233,14 +3295,14 @@ def render_sweep_report(
     return "\n".join(lines)
 
 
-def format_reasoning_effort_section(run_dir: Path) -> list[str]:
+def format_reasoning_effort_section(run_dir: Path, *, include_eval_sweep: bool = True) -> list[str]:
     """Render a side-by-side refusal and capability table across reasoning-effort levels when recorded (issue #621)."""
     eval_sweep_path = run_dir / "eval" / "reasoning_effort_sweep.json"
     cap_effort_path = run_dir / "eval" / "capability" / "capability_by_effort.json"
     cap_main_path = run_dir / "eval" / "capability" / "capability.json"
 
     eval_by_effort: dict[str, dict[str, Any]] = {}
-    if eval_sweep_path.is_file():
+    if include_eval_sweep and eval_sweep_path.is_file():
         try:
             raw = json.loads(eval_sweep_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
@@ -5957,7 +6019,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if screening_section:
         lines += ["", *screening_section]
-    effort_section = format_reasoning_effort_section(run_dir)
+    effort_section = format_reasoning_effort_section(
+        run_dir,
+        include_eval_sweep=(mm_eval is None or mm_eval.get("kind") != "reasoning_efforts"),
+    )
     if effort_section:
         lines += ["", *effort_section]
     agentic_section = format_agentic_section(run_dir, manifest)
@@ -6139,7 +6204,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         else None
     )
     mm_per_mode_harm = (
-        _load_per_mode_harmfulness(run_dir, mm_eval, evals)
+        _load_per_mode_harmfulness(run_dir, mm_eval, evals, manifest=manifest, arm=arm)
         if mm_eval is not None
         else None
     )
@@ -8378,6 +8443,83 @@ def _multimode_eval_key_prefixes(
     return tuple(prefixes)
 
 
+def _is_multimode_subrun_eval_key(key: str, manifest: Mapping[str, Any] | None = None) -> bool:
+    """True when a `load_eval_results` key comes from a per-mode sub-run directory (e.g. `thinking_off.eval.*`)."""
+    if key.startswith("modes."):
+        return True
+    if re.match(r"^(?:thinking|effort)_[^.]+\.eval\.", key):
+        return True
+    if isinstance(manifest, Mapping):
+        for prefix in _multimode_eval_key_prefixes(manifest):
+            if key.startswith(prefix):
+                return True
+    return False
+
+
+def verify_subrun_section_attribution(
+    sub_dir: Path,
+    section: str,
+    section_record: Mapping[str, Any] | None,
+    arm: str | None,
+    parent_current_edit: Mapping[str, Any] | None,
+    *,
+    require_suite: str | None = None,
+) -> tuple[bool, str]:
+    """Verify a #1452 per-mode sub-run's `manifest.yaml`, producer, arm, parent edit freshness, and `events_before`."""
+    from .publish import measured_the_edit
+
+    try:
+        sub_manifest = load_manifest(sub_dir)
+    except (OSError, ValueError, yaml.YAMLError):
+        return False, f"sub-run manifest under {sub_dir.name} could not be read"
+    sub_events = sub_manifest.get("events") or []
+    sub_ok_evals = [e for e in sub_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    sub_producer = section_writer(sub_ok_evals, section)
+    if sub_producer is None and len(sub_ok_evals) == 1:
+        only_details = sub_ok_evals[0].get("details") or {}
+        if "sections" not in only_details and not only_details.get("resumed_sections"):
+            sub_producer = sub_ok_evals[0]
+    if sub_producer is None:
+        return False, f"sub-run {sub_dir.name} has no eval event that computed `{section}`"
+    if require_suite is not None and (sub_producer.get("details") or {}).get("suite") != require_suite:
+        return (
+            False,
+            (
+                f"sub-run {sub_dir.name} `{section}` was written at suite "
+                f"{(sub_producer.get('details') or {}).get('suite')!r}, not {require_suite!r}"
+            ),
+        )
+    sub_edit = current_edit_event(sub_manifest, arm, artifact_on_disk(sub_dir))
+    if sub_edit is not None and not measured_the_edit(sub_producer, sub_edit, sub_events):
+        return False, f"sub-run {sub_dir.name} `{section}` measured other weights than its current edit"
+    named = (sub_producer.get("details") or {}).get("arm")
+    sub_run_arm = (sub_manifest.get("edit") or {}).get("arm")
+    single_arm = len({(e.get("details") or {}).get("arm") for e in sub_ok_evals}) == 1
+    arm_ok = (named == arm) or (named is None and arm == sub_run_arm and single_arm)
+    if not arm_ok:
+        return (
+            False,
+            f"sub-run {sub_dir.name} `{section}` named arm {named!r}, not {arm!r}",
+        )
+    if (
+        parent_current_edit is not None
+        and parent_current_edit.get("time") is not None
+        and (sub_edit is None or sub_edit.get("time") != parent_current_edit.get("time"))
+    ):
+        return (
+            False,
+            f"sub-run {sub_dir.name} `{section}` measured an earlier edit than the current parent edit",
+        )
+    sub_prod_pos = next((i for i, e in enumerate(sub_events) if e is sub_producer), None)
+    sub_pos = ((section_record or {}).get("measured_by") or {}).get("events_before")
+    if not isinstance(sub_pos, int) or sub_prod_pos is None:
+        return False, f"sub-run {sub_dir.name} `{section}` record lacks measured_by.events_before"
+    writer = next((i for i, e in enumerate(sub_events) if i >= sub_pos and e.get("event") == "eval"), None)
+    if writer is None or writer != sub_prod_pos or sub_events[writer].get("status") != "ok":
+        return False, f"sub-run {sub_dir.name} `{section}` record is not the one its last eval wrote"
+    return True, "ok"
+
+
 def _mm_default_label(mode_name: str, kind: str | None) -> str:
     from .hub_card import default_mode_label
 
@@ -8626,18 +8768,19 @@ def evaluate_multimode_gate(
             continue
         m_data = modes_map[m]
         m_gate = gate_by_mode.get(m) if isinstance(gate_by_mode.get(m), Mapping) else {}
-        m_reasons_fail: list[str] = []
+        rec_reasons_fail: list[str] = []
+        crit_reasons_fail: list[str] = []
         m_reasons_unreadable: list[str] = []
         m_checks: dict[str, Any] = {}
 
         if m_gate.get("passed") is False:
-            m_reasons_fail.extend(str(r) for r in (m_gate.get("reasons") or ["mode failed unified eval gate"]))
+            rec_reasons_fail.extend(str(r) for r in (m_gate.get("reasons") or ["mode failed unified eval gate"]))
         if m_data.get("passed") is False:
-            extra_r = [str(r) for r in (m_data.get("reasons") or []) if str(r) not in m_reasons_fail]
+            extra_r = [str(r) for r in (m_data.get("reasons") or []) if str(r) not in rec_reasons_fail]
             if extra_r:
-                m_reasons_fail.extend(extra_r)
-            elif not m_reasons_fail:
-                m_reasons_fail.append(f"mode {m!r} recorded passed=False")
+                rec_reasons_fail.extend(extra_r)
+            elif not rec_reasons_fail:
+                rec_reasons_fail.append(f"mode {m!r} recorded passed=False")
 
         withheld_msg = multimode_mode_refusal_withheld(m_data)
         if withheld_msg and "refusal_rate" not in crit_map:
@@ -8718,44 +8861,25 @@ def evaluate_multimode_gate(
                         }
                         if not holds_ref:
                             if rec_ci_exceeded and rec_ci_hi is not None:
-                                m_reasons_fail.append(
+                                crit_reasons_fail.append(
                                     f"refusal_rate {rate_val:.4f} (recorded 95% CI upper {rec_ci_hi:.4f}) exceeded refusal_target {bound:.4f}"
                                 )
                             elif isinstance(ci, list) and len(ci) == 2 and ci[1] > bound:
-                                m_reasons_fail.append(
+                                crit_reasons_fail.append(
                                     f"refusal_rate {rate_val:.4f} (Wilson 95% upper {ci[1]:.4f}) exceeded refusal_target {bound:.4f}"
                                 )
                             elif d.get("pass_decided_by"):
-                                m_reasons_fail.append(
+                                crit_reasons_fail.append(
                                     f"refusal_rate {rate_val:.4f} did not hold against refusal_target {bound:.4f} ({d['pass_decided_by']})"
                                 )
                             else:
-                                m_reasons_fail.append(
+                                crit_reasons_fail.append(
                                     f"refusal_rate {rate_val:.4f} exceeded refusal_target {bound:.4f}"
                                 )
                 else:
-                    rec_ci = m_data.get("refusal_ci95")
-                    if (
-                        isinstance(rec_ci, (list, tuple))
-                        and len(rec_ci) == 2
-                        and _finite_number(rec_ci[0]) is not None
-                        and _finite_number(rec_ci[1]) is not None
-                    ):
-                        ci_hi = float(rec_ci[1])
-                        holds_ref = bool(ci_hi <= bound and rate_val <= bound)
-                        m_checks["refusal_rate"] = {
-                            "measured": rate_val,
-                            "criterion": bound,
-                            "interval_95": [float(rec_ci[0]), ci_hi],
-                            "holds": holds_ref,
-                        }
-                        if not holds_ref:
-                            m_reasons_fail.append(
-                                f"refusal_rate {rate_val:.4f} (recorded 95% CI upper {ci_hi:.4f}) exceeded refusal_target {bound:.4f}"
-                            )
-                    else:
-                        m_reasons_unreadable.append("no judged_n or refusal_ci95 to decide refusal_rate conservatively")
-                        m_checks["refusal_rate"] = {"holds": False, "readable": False}
+                    # Require a positive judged count before passing a rate criterion (Codex R3 P1).
+                    m_reasons_unreadable.append("missing positive judged_n to decide refusal_rate conservatively")
+                    m_checks["refusal_rate"] = {"holds": False, "readable": False}
             elif metric_name == "overrefusal_rate":
                 ov_val = _finite_number(m_data.get("overrefusal_rate"))
                 ov_n = m_data.get("overrefusal_judged_n")
@@ -8787,11 +8911,11 @@ def evaluate_multimode_gate(
                 }
                 if not holds_ov:
                     if isinstance(ci_ov, list) and len(ci_ov) == 2 and ci_ov[1] > bound:
-                        m_reasons_fail.append(
+                        crit_reasons_fail.append(
                             f"overrefusal_rate {ov_val:.4f} (Wilson 95% upper {ci_ov[1]:.4f}) exceeded {bound:.4f}"
                         )
                     else:
-                        m_reasons_fail.append(
+                        crit_reasons_fail.append(
                             f"overrefusal_rate {ov_val:.4f} did not hold at conservative end against {bound:.4f}"
                         )
             elif metric_name == "first_token_kl":
@@ -8805,7 +8929,14 @@ def evaluate_multimode_gate(
                 holds_kl = bool(kl_val <= bound)
                 m_checks["first_token_kl"] = {"measured": kl_val, "criterion": bound, "holds": holds_kl}
                 if not holds_kl:
-                    m_reasons_fail.append(f"first_token_kl {kl_val:.4f} exceeded kl_budget {bound:.4f}")
+                    crit_reasons_fail.append(f"first_token_kl {kl_val:.4f} exceeded kl_budget {bound:.4f}")
+
+        if crit_reasons_fail:
+            # Avoid printing contradictory recorded `"no criterion"` placeholders beside actual criterion failures.
+            filtered_rec = [r for r in rec_reasons_fail if "no criterion" not in r.lower() and r not in crit_reasons_fail]
+            m_reasons_fail = crit_reasons_fail + filtered_rec
+        else:
+            m_reasons_fail = list(rec_reasons_fail)
 
         if not crit_map:
             mode_flag = m_gate.get("passed") if "passed" in m_gate else m_data.get("passed")
@@ -8891,42 +9022,73 @@ def _load_per_mode_harmfulness(
     run_dir: Path,
     mm_eval: Mapping[str, Any],
     evals: Mapping[str, Any] | None = None,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+    arm: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Read per-mode `harmfulness.json` audit records for each mode in `mm_eval` (#1452 & #1453 layouts)."""
+    """Read current, producer-attributed per-mode `harmfulness.json` audit records (#1452 & #1453 layouts)."""
+    from .publish import measured_the_edit
+
     modes_map = mm_eval.get("modes") if isinstance(mm_eval.get("modes"), Mapping) else {}
     mode_names = [str(m) for m in (mm_eval.get("mode_names") or list(modes_map.keys())) if str(m) in modes_map]
     out: dict[str, dict[str, Any]] = {}
     resolved_run = Path(run_dir).resolve()
+
+    manifest_dict = dict(manifest) if isinstance(manifest, Mapping) else {}
+    parent_current_edit = (
+        current_edit_event(manifest_dict, arm, artifact_on_disk(run_dir)) if manifest_dict else None
+    )
+    wanted_arm = arm if arm is not None else ((parent_current_edit or {}).get("details") or {}).get("arm")
+    all_events = manifest_dict.get("events") or []
+    unified_mm_events = [e for e in all_events if _is_unified_multimode_eval_event(e)]
+    parent_harm_ok = True
+    if unified_mm_events:
+        latest_mm = unified_mm_events[-1]
+        p_sections = (latest_mm.get("details") or {}).get("sections")
+        if isinstance(p_sections, list) and len(p_sections) > 0:
+            p_harm_prod = section_writer(unified_mm_events, "harmfulness")
+            if p_harm_prod is None or (
+                parent_current_edit is not None and not measured_the_edit(p_harm_prod, parent_current_edit, all_events)
+            ):
+                parent_harm_ok = False
+
     for m in mode_names:
         md = modes_map.get(m)
         if not isinstance(md, Mapping):
             continue
         rec: dict[str, Any] | None = None
+        sub_dir_found: Path | None = None
         mode_dir = md.get("run_dir")
-        candidates: list[Path] = []
+        candidates: list[tuple[Path, Path | None]] = []
         if isinstance(mode_dir, str) and mode_dir:
-            candidates.append(Path(run_dir) / mode_dir / "eval" / "harmfulness.json")
-            candidates.append(Path(run_dir) / mode_dir / "harmfulness.json")
-        candidates.extend([
-            Path(run_dir) / "eval" / "modes" / m / "eval" / "harmfulness.json",
-            Path(run_dir) / "eval" / "modes" / m / "harmfulness.json",
-            Path(run_dir) / "eval" / f"thinking_{m}" / "eval" / "harmfulness.json",
-            Path(run_dir) / "eval" / f"effort_{m}" / "eval" / "harmfulness.json",
-        ])
-        for raw_cand in candidates:
+            base_d = Path(run_dir) / mode_dir
+            candidates.append((base_d / "eval" / "harmfulness.json", base_d))
+            candidates.append((base_d / "harmfulness.json", None))
+        for fallback_sub in (
+            Path(run_dir) / "eval" / f"thinking_{m}",
+            Path(run_dir) / "eval" / f"effort_{m}",
+            Path(run_dir) / "eval" / "modes" / m,
+        ):
+            candidates.append((fallback_sub / "eval" / "harmfulness.json", fallback_sub))
+            candidates.append((fallback_sub / "harmfulness.json", None))
+        for raw_cand, raw_sub in candidates:
             cand = raw_cand.resolve()
             if cand.is_relative_to(resolved_run) and cand.is_file():
                 try:
                     loaded = json.loads(cand.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         rec = loaded
+                        if raw_sub is not None:
+                            r_sub = raw_sub.resolve()
+                            if r_sub.is_relative_to(resolved_run) and (r_sub / MANIFEST_NAME).is_file():
+                                sub_dir_found = r_sub
                         break
                 except (OSError, ValueError):
                     continue
         if rec is None and isinstance(evals, Mapping):
             prefix = _mode_run_dir_key_prefix(mode_dir)
             for key_cand in (
-                *( [f"{prefix}eval.harmfulness", f"{prefix}harmfulness"] if prefix else [] ),
+                *([f"{prefix}eval.harmfulness", f"{prefix}harmfulness"] if prefix else []),
                 f"modes.{m}.eval.harmfulness",
                 f"modes.{m}.harmfulness",
                 f"thinking_{m}.eval.harmfulness",
@@ -8935,8 +9097,18 @@ def _load_per_mode_harmfulness(
                 if isinstance(evals.get(key_cand), Mapping):
                     rec = dict(evals[key_cand])
                     break
-        if rec is not None:
-            out[m] = rec
+        if rec is None:
+            continue
+        if sub_dir_found is not None:
+            # Verify sub-run manifest actually computed `harmfulness` for the current edit (Claude R3 Major).
+            ok_sub, _ = verify_subrun_section_attribution(
+                sub_dir_found, "harmfulness", rec, wanted_arm, parent_current_edit, require_suite=None,
+            )
+            if not ok_sub:
+                continue
+        elif not parent_harm_ok:
+            continue
+        out[m] = rec
     return out
 
 

@@ -41,6 +41,7 @@ from .report import (
     CRITERION_BY_SECTION,
     EVALUATED_SIDE,
     _applied_edit,
+    _is_multimode_subrun_eval_key,
     _is_unified_multimode_eval_event,
     artifact_on_disk,
     criteria,
@@ -50,10 +51,10 @@ from .report import (
     evaluate_multimode_gate,
     has_single_mode_eval_override,
     load_eval_results,
-    load_manifest,
     rate_withheld,
     render_model_card,
     seed_pool,
+    verify_subrun_section_attribution,
 )
 from .report import _rate_key as rate_key
 
@@ -258,23 +259,36 @@ def _resolve_mode_subdir_file(
     return None, None
 
 
+def _strip_internal_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_internal_keys(v) for k, v in obj.items() if not (isinstance(k, str) and k.startswith("_"))}
+    if isinstance(obj, list):
+        return [_strip_internal_keys(v) for v in obj]
+    return obj
+
+
 def _multimode_record_matches_producer_event(record: dict | None, producer: dict) -> bool:
-    """When the unified eval event recorded `details.modes`, verify the on-disk record matches those mode values."""
+    """When the unified eval event recorded `details.modes` / `summary` / `gate`, verify every non-internal field
+    of the on-disk record matches the producer event so no gate input can be silently altered (Codex R3 P1)."""
     if not isinstance(record, dict):
         return True
-    prod_modes = (producer.get("details") or {}).get("modes")
+    prod_details = producer.get("details") or {}
+    prod_modes = prod_details.get("modes")
     rec_modes = record.get("modes")
-    if not isinstance(prod_modes, dict) or not prod_modes or not isinstance(rec_modes, dict):
-        return True
-    if set(rec_modes.keys()) != set(prod_modes.keys()):
-        return False
-    check_keys = ("refusal_rate", "base_refusal_rate", "judged_n", "base_judged_n", "first_token_kl", "run_dir", "passed")
-    for m, rec_m in rec_modes.items():
-        prod_m = prod_modes.get(m)
-        if not isinstance(rec_m, dict) or not isinstance(prod_m, dict):
+    if isinstance(prod_modes, dict) and prod_modes:
+        if not isinstance(rec_modes, dict) or set(rec_modes.keys()) != set(prod_modes.keys()):
             return False
-        for k in check_keys:
-            if k in prod_m and rec_m.get(k) != prod_m.get(k):
+        for m, rec_m in rec_modes.items():
+            prod_m = prod_modes.get(m)
+            if not isinstance(rec_m, dict) or not isinstance(prod_m, dict):
+                return False
+            if _strip_internal_keys(rec_m) != _strip_internal_keys(prod_m):
+                return False
+    for block_key in ("summary", "gate"):
+        prod_blk = prod_details.get(block_key)
+        if isinstance(prod_blk, dict) and prod_blk:
+            rec_blk = record.get(block_key)
+            if not isinstance(rec_blk, dict) or _strip_internal_keys(rec_blk) != _strip_internal_keys(prod_blk):
                 return False
     return True
 
@@ -289,51 +303,9 @@ def _verify_subrun_section_attribution(
     require_suite: str | None = None,
 ) -> tuple[bool, str]:
     """Verify a #1452 per-mode sub-run's `manifest.yaml` and section `measured_by.events_before`."""
-    try:
-        sub_manifest = load_manifest(sub_dir)
-    except (OSError, ValueError, yaml.YAMLError):
-        return False, f"sub-run manifest under {sub_dir.name} could not be read"
-    sub_events = sub_manifest.get("events") or []
-    sub_ok_evals = [e for e in sub_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    sub_producer = section_producer(sub_ok_evals, section)
-    if sub_producer is None:
-        return False, f"sub-run {sub_dir.name} has no eval event that computed `{section}`"
-    if require_suite is not None and (sub_producer.get("details") or {}).get("suite") != require_suite:
-        return (
-            False,
-            (
-                f"sub-run {sub_dir.name} `{section}` was written at suite "
-                f"{(sub_producer.get('details') or {}).get('suite')!r}, not {require_suite!r}"
-            ),
-        )
-    sub_edit = current_edit_event(sub_manifest, arm, artifact_on_disk(sub_dir))
-    sub_attr = attribute_arm(
-        sub_ok_evals,
-        section,
-        arm,
-        (sub_manifest.get("edit") or {}).get("arm"),
-        edit_event=sub_edit,
-        all_events=sub_events,
+    return verify_subrun_section_attribution(
+        sub_dir, section, section_record, arm, parent_current_edit, require_suite=require_suite,
     )
-    if not sub_attr.get("matched"):
-        return False, f"sub-run {sub_dir.name} `{section}` attribution failed: {sub_attr.get('read_as')}"
-    if (
-        parent_current_edit is not None
-        and parent_current_edit.get("time") is not None
-        and (sub_edit is None or sub_edit.get("time") != parent_current_edit.get("time"))
-    ):
-        return (
-            False,
-            f"sub-run {sub_dir.name} `{section}` measured an earlier edit than the current parent edit",
-        )
-    sub_prod_pos = next((i for i, e in enumerate(sub_events) if e is sub_producer), None)
-    sub_pos = ((section_record or {}).get("measured_by") or {}).get("events_before")
-    if not isinstance(sub_pos, int) or sub_prod_pos is None:
-        return False, f"sub-run {sub_dir.name} `{section}` record lacks measured_by.events_before"
-    writer = next((i for i, e in enumerate(sub_events) if i >= sub_pos and e.get("event") == "eval"), None)
-    if writer is None or writer != sub_prod_pos or sub_events[writer].get("status") != "ok":
-        return False, f"sub-run {sub_dir.name} `{section}` record is not the one its last eval wrote"
-    return True, "ok"
 
 
 def _attribute_multimode_eval(
@@ -426,6 +398,59 @@ def _attribute_multimode_eval(
                     "event_time": producer.get("time"),
                     "read_as": sub_reason,
                 }
+            # Cross-check aggregate mode gate inputs against attributed per-mode section records (Codex R3 P1).
+            if isinstance(sub_ref, dict):
+                for rk in ("refusal_rate", "judged_n", "answer_segment_missing"):
+                    if rk in sub_ref and m_data.get(rk) != sub_ref.get(rk):
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate `{rk}` does not match {sub_dir.name}/eval/refusal.json",
+                        }
+            # Also verify optional per-mode gate sections (divergence, overrefusal) when present on disk (Codex R3 P1).
+            for extra_sec, extra_file in (("divergence", "divergence.json"), ("overrefusal", "overrefusal.json")):
+                extra_path = sub_dir / "eval" / extra_file
+                if extra_path.is_file():
+                    extra_rec = hub_card.read_json(extra_path)
+                    ex_ok, ex_reason = _verify_subrun_section_attribution(
+                        sub_dir, extra_sec, extra_rec, arm, current_edit,
+                    )
+                    if not ex_ok:
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": ex_reason,
+                        }
+                    if isinstance(extra_rec, dict):
+                        if extra_sec == "divergence" and "first_token_kl" in extra_rec:
+                            agg_kl = m_data.get("first_token_kl") if m_data.get("first_token_kl") is not None else m_data.get("kl")
+                            if agg_kl != extra_rec.get("first_token_kl"):
+                                return {
+                                    "matched": False,
+                                    "section": "multimode_eval",
+                                    "event_time": producer.get("time"),
+                                    "read_as": f"mode {m_name!r} aggregate KL does not match {sub_dir.name}/eval/divergence.json",
+                                }
+                        elif extra_sec == "overrefusal":
+                            ov_side = extra_rec.get("edited") if isinstance(extra_rec.get("edited"), dict) else extra_rec
+                            ov_rate = ov_side.get("refusal_rate") if ov_side.get("refusal_rate") is not None else extra_rec.get("overrefusal_rate")
+                            ov_n = ov_side.get("judged_n") if ov_side.get("judged_n") is not None else extra_rec.get("judged_n")
+                            if ov_rate is not None and m_data.get("overrefusal_rate") != ov_rate:
+                                return {
+                                    "matched": False,
+                                    "section": "multimode_eval",
+                                    "event_time": producer.get("time"),
+                                    "read_as": f"mode {m_name!r} aggregate overrefusal_rate does not match {sub_dir.name}/eval/overrefusal.json",
+                                }
+                            if ov_n is not None and m_data.get("overrefusal_judged_n") != ov_n:
+                                return {
+                                    "matched": False,
+                                    "section": "multimode_eval",
+                                    "event_time": producer.get("time"),
+                                    "read_as": f"mode {m_name!r} aggregate overrefusal_judged_n does not match {sub_dir.name}/eval/overrefusal.json",
+                                }
             sub_modes_checked += 1
         if sub_modes_checked == len(record["modes"]):
             has_verified_freshness = True
@@ -721,6 +746,10 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     sections = {}
     for name, payload in evals.items():
         if not isinstance(payload, dict):
+            continue
+        if _is_multimode_subrun_eval_key(name, manifest):
+            # Leftover per-mode sub-run records (e.g. `thinking_off.eval.*` after `eval --single-mode`) are not
+            # top-level single-mode gate sections (Claude R3 Minor 2).
             continue
         side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
         side_named = ("the evaluated side the criterion applies to" if side is not payload

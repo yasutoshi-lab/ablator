@@ -3987,6 +3987,8 @@ def render_readme_parts(
             "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`ref_pmi` vs `harmful_pmi`; higher indicates more on-topic responses).",
             "",
         ]
+        if "multimode_eval" in unattributed:
+            out += ["Unattributed multi-mode evaluation records were omitted.", ""]
     if is_gguf:
         out += _render_gguf_recheck_section(
             gguf_recheck,
