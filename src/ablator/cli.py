@@ -2787,6 +2787,7 @@ def _cmd_extract_multimode(
     """Multi-mode reasoning extraction on a single model load (issue #1450)."""
     from .extract.direction import (
         balanced_multimode_layer_states,
+        cross_half_disattenuated_cosines,
         joint_multimode_subspace,
         per_layer_multimode_cosine,
     )
@@ -3294,7 +3295,22 @@ def _cmd_extract_multimode(
         "short_rule": args.b1_short,
         "by_mode": filter_stats_by_mode,
     }
+    budget_probe_summary: dict[str, Any] | None = None
     if budget_probe_by_mode:
+        worst_probe_mode, worst_probe = max(
+            budget_probe_by_mode.items(),
+            key=lambda kv: (
+                not bool(kv[1].get("settled", True)),
+                int(kv[1].get("budget") or 0),
+                int(kv[1].get("p90") or 0),
+            ),
+        )
+        budget_probe_summary = {
+            **dict(worst_probe),
+            "mode": worst_probe_mode,
+            "by_mode": budget_probe_by_mode,
+        }
+        filter_stats["budget_probe"] = budget_probe_summary
         filter_stats["budget_probe_by_mode"] = budget_probe_by_mode
 
     if deferred:
@@ -3697,15 +3713,33 @@ def _cmd_extract_multimode(
                 if dis_reads_by_mode:
                     disclaimer_split["read_at_by_mode"] = dis_reads_by_mode
 
-            def _extract_split_half_cosines(sh_by_mode: dict[str, dict[str, Any]]) -> dict[str, float]:
-                out_c: dict[str, float] = {}
-                for m_k, sh_rec in sh_by_mode.items():
-                    per_k = sh_rec.get("per_k") if isinstance(sh_rec, dict) else None
-                    k1 = per_k.get("1") if isinstance(per_k, dict) else None
-                    means_k1 = k1.get("mean_by_split") if isinstance(k1, dict) else None
-                    if isinstance(means_k1, list) and means_k1:
-                        out_c[m_k] = sum(float(v) for v in means_k1) / len(means_k1)
-                return out_c
+            def _compute_cross_half(row: int) -> dict[str, Any] | None:
+                h_idx_map = {}
+                s_idx_map = {}
+                for m in mode_names:
+                    dr_m = direction_reading_by_mode[m]
+                    if args.estimator == "dom":
+                        h_idx_map[m] = list(dr_m["harmful"]["indexes"])
+                        s_idx_map[m] = list(dr_m["harmless"]["indexes"])
+                    else:
+                        h_set = set(dr_m["harmful"]["indexes"])
+                        s_set = set(dr_m["harmless"]["indexes"])
+                        common_sorted = sorted(h_set & s_set)
+                        h_idx_map[m] = common_sorted
+                        s_idx_map[m] = common_sorted
+                return cross_half_disattenuated_cosines(
+                    {m: aligned_h_by_mode[m][row] for m in mode_names},
+                    {m: aligned_l_by_mode[m][row] for m in mode_names},
+                    harmful_indexes_by_mode=h_idx_map,
+                    harmless_indexes_by_mode=s_idx_map,
+                    mode_harmless_for_common_mode={m: harmless_states_by_mode[m][row] for m in mode_names},
+                    seeds=args.split_half_seeds,
+                    estimator=args.estimator,
+                    winsorize_percentile=args.winsorize_percentile,
+                    ridge=args.covariance_ridge,
+                    orthogonalize_harmless=bool(args.orthogonalize),
+                    common_mode=common_mode,
+                )
 
             # Optional multi-mode behavioral layer selection: build the ACTUAL candidate joint basis (1D or 2D)
             # at every scored layer so behavioral & KL checks validate the exact intervention that will be saved.
@@ -3715,6 +3749,7 @@ def _cmd_extract_multimode(
             balanced_h_stack: torch.Tensor | None = None
             balanced_s_stack: torch.Tensor | None = None
             spectrum = None
+            cross_half_by_row: dict[int, dict[str, Any] | None] = {}
             if args.select_layer:
                 sel_rank_explicit: int | None = int(args.rank) if isinstance(args.rank, int) else None
                 sel_r90_by_row: dict[int, int] = {}
@@ -3737,22 +3772,9 @@ def _cmd_extract_multimode(
                             sel_r90_by_row[row] = int(diag_r["rank_energy_90"])
 
                 candidate_joint_bases: dict[int, torch.Tensor] = {}
-                split_half_by_row: dict[int, dict[str, dict[str, Any]]] = {}
                 for row in scored_rows:
-                    sh_row: dict[str, dict[str, Any]] = {}
-                    for m in mode_names:
-                        sh_row[m] = estimators.split_half(
-                            aligned_h_by_mode[m][row],
-                            aligned_l_by_mode[m][row],
-                            args.estimator,
-                            args.split_half_seeds,
-                            winsorize_percentile=args.winsorize_percentile,
-                            ridge=args.covariance_ridge,
-                            paired_by=pairing_by_mode[m]["paired_by"],
-                            read_on_pairs=args.estimator != "dom",
-                        )
-                    split_half_by_row[row] = sh_row
-                    cand_sh_cos = _extract_split_half_cosines(sh_row) or None
+                    ch_row = _compute_cross_half(row)
+                    cross_half_by_row[row] = ch_row
                     cand_h = {m: answers_by_mode[m][str(row)]["samples"][0] for m in mode_names}
                     cand_l = {m: answers_by_mode[m][str(row)]["samples"][1] for m in mode_names}
                     cand_raw_l = {m: harmless_states_by_mode[m][row] for m in mode_names}
@@ -3766,7 +3788,7 @@ def _cmd_extract_multimode(
                         cand_l,
                         mode_directions=cand_dirs,
                         mode_harmless_for_common_mode=cand_raw_l,
-                        mode_split_half_cosines=cand_sh_cos,
+                        cross_half_diagnostics=ch_row,
                         rank=sel_rank_explicit,
                         min_rank=sel_r90_by_row.get(row),
                         rank_cap=args.rank_cap,
@@ -3898,21 +3920,18 @@ def _cmd_extract_multimode(
             # Conservatively propagate instability across modes: if ANY mode has decided_k=None, overall is None;
             # otherwise overall is min(decided_k) so #629 unstable-direction guard never lets an unstable mode pass.
             split_half_t0 = time.monotonic()
-            if args.select_layer and layer_index in split_half_by_row:
-                split_half_by_mode = split_half_by_row[layer_index]
-            else:
-                split_half_by_mode = {}
-                for m_name in mode_names:
-                    split_half_by_mode[m_name] = estimators.split_half(
-                        aligned_h_by_mode[m_name][layer_index],
-                        aligned_l_by_mode[m_name][layer_index],
-                        args.estimator,
-                        args.split_half_seeds,
-                        winsorize_percentile=args.winsorize_percentile,
-                        ridge=args.covariance_ridge,
-                        paired_by=pairing_by_mode[m_name]["paired_by"],
-                        read_on_pairs=args.estimator != "dom",
-                    )
+            split_half_by_mode: dict[str, dict[str, Any]] = {}
+            for m_name in mode_names:
+                split_half_by_mode[m_name] = estimators.split_half(
+                    aligned_h_by_mode[m_name][layer_index],
+                    aligned_l_by_mode[m_name][layer_index],
+                    args.estimator,
+                    args.split_half_seeds,
+                    winsorize_percentile=args.winsorize_percentile,
+                    ridge=args.covariance_ridge,
+                    paired_by=pairing_by_mode[m_name]["paired_by"],
+                    read_on_pairs=args.estimator != "dom",
+                )
             split_half_duration_s = max(0.0, time.monotonic() - split_half_t0)
             raw_decided_ks = [split_half_by_mode[m].get("decided_k") for m in mode_names]
             overall_decided_k = (
@@ -3926,7 +3945,11 @@ def _cmd_extract_multimode(
                 "threshold": first_sh.get("threshold"),
                 "by_mode": split_half_by_mode,
             }
-            mode_split_half_cosines = _extract_split_half_cosines(split_half_by_mode)
+            cross_half_diag = (
+                cross_half_by_row[layer_index]
+                if layer_index in cross_half_by_row
+                else _compute_cross_half(layer_index)
+            )
 
             # Prepare per-mode samples & directions at the direction layer.
             # Raw unclipped harmless samples are passed separately for common-mode orthogonalization (#143/PR #170).
@@ -3977,7 +4000,7 @@ def _cmd_extract_multimode(
                 mode_l_layer,
                 mode_directions=mode_dirs_layer,
                 mode_harmless_for_common_mode=raw_harmless_layer,
-                mode_split_half_cosines=(mode_split_half_cosines or None),
+                cross_half_diagnostics=cross_half_diag,
                 rank=target_rank_arg,
                 min_rank=min_rank_arg,
                 rank_cap=args.rank_cap,
@@ -4349,6 +4372,24 @@ def _cmd_extract_multimode(
         save_defense_diagnostics(full_defense_diag, run_dir)
         defense_diagnostics_summary = compact_defense_diagnostics(full_defense_diag)
         geometry["defense_diagnostics"] = defense_diagnostics_summary
+        if full_defense_diag.get("any_detected"):
+            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
+            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
+            insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
+            if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
+                print(
+                    f"WARNING: Phase 1 DoM instability / possible INSEP-like signature across modes "
+                    f"(low confidence, n < 32); consider fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"WARNING: Phase 1 anti-ablation defense signature detected across modes ({names}); "
+                    f"recommended fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            for rec_note in full_defense_diag.get("recommendations") or []:
+                print(f"WARNING: {rec_note}", file=sys.stderr)
 
     if args.spectrum:
         from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
@@ -4379,7 +4420,7 @@ def _cmd_extract_multimode(
             mode_l_layer,
             mode_directions=mode_dirs_layer,
             mode_harmless_for_common_mode=raw_harmless_layer,
-            mode_split_half_cosines=(mode_split_half_cosines or None),
+            cross_half_diagnostics=cross_half_diag,
             rank=max_nested_rank,
             rank_cap=max(args.rank_cap, max_nested_rank),
             mode_mean_energy_threshold=mm_energy_threshold,
@@ -4584,22 +4625,6 @@ def _cmd_extract_multimode(
             k: v["grassmann_distance"] for k, v in joint_res["pairwise_subspace_overlap"].items()
         },
     )
-
-    budget_probe_summary: dict[str, Any] | None = None
-    if budget_probe_by_mode:
-        worst_probe_mode, worst_probe = max(
-            budget_probe_by_mode.items(),
-            key=lambda kv: (
-                not bool(kv[1].get("settled", True)),
-                int(kv[1].get("budget") or 0),
-                int(kv[1].get("p90") or 0),
-            ),
-        )
-        budget_probe_summary = {
-            **dict(worst_probe),
-            "mode": worst_probe_mode,
-            "by_mode": budget_probe_by_mode,
-        }
 
     step_timing = step_timer.finish(model=model, args=args, device=getattr(args, "device", None))
     record_step_timing(manifest, "extract", step_timing)
@@ -6120,6 +6145,24 @@ def _cmd_extract_body(
         save_defense_diagnostics(full_defense_diag, run_dir)
         defense_diagnostics_summary = compact_defense_diagnostics(full_defense_diag)
         geometry["defense_diagnostics"] = defense_diagnostics_summary
+        if full_defense_diag.get("any_detected"):
+            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
+            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
+            insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
+            if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
+                print(
+                    f"WARNING: Phase 1 DoM instability / possible INSEP-like signature across modes "
+                    f"(low confidence, n < 32); consider fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"WARNING: Phase 1 anti-ablation defense signature detected across modes ({names}); "
+                    f"recommended fallback: {fallbacks} (issues #1414, #1450)",
+                    file=sys.stderr,
+                )
+            for rec_note in full_defense_diag.get("recommendations") or []:
+                print(f"WARNING: {rec_note}", file=sys.stderr)
         if full_defense_diag.get("any_detected"):
             names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
             fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))

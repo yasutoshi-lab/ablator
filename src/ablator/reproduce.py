@@ -93,6 +93,22 @@ def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
             if isinstance(flags, dict):
                 flags = {**flags, **{name: (False if name == "disclaimer_split" else None) for name in unread}}
                 details["call_flags"] = flags
+    if step == "extract":
+        # Replay pins budgets via explicit CLI flags (--max-new-tokens / --max-new-tokens-by-effort), which changes
+        # only the human-readable provenance phrasing (`budget_named_by` / `generation_budget_named_by`), not the
+        # actual numeric generation budgets compared via `generation_budget` / `generation_budget_by_mode` /
+        # `multi_mode.modes[*].max_new_tokens` (issue #1450).
+        if "generation_budget_named_by" in details or isinstance(details.get("multi_mode"), dict):
+            details = dict(details)
+            details.pop("generation_budget_named_by", None)
+            mm = details.get("multi_mode")
+            if isinstance(mm, dict) and isinstance(mm.get("modes"), list):
+                mm_copy = dict(mm)
+                mm_copy["modes"] = [
+                    {k: v for k, v in m.items() if k != "budget_named_by"} if isinstance(m, dict) else m
+                    for m in mm["modes"]
+                ]
+                details["multi_mode"] = mm_copy
     respelled = RESPELLED_BY_A_REPLAY.get(step)
     if not respelled or not isinstance(flags, dict):
         return details

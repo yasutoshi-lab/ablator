@@ -18,6 +18,7 @@ from ablator.chat_template import active_chat_template_kwargs, active_system_mes
 from ablator.extract.direction import (
     MULTIMODE_WEIGHTING_RULE,
     balanced_multimode_layer_states,
+    cross_half_disattenuated_cosines,
     joint_multimode_subspace,
     per_layer_multimode_cosine,
     principal_angles_and_grassmann,
@@ -574,12 +575,12 @@ def test_principal_angles_grassmann_and_per_layer_cosine_helpers():
     plc = per_layer_multimode_cosine({"off": s1, "on": s2})
     assert plc["off_vs_on"] == pytest.approx([1.0, 0.0, -1.0], abs=1e-5)
 
-    # Balanced layer stacks equalize per-mode sample counts via deterministic resampling
+    # Balanced layer stacks equalize per-mode sample counts via exact LCM when <= 2048 (lcm(10, 6) = 30 -> 60 total)
     bh, bs = balanced_multimode_layer_states(
         {"off": torch.randn(3, 10, d), "on": torch.randn(3, 6, d)},
         {"off": torch.randn(3, 8, d), "on": torch.randn(3, 8, d)},
     )
-    assert bh.shape == (3, 20, d)
+    assert bh.shape == (3, 60, d)
     assert bs.shape == (3, 16, d)
 
 
@@ -1126,43 +1127,199 @@ def test_explicit_rank_includes_all_mode_mean_directions_before_within_mode_pcs(
     assert res_r3["per_mode_contributions"]["on"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-4)
 
 
-def test_spearman_brown_noise_adjusted_adaptive_rank_collapses_noisy_identical_modes():
-    """Claude Major 5: finite-sample noise on identical true directions collapses cleanly to rank 1."""
-    d = 64
+def test_cross_half_disattenuation_unbiased_under_shared_noise_and_collapses_identical_modes():
+    """Claude R2 Major 1 + R1 Major 5: prompt-disjoint cross-half disattenuation preserves true rank 2 under
+    90% shared prompt noise (true cos=0.93) while collapsing noisy identical true directions (true cos=1.0) to rank 1."""
+    torch.manual_seed(77)
+    d = 512
+    n = 48
     e1 = torch.zeros(d)
     e1[0] = 1.0
     e2 = torch.zeros(d)
     e2[1] = 1.0
-    # Observed cos = 0.94 with split-half cos = 0.89 (Spearman-Brown r_full = 0.9418) -> disattenuated ~0.998!
-    r_off = e1
-    r_on = 0.94 * e1 + math.sqrt(1.0 - 0.94 ** 2) * e2
-    s = torch.zeros((16, d))
-    h_off = 3.0 * r_off.unsqueeze(0).expand(16, -1).clone()
-    h_on = 3.0 * r_on.unsqueeze(0).expand(16, -1).clone()
 
-    res_raw = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s})
-    assert res_raw["mode_mean_rank_recommended"] == 2
+    # Case 1: True cos = 0.93 with 90% shared prompt noise across modes (split-half ~ 0.89 -> exact scenario
+    # where naive full-sample Spearman-Brown over-corrected to ~0.97 and falsely collapsed to rank 1!).
+    true_cos = 0.93
+    mu_off = 2.0 * e1
+    mu_on = 2.0 * (true_cos * e1 + math.sqrt(1.0 - true_cos ** 2) * e2)
+    sigma_1 = 0.107
+    shared_h_noise = torch.randn(n, d) * sigma_1
+    shared_s_noise = torch.randn(n, d) * sigma_1
+    indep_scale = math.sqrt(1.0 - 0.9 ** 2) * sigma_1
+    h_off = mu_off + 0.9 * shared_h_noise + indep_scale * torch.randn(n, d)
+    h_on = mu_on + 0.9 * shared_h_noise + indep_scale * torch.randn(n, d)
+    s_off = 0.9 * shared_s_noise + indep_scale * torch.randn(n, d)
+    s_on = 0.9 * shared_s_noise + indep_scale * torch.randn(n, d)
 
-    res_adj = joint_multimode_subspace(
+    ch_div = cross_half_disattenuated_cosines(
         {"off": h_off, "on": h_on},
-        {"off": s, "on": s},
-        mode_split_half_cosines={"off": 0.89, "on": 0.89},
+        {"off": s_off, "on": s_on},
+        seeds=(0, 1, 2),
     )
-    assert res_adj["mode_mean_rank_recommended"] == 1
-    assert res_adj["rank_used"] == 1
-    assert res_adj["mode_mean_rank_decision"]["noise_adjusted"] is True
-    assert res_adj["mode_mean_rank_decision"]["raw_rank"] == 2
-    assert res_adj["mode_mean_rank_decision"]["final_rank"] == 1
-
-    # Truly diverged modes (observed cos = 0.70 with same split-half 0.89 -> disattenuated 0.743) stay rank 2!
-    r_div = 0.70 * e1 + math.sqrt(1.0 - 0.70 ** 2) * e2
+    assert ch_div is not None
+    assert ch_div["split_half_cosines"]["off"] > 0.82
+    assert ch_div["disattenuated_cosines"]["off_vs_on"] < 0.955
     res_div = joint_multimode_subspace(
-        {"off": h_off, "on": 3.0 * r_div.unsqueeze(0).expand(16, -1).clone()},
-        {"off": s, "on": s},
-        mode_split_half_cosines={"off": 0.89, "on": 0.89},
+        {"off": h_off, "on": h_on},
+        {"off": s_off, "on": s_on},
+        cross_half_diagnostics=ch_div,
     )
     assert res_div["mode_mean_rank_recommended"] == 2
     assert res_div["rank_used"] == 2
+    assert res_div["mode_mean_rank_decision"]["noise_adjusted"] is True
+
+    # Case 2: Identical true direction (true cos = 1.0) with independent estimation noise pushing raw cos < 0.96.
+    # Prompt-disjoint cross-half disattenuation recovers c_true ~ 1.0 and collapses cleanly to rank 1!
+    torch.manual_seed(88)
+    mu_same = 2.0 * e1
+    sigma_2 = 0.125
+    h_a = mu_same + torch.randn(n, d) * sigma_2
+    h_b = mu_same + torch.randn(n, d) * sigma_2
+    s_a = torch.randn(n, d) * sigma_2
+    s_b = torch.randn(n, d) * sigma_2
+
+    res_raw_same = joint_multimode_subspace({"off": h_a, "on": h_b}, {"off": s_a, "on": s_b})
+    assert res_raw_same["pairwise_direction_cosine"]["pairs"]["off_vs_on"] < 0.96
+    assert res_raw_same["mode_mean_rank_recommended"] == 2
+
+    ch_same = cross_half_disattenuated_cosines(
+        {"off": h_a, "on": h_b},
+        {"off": s_a, "on": s_b},
+        seeds=(0, 1, 2),
+    )
+    assert ch_same is not None
+    assert ch_same["disattenuated_cosines"]["off_vs_on"] > 0.97
+    res_same = joint_multimode_subspace(
+        {"off": h_a, "on": h_b},
+        {"off": s_a, "on": s_b},
+        cross_half_diagnostics=ch_same,
+    )
+    assert res_same["mode_mean_rank_recommended"] == 1
+    assert res_same["rank_used"] == 1
+    assert res_same["mode_mean_rank_decision"]["final_rank"] == 1
+
+
+def test_orthogonalize_harmless_refuses_when_direction_parallel_to_harmless_common_mode():
+    """Codex R2 [P2]: refuse instead of silently restoring unprojected direction when projection removes the whole basis."""
+    d = 16
+    g = torch.zeros(d)
+    g[0] = 1.0
+    s = 2.0 * g.unsqueeze(0).expand(12, -1).clone()
+    h = 5.0 * g.unsqueeze(0).expand(12, -1).clone()
+
+    with pytest.raises(ValueError, match="harmless-mode orthogonalization removed"):
+        joint_multimode_subspace(
+            {"off": h, "on": h},
+            {"off": s, "on": s},
+            orthogonalize_harmless=True,
+            common_mode="mean",
+        )
+
+
+def test_explicit_rank2_puts_strong_within_mode_pc_ahead_of_tiny_noise_mode_residual():
+    """Claude R2 Minor 1: when two modes share the same true direction (cos ~ 0.995 noise residual),
+    --rank 2 picks the strong within-mode axis instead of random inter-mode noise."""
+    torch.manual_seed(9)
+    d = 32
+    e0 = torch.zeros(d)
+    e0[0] = 1.0
+    e5 = torch.zeros(d)
+    e5[5] = 1.0
+    # Tiny noise difference between modes (cos ~ 0.996 -> residual mode eigenvalue ~ 0.002 < 0.005)
+    e1 = torch.zeros(d)
+    e1[1] = 1.0
+    r_off = e0
+    r_on = 0.996 * e0 + math.sqrt(1.0 - 0.996 ** 2) * e1
+    t = torch.linspace(-1.0, 1.0, 32).unsqueeze(-1)
+    s = torch.zeros((16, d))
+    h_off = 4.0 * r_off + 3.0 * t * e5
+    h_on = 4.0 * r_on + 3.0 * t * e5
+
+    res = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s}, rank=2)
+    assert res["rank_used"] == 2
+    # Row 0 is e0; row 1 MUST capture the strong within-mode axis e5 (not the tiny noise residual e1!)
+    assert abs(float((res["basis"][0] @ e0).item())) > 0.99
+    assert abs(float((res["basis"][1] @ e5).item())) > 0.99
+
+
+def test_reproduce_compare_ignores_budget_named_by_phrasing_but_catches_budget_value_diff():
+    """Claude R2 Minor 2: reproduce.compare must not flag provenance wording diffs when numeric budgets match."""
+    orig = {
+        "events": [
+            {
+                "event": "extract",
+                "status": "ok",
+                "details": {
+                    "generation_budget": 12288,
+                    "generation_budget_by_mode": {"off": 4096, "on": 12288},
+                    "generation_budget_named_by": "per-mode multi_mode budgets (issues #1382, #1450)",
+                    "multi_mode": {
+                        "kind": "thinking_modes",
+                        "modes": [
+                            {"name": "off", "max_new_tokens": 4096, "budget_named_by": "the default for thinking mode 'off'"},
+                            {"name": "on", "max_new_tokens": 12288, "budget_named_by": "the default for thinking mode 'on'"},
+                        ],
+                    },
+                    "call_flags": {"thinking_modes": "off,on", "max_new_tokens": None, "max_new_tokens_by_effort": None},
+                },
+            }
+        ]
+    }
+    replayed_same = {
+        "events": [
+            {
+                "event": "extract",
+                "status": "ok",
+                "details": {
+                    "generation_budget": 12288,
+                    "generation_budget_by_mode": {"off": 4096, "on": 12288},
+                    "generation_budget_named_by": "the flag the call named",
+                    "multi_mode": {
+                        "kind": "thinking_modes",
+                        "modes": [
+                            {"name": "off", "max_new_tokens": 4096, "budget_named_by": "--max-new-tokens-by-effort (off=4096)"},
+                            {"name": "on", "max_new_tokens": 12288, "budget_named_by": "--max-new-tokens-by-effort (on=12288)"},
+                        ],
+                    },
+                    "call_flags": {
+                        "thinking_modes": "off,on",
+                        "max_new_tokens": None,
+                        "max_new_tokens_by_effort": "off=4096,on=12288",
+                    },
+                },
+            }
+        ]
+    }
+    cmp_same = reproduce_mod.compare(orig, replayed_same, "same")
+    assert cmp_same["extract"]["different"] == []
+
+    # Changing an actual numeric budget MUST still be caught as a difference!
+    replayed_diff = json.loads(json.dumps(replayed_same))
+    replayed_diff["events"][0]["details"]["multi_mode"]["modes"][1]["max_new_tokens"] = 8192
+    replayed_diff["events"][0]["details"]["generation_budget_by_mode"]["on"] = 8192
+    cmp_diff = reproduce_mod.compare(orig, replayed_diff, "same")
+    assert "multi_mode" in cmp_diff["extract"]["different"]
+    assert "generation_budget_by_mode" in cmp_diff["extract"]["different"]
+
+
+def test_balanced_multimode_layer_states_exact_lcm_zero_skew():
+    """Claude R2 Minor 4: uneven counts (30 vs 40) use exact LCM=120 with zero mean/spread distortion."""
+    torch.manual_seed(5)
+    h_a = torch.randn(1, 30, 8) + 2.0
+    h_b = torch.randn(1, 40, 8) - 1.0
+    s_a = torch.randn(1, 20, 8)
+    s_b = torch.randn(1, 20, 8)
+    bh, bs = balanced_multimode_layer_states({"a": h_a, "b": h_b}, {"a": s_a, "b": s_b})
+    assert bh.shape == (1, 240, 8)  # 2 * lcm(30, 40)
+    assert bs.shape == (1, 40, 8)   # 2 * 20
+    # Mode a block (rows 0..119) has exact same mean as original scaled diff_h_a!
+    diff_a = h_a[0].double() - s_a[0].double().mean(0, keepdim=True)
+    diff_s_a = s_a[0].double() - s_a[0].double().mean(0, keepdim=True)
+    scale_a = float(torch.sqrt(torch.cat([diff_a, diff_s_a], dim=0).pow(2).mean()).item())
+    shared_s = 0.5 * (s_a[0].double().mean(0) + s_b[0].double().mean(0))
+    expected_mean_a = (shared_s + diff_a.mean(0) / scale_a).float()
+    assert torch.allclose(bh[0, :120].mean(0), expected_mean_a, atol=1e-5)
 
 
 def test_unstable_direction_reason_catches_single_unstable_mode():
