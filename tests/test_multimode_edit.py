@@ -1742,3 +1742,125 @@ def test_r2_boundary_ray_resume_syncs_boundary_search_record_and_preserves_flags
     assert agg_rq["response_quality"]["gate"]["status"] == "not decidable"
 
 
+# ---------------------------------------------------------------------------
+# 8. Dual-review R3 regression tests (single-mode --max-new-tokens-by-effort,
+#    exact all-mode KL under allow_kl_early_stop=False / _suspend_kl_cpe_early_stop,
+#    C2 refinement -> pruned_from_generation filtering)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_single_mode_edit_applies_max_new_tokens_by_effort_override(tmp_path, monkeypatch):
+    """Codex R3 P2: single-mode edit with --reasoning-effort + --max-new-tokens-by-effort applies the effort budget."""
+    run_dir, data_root = _setup_multimode_run_dir(tmp_path, rank=1)
+    # Remove multi_mode from manifest and switch to a reasoning-effort model name (gpt-oss family).
+    man = manifest_mod.load(run_dir)
+    man.pop("multi_mode", None)
+    man["model"] = "openai/gpt-oss-20b"
+    man["events"] = []
+    manifest_mod.write(run_dir, man, replace=True)
+
+    def _fake_load(model_name, revision=None, device=None):
+        m = _TinyModeAwareEditModel(hidden=16, num_layers=2)
+        m.name_or_path = "openai/gpt-oss-20b"
+        tok = _TinyThinkingTokenizer()
+        tok.chat_template = "{% if reasoning_effort %}{{ reasoning_effort }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"
+        return m, tok
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(
+        cli, "_pin_to_extract_base",
+        lambda args, m, rd, step: ({"model": "openai/gpt-oss-20b", "resolved_revision": "rev123"}, "rev123"),
+    )
+
+    rc = cli.main([
+        "edit", "--model", "openai/gpt-oss-20b", "--run-dir", str(run_dir), "--data-root", str(data_root),
+        "--harmful-pool", "mini_en", "--harmless-pool", "mini_en", "--benign-set", "mini_en",
+        "--n-harmless-kl", "4", "--batch-size", "4", "--base-reading", "precomputed",
+        "--kl-budget", "0.5", "--alpha-max", "1.0", "--iterations", "1",
+        "--reasoning-effort", "low", "--max-new-tokens-by-effort", "low=18",
+    ])
+    assert rc == 0
+    man_after = manifest_mod.load(run_dir)
+    assert man_after["edit"]["overrefusal_gate_generation_budget"] == 18
+
+
+def test_r3_exact_all_mode_kl_on_rank_screen_and_warm_start_fast_gate(monkeypatch):
+    """Claude R3 #2: allow_kl_early_stop=False and _suspend_kl_cpe_early_stop measure KL for ALL modes."""
+    from ablator.edit import search as search_mod
+
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    def _fake_kl_cpe(base_m, edited_m, tokenizer, prompts, *, threshold=None, **kwargs):
+        mode = edited_m._active_mode_name()
+        val = 0.20 if mode == "off" else 0.90
+        return {"kl": val, "kl_lower_bound": val, "kl_es": val, "early_stopped": False, "n_scored": 4, "n_total": 4}
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", _fake_kl_cpe)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.05, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        gate_cascade=True, cpe_early_stop=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    search._prepare_run(d, base, alpha_max=1.0)
+
+    # 1. allow_kl_early_stop=False (as used by _screen_ranks) measures BOTH modes -> exact max KL 0.90!
+    t = search._evaluate_trial(0.5, 0.0, allow_kl_early_stop=False, screen_fast_mode_only=True)
+    assert t["by_mode"]["off"]["kl"] == pytest.approx(0.20)
+    assert t["by_mode"]["on"]["kl"] == pytest.approx(0.90)
+    assert t["kl"] == pytest.approx(0.90)
+    assert t["kl_exact"] == pytest.approx(0.90)
+
+    # 2. _suspend_kl_cpe_early_stop=True in _evaluate_fast_gates (KL-first top probe warm start) measures ALL modes!
+    search._suspend_kl_cpe_early_stop = True
+    try:
+        probe = search._evaluate_fast_gates(0.5, 0.0)
+    finally:
+        search._suspend_kl_cpe_early_stop = False
+    assert set(probe["by_mode"].keys()) == {"off", "on"}
+    assert probe["kl"] == pytest.approx(0.90)
+    assert probe["kl_exact"] == pytest.approx(0.90)
+
+
+def test_r3_c2_refinement_pruned_trial_excluded_from_selectable(monkeypatch):
+    """Claude R3 #3: when C2 exact-KL refinement causes prune_kl_factor to trigger on slow mode, pruned trial is not chosen."""
+    from ablator.edit import search as search_mod
+
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # Budget=0.05, prune_kl_factor=2.0 -> prune threshold=0.10.
+    # Every point has off=0.08 (> budget, <= prune threshold so cascade skips 'on' without pruning!) and on=0.50 (> prune threshold!).
+    # After C2 refines exact all-mode KL, every trial becomes pruned_from_generation -> chosen MUST be None!
+    def _fake_kl_cpe(base_m, edited_m, tokenizer, prompts, *, threshold=None, **kwargs):
+        mode = edited_m._active_mode_name()
+        val = 0.08 if mode == "off" else 0.50
+        return {"kl": val, "kl_lower_bound": val, "kl_es": val, "early_stopped": False, "n_scored": 4, "n_total": 4}
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", _fake_kl_cpe)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.05, prune_kl_factor=2.0, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        gate_cascade=True, cpe_early_stop=False,
+        multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    res = search.run(d, base, alpha_max=1.0, iterations=1)
+    assert res["chosen"] is None
+    assert res["edit_applied"] is False
+
+
+

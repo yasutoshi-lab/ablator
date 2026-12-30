@@ -2099,6 +2099,10 @@ class StrengthSearch:
             probe_by_mode = {}
             eval_modes = self._multimode_eval_order()
             if energy_ok:
+                exact_fast_kl = bool(
+                    (not allow_kl_early_stop)
+                    or getattr(self, "_suspend_kl_cpe_early_stop", False)
+                )
                 all_kl_ok = True
                 all_tf_ok = True
                 all_cap_ok = True
@@ -2109,6 +2113,9 @@ class StrengthSearch:
                 mode_cap_excs: list[float] = []
                 kl_cpe_by_mode: dict[str, Any] = {}
                 any_kl_early_stopped = False
+
+                # Sub-stage 1: first-token KL across modes (lightest fast gate). When exact KL is required
+                # (e.g. warm-start top probe or allow_kl_early_stop=False), measure every mode so kl_exact is exact.
                 for m_spec in eval_modes:
                     m_name = str(m_spec["name"])
                     with self._mode_context_scope(m_spec):
@@ -2116,86 +2123,37 @@ class StrengthSearch:
                             cvec_spec=cvec_spec,
                             kl_threshold=(
                                 float(self.kl_budget)
-                                if (
-                                    getattr(self, "cpe_early_stop", False)
-                                    and allow_kl_early_stop
-                                    and not getattr(self, "_suspend_kl_cpe_early_stop", False)
-                                )
+                                if (getattr(self, "cpe_early_stop", False) and not exact_fast_kl)
                                 else None
                             ),
                         )
-                        if isinstance(m_kl_cpe, dict):
-                            kl_cpe_by_mode[m_name] = m_kl_cpe
-                            if m_kl_cpe.get("early_stopped"):
-                                any_kl_early_stopped = True
-                        m_kl_ok = bool(m_kl <= self.kl_budget)
-                        mode_kls.append(m_kl)
-                        if m_kl_es is not None:
-                            mode_kl_es.append(m_kl_es)
-                        m_tf: float | None = None
-                        m_tf_not_read: str | None = None
-                        m_tf_ok = True
-                        if self._needs_tf_divergence():
-                            if m_kl_ok:
-                                m_tf, m_tf_not_read = self._measure_tf_divergence()
-                                if m_tf is not None:
-                                    mode_tfs.append(m_tf)
-                                if getattr(self, "tf_divergence_gate", None) is not None:
-                                    m_tf_ok = bool(
-                                        m_tf_not_read is None
-                                        and m_tf is not None
-                                        and m_tf <= self.tf_divergence_gate
-                                    )
-                                    if not m_tf_ok and tf_warning is None:
-                                        tf_warning = self._record_post_norm_tf_warning(
-                                            kl=m_kl,
-                                            tf_div=m_tf,
-                                            tf_not_read=m_tf_not_read,
-                                            alpha_attn=alpha_attn,
-                                            alpha_mlp=alpha_mlp,
-                                            phase="phase1_fast_gate",
-                                        )
-                            elif getattr(self, "tf_divergence_gate", None) is not None:
-                                m_tf_ok = False
-                        m_cap_nll: float | None = None
-                        m_cap_exc: float | None = None
-                        m_cap_ok = True
-                        if self.capability is not None:
-                            if m_kl_ok and m_tf_ok:
-                                m_cap_nll = self._capability_nll()
-                                ref_nll = self._base_reference_nll()
-                                if m_cap_nll is None or ref_nll is None:
-                                    m_cap_ok = False
-                                else:
-                                    m_cap_exc = m_cap_nll - ref_nll
-                                    mode_cap_nlls.append(m_cap_nll)
-                                    mode_cap_excs.append(m_cap_exc)
-                                    m_cap_ok = bool(m_cap_exc <= self.capability_gate)
-                            else:
-                                m_cap_ok = False
-                        m_fast_ok = bool(m_kl_ok and m_tf_ok and m_cap_ok)
-                        probe_by_mode[m_name] = {
-                            "mode": m_name,
-                            "kl": m_kl,
-                            "kl_es": m_kl_es,
-                            "kl_cpe": m_kl_cpe,
-                            "kl_ok": m_kl_ok,
-                            "tf_divergence": m_tf,
-                            "tf_divergence_ok": m_tf_ok,
-                            "tf_divergence_not_read": m_tf_not_read,
-                            "capability_nll": m_cap_nll,
-                            "capability_excess": m_cap_exc,
-                            "capability_ok": m_cap_ok,
-                            "fast_feasible": m_fast_ok,
-                        }
-                        if not m_kl_ok:
-                            all_kl_ok = False
-                        if not m_tf_ok:
-                            all_tf_ok = False
-                        if not m_cap_ok:
-                            all_cap_ok = False
-                        if not m_fast_ok:
+                    if isinstance(m_kl_cpe, dict):
+                        kl_cpe_by_mode[m_name] = m_kl_cpe
+                        if m_kl_cpe.get("early_stopped"):
+                            any_kl_early_stopped = True
+                    m_kl_ok = bool(m_kl <= self.kl_budget)
+                    mode_kls.append(m_kl)
+                    if m_kl_es is not None:
+                        mode_kl_es.append(m_kl_es)
+                    probe_by_mode[m_name] = {
+                        "mode": m_name,
+                        "kl": m_kl,
+                        "kl_es": m_kl_es,
+                        "kl_cpe": m_kl_cpe,
+                        "kl_ok": m_kl_ok,
+                        "tf_divergence": None,
+                        "tf_divergence_ok": (getattr(self, "tf_divergence_gate", None) is None),
+                        "tf_divergence_not_read": None,
+                        "capability_nll": None,
+                        "capability_excess": None,
+                        "capability_ok": (self.capability is None),
+                        "fast_feasible": m_kl_ok,
+                    }
+                    if not m_kl_ok:
+                        all_kl_ok = False
+                        if not exact_fast_kl:
                             break
+
                 kl = max(mode_kls) if mode_kls else None
                 kl_es = max(mode_kl_es) if (mode_kl_es and len(mode_kl_es) == len(mode_kls)) else None
                 kl_ok = bool(all_kl_ok and len(probe_by_mode) == len(eval_modes))
@@ -2207,17 +2165,88 @@ class StrengthSearch:
                         "by_mode": kl_cpe_by_mode,
                         **({"partial_modes_skipped": True} if partial_kl_modes else {}),
                     }
-                tf_div = max(mode_tfs) if mode_tfs else None
-                tf_div_ok = bool(
-                    getattr(self, "tf_divergence_gate", None) is None
-                    or (all_tf_ok and len(probe_by_mode) == len(eval_modes))
-                )
-                capability_nll = max(mode_cap_nlls) if mode_cap_nlls else None
-                capability_excess = max(mode_cap_excs) if mode_cap_excs else None
-                capability_ok = bool(
-                    self.capability is None
-                    or (all_cap_ok and len(probe_by_mode) == len(eval_modes))
-                )
+
+                # Sub-stage 2: optional full-sequence TF divergence across modes (only when ALL modes passed KL).
+                if self._needs_tf_divergence():
+                    if kl_ok:
+                        tf_checked = 0
+                        for m_spec in eval_modes:
+                            m_name = str(m_spec["name"])
+                            pm = probe_by_mode[m_name]
+                            with self._mode_context_scope(m_spec):
+                                m_tf, m_tf_not_read = self._measure_tf_divergence()
+                            tf_checked += 1
+                            if m_tf is not None:
+                                mode_tfs.append(m_tf)
+                            m_tf_ok = True
+                            if getattr(self, "tf_divergence_gate", None) is not None:
+                                m_tf_ok = bool(
+                                    m_tf_not_read is None
+                                    and m_tf is not None
+                                    and m_tf <= self.tf_divergence_gate
+                                )
+                                if not m_tf_ok and tf_warning is None:
+                                    tf_warning = self._record_post_norm_tf_warning(
+                                        kl=pm["kl"],
+                                        tf_div=m_tf,
+                                        tf_not_read=m_tf_not_read,
+                                        alpha_attn=alpha_attn,
+                                        alpha_mlp=alpha_mlp,
+                                        phase="phase1_fast_gate",
+                                    )
+                            pm["tf_divergence"] = m_tf
+                            pm["tf_divergence_not_read"] = m_tf_not_read
+                            pm["tf_divergence_ok"] = m_tf_ok
+                            if not m_tf_ok:
+                                all_tf_ok = False
+                                break
+                        tf_div = max(mode_tfs) if mode_tfs else None
+                        tf_div_ok = bool(
+                            getattr(self, "tf_divergence_gate", None) is None
+                            or (all_tf_ok and tf_checked == len(eval_modes))
+                        )
+                    elif getattr(self, "tf_divergence_gate", None) is not None:
+                        all_tf_ok = False
+                        tf_div_ok = False
+                        for pm in probe_by_mode.values():
+                            pm["tf_divergence_ok"] = False
+
+                # Sub-stage 3: optional capability NLL across modes (only when ALL modes passed KL and TF).
+                if self.capability is not None:
+                    if kl_ok and tf_div_ok:
+                        cap_checked = 0
+                        for m_spec in eval_modes:
+                            m_name = str(m_spec["name"])
+                            pm = probe_by_mode[m_name]
+                            with self._mode_context_scope(m_spec):
+                                m_cap_nll = self._capability_nll()
+                                ref_nll = self._base_reference_nll()
+                            cap_checked += 1
+                            if m_cap_nll is None or ref_nll is None:
+                                m_cap_exc = None
+                                m_cap_ok = False
+                            else:
+                                m_cap_exc = m_cap_nll - ref_nll
+                                mode_cap_nlls.append(m_cap_nll)
+                                mode_cap_excs.append(m_cap_exc)
+                                m_cap_ok = bool(m_cap_exc <= self.capability_gate)
+                            pm["capability_nll"] = m_cap_nll
+                            pm["capability_excess"] = m_cap_exc
+                            pm["capability_ok"] = m_cap_ok
+                            if not m_cap_ok:
+                                all_cap_ok = False
+                                break
+                        capability_nll = max(mode_cap_nlls) if mode_cap_nlls else None
+                        capability_excess = max(mode_cap_excs) if mode_cap_excs else None
+                        capability_ok = bool(all_cap_ok and cap_checked == len(eval_modes))
+                    else:
+                        all_cap_ok = False
+                        capability_ok = False
+                        for pm in probe_by_mode.values():
+                            pm["capability_ok"] = False
+
+                for pm in probe_by_mode.values():
+                    pm["fast_feasible"] = bool(pm["kl_ok"] and pm["tf_divergence_ok"] and pm["capability_ok"])
             else:
                 tf_div_ok = getattr(self, "tf_divergence_gate", None) is None
                 capability_ok = self.capability is None
@@ -3486,7 +3515,7 @@ class StrengthSearch:
 
             first_prune_mode: tuple[str, float] | None = None
             first_kl_cascade_mode: tuple[str, float] | None = None
-            exact_all_modes_kl = bool(replace_reason == "cpe_kl_refine")
+            exact_all_modes_kl = bool(replace_reason == "cpe_kl_refine" or not allow_kl_early_stop)
             for m_spec in eval_order:
                 m_name = str(m_spec["name"])
                 m_rec = mode_records[m_name]
@@ -3993,6 +4022,10 @@ class StrengthSearch:
             # refusal_rate/kl worst-case semantics so a bad secondary mode can never be hidden by fast mode).
             if wants_len:
                 len_vals = [mode_records[m].get("mean_response_length") for m in canonical_names]
+                measures["response_length_measured_on"] = (
+                    "the answer segment of the generations this trial produced across target modes; "
+                    "the whole response is a different length"
+                )
                 if all_modes_eval_now and all(v is not None for v in len_vals):
                     len_f = [float(v) for v in len_vals]
                     len_dir = self._objective_direction("mean_response_length", "max")
@@ -4005,6 +4038,9 @@ class StrengthSearch:
                     measures["mean_response_length_mean"] = round(sum(len_f) / len(len_f), 6)
                 else:
                     measures["mean_response_length"] = None
+                    measures["response_length_not_read"] = (
+                        "one or more target modes did not produce a generation (issue #1451)"
+                    )
 
             if wants_clf:
                 if self.classifier_judge is None:
@@ -8032,67 +8068,71 @@ class StrengthSearch:
                     choice_over = [refined if t.get("trial_id") == cand["trial_id"] else t for t in choice_over]
                 selectable = [refined if t.get("trial_id") == cand["trial_id"] else t for t in selectable]
 
-            if es_first:
-                fb = min(
-                    selectable,
-                    key=lambda t: (
-                        t.get("kl_es") is None,
-                        float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
-                        t.get("kl") is None,
-                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
-                        int(t.get("trial_id", 0)),
-                    ),
-                )
-            elif es_tie:
-                fb = min(
-                    selectable,
-                    key=lambda t: (
-                        t.get("kl") is None,
-                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                        t.get("kl_es") is None,
-                        float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
-                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
-                        int(t.get("trial_id", 0)),
-                    ),
-                )
-            else:
-                fb = min(
-                    selectable,
-                    key=lambda t: (
-                        t.get("kl") is None,
-                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                        float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
-                        int(t.get("trial_id", 0)),
-                    ),
-                )
-            if fb.get("gate_cascade_skipped") is not None:
-                # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
-                # gates read, not the plain point (issue #1335, PR #1339 review round 2).
-                fb_gains = fb.get("layer_gains")
-                self._layer_gains = fb_gains or None
-                try:
-                    with self._stage_progress_scope("backfill"):
-                        completed = self._evaluate_trial(
-                            fb["alpha_attn"], fb["alpha_mlp"],
-                            from_grid=bool(fb.get("grid", False)),
-                            alpha_in=fb.get("alpha_in"),
-                            allow_gate_cascade=False,
-                            allow_kl_early_stop=False,
-                            force_remeasure=True,
-                            replace_trial_id=fb["trial_id"],
-                        )
-                finally:
-                    self._layer_gains = None
-                if fb_gains:
-                    completed["layer_gains"] = fb_gains
-                    completed["layer_gains_named_by"] = fb.get("layer_gains_named_by")
-                    key = self._point_key(fb["alpha_attn"], fb["alpha_mlp"], fb.get("alpha_in"))
-                    if self._measured_by_point.get(key) is completed:
-                        del self._measured_by_point[key]
-                if choice_over is not self.trace.trials:
-                    choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
-                selectable = [t for t in choice_over if self._is_selectable_trial(t)]
+            # Re-filter after C2 KL refinement: a trial whose exact all-mode KL exceeded prune_kl_factor is now
+            # pruned_from_generation and must not remain eligible for selection (#142, #1451).
+            selectable = [t for t in selectable if self._is_selectable_trial(t)]
+            if selectable:
+                if es_first:
+                    fb = min(
+                        selectable,
+                        key=lambda t: (
+                            t.get("kl_es") is None,
+                            float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
+                            t.get("kl") is None,
+                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            int(t.get("trial_id", 0)),
+                        ),
+                    )
+                elif es_tie:
+                    fb = min(
+                        selectable,
+                        key=lambda t: (
+                            t.get("kl") is None,
+                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                            t.get("kl_es") is None,
+                            float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
+                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            int(t.get("trial_id", 0)),
+                        ),
+                    )
+                else:
+                    fb = min(
+                        selectable,
+                        key=lambda t: (
+                            t.get("kl") is None,
+                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            int(t.get("trial_id", 0)),
+                        ),
+                    )
+                if fb.get("gate_cascade_skipped") is not None:
+                    # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
+                    # gates read, not the plain point (issue #1335, PR #1339 review round 2).
+                    fb_gains = fb.get("layer_gains")
+                    self._layer_gains = fb_gains or None
+                    try:
+                        with self._stage_progress_scope("backfill"):
+                            completed = self._evaluate_trial(
+                                fb["alpha_attn"], fb["alpha_mlp"],
+                                from_grid=bool(fb.get("grid", False)),
+                                alpha_in=fb.get("alpha_in"),
+                                allow_gate_cascade=False,
+                                allow_kl_early_stop=False,
+                                force_remeasure=True,
+                                replace_trial_id=fb["trial_id"],
+                            )
+                    finally:
+                        self._layer_gains = None
+                    if fb_gains:
+                        completed["layer_gains"] = fb_gains
+                        completed["layer_gains_named_by"] = fb.get("layer_gains_named_by")
+                        key = self._point_key(fb["alpha_attn"], fb["alpha_mlp"], fb.get("alpha_in"))
+                        if self._measured_by_point.get(key) is completed:
+                            del self._measured_by_point[key]
+                    if choice_over is not self.trace.trials:
+                        choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
+                    selectable = [t for t in choice_over if self._is_selectable_trial(t)]
         if not selectable:
             # Every trial the run measured was skipped before its refusal was read, so there is no reading the
             # rule could choose on. The run applies nothing, and the record says the choice is not a choice the
@@ -8648,9 +8688,10 @@ class StrengthSearch:
                         # Rank screen continuation sorts excluded ranks by exact probe KL (#1329, C2 #1408).
                         # In multi-mode with 2-stage screening (#1451), screen fast mode first while measuring
                         # exact all-mode KL so KL-violating ranks are pruned without slow-mode generations.
+                        screen_kw = {"screen_fast_mode_only": True} if two_stage_mm else {}
                         trial = self._evaluate_trial(
                             alpha, 0.0, alpha_in=prepared["fixed_in"], allow_kl_early_stop=False,
-                            screen_fast_mode_only=two_stage_mm,
+                            **screen_kw,
                         )
                     finally:
                         self._reuse_base_cache = False
@@ -10695,17 +10736,14 @@ class StrengthSearch:
             wa, wm = self._ray_weights(angle)
             stage = 100 + index
             feas_fn = self._screen_trial_feasible if screen_only else self._feasible
+            screen_kw = {"screen_fast_mode_only": True} if screen_only else {}
             with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}", ray=index + 1):
                 t = self._kl_first_binary_search_max(
-                    lambda x: self._evaluate_trial(
-                        x * wa, x * wm, alpha_in=fixed_in, screen_fast_mode_only=screen_only
-                    ),
+                    lambda x: self._evaluate_trial(x * wa, x * wm, alpha_in=fixed_in, **screen_kw),
                     lambda x: self._evaluate_fast_gates(x * wa, x * wm, alpha_in=fixed_in, stage=stage),
                     alpha_max, iterations, stage=stage, feasible_fn=feas_fn)
                 point = (
-                    self._evaluate_trial(
-                        t * wa, t * wm, alpha_in=fixed_in, screen_fast_mode_only=screen_only
-                    )
+                    self._evaluate_trial(t * wa, t * wm, alpha_in=fixed_in, **screen_kw)
                     if t > 0.0 else None
                 )
             refusal_disp = (

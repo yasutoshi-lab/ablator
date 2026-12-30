@@ -7681,6 +7681,37 @@ def _cmd_edit_body(
             )
             return 2
     else:
+        if getattr(args, "max_new_tokens_by_effort", None) is not None:
+            from .reasoning_effort import (
+                EFFORT_PROFILES,
+                active_reasoning_effort,
+                budget_for_effort,
+                parse_effort_budgets,
+                resolve_run_reasoning_effort,
+            )
+
+            try:
+                eff_spec = active_reasoning_effort() or resolve_run_reasoning_effort(
+                    manifest, getattr(args, "reasoning_effort", None), args.model,
+                )
+                if eff_spec is None:
+                    raise ValueError(
+                        "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
+                        "--reasoning-effort (issues #621, #1451)"
+                    )
+                budgets_by_effort = parse_effort_budgets(
+                    args.max_new_tokens_by_effort,
+                    allowed_levels=EFFORT_PROFILES[eff_spec["family"]]["levels"],
+                    family=eff_spec["family"],
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+            override_budget = budget_for_effort(
+                eff_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+            )
+            if override_budget is not None:
+                args.max_new_tokens = override_budget
         # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
         # one run does not judge its steps under different budgets (issue #611).
         args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
