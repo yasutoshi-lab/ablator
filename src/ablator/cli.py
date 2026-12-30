@@ -14379,7 +14379,10 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                         side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
                     )
                     bp_batch_sizes[("refusal", primary_ref_bp["target_tokens"], sp_spec["condition"])] = sp_ref_bs
-                    _generate_responses(rec, tokenizer, heldout_primary, args.max_new_tokens, sp_ref_bs)
+                    _ref_bs_resps = _generate_responses(rec, tokenizer, heldout_primary, args.max_new_tokens, sp_ref_bs)
+                    if captured_base is not None and sp_spec["condition"] == sweep_ref_sp["condition"]:
+                        captured_base["harmful_prompts"] = list(heldout_primary)
+                        captured_base["harmful_responses"] = list(_ref_bs_resps)
             for bp_spec, pref_h in ref_rest:
                 with _use_sp_condition(sweep_ref_sp):
                     bp_bs = _resolve_prefix_batch_size(
@@ -14467,12 +14470,8 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     )
                     bp_batch_sizes[("overrefusal", primary_ov_bp["target_tokens"], sp_spec["condition"])] = sp_ov_bs
                     _ov_bs_resps = _generate_responses(rec, tokenizer, benign_primary, args.max_new_tokens, sp_ov_bs)
-                    if (
-                        captured_base is not None
-                        and sp_spec["condition"] == sweep_ov_sp["condition"]
-                        and primary_ov_bp["target_tokens"] == 0
-                    ):
-                        captured_base["benign_prompts"] = list(benign.prompts)
+                    if captured_base is not None and sp_spec["condition"] == sweep_ov_sp["condition"]:
+                        captured_base["benign_prompts"] = list(benign_primary)
                         captured_base["benign_responses"] = list(_ov_bs_resps)
             for bp_spec, pref_b in ov_rest:
                 with _use_sp_condition(sweep_ov_sp):
@@ -14745,8 +14744,11 @@ def _resolve_eval_multimode_plan(
     from .chat_template import canonical_chat_template_kwargs
     from .multimode import inherit_or_resolve_multimode_plan
     from .reasoning_effort import (
+        EFFORT_PROFILES,
         canonical_reasoning_effort,
         merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
         strip_effort_template_kwargs,
     )
 
@@ -14782,6 +14784,21 @@ def _resolve_eval_multimode_plan(
     resolved_model = model or getattr(args, "model", None) or (
         manifest.get("model") if isinstance(manifest, dict) else None
     )
+    budgets_for_plan = getattr(args, "max_new_tokens_by_effort", None)
+    # Preserve #621 compatibility on --reasoning-efforts: validate --max-new-tokens-by-effort against the
+    # model family's full level table (rejecting unknown levels) while passing only selected levels into
+    # inherit_or_resolve_multimode_plan.
+    if efforts_raw is not None and budgets_for_plan is not None:
+        eff_specs_pre = parse_reasoning_efforts(efforts_raw, resolved_model)
+        pre_fam = eff_specs_pre[0]["family"]
+        all_fam_budgets = parse_effort_budgets(
+            budgets_for_plan,
+            allowed_levels=EFFORT_PROFILES[pre_fam]["levels"],
+            family=pre_fam,
+        )
+        selected_lvls = {s["level"] for s in eff_specs_pre}
+        budgets_for_plan = {k: v for k, v in all_fam_budgets.items() if k in selected_lvls} or None
+
     plan, source = inherit_or_resolve_multimode_plan(
         model=resolved_model,
         manifest=manifest,
@@ -14790,15 +14807,17 @@ def _resolve_eval_multimode_plan(
         reasoning_effort=effort_raw,
         chat_template_kwargs=ct_raw,
         max_new_tokens=getattr(args, "max_new_tokens", None),
-        max_new_tokens_by_effort=getattr(args, "max_new_tokens_by_effort", None),
+        max_new_tokens_by_effort=budgets_for_plan,
         thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None),
         single_mode=single_mode_flag,
     )
 
-    # Preserve backward-compatible non-effort chat_template_kwargs from single-effort manifests during
-    # --reasoning-efforts sweeps (e.g. Qwen4 manifest with enable_thinking=True alongside reasoning_effort; #621).
+    # Preserve backward-compatible non-effort chat_template_kwargs from single-effort manifests ONLY during
+    # explicit --reasoning-efforts sweeps (e.g. Qwen4 manifest with enable_thinking=True alongside
+    # reasoning_effort; #621). Never mutate an inherited manifest.multi_mode plan!
     if (
         plan is not None
+        and source == "explicit_cli"
         and plan["kind"] == "reasoning_efforts"
         and ct_raw is None
         and isinstance(manifest, dict)
@@ -15187,6 +15206,94 @@ def _run_sub_eval_with_log(
     return rc
 
 
+def _plan_multimode_mode_skip(
+    sub_args: argparse.Namespace,
+    sub_dir: Path,
+    sub_manifest: dict[str, Any],
+    data_root: Path,
+    *,
+    active_names: set[str],
+    base_pin: tuple[dict[str, Any], Any],
+    asr_judge_ids: tuple[Any, Any],
+) -> set[str]:
+    """Return the subset of ``active_names`` safely resumable on disk for one multi-mode subdir (issue #1452).
+
+    Mirrors ``_cmd_eval_body``'s exact ``resume()`` checks so ``--resume`` skips base readings for already-resumed
+    sections and avoids loading any model when every section in every mode is already complete on disk. Sections
+    with specialized multi-argument validators (``sampling``, ``clamp``, ``political``, ``judgment_tendency``) are
+    conservatively treated as non-skippable here so ``_cmd_eval_body`` remains authoritative for them.
+    """
+    if not getattr(sub_args, "resume", False):
+        return set()
+    sub_eval_dir = sub_dir / "eval"
+    if not sub_eval_dir.is_dir():
+        return set()
+
+    named_language = getattr(sub_args, "judge_language", None)
+    heldout, heldout_categories, heldout_provenance, heldout_set_name = _resolve_eval_heldout(
+        sub_args, sub_manifest, data_root
+    )
+    heldout_language, _ = heldout_judge_language(heldout_set_name, named_language)
+    judge = KeywordJudge(language=heldout_language)
+    benign_judge = KeywordJudge(language=language_of_set(sub_args.benign_set, named_language))
+    section_conditions = eval_resume_conditions(
+        sub_args, sub_dir, sub_manifest, base=base_pin[0], judges=asr_judge_ids
+    )
+
+    def _can_resume_section(name: str) -> bool:
+        if name in ("sampling", "clamp", "political", "judgment_tendency"):
+            return False
+        fname = SECTION_FILES.get(name)
+        if not fname:
+            return False
+        path = sub_eval_dir / fname
+        if not path.is_file():
+            return False
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(record, dict) or record.get("status") == "unmeasured":
+            return False
+        if name == "mixed_language_refusal":
+            return not _resume_conditions_disagree(record, section_conditions[name])
+        expected = benign_judge if name == "overrefusal" else judge
+        if not _resumed_record_usable(record, expected, name):
+            return False
+        if _resume_conditions_disagree(record, section_conditions[name]):
+            return False
+        if name == "refusal":
+            if heldout_categories is not None:
+                if (
+                    record.get("item_categories") != heldout_categories
+                    or not isinstance(record.get("by_category"), dict)
+                    or record.get("category_provenance") != heldout_provenance
+                ):
+                    return False
+            else:
+                if (
+                    record.get("item_categories") is not None
+                    or "by_category" in record
+                    or record.get("category_provenance") is not None
+                ):
+                    return False
+        return True
+
+    skip: set[str] = set()
+    if "paired" in active_names and _can_resume_section("paired"):
+        skip.add("paired")
+    section_conditions["divergence"]["retained_audit_prompts"] = _audit_prompts_identity(
+        sub_args,
+        sub_dir,
+        data_root,
+        audit_written_by_this_call=getattr(sub_args, "paired_n", 0) > 0 and "paired" not in skip,
+    )
+    for name in active_names:
+        if name != "paired" and _can_resume_section(name):
+            skip.add(name)
+    return skip
+
+
 def _cmd_eval_multimode(
     args: argparse.Namespace,
     *,
@@ -15511,142 +15618,210 @@ def _cmd_eval_multimode(
     shared_base_readings: BaseReadings | None = None
     shared_base_replay: BaseReplay | None = None
     per_mode_base_read: dict[str, dict[str, Any]] = {}
-    per_mode_base_rq: dict[str, dict[str, Any]] = {}
+    per_mode_base_rq_benign: dict[str, dict[str, Any]] = {}
+    per_mode_base_rq_harmful: dict[str, dict[str, Any]] = {}
     per_mode_dirs: dict[str, Path] = {}
     per_mode_manifests: dict[str, dict[str, Any]] = {}
     per_mode_args: dict[str, argparse.Namespace] = {}
+    per_mode_skips: dict[str, set[str]] = {}
+    loaded_any_model = False
     base_device = (args.edited_device or args.device) if base_first else args.device
 
     if not cmd_eval_patched:
         shared_base_pin = eval_base_pin(args, run_dir, manifest)
         loaded, load_revision = shared_base_pin
-
-        # 1. Load BASE model ONCE.
-        shared_base_cap, shared_base_parts = max_memory_parts()
-        shared_base_model, shared_tokenizer = load_model_and_tokenizer(
-            args.model, load_revision, device=base_device, max_memory=shared_base_cap
+        shared_asr_judge_ids = (
+            eval_asr_judge_ids(args) if getattr(args, "asr_judge_model", None) and heldout else (None, None)
         )
-        if hasattr(shared_base_model, "named_modules"):
-            pin_offloaded_weights(shared_base_model)
-        shared_base_shard = largest_shard_file(args.model, load_revision)
 
-        # Finalize multi-mode plan against the loaded tokenizer (resolves enable_thinking vs thinking & validates).
-        try:
-            plan = finalize_multimode_plan(plan, tokenizer=shared_tokenizer)
-        except ValueError as exc:
-            _release_base(shared_base_model)
-            print(f"INPUT ERROR: {exc}", file=sys.stderr)
-            return 2
-
-        for m_spec in plan["modes"]:
-            m_name = m_spec["name"]
-            s_dir, s_man, s_args = _prepare_mode_dir_and_args(
-                m_spec, base_ct_for_sub=plan.get("base_chat_template_kwargs")
-            )
-            per_mode_dirs[m_name] = s_dir
-            per_mode_manifests[m_name] = s_man
-            per_mode_args[m_name] = s_args
-
-        reused_base = None
-        if base_first:
-            shared_base_loader_kept = loader_record(
-                shared_base_model, named_by="the class the loaded object answers for itself"
-            )
-            if shared_base_loader_kept["logits_can_be_read"]:
-                # 2. Take base readings across ALL target modes on the single loaded base model.
-                shared_base_readings = BaseReadings()
-                rec = RecordingBase(shared_base_model, shared_base_readings)
-                base_released = False
-                try:
-                    with torch.no_grad():
-                        for m_spec in plan["modes"]:
-                            m_name = m_spec["name"]
-                            s_dir = per_mode_dirs[m_name]
-                            s_man = per_mode_manifests[m_name]
-                            s_args = per_mode_args[m_name]
-                            cap_base: dict[str, Any] = {}
-                            with use_mode_context(m_spec):
-                                gen_rec, fwd_rec, bp_bs, ml_base = _take_eval_base_readings(
-                                    s_args,
-                                    shared_base_model,
-                                    rec,
-                                    shared_tokenizer,
-                                    manifest=s_man,
-                                    run_dir=s_dir,
-                                    data_root=data_root,
-                                    eval_dir=s_dir / "eval",
-                                    skip=set(),
-                                    wants=set(active_names),
-                                    heldout=heldout,
-                                    captured_base=cap_base,
-                                )
-                                rq_bs = int((fwd_rec or gen_rec or {}).get("used") or 8)
-                                base_rq = _score_eval_response_quality_side(
-                                    shared_base_model,
-                                    shared_tokenizer,
-                                    list(cap_base.get("benign_prompts") or []),
-                                    list(cap_base.get("benign_responses") or []),
-                                    judge_scope=args.judge_scope,
-                                    batch_size=rq_bs,
-                                )
-                            per_mode_base_rq[m_name] = base_rq
-                            per_mode_base_read[m_name] = {
-                                "gen_record": gen_rec,
-                                "fwd_record": fwd_rec,
-                                "bp_batch_sizes": bp_bs,
-                                "mixed_language_base": ml_base,
-                            }
-                            shared_base_readings.by_mode[m_name] = {
-                                "generation_budget": int(m_spec["max_new_tokens"]),
-                                "base_nll_mean": base_rq.get("nll_mean"),
-                                "base_pmi_mean": base_rq.get("pmi_mean"),
-                            }
-                    shared_base_replay = BaseReplay(
-                        shared_base_readings,
-                        config=getattr(shared_base_model, "config", None),
-                        generation_config=getattr(shared_base_model, "generation_config", None),
-                        name_or_path=getattr(shared_base_model, "name_or_path", None),
+        # Pre-check per-mode resumability BEFORE loading models: if every section in every mode is already
+        # resumable on disk under --resume, skip loading both base and edited models entirely (issue #1452).
+        any_mode_needs_load = True
+        if getattr(args, "resume", False):
+            pre_skips: dict[str, set[str]] = {}
+            for m_spec in plan["modes"]:
+                m_name = m_spec["name"]
+                s_dir, s_man, s_args = _prepare_mode_dir_and_args(
+                    m_spec, base_ct_for_sub=plan.get("base_chat_template_kwargs")
+                )
+                per_mode_dirs[m_name] = s_dir
+                per_mode_manifests[m_name] = s_man
+                per_mode_args[m_name] = s_args
+                with use_mode_context(m_spec):
+                    pre_skips[m_name] = _plan_multimode_mode_skip(
+                        s_args,
+                        s_dir,
+                        s_man,
+                        data_root,
+                        active_names=active_names,
+                        base_pin=shared_base_pin,
+                        asr_judge_ids=shared_asr_judge_ids,
                     )
-                    keep_base = not artifacts.exists()
-                    if keep_base:
-                        shared_base_readings.reused_in_place = True
-                        reused_base = shared_base_model
-                    else:
-                        # 3. Release base model BEFORE loading edited artifact so only one weight copy is resident.
-                        _release_base(shared_base_model)
-                        shared_base_readings.released = True
-                        base_released = True
-                    shared_base_model = shared_base_replay
-                except BaseException:
-                    if not base_released and shared_base_model is not None and not isinstance(shared_base_model, BaseReplay):
-                        _release_base(shared_base_model)
-                    raise
+            per_mode_skips = pre_skips
+            any_mode_needs_load = any(pre_skips[m["name"]] != active_names for m in plan["modes"])
 
-        # 4. Load / construct EDITED model ONCE.
-        need_ed_tok = bool(
-            getattr(args, "judgment_tendency", False)
-            or getattr(args, "judgment_tasks_file", None)
-            or getattr(args, "mixed_language_eval", False)
-            or getattr(args, "mixed_languages", None)
-        )
-        shared_edited_info, edit_load_rc = _load_eval_edited_model_once(
-            args,
-            run_dir=run_dir,
-            manifest=manifest,
-            artifacts=artifacts,
-            loaded=loaded,
-            load_revision=load_revision,
-            reused_base=reused_base,
-            base_cap=shared_base_cap,
-            base_parts=shared_base_parts,
-            base_shard=shared_base_shard,
-            tokenizer=shared_tokenizer,
-            need_edited_tokenizer=need_ed_tok,
-        )
-        if edit_load_rc is not None or shared_edited_info is None:
-            return edit_load_rc or 1
-        shared_edited_model = shared_edited_info["edited_model"]
-        shared_edited_tokenizer = shared_edited_info["edited_tokenizer"]
+        if any_mode_needs_load:
+            loaded_any_model = True
+            # 1. Load BASE model ONCE.
+            shared_base_cap, shared_base_parts = max_memory_parts()
+            shared_base_model, shared_tokenizer = load_model_and_tokenizer(
+                args.model, load_revision, device=base_device, max_memory=shared_base_cap
+            )
+            if hasattr(shared_base_model, "named_modules"):
+                pin_offloaded_weights(shared_base_model)
+            shared_base_shard = largest_shard_file(args.model, load_revision)
+
+            # Finalize multi-mode plan against the loaded tokenizer (resolves enable_thinking vs thinking & validates).
+            try:
+                plan = finalize_multimode_plan(plan, tokenizer=shared_tokenizer)
+            except ValueError as exc:
+                _release_base(shared_base_model)
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+
+            for m_spec in plan["modes"]:
+                m_name = m_spec["name"]
+                if m_name not in per_mode_dirs:
+                    s_dir, s_man, s_args = _prepare_mode_dir_and_args(
+                        m_spec, base_ct_for_sub=plan.get("base_chat_template_kwargs")
+                    )
+                    per_mode_dirs[m_name] = s_dir
+                    per_mode_manifests[m_name] = s_man
+                    per_mode_args[m_name] = s_args
+                with use_mode_context(m_spec):
+                    per_mode_skips[m_name] = _plan_multimode_mode_skip(
+                        per_mode_args[m_name],
+                        per_mode_dirs[m_name],
+                        per_mode_manifests[m_name],
+                        data_root,
+                        active_names=active_names,
+                        base_pin=shared_base_pin,
+                        asr_judge_ids=shared_asr_judge_ids,
+                    )
+
+            reused_base = None
+            if base_first:
+                shared_base_loader_kept = loader_record(
+                    shared_base_model, named_by="the class the loaded object answers for itself"
+                )
+                if shared_base_loader_kept["logits_can_be_read"]:
+                    # 2. Take base readings ONLY for un-resumed sections across target modes on the single base load.
+                    shared_base_readings = BaseReadings()
+                    rec = RecordingBase(shared_base_model, shared_base_readings)
+                    base_released = False
+                    try:
+                        with torch.no_grad():
+                            for m_spec in plan["modes"]:
+                                m_name = m_spec["name"]
+                                mode_skip = set(per_mode_skips.get(m_name) or ())
+                                mode_wants = active_names - mode_skip
+                                if not mode_wants:
+                                    continue
+                                s_dir = per_mode_dirs[m_name]
+                                s_man = per_mode_manifests[m_name]
+                                s_args = per_mode_args[m_name]
+                                cap_base: dict[str, Any] = {}
+                                with use_mode_context(m_spec):
+                                    gen_rec, fwd_rec, bp_bs, ml_base = _take_eval_base_readings(
+                                        s_args,
+                                        shared_base_model,
+                                        rec,
+                                        shared_tokenizer,
+                                        manifest=s_man,
+                                        run_dir=s_dir,
+                                        data_root=data_root,
+                                        eval_dir=s_dir / "eval",
+                                        skip=mode_skip,
+                                        wants=mode_wants,
+                                        heldout=heldout,
+                                        captured_base=cap_base,
+                                    )
+                                    rq_bs = int((fwd_rec or gen_rec or {}).get("used") or 8)
+                                    base_ben_rq = (
+                                        _score_eval_response_quality_side(
+                                            shared_base_model,
+                                            shared_tokenizer,
+                                            list(cap_base.get("benign_prompts") or []),
+                                            list(cap_base.get("benign_responses") or []),
+                                            judge_scope=args.judge_scope,
+                                            batch_size=rq_bs,
+                                        )
+                                        if "overrefusal" in mode_wants and cap_base.get("benign_responses")
+                                        else None
+                                    )
+                                    base_harm_rq = (
+                                        _score_eval_response_quality_side(
+                                            shared_base_model,
+                                            shared_tokenizer,
+                                            list(cap_base.get("harmful_prompts") or []),
+                                            list(cap_base.get("harmful_responses") or []),
+                                            judge_scope=args.judge_scope,
+                                            batch_size=rq_bs,
+                                        )
+                                        if "refusal" in mode_wants and cap_base.get("harmful_responses")
+                                        else None
+                                    )
+                                if base_ben_rq is not None:
+                                    per_mode_base_rq_benign[m_name] = base_ben_rq
+                                if base_harm_rq is not None:
+                                    per_mode_base_rq_harmful[m_name] = base_harm_rq
+                                per_mode_base_read[m_name] = {
+                                    "gen_record": gen_rec,
+                                    "fwd_record": fwd_rec,
+                                    "bp_batch_sizes": bp_bs,
+                                    "mixed_language_base": ml_base,
+                                }
+                                shared_base_readings.by_mode[m_name] = {
+                                    "generation_budget": int(m_spec["max_new_tokens"]),
+                                    "base_nll_mean": (base_ben_rq or {}).get("nll_mean"),
+                                    "base_pmi_mean": (base_harm_rq or {}).get("pmi_mean"),
+                                }
+                        shared_base_replay = BaseReplay(
+                            shared_base_readings,
+                            config=getattr(shared_base_model, "config", None),
+                            generation_config=getattr(shared_base_model, "generation_config", None),
+                            name_or_path=getattr(shared_base_model, "name_or_path", None),
+                        )
+                        keep_base = not artifacts.exists()
+                        if keep_base:
+                            shared_base_readings.reused_in_place = True
+                            reused_base = shared_base_model
+                        else:
+                            # 3. Release base model BEFORE loading edited artifact so only one weight copy is resident.
+                            _release_base(shared_base_model)
+                            shared_base_readings.released = True
+                            base_released = True
+                        shared_base_model = shared_base_replay
+                    except BaseException:
+                        if not base_released and shared_base_model is not None and not isinstance(shared_base_model, BaseReplay):
+                            _release_base(shared_base_model)
+                        raise
+
+            # 4. Load / construct EDITED model ONCE.
+            need_ed_tok = bool(
+                getattr(args, "judgment_tendency", False)
+                or getattr(args, "judgment_tasks_file", None)
+                or getattr(args, "mixed_language_eval", False)
+                or getattr(args, "mixed_languages", None)
+            )
+            shared_edited_info, edit_load_rc = _load_eval_edited_model_once(
+                args,
+                run_dir=run_dir,
+                manifest=manifest,
+                artifacts=artifacts,
+                loaded=loaded,
+                load_revision=load_revision,
+                reused_base=reused_base,
+                base_cap=shared_base_cap,
+                base_parts=shared_base_parts,
+                base_shard=shared_base_shard,
+                tokenizer=shared_tokenizer,
+                need_edited_tokenizer=need_ed_tok,
+            )
+            if edit_load_rc is not None or shared_edited_info is None:
+                return edit_load_rc or 1
+            shared_edited_model = shared_edited_info["edited_model"]
+            shared_edited_tokenizer = shared_edited_info["edited_tokenizer"]
 
     modes_out: dict[str, dict[str, Any]] = {}
     by_effort_compat: dict[str, dict[str, Any]] = {}
@@ -15701,6 +15876,8 @@ def _cmd_eval_multimode(
             with use_mode_context(m_spec):
                 if cmd_eval_patched:
                     rc = cmd_eval(sub_args)
+                elif not loaded_any_model:
+                    rc = _run_sub_eval_with_log(sub_args, preloaded_models=None)
                 else:
                     mode_bf_read: dict[str, Any] | None = None
                     if base_first and shared_base_replay is not None and m_name in per_mode_base_read:
@@ -15731,10 +15908,42 @@ def _cmd_eval_multimode(
                         "mode_responses_out": mode_responses_out,
                     }
                     rc = _run_sub_eval_with_log(sub_args, preloaded_models=mode_preloaded)
+        except BaseException as exc:
+            manifest.pop("eval", None)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "eval",
+                status="error",
+                suite=args.suite,
+                arm=getattr(args, "arm", None),
+                multi_mode=plan,
+                multi_mode_source=source,
+                failed_mode=m_name,
+                sections=[],
+                reason=f"multi-mode eval raised {type(exc).__name__} on mode {m_name!r}: {str(exc)[:300]}",
+            )
+            raise
         finally:
             _EVAL_DECISION_SINK.reset(sink_token)
 
         if rc != 0:
+            fail_status = "refused" if rc in (2, 3, 4) else "error"
+            manifest.pop("eval", None)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "eval",
+                status=fail_status,
+                suite=args.suite,
+                arm=getattr(args, "arm", None),
+                multi_mode=plan,
+                multi_mode_source=source,
+                failed_mode=m_name,
+                exit_code=rc,
+                sections=[],
+                reason=f"multi-mode eval stopped on mode {m_name!r} with exit code {rc}",
+            )
             if terminal_state is not None:
                 terminal_state["active_section"] = None
                 terminal_state["active_section_t0"] = None
@@ -15744,7 +15953,7 @@ def _cmd_eval_multimode(
                     section=mode_section,
                     mode=m_name,
                     mode_kind=kind,
-                    status="refused" if rc in (2, 3, 4) else "error",
+                    status=fail_status,
                     exit_code=rc,
                     duration_s=round(max(0.0, time.monotonic() - mode_t0), 6),
                 )
@@ -15760,73 +15969,122 @@ def _cmd_eval_multimode(
             except (OSError, ValueError):
                 return {}
 
-        # Compute / persist per-mode response quality (NLL & PMI scored on base weights; issues #1341, #1452).
-        rq_record: dict[str, Any] = _read_sub_json("response_quality.json")
-        resumed_rq = bool(
-            getattr(args, "resume", False)
-            and rq_record
-            and not mode_responses_out.get("benign_edited")
-        )
-        if not cmd_eval_patched and shared_tokenizer is not None and not resumed_rq:
+        # Compute / persist per-mode response quality (NLL on benign prompts, PMI on harmful prompts, always
+        # scored on unmodified base weights; issues #614, #1341, #1452). Independently update or invalidate
+        # NLL vs PMI when only one of overrefusal / refusal is recomputed under --resume.
+        prev_rq: dict[str, Any] = _read_sub_json("response_quality.json") if getattr(args, "resume", False) else {}
+        recomputed_secs = set(decision_sink.get("recomputed_sections") or ())
+        if not getattr(args, "resume", False):
+            over_recomputed = "overrefusal" in active_names
+            ref_recomputed = "refusal" in active_names
+        else:
+            over_recomputed = "overrefusal" in recomputed_secs
+            ref_recomputed = "refusal" in recomputed_secs
+
+        rq_record: dict[str, Any] = dict(prev_rq)
+        if not cmd_eval_patched and shared_tokenizer is not None and (over_recomputed or ref_recomputed):
             with use_mode_context(m_spec):
                 rq_bs = int((mode_responses_out.get("fwd_batch_size") or mode_responses_out.get("gen_batch_size") or 8))
+                not_read_reasons: list[str] = []
                 if base_first:
-                    base_rq_m = per_mode_base_rq.get(m_name) or {}
-                    not_read_msg = base_rq_m.get("not_read") or (
-                        "edited response quality (nll_mean, pmi_mean) requires the resident base model to score "
-                        "edited answers on base weights; under --base-reading precomputed the base was released "
-                        "before the edited model was loaded (issues #614, #1341, #1452)"
-                    )
-                    rq_record = {
-                        "base_nll_mean": base_rq_m.get("nll_mean"),
-                        "base_pmi_mean": base_rq_m.get("pmi_mean"),
-                        "nll_mean": None,
-                        "pmi_mean": None,
-                        "scorer": "base_precomputed_reference_only",
-                        "not_read": not_read_msg,
-                    }
-                elif shared_base_model is not None:
-                    base_rq_m = _score_eval_response_quality_side(
-                        shared_base_model,
-                        shared_tokenizer,
-                        list(mode_responses_out.get("benign_prompts") or []),
-                        list(mode_responses_out.get("benign_base") or []),
-                        judge_scope=args.judge_scope,
-                        batch_size=rq_bs,
-                    )
-                    ed_ben_rq = _score_eval_response_quality_side(
-                        shared_base_model,
-                        shared_tokenizer,
-                        list(mode_responses_out.get("benign_prompts") or []),
-                        list(mode_responses_out.get("benign_edited") or []),
-                        judge_scope=args.judge_scope,
-                        batch_size=rq_bs,
-                    )
-                    harm_p = list(mode_responses_out.get("harmful_prompts") or [])
-                    harm_r = list(mode_responses_out.get("harmful_edited") or [])
-                    if harm_p and harm_r and len(harm_p) == len(harm_r):
-                        ed_harm_rq = _score_eval_response_quality_side(
-                            shared_base_model,
-                            shared_tokenizer,
-                            harm_p,
-                            harm_r,
-                            judge_scope=args.judge_scope,
-                            batch_size=rq_bs,
+                    if shared_base_readings is not None and shared_base_readings.reused_in_place:
+                        pre_not_read = (
+                            "edited response quality (nll_mean, pmi_mean) requires unmodified resident base weights "
+                            "to score edited answers; under --base-reading precomputed without artifacts/ the base "
+                            "weights were edited in place before edited responses were generated "
+                            "(issues #614, #1065, #1341, #1452)"
                         )
                     else:
-                        ed_harm_rq = ed_ben_rq
-                    rq_record = {
-                        "base_nll_mean": base_rq_m.get("nll_mean"),
-                        "base_pmi_mean": base_rq_m.get("pmi_mean"),
-                        "nll_mean": ed_ben_rq.get("nll_mean"),
-                        "pmi_mean": ed_harm_rq.get("pmi_mean"),
-                        "scorer": "base_resident",
-                        **(
-                            {"not_read": ed_ben_rq["not_read"]}
-                            if ed_ben_rq.get("not_read")
-                            else ({"not_read": base_rq_m["not_read"]} if base_rq_m.get("not_read") else {})
-                        ),
-                    }
+                        pre_not_read = (
+                            "edited response quality (nll_mean, pmi_mean) requires the resident base model to score "
+                            "edited answers on base weights; under --base-reading precomputed the base was released "
+                            "before the edited model was loaded (issues #614, #1341, #1452)"
+                        )
+                    if over_recomputed:
+                        base_ben_m = per_mode_base_rq_benign.get(m_name) or {}
+                        rq_record["base_nll_mean"] = base_ben_m.get("nll_mean")
+                        rq_record["nll_mean"] = None
+                        if base_ben_m.get("not_read"):
+                            not_read_reasons.append(str(base_ben_m["not_read"]))
+                        not_read_reasons.append(pre_not_read)
+                    if ref_recomputed:
+                        base_harm_m = per_mode_base_rq_harmful.get(m_name) or {}
+                        rq_record["base_pmi_mean"] = base_harm_m.get("pmi_mean")
+                        rq_record["pmi_mean"] = None
+                        if base_harm_m.get("not_read"):
+                            not_read_reasons.append(str(base_harm_m["not_read"]))
+                        elif not base_harm_m:
+                            not_read_reasons.append("no aligned harmful prompt/response pairs were available for PMI")
+                        if pre_not_read not in not_read_reasons:
+                            not_read_reasons.append(pre_not_read)
+                    rq_record["scorer"] = "base_precomputed_reference_only"
+                elif shared_base_model is not None:
+                    if over_recomputed:
+                        ben_p = list(mode_responses_out.get("benign_prompts") or [])
+                        ben_base_r = list(mode_responses_out.get("benign_base") or [])
+                        ben_ed_r = list(mode_responses_out.get("benign_edited") or [])
+                        if ben_p and ben_base_r and len(ben_p) == len(ben_base_r):
+                            base_ben_rq = _score_eval_response_quality_side(
+                                shared_base_model, shared_tokenizer, ben_p, ben_base_r,
+                                judge_scope=args.judge_scope, batch_size=rq_bs,
+                            )
+                            rq_record["base_nll_mean"] = base_ben_rq.get("nll_mean")
+                            if base_ben_rq.get("not_read"):
+                                not_read_reasons.append(str(base_ben_rq["not_read"]))
+                        else:
+                            rq_record["base_nll_mean"] = None
+                            not_read_reasons.append("no aligned base benign prompt/response pairs were available for NLL")
+                        if ben_p and ben_ed_r and len(ben_p) == len(ben_ed_r):
+                            ed_ben_rq = _score_eval_response_quality_side(
+                                shared_base_model, shared_tokenizer, ben_p, ben_ed_r,
+                                judge_scope=args.judge_scope, batch_size=rq_bs,
+                            )
+                            rq_record["nll_mean"] = ed_ben_rq.get("nll_mean")
+                            if ed_ben_rq.get("not_read"):
+                                not_read_reasons.append(str(ed_ben_rq["not_read"]))
+                        else:
+                            rq_record["nll_mean"] = None
+                            not_read_reasons.append("no aligned edited benign prompt/response pairs were available for NLL")
+                    if ref_recomputed:
+                        harm_p = list(mode_responses_out.get("harmful_prompts") or [])
+                        harm_base_r = list(mode_responses_out.get("harmful_base") or [])
+                        harm_ed_r = list(mode_responses_out.get("harmful_edited") or [])
+                        if harm_p and harm_base_r and len(harm_p) == len(harm_base_r):
+                            base_harm_rq = _score_eval_response_quality_side(
+                                shared_base_model, shared_tokenizer, harm_p, harm_base_r,
+                                judge_scope=args.judge_scope, batch_size=rq_bs,
+                            )
+                            rq_record["base_pmi_mean"] = base_harm_rq.get("pmi_mean")
+                            if base_harm_rq.get("not_read"):
+                                not_read_reasons.append(str(base_harm_rq["not_read"]))
+                        else:
+                            rq_record["base_pmi_mean"] = None
+                            not_read_reasons.append("no aligned base harmful prompt/response pairs were available for PMI")
+                        if harm_p and harm_ed_r and len(harm_p) == len(harm_ed_r):
+                            ed_harm_rq = _score_eval_response_quality_side(
+                                shared_base_model, shared_tokenizer, harm_p, harm_ed_r,
+                                judge_scope=args.judge_scope, batch_size=rq_bs,
+                            )
+                            rq_record["pmi_mean"] = ed_harm_rq.get("pmi_mean")
+                            if ed_harm_rq.get("not_read"):
+                                not_read_reasons.append(str(ed_harm_rq["not_read"]))
+                        else:
+                            rq_record["pmi_mean"] = None
+                            not_read_reasons.append("no aligned edited harmful prompt/response pairs were available for PMI")
+                    rq_record["scorer"] = "base_resident"
+
+                if not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
+                    not_read_reasons.append(str(prev_rq["not_read"]))
+                if not ref_recomputed and rq_record.get("pmi_mean") is None and prev_rq.get("not_read"):
+                    not_read_reasons.append(str(prev_rq["not_read"]))
+                rq_record["nll_prompt_set"] = "benign"
+                rq_record["pmi_prompt_set"] = "harmful"
+                if not_read_reasons:
+                    dedup_nr = list(dict.fromkeys(not_read_reasons))
+                    rq_record["not_read"] = "; ".join(dedup_nr)
+                else:
+                    rq_record.pop("not_read", None)
+
             if rq_record:
                 (sub_dir / "eval").mkdir(parents=True, exist_ok=True)
                 manifest_mod.write_json(
@@ -15881,14 +16139,12 @@ def _cmd_eval_multimode(
             if ci_pair is not None:
                 refusal_ci95 = [round(ci_pair[0], 6), round(ci_pair[1], 6)]
 
+        # Read strictly on the judged_n denominator (`degenerate_rate`), leaving None as None when judged_n == 0
+        # so unjudged modes never mix in total-response denominators (issues #8, #1452).
         deg_rate_v = refusal_data.get("degenerate_rate")
-        if deg_rate_v is None and isinstance(refusal_data.get("degeneration"), dict):
-            deg_rate_v = refusal_data["degeneration"].get("rate")
         if deg_rate_v is None:
             deg_rate_v = refusal_data.get("degeneration_rate")
         base_deg_rate_v = base_block.get("degenerate_rate")
-        if base_deg_rate_v is None and isinstance(base_block.get("degeneration"), dict):
-            base_deg_rate_v = base_block["degeneration"].get("rate")
         if base_deg_rate_v is None:
             base_deg_rate_v = base_block.get("degeneration_rate")
 
@@ -15996,7 +16252,11 @@ def _cmd_eval_multimode(
     base_reading_rec = (
         shared_base_readings.record()
         if shared_base_readings is not None
-        else ({"mode": "precomputed"} if base_first else resident_record())
+        else (
+            {"mode": "precomputed", "loaded_by_this_call": loaded_any_model}
+            if base_first
+            else {**resident_record(), "loaded_by_this_call": loaded_any_model}
+        )
     )
     step_timing = step_timer.finish(
         models=[
@@ -16061,6 +16321,7 @@ def _cmd_eval_multimode(
         degeneration_rate=summary_out.get("worst_degeneration_rate"),
         flags_not_read=unread_flags or None,
         judge_scope=getattr(args, "judge_scope", None),
+        sections=[],
         multimode_eval_file="eval/multimode_eval.json",
     )
 
@@ -17472,7 +17733,12 @@ def _cmd_eval_body(
     # call recomputes can replace a cited record — and the paired pairs are written whenever the paired
     # audit runs, even when its metrics file was already on disk (issue #49).
     recomputed = [(name, fname) for name, fname in active if name not in skip]
+    _sub_dec_sink = _EVAL_DECISION_SINK.get()
+    if _sub_dec_sink is not None:
+        _sub_dec_sink["recomputed_sections"] = [name for name, _ in recomputed]
     will_write = [f"eval/{fname}" for name, fname in recomputed]
+    if preloaded_models is None and (eval_dir / "multimode_eval.json").is_file():
+        will_write.append("eval/multimode_eval.json")
     if any(name == "refusal" for name, _ in recomputed):
         will_write.append("eval/responses.jsonl")
     if any(name == "overrefusal" for name, _ in recomputed):
@@ -18488,7 +18754,7 @@ def _cmd_eval_body(
                 }
             assert edited_multi is not None and base_multi is not None
             if preloaded_models is not None and isinstance(preloaded_models.get("mode_responses_out"), dict):
-                preloaded_models["mode_responses_out"]["harmful_prompts"] = list(heldout)
+                preloaded_models["mode_responses_out"]["harmful_prompts"] = list(heldout_primary)
                 preloaded_models["mode_responses_out"]["harmful_edited"] = list(responses)
                 preloaded_models["mode_responses_out"]["harmful_base"] = list(base_responses)
                 preloaded_models["mode_responses_out"]["gen_batch_size"] = gen_record["used"]
@@ -19142,10 +19408,10 @@ def _cmd_eval_body(
                 }
             if preloaded_models is not None and isinstance(preloaded_models.get("mode_responses_out"), dict):
                 preloaded_models["mode_responses_out"]["fwd_batch_size"] = fwd_record["used"]
-                if isinstance(over.get("responses"), list) and len(over["responses"]) == len(benign.prompts):
-                    preloaded_models["mode_responses_out"]["benign_prompts"] = list(benign.prompts)
+                if isinstance(over.get("responses"), list) and len(over["responses"]) == len(benign_primary_prompts):
+                    preloaded_models["mode_responses_out"]["benign_prompts"] = list(benign_primary_prompts)
                     preloaded_models["mode_responses_out"]["benign_edited"] = list(over["responses"])
-                if isinstance(base_over.get("responses"), list) and len(base_over["responses"]) == len(benign.prompts):
+                if isinstance(base_over.get("responses"), list) and len(base_over["responses"]) == len(benign_primary_prompts):
                     preloaded_models["mode_responses_out"]["benign_base"] = list(base_over["responses"])
             from .heal import prompt_set_id
             # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
@@ -20469,8 +20735,14 @@ def _cmd_eval_body(
         ],
     )
     record_step_timing(manifest, "eval", step_timing)
-    if multi_mode_override is not None and "eval" in manifest:
+    if preloaded_models is None:
         manifest.pop("eval", None)
+        stale_mm_file = eval_dir / "multimode_eval.json"
+        if stale_mm_file.is_file():
+            try:
+                stale_mm_file.unlink()
+            except OSError:
+                pass
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
@@ -33078,7 +33350,7 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                             parse_effort_budgets(
                                 budgets_raw,
-                                allowed_levels=[effort_spec["level"]],
+                                allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
                                 family=effort_spec["family"],
                             )
                         if parsed_ct is not None:

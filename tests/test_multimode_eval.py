@@ -1096,3 +1096,285 @@ def test_e2e_single_mode_override_via_chat_template_kwargs_and_resume_preserves_
     assert reproduce_mod.read_field(man_ov, "eval", "max_new_tokens_by_effort")[0] is None
     assert reproduce_mod.read_field(man_ov, "eval", "max_new_tokens")[0] == 9
 
+
+# ---------------------------------------------------------------------------
+# 6. Dual-review R1 regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
+    """Claude Major #2 + Codex P2 #2: full --resume loads 0 models; partial --resume skips resumed mode base reads
+    and invalidates/updates stale PMI when refusal is rerun while overrefusal is resumed."""
+    run_dir, data_root = _setup_eval_run_dir(
+        tmp_path / "res_pre",
+        with_artifact=True,
+        multi_mode=_make_thinking_plan(off_budget=8, on_budget=12),
+    )
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+
+    # 1. Initial resident run so both modes have finite nll_mean AND pmi_mean on disk.
+    rc1 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "resident",
+    ])
+    assert rc1 == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    rq_on_before = json.loads((run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text())
+    assert rq_on_before["nll_mean"] is not None
+    assert rq_on_before["pmi_mean"] is not None
+    assert rq_on_before["nll_prompt_set"] == "benign"
+    assert rq_on_before["pmi_prompt_set"] == "harmful"
+
+    # 2. Full --resume under precomputed -> 0 model loads!
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc2 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed", "--resume",
+    ])
+    assert rc2 == 0
+    assert tr2["base_loads"] == 0
+    assert tr2["edited_loads"] == 0
+    mm_full_res = manifest_mod.load(run_dir)["eval"]
+    assert mm_full_res["modes"]["on"]["pmi_mean"] == rq_on_before["pmi_mean"]
+
+    # 3. Partial --resume: delete ONLY thinking_on's refusal.json and rerun under precomputed.
+    #    - 'off' is 100% resumed -> 0 base generations for 'off'!
+    #    - 'on' reruns ONLY refusal -> 'on' keeps resumed nll_mean, invalidates stale pmi_mean to None!
+    (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").unlink()
+    tr3 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc3 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed", "--resume",
+    ])
+    assert rc3 == 0
+    assert tr3["base_loads"] == 1 and tr3["edited_loads"] == 1
+    base_m = tr3["base_models"][0]
+    assert base_m.generate_calls_by_mode.get("off", 0) == 0
+    assert base_m.generate_calls_by_mode.get("on", 0) > 0
+    mm_partial = manifest_mod.load(run_dir)["eval"]
+    # 'off' preserved completely; 'on' kept resumed nll_mean, invalidated stale pmi_mean, refreshed base_pmi_mean!
+    assert mm_partial["modes"]["off"]["pmi_mean"] == rq_on_before["pmi_mean"] or mm_partial["modes"]["off"]["pmi_mean"] is not None
+    assert mm_partial["modes"]["on"]["nll_mean"] == rq_on_before["nll_mean"]
+    assert mm_partial["modes"]["on"]["pmi_mean"] is None
+    assert mm_partial["modes"]["on"]["base_pmi_mean"] is not None
+
+
+def test_r1_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #1 & #4 + Minor #4: judged_n=0 leaves degeneration_rate=None (never falls back to
+    degeneration.rate), empty heldout leaves pmi_mean=None (never substitutes benign PMI), and summary marks
+    unmeasured modes explicitly."""
+    # 1. Empty heldout under resident -> pmi_mean and base_pmi_mean MUST be None (never benign PMI!).
+    run_empty, data_empty = _setup_eval_run_dir(tmp_path / "empty_h", with_artifact=True)
+    man = manifest_mod.load(run_empty)
+    man["contrast_set"]["heldout_harmful"] = []
+    manifest_mod.write(run_empty, man, replace=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc_e = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_empty),
+        "--data-root", str(data_empty), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "resident",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_e == 0
+    mm_e = manifest_mod.load(run_empty)["eval"]
+    for m in ("off", "on"):
+        assert mm_e["modes"][m]["nll_mean"] is not None
+        assert mm_e["modes"][m]["base_nll_mean"] is not None
+        assert mm_e["modes"][m]["pmi_mean"] is None
+        assert mm_e["modes"][m]["base_pmi_mean"] is None
+    assert mm_e["summary"]["unmeasured_modes_by_metric"]["refusal_rate"] == ["off", "on"]
+
+    # 2. Stubbed mode where judged_n == 0 and refusal.json has degeneration.rate=0.5 but degenerate_rate=None:
+    #    degeneration_rate MUST remain None (never adopt total-response degeneration.rate!).
+    run_z, data_z = _setup_eval_run_dir(tmp_path / "zero_j", with_artifact=True)
+    real_cmd_eval = cli.cmd_eval
+
+    def stub_zero_judged(sub_args):
+        if getattr(sub_args, "thinking_modes", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_eval = Path(sub_args.run_dir) / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        ct = ct_mod.active_chat_template_kwargs() or {}
+        is_on = bool(ct.get("enable_thinking"))
+        manifest_mod.write_json(
+            sub_eval / "refusal.json",
+            {
+                "judged_n": 0 if is_on else 4,
+                "refusal_rate": None if is_on else 0.0,
+                "degenerate_rate": None if is_on else 0.0,
+                "degeneration": {"rate": 0.75 if is_on else 0.0},
+                "answer_segment_missing": 4 if is_on else 0,
+                "base": {
+                    "judged_n": 0 if is_on else 4,
+                    "refusal_rate": None if is_on else 1.0,
+                    "degenerate_rate": None if is_on else 0.0,
+                    "degeneration": {"rate": 0.50 if is_on else 0.0},
+                },
+            },
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", stub_zero_judged)
+    rc_z = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_z),
+        "--data-root", str(data_z), "--device", "cpu",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_z == 0
+    mm_z = manifest_mod.load(run_z)["eval"]
+    assert mm_z["modes"]["off"]["degeneration_rate"] == pytest.approx(0.0)
+    assert mm_z["modes"]["on"]["degeneration_rate"] is None
+    assert mm_z["modes"]["on"]["base_degeneration_rate"] is None
+    assert mm_z["summary"]["unmeasured_modes_by_metric"]["degeneration_rate"] == ["on"]
+
+
+def test_r1_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_accepted(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #3 & Minor #6: inherited reasoning_efforts plan keeps its exact chat_template_kwargs
+    without re-injecting top-level manifest ct; explicit --reasoning-efforts accepts full family budget keys."""
+    from ablator.multimode import resolve_multimode_plan
+
+    # Inherited Qwen4 plan has NO enable_thinking (as created by extract/edit); top-level manifest has enable_thinking.
+    inherited_plan = resolve_multimode_plan(
+        model="Qwen/Qwen4-7B",
+        reasoning_efforts="min,max",
+        max_new_tokens_by_effort="none=8,xhigh=16",
+    )
+    manifest_with_ct = {
+        "model": "Qwen/Qwen4-7B",
+        "chat_template_kwargs": {"enable_thinking": True},
+        "multi_mode": inherited_plan,
+    }
+    ns_inh = cli.build_parser().parse_args([
+        "eval", "--model", "Qwen/Qwen4-7B", "--run-dir", str(tmp_path),
+    ])
+    resolved_inh, src_inh = cli._resolve_eval_multimode_plan(ns_inh, manifest_with_ct)
+    assert src_inh == "inherited_from_manifest"
+    assert resolved_inh is not None
+    assert resolved_inh["base_chat_template_kwargs"] is None
+    assert resolved_inh["modes"][0]["chat_template_kwargs"] == {"reasoning_effort": "off"}
+    assert resolved_inh["modes"][1]["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
+
+    # Explicit --reasoning-efforts low,high with full-family budget map low=8,medium=12,high=16 (#621 compat)
+    ns_exp = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(tmp_path),
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=8,medium=12,high=16",
+    ])
+    resolved_exp, src_exp = cli._resolve_eval_multimode_plan(ns_exp, {})
+    assert src_exp == "explicit_cli"
+    assert resolved_exp is not None
+    assert [m["max_new_tokens"] for m in resolved_exp["modes"]] == [8, 16]
+
+    # Unknown effort level still fails with ValueError -> exit 2
+    ns_bad = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(tmp_path),
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=8,bogus=16",
+    ])
+    with pytest.raises(ValueError):
+        cli._resolve_eval_multimode_plan(ns_bad, {})
+
+
+def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_reproduce(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #5 + Minor #3, #7, #9: plain single-mode eval clears stale manifest['eval'] and
+    eval/multimode_eval.json; mid-mode failure logs error event and clears stale manifest['eval'];
+    adapter in-place reuse records accurate not_read wording; single-mode reproduce still compares named_by."""
+    # 1. Explicit multi-mode eval followed by plain single-mode eval (NO --single-mode flag, no manifest.multi_mode)
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "stale", with_artifact=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]) == 0
+    man_mm = manifest_mod.load(run_dir)
+    assert "eval" in man_mm
+    assert (run_dir / "eval" / "multimode_eval.json").is_file()
+    mm_ev = next(e["details"] for e in reversed(man_mm["events"]) if e["event"] == "eval")
+    assert mm_ev["sections"] == []
+
+    # Plain single-mode re-eval MUST clear BOTH manifest["eval"] AND stale eval/multimode_eval.json!
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--max-new-tokens", "9",
+    ]) == 0
+    man_plain = manifest_mod.load(run_dir)
+    assert "eval" not in man_plain
+    assert not (run_dir / "eval" / "multimode_eval.json").exists()
+
+    # 2. Mid-mode failure (2nd mode returns exit code 1) records status="error" parent eval event & clears manifest["eval"]
+    run_fail, data_fail = _setup_eval_run_dir(tmp_path / "midfail", with_artifact=True)
+    m_pre = manifest_mod.load(run_fail)
+    m_pre["eval"] = {"stale": True}
+    manifest_mod.write(run_fail, m_pre, replace=True)
+    real_cmd_eval = cli.cmd_eval
+    calls = {"n": 0}
+
+    def stub_fail_second(sub_args):
+        if getattr(sub_args, "thinking_modes", None) is not None:
+            return real_cmd_eval(sub_args)
+        calls["n"] += 1
+        return 0 if calls["n"] == 1 else 1
+
+    monkeypatch.setattr(cli, "cmd_eval", stub_fail_second)
+    rc_fail = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_fail),
+        "--data-root", str(data_fail), "--device", "cpu",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_fail == 1
+    man_fail = manifest_mod.load(run_fail)
+    assert "eval" not in man_fail
+    last_fail_ev = man_fail["events"][-1]
+    assert last_fail_ev["event"] == "eval" and last_fail_ev["status"] == "error"
+    assert last_fail_ev["details"]["failed_mode"] == "on"
+    monkeypatch.setattr(cli, "cmd_eval", real_cmd_eval)
+
+    # 3. Adapter in-place path under precomputed (no artifacts/): base_loads==1, edited_loads==0, accurate not_read!
+    run_ad, data_ad = _setup_eval_run_dir(tmp_path / "adapter_run", with_artifact=False)
+    adapter_dir = tmp_path / "my_adapter"
+    adapter_dir.mkdir()
+    tr_ad = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    monkeypatch.setattr(
+        cli,
+        "apply_adapter",
+        lambda model, path, verified_base=None: {"adapter_read_from": str(path), "applied": True},
+    )
+    rc_ad = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_ad),
+        "--data-root", str(data_ad), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--adapter", str(adapter_dir),
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_ad == 0
+    assert tr_ad["base_loads"] == 1 and tr_ad["edited_loads"] == 0
+    mm_ad = manifest_mod.load(run_ad)["eval"]
+    assert mm_ad["base_reading"]["base_reused_in_place"] is True
+    assert "edited in place" in mm_ad["modes"]["off"]["response_quality_not_read"]
+    assert "released" not in mm_ad["modes"]["off"]["response_quality_not_read"]
+
+    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs (Claude Minor #9).
+    sm_orig = {
+        "model": "m",
+        "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "a"}}],
+    }
+    sm_diff = {
+        "model": "m",
+        "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "b"}}],
+    }
+    assert "generation_budget_named_by" in reproduce_mod.compare(sm_orig, sm_diff, "same")["eval"]["different"]
+
+

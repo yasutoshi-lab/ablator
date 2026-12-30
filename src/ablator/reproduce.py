@@ -94,11 +94,15 @@ def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
             if isinstance(flags, dict):
                 flags = {**flags, **{name: (False if name == "disclaimer_split" else None) for name in unread}}
                 details["call_flags"] = flags
-    if step in ("extract", "edit", "eval"):
+    if step in ("extract", "edit") or (
+        step == "eval"
+        and (isinstance(details.get("multi_mode"), dict) or "generation_budget_named_by_mode" in details)
+    ):
         # Replay pins budgets via explicit CLI flags (--max-new-tokens / --max-new-tokens-by-effort), which changes
         # only the human-readable provenance phrasing (`budget_named_by` / `generation_budget_named_by`), not the
         # actual numeric generation budgets compared via `generation_budget` / `generation_budget_by_mode` /
         # `multi_mode.modes[*].max_new_tokens` (issues #1450, #1451, #1452).
+        # For `eval`, restrict stripping strictly to multi-mode events so single-mode eval comparison stays unchanged.
         if (
             "generation_budget_named_by" in details
             or "generation_budget_named_by_mode" in details

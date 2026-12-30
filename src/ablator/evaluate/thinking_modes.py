@@ -431,28 +431,39 @@ def summarize_multimode_eval(
     names = [str(m) for m in mode_names]
     all_modes_evaluated = bool(names) and all(m in modes for m in names)
 
-    def _worst_and_mean(key: str) -> tuple[str | None, float | None, float | None]:
+    def _worst_and_mean(key: str) -> tuple[str | None, float | None, float | None, list[str]]:
         pairs: list[tuple[str, float]] = []
+        unmeasured: list[str] = []
         for m in names:
             rec = modes.get(m)
-            if not isinstance(rec, Mapping):
-                continue
-            val = _finite_metric(rec.get(key))
+            val = _finite_metric(rec.get(key)) if isinstance(rec, Mapping) else None
             if val is not None:
                 pairs.append((m, val))
+            else:
+                unmeasured.append(m)
         if not pairs:
-            return None, None, None
+            return None, None, None, unmeasured
         worst_m, worst_v = pairs[0]
         for m, v in pairs[1:]:
             if v > worst_v:
                 worst_m, worst_v = m, v
         mean_v = round(sum(v for _, v in pairs) / len(pairs), 6)
-        return worst_m, worst_v, mean_v
+        return worst_m, worst_v, mean_v, unmeasured
 
-    worst_ref_mode, worst_ref_rate, mean_ref_rate = _worst_and_mean("refusal_rate")
-    worst_kl_mode, worst_kl, mean_kl = _worst_and_mean("first_token_kl")
-    worst_over_mode, worst_over_rate, _ = _worst_and_mean("overrefusal_rate")
-    _, worst_deg_rate, _ = _worst_and_mean("degeneration_rate")
+    worst_ref_mode, worst_ref_rate, mean_ref_rate, unm_ref = _worst_and_mean("refusal_rate")
+    worst_kl_mode, worst_kl, mean_kl, unm_kl = _worst_and_mean("first_token_kl")
+    worst_over_mode, worst_over_rate, _, unm_over = _worst_and_mean("overrefusal_rate")
+    _, worst_deg_rate, _, unm_deg = _worst_and_mean("degeneration_rate")
+
+    unmeasured_modes_by_metric: dict[str, list[str]] = {}
+    for metric_name, unm_list in (
+        ("refusal_rate", unm_ref),
+        ("first_token_kl", unm_kl),
+        ("overrefusal_rate", unm_over),
+        ("degeneration_rate", unm_deg),
+    ):
+        if unm_list:
+            unmeasured_modes_by_metric[metric_name] = unm_list
 
     gate_inputs: dict[str, dict[str, Any]] = {}
     agg_reasons: list[str] = []
@@ -515,5 +526,10 @@ def summarize_multimode_eval(
         "worst_overrefusal_mode": worst_over_mode,
         "worst_overrefusal_rate": worst_over_rate,
         "worst_degeneration_rate": worst_deg_rate,
+        **(
+            {"unmeasured_modes_by_metric": unmeasured_modes_by_metric}
+            if unmeasured_modes_by_metric
+            else {}
+        ),
     }
     return summary, gate
