@@ -3037,8 +3037,9 @@ def _estimate_rater_aware_components(
     """Estimate rater-aware ``(rho_jj, rho_jh, rho_hh)`` on an item index slice (full or bootstrap).
 
     When ``fixed_individual_raters`` is provided (during bootstrap replicates), rater threshold-mode
-    assignment is frozen to the full-sample decision so bootstrap draws never flip raters between
-    per-rater and pooled threshold regimes.
+    assignment is frozen to the full-sample set (falling back to ``"__pooled__"`` only if a fixed
+    rater becomes empty or constant in a given resample), preventing raters near the count cutoff
+    from oscillating between per-rater and pooled regimes.
     """
     rho_jj, rho_jj_pairs = _estimate_rho_jj(
         enc_judges, judge_names, indices, n_cats, continuity_correction=continuity_correction
@@ -3202,12 +3203,12 @@ def _estimate_pairwise_expected_components(
     fixed_individual_raters: frozenset[str] | None = None,
     continuity_correction: float = 0.5,
 ) -> dict[str, Any]:
-    """Rao-Blackwellized analytical expectation of the pairwise single-order estimator.
+    """Expected-table analytical pairwise single-order estimator.
 
-    Computes the exact expected contingency tables over independent uniform single-order draws
-    ``o_{i,j} ~ Bernoulli(0.5)`` across all judges and items (weight 0.25 per ``(ab/ba, ab/ba)``
-    judge-pair combination and 0.5 per ``ab/ba`` judge-human combination), eliminating single-seed
-    Monte Carlo jitter while retaining every order-flipped item.
+    Applies the latent probit correlation estimator to the exact expected contingency tables under
+    independent uniform single-order draws ``o_{i,j} ~ Bernoulli(0.5)`` (weight 0.25 per
+    ``(ab/ba, ab/ba)`` judge-pair combination and 0.5 per ``ab/ba`` judge-human combination),
+    eliminating single-seed Monte Carlo jitter while retaining every order-flipped item.
     """
     # 1. Expected inter-judge correlation rho_jj.
     rho_jj_pairs: dict[str, float | None] = {}
@@ -3923,9 +3924,9 @@ def compute_pointwise_sdp(
             "message": (
                 f"Rater threshold mode fell back to {est['rater_threshold_mode']!r} "
                 f"({est['n_raters_with_individual_thresholds']}/{human_summary['n_distinct_raters']} raters "
-                f"met >= {min_rater_items_for_individual_threshold} items for individual thresholds). "
-                "When human raters differ in severity thresholds, pooling can attenuate rho_hh and depress "
-                "observed SDP toward 0; low-SDP certification is disabled."
+                f"met >= {min_rater_items_for_individual_threshold} items with non-degenerate marginals for "
+                "individual thresholds). When human raters differ in severity thresholds, pooling can "
+                "attenuate rho_hh and depress observed SDP toward 0; low-SDP certification is disabled."
             ),
         })
 
@@ -4016,6 +4017,18 @@ def compute_pointwise_sdp(
             "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
         }
         if bootstrap_failure_rate > 0.05 or sdp_ci is None:
+            if len(boot_sdp) < 20 and n_bootstrap < 20:
+                boot_msg = (
+                    f"Cluster bootstrap ran only n_bootstrap={n_bootstrap} replicate(s) (< 20 required for a "
+                    f"95% percentile CI; {len(boot_sdp)} valid, {n_failed} invalid); bootstrap CI omitted and "
+                    "low-SDP certification is disabled."
+                )
+            else:
+                boot_msg = (
+                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
+                    f"({bootstrap_failure_rate:.1%} failure rate, {len(boot_sdp)} valid); bootstrap CI may be "
+                    "unreliable and low-SDP certification is disabled."
+                )
             warnings.append({
                 "code": PITFALL_BOOTSTRAP_INSTABILITY,
                 "severity": "warning",
@@ -4023,11 +4036,7 @@ def compute_pointwise_sdp(
                 "n_failed": n_failed,
                 "n_bootstrap": n_bootstrap,
                 "failure_rate": bootstrap_failure_rate,
-                "message": (
-                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
-                    f"({bootstrap_failure_rate:.1%} failure rate); bootstrap CI may be unreliable and "
-                    "low-SDP certification is disabled."
-                ),
+                "message": boot_msg,
             })
 
     power_assessment, underpowered_warning = _build_power_assessment_and_warning(
@@ -4215,10 +4224,10 @@ def compute_pairwise_sdp(
     """Pairwise single-order tetrachoric/polychoric SDP audit (arXiv:2612.36354).
 
     Supports two single-order estimation modes (both NEVER drop order-flipped ties):
-    - ``single_order_mode="expected"`` (default when ``n_order_draws is None``): exact
-      Rao-Blackwellized analytical expectation over independent uniform single-order draws
-      ``o_{i,j} ~ Bernoulli(0.5)``, eliminating single-seed jitter while matching the large-draw
-      Monte Carlo average.
+    - ``single_order_mode="expected"`` (default when ``n_order_draws is None``): expected-table
+      analytical single-order estimator applying the latent probit estimator to the exact expected
+      contingency tables under independent uniform single-order draws ``o_{i,j} ~ Bernoulli(0.5)``,
+      eliminating single-seed jitter while closely matching the large-draw Monte Carlo average.
     - ``single_order_mode="monte_carlo"`` (or whenever ``n_order_draws`` is explicitly set):
       samples ONE presentation order per judge per item across ``n_order_draws`` (default 200)
       deterministic draws seeded by ``order_seed`` and averages raw estimates before clamping.
@@ -4635,9 +4644,9 @@ def compute_pairwise_sdp(
             "message": (
                 f"Rater threshold mode fell back to {est['rater_threshold_mode']!r} "
                 f"({est['n_raters_with_individual_thresholds']}/{human_summary['n_distinct_raters']} raters "
-                f"met >= {min_rater_items_for_individual_threshold} items for individual thresholds). "
-                "When human raters differ in severity thresholds, pooling can attenuate rho_hh and depress "
-                "observed SDP toward 0; low-SDP certification is disabled."
+                f"met >= {min_rater_items_for_individual_threshold} items with non-degenerate marginals for "
+                "individual thresholds). When human raters differ in severity thresholds, pooling can "
+                "attenuate rho_hh and depress observed SDP toward 0; low-SDP certification is disabled."
             ),
         })
 
@@ -4752,6 +4761,18 @@ def compute_pairwise_sdp(
             "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
         }
         if bootstrap_failure_rate > 0.05 or sdp_ci is None:
+            if len(boot_sdp) < 20 and n_bootstrap < 20:
+                boot_msg = (
+                    f"Cluster bootstrap ran only n_bootstrap={n_bootstrap} replicate(s) (< 20 required for a "
+                    f"95% percentile CI; {len(boot_sdp)} valid, {n_failed} invalid); bootstrap CI omitted and "
+                    "low-SDP certification is disabled."
+                )
+            else:
+                boot_msg = (
+                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
+                    f"({bootstrap_failure_rate:.1%} failure rate, {len(boot_sdp)} valid); bootstrap CI may be "
+                    "unreliable and low-SDP certification is disabled."
+                )
             warnings.append({
                 "code": PITFALL_BOOTSTRAP_INSTABILITY,
                 "severity": "warning",
@@ -4759,11 +4780,7 @@ def compute_pairwise_sdp(
                 "n_failed": n_failed,
                 "n_bootstrap": n_bootstrap,
                 "failure_rate": bootstrap_failure_rate,
-                "message": (
-                    f"Cluster bootstrap had {n_failed}/{n_bootstrap} invalid replicate(s) "
-                    f"({bootstrap_failure_rate:.1%} failure rate); bootstrap CI may be unreliable and "
-                    "low-SDP certification is disabled."
-                ),
+                "message": boot_msg,
             })
 
     power_assessment, underpowered_warning = _build_power_assessment_and_warning(

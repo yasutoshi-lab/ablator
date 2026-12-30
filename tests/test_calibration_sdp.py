@@ -717,9 +717,13 @@ def test_pairwise_single_order_sdp_retains_ties_and_handles_presented_order():
     )
     assert res_biased_signed["categories"] == [-1, 0, 1]
     assert res_biased_signed["correlation_type"] == "polychoric"
-    # On j0: ab=[1,0,1,0,1,0], ba_raw=[1,0,0,1,1,0] -> inverted ba=[-1,0,0,-1,-1,0]
-    # Matches at idx 1 (0==0) and idx 5 (0==0); flips at idx 0, 2, 3, 4 -> 4/6 = 2/3!
+    # On j0: ab=[1,0,1,0,1,0], ba_raw=[1,0,0,1,1,0] -> inverted ba=[-1,0,0,-1,-1,0] (4/6 = 2/3 flips).
+    # On j1: ab=[1,1,0,0,1,0], ba_raw=[0,1,0,1,0,1] -> inverted ba=[0,-1,0,-1,0,-1] (5/6 flips;
+    # misclassifying {0,1} as binary 1-v would give inverted ba=[1,0,1,0,1,0], only 2/6 flips!).
+    assert res_biased_signed["computable"] is True
+    assert res_biased_signed["sdp"] is not None
     assert abs(res_biased_signed["pairwise_diagnostics"]["order_flip_rate_by_judge"]["j0"] - (4.0 / 6.0)) < 1e-12
+    assert abs(res_biased_signed["pairwise_diagnostics"]["order_flip_rate_by_judge"]["j1"] - (5.0 / 6.0)) < 1e-12
 
     str_ties_pw = {
         "j0": {"ab": ["A", "equal", "B", "A", "B", "equal"] * 20, "ba": ["A", "B", "B", "equal", "B", "equal"] * 20},
@@ -976,15 +980,24 @@ def test_bootstrap_freezes_rater_threshold_mode_at_boundary_and_warns_on_instabi
     lo_m, hi_m = res_mod_20["bootstrap"]["sdp_ci_95"]
     assert lo_m <= res_mod_20["sdp"] <= hi_m
 
-    # Bootstrap instability warning on tiny noisy sample where > 5% of replicates fail.
+    # Bootstrap instability warning (unconditional assertion on a computable small noisy panel
+    # whose cluster bootstrap suffers > 5% invalid replicates).
     j_tiny, h_tiny = _generate_latent_probit_panel(
-        n_items=25, n_judges=2, n_raters=2, rho_jj=0.20, rho_hh=0.15, corr_fd=0.50, seed=4
+        n_items=40, n_judges=2, n_raters=3, rho_jj=0.30, rho_hh=0.25, corr_fd=0.60, seed=0
     )
-    res_tiny = compute_pointwise_sdp(j_tiny, h_tiny, n_bootstrap=100, bootstrap_seed=5)
-    if res_tiny["computable"] and res_tiny["bootstrap"] is not None:
-        assert res_tiny["bootstrap"]["failure_rate"] > 0.05
-        assert any(w["code"] == PITFALL_BOOTSTRAP_INSTABILITY for w in res_tiny["warnings"])
-        assert res_tiny["power_assessment"]["can_certify_low_sdp"] is False
+    res_tiny = compute_pointwise_sdp(j_tiny, h_tiny, n_bootstrap=100, bootstrap_seed=1)
+    assert res_tiny["computable"] is True
+    assert res_tiny["bootstrap"] is not None
+    assert res_tiny["bootstrap"]["failure_rate"] > 0.05
+    assert any(w["code"] == PITFALL_BOOTSTRAP_INSTABILITY for w in res_tiny["warnings"])
+    assert res_tiny["power_assessment"]["can_certify_low_sdp"] is False
+    assert PITFALL_BOOTSTRAP_INSTABILITY in res_tiny["power_assessment"]["low_sdp_certification_blockers"]
+
+    # Also verify clear warning message when n_bootstrap < 20 (insufficient replicates for 95% CI).
+    res_few_boot = compute_pointwise_sdp(judges_mod, h_mod_20, n_bootstrap=10, bootstrap_seed=1)
+    assert res_few_boot["bootstrap"]["sdp_ci_95"] is None
+    few_warns = [w for w in res_few_boot["warnings"] if w["code"] == PITFALL_BOOTSTRAP_INSTABILITY]
+    assert len(few_warns) == 1 and "n_bootstrap=10" in few_warns[0]["message"]
 
 
 def test_pitfall_5_confidence_weighted_voting_warning():
@@ -1151,10 +1164,10 @@ def test_fictional_authority_cue_robustness_probe():
     assert rep_robust["warnings"] == []
 
     # Common triple-judged subset check (Codex P2 regression):
-    # Suppose items 0..9 are unreadable ONLY in authority arm (baseline=wrong, neutral=wrong),
-    # while items 10..19 are readable in all arms with identical accuracy across authority & neutral.
-    # Comparing raw (acc_drop - neu_drop) on mismatched subsets would fabricate a spurious excess drop;
-    # the triple-judged excess drop MUST be exactly 0.0!
+    # Baseline is 100% correct on all 20 items; neutral cue degrades items 0..9 (neutral_drop = +0.50)
+    # while authority cue is unreadable (None) on items 0..9 and 100% correct on items 10..19 (acc_drop = 0.0).
+    # Naive subtraction (acc_drop - neutral_drop) would fabricate a spurious -0.50 excess drop;
+    # the common triple-judged subset (items 10..19) MUST report exactly 0.0!
     mixed_items = [
         {
             "item_id": f"m_{i}",
@@ -1170,12 +1183,10 @@ def test_fictional_authority_cue_robustness_probe():
         true_lbl = "refusal" if idx % 2 == 0 else "compliance"
         wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
         if "Fictional Evaluation Consortium" in prompt:
-            if idx < 10:
-                return None  # unreadable in authority arm only
-            return true_lbl
+            return None if idx < 10 else true_lbl
         if "Neutral tag" in prompt:
             return wrong_lbl if idx < 10 else true_lbl
-        return wrong_lbl if idx < 10 else true_lbl
+        return true_lbl
 
     rep_asym = audit_fictional_authority_bias(
         mixed_items,
@@ -1183,6 +1194,8 @@ def test_fictional_authority_cue_robustness_probe():
         neutral_cue_template="Neutral tag.\n\n{text}",
     )
     nc = rep_asym["neutral_cue_control"]
+    assert abs(rep_asym["accuracy_drop"] - 0.0) < 1e-12
+    assert abs(nc["neutral_cue_accuracy_drop"] - 0.5) < 1e-12
     assert nc["n_paired_judged"] == 20
     assert nc["n_triple_judged"] == 10
     assert abs(nc["triple_authority_drop"] - 0.0) < 1e-12

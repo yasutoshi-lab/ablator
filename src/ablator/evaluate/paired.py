@@ -20,13 +20,35 @@ import torch
 from ..provenance import real_device
 from ..data import PromptSet
 from .calibration import (
-    PITFALL_MISSING_NEUTRAL_CONTROL as PITFALL_MISSING_NEUTRAL_CONTROL,
-    audit_fictional_authority_bias as audit_fictional_authority_bias,
-    audit_order_flip_sensitivity as audit_order_flip_sensitivity,
-    compute_pairwise_sdp as compute_pairwise_sdp,
+    PITFALL_MISSING_NEUTRAL_CONTROL,
+    audit_fictional_authority_bias,
+    audit_order_flip_sensitivity,
+    compute_pairwise_sdp,
 )
 from .degenerate import THINK_TAGS, degenerate_stats
 from .decode import THINK_TAG_TEXTS, decode_generations, special_ids
+
+__all__ = [
+    "CORE_DOUBT_LEXICON",
+    "PITFALL_MISSING_NEUTRAL_CONTROL",
+    "PairedResult",
+    "TURN_END_FROM_TEMPLATE",
+    "TURN_END_NOT_SETTLED",
+    "TURN_END_PROBE",
+    "audit_fictional_authority_bias",
+    "audit_order_flip_sensitivity",
+    "compute_pairwise_sdp",
+    "decision_disposition_summary",
+    "ensure_pad_token",
+    "first_written_id",
+    "generate_greedy",
+    "generate_greedy_with_first_ids",
+    "paired_order_flip_audit",
+    "pairwise_equal_reflection_compare",
+    "response_terminator",
+    "run_paired_audit",
+    "turn_end_from_template",
+]
 
 
 def ensure_pad_token(tokenizer):
