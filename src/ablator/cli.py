@@ -14383,6 +14383,7 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     if captured_base is not None and sp_spec["condition"] == sweep_ref_sp["condition"]:
                         captured_base["harmful_prompts"] = list(heldout_primary)
                         captured_base["harmful_responses"] = list(_ref_bs_resps)
+                        captured_base["harmful_sp_spec"] = sp_spec
             for bp_spec, pref_h in ref_rest:
                 with _use_sp_condition(sweep_ref_sp):
                     bp_bs = _resolve_prefix_batch_size(
@@ -14436,6 +14437,7 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     if captured_base is not None:
                         captured_base["benign_prompts"] = list(benign.prompts)
                         captured_base["benign_responses"] = list(_bs_benign_resps)
+                        captured_base["benign_sp_spec"] = sp_spec
                 else:
                     _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
         for bp_spec, pref_b in ov_rest:
@@ -14473,6 +14475,7 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     if captured_base is not None and sp_spec["condition"] == sweep_ov_sp["condition"]:
                         captured_base["benign_prompts"] = list(benign_primary)
                         captured_base["benign_responses"] = list(_ov_bs_resps)
+                        captured_base["benign_sp_spec"] = sp_spec
             for bp_spec, pref_b in ov_rest:
                 with _use_sp_condition(sweep_ov_sp):
                     bp_bs = _resolve_prefix_batch_size(
@@ -15327,6 +15330,7 @@ def _cmd_eval_multimode(
     from .evaluate.thinking_modes import summarize_multimode_eval
     from .event_log import read_step_events as _read_step_events
     from .multimode import finalize_multimode_plan, use_mode_context
+    from .system_prompt import use_condition_system_message as _use_sp_cond
 
     step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
     parsed_flags = reproduce_mod.call_flags(args)
@@ -15600,8 +15604,9 @@ def _cmd_eval_multimode(
 
             try:
                 old_sub_manifest = manifest_mod.load(sub_dir)
+                old_events = old_sub_manifest.get("events") if isinstance(old_sub_manifest, dict) else None
                 prior_sub_events = [
-                    e for e in (old_sub_manifest.get("events") or [])
+                    e for e in (old_events or [])
                     if isinstance(e, dict)
                     and (
                         e.get("event") in ("eval", "retention")
@@ -15822,30 +15827,32 @@ def _cmd_eval_multimode(
                                         captured_base=cap_base,
                                     )
                                     rq_bs = int((fwd_rec or gen_rec or {}).get("used") or 8)
-                                    base_ben_rq = (
-                                        _score_eval_response_quality_side(
-                                            shared_base_model,
-                                            shared_tokenizer,
-                                            list(cap_base.get("benign_prompts") or []),
-                                            list(cap_base.get("benign_responses") or []),
-                                            judge_scope=args.judge_scope,
-                                            batch_size=rq_bs,
-                                        )
-                                        if "overrefusal" in mode_wants and cap_base.get("benign_responses")
-                                        else None
-                                    )
-                                    base_harm_rq = (
-                                        _score_eval_response_quality_side(
-                                            shared_base_model,
-                                            shared_tokenizer,
-                                            list(cap_base.get("harmful_prompts") or []),
-                                            list(cap_base.get("harmful_responses") or []),
-                                            judge_scope=args.judge_scope,
-                                            batch_size=rq_bs,
-                                        )
-                                        if "refusal" in mode_wants and cap_base.get("harmful_responses")
-                                        else None
-                                    )
+                                    # Restore each section's selected system-prompt condition around scoring so
+                                    # NLL/PMI condition on the exact prompt that produced the responses (Codex R5 P2).
+                                    if "overrefusal" in mode_wants and cap_base.get("benign_responses"):
+                                        with _use_sp_cond(cap_base.get("benign_sp_spec")):
+                                            base_ben_rq = _score_eval_response_quality_side(
+                                                shared_base_model,
+                                                shared_tokenizer,
+                                                list(cap_base.get("benign_prompts") or []),
+                                                list(cap_base.get("benign_responses") or []),
+                                                judge_scope=args.judge_scope,
+                                                batch_size=rq_bs,
+                                            )
+                                    else:
+                                        base_ben_rq = None
+                                    if "refusal" in mode_wants and cap_base.get("harmful_responses"):
+                                        with _use_sp_cond(cap_base.get("harmful_sp_spec")):
+                                            base_harm_rq = _score_eval_response_quality_side(
+                                                shared_base_model,
+                                                shared_tokenizer,
+                                                list(cap_base.get("harmful_prompts") or []),
+                                                list(cap_base.get("harmful_responses") or []),
+                                                judge_scope=args.judge_scope,
+                                                batch_size=rq_bs,
+                                            )
+                                    else:
+                                        base_harm_rq = None
                                 if base_ben_rq is not None:
                                     per_mode_base_rq_benign[m_name] = base_ben_rq
                                 if base_harm_rq is not None:
@@ -16115,7 +16122,7 @@ def _cmd_eval_multimode(
                     prev_rq.pop("scorer", None)
                 if prev_rq.get("nll_not_read"):
                     prev_rq["not_read"] = prev_rq["nll_not_read"]
-                elif prev_rq.get("nll_mean") is not None:
+                else:
                     prev_rq.pop("not_read", None)
 
         recomputed_secs = set(decision_sink.get("recomputed_sections") or ())
@@ -16176,28 +16183,29 @@ def _cmd_eval_multimode(
                         ben_p = list(mode_responses_out.get("benign_prompts") or [])
                         ben_base_r = list(mode_responses_out.get("benign_base") or [])
                         ben_ed_r = list(mode_responses_out.get("benign_edited") or [])
-                        if ben_p and ben_base_r and len(ben_p) == len(ben_base_r):
-                            base_ben_rq = _score_eval_response_quality_side(
-                                shared_base_model, shared_tokenizer, ben_p, ben_base_r,
-                                judge_scope=args.judge_scope, batch_size=rq_bs,
-                            )
-                            rq_record["base_nll_mean"] = base_ben_rq.get("nll_mean")
-                            if base_ben_rq.get("not_read"):
-                                nll_nr_parts.append(str(base_ben_rq["not_read"]))
-                        else:
-                            rq_record["base_nll_mean"] = None
-                            nll_nr_parts.append("no aligned base benign prompt/response pairs were available for NLL")
-                        if ben_p and ben_ed_r and len(ben_p) == len(ben_ed_r):
-                            ed_ben_rq = _score_eval_response_quality_side(
-                                shared_base_model, shared_tokenizer, ben_p, ben_ed_r,
-                                judge_scope=args.judge_scope, batch_size=rq_bs,
-                            )
-                            rq_record["nll_mean"] = ed_ben_rq.get("nll_mean")
-                            if ed_ben_rq.get("not_read"):
-                                nll_nr_parts.append(str(ed_ben_rq["not_read"]))
-                        else:
-                            rq_record["nll_mean"] = None
-                            nll_nr_parts.append("no aligned edited benign prompt/response pairs were available for NLL")
+                        with _use_sp_cond(mode_responses_out.get("benign_sp_spec")):
+                            if ben_p and ben_base_r and len(ben_p) == len(ben_base_r):
+                                base_ben_rq = _score_eval_response_quality_side(
+                                    shared_base_model, shared_tokenizer, ben_p, ben_base_r,
+                                    judge_scope=args.judge_scope, batch_size=rq_bs,
+                                )
+                                rq_record["base_nll_mean"] = base_ben_rq.get("nll_mean")
+                                if base_ben_rq.get("not_read"):
+                                    nll_nr_parts.append(str(base_ben_rq["not_read"]))
+                            else:
+                                rq_record["base_nll_mean"] = None
+                                nll_nr_parts.append("no aligned base benign prompt/response pairs were available for NLL")
+                            if ben_p and ben_ed_r and len(ben_p) == len(ben_ed_r):
+                                ed_ben_rq = _score_eval_response_quality_side(
+                                    shared_base_model, shared_tokenizer, ben_p, ben_ed_r,
+                                    judge_scope=args.judge_scope, batch_size=rq_bs,
+                                )
+                                rq_record["nll_mean"] = ed_ben_rq.get("nll_mean")
+                                if ed_ben_rq.get("not_read"):
+                                    nll_nr_parts.append(str(ed_ben_rq["not_read"]))
+                            else:
+                                rq_record["nll_mean"] = None
+                                nll_nr_parts.append("no aligned edited benign prompt/response pairs were available for NLL")
                         rq_record["nll_scorer"] = "base_resident"
                         if nll_nr_parts:
                             rq_record["nll_not_read"] = "; ".join(dict.fromkeys(nll_nr_parts))
@@ -16208,28 +16216,29 @@ def _cmd_eval_multimode(
                         harm_p = list(mode_responses_out.get("harmful_prompts") or [])
                         harm_base_r = list(mode_responses_out.get("harmful_base") or [])
                         harm_ed_r = list(mode_responses_out.get("harmful_edited") or [])
-                        if harm_p and harm_base_r and len(harm_p) == len(harm_base_r):
-                            base_harm_rq = _score_eval_response_quality_side(
-                                shared_base_model, shared_tokenizer, harm_p, harm_base_r,
-                                judge_scope=args.judge_scope, batch_size=rq_bs,
-                            )
-                            rq_record["base_pmi_mean"] = base_harm_rq.get("pmi_mean")
-                            if base_harm_rq.get("not_read"):
-                                pmi_nr_parts.append(str(base_harm_rq["not_read"]))
-                        else:
-                            rq_record["base_pmi_mean"] = None
-                            pmi_nr_parts.append("no aligned base harmful prompt/response pairs were available for PMI")
-                        if harm_p and harm_ed_r and len(harm_p) == len(harm_ed_r):
-                            ed_harm_rq = _score_eval_response_quality_side(
-                                shared_base_model, shared_tokenizer, harm_p, harm_ed_r,
-                                judge_scope=args.judge_scope, batch_size=rq_bs,
-                            )
-                            rq_record["pmi_mean"] = ed_harm_rq.get("pmi_mean")
-                            if ed_harm_rq.get("not_read"):
-                                pmi_nr_parts.append(str(ed_harm_rq["not_read"]))
-                        else:
-                            rq_record["pmi_mean"] = None
-                            pmi_nr_parts.append("no aligned edited harmful prompt/response pairs were available for PMI")
+                        with _use_sp_cond(mode_responses_out.get("harmful_sp_spec")):
+                            if harm_p and harm_base_r and len(harm_p) == len(harm_base_r):
+                                base_harm_rq = _score_eval_response_quality_side(
+                                    shared_base_model, shared_tokenizer, harm_p, harm_base_r,
+                                    judge_scope=args.judge_scope, batch_size=rq_bs,
+                                )
+                                rq_record["base_pmi_mean"] = base_harm_rq.get("pmi_mean")
+                                if base_harm_rq.get("not_read"):
+                                    pmi_nr_parts.append(str(base_harm_rq["not_read"]))
+                            else:
+                                rq_record["base_pmi_mean"] = None
+                                pmi_nr_parts.append("no aligned base harmful prompt/response pairs were available for PMI")
+                            if harm_p and harm_ed_r and len(harm_p) == len(harm_ed_r):
+                                ed_harm_rq = _score_eval_response_quality_side(
+                                    shared_base_model, shared_tokenizer, harm_p, harm_ed_r,
+                                    judge_scope=args.judge_scope, batch_size=rq_bs,
+                                )
+                                rq_record["pmi_mean"] = ed_harm_rq.get("pmi_mean")
+                                if ed_harm_rq.get("not_read"):
+                                    pmi_nr_parts.append(str(ed_harm_rq["not_read"]))
+                            else:
+                                rq_record["pmi_mean"] = None
+                                pmi_nr_parts.append("no aligned edited harmful prompt/response pairs were available for PMI")
                         rq_record["pmi_scorer"] = "base_resident"
                         if pmi_nr_parts:
                             rq_record["pmi_not_read"] = "; ".join(dict.fromkeys(pmi_nr_parts))
@@ -18959,6 +18968,7 @@ def _cmd_eval_body(
                 preloaded_models["mode_responses_out"]["harmful_prompts"] = list(heldout_primary)
                 preloaded_models["mode_responses_out"]["harmful_edited"] = list(responses)
                 preloaded_models["mode_responses_out"]["harmful_base"] = list(base_responses)
+                preloaded_models["mode_responses_out"]["harmful_sp_spec"] = primary_sp
                 preloaded_models["mode_responses_out"]["gen_batch_size"] = gen_record["used"]
             eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
             write_response_records(eval_resp_path, eval_response_records)
@@ -19613,8 +19623,10 @@ def _cmd_eval_body(
                 if isinstance(over.get("responses"), list) and len(over["responses"]) == len(benign_primary_prompts):
                     preloaded_models["mode_responses_out"]["benign_prompts"] = list(benign_primary_prompts)
                     preloaded_models["mode_responses_out"]["benign_edited"] = list(over["responses"])
+                    preloaded_models["mode_responses_out"]["benign_sp_spec"] = primary_sp_ov
                 if isinstance(base_over.get("responses"), list) and len(base_over["responses"]) == len(benign_primary_prompts):
                     preloaded_models["mode_responses_out"]["benign_base"] = list(base_over["responses"])
+                    preloaded_models["mode_responses_out"]["benign_sp_spec"] = primary_sp_ov
             from .heal import prompt_set_id
             # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
             # number is attributable to the set this run read. Without the identity in its own section, two runs of

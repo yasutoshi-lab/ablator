@@ -1630,31 +1630,32 @@ def test_r3_precomputed_to_resident_partial_resume_not_read_wording(tmp_path: Pa
 
 
 def test_r4_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
-    """Codex R4 P2: re-evaluating a run whose held-out harmful prompts were emptied must NOT publish stale
-    refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json."""
-    run_dir, data_root = _setup_eval_run_dir(tmp_path / "empty_ho", with_artifact=True)
-    cmd = [
-        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
-        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
-        "--paired-n", "0", "--base-reading", "precomputed",
-        "--thinking-modes", "off,on", "--max-new-tokens", "8",
-    ]
-    # Run 1: heldout has 4 prompts; mode 'on' refuses 100%, writing refusal.json and base_pmi_mean.
-    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
-    assert cli.main(cmd) == 0
-    mm1 = manifest_mod.load(run_dir)["eval"]
-    assert mm1["modes"]["on"]["refusal_rate"] == 1.0
-    assert mm1["modes"]["on"]["judged_n"] == 4
-    assert mm1["modes"]["on"]["base_pmi_mean"] is not None
-    assert (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").is_file()
+    """Codex R4 P2 + Claude R5 nit (b): re-evaluating a run whose held-out harmful prompts were emptied must NOT
+    publish stale refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json,
+    tested independently from dirty state for BOTH `--resume` and fresh re-evaluation."""
+    for label, extra in (("resume", ["--resume"]), ("fresh", [])):
+        run_dir, data_root = _setup_eval_run_dir(tmp_path / f"empty_ho_{label}", with_artifact=True)
+        cmd = [
+            "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+            "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+            "--paired-n", "0", "--base-reading", "precomputed",
+            "--thinking-modes", "off,on", "--max-new-tokens", "8",
+        ]
+        # Run 1: heldout has 4 prompts; mode 'on' refuses 100%, writing refusal.json and base_pmi_mean.
+        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
+        assert cli.main(cmd) == 0
+        mm1 = manifest_mod.load(run_dir)["eval"]
+        assert mm1["modes"]["on"]["refusal_rate"] == 1.0
+        assert mm1["modes"]["on"]["judged_n"] == 4
+        assert mm1["modes"]["on"]["base_pmi_mean"] is not None
+        assert (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").is_file()
 
-    # Clear heldout_harmful so refusal is inactive on the next evaluation.
-    parent_m = manifest_mod.load(run_dir)
-    parent_m["contrast_set"]["heldout_harmful"] = []
-    manifest_mod.write(run_dir, parent_m, replace=True)
+        # Clear heldout_harmful so refusal is inactive on the next evaluation.
+        parent_m = manifest_mod.load(run_dir)
+        parent_m["contrast_set"]["heldout_harmful"] = []
+        manifest_mod.write(run_dir, parent_m, replace=True)
 
-    # Run 2 (with --resume) and Run 3 (fresh without --resume): neither may publish stale refusal/PMI!
-    for extra in (["--resume"], []):
+        # Run 2: neither --resume nor fresh may publish stale refusal/PMI from Run 1!
         _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
         assert cli.main([*cmd, *extra]) == 0
         mm = manifest_mod.load(run_dir)["eval"]
@@ -1745,6 +1746,48 @@ def test_r4_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_pat
     ])
     assert rc == 0
     assert state["base_alive_at_edited_load"] is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Dual-review R5 regression test (Codex R5 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: Path, monkeypatch):
+    """Codex R5 P2: when evaluating with a non-default `--system-prompt-conditions`, response-quality scoring
+    must run inside that condition's active system-prompt context in BOTH precomputed and resident modes."""
+    from ablator.system_prompt import resolve_system_prompt_condition
+
+    expected_sys_msg = resolve_system_prompt_condition("deploy")["text"]
+    assert expected_sys_msg
+
+    orig_score = cli._score_eval_response_quality_side
+
+    for base_reading in ("precomputed", "resident"):
+        seen_sys_msgs: list[str | None] = []
+
+        def spy_score(*a, **kw):
+            seen_sys_msgs.append(ct_mod.active_system_message())
+            return orig_score(*a, **kw)
+
+        monkeypatch.setattr(cli, "_score_eval_response_quality_side", spy_score)
+        run_dir, data_root = _setup_eval_run_dir(tmp_path / f"sp_rq_{base_reading}", with_artifact=True)
+        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+        rc = cli.main([
+            "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+            "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+            "--paired-n", "0", "--base-reading", base_reading,
+            "--system-prompt-conditions", "deploy",
+            "--thinking-modes", "off,on", "--max-new-tokens", "8",
+        ])
+        assert rc == 0
+        # precomputed scores base benign+harmful for 2 modes (4 calls); resident scores base+edited for both (8 calls).
+        expected_calls = 4 if base_reading == "precomputed" else 8
+        assert len(seen_sys_msgs) == expected_calls
+        assert all(msg == expected_sys_msg for msg in seen_sys_msgs), (
+            f"base_reading={base_reading} saw mismatched system messages during RQ scoring: {seen_sys_msgs!r}"
+        )
+
 
 
 
