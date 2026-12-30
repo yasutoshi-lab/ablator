@@ -980,10 +980,15 @@ def run_lm_eval(
     is_chat_api_backend = "chat-completions" in eff_backend.strip().lower() or "openai" in eff_backend.strip().lower()
     gpt_oss_top_effort: str | None = None
     if is_chat_api_backend and provider is None:
+        from ..chat_template import _parse_lm_eval_model_args
+
+        parsed_ma = _parse_lm_eval_model_args(base_model_args)
         gpt_oss_top_effort = _resolve_gpt_oss_api_reasoning_effort(
             effective_effort,
             effective_ct_kwargs,
             model_path,
+            parsed_ma.get("model"),
+            parsed_ma.get("pretrained"),
             context_label=f"lm-eval backend {eff_backend!r}",
         )
     effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(

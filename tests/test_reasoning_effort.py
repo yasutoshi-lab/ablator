@@ -797,6 +797,19 @@ def test_run_lm_eval_forwards_qwen4_and_gpt_oss_effort(tmp_path, monkeypatch):
                 extra_args=["--gen_kwargs", conflict_gk],
             )
 
+    # Alias in model_path with gpt-oss identified via model_args still detects gpt_oss (Codex R3 P2).
+    capability_mod.run_lm_eval(
+        "oss-alias",
+        tmp_path / "gptoss_api_alias",
+        tasks=["gsm8k"],
+        model_backend="local-chat-completions",
+        model_args="model=openai/gpt-oss-20b,base_url=http://127.0.0.1:8000/v1/chat/completions",
+        chat_template_kwargs={"reasoning_effort": "low"},
+    )
+    gen_g_alias = json.loads(cmds[-1][cmds[-1].index("--gen_kwargs") + 1])
+    assert gen_g_alias["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert gen_g_alias["reasoning_effort"] == "low"
+
     capability_mod.run_lm_eval(
         "Qwen/Qwen4-7B",
         tmp_path / "qwen4_api",
