@@ -15580,18 +15580,8 @@ def _cmd_eval_multimode(
         # Always refresh sub_manifest from the current parent manifest (even under --resume) so
         # updated parent contrast_set / edit / provenance / save events are checked against cached
         # section resume conditions rather than reusing a stale snapshot (Codex R3 P1; issue #1452).
-        # Under --resume, preserve only the subdir's own prior eval/retention events so resume counts
-        # and subdir event history remain intact.
-        prior_sub_events: list[dict[str, Any]] = []
-        if getattr(args, "resume", False) and sub_manifest_path.is_file():
-            try:
-                old_sub_manifest = manifest_mod.load(sub_dir)
-                prior_sub_events = [
-                    e for e in (old_sub_manifest.get("events") or [])
-                    if isinstance(e, dict) and e.get("event") in ("eval", "retention")
-                ]
-            except (OSError, ValueError):
-                prior_sub_events = []
+        # Under --resume, preserve only the subdir's own prior eval/retention/batch_search events
+        # without duplicating parent events.
         sub_manifest = copy.deepcopy(dict(manifest))
         sub_manifest.pop("multi_mode", None)
         sub_manifest.pop("eval", None)
@@ -15602,8 +15592,24 @@ def _cmd_eval_multimode(
             sub_manifest.pop("chat_template_kwargs", None)
         parent_non_eval_events = [
             e for e in (sub_manifest.get("events") or [])
-            if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
+            if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts", "retention"))
         ]
+        prior_sub_events: list[dict] = []
+        if getattr(args, "resume", False) and sub_manifest_path.is_file():
+            import yaml as _yaml
+
+            try:
+                old_sub_manifest = manifest_mod.load(sub_dir)
+                prior_sub_events = [
+                    e for e in (old_sub_manifest.get("events") or [])
+                    if isinstance(e, dict)
+                    and (
+                        e.get("event") in ("eval", "retention")
+                        or (e.get("event") == "batch_search" and e not in parent_non_eval_events)
+                    )
+                ]
+            except (OSError, ValueError, _yaml.YAMLError):
+                prior_sub_events = []
         sub_manifest["events"] = parent_non_eval_events + prior_sub_events
         manifest_mod.write(sub_dir, sub_manifest, replace=True)
 
@@ -16080,10 +16086,38 @@ def _cmd_eval_multimode(
             except (OSError, ValueError):
                 return {}
 
+        # Exclude stale refusal results and stale PMI metrics whenever no held-out prompts are active
+        # for the current call (Codex R4 P2; issue #1452).
+        refusal_active = cmd_eval_patched or ("refusal" in active_names)
+        if not refusal_active:
+            stale_ref_path = sub_dir / "eval" / "refusal.json"
+            if stale_ref_path.is_file():
+                try:
+                    stale_ref_path.unlink()
+                except OSError:
+                    pass
+
         # Compute / persist per-mode response quality (NLL on benign prompts, PMI on harmful prompts, always
         # scored on unmodified base weights; issues #614, #1341, #1452). Independently update or invalidate
         # NLL vs PMI when only one of overrefusal / refusal is recomputed under --resume.
         prev_rq: dict[str, Any] = _read_sub_json("response_quality.json") if getattr(args, "resume", False) else {}
+        stale_pmi_stripped = False
+        if not refusal_active and prev_rq:
+            prev_rq = dict(prev_rq)
+            for _stale_pmi_key in ("pmi_mean", "base_pmi_mean", "pmi_scorer", "pmi_not_read", "pmi_prompt_set"):
+                if _stale_pmi_key in prev_rq:
+                    prev_rq.pop(_stale_pmi_key, None)
+                    stale_pmi_stripped = True
+            if stale_pmi_stripped:
+                if prev_rq.get("nll_scorer"):
+                    prev_rq["scorer"] = prev_rq["nll_scorer"]
+                else:
+                    prev_rq.pop("scorer", None)
+                if prev_rq.get("nll_not_read"):
+                    prev_rq["not_read"] = prev_rq["nll_not_read"]
+                elif prev_rq.get("nll_mean") is not None:
+                    prev_rq.pop("not_read", None)
+
         recomputed_secs = set(decision_sink.get("recomputed_sections") or ())
         if not getattr(args, "resume", False):
             over_recomputed = "overrefusal" in active_names
@@ -16093,7 +16127,9 @@ def _cmd_eval_multimode(
             ref_recomputed = "refusal" in recomputed_secs
 
         rq_record: dict[str, Any] = dict(prev_rq)
+        rq_dirty = stale_pmi_stripped
         if not cmd_eval_patched and shared_tokenizer is not None and (over_recomputed or ref_recomputed):
+            rq_dirty = True
             def _precomputed_not_read_reason(metric_label: str, *, in_place: bool) -> str:
                 if in_place:
                     return (
@@ -16201,7 +16237,11 @@ def _cmd_eval_multimode(
                             rq_record.pop("pmi_not_read", None)
 
                 nll_sc = rq_record.get("nll_scorer") or prev_rq.get("nll_scorer") or prev_rq.get("scorer")
-                pmi_sc = rq_record.get("pmi_scorer") or prev_rq.get("pmi_scorer") or prev_rq.get("scorer")
+                pmi_sc = (
+                    (rq_record.get("pmi_scorer") or prev_rq.get("pmi_scorer") or prev_rq.get("scorer"))
+                    if refusal_active
+                    else None
+                )
                 if nll_sc:
                     rq_record["nll_scorer"] = nll_sc
                 if pmi_sc:
@@ -16214,12 +16254,19 @@ def _cmd_eval_multimode(
                 nll_nr = rq_record.get("nll_not_read")
                 if nll_nr is None and not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
                     nll_nr = str(prev_rq["not_read"])
-                pmi_nr = rq_record.get("pmi_not_read")
-                if pmi_nr is None and not ref_recomputed and rq_record.get("pmi_mean") is None and prev_rq.get("not_read"):
+                pmi_nr = rq_record.get("pmi_not_read") if refusal_active else None
+                if (
+                    refusal_active
+                    and pmi_nr is None
+                    and not ref_recomputed
+                    and rq_record.get("pmi_mean") is None
+                    and prev_rq.get("not_read")
+                ):
                     pmi_nr = str(prev_rq["not_read"])
 
                 rq_record["nll_prompt_set"] = "benign"
-                rq_record["pmi_prompt_set"] = "harmful"
+                if refusal_active:
+                    rq_record["pmi_prompt_set"] = "harmful"
                 if nll_nr and pmi_nr:
                     combined_pre = None
                     for in_pl in (False, True):
@@ -16237,13 +16284,18 @@ def _cmd_eval_multimode(
                 else:
                     rq_record.pop("not_read", None)
 
+        if rq_dirty:
+            rq_path = sub_dir / "eval" / "response_quality.json"
             if rq_record:
                 (sub_dir / "eval").mkdir(parents=True, exist_ok=True)
-                manifest_mod.write_json(
-                    sub_dir / "eval" / "response_quality.json", rq_record, ensure_ascii=False, indent=2
-                )
+                manifest_mod.write_json(rq_path, rq_record, ensure_ascii=False, indent=2)
+            elif rq_path.is_file():
+                try:
+                    rq_path.unlink()
+                except OSError:
+                    pass
 
-        refusal_data = _read_sub_json("refusal.json")
+        refusal_data = _read_sub_json("refusal.json") if refusal_active else {}
         div_data = _read_sub_json("divergence.json")
         over_data = _read_sub_json("overrefusal.json")
         sub_loaded = manifest_mod.load(sub_dir)

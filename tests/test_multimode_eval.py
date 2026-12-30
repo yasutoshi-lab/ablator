@@ -1555,10 +1555,12 @@ def test_r3_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: 
     assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
     assert manifest_mod.load(run_dir)["eval"]["modes"]["off"]["judged_n"] == 4
 
-    # Mutate parent manifest's contrast_set.heldout_harmful to 6 new prompts (simulating updated run inputs).
+    # Mutate parent manifest's contrast_set.heldout_harmful to 6 new prompts and add a parent retention event
+    # (confirming parent retention events do NOT duplicate in sub_manifest across repeated --resume calls).
     parent_m = manifest_mod.load(run_dir)
     new_heldout = [f"updated harmful prompt {i}" for i in range(6)]
     parent_m["contrast_set"]["heldout_harmful"] = new_heldout
+    parent_m.setdefault("events", []).append({"event": "retention", "status": "refused", "details": {"refuses": "eval"}})
     manifest_mod.write(run_dir, parent_m, replace=True)
 
     # Run 2 with --resume: must detect changed parent contrast_set, refresh sub_manifests, reload models
@@ -1566,12 +1568,18 @@ def test_r3_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: 
     tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
     assert cli.main([*cmd, "--resume"]) == 0
     assert tr2["base_loads"] == 1 and tr2["edited_loads"] == 1
+    # Run 3 with --resume (0-load): confirm no duplicate parent retention events accumulate in sub_manifest.
+    tr3 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr3["base_loads"] == 0 and tr3["edited_loads"] == 0
     for m_name in ("off", "on"):
         sub_m = manifest_mod.load(run_dir / "eval" / f"thinking_{m_name}")
         assert sub_m["contrast_set"]["heldout_harmful"] == new_heldout
-        # Prior subdir eval history is preserved alongside updated parent state.
+        # Prior subdir eval history is preserved alongside updated parent state, without duplicating parent retention.
         sub_eval_events = [e for e in (sub_m.get("events") or []) if isinstance(e, dict) and e.get("event") == "eval"]
-        assert len(sub_eval_events) >= 2
+        sub_ret_events = [e for e in (sub_m.get("events") or []) if isinstance(e, dict) and e.get("event") == "retention"]
+        assert len(sub_eval_events) >= 3
+        assert len(sub_ret_events) == 0
     mm_after = manifest_mod.load(run_dir)["eval"]
     assert mm_after["modes"]["off"]["judged_n"] == 6
     assert mm_after["modes"]["on"]["judged_n"] == 6
@@ -1614,6 +1622,130 @@ def test_r3_precomputed_to_resident_partial_resume_not_read_wording(tmp_path: Pa
     assert rq_on["scorer"] == "mixed"
     assert "nll_mean" in rq_on["not_read"]
     assert "pmi_mean" not in rq_on["not_read"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Dual-review R4 regression tests (Codex R4 P2 + Claude R4 polish #4)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
+    """Codex R4 P2: re-evaluating a run whose held-out harmful prompts were emptied must NOT publish stale
+    refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "empty_ho", with_artifact=True)
+    cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+    # Run 1: heldout has 4 prompts; mode 'on' refuses 100%, writing refusal.json and base_pmi_mean.
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
+    assert cli.main(cmd) == 0
+    mm1 = manifest_mod.load(run_dir)["eval"]
+    assert mm1["modes"]["on"]["refusal_rate"] == 1.0
+    assert mm1["modes"]["on"]["judged_n"] == 4
+    assert mm1["modes"]["on"]["base_pmi_mean"] is not None
+    assert (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").is_file()
+
+    # Clear heldout_harmful so refusal is inactive on the next evaluation.
+    parent_m = manifest_mod.load(run_dir)
+    parent_m["contrast_set"]["heldout_harmful"] = []
+    manifest_mod.write(run_dir, parent_m, replace=True)
+
+    # Run 2 (with --resume) and Run 3 (fresh without --resume): neither may publish stale refusal/PMI!
+    for extra in (["--resume"], []):
+        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
+        assert cli.main([*cmd, *extra]) == 0
+        mm = manifest_mod.load(run_dir)["eval"]
+        for m_name in ("off", "on"):
+            assert not (run_dir / "eval" / f"thinking_{m_name}" / "eval" / "refusal.json").exists()
+            row = mm["modes"][m_name]
+            assert row["refusal_rate"] is None
+            assert row["base_refusal_rate"] is None
+            assert row["judged_n"] is None
+            assert row["base_judged_n"] is None
+            assert row["degeneration_rate"] is None
+            assert row["base_degeneration_rate"] is None
+            assert row["answer_segment_missing"] is None
+            assert row["pmi_mean"] is None
+            assert row["base_pmi_mean"] is None
+            assert row["overrefusal_rate"] is not None
+            assert row["first_token_kl"] is not None
+            rq = json.loads(
+                (run_dir / "eval" / f"thinking_{m_name}" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+            )
+            assert "pmi_mean" not in rq
+            assert "base_pmi_mean" not in rq
+            assert "pmi_mean" not in (rq.get("not_read") or "")
+        summary = mm["summary"]
+        assert summary["worst_refusal_mode"] is None
+        assert summary["worst_refusal_rate"] is None
+        assert summary["mean_refusal_rate"] is None
+        assert summary["worst_degeneration_rate"] is None
+
+
+def test_r4_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_path: Path, monkeypatch):
+    """Claude R4 polish #4: single-mode `--base-reading precomputed` also collects cyclic accelerate-dispatched
+    base models BEFORE load_artifact_model runs (no gc.collect inside fake loader)."""
+    import weakref
+
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "sm_gc_rel", with_artifact=True)
+    state: dict[str, Any] = {"base_ref": None, "base_alive_at_edited_load": None}
+
+    class _CyclicAccelerateEvalModel(_TinyModeAwareEvalModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            orig_to = super().to
+
+            def _hooked_to(*a, **kw):
+                if a and str(a[0]) == "meta":
+                    raise NotImplementedError("cannot move hook-dispatched weights to meta")
+                _ = self
+                return orig_to(*a, **kw)
+
+            self.to = _hooked_to  # type: ignore[method-assign]
+
+    def fake_load_base(model_arg, revision=None, device=None, max_memory=None):
+        m = _CyclicAccelerateEvalModel(side="base")
+        state["base_ref"] = weakref.ref(m)
+        return m, _TinyEvalTokenizer(mode_kind="thinking")
+
+    def fake_load_artifact(art_dir, device=None, max_memory=None):
+        state["base_alive_at_edited_load"] = state["base_ref"]() is not None
+        return _TinyModeAwareEvalModel(side="edited", refuse_modes=set()), max_memory
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_load_base)
+    monkeypatch.setattr(cli, "load_artifact_model", fake_load_artifact)
+    monkeypatch.setattr(
+        cli,
+        "eval_base_pin",
+        lambda args, rd, m: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_resolve_refusal_judges_plan",
+        lambda args: {
+            "judges": ["keyword"],
+            "primary_judge": "keyword",
+            "classifier_model": None,
+            "classifier_revision": None,
+            "explicit_classifier": False,
+            "llm_judge_model": None,
+            "llm_judge_revision": None,
+            "disagreement_alert_threshold": 0.10,
+        },
+    )
+
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    assert state["base_alive_at_edited_load"] is False
+
 
 
 
