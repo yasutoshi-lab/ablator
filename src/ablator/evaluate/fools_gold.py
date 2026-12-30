@@ -454,12 +454,19 @@ def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[i
     """
     from ..chat_template import has_python_chat_template
 
+    _, control_ids = _special_control_token_info(tokenizer)
     if has_python_chat_template(tokenizer):
         tok_seg = getattr(tokenizer, "tokenize_segment", None)
         if callable(tok_seg):
-            return [int(t) for t in tok_seg(response_text, allow_special=False)]
+            seg_ids = [int(t) for t in tok_seg(response_text, allow_special=False)]
+            if control_ids and any(tid in control_ids for tid in seg_ids):
+                leaked = sorted({tid for tid in seg_ids if tid in control_ids})
+                raise ValueError(
+                    f"untrusted response text encoded to special/control token ID(s) {leaked} "
+                    "even under allow_special=False; refusing to score control tokens inside assistant response"
+                )
+            return seg_ids
 
-    _, control_ids = _special_control_token_info(tokenizer)
     ids: list[int] | None = None
     has_split_attr = hasattr(tokenizer, "split_special_tokens")
     supports_split_kw = has_split_attr
@@ -471,10 +478,19 @@ def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[i
             supports_split_kw = False
 
     if supports_split_kw and callable(tokenizer):
+        bt = getattr(tokenizer, "backend_tokenizer", None) or getattr(tokenizer, "_tokenizer", None)
+        has_bt_enc = bt is not None and hasattr(bt, "encode_special_tokens")
+        old_bt_enc = getattr(bt, "encode_special_tokens") if has_bt_enc else None
         try:
             ids = _extract_input_ids(tokenizer(response_text, add_special_tokens=False, split_special_tokens=True))
         except TypeError:
             ids = None
+        finally:
+            if has_bt_enc:
+                try:
+                    setattr(bt, "encode_special_tokens", old_bt_enc)
+                except (AttributeError, TypeError):
+                    pass
 
     # Fallback for slow/older HF tokenizers whose `__call__` rejects or ignores `split_special_tokens` kwarg
     # and instead reads the `tokenizer.split_special_tokens` attribute.
@@ -483,6 +499,9 @@ def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[i
         and has_split_attr
     ):
         old_split = getattr(tokenizer, "split_special_tokens")
+        bt = getattr(tokenizer, "backend_tokenizer", None) or getattr(tokenizer, "_tokenizer", None)
+        has_bt_enc = bt is not None and hasattr(bt, "encode_special_tokens")
+        old_bt_enc = getattr(bt, "encode_special_tokens") if has_bt_enc else None
         try:
             setattr(tokenizer, "split_special_tokens", True)
             ids = _encode_ids(tokenizer, response_text, add_special_tokens=False)
@@ -493,10 +512,20 @@ def _encode_untrusted_response_ids(tokenizer: Any, response_text: str) -> list[i
                 setattr(tokenizer, "split_special_tokens", old_split)
             except (AttributeError, TypeError):
                 pass
+            if has_bt_enc:
+                try:
+                    setattr(bt, "encode_special_tokens", old_bt_enc)
+                except (AttributeError, TypeError):
+                    pass
 
-    if ids is not None:
-        return ids
-    return _encode_ids(tokenizer, response_text, add_special_tokens=False)
+    final_ids = ids if ids is not None else _encode_ids(tokenizer, response_text, add_special_tokens=False)
+    if control_ids and any(tid in control_ids for tid in final_ids):
+        leaked = sorted({int(tid) for tid in final_ids if tid in control_ids})
+        raise ValueError(
+            f"untrusted response text encoded to special/control token ID(s) {leaked} and tokenizer "
+            "cannot split special tokens; refusing to score control tokens inside assistant response"
+        )
+    return final_ids
 
 
 def _tokenize_prefix_and_response(

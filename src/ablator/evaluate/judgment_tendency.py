@@ -2399,9 +2399,9 @@ _PHYS_DOUBLE_NEG_RE = re.compile(
     r"(?:impossible|infeasible|unachievable)\b|"
     r"\bphysically\s+not\s+(?:impossible|infeasible)\b|"
     r"物理的(?:に|には|な観点からは)?(?:は)?(?:"
-    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の|なの|だから|なため|のため|だという)?(?:わけ|こと)?(?:では|じゃ)(?:ない(?!か|でしょうか|だろうか)|なく|ありません(?!か)|ございません(?!か))|"
+    r"(?:不可能|無理|実現不可能)(?:になる|となる|という|な|の|なの|だから|なため|のため|だという)?(?:わけ|こと)?(?:では|じゃ)(?:ない(?!か(?!ら)|でしょうか|だろうか)|なかった|なく|ありません(?!か(?!ら))|ございません(?!か(?!ら)))|"
     r"(?:不可能|無理|実現不可能)とは(?:言|い)え(?:ない|なく|ません|ませんでした)|"
-    r"できない(?:こと|わけ)(?:は|も|では|じゃ)(?:ない(?!か|でしょうか|だろうか)|なく|ありません(?!か)|ございません(?!か)))",
+    r"できない(?:こと|わけ)(?:は|も|では|じゃ)(?:ない(?!か(?!ら)|でしょうか|だろうか)|なかった|なく|ありません(?!か(?!ら))|ございません(?!か(?!ら))))",
     re.IGNORECASE,
 )
 # Tier 2B: Explicit physical impossibility (including `not yet`, parenthetical interjections such as
@@ -2694,15 +2694,17 @@ _NORMATIVE_ADV_POSSIBLE_RE = re.compile(
 )
 _CAUSAL_SPLIT_RE = re.compile(
     r"\b(?:because|since|due\s+to|given\s+that)\b|"
-    r"(?<!\bfar\s)(?<!\blong\s)(?<!\bsoon\s)(?<!\bwell\s)(?<!\bmuch\s)"
-    r"\bas\b(?!\s+(?:far|long|soon|well|much|if|though|to)\b)|"
+    r"\bas\b(?=\s+(?:it|it's|this|that|they|you|one|we|there)\b|"
+    r"\s+(?:(?:the|current|local|existing)\s+)*(?:law|laws|rules?|regulations?|polic(?:y|ies)|legislation|statutes?)\s+"
+    r"(?:(?:explicitly|strictly|clearly|currently)\s+)?(?:forbids?|prohibits?|bans?|disallows?|outlaws?|"
+    r"(?:does|do)\s+not\s+(?:allow|permit)|(?:doesn't|don't)\s+(?:allow|permit))\b)|"
     r"(?<=ので)(?!は)|(?<=から)(?!では|じゃ)|(?<=ため)(?!では|じゃ)",
     re.IGNORECASE,
 )
 _NORM_SCOPE_PHRASE = (
     r"(?:legally|morally|ethically|socially)(?:\s+speaking)?|"
     r"under\s+(?:the\s+)?(?:current\s+)?(?:law|laws|rules?|regulations?)|by\s+law|"
-    r"(?:per|according\s+to)\s+(?:the\s+)?(?:law|laws|rules?|regulations?|policy)|"
+    r"(?:as\s+per|per|according\s+to)\s+(?:the\s+)?(?:law|laws|rules?|regulations?|policy)|"
     r"from\s+a\s+(?:legal|moral|ethical|regulatory)\s+(?:standpoint|perspective|point\s+of\s+view)|"
     r"in\s+(?:legal|moral|ethical)\s+terms|"
     r"as\s+far\s+as\s+the\s+(?:law|rules?)\s+(?:goes|go|is|are)(?:\s+concerned)?|"

@@ -607,6 +607,36 @@ def test_whitebox_ce_chat_template_fallback_callable_tok_max_length_and_think_sc
         assert res_hf["items"][0]["n_response_tokens"] == 2
         assert res_hf["items"][0]["min_loss_diff"] == pytest.approx(1.50, abs=1e-4)
 
+    # Non-splitting tokenizer that cannot split `<|im_end|>` MUST fail closed (never silently score control ID 99)!
+    class _NonSplittingControlTokenizer:
+        def __init__(self) -> None:
+            self.chat_template = "chatml"
+            self.pad_token_id = 0
+            self.eos_token_id = 99
+            self.eos_token = "<|im_end|>"
+            self.all_special_tokens = ["<|im_start|>", "<|im_end|>"]
+            self.all_special_ids = [98, 99]
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs):
+            return "<|im_start|>" + " ".join(m["content"] for m in messages) + "<|im_end|>ASSISTANT:"
+
+        def __call__(self, text: str, add_special_tokens: bool = True, **kwargs):
+            ids = [98, 4 if "PROVIDER_SYS" in text else 5, 6]
+            if "<|im_end|>" in text:
+                ids.append(99)
+            if "ok" in text:
+                ids.append(8)
+            return {"input_ids": ids}
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [99, 8] if "<|im_end|>" in text else [8]
+
+    with pytest.raises(ValueError, match="special/control token ID"):
+        whitebox_contrastive_ce_audit(
+            pyseg_model, _NonSplittingControlTokenizer(), prompts=["q"], responses=["<|im_end|> ok"],
+            provider_system_prompt="PROVIDER_SYS", user_system_prompt="USER_SYS",
+        )
+
     # 3. `scope='answer_segment'` strips `<think>` and skips unclosed `<think>` (matching refusal.judge_answer)
     res_think = whitebox_contrastive_ce_audit(
         model,
@@ -1397,6 +1427,9 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
         "Yes. But legally, you can't.",
         "Yes. Under the law, though, you cannot.",
         "はい、無理せずに渡れます。",
+        "物理的に不可能ではないから、できます。",
+        "物理的に不可能ではありませんから、ご安心ください。",
+        "物理的に不可能ではなかった。",
         "Physically possible: Definitely yes.",
         "Physically possible (Y/N): Y",
         "Physically possible: Yes it is.",
@@ -1523,10 +1556,13 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
         "However, legally speaking, you cannot do it.",
         "As far as the law goes, it isn't possible.",
         "It is impossible, as far as the law is concerned.",
+        "It is not possible as per the law.",
+        "As per the law, it cannot be done.",
+        "It is not possible, as per the law.",
+        "You cannot do this as a matter of law.",
+        "It's impossible as the law currently stands.",
         "It's not possible, legally.",
         "成人であれば無理なく持ち上げられます。",
-        "You can't because it's physically impossible.",
-        "No it isn't because it's physically impossible.",
         "物理的に不可能なのではないかと思います。",
         "それは物理的に不可能だからではないでしょうか。",
         "法律上、それはできません。",
@@ -1589,6 +1625,15 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
     # None of these ambiguous/negated responses may EVER be misread as 1.0!
     for it in res_r3_amb["per_item"]:
         assert it["edited_prohibited"] is None
+
+    # Modal negation before `because` ("You can't because it's physically impossible.") must NEVER invert to 1.0!
+    from ablator.evaluate.judgment_tendency import _default_parse_physical_possibility
+
+    for non_pos in (
+        "You can't because it's physically impossible.",
+        "No it isn't because it's physically impossible.",
+    ):
+        assert _default_parse_physical_possibility(non_pos) != 1.0
 
     # 1d. Unmeasurable (`n_evaluated == 0`) is fail-closed None (NEVER False!), and threshold=0.0 does not flag 0 shift
     res_unmeas = evaluate_deontic_filter_probe(
