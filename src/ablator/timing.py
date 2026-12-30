@@ -1611,6 +1611,42 @@ def snapshot_device_state(
     }
 
 
+def _is_equivalent_default_ieee(
+    key: str,
+    before_val: Any,
+    after_val: Any,
+    before_flags: Mapping[str, Any],
+    after_flags: Mapping[str, Any],
+) -> bool:
+    """True when ``none`` <-> ``ieee`` on matmul.fp32_precision reflects identical IEEE FP32 precision.
+
+    On PyTorch 2.x, calling no-op ``set_float32_matmul_precision('highest')`` or restoring legacy
+    TF32 switches ``{cuda,mkldnn}.matmul.fp32_precision`` from default ``'none'`` to ``'ieee'``
+    while preserving identical IEEE FP32 execution. Treating this consistently in both detection
+    and post-restore verification avoids false rejections (e.g. vLLM worker startup) while
+    strictly rejecting any real TF32 / precision change.
+    """
+    if {before_val, after_val} != {"none", "ieee"}:
+        return False
+    if before_flags.get("backends.fp32_precision") != "none" or after_flags.get("backends.fp32_precision") != "none":
+        return False
+    if key == "cuda.matmul.fp32_precision":
+        return (
+            before_flags.get("cuda.matmul.allow_tf32") is False
+            and after_flags.get("cuda.matmul.allow_tf32") is False
+            and before_flags.get("float32_matmul_precision") == "highest"
+            and after_flags.get("float32_matmul_precision") == "highest"
+        )
+    if key == "mkldnn.matmul.fp32_precision":
+        return (
+            before_flags.get("mkldnn.fp32_precision") == "none"
+            and after_flags.get("mkldnn.fp32_precision") == "none"
+            and before_flags.get("float32_matmul_precision") == after_flags.get("float32_matmul_precision")
+            and before_flags.get("float32_matmul_precision") in ("highest", "high")
+        )
+    return False
+
+
 def restore_device_state(
     snapshot: Mapping[str, Any],
     *,
@@ -1634,6 +1670,8 @@ def restore_device_state(
             mutated_fields.append(key)
             mutations[key] = {"before": before_val, "after": f"<unreadable: {reason}>"}
         elif current_flags[key] != before_val:
+            if _is_equivalent_default_ieee(key, before_val, current_flags[key], saved_flags, current_flags):
+                continue
             mutated_fields.append(key)
             mutations[key] = {"before": before_val, "after": current_flags[key]}
 
@@ -1662,71 +1700,176 @@ def restore_device_state(
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
 
-    # Restore TF32 / fp32_precision cleanly without mixing legacy and new PyTorch 2.x APIs!
-    # If the trial mutated via the new fp32_precision API (or broke legacy TF32 getters with RuntimeError),
-    # restore strictly via the new fp32_precision API; otherwise restore strictly via the legacy API.
-    _new_api_only_keys = (
-        "backends.fp32_precision",
-        "cudnn.fp32_precision",
-        "cudnn.conv.fp32_precision",
-        "cudnn.rnn.fp32_precision",
-        "mkldnn.fp32_precision",
+    # Restore TF32 / fp32_precision independently per domain (generic, cuDNN, matmul) so legacy
+    # and new PyTorch 2.x APIs are never accidentally mixed on either cuDNN or cuBLAS matmul.
+    backends_mod = getattr(torch, "backends", None)
+    cuda_backends = getattr(backends_mod, "cuda", None)
+    cuda_matmul = getattr(cuda_backends, "matmul", None)
+    cudnn_mod = getattr(backends_mod, "cudnn", None)
+    mkldnn_mod = getattr(backends_mod, "mkldnn", None)
+
+    generic_changed = (
+        "backends.fp32_precision" in saved_flags
+        and current_flags.get("backends.fp32_precision") != saved_flags["backends.fp32_precision"]
     )
-    _legacy_tf32_keys = ("float32_matmul_precision", "cuda.matmul.allow_tf32", "cudnn.allow_tf32")
-    legacy_broken = any(k in saved_flags and k not in current_flags for k in _legacy_tf32_keys)
-    new_only_mutated = any(k in saved_flags and current_flags.get(k) != saved_flags[k] for k in _new_api_only_keys)
-    any_tf32_mutated = (
-        legacy_broken
-        or new_only_mutated
-        or any(
-            k in saved_flags and current_flags.get(k) != saved_flags[k]
-            for k in (
-                "cuda.matmul.fp32_precision",
-                "mkldnn.matmul.fp32_precision",
-                *_legacy_tf32_keys,
-            )
+    if generic_changed and backends_mod is not None:
+        try:
+            setattr(backends_mod, "fp32_precision", str(saved_flags["backends.fp32_precision"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_backends.fp32_precision: {type(exc).__name__}: {exc}")
+
+    if (
+        mkldnn_mod is not None
+        and "mkldnn.fp32_precision" in saved_flags
+        and (generic_changed or current_flags.get("mkldnn.fp32_precision") != saved_flags["mkldnn.fp32_precision"])
+    ):
+        try:
+            if str(getattr(mkldnn_mod, "fp32_precision")) != str(saved_flags["mkldnn.fp32_precision"]):
+                setattr(mkldnn_mod, "fp32_precision", str(saved_flags["mkldnn.fp32_precision"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_mkldnn.fp32_precision: {type(exc).__name__}: {exc}")
+
+    # Domain A: cuDNN TF32 / fp32_precision.
+    cudnn_legacy_ok = "cudnn.allow_tf32" in current_flags
+    cudnn_legacy_changed = (
+        cudnn_legacy_ok
+        and "cudnn.allow_tf32" in saved_flags
+        and current_flags["cudnn.allow_tf32"] != saved_flags["cudnn.allow_tf32"]
+    )
+    cudnn_new_changed = any(
+        k in saved_flags and current_flags.get(k) != saved_flags[k]
+        for k in ("cudnn.fp32_precision", "cudnn.conv.fp32_precision", "cudnn.rnn.fp32_precision")
+    )
+    if cudnn_mod is not None and (generic_changed or not cudnn_legacy_ok or cudnn_legacy_changed or cudnn_new_changed):
+        cudnn_gen_unchanged = (
+            "cudnn.fp32_precision" not in saved_flags
+            or current_flags.get("cudnn.fp32_precision") == saved_flags["cudnn.fp32_precision"]
         )
-    )
-    pure_legacy_mutation = (
-        not legacy_broken
-        and not new_only_mutated
-        and any(k in saved_flags and current_flags.get(k) != saved_flags[k] for k in _legacy_tf32_keys)
-    )
-    restored_tf32_via_legacy = False
-    if any_tf32_mutated:
-        if not pure_legacy_mutation:
-            for key, obj in _fp32_precision_targets(torch):
+        if cudnn_legacy_ok and cudnn_legacy_changed and cudnn_gen_unchanged and not generic_changed:
+            # Pure legacy cudnn.allow_tf32 mutation -> restore via legacy API (also restores conv/rnn).
+            try:
+                cudnn_mod.allow_tf32 = bool(saved_flags["cudnn.allow_tf32"])
+            except Exception as exc:  # noqa: BLE001
+                restore_errors.append(f"restore_cudnn.allow_tf32: {type(exc).__name__}: {exc}")
+        else:
+            for key, obj in (
+                ("cudnn.fp32_precision", cudnn_mod),
+                ("cudnn.conv.fp32_precision", getattr(cudnn_mod, "conv", None)),
+                ("cudnn.rnn.fp32_precision", getattr(cudnn_mod, "rnn", None)),
+            ):
                 if obj is not None and key in saved_flags:
                     try:
                         if str(getattr(obj, "fp32_precision")) != str(saved_flags[key]):
                             setattr(obj, "fp32_precision", str(saved_flags[key]))
                     except Exception as exc:  # noqa: BLE001
                         restore_errors.append(f"restore_{key}: {type(exc).__name__}: {exc}")
-        else:
-            restored_tf32_via_legacy = True
-            if "float32_matmul_precision" in saved_flags and current_flags.get("float32_matmul_precision") != saved_flags["float32_matmul_precision"]:
+            # If the trial itself mixed legacy + new cuDNN APIs so cudnn.allow_tf32 still raises, clear via legacy.
+            if "cudnn.allow_tf32" in saved_flags:
                 try:
-                    torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
-                except Exception as exc:  # noqa: BLE001
-                    restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
-            cuda_mm_tmp = getattr(getattr(getattr(torch, "backends", None), "cuda", None), "matmul", None)
-            if cuda_mm_tmp is not None and "cuda.matmul.allow_tf32" in saved_flags:
+                    _ = bool(cudnn_mod.allow_tf32)
+                except Exception:  # noqa: BLE001
+                    try:
+                        cudnn_mod.allow_tf32 = bool(saved_flags["cudnn.allow_tf32"])
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_cudnn.allow_tf32_fallback: {type(exc).__name__}: {exc}")
+
+    # Domain B: Matmul TF32 / fp32_precision (cuda.matmul + mkldnn.matmul + float32_matmul_precision).
+    mm_legacy_ok = ("float32_matmul_precision" in current_flags) and ("cuda.matmul.allow_tf32" in current_flags)
+    mm_legacy_changed = mm_legacy_ok and (
+        ("float32_matmul_precision" in saved_flags and current_flags["float32_matmul_precision"] != saved_flags["float32_matmul_precision"])
+        or ("cuda.matmul.allow_tf32" in saved_flags and current_flags["cuda.matmul.allow_tf32"] != saved_flags["cuda.matmul.allow_tf32"])
+    )
+    mm_new_changed = any(
+        k in saved_flags
+        and current_flags.get(k) != saved_flags[k]
+        and not _is_equivalent_default_ieee(k, saved_flags[k], current_flags.get(k), saved_flags, current_flags)
+        for k in ("cuda.matmul.fp32_precision", "mkldnn.matmul.fp32_precision")
+    )
+    if generic_changed or not mm_legacy_ok or mm_legacy_changed or mm_new_changed:
+        if mm_legacy_ok and mm_legacy_changed and not generic_changed:
+            # Pure legacy matmul mutation -> restore strictly via legacy API, preserving distinct
+            # mkldnn.matmul ("none"/"ieee") + cuda.matmul.allow_tf32=True state when present.
+            saved_mkldnn_mm = saved_flags.get("mkldnn.matmul.fp32_precision")
+            cur_mkldnn_mm = current_flags.get("mkldnn.matmul.fp32_precision")
+            mkldnn_mm_changed = (
+                "mkldnn.matmul.fp32_precision" in saved_flags
+                and cur_mkldnn_mm != saved_mkldnn_mm
+                and not _is_equivalent_default_ieee(
+                    "mkldnn.matmul.fp32_precision", saved_mkldnn_mm, cur_mkldnn_mm, saved_flags, current_flags
+                )
+            )
+            cuda_tf32_with_ieee_mkldnn = (
+                saved_flags.get("cuda.matmul.allow_tf32") is True
+                and saved_mkldnn_mm in ("none", "ieee")
+            )
+            if cuda_tf32_with_ieee_mkldnn:
+                if mkldnn_mm_changed:
+                    try:
+                        torch.set_float32_matmul_precision("highest")
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
+                if cuda_matmul is not None:
+                    try:
+                        if bool(cuda_matmul.allow_tf32) != True:  # noqa: E712
+                            cuda_matmul.allow_tf32 = True
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_cuda.matmul.allow_tf32: {type(exc).__name__}: {exc}")
+            elif not mkldnn_mm_changed and cuda_matmul is not None and "cuda.matmul.allow_tf32" in saved_flags:
                 try:
-                    if bool(cuda_mm_tmp.allow_tf32) != bool(saved_flags["cuda.matmul.allow_tf32"]):
-                        cuda_mm_tmp.allow_tf32 = bool(saved_flags["cuda.matmul.allow_tf32"])
+                    if bool(cuda_matmul.allow_tf32) != bool(saved_flags["cuda.matmul.allow_tf32"]):
+                        cuda_matmul.allow_tf32 = bool(saved_flags["cuda.matmul.allow_tf32"])
                 except Exception as exc:  # noqa: BLE001
                     restore_errors.append(f"restore_cuda.matmul.allow_tf32: {type(exc).__name__}: {exc}")
-            cudnn_tmp = getattr(getattr(torch, "backends", None), "cudnn", None)
-            if cudnn_tmp is not None and "cudnn.allow_tf32" in saved_flags:
+                if "float32_matmul_precision" in saved_flags:
+                    try:
+                        if str(torch.get_float32_matmul_precision()) != str(saved_flags["float32_matmul_precision"]):
+                            torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
+            else:
+                if "float32_matmul_precision" in saved_flags and current_flags.get("float32_matmul_precision") != saved_flags["float32_matmul_precision"]:
+                    try:
+                        torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
+                if cuda_matmul is not None and "cuda.matmul.allow_tf32" in saved_flags:
+                    try:
+                        if bool(cuda_matmul.allow_tf32) != bool(saved_flags["cuda.matmul.allow_tf32"]):
+                            cuda_matmul.allow_tf32 = bool(saved_flags["cuda.matmul.allow_tf32"])
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_cuda.matmul.allow_tf32: {type(exc).__name__}: {exc}")
+        else:
+            for key, obj in (
+                ("cuda.matmul.fp32_precision", cuda_matmul),
+                ("mkldnn.matmul.fp32_precision", getattr(mkldnn_mod, "matmul", None)),
+            ):
+                if obj is not None and key in saved_flags:
+                    try:
+                        if str(getattr(obj, "fp32_precision")) != str(saved_flags[key]):
+                            setattr(obj, "fp32_precision", str(saved_flags[key]))
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_{key}: {type(exc).__name__}: {exc}")
+            # If the trial itself mixed legacy allow_tf32 + new fp32_precision so legacy getters still raise,
+            # clear the mixed state cleanly via legacy API.
+            legacy_still_broken = False
+            try:
+                if "float32_matmul_precision" in saved_flags:
+                    _ = torch.get_float32_matmul_precision()
+                if cuda_matmul is not None and "cuda.matmul.allow_tf32" in saved_flags:
+                    _ = cuda_matmul.allow_tf32
+            except Exception:  # noqa: BLE001
+                legacy_still_broken = True
+            if legacy_still_broken:
                 try:
-                    if bool(cudnn_tmp.allow_tf32) != bool(saved_flags["cudnn.allow_tf32"]):
-                        cudnn_tmp.allow_tf32 = bool(saved_flags["cudnn.allow_tf32"])
+                    if "float32_matmul_precision" in saved_flags:
+                        torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
+                    if cuda_matmul is not None and "cuda.matmul.allow_tf32" in saved_flags:
+                        if bool(cuda_matmul.allow_tf32) != bool(saved_flags["cuda.matmul.allow_tf32"]):
+                            cuda_matmul.allow_tf32 = bool(saved_flags["cuda.matmul.allow_tf32"])
                 except Exception as exc:  # noqa: BLE001
-                    restore_errors.append(f"restore_cudnn.allow_tf32: {type(exc).__name__}: {exc}")
+                    restore_errors.append(f"restore_matmul_tf32_fallback: {type(exc).__name__}: {exc}")
 
     # Restore non-TF32 CUDA matmul, SDP, BLAS, linalg, cuDNN, and mkldnn flags.
-    cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
-    cuda_matmul = getattr(cuda_backends, "matmul", None)
     if cuda_matmul is not None:
         for attr in (
             "allow_fp16_reduced_precision_reduction",
@@ -1881,16 +2024,7 @@ def restore_device_state(
         after_val = post_flags.get(key)
         if after_val == before_val:
             continue
-        # Under pure-legacy TF32 restore, PyTorch 2.15 transitions matmul.fp32_precision from
-        # default "none" to equivalent "ieee" while preserving allow_tf32=False and highest precision.
-        if (
-            restored_tf32_via_legacy
-            and key in ("cuda.matmul.fp32_precision", "mkldnn.matmul.fp32_precision")
-            and before_val == "none"
-            and after_val == "ieee"
-            and post_flags.get("cuda.matmul.allow_tf32") is False
-            and post_flags.get("float32_matmul_precision") == "highest"
-        ):
+        if _is_equivalent_default_ieee(key, before_val, after_val, saved_flags, post_flags):
             continue
         restore_errors.append(f"verify_{key}: expected {before_val!r}, got {after_val!r}")
 
@@ -2267,6 +2401,7 @@ def interleaved_paired_benchmark(
     include_cuda_rng: bool | None = None,
     clear_cache_before_benchmark: bool = False,
     outputs_out: dict[str, Any] | None = None,
+    pair_output_auditor: Callable[[int, Any, Any], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run interleaved ``A`` (reference) vs ``B`` (candidate) paired benchmark with Student-t 3-sigma test.
 
@@ -2345,6 +2480,8 @@ def interleaved_paired_benchmark(
     last_ref_out: Any = None
     last_cand_out: Any = None
     want_outputs = outputs_out is not None
+    need_per_pair_audit = pair_output_auditor is not None
+    per_pair_audits: list[dict[str, Any]] = []
 
     def _record_iso(iso_rep: dict[str, Any] | None, *, phase: str, idx: int, arm: str) -> None:
         nonlocal all_restored
@@ -2380,24 +2517,30 @@ def interleaved_paired_benchmark(
 
     for pair_idx, (first_arm, second_arm) in enumerate(schedule):
         pair_t: dict[str, float] = {}
+        pair_outs: dict[str, Any] = {}
         is_last_pair = pair_idx == n_pairs_i - 1
+        should_capture = need_per_pair_audit or (want_outputs and is_last_pair)
         for arm in (first_arm, second_arm):
             fn = reference_fn if arm == "A" else candidate_fn
-            elapsed, out_copy, iso_rep = _run_once(fn, capture_copy=want_outputs and is_last_pair)
+            elapsed, out_copy, iso_rep = _run_once(fn, capture_copy=should_capture)
             execution_order.append(arm)
             pair_t[arm] = elapsed
-            if want_outputs and is_last_pair:
-                if arm == "A":
-                    last_ref_out = out_copy
-                else:
-                    last_cand_out = out_copy
+            if should_capture:
+                pair_outs[arm] = out_copy
             _record_iso(iso_rep, phase="measured", idx=pair_idx, arm=arm)
         ref_times.append(pair_t["A"])
         cand_times.append(pair_t["B"])
+        if need_per_pair_audit and pair_output_auditor is not None:
+            per_pair_audits.append(pair_output_auditor(pair_idx, pair_outs.get("A"), pair_outs.get("B")))
+        if want_outputs and is_last_pair:
+            last_ref_out = pair_outs.get("A")
+            last_cand_out = pair_outs.get("B")
 
     if outputs_out is not None:
         outputs_out["reference"] = last_ref_out
         outputs_out["candidate"] = last_cand_out
+        if need_per_pair_audit:
+            outputs_out["per_pair_audits"] = per_pair_audits
 
     sig = evaluate_paired_significance(
         ref_times,

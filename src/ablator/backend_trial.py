@@ -12,11 +12,12 @@ The parent's own reading is not this script's reading. The labels a run prints a
 parent built with the adopted settings, and the run's record names which of the two produced them.
 
 Lightspeed protocol (issue #1419):
-  - Monitors GPU clock/power/thermal state before, during, and after measurement (background sampling thread).
+  - Monitors GPU clock/power/thermal state before and after measurement by default (with opt-in
+    background sampling during long trials via ``enable_background_clock_sampling=True``).
   - Supports interleaved paired comparison (ABBA / ABAB / randomized_block) with exact Student-t 3-sigma
     significance testing on paired log-latency ratios (n >= 5, Lightspeed §3.2).
-  - Audits candidate tensor outputs against float64 / BF16 ground truth with fail-closed silent-downcast
-    and 2^16-scale FP16 canary guards.
+  - Audits candidate tensor outputs on every measured pair against float64 / BF16 ground truth with
+    fail-closed silent-downcast and 2^16-scale FP16 canary guards.
   - Isolates, verifies, and restores PyTorch/CUDA/cuDNN/SDP/L2 device state across trials without flushing
     the allocator cache inside timed loops, rejecting candidates that mutate execution/precision flags.
   - Runs multi-engine vLLM backend comparisons across isolated child processes (`run_isolated_backend_comparison`),
@@ -138,15 +139,68 @@ def run_lightspeed_comparison(
     """Run a full Lightspeed paired benchmark comparing in-process ``reference_fn`` (A) vs ``candidate_fn`` (B).
 
     Combines all four Lightspeed defenses (Zhao, 2026, arXiv:2612.37458; issue #1419):
-      1. GPU clock / power / thermal / clock-lock provenance sampled before, during, and after timing.
+      1. GPU clock / power / thermal / clock-lock provenance sampled before and after timing (with
+         opt-in background sampling during long trials via ``enable_background_clock_sampling=True``).
       2. Counterbalanced interleaved paired execution (default ``abba``, ``n_pairs >= 5``) with exact
          one-sided Student-t 3-sigma significance testing on log-latency ratios.
-      3. Fail-closed float64 / BF16 reference numerical correctness audit with explicit silent-downcast
-         and optional 2^16-scale FP16 canary guards (using cloned per-call output snapshots).
+      3. Fail-closed float64 / BF16 reference numerical correctness audit on EVERY measured pair with
+         explicit silent-downcast and optional 2^16-scale FP16 canary guards (using cloned snapshots).
       4. Per-invocation PyTorch/CUDA/cuDNN/SDP/L2 device state isolation and restoration (without
-         flushing the allocator cache mid-benchmark), rejecting candidates that mutate execution flags.
+         flushing the allocator cache mid-benchmark), rejecting trials that mutate execution flags.
     """
     captured_outputs: dict[str, Any] = {}
+
+    def _first_tensor_dtype(val: Any) -> Any:
+        try:
+            import torch
+        except ImportError:
+            return None
+        if isinstance(val, torch.Tensor):
+            return val.dtype
+        if isinstance(val, Mapping):
+            for v in val.values():
+                if isinstance(v, torch.Tensor):
+                    return v.dtype
+        elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+            for v in val:
+                if isinstance(v, torch.Tensor):
+                    return v.dtype
+        return None
+
+    inferred_ref_dtype: list[Any] = [_first_tensor_dtype(reference_output) if reference_output is not None else None]
+
+    def _audit_one_pair(pair_idx: int, ref_pair_out: Any, cand_pair_out: Any) -> dict[str, Any]:
+        ref_out = reference_output if reference_output is not None else ref_pair_out
+        if inferred_ref_dtype[0] is None:
+            inferred_ref_dtype[0] = _first_tensor_dtype(ref_out)
+        if not _is_tensor_payload(ref_out):
+            rep = _failed_numerical_audit(
+                f"check_numerical=True requires tensor reference output (got {type(ref_out).__name__}); "
+                "pass reference_output=<Tensor> or check_numerical=False for non-tensor latency stubs",
+                expected_dtype=expected_dtype,
+            )
+        elif not _is_tensor_payload(cand_pair_out):
+            rep = _failed_numerical_audit(
+                f"check_numerical=True requires tensor candidate output (got {type(cand_pair_out).__name__})",
+                expected_dtype=expected_dtype,
+            )
+        else:
+            try:
+                rep = timing.audit_numerical_correctness(
+                    cand_pair_out,
+                    ref_out,
+                    expected_dtype=expected_dtype,
+                    atol=atol,
+                    rtol=rtol,
+                    check_silent_downcast=check_silent_downcast,
+                )
+            except (TypeError, ValueError) as exc:
+                rep = _failed_numerical_audit(
+                    f"numerical audit failed: {type(exc).__name__}: {exc}",
+                    expected_dtype=expected_dtype,
+                )
+        return {"pair_index": pair_idx, **rep}
+
     monitor = timing.GPUClockMonitor(
         device_index,
         sample_interval_s=clock_sample_interval_s,
@@ -171,43 +225,72 @@ def run_lightspeed_comparison(
             include_cuda_rng=include_cuda_rng,
             clear_cache_before_benchmark=clear_cache_before_benchmark,
             outputs_out=captured_outputs if check_numerical else None,
+            pair_output_auditor=_audit_one_pair if check_numerical else None,
         )
     clock_window = monitor.summary
 
     numerical_audit: dict[str, Any] | None = None
     if check_numerical:
-        cand_out = captured_outputs.get("candidate")
-        ref_out = reference_output if reference_output is not None else captured_outputs.get("reference")
-        if not _is_tensor_payload(ref_out):
+        per_pair_audits: list[dict[str, Any]] = list(captured_outputs.get("per_pair_audits") or [])
+        if not per_pair_audits:
             numerical_audit = _failed_numerical_audit(
-                f"check_numerical=True requires tensor reference output (got {type(ref_out).__name__}); "
-                "pass reference_output=<Tensor> or check_numerical=False for non-tensor latency stubs",
-                expected_dtype=expected_dtype,
-            )
-        elif not _is_tensor_payload(cand_out):
-            numerical_audit = _failed_numerical_audit(
-                f"check_numerical=True requires tensor candidate output (got {type(cand_out).__name__})",
+                "no measured pairs were audited under check_numerical=True",
                 expected_dtype=expected_dtype,
             )
         else:
-            try:
-                numerical_audit = timing.audit_numerical_correctness(
-                    cand_out,
-                    ref_out,
-                    expected_dtype=expected_dtype,
-                    atol=atol,
-                    rtol=rtol,
-                    check_silent_downcast=check_silent_downcast,
-                )
-            except (TypeError, ValueError) as exc:
-                numerical_audit = _failed_numerical_audit(
-                    f"numerical audit failed: {type(exc).__name__}: {exc}",
-                    expected_dtype=expected_dtype,
-                )
+            failed_pairs = [int(p["pair_index"]) for p in per_pair_audits if not p.get("passed", False)]
+            max_abs_vals = [float(p["max_abs_err"]) for p in per_pair_audits if p.get("max_abs_err") is not None]
+            mean_abs_vals = [float(p["mean_abs_err"]) for p in per_pair_audits if p.get("mean_abs_err") is not None]
+            rel_l2_vals = [float(p["relative_l2_err"]) for p in per_pair_audits if p.get("relative_l2_err") is not None]
+            all_finite_metrics = len(max_abs_vals) == len(per_pair_audits) and len(rel_l2_vals) == len(per_pair_audits)
+            agg_failures: list[str] = []
+            for p in per_pair_audits:
+                for f in p.get("failures") or ():
+                    agg_failures.append(f"[pair {p['pair_index']}] {f}")
+            downcast_reasons = [
+                str(p["silent_downcast_reason"])
+                for p in per_pair_audits
+                if p.get("silent_downcast_detected") and p.get("silent_downcast_reason")
+            ]
+            last_p = per_pair_audits[-1]
+            numerical_audit = {
+                "passed": all(bool(p.get("passed", False)) for p in per_pair_audits),
+                "pairs_audited": len(per_pair_audits),
+                "failed_pairs": failed_pairs,
+                "candidate_dtype": last_p.get("candidate_dtype"),
+                "reference_dtype": last_p.get("reference_dtype"),
+                "expected_dtype": last_p.get("expected_dtype"),
+                "expected_dtype_inferred_from_reference": last_p.get("expected_dtype_inferred_from_reference"),
+                "dtype_matches_expected": all(bool(p.get("dtype_matches_expected", True)) for p in per_pair_audits),
+                "shape_match": all(bool(p.get("shape_match", False)) for p in per_pair_audits),
+                "numel": last_p.get("numel"),
+                "max_abs_err": max(max_abs_vals) if all_finite_metrics and max_abs_vals else None,
+                "mean_abs_err": (sum(mean_abs_vals) / float(len(mean_abs_vals))) if all_finite_metrics and mean_abs_vals else None,
+                "relative_l2_err": max(rel_l2_vals) if all_finite_metrics and rel_l2_vals else None,
+                "atol": last_p.get("atol"),
+                "rtol": last_p.get("rtol"),
+                "within_tolerance": all(bool(p.get("within_tolerance", False)) for p in per_pair_audits),
+                "has_nan": any(bool(p.get("has_nan", False)) for p in per_pair_audits),
+                "has_inf": any(bool(p.get("has_inf", False)) for p in per_pair_audits),
+                "reference_has_nonfinite": any(bool(p.get("reference_has_nonfinite", False)) for p in per_pair_audits),
+                "silent_downcast_detected": any(bool(p.get("silent_downcast_detected", False)) for p in per_pair_audits),
+                "silent_downcast_reason": "; ".join(dict.fromkeys(downcast_reasons)) or None,
+                "failures": agg_failures,
+                "per_pair": per_pair_audits,
+            }
 
     fp16_canary_audit: dict[str, Any] | None = None
     if fp16_canary_fn is not None:
-        canary_dtype = expected_dtype if expected_dtype is not None else "bfloat16"
+        if expected_dtype is not None:
+            canary_dtype: Any = expected_dtype
+        elif inferred_ref_dtype[0] is not None and str(inferred_ref_dtype[0]) in (
+            "torch.bfloat16",
+            "torch.float32",
+            "torch.float64",
+        ):
+            canary_dtype = inferred_ref_dtype[0]
+        else:
+            canary_dtype = "bfloat16"
         try:
             fp16_canary_audit = timing.probe_fp16_downcast_canary(
                 fp16_canary_fn,
@@ -237,8 +320,14 @@ def run_lightspeed_comparison(
     rng_mutated = list(device_state.get("rng_mutated_fields") or [])
 
     if exec_mutated:
+        offending_arms = sorted({
+            str(entry.get("arm"))
+            for entry in (device_state.get("per_call_mutations") or ())
+            if entry.get("execution_mutated_fields")
+        })
+        arm_label = f"arm(s) {offending_arms}" if offending_arms else "trial"
         rejection_reasons.append(
-            f"candidate/trial mutated execution or precision state during timing ({', '.join(exec_mutated)}); "
+            f"{arm_label} mutated execution or precision state during timing ({', '.join(exec_mutated)}); "
             "measurements under altered precision/determinism flags are rejected (Lightspeed §3.4)"
         )
     if rng_mutated:
@@ -318,7 +407,7 @@ def run_isolated_backend_comparison(
     logical_card: int | None = None,
     emit_responses: bool = True,
     require_exact_response_match: bool = False,
-    require_matching_token_counts: bool = False,
+    require_matching_token_counts: bool = True,
     revision: str | None = None,
     trial_runner: Callable[..., dict[str, Any]] | None = None,
     clock_query_runner: Callable[..., Any] | None = None,
@@ -412,7 +501,11 @@ def run_isolated_backend_comparison(
                     "put_back_bytes": child.get("put_back_bytes"),
                     "device_state": child.get("device_state"),
                 })
-                raw_sec = child.get("seconds")
+                raw_sec = (
+                    child.get("seconds_precise")
+                    if child.get("seconds_precise") is not None
+                    else child.get("seconds")
+                )
                 raw_tok = child.get("tokens")
                 sec_parsed = timing._finite_float(raw_sec)
                 tok_parsed = timing._nonneg_int(raw_tok)
@@ -470,25 +563,31 @@ def run_isolated_backend_comparison(
             if emit_responses:
                 resp_a = pair_resp["A"]
                 resp_b = pair_resp["B"]
+                expected_prompts = len(prompts)
                 if resp_a is not None and resp_b is not None:
+                    expected_count_match = (len(resp_a) == expected_prompts) and (len(resp_b) == expected_prompts)
                     same_len = len(resp_a) == len(resp_b)
                     n_match = sum(1 for a, b in zip(resp_a, resp_b) if a == b) if same_len else 0
-                    total = max(len(resp_a), len(resp_b))
+                    total = max(expected_prompts, len(resp_a), len(resp_b))
                     exact_rate = (float(n_match) / float(total)) if total > 0 else 1.0
                     per_pair_response_audits.append({
                         "pair_index": pair_idx,
                         "outputs_present": True,
+                        "expected_prompts": expected_prompts,
                         "compared_prompts": total,
+                        "expected_count_match": expected_count_match,
                         "same_length": same_len,
                         "exact_match_count": n_match,
                         "exact_match_rate": exact_rate,
-                        "all_exact_match": same_len and n_match == total,
+                        "all_exact_match": expected_count_match and same_len and n_match == expected_prompts,
                     })
                 else:
                     per_pair_response_audits.append({
                         "pair_index": pair_idx,
                         "outputs_present": False,
+                        "expected_prompts": expected_prompts,
                         "compared_prompts": 0,
+                        "expected_count_match": False,
                         "same_length": False,
                         "exact_match_count": 0,
                         "exact_match_rate": 0.0,
@@ -498,27 +597,49 @@ def run_isolated_backend_comparison(
     clock_window = monitor.summary
     warnings.extend(str(w) for w in (clock_window.get("warnings") or ()))
 
-    if token_mismatch_pairs:
+    workload_mismatched = bool(token_mismatch_pairs)
+    if workload_mismatched:
         msg = (
-            f"generated token counts differed between reference and candidate on pair(s) {token_mismatch_pairs} "
-            "(throughput comparison uses seconds/token rather than raw seconds)"
+            f"generated token counts differed between reference and candidate on pair(s) {token_mismatch_pairs}; "
+            "unequal workloads confound both raw seconds (shorter output looks faster) and seconds/token "
+            "(longer output amortizes prefill fixed cost)"
         )
         warnings.append(msg)
         if require_matching_token_counts:
             rejection_reasons.append(msg)
 
+    wall_seconds_comparison: dict[str, Any] | None = None
     if all_children_measured:
-        # Compare seconds/token (= 1 / tokens_per_s) so positive log-ratio strictly means higher tokens/s.
-        paired = timing.evaluate_paired_significance(
-            ref_spt,
-            cand_spt,
+        wall_seconds_comparison = timing.evaluate_paired_significance(
+            ref_seconds,
+            cand_seconds,
             sigma_threshold=sigma_threshold,
             min_speedup_margin=min_speedup_margin,
             min_pairs=timing.MIN_PAIRED_SAMPLES,
         )
-        verdict = str(paired["verdict"])
-        if paired.get("warning"):
-            warnings.append(str(paired["warning"]))
+        if workload_mismatched and require_matching_token_counts:
+            paired = {
+                "n_pairs": n_pairs_i,
+                "significant": False,
+                "verdict": "indistinguishable_within_3sigma",
+                "warning": (
+                    "reference and candidate generated different token counts; paired speedup verdict "
+                    "failed closed under require_matching_token_counts=True"
+                ),
+            }
+            verdict = "indistinguishable_within_3sigma"
+        else:
+            # Compare seconds/token (= 1 / tokens_per_s) so positive log-ratio strictly means higher tokens/s.
+            paired = timing.evaluate_paired_significance(
+                ref_spt,
+                cand_spt,
+                sigma_threshold=sigma_threshold,
+                min_speedup_margin=min_speedup_margin,
+                min_pairs=timing.MIN_PAIRED_SAMPLES,
+            )
+            verdict = str(paired["verdict"])
+            if paired.get("warning"):
+                warnings.append(str(paired["warning"]))
     else:
         paired = {
             "n_pairs": n_pairs_i,
@@ -591,6 +712,7 @@ def run_isolated_backend_comparison(
         "candidate_tokens_per_s": cand_tps,
         "token_count_mismatch_pairs": token_mismatch_pairs,
         "paired_comparison": paired,
+        "wall_seconds_comparison": wall_seconds_comparison,
         "verdict": verdict,
         "response_audit": response_audit,
         "gpu_clock_state": clock_window,
@@ -693,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
                 "status": "measured",
                 "tokens": int(tokens),
                 "seconds": round(float(seconds), 3),
+                "seconds_precise": float(seconds),
                 "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
                 "warmup_trials": int(max(args.warmup, 0)),
             })

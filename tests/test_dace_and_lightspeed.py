@@ -1410,9 +1410,131 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     )
     assert acc["verdict"] == "faster"
     assert acc["numerical_audit"]["passed"] is True
+    assert acc["numerical_audit"]["pairs_audited"] == 6
+    assert acc["numerical_audit"]["failed_pairs"] == []
     assert acc["device_state"]["execution_mutated_fields"] == []
     assert acc["accepted"] is True
     json.dumps(acc, allow_nan=False)
+
+    # Every measured pair is audited: wrong output ONLY on pair 0 (pairs 1..5 clean) MUST be rejected!
+    pair0_calls = [0]
+
+    def _pair0_corrupt_cand():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        call_n = pair0_calls[0]
+        pair0_calls[0] += 1
+        # Warmup is call 0; pair 0 candidate is call 1 -> corrupt! Later pairs (2..6) are clean!
+        if call_n == 1:
+            return (ref_t + 5.0).to(torch.bfloat16)
+        return ref_t.to(torch.bfloat16)
+
+    pair0_bad = backend_trial.run_lightspeed_comparison(
+        _ref_fn,
+        _pair0_corrupt_cand,
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=torch.bfloat16,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert pair0_bad["verdict"] == "faster"
+    assert pair0_bad["numerical_audit"]["pairs_audited"] == 6
+    assert pair0_bad["numerical_audit"]["failed_pairs"] == [0]
+    assert pair0_bad["numerical_audit"]["passed"] is False
+    assert pair0_bad["accepted"] is False
+
+    # Reference arm A mutating execution state names arm ['A'] accurately in rejection_reasons.
+    def _ref_mutating_arm():
+        clk["i"] += 1
+        clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
+        torch.backends.cudnn.benchmark = not orig_cudnn_bench
+        return ref_t
+
+    ref_mut_rec = backend_trial.run_lightspeed_comparison(
+        _ref_mutating_arm,
+        _clean_cand_fn,
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=torch.bfloat16,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert ref_mut_rec["accepted"] is False
+    assert any("['A']" in r for r in ref_mut_rec["rejection_reasons"])
+
+    # FP16 canary with expected_dtype=None inherits reference dtype (torch.float32) consistently with audit!
+    ref_f32_c = ref_t.to(torch.float32)
+    canary_inf = backend_trial.run_lightspeed_comparison(
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 10.0 + (0.04 if clk["i"] % 2 else -0.04)), ref_f32_c)[2],
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 6.0 + (0.03 if clk["i"] % 2 else -0.03)), ref_f32_c)[2],
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=None,
+        fp16_canary_fn=lambda x: x * 1.0,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert canary_inf["fp16_canary_audit"]["expected_dtype"] == "torch.float32"
+    assert canary_inf["fp16_canary_audit"]["passed"] is True
+
+    # Legacy cuDNN allow_tf32 (True->False AND False->True), mixed matmul TF32, and no-op highest precision!
+    orig_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    with timing.DeviceStateIsolation(sync_cuda=False) as iso_cd1:
+        torch.backends.cudnn.allow_tf32 = not orig_cudnn_tf32
+    assert iso_cd1.report["device_state_restored"] is True
+    assert iso_cd1.report["restore_errors"] == []
+    assert torch.backends.cudnn.allow_tf32 == orig_cudnn_tf32
+    assert bool(torch.backends.cudnn.flags())
+
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        with timing.DeviceStateIsolation(sync_cuda=False) as iso_cd2:
+            torch.backends.cudnn.allow_tf32 = True
+        assert iso_cd2.report["device_state_restored"] is True
+        assert iso_cd2.report["restore_errors"] == []
+        assert torch.backends.cudnn.allow_tf32 is False
+        assert bool(torch.backends.cudnn.flags())
+    finally:
+        torch.backends.cudnn.allow_tf32 = orig_cudnn_tf32
+
+    # Mixed legacy+new matmul inside a single trial restores without leaving RuntimeError in process!
+    with timing.DeviceStateIsolation(sync_cuda=False) as iso_mix:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+    assert iso_mix.report["device_state_restored"] is True
+    assert iso_mix.report["restore_errors"] == []
+    assert torch.get_float32_matmul_precision() == "highest"
+    assert torch.backends.cuda.matmul.allow_tf32 is False
+
+    # No-op set_float32_matmul_precision("highest") does NOT falsely trigger execution_mutated_fields!
+    with timing.DeviceStateIsolation(sync_cuda=False) as iso_noop:
+        torch.set_float32_matmul_precision("highest")
+    assert iso_noop.report["device_state_restored"] is True
+    assert iso_noop.report["execution_mutated_fields"] == []
+
+    # Starting with cuda.matmul.allow_tf32=True (while mkldnn remains IEEE) and mutating to False or medium!
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        with timing.DeviceStateIsolation(sync_cuda=False) as iso_cmm_f:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        assert iso_cmm_f.report["device_state_restored"] is True
+        assert iso_cmm_f.report["restore_errors"] == []
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.get_float32_matmul_precision() == "high"
+
+        with timing.DeviceStateIsolation(sync_cuda=False) as iso_cmm_m:
+            torch.set_float32_matmul_precision("medium")
+        assert iso_cmm_m.report["device_state_restored"] is True
+        assert iso_cmm_m.report["restore_errors"] == []
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = orig_tf32
 
 
 def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path, monkeypatch, capsys):
@@ -1459,6 +1581,7 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     rec = json.loads(record_file.read_text(encoding="utf-8"))
     assert rec["status"] == "measured"
     assert rec["tokens"] == 16
+    assert rec["seconds_precise"] == pytest.approx(0.25)
     assert rec["gpu_clock_state"]["available"] is True
     assert rec["gpu_clock_state"]["clock_locked"] is None
     assert rec["device_state"]["device_state_restored"] is True
@@ -1603,3 +1726,75 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     assert early_div["response_audit"]["divergent_pairs"] == [0]
     assert early_div["response_audit"]["all_exact_match"] is False
     assert early_div["accepted"] is False
+
+    # 6. Runaway / longer output (256 tokens in 2.76s vs 50 tokens in 0.70s: 3.9x slower wall-clock,
+    #    smaller seconds/token via prefill amortization!) MUST be rejected by default!
+    r_idx = [0]
+
+    def _runaway_longer_child(model, settings, prompts, budget, **kwargs):
+        idx = r_idx[0]
+        r_idx[0] += 1
+        is_cand = settings.get("max_num_seqs") == 16
+        toks = 256 if is_cand else 50
+        jitter = 0.005 if idx % 3 == 0 else (-0.004 if idx % 3 == 1 else 0.002)
+        sec = (0.20 + 0.01 * toks) + jitter  # 0.70s for 50 tok vs 2.76s for 256 tok!
+        return {
+            "status": "measured",
+            "tokens": toks,
+            "seconds": round(sec, 3),
+            "seconds_precise": sec,
+            "tokens_per_s": toks / sec,
+            "responses": ["long runaway"] if is_cand else ["short stop"],
+            "device_state": {"device_state_restored": True, "execution_mutated_fields": []},
+        }
+
+    runaway_rec = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4},
+        {"max_num_seqs": 16},
+        ["long prompt"],
+        256,
+        n_pairs=6,
+        trial_runner=_runaway_longer_child,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert runaway_rec["verdict"] == "indistinguishable_within_3sigma"
+    assert runaway_rec["wall_seconds_comparison"]["verdict"] == "slower"
+    assert runaway_rec["token_count_mismatch_pairs"] == [0, 1, 2, 3, 4, 5]
+    assert runaway_rec["accepted"] is False
+
+    # 7. Sub-millisecond seconds_precise is preserved (even when rounded seconds == 0.0) AND
+    #    incomplete response lists ([] vs [] for 2 prompts) MUST fail exact-match audit!
+    sub_idx = [0]
+
+    def _subms_empty_resp_child(model, settings, prompts, budget, **kwargs):
+        idx = sub_idx[0]
+        sub_idx[0] += 1
+        is_cand = settings.get("max_num_seqs") == 16
+        jitter = 2e-5 if idx % 3 == 0 else (-1.5e-5 if idx % 3 == 1 else 0.5e-5)
+        sec_prec = (0.00025 if is_cand else 0.00045) + jitter
+        return {
+            "status": "measured",
+            "tokens": 8,
+            "seconds": round(sec_prec, 3),  # rounds to 0.0!
+            "seconds_precise": sec_prec,
+            "tokens_per_s": 8.0 / sec_prec,
+            "responses": [],  # incomplete: 0 responses for 2 prompts!
+            "device_state": {"device_state_restored": True, "execution_mutated_fields": []},
+        }
+
+    subms_rec = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4},
+        {"max_num_seqs": 16},
+        ["p1", "p2"],
+        32,
+        n_pairs=6,
+        emit_responses=True,
+        require_exact_response_match=True,
+        trial_runner=_subms_empty_resp_child,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert subms_rec["verdict"] == "faster"  # sub-ms seconds_precise preserved!
+    assert subms_rec["response_audit"]["all_exact_match"] is False
+    assert subms_rec["accepted"] is False
