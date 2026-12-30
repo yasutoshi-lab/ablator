@@ -46,6 +46,9 @@ EVICTION_POLICY_ENV = "ABULATOR_EXPERT_OFFLOAD_EVICTION"
 SPECULATIVE_PREFETCH_ENV = "ABULATOR_EXPERT_OFFLOAD_SPECULATIVE_PREFETCH"
 WAVE_WIDTH_ENV = "ABULATOR_EXPERT_OFFLOAD_WAVE_WIDTH"
 CUDA_GRAPH_ENV = "ABULATOR_EXPERT_OFFLOAD_CUDA_GRAPH"
+MOE_SUIKA_ENV = "ABULATOR_MOE_SUIKA"
+MOE_SUIKA_LAYOUT_ENV = "ABULATOR_MOE_SUIKA_LAYOUT"
+MOE_SUIKA_MODE_ENV = "ABULATOR_MOE_SUIKA_MODE"
 MODES = ("hook", "pinned", "pageable")
 OVERLAP_MODES = ("auto", "two_stage", "chunked", "wave", "off")
 VALID_EVICTION_POLICIES = ("anchor_lru", "lru", "static_hot")
@@ -1478,6 +1481,7 @@ def pin_offloaded_experts(
         module._ablator_wave_enabled = False
         module._ablator_wave_width = None
         module._ablator_graph_runner = None
+        module._ablator_moe_suika = None
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
         device_modules.setdefault(device, []).append(module)
@@ -1815,6 +1819,17 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
                     h._prefetched_tensors = None
                     h._prefetch_stream = None
     for _, mod in _select_target_modules(model, module):
+        if getattr(mod, "_ablator_moe_suika", None) is not None:
+            from .moe_suika import MoESuikaPhaseBoundaryError
+
+            raise MoESuikaPhaseBoundaryError(
+                "sync_hot_experts() was invoked while Phase-4 MoE-Suika lossless BF16 offload is active on "
+                f"{getattr(mod, '_ablator_module_name', type(mod).__name__)}. MoE-Suika requires frozen Phase 4 "
+                "weights and is incompatible with Phase 3 weight edits/undo; call disable_moe_suika_offload(model) "
+                "before modifying weights (issue #1416).",
+                phase="phase3",
+                reason="weight_edit_sync_while_moe_suika_active",
+            )
         pinned_host_resynced += _ensure_pinned_host_coherent(mod)
         pool = getattr(mod, "_ablator_staging", None)
         if pool is not None:
@@ -2090,6 +2105,7 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
     released_bytes = clear_hot_experts(model)["released_bytes"]
     released_bytes += clear_anchor_slots(model)["released_bytes"]
     released_bytes += disable_two_split_cuda_graph(model, clear_record=True)["released_bytes"]
+    released_bytes += disable_moe_suika_offload(model, clear_record=True)["released_bytes"]
     seen_pools: set[int] = set()
     unpinned_modules = 0
 
@@ -2102,6 +2118,7 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
             delattr(module, "_ablator_staging")
         for attr in ("_ablator_hot", "_ablator_anchor", "_ablator_pinned_meta", "_ablator_host_bindings",
                      "_ablator_wave_enabled", "_ablator_wave_width", "_ablator_graph_runner",
+                     "_ablator_moe_suika",
                      "_ablator_freq_counts", "_ablator_freq_enabled",
                      "_ablator_module_name", "_ablator_full_aligned_bytes", "_ablator_next_expert"):
             if hasattr(module, attr):
@@ -2128,7 +2145,8 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
         model_pools.clear()
         delattr(model, "_ablator_staging_pools")
     for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record",
-                 "_ablator_two_split_graph_record", "_ablator_offload_policy"):
+                 "_ablator_two_split_graph_record", "_ablator_offload_policy",
+                 "_ablator_moe_suika_record"):
         if hasattr(model, attr):
             delattr(model, attr)
 
@@ -2146,6 +2164,7 @@ def release_runtime_buffers(model: Any) -> dict[str, int]:
     hot = clear_hot_experts(model)
     anchors = clear_anchor_slots(model)
     graphs = disable_two_split_cuda_graph(model, clear_record=False)
+    suika = disable_moe_suika_offload(model, clear_record=False)
     failed = release_after_failed_forward(model)
     seen_pools: set[int] = set()
     staging_bytes = 0
@@ -2168,6 +2187,7 @@ def release_runtime_buffers(model: Any) -> dict[str, int]:
         "hot_bytes": int(hot["released_bytes"]),
         "anchor_bytes": int(anchors["released_bytes"]),
         "graph_bytes": int(graphs["released_bytes"]),
+        "moe_suika_bytes": int(suika["released_bytes"]),
         "staging_bytes": int(staging_bytes),
         "modules_offloaded": int(failed["modules_offloaded"]),
         "prefetches_dropped": int(failed["prefetches_dropped"]),
@@ -2478,6 +2498,8 @@ def _try_enqueue_next_layer_prefetch(
         return
     next_runner = getattr(next_mod, "_ablator_graph_runner", None)
     if next_runner is not None and getattr(next_runner, "active", False):
+        return
+    if getattr(next_mod, "_ablator_moe_suika", None) is not None:
         return
     next_count = int(next_mod._parameters[next_state["names"][0]].shape[0])
     if next_count <= 0 or total_assignments < 4 * next_count:
@@ -3846,6 +3868,32 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     if os.environ.get(EVICTION_POLICY_ENV) or os.environ.get(SPECULATIVE_PREFETCH_ENV):
         validate_offload_policy(oversubscribed=_module_is_oversubscribed(self))
 
+    # Phase-4-only MoE-Suika lossless BF16 draft-conditioned residual offload path (issue #1416).
+    suika_state: _ModuleMoESuikaState | None = getattr(self, "_ablator_moe_suika", None)
+    if suika_state is not None:
+        if self.training or needs_autograd_lifetime:
+            from .moe_suika import MoESuikaPhaseBoundaryError
+
+            raise MoESuikaPhaseBoundaryError(
+                "MoE-Suika lossless BF16 offload cannot execute under training mode or autograd-tracked inputs; "
+                "it is strictly restricted to frozen Phase 4 evaluation/serving (issue #1416).",
+                phase="phase3",
+                reason="training_or_autograd_during_moe_suika_forward",
+            )
+        return _moe_suika_routed_forward(
+            self,
+            suika_state,
+            hidden_states,
+            top_k_index,
+            args,
+            kwargs,
+            state=state,
+            device=device,
+            count=count,
+            hot_pool=hot_pool,
+            anchor_slot=anchor_slot,
+        )
+
     # Per-layer 2-split CUDA Graph fast dispatch for matching static decode shape (ESPA/LUMI, issue #1415).
     # Disabled under --deterministic-audit so decode & prefill never diverge across execution paths (#1266).
     if (
@@ -4320,3 +4368,532 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             self.num_experts = saved_num_experts
         for pname, source in held.items():
             self._parameters[pname] = source
+
+
+class _ModuleMoESuikaState:
+    """Per-module Phase-4 MoE-Suika W4 draft + compressed BF16 residual sidecars & live telemetry (issue #1416)."""
+
+    def __init__(
+        self,
+        *,
+        module_name: str,
+        layout: str,
+        mode: str,
+        verify_sha256: bool,
+        entries: dict[str, list[tuple[Any, Any]]],
+    ) -> None:
+        self.module_name = module_name
+        self.layout = layout
+        self.mode = mode
+        self.verify_sha256 = bool(verify_sha256)
+        # entries[param_name][expert_id] = (W4Draft, SuikaEncodedTensor)
+        self.entries = entries
+        self.w4_draft_bytes = sum(
+            draft.total_bytes for per_e in entries.values() for draft, _ in per_e
+        )
+        self.compressed_sidecar_bytes = sum(
+            enc.compressed_bytes for per_e in entries.values() for _, enc in per_e
+        )
+        self.uncompressed_bf16_bytes = sum(
+            enc.uncompressed_bytes for per_e in entries.values() for _, enc in per_e
+        )
+        self.experts_encoded = sum(len(per_e) for per_e in entries.values())
+        self.experts_verified = 0
+        self.sha256_all_match = True
+
+        # Live runtime transfer & restore counters.
+        self.baseline_bf16_h2d_bytes = 0
+        self.suika_h2d_bytes = 0
+        self.experts_restored = 0
+        self.hot_or_anchor_hits = 0
+        self.sha256_checks_passed = 0
+        self.restore_seconds_total = 0.0
+
+    @property
+    def total_bytes(self) -> int:
+        return int(self.w4_draft_bytes + self.compressed_sidecar_bytes)
+
+    def reset_stats(self) -> None:
+        self.baseline_bf16_h2d_bytes = 0
+        self.suika_h2d_bytes = 0
+        self.experts_restored = 0
+        self.hot_or_anchor_hits = 0
+        self.sha256_checks_passed = 0
+        self.restore_seconds_total = 0.0
+
+    def restore_expert_tensor(self, pname: str, expert_id: int, device: torch.device) -> torch.Tensor:
+        from .moe_suika import restore_bf16_tensor
+
+        draft, encoded = self.entries[pname][expert_id]
+        t0 = time.perf_counter()
+        restored = restore_bf16_tensor(encoded, draft, device=device, verify_sha256=self.verify_sha256)
+        self.restore_seconds_total += time.perf_counter() - t0
+        self.baseline_bf16_h2d_bytes += int(encoded.uncompressed_bytes)
+        self.suika_h2d_bytes += int(encoded.compressed_bytes)
+        self.experts_restored += 1
+        if self.verify_sha256:
+            self.sha256_checks_passed += 1
+        return restored
+
+    def release(self) -> int:
+        released = self.total_bytes
+        self.entries.clear()
+        self.w4_draft_bytes = 0
+        self.compressed_sidecar_bytes = 0
+        self.uncompressed_bf16_bytes = 0
+        return released
+
+
+def _moe_suika_routed_forward(
+    module: Any,
+    suika_state: _ModuleMoESuikaState,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    state: dict[str, Any],
+    device: torch.device,
+    count: int,
+    hot_pool: _ModuleHotExperts | None,
+    anchor_slot: _LayerAnchorSlot | None,
+) -> Any:
+    """Phase-4 MoE-Suika routed forward restoring cold routed BF16 experts bit-exactly from compressed sidecars."""
+    picked_t = torch.unique(top_k_index)
+    picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
+    n_picked = int(picked_t.numel())
+
+    hot_slot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else None
+    has_anchor = anchor_slot is not None and bool(anchor_slot.buffers)
+    anchor_eid = anchor_slot.anchor_expert_id if has_anchor else None
+
+    held: dict[str, Any] = {}
+    had_num_experts = hasattr(module, "num_experts")
+    saved_num_experts = getattr(module, "num_experts", None)
+
+    try:
+        dev_hidden = hidden_states.to(device)
+        dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+        if n_picked == 0:
+            for pname in state["names"]:
+                source = module._parameters[pname]
+                held[pname] = source
+                buf = torch.zeros(source.shape, dtype=source.dtype, device=device)
+                module._parameters[pname] = torch.nn.Parameter(buf, requires_grad=False)
+            _record_execution_path(module, f"moe_suika_{suika_state.mode}")
+            return module._ablator_forward(dev_hidden, top_k_index, *dev_args, **kwargs)
+
+        picked_ids = picked_t.tolist()
+        for p_idx, pname in enumerate(state["names"]):
+            source = module._parameters[pname]
+            held[pname] = source
+            buf = torch.empty((n_picked, *source.shape[1:]), dtype=source.dtype, device=device)
+            for dst, eid in enumerate(picked_ids):
+                if hot_slot_map is not None and eid in hot_slot_map and hot_pool is not None:
+                    buf[dst].copy_(hot_pool.resident[pname][hot_slot_map[eid]], non_blocking=False)
+                    if p_idx == 0:
+                        suika_state.hot_or_anchor_hits += 1
+                elif has_anchor and eid == anchor_eid and anchor_slot is not None and pname in anchor_slot.buffers:
+                    buf[dst].copy_(anchor_slot.buffers[pname][0], non_blocking=False)
+                    if p_idx == 0:
+                        suika_state.hot_or_anchor_hits += 1
+                else:
+                    restored = suika_state.restore_expert_tensor(pname, eid, device)
+                    buf[dst].copy_(restored, non_blocking=False)
+            module._parameters[pname] = torch.nn.Parameter(buf, requires_grad=False)
+
+        remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
+        remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
+        in_range = (top_k_index >= 0) & (top_k_index < count)
+        fwd_index = torch.where(
+            in_range,
+            remap[top_k_index.clamp(0, count - 1)],
+            torch.where(
+                top_k_index == count,
+                torch.full_like(top_k_index, n_picked),
+                top_k_index,
+            ),
+        )
+        if had_num_experts:
+            module.num_experts = n_picked
+        _record_execution_path(module, f"moe_suika_{suika_state.mode}")
+        return module._ablator_forward(dev_hidden, fwd_index, *dev_args, **kwargs)
+    finally:
+        if had_num_experts:
+            module.num_experts = saved_num_experts
+        for pname, source in held.items():
+            module._parameters[pname] = source
+
+
+def _estimate_non_expert_trunk_bytes(model: Any, pinned_modules: list[tuple[str, Any]]) -> int:
+    """Estimate total non-expert parameter bytes on ``model`` (excluding pinned routed expert modules)."""
+    if not hasattr(model, "modules"):
+        return 0
+    expert_param_ptrs: set[int] = set()
+    for _, mod in pinned_modules:
+        for p in mod.parameters(recurse=False):
+            expert_param_ptrs.add(int(p.data_ptr()))
+    seen_ptrs: set[int] = set()
+    total = 0
+    for p in model.parameters():
+        ptr = int(p.data_ptr())
+        if ptr in expert_param_ptrs or ptr in seen_ptrs:
+            continue
+        seen_ptrs.add(ptr)
+        total += int(p.numel() * p.element_size())
+    return total
+
+
+def disable_moe_suika_offload(model: Any, *, clear_record: bool = True) -> dict[str, int]:
+    """Detach and release Phase-4 MoE-Suika drafts & sidecars across all pinned modules on ``model`` (issue #1416)."""
+    disabled = 0
+    released_bytes = 0
+    for _, mod in _iter_pinned_modules(model):
+        st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
+        if st is not None:
+            released_bytes += st.release()
+            mod._ablator_moe_suika = None
+            disabled += 1
+    if clear_record and hasattr(model, "_ablator_moe_suika_record"):
+        delattr(model, "_ablator_moe_suika_record")
+    return {"modules": disabled, "released_bytes": int(released_bytes)}
+
+
+def reset_moe_suika_stats(model: Any) -> None:
+    """Reset live MoE-Suika H2D transfer and restore counters across all enabled modules (issue #1416)."""
+    for _, mod in _iter_pinned_modules(model):
+        st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
+        if st is not None:
+            st.reset_stats()
+
+
+def get_moe_suika_stats(model: Any) -> dict[str, Any]:
+    """Aggregate live MoE-Suika H2D bytes, compression savings, restore counts, and SHA-256 checks (issue #1416)."""
+    enabled_modules = 0
+    baseline_h2d = 0
+    suika_h2d = 0
+    experts_restored = 0
+    hot_or_anchor_hits = 0
+    sha256_passed = 0
+    restore_s = 0.0
+    w4_draft_bytes = 0
+    sidecar_bytes = 0
+    uncompressed_bytes = 0
+    modes: set[str] = set()
+    layouts: set[str] = set()
+
+    for _, mod in _iter_pinned_modules(model):
+        st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
+        if st is None:
+            continue
+        enabled_modules += 1
+        baseline_h2d += int(st.baseline_bf16_h2d_bytes)
+        suika_h2d += int(st.suika_h2d_bytes)
+        experts_restored += int(st.experts_restored)
+        hot_or_anchor_hits += int(st.hot_or_anchor_hits)
+        sha256_passed += int(st.sha256_checks_passed)
+        restore_s += float(st.restore_seconds_total)
+        w4_draft_bytes += int(st.w4_draft_bytes)
+        sidecar_bytes += int(st.compressed_sidecar_bytes)
+        uncompressed_bytes += int(st.uncompressed_bf16_bytes)
+        modes.add(st.mode)
+        layouts.add(st.layout)
+
+    bytes_saved = baseline_h2d - suika_h2d
+    reduction_ratio = (bytes_saved / float(baseline_h2d)) if baseline_h2d > 0 else 0.0
+    return {
+        "enabled_modules": enabled_modules,
+        "modes": sorted(modes),
+        "layouts": sorted(layouts),
+        "w4_draft_bytes": w4_draft_bytes,
+        "compressed_sidecar_bytes": sidecar_bytes,
+        "uncompressed_bf16_bytes": uncompressed_bytes,
+        "baseline_bf16_h2d_bytes": baseline_h2d,
+        "suika_h2d_bytes": suika_h2d,
+        "h2d_bytes_saved": bytes_saved,
+        "h2d_reduction_ratio": round(reduction_ratio, 6),
+        "experts_restored": experts_restored,
+        "hot_or_anchor_hits": hot_or_anchor_hits,
+        "sha256_checks_passed": sha256_passed,
+        "restore_seconds_total": round(restore_s, 6),
+    }
+
+
+def get_moe_suika_record(model: Any) -> dict[str, Any] | None:
+    """Return the recorded Phase-4 MoE-Suika configuration, probe, and VRAM guard provenance on ``model``."""
+    rec = getattr(model, "_ablator_moe_suika_record", None)
+    if rec is None:
+        return None
+    out = dict(rec)
+    out["stats"] = get_moe_suika_stats(model)
+    return out
+
+
+def enable_moe_suika_offload(
+    model: Any,
+    *,
+    phase: str = "phase4",
+    editing_active: bool = False,
+    mutable_weights: bool = False,
+    weights_frozen: bool = True,
+    layout: str = "marlin_g128",
+    scale_dtype: str | None = None,
+    mode: str = "auto",
+    cache_hit_rate_h0: float = 0.5,
+    pcie_bandwidth_bps: float | None = None,
+    r_io_threshold: float = 1.0,
+    total_vram_bytes: int | None = None,
+    available_vram_bytes: int | None = None,
+    trunk_bytes: int | None = None,
+    kv_cache_bytes: int | None = None,
+    headroom_bytes: int | None = None,
+    trunk_already_resident: bool = False,
+    batch_size: int = 1,
+    max_seq_len: int = 16384,
+    enforce_vram_budget: bool = True,
+    verify_sha256: bool = True,
+    sidecar_dir: str | os.PathLike[str] | None = None,
+    measure_pcie_bw_fn: Any = None,
+    measure_decode_fn: Any = None,
+) -> dict[str, Any]:
+    """Opt-in Phase-4-only MoE-Suika lossless BF16 compressed expert offload on pinned MoE modules (issue #1416).
+
+    1. Enforces the strict Phase-4-only boundary (refuses Phase 3 / editing / mutable weights with
+       ``MoESuikaPhaseBoundaryError`` documenting all 4 structural barriers).
+    2. Computes the exact W4 draft VRAM footprint across eligible BF16 pinned expert modules and runs
+       ``check_moe_suika_vram_budget``; when ``enforce_vram_budget=True`` and VRAM is insufficient, cleanly falls
+       back to standard BF16 offload without enabling MoE-Suika.
+    3. When ``mode="auto"``, runs the startup ``R_io`` probe to select ``compact`` vs ``parallel``.
+    4. Builds per-expert W4 drafts and lossless BF16 residual sidecars (optionally persisting them to
+       ``sidecar_dir``), verifies 16-bit SHA-256 bit-exactness, and wires ``_routed_forward`` to restore cold
+       routed experts from compressed sidecars.
+    """
+    from pathlib import Path
+
+    from . import moe_suika
+
+    # 1. Strict Phase-4-only boundary check (ALWAYS runs first, hard refusal on violations).
+    boundary = moe_suika.require_phase4_boundary(
+        phase=phase,
+        editing_active=editing_active,
+        mutable_weights=mutable_weights,
+        weights_frozen=weights_frozen,
+        model=model,
+    )
+
+    norm_layout = str(layout).strip().lower()
+    if norm_layout not in moe_suika.SUPPORTED_LAYOUTS:
+        raise ValueError(f"Unsupported layout {layout!r}; expected one of {moe_suika.SUPPORTED_LAYOUTS}")
+    norm_mode = str(mode).strip().lower()
+    if norm_mode not in ("auto", *moe_suika.SUPPORTED_FORMATS):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'auto' or one of {moe_suika.SUPPORTED_FORMATS}")
+
+    # Cleanly detach any prior MoE-Suika state before reconfiguring.
+    disable_moe_suika_offload(model, clear_record=True)
+
+    pinned = _iter_pinned_modules(model)
+    eligible: list[tuple[str, Any]] = []
+    skipped_modules: dict[str, str] = {}
+    estimated_draft_bytes = 0
+
+    for name, mod in pinned:
+        state = mod._ablator_pinned
+        dtypes = {mod._parameters[p].dtype for p in state["names"]}
+        if dtypes != {torch.bfloat16}:
+            skipped_modules[name] = f"non_bf16_dtype({sorted(str(d) for d in dtypes)})"
+            continue
+        eligible.append((name, mod))
+        for pname in state["names"]:
+            p = mod._parameters[pname]
+            num_e = int(p.shape[0])
+            per_e_numel = int(p[0].numel()) if num_e > 0 else 0
+            estimated_draft_bytes += num_e * moe_suika.estimate_w4_draft_bytes(per_e_numel, layout=norm_layout)
+
+    if not eligible:
+        rec = {
+            "rule": "moe_suika_phase4_offload_v1",
+            "reference": "arXiv:2612.32217",
+            "enabled": False,
+            "phase_boundary": boundary,
+            "layout": norm_layout,
+            "selected_mode": "standard_bf16_offload",
+            "fallback_mode": "standard_bf16_offload",
+            "reason": "no_eligible_bf16_pinned_expert_modules",
+            "modules": 0,
+            "skipped_modules": skipped_modules,
+            "vram_budget": None,
+            "probe": None,
+            "experts_encoded": 0,
+            "experts_verified": 0,
+            "sha256_all_match": True,
+        }
+        model._ablator_moe_suika_record = rec
+        return rec
+
+    # 2. Host VRAM budget guard (W4 draft + trunk + long-context KV + staging + headroom).
+    eff_trunk = _estimate_non_expert_trunk_bytes(model, pinned) if trunk_bytes is None else int(trunk_bytes)
+    eff_headroom = (
+        moe_suika.DEFAULT_VRAM_HEADROOM_BYTES if headroom_bytes is None else int(headroom_bytes)
+    )
+    staging_total = sum(
+        p.total_bytes for p in (getattr(model, "_ablator_staging_pools", None) or {}).values()
+    )
+    first_dev = eligible[0][1]._ablator_pinned["device"]
+    vram_check = moe_suika.check_moe_suika_vram_budget(
+        w4_draft_bytes=estimated_draft_bytes,
+        total_vram_bytes=total_vram_bytes,
+        available_vram_bytes=available_vram_bytes,
+        trunk_bytes=eff_trunk,
+        kv_cache_bytes=kv_cache_bytes,
+        staging_bytes=staging_total,
+        headroom_bytes=eff_headroom,
+        trunk_already_resident=trunk_already_resident,
+        model=model,
+        batch_size=batch_size,
+        max_seq_len=max_seq_len,
+        device=first_dev,
+    )
+    if enforce_vram_budget and not vram_check["fits"]:
+        rec = {
+            "rule": "moe_suika_phase4_offload_v1",
+            "reference": "arXiv:2612.32217",
+            "enabled": False,
+            "phase_boundary": boundary,
+            "layout": norm_layout,
+            "selected_mode": "standard_bf16_offload",
+            "fallback_mode": "standard_bf16_offload",
+            "reason": str(vram_check["reason"]),
+            "modules": 0,
+            "skipped_modules": skipped_modules,
+            "vram_budget": vram_check,
+            "probe": None,
+            "experts_encoded": 0,
+            "experts_verified": 0,
+            "sha256_all_match": True,
+        }
+        model._ablator_moe_suika_record = rec
+        return rec
+
+    # 3. Startup probe R_io mode selection (when mode == "auto").
+    probe_dict: dict[str, Any] | None = None
+    if norm_mode == "auto":
+        first_mod = eligible[0][1]
+        first_pname = first_mod._ablator_pinned["names"][0]
+        sample_w = first_mod._parameters[first_pname].data[0]
+        probe_res = moe_suika.probe_suika_codec_mode(
+            sample_weights=sample_w,
+            layout=norm_layout,
+            scale_dtype=scale_dtype,
+            cache_hit_rate_h0=cache_hit_rate_h0,
+            pcie_bandwidth_bps=pcie_bandwidth_bps,
+            threshold=r_io_threshold,
+            device=first_dev,
+            measure_pcie_bw_fn=measure_pcie_bw_fn,
+            measure_decode_fn=measure_decode_fn,
+        )
+        selected_mode = probe_res.selected_mode
+        probe_dict = probe_res.to_dict()
+    else:
+        selected_mode = norm_mode
+
+    # 4. Build per-expert W4 drafts & lossless BF16 residual sidecars + SHA-256 verification.
+    sidecar_root = Path(sidecar_dir) if sidecar_dir is not None else None
+    saved_sidecars = 0
+    total_draft_bytes = 0
+    total_compressed_bytes = 0
+    total_uncompressed_bytes = 0
+    total_experts_encoded = 0
+    total_experts_verified = 0
+    all_sha_match = True
+
+    for name, mod in eligible:
+        state = mod._ablator_pinned
+        # Clear any stale raw-BF16 prefetch for this module.
+        pool = getattr(mod, "_ablator_staging", None)
+        if pool is not None:
+            pool.clear_prefetch()
+
+        entries: dict[str, list[tuple[Any, Any]]] = {}
+        mod_verified = 0
+        safe_mod = name.replace("/", "_").replace("..", "_")
+        for pname in state["names"]:
+            param = mod._parameters[pname]
+            num_e = int(param.shape[0])
+            per_e_list: list[tuple[Any, Any]] = []
+            for eid in range(num_e):
+                expert_w = param.data[eid]
+                tname = f"{name}.{pname}[{eid}]"
+                encoded, draft = moe_suika.encode_bf16_residual(
+                    expert_w,
+                    fmt=selected_mode,
+                    layout=norm_layout,
+                    scale_dtype=scale_dtype,
+                    tensor_name=tname,
+                )
+                if sidecar_root is not None:
+                    sc_path = sidecar_root / f"{safe_mod}__{pname}__expert_{eid:04d}.suika"
+                    moe_suika.save_sidecar(sc_path, encoded)
+                    saved_sidecars += 1
+                if verify_sha256:
+                    restored_u16 = moe_suika.restore_bf16_u16(encoded, draft, verify_sha256=True)
+                    orig_u16, _, _ = moe_suika.bf16_to_raw_u16(expert_w)
+                    if restored_u16.reshape(-1).tobytes() != orig_u16.tobytes():
+                        all_sha_match = False
+                        raise moe_suika.MoESuikaIntegrityError(
+                            f"MoE-Suika build verification failed 16-bit equality on {tname}"
+                        )
+                    mod_verified += 1
+                per_e_list.append((draft, encoded))
+            entries[pname] = per_e_list
+
+        mod_state = _ModuleMoESuikaState(
+            module_name=name,
+            layout=norm_layout,
+            mode=selected_mode,
+            verify_sha256=verify_sha256,
+            entries=entries,
+        )
+        mod_state.experts_verified = mod_verified
+        mod_state.sha256_all_match = all_sha_match
+        mod._ablator_moe_suika = mod_state
+
+        total_draft_bytes += mod_state.w4_draft_bytes
+        total_compressed_bytes += mod_state.compressed_sidecar_bytes
+        total_uncompressed_bytes += mod_state.uncompressed_bf16_bytes
+        total_experts_encoded += mod_state.experts_encoded
+        total_experts_verified += mod_verified
+
+    total_numel = total_uncompressed_bytes // 2
+    avg_bpw = (total_compressed_bytes * 8.0 / total_numel) if total_numel > 0 else 0.0
+    h2d_red = (
+        1.0 - (total_compressed_bytes / float(total_uncompressed_bytes))
+        if total_uncompressed_bytes > 0
+        else 0.0
+    )
+
+    rec = {
+        "rule": "moe_suika_phase4_offload_v1",
+        "reference": "arXiv:2612.32217",
+        "enabled": True,
+        "phase_boundary": boundary,
+        "layout": norm_layout,
+        "selected_mode": selected_mode,
+        "fallback_mode": None,
+        "reason": "enabled_phase4_moe_suika",
+        "modules": len(eligible),
+        "skipped_modules": skipped_modules,
+        "vram_budget": vram_check,
+        "probe": probe_dict,
+        "w4_draft_bytes": int(total_draft_bytes),
+        "compressed_sidecar_bytes": int(total_compressed_bytes),
+        "uncompressed_bf16_bytes": int(total_uncompressed_bytes),
+        "average_bpw": round(avg_bpw, 4),
+        "h2d_reduction_ratio": round(h2d_red, 6),
+        "experts_encoded": int(total_experts_encoded),
+        "experts_verified": int(total_experts_verified),
+        "sha256_all_match": bool(all_sha_match),
+        "saved_sidecars": int(saved_sidecars),
+        "sidecar_dir": (None if sidecar_root is None else str(sidecar_root)),
+    }
+    model._ablator_moe_suika_record = rec
+    return rec
