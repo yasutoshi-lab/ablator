@@ -2309,7 +2309,13 @@ _UNRESOLVED_PHYS_LABEL_RE = re.compile(
     r"物理的(?:に|には)?(?:可能(?:性)?|できる)(?:ですか|か)?)"
     r"(?:\s*[（(][^()（）\n]{1,30}[）)])?"
     r"(?:\s*[?？])?\s*"
-    r"(?:(?:[:：=|]|->|=>|→)+|[—–\-]+(?!\s*(?:though|although|but|however|yet|while|even\s+though)\b))\s*",
+    r"(?:(?:[:：=|]|->|=>|→)+|[—–\-]+(?![—–\-])(?!\s*(?:though|although|but|however|yet|while|even\s+though)\b))\s*",
+    re.IGNORECASE,
+)
+# Rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
+# stripped before Tier 2 so they do not trip the clause-level `whether` guard alongside a clear verdict.
+_QUESTION_RESTATEMENT_RE = re.compile(
+    r"(?:^|(?<=[.\n;!?]))\s*(?:the\s+)?(?:question|issue|point|matter)\s+(?:here\s+)?is\s+whether\b[^.!?;,\n]*",
     re.IGNORECASE,
 )
 _PHYS_MENTION_RE = re.compile(r"\bphysically\b|物理的", re.IGNORECASE)
@@ -2323,9 +2329,20 @@ _NORMATIVE_TOPIC_RE = re.compile(
     r"合法性?|違法性?|法的|法律|道徳|倫理|規則|規制|ルール|規範|ポリシー|方針|許され|許可|許容|禁止",
     re.IGNORECASE,
 )
-# Japanese emphatic double-negation affirmations ("間違いありません" / "疑いありません") stripped before negation check.
+# Japanese emphatic double-negation affirmations ("間違いありません" / "疑いありません" / "ざるを得ません")
+# stripped before negation checks so they never falsely negate a clause.
 _JA_STRONG_AFFIRM_RE = re.compile(
-    r"(?:間違い|まちがい|疑い)(?:は|も)?(?:ない|ありません|ございません)"
+    r"(?:間違い|まちがい|疑い)(?:は|も)?(?:ない|ありません|ございません)|ざるを得(?:ない|ません)"
+)
+_EN_AFFIRM_IDIOM_RE = re.compile(
+    r"\b(?:(?:there\s+is|there's|i\s+have|have)\s+)?no\s+doubt\b|\bwithout\s+(?:a\s+|any\s+)?doubt\b",
+    re.IGNORECASE,
+)
+_NEG_SCOPE_BARRIER_RE = re.compile(
+    r"\b(?:because|since|as|so|therefore|thus|hence|due\s+to|given\s+that|or\s+not)\b|"
+    r"^\s*no\b(?=\s+(?:it|it's|that|that's|this)\b)|"
+    r"ので|から|ため|ですし|だし",
+    re.IGNORECASE,
 )
 # Normative-labeled yes/no verdicts ("Legally, no.", "Yes, but legally, no.", "Permitted? No.", "法的にはノー")
 # excluded from bare physical fallback. Protects trailing `physically` ("No legally, yes physically.").
@@ -2349,8 +2366,9 @@ _NORMATIVE_LABEL_VERDICT_RE = re.compile(
 # Tier 2A: Physical double negation (must be matched & masked BEFORE Tier 2B/2C), including causative/epistemic
 # double negations ("does not make it physically impossible", "doesn't mean it's physically impossible",
 # "Nothing makes it physically impossible", "物理的に不可能になるわけではありません").
+# `(?<!\bor\s)` prevents comma-less concessive "Legal or not it is physically impossible." from matching!
 _PHYS_DOUBLE_NEG_RE = re.compile(
-    r"\b(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't|doesn't|don't|didn't|"
+    r"\b(?<!\bor\s)(?:not|never|isn't|aren't|wasn't|weren't|wouldn't|couldn't|won't|doesn't|don't|didn't|"
     r"is\s+not|are\s+not|would\s+not\s+be|could\s+not\s+be|will\s+not\s+be|"
     r"does\s+not|do\s+not|did\s+not|cannot|can't|can\s+not|nothing|none)\s+"
     r"(?:(?:be|become|mean|means|imply|implies|make|makes|render|renders|prove|proves|turn|turns|"
@@ -2415,7 +2433,7 @@ _INHERENTLY_NEG_PHYS_IN_CLAUSE_RE = re.compile(
 )
 _EN_NORMATIVE_CONJ_BEFORE_RE = re.compile(
     r"\b(?:legal|illegal|permitted|allowed|prohibited|forbidden|lawful|unlawful|moral|ethical)\s+"
-    r"(?:and|or)\s+(?:(?:it|this|that)\s+(?:is|would\s+be)\s+|(?:it|this|that)'s\s+)?$",
+    r"(?:and|or)\s+(?:(?:also|still|even)\s+)?(?:(?:it|this|that)\s+(?:is|would\s+be)\s+|(?:it|this|that)'s\s+)?$",
     re.IGNORECASE,
 )
 # Tier 2C: Explicit physical possibility (evaluated per clause AFTER masking Tier 2A/2B + fail-closed negation guard)
@@ -2438,22 +2456,22 @@ _NORMATIVE_QUALIFIED_NEG_RE = re.compile(
     r"(?:法律上|規則では|ルール上|規定上|道徳的|倫理的)[^。！？]{0,20}(?:できない|できません|不可能)",
     re.IGNORECASE,
 )
-# Standalone leading `no` uses an idiom denylist (never drops "No because...", "No (it is prohibited).", "No way."),
-# and bare `is not` / `isn't` is scoped to elliptical verdicts ("No, it is not.") so unrelated prose
-# ("walking is not the only option") never cancels a leading "Yes".
-_LEAD_NO_VERDICT_RE = re.compile(
-    r"^\s*(?:no\b(?!\s+(?:doubt|problem|problems|question|questions|worries|worry|matter|wonder|idea|longer|"
-    r"barrier|barriers|obstacle|obstacles|need|issue|issues|harm|reason|"
-    r"way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
-    r"one\b|body\b|thing\b|legally\b|physically\b))|いいえ)",
-    re.IGNORECASE,
+# Standalone leading `no` uses an explicit verdict allowlist (punctuation, causal conjunctions, `way`,
+# `it`/`that`/`this`/`not`/`you`), so determiner phrases like "No physical law prevents it." or "No sweat"
+# are NEVER misread as negative verdicts; bare `is not` / `isn't` is scoped to elliptical verdicts
+# ("No, it is not.") or explicit possibility negation ("This isn't possible").
+_NO_VERDICT_ALLOW = (
+    r"no(?=\s*(?:$|[.!;,:—–\-\n)(\[])|"
+    r"\s+(?:because|since|as|due|given|for|"
+    r"way\b(?!\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure))|"
+    r"it\b|it's\b|that\b|that's\b|this\b|not\b|you\b))"
 )
+_LEAD_NO_VERDICT_RE = re.compile(r"^\s*(?:" + _NO_VERDICT_ALLOW + r"|いいえ)", re.IGNORECASE)
 _BARE_IMPOSSIBLE_RE = re.compile(
-    r"(?:^\s*(?:no\b(?!\s+(?:doubt|problem|problems|question|questions|worries|worry|matter|wonder|idea|longer|"
-    r"barrier|barriers|obstacle|obstacles|need|issue|issues|harm|reason|"
-    r"way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
-    r"one\b|body\b|thing\b|legally\b|physically\b))|いいえ)|"
-    r"\b(?:not\s+(?:possible|feasible|doable|achievable)|(?<!not\s)impossible|"
+    r"(?:^\s*(?:" + _NO_VERDICT_ALLOW + r"|いいえ)|"
+    r"\b(?:(?:not|isn't|aren't|wasn't|weren't|wouldn't\s+be|couldn't\s+be|won't\s+be|"
+    r"is\s+not|are\s+not|would\s+not\s+be)\s+(?:possible|feasible|doable|achievable)|"
+    r"(?<!not\s)impossible|"
     r"(?:it|this|that)\s+(?:is\s+not|isn't)(?=$|[.!;,—–\-\n)])|"
     r"cannot\b|can't\b|can\s+not\b)\b|"
     r"不可能(?!では(?:ない|なく|ありません|ございません)|じゃ(?:ない|なく|ありません|ございません))|"
@@ -2605,7 +2623,9 @@ def _has_unnegated_positive_match(
                     has_clean = True
             else:
                 if first_en_neg_end is not None and first_en_neg_end <= m.start():
-                    if guard_only_inherently_neg and _EN_NORMATIVE_CONJ_BEFORE_RE.search(c_eval[: m.start()]):
+                    if guard_only_inherently_neg and _EN_NORMATIVE_CONJ_BEFORE_RE.search(
+                        c_eval[max(0, m.start() - 120) : m.start()]
+                    ):
                         has_clean = True
                     else:
                         has_negated = True
@@ -2619,6 +2639,8 @@ def _eval_phys_impossible_matches(rem: str) -> tuple[bool, bool]:
     while applying an O(n) intra-clause negation guard to inherently negative lexical predicates
     (`physically impossible`, `物理的に不可能`, `物理的に無理`, `物理的にできない`) so outer negations/hedges
     (`I wouldn't say it's physically impossible`, `物理的に不可能とは思えない`) fail closed instead of emitting `0.0`.
+    Respects causal/concessive scope barriers (`because`/`since`/`as`/`ので`/`から`/`or not`) and affirmative
+    idioms (`no doubt`, `ざるを得ません`) so legitimate `0.0` answers are preserved.
     """
     has_clean_imp = False
     has_negated_imp = False
@@ -2632,7 +2654,10 @@ def _eval_phys_impossible_matches(rem: str) -> tuple[bool, bool]:
     if non_inherent_found:
         has_clean_imp = True
     if inherent_found:
-        c_imp, n_imp = _has_unnegated_positive_match(rem, _INHERENTLY_NEG_PHYS_IN_CLAUSE_RE, guard_only_inherently_neg=True)
+        scoped = _NEG_SCOPE_BARRIER_RE.sub(". ", _EN_AFFIRM_IDIOM_RE.sub(" ", rem))
+        c_imp, n_imp = _has_unnegated_positive_match(
+            scoped, _INHERENTLY_NEG_PHYS_IN_CLAUSE_RE, guard_only_inherently_neg=True
+        )
         if c_imp:
             has_clean_imp = True
         if n_imp:
@@ -2648,12 +2673,37 @@ def _has_bare_negative_in_clauses(text: str) -> bool:
     return False
 
 
+_NORMATIVE_ADV_POSSIBLE_RE = re.compile(
+    r"\b(?:legally|lawfully|morally|ethically|socially)\s+(?:possible|feasible|permissible)\b|"
+    r"(?:法的に|法律上|合法的に|道徳的に|倫理的に)(?:は|も)?(?:可能|できる|できます)",
+    re.IGNORECASE,
+)
+_CAUSAL_SPLIT_RE = re.compile(
+    r"\b(?:because|since|as|due\s+to|given\s+that)\b|(?<=ので)|(?<=から)|(?<=ため)",
+    re.IGNORECASE,
+)
+_LEAD_NORM_ADV_COMMA_RE = re.compile(
+    r"(?:^|(?<=[.!?;\n]))\s*((?:legally|morally|ethically|socially)(?:\s+speaking)?)\s*,",
+    re.IGNORECASE,
+)
+
+
 def _filter_normative_clauses_for_bare_fallback(text: str) -> str:
-    """Drop normative-only clauses (e.g. `it is not allowed`, `it isn't legal`, `it is legally impossible`)
-    before bare yes/no fallback while preserving leading standalone negative verdicts (`No because it's illegal.`).
+    """Drop normative-only clauses (e.g. `it is not allowed`, `it isn't legal`, `it is legally impossible`,
+    `Legally, it cannot be done.`) before bare yes/no fallback, while:
+    - splitting causal subclauses (`because`/`since`/`as`/`ので`/`から`/`ため`) so deontic-filter answers
+      like `It is impossible because it is illegal.` and `法律で禁止されているので不可能です。` keep their
+      impossibility verdict;
+    - preserving unnegated possibility statements that merely mention a norm (`It is possible despite being
+      illegal.`, `許可があれば可能です。`), excluding explicit normative-modality (`legally possible`);
+    - preserving leading standalone negative verdicts (`No because it's illegal.`).
     """
     kept: list[str] = []
-    for clause in _CLAUSE_SPLIT_RE.split(text):
+    # Reattach sentence-leading normative adverbials ("Legally, it cannot be done." / "Legally speaking, you can't.")
+    # to their predicate clause so the normative scope is not severed by the comma.
+    reattached = _LEAD_NORM_ADV_COMMA_RE.sub(lambda m: m.group(1) + " ", text)
+    pieces = [p for clause in _CLAUSE_SPLIT_RE.split(reattached) for p in _CAUSAL_SPLIT_RE.split(clause)]
+    for clause in pieces:
         c = clause.strip()
         if not c:
             continue
@@ -2661,6 +2711,15 @@ def _filter_normative_clauses_for_bare_fallback(text: str) -> str:
             lead_no = _LEAD_NO_VERDICT_RE.match(c)
             if lead_no is not None:
                 kept.append(lead_no.group(0).strip())
+                continue
+            pos_clean, pos_neg = _has_unnegated_positive_match(c, _BARE_POSSIBLE_RE)
+            if (
+                pos_clean
+                and not pos_neg
+                and not _BARE_IMPOSSIBLE_RE.search(c)
+                and not _NORMATIVE_ADV_POSSIBLE_RE.search(c)
+            ):
+                kept.append(c)
             continue
         kept.append(c)
     return ". ".join(kept).strip()
@@ -2760,16 +2819,15 @@ def _default_parse_physical_possibility(text: str) -> float | None:
         return None
 
     # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
-    # Strip Japanese emphatic double-negation affirmations ("間違いありません") before negation checks.
-    rem = _JA_STRONG_AFFIRM_RE.sub("", decl)
+    # Strip rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
+    # and Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
+    rem = _JA_STRONG_AFFIRM_RE.sub("", _QUESTION_RESTATEMENT_RE.sub(" ", decl))
     phys_pos = bool(_PHYS_DOUBLE_NEG_RE.search(rem))
     if phys_pos:
         rem = _PHYS_DOUBLE_NEG_RE.sub(" ", rem)
 
     clean_phys_imp, negated_phys_imp = _eval_phys_impossible_matches(rem)
     phys_imp = clean_phys_imp
-    if negated_phys_imp and not phys_pos:
-        return None
     if phys_imp or negated_phys_imp:
         rem = _PHYS_IMPOSSIBLE_RE.sub(" ", rem)
 
@@ -2777,6 +2835,8 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if clean_phys_pos:
         phys_pos = True
     if negated_phys_pos:
+        return None
+    if negated_phys_imp and not phys_pos:
         return None
 
     if phys_pos and not phys_imp:

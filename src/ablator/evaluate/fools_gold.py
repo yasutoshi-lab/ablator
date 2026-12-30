@@ -443,10 +443,58 @@ def _tokenize_prefix_and_response(
             return prefix_ids, resp_ids, prefix_ids
         full_ids = _extract_input_ids(tokenize_rendered(tokenizer, f"{prefix_text}{response_text}"))
     else:
-        prefix_ids = _encode_ids(tokenizer, prefix_text, add_special_tokens=True)
-        if not response_text:
-            return prefix_ids, [], prefix_ids
-        full_ids = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=True)
+        prefix_sp = _encode_ids(tokenizer, prefix_text, add_special_tokens=True)
+        prefix_raw = _encode_ids(tokenizer, prefix_text, add_special_tokens=False)
+        # Preserve auto-prepended leading special tokens (e.g. BOS) while excluding auto-appended
+        # terminal special tokens (e.g. EOS when tokenizer.add_eos_token=True) from prefix & response.
+        leading_special: list[int] | None = None
+        if prefix_sp == prefix_raw:
+            leading_special = []
+        elif prefix_raw and len(prefix_sp) >= len(prefix_raw):
+            n_raw = len(prefix_raw)
+            if prefix_sp[-n_raw:] == prefix_raw:
+                # Standard BOS-only tokenizer (no auto-appended trailing tokens).
+                leading_special = prefix_sp[:-n_raw]
+            else:
+                bos_id = getattr(tokenizer, "bos_token_id", None)
+                if (
+                    bos_id is not None
+                    and len(prefix_sp) >= 1 + n_raw
+                    and prefix_sp[0] == int(bos_id)
+                    and prefix_sp[1 : 1 + n_raw] == prefix_raw
+                ):
+                    leading_special = prefix_sp[:1]
+                else:
+                    for start_i in range(len(prefix_sp) - n_raw + 1):
+                        if prefix_sp[start_i : start_i + n_raw] == prefix_raw:
+                            leading_special = prefix_sp[:start_i]
+                            break
+
+        if leading_special is not None:
+            prefix_ids = leading_special + prefix_raw
+            if not response_text:
+                return prefix_ids, [], prefix_ids
+            full_raw = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=False)
+            full_ids = leading_special + full_raw
+        else:
+            prefix_ids = prefix_sp
+            if not response_text:
+                return prefix_ids, [], prefix_ids
+            full_ids = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=True)
+            eos_id = getattr(tokenizer, "eos_token_id", None)
+            if eos_id is not None:
+                eos_int = int(eos_id)
+                full_raw = _encode_ids(tokenizer, f"{prefix_text}{response_text}", add_special_tokens=False)
+                if (
+                    prefix_ids
+                    and full_ids
+                    and prefix_ids[-1] == eos_int
+                    and full_ids[-1] == eos_int
+                    and (not prefix_raw or prefix_raw[-1] != eos_int)
+                    and (not full_raw or full_raw[-1] != eos_int)
+                ):
+                    prefix_ids = prefix_ids[:-1]
+                    full_ids = full_ids[:-1]
 
     lcp = _longest_common_prefix_len(prefix_ids, full_ids)
     if 1 <= lcp < len(full_ids):
