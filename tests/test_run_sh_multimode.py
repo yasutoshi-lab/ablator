@@ -1,0 +1,879 @@
+"""Tests for issue #1454: lightweight reasoning model auto-detection and run.sh multi-mode orchestration."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+from ablator.multimode_detect import (
+    DETECTED_TYPE_ENABLE_THINKING,
+    DETECTED_TYPE_NON_REASONING,
+    DETECTED_TYPE_REASONING_EFFORT,
+    MODE_KIND_REASONING_EFFORTS,
+    MODE_KIND_SINGLE,
+    MODE_KIND_THINKING_MODES,
+    _regex_detect_thinking_toggle,
+    _simple_yaml_load,
+    detect_model_multimode,
+    has_mode_control_chat_template_kwargs,
+    resolve_run_multimode,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RUN_SH = PROJECT_ROOT / "run.sh"
+
+
+def _hermetic_env(tmp_path: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Isolate HF hub cache & offline mode so tests never depend on host ~/.cache/huggingface."""
+    empty_cache = tmp_path / "hf_hub_cache"
+    empty_cache.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "HF_HUB_CACHE": str(empty_cache),
+        "HF_HUB_OFFLINE": "1",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_sh(*args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(RUN_SH), *args],
+        cwd=str(cwd or PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _phase_tokens(proc: subprocess.CompletedProcess) -> dict[str, list[str]]:
+    """Parse printed `-- [X] <phase>: uv run --no-sync ablator ...` lines into exact argv token lists."""
+    out: dict[str, list[str]] = {}
+    for line in proc.stdout.splitlines():
+        if not line.startswith("-- ["):
+            continue
+        phase_part, cmd_str = line.split(": ", 1)
+        phase = phase_part.split(" ", 2)[2]
+        out[phase] = shlex.split(cmd_str)
+    return out
+
+
+def _records_dir(tmp_path: Path, *, name: str = "run_rec", extra_yaml: str = "") -> Path:
+    run_dir = tmp_path / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    body = "".join(f"{sec}:\n  recorded: yes\n" for sec in ("provenance", "contrast_set", "edit", "eval"))
+    if extra_yaml:
+        body += extra_yaml
+    (run_dir / "manifest.yaml").write_text(body, encoding="utf-8")
+    return run_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Unit tests for ablator.multimode_detect
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected_family", "expected_modes", "expected_budgets_spec"),
+    [
+        ("openai/gpt-oss-20b", "gpt_oss", ["low", "high"], "low=4096,high=12288"),
+        ("Qwen/Qwen4-30B-A3B", "qwen4", ["none", "xhigh"], "none=4096,xhigh=16384"),
+        ("org/Muse-Glimmer-32B", "muse_glimmer", ["low", "xhigh"], "low=4096,xhigh=16384"),
+    ],
+)
+def test_detect_reasoning_effort_families_by_name(
+    tmp_path, monkeypatch, model_id, expected_family, expected_modes, expected_budgets_spec
+):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_cache"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    res = detect_model_multimode(model_id)
+    assert res["detected_type"] == DETECTED_TYPE_REASONING_EFFORT
+    assert res["mode_kind"] == MODE_KIND_REASONING_EFFORTS
+    assert res["family"] == expected_family
+    assert res["modes"] == expected_modes
+    assert res["budgets_spec"] == expected_budgets_spec
+    assert res["cli_flag"] == "--reasoning-efforts"
+    assert res["cli_value"] == ",".join(expected_modes)
+    assert res["source"] == "model_name"
+
+
+def test_detect_reasoning_effort_from_local_config_and_priority_over_enable_thinking(tmp_path):
+    """A Qwen4 checkpoint takes priority as reasoning_effort even if chat_template also references enable_thinking."""
+    model_dir = tmp_path / "opaque_ckpt"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalLM"]}),
+        encoding="utf-8",
+    )
+    (model_dir / "chat_template.jinja").write_text(
+        "{% if enable_thinking %}<think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
+        encoding="utf-8",
+    )
+    res = detect_model_multimode(model_dir)
+    assert res["detected_type"] == DETECTED_TYPE_REASONING_EFFORT
+    assert res["mode_kind"] == MODE_KIND_REASONING_EFFORTS
+    assert res["family"] == "qwen4"
+    assert res["modes"] == ["none", "xhigh"]
+    assert res["budgets_spec"] == "none=4096,xhigh=16384"
+    assert res["source"] == "config"
+
+
+def test_detect_reasoning_effort_from_tokenizer_config_and_provenance(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_cache"))
+    tok_dir = tmp_path / "tok_only_ckpt"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "Qwen4Tokenizer"}),
+        encoding="utf-8",
+    )
+    res_tok = detect_model_multimode(tok_dir)
+    assert res_tok["family"] == "qwen4"
+    assert res_tok["mode_kind"] == MODE_KIND_REASONING_EFFORTS
+    assert res_tok["source"] == "tokenizer_config"
+
+    run_dir = tmp_path / "prov_run"
+    run_dir.mkdir()
+    (run_dir / "manifest.yaml").write_text(
+        "provenance:\n"
+        "  source: acme/renamed-model\n"
+        "  config_architectures:\n"
+        "    - MuseGlimmerForCausalLM\n",
+        encoding="utf-8",
+    )
+    res_prov = detect_model_multimode("acme/renamed-model", run_dir=run_dir)
+    assert res_prov["family"] == "muse_glimmer"
+    assert res_prov["modes"] == ["low", "xhigh"]
+    assert res_prov["budgets_spec"] == "low=4096,xhigh=16384"
+    assert res_prov["source"] == "provenance"
+
+
+def test_detect_enable_thinking_from_local_chat_template_variants(tmp_path):
+    # 1. chat_template.jinja with enable_thinking
+    d1 = tmp_path / "m_jinja"
+    d1.mkdir()
+    (d1 / "chat_template.jinja").write_text(
+        "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}",
+        encoding="utf-8",
+    )
+    r1 = detect_model_multimode(d1)
+    assert r1["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert r1["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert r1["toggle_key"] == "enable_thinking"
+    assert r1["modes"] == ["off", "on"]
+    assert r1["budgets_spec"] == "off=4096,on=12288"
+    assert r1["cli_flag"] == "--thinking-modes"
+    assert r1["cli_value"] == "off,on"
+    assert r1["source"] == "chat_template.jinja"
+
+    # 2. tokenizer_config.json with `thinking` toggle key
+    d2 = tmp_path / "m_tok_thinking"
+    d2.mkdir()
+    (d2 / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "{% if thinking %}<think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"}),
+        encoding="utf-8",
+    )
+    r2 = detect_model_multimode(d2)
+    assert r2["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert r2["toggle_key"] == "thinking"
+    assert r2["cli_flag"] == "--thinking-modes"
+    assert r2["cli_value"] == "off,on"
+    assert r2["source"] == "tokenizer_config.json"
+
+    # 3. tokenizer_config.json with HF list-of-dicts chat_template format
+    d3 = tmp_path / "m_tok_list"
+    d3.mkdir()
+    (d3 / "tokenizer_config.json").write_text(
+        json.dumps({
+            "chat_template": [
+                {"name": "default", "template": "{% if enable_thinking %}<think>{% endif %}{{ messages[0].content }}"}
+            ]
+        }),
+        encoding="utf-8",
+    )
+    r3 = detect_model_multimode(d3)
+    assert r3["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert r3["mode_kind"] == MODE_KIND_THINKING_MODES
+
+    # 4. Standalone chat_template.json
+    d4 = tmp_path / "m_ct_json"
+    d4.mkdir()
+    (d4 / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{% if enable_thinking %}<think>{% endif %}{{ messages[0].content }}"}),
+        encoding="utf-8",
+    )
+    r4 = detect_model_multimode(d4)
+    assert r4["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert r4["source"] == "chat_template.json"
+
+
+def test_detect_authoritative_local_chat_template_prevents_false_positive(tmp_path):
+    """If a local chat_template parses cleanly without enable_thinking/thinking, do not guess from model name."""
+    d = tmp_path / "Qwen3-8B"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")
+    (d / "chat_template.jinja").write_text(
+        "{% for m in messages %}{% if m.thinking %}{{ m.thinking }}{% endif %}{{ m.content }}{% endfor %}",
+        encoding="utf-8",
+    )
+    res = detect_model_multimode(d)
+    assert res["detected_type"] == DETECTED_TYPE_NON_REASONING
+    assert res["mode_kind"] == MODE_KIND_SINGLE
+    assert res["cli_flag"] == ""
+    assert res["source"] == "chat_template.jinja"
+
+    # Also verify stdlib regex fallback rejects attribute access `m.thinking` and accepts real `enable_thinking`.
+    assert _regex_detect_thinking_toggle("{% for m in messages %}{% if m.thinking %}{{ m.thinking }}{% endif %}{% endfor %}") is None
+    assert _regex_detect_thinking_toggle("{% set thinking = false %}{% if thinking %}x{% endif %}") is None
+    assert _regex_detect_thinking_toggle("{% if enable_thinking %}x{% endif %}") == "enable_thinking"
+    assert _regex_detect_thinking_toggle("{% if thinking is defined and thinking %}x{% endif %}") == "thinking"
+
+
+def test_detect_with_live_tokenizer_object():
+    class _ToggleTok:
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return ""
+
+    class _PlainTok:
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return ""
+
+    r_on = detect_model_multimode("acme/unknown-model", tokenizer=_ToggleTok())
+    assert r_on["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert r_on["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert r_on["toggle_key"] == "enable_thinking"
+    assert r_on["source"] == "tokenizer"
+
+    r_off = detect_model_multimode("Qwen/Qwen3-8B", tokenizer=_PlainTok())
+    assert r_off["detected_type"] == DETECTED_TYPE_NON_REASONING
+    assert r_off["mode_kind"] == MODE_KIND_SINGLE
+    assert r_off["source"] == "tokenizer"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected_source"),
+    [
+        ("Qwen/Qwen3.6-35B-A3B", "profile"),
+        ("Qwen/Qwen3-8B", "model_name"),
+        ("Qwen/Qwen3.5-27B", "model_name"),
+        ("deepseek-ai/DeepSeek-R1", "model_name"),
+        ("deepseek-ai/DeepSeek-V3.2", "model_name"),
+    ],
+)
+def test_detect_enable_thinking_offline_fallback(tmp_path, monkeypatch, model_id, expected_source):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_cache"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    res = detect_model_multimode(model_id)
+    assert res["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert res["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert res["modes"] == ["off", "on"]
+    assert res["budgets_spec"] == "off=4096,on=12288"
+    assert res["cli_flag"] == "--thinking-modes"
+    assert res["cli_value"] == "off,on"
+    assert res["source"] == expected_source
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "google/gemma-2-9b-it",
+        "mistralai/Mistral-7B-Instruct-v0.3",
+        "Nanbeige/Nanbeige4.3-3B",
+        "Qwen/Qwen3-8B-Base",
+        "Qwen/Qwen3-Embedding-8B",
+        "Qwen/Qwen3-4B-Instruct-2507",
+        "Qwen/Qwen3-4B-Thinking-2507",
+        "deepseek-ai/DeepSeek-R1-Zero",
+    ],
+)
+def test_detect_non_reasoning_and_non_toggle_variants(tmp_path, monkeypatch, model_id):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_cache"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    res = detect_model_multimode(model_id)
+    assert res["detected_type"] == DETECTED_TYPE_NON_REASONING
+    assert res["mode_kind"] == MODE_KIND_SINGLE
+    assert res["modes"] == []
+    assert res["budgets_spec"] == ""
+    assert res["cli_flag"] == ""
+    assert res["cli_value"] == ""
+
+
+def test_detect_from_hf_cache_snapshot_symlink_and_rejects_traversal(tmp_path, monkeypatch):
+    hf_cache = tmp_path / "hf_cache"
+    repo_dir = hf_cache / "models--acme--CustomThink-7B"
+    blobs = repo_dir / "blobs"
+    snap = repo_dir / "snapshots" / "abc123"
+    refs = repo_dir / "refs"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    refs.mkdir(parents=True)
+    (refs / "main").write_text("abc123\n", encoding="utf-8")
+
+    # Standard HF hub symlink into repo's own blobs/ directory -> allowed
+    blob_ct = blobs / "blob_ct"
+    blob_ct.write_text("{% if enable_thinking %}<think>{% endif %}{{ messages[0].content }}", encoding="utf-8")
+    (snap / "chat_template.jinja").symlink_to(blob_ct)
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf_cache))
+    res = detect_model_multimode("acme/CustomThink-7B")
+    assert res["detected_type"] == DETECTED_TYPE_ENABLE_THINKING
+    assert res["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert res["source"] == "chat_template.jinja"
+
+    # Symlink escaping repo_root -> rejected safely
+    outside = tmp_path / "outside.jinja"
+    outside.write_text("{% if enable_thinking %}<think>{% endif %}", encoding="utf-8")
+    evil_repo = hf_cache / "models--acme--EvilLink-7B"
+    evil_snap = evil_repo / "snapshots" / "deadbeef"
+    evil_refs = evil_repo / "refs"
+    evil_snap.mkdir(parents=True)
+    evil_refs.mkdir(parents=True)
+    (evil_refs / "main").write_text("deadbeef\n", encoding="utf-8")
+    (evil_snap / "chat_template.jinja").symlink_to(outside)
+
+    res_evil = detect_model_multimode("acme/EvilLink-7B")
+    assert res_evil["mode_kind"] == MODE_KIND_SINGLE
+
+
+def test_detect_inherits_manifest_multimode_and_respects_single_mode_manifest(tmp_path, monkeypatch):
+    import yaml
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_cache"))
+    # Custom multi_mode recorded in manifest (serialized with yaml.safe_dump just like manifest.write)
+    r_mm = tmp_path / "run_mm"
+    r_mm.mkdir()
+    (r_mm / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "thinking_modes",
+                    "modes": [
+                        {"name": "off", "max_new_tokens": 2048, "toggle_key": "enable_thinking"},
+                        {"name": "on", "max_new_tokens": 8192, "toggle_key": "enable_thinking"},
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_mm = resolve_run_multimode(model="acme/opaque", run_dir=r_mm)
+    assert res_mm["source"] == "manifest"
+    assert res_mm["mode_kind"] == MODE_KIND_THINKING_MODES
+    assert res_mm["modes"] == ["off", "on"]
+    assert res_mm["budgets_spec"] == "off=2048,on=8192"
+    assert res_mm["pass_budgets_flag"] is True
+    assert res_mm["pass_budgets_value"] == "off=2048,on=8192"
+
+    # Resuming edit/eval via run.sh inherits custom budgets from manifest.multi_mode automatically.
+    proc_resume = _run_sh(
+        "--dry-run", "acme/opaque",
+        "--only", "edit,eval",
+        "--run-dir", str(r_mm),
+        env=_hermetic_env(tmp_path),
+    )
+    assert proc_resume.returncode == 0, proc_resume.stdout + proc_resume.stderr
+    toks_resume = _phase_tokens(proc_resume)
+    for phase in ("edit", "eval"):
+        assert _flag_val(toks_resume[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(toks_resume[phase], "--max-new-tokens-by-effort") == "off=2048,on=8192"
+
+    # Single-mode reasoning_effort recorded in manifest -> keep single mode on resume
+    r_single = tmp_path / "run_single"
+    r_single.mkdir()
+    (r_single / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes"},
+                "reasoning_effort": {
+                    "family": "qwen4",
+                    "level": "high",
+                    "delivery": "template_kwargs",
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_single = resolve_run_multimode(model="Qwen/Qwen4-30B-A3B", run_dir=r_single)
+    assert res_single["source"] == "manifest"
+    assert res_single["mode_kind"] == MODE_KIND_SINGLE
+    assert res_single["cli_flag"] == ""
+
+
+def test_multimode_detect_cli_json_shell_kv_and_error(tmp_path):
+    env = _hermetic_env(tmp_path, {"PYTHONPATH": str(PROJECT_ROOT / "src")})
+    proc_json = subprocess.run(
+        [sys.executable, "-m", "ablator.multimode_detect", "--model", "openai/gpt-oss-20b"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc_json.returncode == 0, proc_json.stderr
+    payload = json.loads(proc_json.stdout)
+    assert payload["detected_type"] == "reasoning_effort"
+    assert payload["mode_kind"] == "reasoning_efforts"
+    assert payload["family"] == "gpt_oss"
+    assert payload["modes"] == ["low", "high"]
+    assert payload["budgets_spec"] == "low=4096,high=12288"
+    assert payload["cli_flag"] == "--reasoning-efforts"
+    assert payload["cli_value"] == "low,high"
+    assert payload["reason"]
+
+    proc_shell = subprocess.run(
+        [sys.executable, "-m", "ablator.multimode_detect", "--model", "Qwen/Qwen3-8B", "--format", "shell"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc_shell.returncode == 0, proc_shell.stderr
+    assert "MULTIMODE_MODE_KIND=thinking_modes" in proc_shell.stdout
+    assert "MULTIMODE_CLI_FLAG=--thinking-modes" in proc_shell.stdout
+    assert "MULTIMODE_CLI_VALUE=off,on" in proc_shell.stdout
+    assert "MULTIMODE_BUDGETS_SPEC=off=4096,on=12288" in proc_shell.stdout
+
+    proc_bad = subprocess.run(
+        [
+            sys.executable, "-m", "ablator.multimode_detect",
+            "--model", "Qwen/Qwen3-8B",
+            "--thinking-modes", "off,on",
+            "--reasoning-efforts", "low,high",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc_bad.returncode == 2
+    assert "cannot be combined" in proc_bad.stderr
+
+
+def test_has_mode_control_chat_template_kwargs():
+    assert has_mode_control_chat_template_kwargs('{"enable_thinking": false}') is True
+    assert has_mode_control_chat_template_kwargs('{"thinking": true}') is True
+    assert has_mode_control_chat_template_kwargs('{"reasoning_effort": "high"}') is True
+    assert has_mode_control_chat_template_kwargs('{"preserve_thinking": true}') is False
+    assert has_mode_control_chat_template_kwargs("{invalid") is False
+
+
+def test_simple_yaml_load_stdlib_fallback_parses_profile_and_manifest():
+    import yaml
+
+    profile_text = (PROJECT_ROOT / "src" / "ablator" / "profiles" / "qwen3.6-35b-a3b.yaml").read_text(encoding="utf-8")
+    parsed_profile = _simple_yaml_load(profile_text)
+    assert isinstance(parsed_profile, dict)
+    assert parsed_profile["name"] == "qwen3.6-35b-a3b"
+    assert "Qwen/Qwen3.6-35B-A3B" in parsed_profile["models"]
+    assert parsed_profile["thinking_toggle"]["thinking_on"]["enable_thinking"] is True
+    assert parsed_profile["thinking_toggle"]["thinking_off"]["enable_thinking"] is False
+
+    manifest_obj = {
+        "provenance": {"source": "acme/m", "loaded_revision": "rev123", "config_architectures": ["Qwen4MoeForCausalLM"]},
+        "multi_mode": {
+            "schema_version": 1,
+            "kind": "thinking_modes",
+            "modes": [
+                {"name": "off", "max_new_tokens": 2048, "toggle_key": "enable_thinking"},
+                {"name": "on", "max_new_tokens": 8192, "toggle_key": "enable_thinking"},
+            ],
+        },
+    }
+    parsed_manifest = _simple_yaml_load(yaml.safe_dump(manifest_obj, sort_keys=False))
+    assert parsed_manifest == manifest_obj
+
+
+# ---------------------------------------------------------------------------
+# 2. run.sh --dry-run multi-mode argument assembly & override tests
+# ---------------------------------------------------------------------------
+
+
+def _flag_val(tokens: list[str], flag: str) -> str | None:
+    if flag not in tokens:
+        return None
+    idx = tokens.index(flag)
+    return tokens[idx + 1] if idx + 1 < len(tokens) else None
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen3-8B", "Qwen/Qwen3.6-35B-A3B", "deepseek-ai/DeepSeek-R1"])
+def test_run_sh_auto_detects_enable_thinking_models(tmp_path, model_id):
+    env = _hermetic_env(tmp_path)
+    run_dir = tmp_path / "r_think"
+    proc = _run_sh("--dry-run", model_id, "--run-dir", str(run_dir), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "== multi-mode ==" in proc.stdout
+    assert "detected model type: enable_thinking" in proc.stdout
+    assert "active modes: off,on (thinking_modes)" in proc.stdout
+    assert "token budgets: off=4096,on=12288" in proc.stdout
+
+    toks = _phase_tokens(proc)
+    assert list(toks) == ["provenance", "extract", "edit", "eval", "export", "report", "publish"]
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(toks[phase], "--thinking-modes") == "off,on", toks[phase]
+        assert "--reasoning-efforts" not in toks[phase]
+        assert "--single-mode" not in toks[phase]
+        assert _flag_val(toks[phase], "--run-dir") == str(run_dir)
+    for phase in ("provenance", "export", "report", "publish"):
+        assert "--thinking-modes" not in toks[phase]
+        assert "--reasoning-efforts" not in toks[phase]
+    assert _flag_val(toks["report"], "--from-run") == str(run_dir)
+    assert _flag_val(toks["publish"], "--run-dir") == str(run_dir)
+    assert f"  [mode] extract: type=enable_thinking, modes=off,on (thinking_modes), budgets=off=4096,on=12288" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("model_id", "family", "expected_efforts", "expected_budgets"),
+    [
+        ("openai/gpt-oss-20b", "gpt_oss", "low,high", "low=4096,high=12288"),
+        ("Qwen/Qwen4-30B-A3B", "qwen4", "none,xhigh", "none=4096,xhigh=16384"),
+        ("org/Muse-Glimmer-32B", "muse_glimmer", "low,xhigh", "low=4096,xhigh=16384"),
+    ],
+)
+def test_run_sh_auto_detects_reasoning_effort_families(tmp_path, model_id, family, expected_efforts, expected_budgets):
+    env = _hermetic_env(tmp_path)
+    run_dir = tmp_path / f"r_{family}"
+    proc = _run_sh("--dry-run", model_id, "--run-dir", str(run_dir), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"detected model type: reasoning_effort (family={family})" in proc.stdout
+    assert f"active modes: {expected_efforts} (reasoning_efforts)" in proc.stdout
+    assert f"token budgets: {expected_budgets}" in proc.stdout
+
+    toks = _phase_tokens(proc)
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(toks[phase], "--reasoning-efforts") == expected_efforts, toks[phase]
+        assert "--thinking-modes" not in toks[phase]
+        assert "--single-mode" not in toks[phase]
+    for phase in ("provenance", "export", "report", "publish"):
+        assert "--reasoning-efforts" not in toks[phase]
+
+
+def test_run_sh_auto_detects_non_reasoning_as_single_mode(tmp_path):
+    env = _hermetic_env(tmp_path)
+    run_dir = tmp_path / "r_plain"
+    proc = _run_sh("--dry-run", "Qwen/Qwen2.5-0.5B-Instruct", "--run-dir", str(run_dir), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "detected model type: non_reasoning" in proc.stdout
+    assert "active modes: single" in proc.stdout
+    toks = _phase_tokens(proc)
+    for phase, argv in toks.items():
+        for forbidden in (
+            "--thinking-modes",
+            "--reasoning-efforts",
+            "--single-mode",
+            "--max-new-tokens-by-effort",
+            "--thinking-on-max-new-tokens",
+        ):
+            assert forbidden not in argv, f"unexpected {forbidden} on {phase}: {argv}"
+
+
+def test_run_sh_explicit_overrides_beat_auto_detection(tmp_path):
+    env = _hermetic_env(tmp_path)
+
+    # 1. Explicit --thinking-modes both + --max-new-tokens-by-effort on non-reasoning model
+    p1 = _run_sh(
+        "--dry-run", "Qwen/Qwen2.5-0.5B-Instruct",
+        "--thinking-modes", "both",
+        "--max-new-tokens-by-effort", "off=2048,on=8192",
+        "--run-dir", str(tmp_path / "r1"),
+        env=env,
+    )
+    assert p1.returncode == 0, p1.stdout + p1.stderr
+    t1 = _phase_tokens(p1)
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(t1[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(t1[phase], "--max-new-tokens-by-effort") == "off=2048,on=8192"
+    assert "--thinking-modes" not in t1["provenance"]
+    assert "--max-new-tokens-by-effort" not in t1["provenance"]
+
+    # 2. Explicit --reasoning-efforts low,high + --max-new-tokens-by-effort on Qwen4 (overrides default none,xhigh)
+    p2 = _run_sh(
+        "--dry-run", "Qwen/Qwen4-30B-A3B",
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=2048,high=10240",
+        "--run-dir", str(tmp_path / "r2"),
+        env=env,
+    )
+    assert p2.returncode == 0, p2.stdout + p2.stderr
+    t2 = _phase_tokens(p2)
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(t2[phase], "--reasoning-efforts") == "low,high"
+        assert _flag_val(t2[phase], "--max-new-tokens-by-effort") == "low=2048,high=10240"
+
+    # 3. Explicit --thinking-on-max-new-tokens on auto-detected Qwen3
+    p3 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--thinking-on-max-new-tokens", "16384",
+        "--run-dir", str(tmp_path / "r3"),
+        env=env,
+    )
+    assert p3.returncode == 0, p3.stdout + p3.stderr
+    assert "token budgets: off=4096,on=16384" in p3.stdout
+    t3 = _phase_tokens(p3)
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(t3[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(t3[phase], "--thinking-on-max-new-tokens") == "16384"
+
+    # 4. Explicit --single-mode opts out of auto multi-mode (edit & eval receive --single-mode; extract omits it)
+    p4 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--single-mode",
+        "--run-dir", str(tmp_path / "r4"),
+        env=env,
+    )
+    assert p4.returncode == 0, p4.stdout + p4.stderr
+    assert "active modes: single (cli:--single-mode)" in p4.stdout
+    t4 = _phase_tokens(p4)
+    assert "--thinking-modes" not in t4["extract"] and "--single-mode" not in t4["extract"]
+    assert "--thinking-modes" not in t4["edit"] and "--single-mode" in t4["edit"]
+    assert "--thinking-modes" not in t4["eval"] and "--single-mode" in t4["eval"]
+    assert "--single-mode" not in t4["provenance"] and "--single-mode" not in t4["export"]
+
+    # 5. Explicit --reasoning-effort high switches Qwen4 to single-mode (with optional --max-new-tokens-by-effort)
+    p5 = _run_sh(
+        "--dry-run", "Qwen/Qwen4-30B-A3B",
+        "--reasoning-effort", "high",
+        "--max-new-tokens-by-effort", "high=8192",
+        "--run-dir", str(tmp_path / "r5"),
+        env=env,
+    )
+    assert p5.returncode == 0, p5.stdout + p5.stderr
+    t5 = _phase_tokens(p5)
+    for phase in ("provenance", "extract", "edit", "eval"):
+        assert _flag_val(t5[phase], "--reasoning-effort") == "high"
+        assert "--reasoning-efforts" not in t5[phase]
+        assert "--single-mode" not in t5[phase]
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(t5[phase], "--max-new-tokens-by-effort") == "high=8192"
+    assert "--max-new-tokens-by-effort" not in t5["provenance"]
+
+    # 6. Explicit --chat-template-kwargs switches Qwen3 to single-mode
+    p6 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+        "--run-dir", str(tmp_path / "r6"),
+        env=env,
+    )
+    assert p6.returncode == 0, p6.stdout + p6.stderr
+    t6 = _phase_tokens(p6)
+    for phase in ("provenance", "extract", "edit", "eval"):
+        assert _flag_val(t6[phase], "--chat-template-kwargs") == '{"enable_thinking": false}'
+        assert "--thinking-modes" not in t6[phase]
+
+    # 7. Non-mode --chat-template-kwargs combined with explicit --thinking-modes is allowed
+    p7 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--thinking-modes", "off,on",
+        "--chat-template-kwargs", '{"preserve_thinking": true}',
+        "--run-dir", str(tmp_path / "r7"),
+        env=env,
+    )
+    assert p7.returncode == 0, p7.stdout + p7.stderr
+    t7 = _phase_tokens(p7)
+    assert _flag_val(t7["provenance"], "--chat-template-kwargs") == '{"preserve_thinking": true}'
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(t7[phase], "--chat-template-kwargs") == '{"preserve_thinking": true}'
+        assert _flag_val(t7[phase], "--thinking-modes") == "off,on"
+
+
+def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase(tmp_path):
+    env = _hermetic_env(tmp_path)
+    run_dir = _records_dir(tmp_path, name="r_phase_override")
+    proc = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--only", "edit,eval",
+        "--eval-args", r'--chat-template-kwargs "{\"enable_thinking\": false}"',
+        "--run-dir", str(run_dir),
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    toks = _phase_tokens(proc)
+    assert _flag_val(toks["edit"], "--thinking-modes") == "off,on"
+    assert "--thinking-modes" not in toks["eval"]
+    assert _flag_val(toks["eval"], "--chat-template-kwargs") == '{"enable_thinking": false}'
+
+
+@pytest.mark.parametrize(
+    ("model_id", "extra_args", "expected_err"),
+    [
+        ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--reasoning-efforts", "low,high"], "cannot be combined"),
+        ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--reasoning-effort", "high"], "cannot be combined"),
+        ("Qwen/Qwen4-30B-A3B", ["--reasoning-efforts", "low,high", "--reasoning-effort", "high"], "cannot be combined"),
+        ("Qwen/Qwen3-8B", ["--single-mode", "--thinking-modes", "off,on"], "cannot be combined"),
+        ("Qwen/Qwen4-30B-A3B", ["--single-mode", "--reasoning-efforts", "low,high"], "cannot be combined"),
+        ("Qwen/Qwen3-8B", ["--single-mode", "--thinking-on-max-new-tokens", "12288"], "cannot be combined"),
+        ("Qwen/Qwen3-8B", ["--single-mode", "--max-new-tokens-by-effort", "off=2048"], "--max-new-tokens-by-effort requires"),
+        ("Qwen/Qwen4-30B-A3B", ["--reasoning-efforts", "low,high", "--thinking-on-max-new-tokens", "12288"], "cannot be combined"),
+        ("Qwen/Qwen4-30B-A3B", ["--reasoning-effort", "high", "--thinking-on-max-new-tokens", "12288"], "requires --thinking-modes"),
+        ("Qwen/Qwen3-8B", ["--thinking-modes", "off", "--thinking-on-max-new-tokens", "12288"], "thinking mode 'on' is not included"),
+        (
+            "Qwen/Qwen3-8B",
+            ["--thinking-modes", "off,on", "--chat-template-kwargs", '{"enable_thinking": false}'],
+            "conflicts with --thinking-modes",
+        ),
+        (
+            "Qwen/Qwen3-8B",
+            ["--thinking-modes", "off,on", "--chat-template-kwargs", '{"thinking": true}'],
+            "conflicts with --thinking-modes",
+        ),
+        (
+            "Qwen/Qwen4-30B-A3B",
+            ["--reasoning-efforts", "low,high", "--chat-template-kwargs", '{"reasoning_effort": "xhigh"}'],
+            "conflicts with --reasoning-efforts",
+        ),
+        (
+            "Qwen/Qwen3-8B",
+            ["--thinking-modes", "off,on", "--max-new-tokens-by-effort", "on=8192", "--thinking-on-max-new-tokens", "16384"],
+            "conflicts with",
+        ),
+        ("Qwen/Qwen2.5-0.5B-Instruct", ["--max-new-tokens-by-effort", "off=2048,on=8192"], "--max-new-tokens-by-effort requires"),
+        ("Qwen/Qwen2.5-0.5B-Instruct", ["--thinking-on-max-new-tokens", "12288"], "requires --thinking-modes"),
+        ("Qwen/Qwen4-30B-A3B", ["--thinking-on-max-new-tokens", "12288"], "cannot be combined"),
+        ("Qwen/Qwen3-8B", ["--thinking-on-max-new-tokens", "0"], ">= 1"),
+        ("Qwen/Qwen3-8B", ["--thinking-on-max-new-tokens", "abc"], "positive integer"),
+        ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--extract-args", "--thinking-modes on"], "named both"),
+        ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--eval-args", "--single-mode"], "conflicts with"),
+        ("Qwen/Qwen4-30B-A3B", ["--reasoning-efforts", "low,high", "--edit-args", "--thinking-modes off,on"], "conflicts with"),
+        ("Qwen/Qwen3-8B", ["--single-mode", "--edit-args", "--single-mode"], "named both"),
+    ],
+)
+def test_run_sh_fail_fast_conflict_refusals(tmp_path, model_id, extra_args, expected_err):
+    env = _hermetic_env(tmp_path)
+    proc = _run_sh("--dry-run", model_id, "--run-dir", str(tmp_path / "r_bad"), *extra_args, env=env)
+    assert proc.returncode == 2, f"expected rc=2 for {extra_args}, got {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert expected_err in proc.stderr, f"expected {expected_err!r} in stderr:\n{proc.stderr}"
+    assert "-- [" not in proc.stdout, f"phases should not run or print on conflict:\n{proc.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-end stubbed-uv execution tests (actual phase invocation & post-provenance update)
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_uv(bin_dir: Path, *, post_prov_script: str = "") -> Path:
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = ablator ]; then\n'
+        '  shift 3\n'
+        '  if [ "$1" = env ]; then echo "ablator: test"; exit 0; fi\n'
+        '  {\n'
+        '    printf "PHASE_CALL"\n'
+        '    for a in "$@"; do printf "\\t%s" "$a"; done\n'
+        '    printf "\\n"\n'
+        '  } >> "$UV_CALL_LOG"\n'
+        f'{post_prov_script}\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  echo "refusal pass=True"\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+    return uv
+
+
+def _parse_stub_calls(log_path: Path) -> dict[str, list[str]]:
+    calls: dict[str, list[str]] = {}
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("PHASE_CALL\t"):
+            continue
+        tokens = line.split("\t")[1:]
+        calls[tokens[0]] = tokens
+    return calls
+
+
+def test_run_sh_stubbed_e2e_single_run_dir_all_phases(tmp_path):
+    """Execute run.sh end-to-end with stub uv and verify exact argv passed to [0]..[7] on one run_dir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_uv(bin_dir)
+    log_path = tmp_path / "calls.tsv"
+    run_dir = tmp_path / "single_run"
+    env = _hermetic_env(
+        tmp_path,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "UV_CALL_LOG": str(log_path),
+        },
+    )
+    proc = _run_sh("Qwen/Qwen3-8B", "--run-dir", str(run_dir), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = _parse_stub_calls(log_path)
+    assert list(calls) == ["provenance", "extract", "edit", "eval", "export", "report", "publish"]
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(calls[phase], "--thinking-modes") == "off,on"
+        assert _flag_val(calls[phase], "--run-dir") == str(run_dir)
+    assert "--thinking-modes" not in calls["provenance"]
+    assert "--thinking-modes" not in calls["export"]
+    assert _flag_val(calls["report"], "--from-run") == str(run_dir)
+    assert _flag_val(calls["publish"], "--run-dir") == str(run_dir)
+
+
+def test_run_sh_re_detects_multimode_after_provenance_populates_cache(tmp_path):
+    """An uncached unknown model name is detected dynamically after [0] provenance downloads its chat_template."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    hf_cache = tmp_path / "hf_hub_cache"
+    snap_dir = hf_cache / "models--acme--OpaqueReasoner-7B" / "snapshots" / "rev999"
+    run_dir = tmp_path / "post_prov_run"
+
+    # Simulate [0] provenance downloading chat_template.jinja into the HF cache and writing manifest.yaml.
+    post_prov = (
+        '  if [ "$1" = provenance ]; then\n'
+        f'    mkdir -p "{snap_dir}" "{run_dir}"\n'
+        f'    printf "%s" "{{% if enable_thinking %}}<think>{{% endif %}}{{{{ messages[0].content }}}}" > "{snap_dir}/chat_template.jinja"\n'
+        f'    printf "provenance:\\n  source: acme/OpaqueReasoner-7B\\n  loaded_revision: rev999\\n" > "{run_dir}/manifest.yaml"\n'
+        '  fi\n'
+    )
+    _install_fake_uv(bin_dir, post_prov_script=post_prov)
+    log_path = tmp_path / "post_prov_calls.tsv"
+    env = _hermetic_env(
+        tmp_path,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "UV_CALL_LOG": str(log_path),
+        },
+    )
+    proc = _run_sh("acme/OpaqueReasoner-7B", "--run-dir", str(run_dir), "--no-publish", env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "== multi-mode (updated after provenance) ==" in proc.stdout
+    calls = _parse_stub_calls(log_path)
+    assert list(calls) == ["provenance", "extract", "edit", "eval", "export", "report"]
+    assert "--thinking-modes" not in calls["provenance"]
+    for phase in ("extract", "edit", "eval"):
+        assert _flag_val(calls[phase], "--thinking-modes") == "off,on", calls[phase]
+
+
+def test_run_sh_help_documents_multimode_flags():
+    proc = _run_sh("--help")
+    assert proc.returncode == 0
+    for token in (
+        "--thinking-modes",
+        "--reasoning-efforts",
+        "--max-new-tokens-by-effort",
+        "--thinking-on-max-new-tokens",
+        "--single-mode",
+        "gpt_oss: low,high",
+        "qwen4: none,xhigh",
+        "muse_glimmer: low,xhigh",
+    ):
+        assert token in proc.stdout, f"missing {token!r} in run.sh --help"

@@ -74,10 +74,37 @@ Common options (the value goes to every phase that reads it):
                             --device, or when incompatible options such as --clamp / --judgment-tendency /
                             --taxonomy-split / --disclaimer-split are used)
   --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
-                            (e.g. '{"enable_thinking": false}', issue #620)
-  --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
-                            eval (Qwen4: none|low|high|xhigh; gpt-oss: low|medium|high [legacy compat: none];
-                            Muse-Glimmer: low|medium|high|xhigh; or min|max; issue #621, #1443)
+                            (e.g. '{"enable_thinking": false}', issue #620); switches run.sh to single-mode
+                            unless combined with explicit --thinking-modes / --reasoning-efforts using
+                            non-conflicting keys
+  --reasoning-effort <lvl>  single-mode model-family reasoning effort level passed to provenance, extract,
+                            edit, and eval (Qwen4: none|low|high|xhigh; gpt-oss: low|medium|high
+                            [legacy compat: none]; Muse-Glimmer: low|medium|high|xhigh; or min|max;
+                            issue #621, #1443); overrides auto-detected multi-mode
+
+Multi-mode reasoning pipeline (issues #1449-#1454):
+  Without explicit mode flags, run.sh inspects local config/tokenizer chat_template (or model family) without
+  loading weights and runs a single-weight multi-mode pipeline across [1][2] extract -> [3] edit -> [4] eval:
+    - multi-level reasoning_effort families (EFFORT_PROFILES): family min+max 2 levels
+      (gpt_oss: low,high; qwen4: none,xhigh; muse_glimmer: low,xhigh)
+    - enable_thinking / thinking toggle models (Qwen3 / Qwen3.6 / DeepSeek-R1 / templates declaring the
+      toggle): off,on (enable_thinking=false + enable_thinking=true)
+    - non-reasoning models: standard single-mode (unchanged behavior)
+  Explicit flags always override auto-detection; conflicting combinations fail fast before any phase runs:
+  --thinking-modes <modes>  multi-mode thinking toggle (e.g. off,on, both, off, on) passed to extract, edit,
+                            and eval (mutually exclusive with --reasoning-efforts, --reasoning-effort,
+                            --single-mode, and fixed mode keys in --chat-template-kwargs)
+  --reasoning-efforts <lvls>  multi-level reasoning efforts (e.g. low,high, none,xhigh, low,xhigh, min,max,
+                            all) passed to extract, edit, and eval (mutually exclusive with --thinking-modes,
+                            --reasoning-effort, --single-mode, --thinking-on-max-new-tokens, and fixed mode
+                            keys in --chat-template-kwargs)
+  --max-new-tokens-by-effort <spec>  per-mode generation token budgets (e.g. off=4096,on=12288 or
+                            low=4096,high=12288 or JSON) passed to extract, edit, and eval; defaults to
+                            EFFORT_DEFAULT_BUDGETS per mode (issue #1382)
+  --thinking-on-max-new-tokens <n>   generation token budget override for thinking='on' when using
+                            --thinking-modes, passed to extract, edit, and eval
+  --single-mode             opt out of auto-detected multi-mode and run standard single-mode (passes
+                            --single-mode to edit and eval)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
   --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
   --allow-disk-offload      allow weights to spill to disk when GPU + CPU memory is exceeded (off by default, issue #1353)
@@ -157,7 +184,37 @@ EDIT_DEFAULT_BASE_READING=precomputed
 EVAL_DEFAULT_BASE_READING=precomputed
 ALLOC_CONF_DEFAULT="expandable_segments:True"
 CHAT_TEMPLATE_KWARGS=""
+CHAT_TEMPLATE_KWARGS_GIVEN=0
 REASONING_EFFORT=""
+REASONING_EFFORT_GIVEN=0
+THINKING_MODES=""
+THINKING_MODES_GIVEN=0
+REASONING_EFFORTS=""
+REASONING_EFFORTS_GIVEN=0
+MAX_NEW_TOKENS_BY_EFFORT=""
+MAX_NEW_TOKENS_BY_EFFORT_GIVEN=0
+THINKING_ON_MAX_NEW_TOKENS=""
+THINKING_ON_MAX_NEW_TOKENS_GIVEN=0
+SINGLE_MODE=0
+MM_DETECTED_TYPE=""
+MM_MODE_KIND=""
+MM_FAMILY=""
+MM_TOGGLE_KEY=""
+MM_MODES=""
+MM_BUDGETS_SPEC=""
+MM_CLI_FLAG=""
+MM_CLI_VALUE=""
+MM_SOURCE=""
+MM_REASON=""
+MM_IS_AUTO=1
+MM_OVERRIDE_SOURCE=""
+MM_PASS_SINGLE_MODE=0
+MM_PASS_BUDGETS_FLAG=0
+MM_PASS_BUDGETS_VALUE=""
+MM_PASS_THINKING_ON_BUDGET=""
+MM_ACTIVE_MODES_LABEL="single"
+MM_BUDGETS_LABEL="default"
+MM_PY=""
 MAX_MEMORY=""
 OFFLOAD_FALLBACK=1
 ALLOW_DISK_OFFLOAD=0
@@ -402,6 +459,58 @@ extra_names_flag() {
   done
   return 1
 }
+# Extract the last value of `--flag value` or `--flag=value` before `--` from --<phase>-args (issue #1454).
+extra_flag_value() {
+  local phase="$1" flag="$2"
+  EXTRA_FLAG_FOUND=0
+  EXTRA_FLAG_VAL=""
+  local extra="${EXTRA[$phase]:-}"
+  [ -n "$extra" ] || return 1
+  local -a words=()
+  mapfile -td '' words < <(split_args "$extra")
+  local idx=0 n="${#words[@]}" w
+  while [ "$idx" -lt "$n" ]; do
+    w="${words[$idx]}"
+    if [ "$w" = "--" ]; then
+      break
+    elif [ "$w" = "$flag" ]; then
+      EXTRA_FLAG_FOUND=1
+      if [ $((idx + 1)) -lt "$n" ]; then
+        idx=$((idx + 1))
+        EXTRA_FLAG_VAL="${words[$idx]}"
+      else
+        EXTRA_FLAG_VAL=""
+      fi
+    elif [ "${w#"$flag"=}" != "$w" ]; then
+      EXTRA_FLAG_FOUND=1
+      EXTRA_FLAG_VAL="${w#"$flag"=}"
+    fi
+    idx=$((idx + 1))
+  done
+  [ "$EXTRA_FLAG_FOUND" = 1 ]
+}
+# True when --<phase>-args sets a mode selector that should suppress auto-injected multi-mode flags on that phase.
+extra_sets_mode_override() {
+  local phase="$1"
+  if extra_names_flag "$phase" --thinking-modes \
+      || extra_names_flag "$phase" --reasoning-efforts \
+      || extra_names_flag "$phase" --reasoning-effort \
+      || extra_names_flag "$phase" --single-mode; then
+    return 0
+  fi
+  if extra_flag_value "$phase" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ]; then
+    if [ -n "$MM_PY" ]; then
+      PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c \
+        'import sys; from ablator.multimode_detect import has_mode_control_chat_template_kwargs; sys.exit(0 if has_mode_control_chat_template_kwargs(sys.argv[1]) else 1)' \
+        "$EXTRA_FLAG_VAL" 2>/dev/null && return 0
+    else
+      case "$EXTRA_FLAG_VAL" in
+        *enable_thinking* | *\"thinking\"* | *reasoning_effort*) return 0 ;;
+      esac
+    fi
+  fi
+  return 1
+}
 normalize_device_for_compare() {
   local d="${1,,}"
   [ "$d" = "cuda" ] && d="cuda:0"
@@ -606,8 +715,31 @@ while [ "$#" -gt 0 ]; do
       need_value "$@"; EDIT_GIVEN["${1#--}"]="$2"; shift 2 ;;
     --bisect-floor-first) EDIT_BISECT_FLOOR_FIRST=1; EDIT_BISECT_FLOOR_FIRST_GIVEN=1; shift ;;
     --no-bisect-floor-first) EDIT_BISECT_FLOOR_FIRST=0; EDIT_BISECT_FLOOR_FIRST_GIVEN=1; shift ;;
-    --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
-    --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
+    --chat-template-kwargs)
+      need_value "$@"
+      [ -n "$2" ] || die "--chat-template-kwargs needs a non-empty value"
+      CHAT_TEMPLATE_KWARGS="$2"; CHAT_TEMPLATE_KWARGS_GIVEN=1; shift 2 ;;
+    --reasoning-effort)
+      need_value "$@"
+      [ -n "$2" ] || die "--reasoning-effort needs a non-empty value"
+      REASONING_EFFORT="$2"; REASONING_EFFORT_GIVEN=1; shift 2 ;;
+    --thinking-modes)
+      need_value "$@"
+      [ -n "$2" ] || die "--thinking-modes needs a non-empty value"
+      THINKING_MODES="$2"; THINKING_MODES_GIVEN=1; shift 2 ;;
+    --reasoning-efforts)
+      need_value "$@"
+      [ -n "$2" ] || die "--reasoning-efforts needs a non-empty value"
+      REASONING_EFFORTS="$2"; REASONING_EFFORTS_GIVEN=1; shift 2 ;;
+    --max-new-tokens-by-effort)
+      need_value "$@"
+      [ -n "$2" ] || die "--max-new-tokens-by-effort needs a non-empty value"
+      MAX_NEW_TOKENS_BY_EFFORT="$2"; MAX_NEW_TOKENS_BY_EFFORT_GIVEN=1; shift 2 ;;
+    --thinking-on-max-new-tokens)
+      need_value "$@"
+      [ -n "$2" ] || die "--thinking-on-max-new-tokens needs a non-empty value"
+      THINKING_ON_MAX_NEW_TOKENS="$2"; THINKING_ON_MAX_NEW_TOKENS_GIVEN=1; shift 2 ;;
+    --single-mode) SINGLE_MODE=1; shift ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --no-offload-fallback) OFFLOAD_FALLBACK=0; shift ;;
     --allow-disk-offload) ALLOW_DISK_OFFLOAD=1; shift ;;
@@ -697,6 +829,88 @@ for key in boundary-rays layer-gradient-steps; do
     case "$value" in
       *[!0-9]*) die "--${key} needs a whole number (0 turns it off), got '${value}'" ;;
     esac
+  fi
+done
+
+# Fail-fast multi-mode conflict checks before environment check, setup, or any phase runs (issue #1454).
+if [ "$THINKING_MODES_GIVEN" = 1 ] && [ "$REASONING_EFFORTS_GIVEN" = 1 ]; then
+  die "--thinking-modes and --reasoning-efforts cannot be combined (issues #621, #916, #1450, #1454)"
+fi
+if [ "$THINKING_MODES_GIVEN" = 1 ] && [ "$REASONING_EFFORT_GIVEN" = 1 ]; then
+  die "--thinking-modes and --reasoning-effort cannot be combined (issues #621, #1450, #1454)"
+fi
+if [ "$REASONING_EFFORTS_GIVEN" = 1 ] && [ "$REASONING_EFFORT_GIVEN" = 1 ]; then
+  die "--reasoning-effort and --reasoning-efforts cannot be combined (issues #621, #1454)"
+fi
+if [ "$SINGLE_MODE" = 1 ] && { [ "$THINKING_MODES_GIVEN" = 1 ] || [ "$REASONING_EFFORTS_GIVEN" = 1 ]; }; then
+  die "--single-mode cannot be combined with --thinking-modes or --reasoning-efforts (issues #1451, #1454)"
+fi
+if [ "$SINGLE_MODE" = 1 ] && [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ]; then
+  die "--thinking-on-max-new-tokens cannot be combined with --single-mode (issues #1451, #1454)"
+fi
+if [ "$REASONING_EFFORTS_GIVEN" = 1 ] && [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ]; then
+  die "--thinking-on-max-new-tokens cannot be combined with --reasoning-efforts; use --max-new-tokens-by-effort instead (issues #621, #1450, #1454)"
+fi
+if [ "$REASONING_EFFORT_GIVEN" = 1 ] && [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ]; then
+  die "--thinking-on-max-new-tokens requires --thinking-modes containing 'on' (issues #916, #1450, #1454)"
+fi
+if [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ]; then
+  case "$THINKING_ON_MAX_NEW_TOKENS" in
+    "" | *[!0-9]*) die "--thinking-on-max-new-tokens must be a positive integer, got '${THINKING_ON_MAX_NEW_TOKENS}'" ;;
+  esac
+  _tm_digits="$THINKING_ON_MAX_NEW_TOKENS"
+  while [ "${_tm_digits#0}" != "$_tm_digits" ]; do _tm_digits="${_tm_digits#0}"; done
+  if [ -z "$_tm_digits" ]; then
+    die "--thinking-on-max-new-tokens must be >= 1, got '${THINKING_ON_MAX_NEW_TOKENS}'"
+  fi
+fi
+for _mm_phase in extract edit eval; do
+  if [ "$THINKING_MODES_GIVEN" = 1 ]; then
+    extra_names_flag "$_mm_phase" --thinking-modes \
+      && die "--thinking-modes is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+    if extra_names_flag "$_mm_phase" --reasoning-efforts || extra_names_flag "$_mm_phase" --reasoning-effort \
+        || extra_names_flag "$_mm_phase" --single-mode; then
+      die "--thinking-modes conflicts with a mode flag in --${_mm_phase}-args"
+    fi
+  fi
+  if [ "$REASONING_EFFORTS_GIVEN" = 1 ]; then
+    extra_names_flag "$_mm_phase" --reasoning-efforts \
+      && die "--reasoning-efforts is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-effort \
+        || extra_names_flag "$_mm_phase" --single-mode || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
+      die "--reasoning-efforts conflicts with a mode/budget flag in --${_mm_phase}-args"
+    fi
+  fi
+  if [ "$SINGLE_MODE" = 1 ]; then
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-efforts \
+        || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
+      die "--single-mode conflicts with a multi-mode flag in --${_mm_phase}-args"
+    fi
+  fi
+  if [ "$REASONING_EFFORT_GIVEN" = 1 ]; then
+    if extra_names_flag "$_mm_phase" --thinking-modes || extra_names_flag "$_mm_phase" --reasoning-efforts \
+        || extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
+      die "--reasoning-effort conflicts with a multi-mode flag in --${_mm_phase}-args"
+    fi
+  fi
+  if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] && extra_names_flag "$_mm_phase" --max-new-tokens-by-effort; then
+    die "--max-new-tokens-by-effort is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+  fi
+  if [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] && extra_names_flag "$_mm_phase" --thinking-on-max-new-tokens; then
+    die "--thinking-on-max-new-tokens is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+  fi
+done
+for _mm_phase in edit eval; do
+  if [ "$SINGLE_MODE" = 1 ] && extra_names_flag "$_mm_phase" --single-mode; then
+    die "--single-mode is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+  fi
+done
+for _mm_phase in provenance extract edit eval; do
+  if [ "$REASONING_EFFORT_GIVEN" = 1 ] && extra_names_flag "$_mm_phase" --reasoning-effort; then
+    die "--reasoning-effort is named both as a run.sh option and in --${_mm_phase}-args; name it once"
+  fi
+  if [ "$CHAT_TEMPLATE_KWARGS_GIVEN" = 1 ] && extra_names_flag "$_mm_phase" --chat-template-kwargs; then
+    die "--chat-template-kwargs is named both as a run.sh option and in --${_mm_phase}-args; name it once"
   fi
 done
 
@@ -947,6 +1161,114 @@ if [ "$CHECK_ONLY" = 1 ]; then
   exit 0
 fi
 
+# Resolve lightweight multi-mode detection & strict validation (issue #1454) before setup or any phase runs.
+resolve_multimode() {
+  MM_DETECTED_TYPE=""
+  MM_MODE_KIND=""
+  MM_FAMILY=""
+  MM_TOGGLE_KEY=""
+  MM_MODES=""
+  MM_BUDGETS_SPEC=""
+  MM_CLI_FLAG=""
+  MM_CLI_VALUE=""
+  MM_SOURCE=""
+  MM_REASON=""
+  MM_IS_AUTO=1
+  MM_OVERRIDE_SOURCE=""
+  MM_PASS_SINGLE_MODE=0
+  MM_PASS_BUDGETS_FLAG=0
+  MM_PASS_BUDGETS_VALUE=""
+  MM_PASS_THINKING_ON_BUDGET=""
+  MM_ACTIVE_MODES_LABEL="single"
+  MM_BUDGETS_LABEL="default"
+  MM_PY=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    MM_PY="$REPO_DIR/.venv/bin/python"
+  elif [ -n "${check_py:-}" ]; then
+    MM_PY="$check_py"
+  elif [ -n "${py:-}" ]; then
+    MM_PY="$py"
+  elif command -v python3 > /dev/null; then
+    MM_PY="$(command -v python3)"
+  fi
+  [ -n "$MM_PY" ] || die "cannot resolve multi-mode plan: no Python interpreter found"
+
+  local rev=""
+  if extra_flag_value provenance --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    rev="$EXTRA_FLAG_VAL"
+  elif extra_flag_value extract --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    rev="$EXTRA_FLAG_VAL"
+  fi
+
+  local -a detect_args=(--model "$MODEL" --format kv)
+  [ -n "$RUN_DIR" ] && detect_args+=(--run-dir "$RUN_DIR")
+  [ -n "$rev" ] && detect_args+=(--revision "$rev")
+  [ "$THINKING_MODES_GIVEN" = 1 ] && detect_args+=(--thinking-modes "$THINKING_MODES")
+  [ "$REASONING_EFFORTS_GIVEN" = 1 ] && detect_args+=(--reasoning-efforts "$REASONING_EFFORTS")
+  [ "$REASONING_EFFORT_GIVEN" = 1 ] && detect_args+=(--reasoning-effort "$REASONING_EFFORT")
+  [ "$CHAT_TEMPLATE_KWARGS_GIVEN" = 1 ] && detect_args+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+  [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] && detect_args+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
+  [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] && detect_args+=(--thinking-on-max-new-tokens "$THINKING_ON_MAX_NEW_TOKENS")
+  [ "$SINGLE_MODE" = 1 ] && detect_args+=(--single-mode)
+
+  local mm_out="" mm_rc=0
+  mm_out="$(PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -m ablator.multimode_detect "${detect_args[@]}")" || mm_rc=$?
+  if [ "$mm_rc" != 0 ]; then
+    exit "$mm_rc"
+  fi
+
+  local _line _k _v
+  while IFS= read -r _line; do
+    [ -n "$_line" ] || continue
+    _k="${_line%%=*}"
+    _v="${_line#*=}"
+    case "$_k" in
+      detected_type) MM_DETECTED_TYPE="$_v" ;;
+      mode_kind) MM_MODE_KIND="$_v" ;;
+      family) MM_FAMILY="$_v" ;;
+      toggle_key) MM_TOGGLE_KEY="$_v" ;;
+      modes) MM_MODES="$_v" ;;
+      budgets_spec) MM_BUDGETS_SPEC="$_v" ;;
+      cli_flag) MM_CLI_FLAG="$_v" ;;
+      cli_value) MM_CLI_VALUE="$_v" ;;
+      source) MM_SOURCE="$_v" ;;
+      reason) MM_REASON="$_v" ;;
+      is_auto) MM_IS_AUTO="$_v" ;;
+      override_source) MM_OVERRIDE_SOURCE="$_v" ;;
+      pass_single_mode) MM_PASS_SINGLE_MODE="$_v" ;;
+      pass_budgets_flag) MM_PASS_BUDGETS_FLAG="$_v" ;;
+      pass_budgets_value) MM_PASS_BUDGETS_VALUE="$_v" ;;
+      pass_thinking_on_budget) MM_PASS_THINKING_ON_BUDGET="$_v" ;;
+    esac
+  done <<< "$mm_out"
+
+  if [ "$MM_MODE_KIND" = thinking_modes ] || [ "$MM_MODE_KIND" = reasoning_efforts ]; then
+    MM_ACTIVE_MODES_LABEL="${MM_MODES} (${MM_MODE_KIND})"
+  elif [ -n "$MM_OVERRIDE_SOURCE" ]; then
+    MM_ACTIVE_MODES_LABEL="single (${MM_OVERRIDE_SOURCE})"
+  else
+    MM_ACTIVE_MODES_LABEL="single"
+  fi
+  if [ -n "$MM_BUDGETS_SPEC" ]; then
+    MM_BUDGETS_LABEL="$MM_BUDGETS_SPEC"
+  else
+    MM_BUDGETS_LABEL="default"
+  fi
+}
+
+print_multimode_summary() {
+  local header="${1:-multi-mode}"
+  echo "== ${header} =="
+  echo "  detected model type: ${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})} (${MM_REASON})"
+  echo "  active modes: ${MM_ACTIVE_MODES_LABEL}"
+  echo "  token budgets: ${MM_BUDGETS_LABEL}"
+}
+
+if [ -n "$MODEL" ] && [ "$SETUP_ONLY" != 1 ]; then
+  resolve_multimode
+  print_multimode_summary "multi-mode"
+fi
+
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
@@ -1088,6 +1410,31 @@ build_command() {
       provenance|extract|edit|eval)
         [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
         [ -z "$REASONING_EFFORT" ] || cmd+=(--reasoning-effort "$REASONING_EFFORT")
+        ;;
+    esac
+    case "$phase" in
+      extract|edit|eval)
+        if [ "$MM_IS_AUTO" != 1 ] || ! extra_sets_mode_override "$phase"; then
+          if [ "$MM_MODE_KIND" = thinking_modes ] || [ "$MM_MODE_KIND" = reasoning_efforts ]; then
+            if [ -n "$MM_CLI_FLAG" ] && [ -n "$MM_CLI_VALUE" ]; then
+              cmd+=("$MM_CLI_FLAG" "$MM_CLI_VALUE")
+            fi
+          elif [ "$MM_PASS_SINGLE_MODE" = 1 ]; then
+            if [ "$phase" = edit ] || [ "$phase" = eval ]; then
+              cmd+=(--single-mode)
+            fi
+          fi
+          if [ "$MM_PASS_BUDGETS_FLAG" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
+            if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ]; then
+              cmd+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
+            elif [ -n "$MM_PASS_BUDGETS_VALUE" ] && ! extra_names_flag "$phase" --max-new-tokens; then
+              cmd+=(--max-new-tokens-by-effort "$MM_PASS_BUDGETS_VALUE")
+            fi
+          fi
+          if [ -n "$MM_PASS_THINKING_ON_BUDGET" ] && ! extra_names_flag "$phase" --thinking-on-max-new-tokens; then
+            cmd+=(--thinking-on-max-new-tokens "$MM_PASS_THINKING_ON_BUDGET")
+          fi
+        fi
         ;;
     esac
     case "$phase" in
@@ -1299,6 +1646,14 @@ for phase in "${SELECTED[@]}"; do
   fi
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
+  if [ -n "$MM_DETECTED_TYPE" ]; then
+    if { [ "$phase" = extract ] || [ "$phase" = edit ] || [ "$phase" = eval ]; } \
+        && [ "$MM_IS_AUTO" = 1 ] && extra_sets_mode_override "$phase"; then
+      echo "  [mode] ${phase}: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=overridden by --${phase}-args, budgets=${MM_BUDGETS_LABEL}"
+    else
+      echo "  [mode] ${phase}: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=${MM_ACTIVE_MODES_LABEL}, budgets=${MM_BUDGETS_LABEL}"
+    fi
+  fi
   echo "-- ${PHASE_LABEL[$phase]} ${phase}: ${line}"
   if [ "$DRY_RUN" = 1 ]; then
     RESULTS+=("printed")
@@ -1333,6 +1688,14 @@ for phase in "${SELECTED[@]}"; do
     break
   fi
   RESULTS+=("ok")
+  if [ "$phase" = provenance ] && [ "$MM_IS_AUTO" = 1 ] && [ "$DRY_RUN" != 1 ]; then
+    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}"
+    resolve_multimode
+    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}"
+    if [ "$_new_mm_sig" != "$_prev_mm_sig" ]; then
+      print_multimode_summary "multi-mode (updated after provenance)"
+    fi
+  fi
   if [ "$phase" = eval ]; then
     EVAL_DECISION="$(read_eval_decision)"
     decision_status=$?
@@ -1370,6 +1733,9 @@ for i in "${!SELECTED[@]}"; do
   echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})${dev_info:+ ${dev_info}}"
 done
 echo "  run dir: ${RUN_DIR}"
+if [ -n "$MM_DETECTED_TYPE" ]; then
+  echo "  multi-mode: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=${MM_ACTIVE_MODES_LABEL}, budgets=${MM_BUDGETS_LABEL}"
+fi
 if [ "$FALLBACK_ON" = 1 ]; then
   echo "  offload fallback: on (${FALLBACK_REASON}; ABULATOR_MAX_MEMORY=${FALLBACK_MAX_MEMORY})"
 fi
