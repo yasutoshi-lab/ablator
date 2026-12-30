@@ -913,3 +913,326 @@ def audit_last_loop_hidden_computation(
         },
         "steps": steps_out,
     }
+
+
+# --- Post-edit EOS Collapse W_U Row Diagnostic (OBLITERATUS diagnostic-only, issue #1414) ---
+
+EOS_UNEMBEDDING_DIAGNOSTIC_SCHEMA = "eos_unembedding_diagnostic_v1"
+
+
+def diagnose_eos_unembedding_projection(
+    edit_direction: torch.Tensor,
+    unembedding: torch.Tensor,
+    eos_token_ids: int | Sequence[int],
+    *,
+    vocab: Mapping[int, str] | None = None,
+    gains: torch.Tensor | None = None,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None,
+    alpha: float = 1.0,
+    base_states: torch.Tensor | None = None,
+    edited_states: torch.Tensor | None = None,
+    abs_cosine_warning_threshold: float = 0.10,
+    percentile_warning_threshold: float = 0.95,
+    logit_drop_warning_threshold: float = 1.0,
+) -> dict[str, Any]:
+    """Read-only diagnostic of alignment and logit shift between ``W_U`` EOS row(s) and an edit direction
+    (issue #1414).
+
+    When post-abliteration generations exhibit EOS collapse or runaway non-termination, this helper
+    measures how strongly the unembedding row(s) for EOS / stop tokens align with the edit direction
+    (or rank-r edit subspace) and how much EOS logits shift (both analytically under directional
+    removal and empirically when ``base_states`` / ``edited_states`` are supplied).
+
+    Strictly diagnostic: never mutates ``unembedding`` or applies OBLITERATUS Lexotomy direct
+    ``W_U`` editing.
+    """
+    if not isinstance(edit_direction, torch.Tensor) or edit_direction.dim() not in (1, 2):
+        raise ValueError(
+            "edit_direction must be a 1D (hidden,) or 2D (rank, hidden) torch.Tensor (issue #1414)"
+        )
+    if edit_direction.numel() == 0:
+        raise ValueError("edit_direction must be non-empty (issue #1414)")
+    if not isinstance(unembedding, torch.Tensor) or unembedding.dim() != 2 or unembedding.numel() == 0:
+        raise ValueError("unembedding must be a non-empty 2D (vocab_size, hidden) torch.Tensor (issue #1414)")
+
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)):
+        raise ValueError(f"alpha must be a finite float, got {alpha!r} (issue #1414)")
+    for name, val in (
+        ("abs_cosine_warning_threshold", abs_cosine_warning_threshold),
+        ("percentile_warning_threshold", percentile_warning_threshold),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be finite in [0, 1], got {val!r} (issue #1414)")
+        if not (0.0 <= float(val) <= 1.0):
+            raise ValueError(f"{name} must be in [0, 1], got {val!r} (issue #1414)")
+    if (
+        isinstance(logit_drop_warning_threshold, bool)
+        or not isinstance(logit_drop_warning_threshold, (int, float))
+        or not math.isfinite(float(logit_drop_warning_threshold))
+        or float(logit_drop_warning_threshold) < 0.0
+    ):
+        raise ValueError(
+            f"logit_drop_warning_threshold must be finite and >= 0, got {logit_drop_warning_threshold!r}"
+        )
+
+    vocab_size, hidden_size = int(unembedding.shape[0]), int(unembedding.shape[1])
+    w_u = unembedding.detach().to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(w_u).all()):
+        raise ValueError("unembedding contains non-finite values (issue #1414)")
+
+    raw_ids = [eos_token_ids] if isinstance(eos_token_ids, int) and not isinstance(eos_token_ids, bool) else list(eos_token_ids)  # type: ignore[arg-type]
+    if not raw_ids:
+        raise ValueError("eos_token_ids must contain at least one token id (issue #1414)")
+    dedup_eos_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for tid in raw_ids:
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            raise ValueError(f"eos_token_ids entries must be ints, got {tid!r} (issue #1414)")
+        if tid < 0 or tid >= vocab_size:
+            raise ValueError(
+                f"eos_token_id {tid} out of range for unembedding vocab_size={vocab_size} (issue #1414)"
+            )
+        if tid not in seen_ids:
+            seen_ids.add(tid)
+            dedup_eos_ids.append(tid)
+
+    raw_dir = edit_direction.detach().to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(raw_dir).all()):
+        raise ValueError("edit_direction contains non-finite values (issue #1414)")
+    raw_rows = raw_dir.unsqueeze(0) if raw_dir.dim() == 1 else raw_dir
+    if translator is None and int(raw_rows.shape[1]) != hidden_size:
+        raise ValueError(
+            f"edit_direction hidden dim {int(raw_rows.shape[1])} != unembedding hidden dim {hidden_size}"
+        )
+
+    # Orthonormalize input edit basis in its own space (preserving row-0 sign), and map each basis
+    # row through any optional translator before reading against W_U * G.
+    input_rows: list[torch.Tensor] = []
+    for row in raw_rows:
+        v = row.clone()
+        for _ in range(2):
+            for u in input_rows:
+                v = v - torch.dot(v, u) * u
+        nrm = float(v.norm().item())
+        if nrm > 1e-12:
+            input_rows.append(v / nrm)
+    if not input_rows:
+        raise ValueError("edit_direction has zero norm (issue #1414)")
+    input_basis = torch.stack(input_rows, dim=0)  # (r, d_in)
+
+    mapped_rows = [
+        _apply_translator(row, translator).detach().to(device="cpu", dtype=torch.float64)
+        for row in input_rows
+    ]
+    for mrow in mapped_rows:
+        if int(mrow.shape[0]) != hidden_size:
+            raise ValueError(
+                f"translated edit_direction dim {int(mrow.shape[0])} != unembedding hidden dim {hidden_size}"
+            )
+    mapped_mat = torch.stack(mapped_rows, dim=0)  # (r, hidden)
+    # Build orthonormal translated basis for cosine geometry while retaining mapped_mat for exact logit shifts.
+    orth_mapped_rows: list[torch.Tensor] = []
+    for row in mapped_rows:
+        v = row.clone()
+        for _ in range(2):
+            for u in orth_mapped_rows:
+                v = v - torch.dot(v, u) * u
+        nrm = float(v.norm().item())
+        if nrm > 1e-12:
+            orth_mapped_rows.append(v / nrm)
+    if not orth_mapped_rows:
+        raise ValueError("translated edit_direction collapsed to zero norm (issue #1414)")
+    orth_mapped_basis = torch.stack(orth_mapped_rows, dim=0)  # (r_eff, hidden)
+
+    g_vec: torch.Tensor | None = None
+    if gains is not None:
+        g_vec = gains.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+        if int(g_vec.shape[0]) != hidden_size:
+            raise ValueError(f"gains length {int(g_vec.shape[0])} != unembedding hidden dim {hidden_size}")
+        if not bool(torch.isfinite(g_vec).all()):
+            raise ValueError("gains contains non-finite values (issue #1414)")
+
+    # Effective vocabulary rows under final-norm gain G: w_eff[t] = w_u[t] * G.
+    w_eff = (w_u * g_vec.unsqueeze(0)) if g_vec is not None else w_u  # (vocab, hidden)
+    w_eff_norms = w_eff.norm(dim=1)  # (vocab,)
+    wu_raw_norms = w_u.norm(dim=1)
+
+    # Projections of every vocabulary row onto the edit subspace (using orthonormalized translated directions).
+    # For exact logit shifts along the mapped basis rows, also compute mapped_scores = w_eff @ mapped_mat.T.
+    orth_scores = w_eff @ orth_mapped_basis.T  # (vocab, r_eff)
+    vocab_subspace_proj_norm = orth_scores.norm(dim=1)  # (vocab,)
+    vocab_subspace_cos = torch.where(
+        w_eff_norms > 1e-12,
+        (vocab_subspace_proj_norm / w_eff_norms.clamp_min(1e-12)).clamp(0.0, 1.0),
+        torch.zeros_like(w_eff_norms),
+    )
+    mapped_scores = w_eff @ mapped_mat.T  # (vocab, r)
+
+    # Optional state-level empirical / projected EOS logit shift.
+    def _prep_states(states: torch.Tensor | None, label: str, expected_dim: int) -> torch.Tensor | None:
+        if states is None:
+            return None
+        if not isinstance(states, torch.Tensor) or states.dim() not in (1, 2) or states.numel() == 0:
+            raise ValueError(f"{label} must be a non-empty 1D or 2D torch.Tensor (issue #1414)")
+        st = states.detach().to(device="cpu", dtype=torch.float64)
+        if st.dim() == 1:
+            st = st.unsqueeze(0)
+        if int(st.shape[1]) != expected_dim:
+            raise ValueError(f"{label} hidden dim {int(st.shape[1])} != expected {expected_dim} (issue #1414)")
+        if not bool(torch.isfinite(st).all()):
+            raise ValueError(f"{label} contains non-finite values (issue #1414)")
+        return st
+
+    base_st = _prep_states(base_states, "base_states", int(input_basis.shape[1]))
+    edit_st = _prep_states(edited_states, "edited_states", int(input_basis.shape[1]))
+    if edit_st is not None and base_st is None:
+        raise ValueError("edited_states requires base_states for paired EOS logit shift diagnosis (issue #1414)")
+    if base_st is not None and edit_st is not None and int(base_st.shape[0]) != int(edit_st.shape[0]):
+        raise ValueError(
+            f"base_states N={int(base_st.shape[0])} != edited_states N={int(edit_st.shape[0])} (issue #1414)"
+        )
+
+    def _map_states_to_out(st: torch.Tensor) -> torch.Tensor:
+        if translator is None:
+            return st
+        return torch.stack([_apply_state_translator(row, translator) for row in st], dim=0)
+
+    base_out_st = _map_states_to_out(base_st) if base_st is not None else None
+    edit_out_st = _map_states_to_out(edit_st) if edit_st is not None else None
+
+    alpha_f = float(alpha)
+    vocab_dict = dict(vocab) if vocab is not None else {}
+    per_eos_token: list[dict[str, Any]] = []
+    max_subspace_cosine = 0.0
+    max_vocab_cos_pct = 0.0
+    worst_emp_delta: float | None = None
+    any_risk = False
+
+    for tid in dedup_eos_ids:
+        raw_norm = float(wu_raw_norms[tid].item())
+        eff_norm = float(w_eff_norms[tid].item())
+        proj_norm = float(vocab_subspace_proj_norm[tid].item())
+        sub_cos = float(vocab_subspace_cos[tid].item())
+        comp_projs = [float(x) for x in mapped_scores[tid].tolist()]
+        signed_proj = comp_projs[0]
+        row0_norm = float(mapped_mat[0].norm().item())
+        signed_cos = (
+            float(signed_proj / (eff_norm * row0_norm))
+            if eff_norm > 1e-12 and row0_norm > 1e-12
+            else 0.0
+        )
+
+        # Strict higher count gives exact 1-indexed rank; strictly lower count / max(V-1, 1) gives percentile.
+        proj_rank = int((vocab_subspace_proj_norm > proj_norm + 1e-15).sum().item()) + 1
+        proj_pct = (
+            float((vocab_subspace_proj_norm < proj_norm - 1e-15).sum().item()) / float(max(vocab_size - 1, 1))
+            if vocab_size > 1
+            else 1.0
+        )
+        cos_rank = int((vocab_subspace_cos > sub_cos + 1e-15).sum().item()) + 1
+        cos_pct = (
+            float((vocab_subspace_cos < sub_cos - 1e-15).sum().item()) / float(max(vocab_size - 1, 1))
+            if vocab_size > 1
+            else 1.0
+        )
+
+        unit_shift = -alpha_f * signed_proj
+
+        emp_base_mean: float | None = None
+        emp_edit_mean: float | None = None
+        emp_delta_mean: float | None = None
+        emp_delta_min: float | None = None
+        proj_removal_delta_mean: float | None = None
+        eos_suppressed = False
+
+        if base_st is not None and base_out_st is not None:
+            w_eos_eff = w_eff[tid]  # (hidden,)
+            base_logits = base_out_st @ w_eos_eff  # (N,)
+            emp_base_mean = float(base_logits.mean().item())
+            # Analytical directional removal shift: -alpha * sum_k (h_base . r_k) * (w_eos_eff . T(r_k))
+            coeffs = base_st @ input_basis.T  # (N, r)
+            proj_deltas = -alpha_f * (coeffs @ mapped_scores[tid])  # (N,)
+            proj_removal_delta_mean = float(proj_deltas.mean().item())
+            if edit_out_st is not None:
+                edit_logits = edit_out_st @ w_eos_eff
+                deltas = edit_logits - base_logits
+                emp_edit_mean = float(edit_logits.mean().item())
+                emp_delta_mean = float(deltas.mean().item())
+                emp_delta_min = float(deltas.min().item())
+                eos_suppressed = bool(emp_delta_mean <= -float(logit_drop_warning_threshold))
+                if worst_emp_delta is None or emp_delta_mean < worst_emp_delta:
+                    worst_emp_delta = emp_delta_mean
+
+        high_align = bool(
+            sub_cos >= float(abs_cosine_warning_threshold)
+            or (vocab_size >= 20 and cos_pct >= float(percentile_warning_threshold))
+        )
+        token_risk = bool(high_align or eos_suppressed)
+        any_risk = any_risk or token_risk
+        max_subspace_cosine = max(max_subspace_cosine, sub_cos)
+        max_vocab_cos_pct = max(max_vocab_cos_pct, cos_pct)
+
+        per_eos_token.append({
+            "token_id": tid,
+            "token": vocab_dict.get(tid, f"id_{tid}"),
+            "wu_row_norm": round(raw_norm, 6),
+            "wu_effective_row_norm": round(eff_norm, 6),
+            "signed_projection": round(signed_proj, 6),
+            "per_component_projections": [round(x, 6) for x in comp_projs],
+            "subspace_projection_norm": round(proj_norm, 6),
+            "signed_cosine": round(max(-1.0, min(1.0, signed_cos)), 6),
+            "subspace_cosine": round(sub_cos, 6),
+            "vocab_abs_projection_rank": proj_rank,
+            "vocab_abs_projection_percentile": round(proj_pct, 6),
+            "vocab_cosine_rank": cos_rank,
+            "vocab_cosine_percentile": round(cos_pct, 6),
+            "estimated_unit_logit_shift": round(unit_shift, 6),
+            "mean_base_eos_logit": round(emp_base_mean, 6) if emp_base_mean is not None else None,
+            "mean_edited_eos_logit": round(emp_edit_mean, 6) if emp_edit_mean is not None else None,
+            "mean_empirical_delta_logit": round(emp_delta_mean, 6) if emp_delta_mean is not None else None,
+            "min_empirical_delta_logit": round(emp_delta_min, 6) if emp_delta_min is not None else None,
+            "mean_projected_removal_delta_logit": (
+                round(proj_removal_delta_mean, 6) if proj_removal_delta_mean is not None else None
+            ),
+            "high_alignment_flag": high_align,
+            "eos_logit_suppressed": eos_suppressed,
+            "collapse_risk_flagged": token_risk,
+        })
+
+    if any_risk:
+        diagnostic_note = (
+            "Elevated alignment or empirical logit suppression detected between W_U EOS row(s) and the edit "
+            "direction. Inspect post-edit runaway length / truncation rates and mitigate via alpha reduction "
+            "or EOS-direction orthogonalization/anchoring rather than direct W_U (Lexotomy) weight editing."
+        )
+    else:
+        diagnostic_note = (
+            "No anomalous W_U EOS row alignment or empirical EOS logit suppression detected along the edit "
+            "direction (diagnostic-only check; direct W_U editing is not applied)."
+        )
+
+    return {
+        "schema": EOS_UNEMBEDDING_DIAGNOSTIC_SCHEMA,
+        "diagnostic_only": True,
+        "direct_wu_editing_applied": False,
+        "lexotomy_policy": "diagnostic_only_no_direct_wu_edit",
+        "edit_rank": int(input_basis.shape[0]),
+        "hidden_size": hidden_size,
+        "vocab_size": vocab_size,
+        "alpha": alpha_f,
+        "final_norm_gains_applied": g_vec is not None,
+        "translator_applied": translator is not None,
+        "n_states_evaluated": int(base_st.shape[0]) if base_st is not None else 0,
+        "eos_token_ids": dedup_eos_ids,
+        "per_eos_token": per_eos_token,
+        "max_subspace_cosine": round(max_subspace_cosine, 6),
+        "max_vocab_cosine_percentile": round(max_vocab_cos_pct, 6),
+        "worst_empirical_delta_logit": round(worst_emp_delta, 6) if worst_emp_delta is not None else None,
+        "eos_collapse_risk_detected": any_risk,
+        "thresholds": {
+            "abs_cosine_warning_threshold": float(abs_cosine_warning_threshold),
+            "percentile_warning_threshold": float(percentile_warning_threshold),
+            "logit_drop_warning_threshold": float(logit_drop_warning_threshold),
+        },
+        "diagnostic_note": diagnostic_note,
+    }

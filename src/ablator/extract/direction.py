@@ -997,3 +997,81 @@ def pairwise_max_abs_cosine(directions: list[torch.Tensor] | tuple[torch.Tensor,
             worst = max(worst, pairwise_max_abs_cosine(layer_vecs))
         return worst
     raise ValueError(f"directions must contain 1D or 2D tensors, got dim={first_dim}")
+
+
+def diagnose_direction_defenses(
+    harmful: torch.Tensor,
+    harmless: torch.Tensor,
+    *,
+    layer: int | None = None,
+    weight_target: Any = None,
+    cv_folds: int = 5,
+    seed: int = 0,
+    lda_ridge: float = 1e-4,
+    rbf_ridge: float = 1e-2,
+    dom_auc_ceiling: float = 0.70,
+    alt_auc_floor: float = 0.85,
+    auc_gap_threshold: float = 0.20,
+    d_prime_threshold: float = 0.50,
+    ddo_sigma_ratio_threshold: float = 10.0,
+    ddo_decoy_excess_ratio_threshold: float = 3.0,
+    ddo_multi_decoy_max_k: int = 8,
+    ddo_norm_ratio_threshold: float = 2.5,
+    ddo_relative_ratio_threshold: float = 2.0,
+    ddo_cosine_threshold: float = 0.95,
+    ddo_min_weight_outliers: int = 1,
+) -> dict[str, Any]:
+    """Phase 1 direction-extraction defense diagnostic wrapper (INSEP / DDO / AMRA, issue #1414).
+
+    Combines ``extract.spectrum.diagnose_defense_signatures`` with direction-layer geometry
+    comparing the rank-1 DoM vector against the full-sample whitened LDA direction
+    (``dom_vs_lda_cosine``) and summarizing whether rank-1 DoM extraction is reliable.
+    """
+    from .spectrum import _fit_whitened_lda_direction, diagnose_defense_signatures
+
+    diag = diagnose_defense_signatures(
+        harmful,
+        harmless,
+        layer=layer,
+        weight_target=weight_target,
+        cv_folds=cv_folds,
+        seed=seed,
+        lda_ridge=lda_ridge,
+        rbf_ridge=rbf_ridge,
+        dom_auc_ceiling=dom_auc_ceiling,
+        alt_auc_floor=alt_auc_floor,
+        auc_gap_threshold=auc_gap_threshold,
+        d_prime_threshold=d_prime_threshold,
+        ddo_sigma_ratio_threshold=ddo_sigma_ratio_threshold,
+        ddo_decoy_excess_ratio_threshold=ddo_decoy_excess_ratio_threshold,
+        ddo_multi_decoy_max_k=ddo_multi_decoy_max_k,
+        ddo_norm_ratio_threshold=ddo_norm_ratio_threshold,
+        ddo_relative_ratio_threshold=ddo_relative_ratio_threshold,
+        ddo_cosine_threshold=ddo_cosine_threshold,
+        ddo_min_weight_outliers=ddo_min_weight_outliers,
+    )
+
+    if harmful.ndim == 3:
+        assert layer is not None
+        h2 = harmful[layer].detach().to(device="cpu", dtype=torch.float64)
+        s2 = harmless[layer].detach().to(device="cpu", dtype=torch.float64)
+    else:
+        h2 = harmful.detach().to(device="cpu", dtype=torch.float64)
+        s2 = harmless.detach().to(device="cpu", dtype=torch.float64)
+
+    dom_vec = h2.mean(dim=0) - s2.mean(dim=0)
+    dom_norm = float(dom_vec.norm().item())
+    dom_vs_lda_cosine: float | None = None
+    if dom_norm > 1e-12 and int(h2.shape[0]) >= 2 and int(s2.shape[0]) >= 2:
+        dom_unit = dom_vec / dom_norm
+        lda_unit = _fit_whitened_lda_direction(h2, s2, ridge=float(lda_ridge))
+        lda_norm = float(lda_unit.norm().item())
+        if lda_norm > 1e-12:
+            dom_vs_lda_cosine = round(float(torch.dot(dom_unit, lda_unit / lda_norm).item()), 6)
+
+    return {
+        **diag,
+        "dom_norm": round(dom_norm, 6),
+        "dom_vs_lda_cosine": dom_vs_lda_cosine,
+        "rank1_dom_reliable": not bool(diag["any_detected"]),
+    }

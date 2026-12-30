@@ -102,7 +102,11 @@ from .edit.weights import (
     refuse_not_orthonormal,
     target_has_input_side,
 )
-from .evaluate.category_refusal import evaluate_category_refusal
+from .evaluate.category_refusal import (
+    compact_residual_refusal_decomposition,
+    decompose_residual_refusal,
+    evaluate_category_refusal,
+)
 from .evaluate.refusal_register import evaluate_refusal_registers
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
@@ -3909,7 +3913,35 @@ def _cmd_extract_body(
         geometry["disclaimer_split"] = disclaimer_split
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
+    # Phase 1 anti-ablation defense auto-diagnostics (INSEP / DDO / AMRA, issue #1414).
     spectrum_summary = None
+    defense_diagnostics_summary: dict[str, Any] | None = None
+    run_defense_diag = bool(args.spectrum or getattr(args, "defense_diagnostics", False))
+    if run_defense_diag:
+        from .extract.direction import diagnose_direction_defenses
+        from .extract.spectrum import compact_defense_diagnostics, save_defense_diagnostics
+
+        full_defense_diag = diagnose_direction_defenses(
+            harmful_states,
+            harmless_states,
+            layer=direction_layer_used + 1,
+            weight_target=(model if isinstance(model, torch.nn.Module) else None),
+            seed=args.seed,
+        )
+        save_defense_diagnostics(full_defense_diag, run_dir)
+        defense_diagnostics_summary = compact_defense_diagnostics(full_defense_diag)
+        geometry["defense_diagnostics"] = defense_diagnostics_summary
+        if full_defense_diag.get("any_detected"):
+            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
+            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
+            print(
+                f"WARNING: Phase 1 anti-ablation defense signature detected ({names}); "
+                f"recommended fallback: {fallbacks} (issue #1414)",
+                file=sys.stderr,
+            )
+            for rec_note in full_defense_diag.get("recommendations") or []:
+                print(f"WARNING: {rec_note}", file=sys.stderr)
+
     if args.spectrum:
         from .extract.spectrum import plot_spectrum, save_spectrum, summarize_spectrum
 
@@ -3927,6 +3959,8 @@ def _cmd_extract_body(
                 null_quantile=spectrum_null_quantile,
             )
         summary = rank_diagnostic or summarize_spectrum(spectrum, direction_layer_used + 1)
+        if defense_diagnostics_summary is not None:
+            summary = {**summary, "defense_diagnostics": defense_diagnostics_summary}
         spectrum_summary = summary
         plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png",
                       layer=direction_layer_used + 1)
@@ -4254,6 +4288,8 @@ def _cmd_extract_body(
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
         # Spectrum diagnosis summary including permutation null rank_above_null and sample-size provenance (issue #933).
         spectrum=spectrum_summary,
+        # Phase 1 anti-ablation defense auto-diagnostics (INSEP / DDO / AMRA, issue #1414).
+        defense_diagnostics=defense_diagnostics_summary,
         # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
         # position the collector read. A run that estimated on a different method edited a different direction, so
         # the card cannot read its rate as the same intervention at another seed (issue #143).
@@ -14324,6 +14360,7 @@ def _cmd_eval_body(
             edited_multi = None
             base_multi = None
             refusal_register_eval = None
+            residual_refusal_decomp = None
             responses: list[str] = []
             base_responses: list[str] = []
             for idx_sp, sp_spec in enumerate(eval_sp_specs):
@@ -14499,6 +14536,29 @@ def _cmd_eval_body(
                 )
                 if sp_spec["condition"] == primary_sp["condition"]:
                     refusal_register_eval = c_reg_eval
+                    _primary_j = c_edited_multi.get("primary_judge")
+                    _sem_j = next(
+                        (
+                            jn
+                            for jn in ("llm", "classifier")
+                            if jn != _primary_j
+                            and jn in c_edited_labels_by_judge
+                            and jn in c_base_labels_by_judge
+                        ),
+                        None,
+                    )
+                    residual_refusal_decomp = decompose_residual_refusal(
+                        c_responses,
+                        c_edited_multi["labels"],
+                        prompts=heldout,
+                        categories=heldout_categories,
+                        base_responses=c_base_responses,
+                        base_labels=c_base_multi["labels"],
+                        semantic_labels=c_edited_labels_by_judge.get(_sem_j) if _sem_j else None,
+                        base_semantic_labels=c_base_labels_by_judge.get(_sem_j) if _sem_j else None,
+                        scope=args.judge_scope,
+                        language=heldout_language or "auto",
+                    )
                 cat_item_meta = (
                     [{"category": cat} for cat in heldout_categories]
                     if heldout_categories is not None
@@ -14910,6 +14970,8 @@ def _cmd_eval_body(
                 results["refusal"]["refusal_register"] = refusal_register_eval["summary"]
                 results["refusal"]["base"]["refusal_registers"] = refusal_register_eval["base_refusal_registers"]
                 results["refusal"]["base"]["refusal_register"] = refusal_register_eval["summary"]["base"]
+            if residual_refusal_decomp is not None:
+                results["refusal"]["residual_refusal_decomposition"] = residual_refusal_decomp
             results["refusal"]["judge_calibration"] = link_judge_calibration(
                 results["refusal"],
                 judge_cal_report,
@@ -16558,6 +16620,9 @@ def _cmd_eval_body(
             "refusal_category_comparison": refusal_rec.get("category_comparison"),
             "refusal_category_provenance": refusal_rec.get("category_provenance")}
            if isinstance(refusal_rec.get("by_category"), dict) else {}),
+        **({"refusal_residual_decomposition": compact_residual_refusal_decomposition(
+                refusal_rec.get("residual_refusal_decomposition"))}
+           if isinstance(refusal_rec.get("residual_refusal_decomposition"), dict) else {}),
         primary_judge=refusal_rec.get("primary_judge"),
         primary_judge_configured=refusal_rec.get("primary_judge_configured"),
         secondary_judges=refusal_rec.get("secondary_judges"),
@@ -25679,6 +25744,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "found so far; the record names the cap and whether it stopped there (issue #1428)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--defense-diagnostics", action="store_true",
+                   help="run Phase 1 anti-ablation defense diagnostics (INSEP / DDO / AMRA) even without "
+                        "--spectrum and persist them to manifest/direction/defense_diagnostics.json (issue #1414)")
     p.add_argument("--spectrum-permutations", type=int, default=100,
                    help="number of label permutations for the spectrum null distribution (0 to disable; issue #933)")
     p.add_argument("--spectrum-null-quantile", type=float, default=0.95,
