@@ -309,10 +309,24 @@ def test_nvfp4_dequantize_accuracy_chunked_3d_and_validation():
     assert out_3d.shape == (4, 16, 32)
     assert torch.equal(out_3d, torch.stack(ref_list))
 
-    # Fail-closed invalid inputs
+    # Fail-closed invalid inputs (including 0 / negative global scale for BOTH schemes & negative FP8 block scale)
     p0, s0, g0, _ = _quantize_to_nvfp4(w2d[:4, :32], scheme="compressed_tensors")
-    with pytest.raises(ValueError, match="non-zero"):
+    with pytest.raises(ValueError, match="strictly positive"):
         dequantize_nvfp4_tensor(p0, s0, torch.tensor([0.0]), global_scale_is_reciprocal=True)
+    with pytest.raises(ValueError, match="strictly positive"):
+        dequantize_nvfp4_tensor(p0, s0, torch.tensor(0.0), global_scale_is_reciprocal=False)
+    with pytest.raises(ValueError, match="strictly positive"):
+        dequantize_nvfp4_tensor(p0, s0, torch.tensor(-0.01), global_scale_is_reciprocal=False)
+    with pytest.raises(ValueError, match="strictly positive"):
+        dequantize_nvfp4_tensor(p0, s0, torch.tensor([-4.0]), global_scale_is_reciprocal=True)
+    neg_s0 = s0.clone()
+    neg_s0[0, 0] = torch.tensor(-1.0, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="non-negative"):
+        dequantize_nvfp4_tensor(p0, neg_s0, torch.tensor(0.1), global_scale_is_reciprocal=False)
+    # Zero block scale on an all-zero block is valid (>= 0).
+    zero_s0 = torch.zeros_like(s0)
+    out_zero = dequantize_nvfp4_tensor(p0, zero_s0, torch.tensor(0.1), global_scale_is_reciprocal=False)
+    assert torch.equal(out_zero, torch.zeros((4, 32), dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="non-finite"):
         dequantize_nvfp4_tensor(p0, s0, torch.tensor([float("nan")]))
     with pytest.raises(ValueError, match="group_size=16"):
@@ -753,17 +767,20 @@ def test_nvfp4_file_validation_fail_closed_and_strict_fp32_plan(tmp_path):
     with pytest.raises(ValueError, match="holds both"):
         provenance.load_model_and_tokenizer(str(bad4), device="cpu")
 
-    # 5. verify_dequantized_bf16_model respects explicit _get_dtype_plan FP32 entries (e.g. NemotronH router)
+    # 5. verify_dequantized_bf16_model respects transformers' real substring `_get_dtype_plan` patterns
     class _StrictFp32RouterModel(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.linear = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
-            self.gate = torch.nn.Linear(4, 2, bias=False)
-            self.gate.weight = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.float32))
-            self.config = SimpleNamespace(to_dict=lambda: {"model_type": "nemotron_h"})
+            self.layers = torch.nn.ModuleList([torch.nn.Module()])
+            self.layers[0].mlp = torch.nn.Module()
+            self.layers[0].mlp.gate = torch.nn.Linear(4, 2, bias=False)
+            self.layers[0].mlp.gate.weight = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.float32))
+            self.config = SimpleNamespace(to_dict=lambda: {"model_type": "deepseek_v3"})
 
         def _get_dtype_plan(self, dtype):
-            return {"*gate.weight": torch.float32}
+            # Real transformers 5.x format: bare substring without leading `*` (Claude R1 Major 1).
+            return {"gate.weight": torch.float32}
 
     m = _StrictFp32RouterModel()
     ver = verify_dequantized_bf16_model(m, expected_dtype=torch.bfloat16)
@@ -772,6 +789,161 @@ def test_nvfp4_file_validation_fail_closed_and_strict_fp32_plan(tmp_path):
     m.linear = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
     with pytest.raises(RuntimeError, match="non-torch.bfloat16"):
         verify_dequantized_bf16_model(m, expected_dtype=torch.bfloat16)
+
+
+def test_nvfp4_real_deepseek_v3_strict_fp32_router_e2e(tmp_path):
+    """Real DeepseekV3ForCausalLM NVFP4 E2E exercising transformers' `_keep_in_fp32_modules_strict` (R1 Major 1)."""
+    from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
+
+    from ablator import provenance
+
+    torch.manual_seed(99)
+    dcfg = DeepseekV3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        n_group=2,
+        topk_group=1,
+        q_lora_rank=16,
+        kv_lora_rank=16,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=8,
+        v_head_dim=8,
+    )
+    ref_dir = tmp_path / "deepseek-v3-bf16-src"
+    ref_model = DeepseekV3ForCausalLM(dcfg).to(torch.bfloat16)
+    ref_model.save_pretrained(ref_dir)
+
+    ckpt_dir = tmp_path / "deepseek-v3-nvfp4"
+    ckpt_dir.mkdir()
+    _save_tiny_tokenizer(ckpt_dir)
+
+    nvfp4_tensors: dict[str, torch.Tensor] = {}
+    bf16_ref_disk: dict[str, torch.Tensor] = {}
+    with safe_open(ref_dir / "model.safetensors", framework="pt") as sf:
+        for k in sorted(sf.keys()):
+            t = sf.get_tensor(k)
+            is_router = k.endswith(".mlp.gate.weight") or "e_score_correction_bias" in k
+            if (
+                not is_router
+                and t.ndim == 2
+                and t.shape[-1] % 16 == 0
+                and k.endswith(".weight")
+                and (".self_attn." in k or ".mlp." in k)
+            ):
+                prefix = k[: -len(".weight")]
+                packed, ws, gs, rec_bf16 = _quantize_to_nvfp4(t.to(torch.bfloat16), scheme="modelopt")
+                nvfp4_tensors[f"{prefix}.weight"] = packed
+                nvfp4_tensors[f"{prefix}.weight_scale"] = ws
+                nvfp4_tensors[f"{prefix}.weight_scale_2"] = gs
+                bf16_ref_disk[k] = rec_bf16
+            else:
+                nvfp4_tensors[k] = t
+                bf16_ref_disk[k] = t
+
+    save_file(nvfp4_tensors, ckpt_dir / "model.safetensors", metadata={"format": "pt"})
+    (ckpt_dir / "config.json").write_text(json.dumps(dcfg.to_dict(), indent=2), encoding="utf-8")
+    (ckpt_dir / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "producer": {"name": "modelopt", "version": "0.34.1"},
+                "quantization": {"quant_algo": "NVFP4", "group_size": 16, "exclude_modules": ["*mlp.gate*", "lm_head"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ref_deq_dir = tmp_path / "deepseek-v3-deq-ref"
+    ref_deq_dir.mkdir()
+    save_file(bf16_ref_disk, ref_deq_dir / "model.safetensors", metadata={"format": "pt"})
+    (ref_deq_dir / "config.json").write_text(json.dumps(dcfg.to_dict(), indent=2), encoding="utf-8")
+    ref_loaded = DeepseekV3ForCausalLM.from_pretrained(str(ref_deq_dir), dtype=torch.bfloat16, device_map="cpu")
+    ref_loaded.eval()
+
+    loaded, _ = provenance.load_model_and_tokenizer(str(ckpt_dir), device="cpu")
+    assert loaded.model.layers[1].mlp.gate.weight.dtype == torch.float32
+    assert loaded.model.layers[1].mlp.gate.e_score_correction_bias.dtype == torch.float32
+    inp = torch.tensor([[1, 3, 7]])
+    with torch.no_grad():
+        assert torch.equal(loaded(inp).logits, ref_loaded(inp).logits)
+
+
+def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat(tmp_path, monkeypatch):
+    """Verify R1 fixes: partial Hub generation_config fetch, snapshot allow/ignore patterns, and legacy transformers compat."""
+    import huggingface_hub
+    from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig
+    from transformers.models.auto import auto_factory
+
+    from ablator import dequantize, provenance
+
+    # 1. Partial cached Hub snapshot (weights cached, generation_config.json missing) resolves generation_config from Hub.
+    sha = "a" * 40
+    snap = tmp_path / "hub" / "models--org--nvfp4-demo" / "snapshots" / sha
+    ckpt, expected_bf16 = _build_nvfp4_llama_checkpoint(snap, scheme="modelopt", hf_quant_only=True)
+    (ckpt / "generation_config.json").unlink()
+    cfg = AutoConfig.from_pretrained(str(ckpt))
+    plan = dequantize.detect_auto_dequant_plan(cfg, source=ckpt)
+    assert plan is not None
+
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda source, revision=None: snap)
+    fetched_gen_calls: list[tuple[str, str | None]] = []
+    real_gen_from_pretrained = GenerationConfig.from_pretrained
+
+    def _fake_gen_from_pretrained(pretrained_model_name_or_path, **kw):
+        fetched_gen_calls.append((str(pretrained_model_name_or_path), kw.get("revision")))
+        return GenerationConfig(bos_token_id=1, eos_token_id=[2, 13], max_new_tokens=77)
+
+    monkeypatch.setattr(GenerationConfig, "from_pretrained", classmethod(lambda cls, src, **kw: _fake_gen_from_pretrained(src, **kw)))
+    loaded_hub, _, _ = dequantize.load_nvfp4_model_to_bf16(
+        AutoModelForCausalLM,
+        "org/nvfp4-demo",
+        cfg,
+        plan,
+        dtype=torch.bfloat16,
+        device_map="cpu",
+    )
+    assert fetched_gen_calls == [("org/nvfp4-demo", sha)]
+    assert loaded_hub.generation_config.eos_token_id == [2, 13]
+    monkeypatch.setattr(GenerationConfig, "from_pretrained", real_gen_from_pretrained)
+
+    # 2. _resolve_nvfp4_snapshot_dir passes allow_patterns & ignore_patterns to snapshot_download (Claude Minor 3).
+    dl_kwargs: list[dict] = []
+
+    def _fake_snapshot_download(repo_id, **kw):
+        dl_kwargs.append(kw)
+        return str(snap)
+
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda source, revision=None: None)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+    resolved_dir, resolved_sha = dequantize._resolve_nvfp4_snapshot_dir("org/nvfp4-demo", revision="main")
+    assert resolved_dir == snap and resolved_sha == sha
+    assert len(dl_kwargs) == 1
+    assert "*.safetensors" in dl_kwargs[0]["allow_patterns"]
+    assert "*.gguf" in dl_kwargs[0]["ignore_patterns"]
+    assert "original/*" in dl_kwargs[0]["ignore_patterns"]
+
+    # 3. Legacy transformers compat: missing add_generation_mixin_to_remote_model + eager state_dict fallback (Codex P1).
+    monkeypatch.delattr(auto_factory, "add_generation_mixin_to_remote_model", raising=False)
+    monkeypatch.setattr(dequantize, "_transformers_supports_lazy_state_dict", lambda: False)
+    loaded_legacy, linfo_legacy, _ = dequantize.load_nvfp4_model_to_bf16(
+        AutoModelForCausalLM,
+        str(ckpt),
+        cfg,
+        plan,
+        dtype=torch.bfloat16,
+        device_map="cpu",
+    )
+    assert not linfo_legacy["missing_keys"]
+    for k, ref_t in expected_bf16.items():
+        assert torch.equal(loaded_legacy.state_dict()[k], ref_t)
 
 
 def test_nvfp4_artifacts_shard_export_serve_external_guards_and_report(tmp_path, monkeypatch):

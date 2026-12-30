@@ -12,7 +12,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import copy
 from dataclasses import dataclass, field
-from fnmatch import fnmatch
+import inspect
 from itertools import chain
 import json
 import os
@@ -679,9 +679,9 @@ def dequantize_nvfp4_tensor(
     gs_f32 = global_scale.to(device=dev, dtype=torch.float32)
     if not bool(torch.isfinite(gs_f32).all().item()):
         raise ValueError("NVFP4 global scale contains non-finite values (NaN/Inf) (issue #1444)")
+    if not bool((gs_f32 > 0).all().item()):
+        raise ValueError("NVFP4 global scale must be strictly positive (> 0) (issue #1444)")
     if global_scale_is_reciprocal:
-        if bool((gs_f32 == 0).any().item()):
-            raise ValueError("NVFP4 compressed-tensors weight_global_scale must be non-zero (issue #1444)")
         decode_gs = 1.0 / gs_f32
     else:
         decode_gs = gs_f32
@@ -719,6 +719,8 @@ def dequantize_nvfp4_tensor(
         s_chunk = scale_2d[start:end].to(torch.float32)
         if not bool(torch.isfinite(s_chunk).all().item()):
             raise ValueError("NVFP4 weight_scale contains non-finite values (NaN/Inf) (issue #1444)")
+        if bool((s_chunk < 0).any().item()):
+            raise ValueError("NVFP4 weight_scale must be non-negative (>= 0) (issue #1444)")
         eff_scale = s_chunk * (scalar_gs if scalar_gs is not None else per_row_gs[start:end])  # type: ignore[index]
         # Unpack uint8 -> (chunk_rows, packed_cols, 2) -> (chunk_rows, num_blocks, 16)
         unpacked = lut[p_chunk.to(torch.int64)].reshape(chunk_rows, num_blocks, group_size)
@@ -1047,6 +1049,32 @@ def _deactivate_transformers_async_load():
             os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = prev
 
 
+_NVFP4_SNAPSHOT_ALLOW_PATTERNS: tuple[str, ...] = (
+    "*.safetensors",
+    "model.safetensors.index.json",
+    "*.json",
+    "*.jinja",
+    "chat_templates/*",
+    "tokenizer-compat/*",
+    "*.model",
+    "*.txt",
+    "*.tiktoken",
+    "*.py",
+)
+_NVFP4_SNAPSHOT_IGNORE_PATTERNS: tuple[str, ...] = (
+    "original/*",
+    "original/**",
+    "*.gguf",
+    "*.onnx",
+    "*.ot",
+    "*.h5",
+    "*.msgpack",
+    "flax_model*",
+    "tf_model*",
+    "rust_model*",
+)
+
+
 def _resolve_nvfp4_snapshot_dir(source: str, revision: str | None = None) -> tuple[Path, str | None]:
     """Ensure every weight shard of `source` is locally available and return `(snapshot_dir, resolved_commit)`."""
     from .artifacts import _hf_offline_enabled
@@ -1072,13 +1100,27 @@ def _resolve_nvfp4_snapshot_dir(source: str, revision: str | None = None) -> tup
 
     from huggingface_hub import snapshot_download
 
+    offline = _hf_offline_enabled()
     resolved = Path(
         snapshot_download(
             source,
             revision=revision,
-            local_files_only=_hf_offline_enabled(),
+            allow_patterns=list(_NVFP4_SNAPSHOT_ALLOW_PATTERNS),
+            ignore_patterns=list(_NVFP4_SNAPSHOT_IGNORE_PATTERNS),
+            local_files_only=offline,
         )
     )
+    if not _is_complete(resolved):
+        # Fallback for repositories that ship PyTorch `.bin` weights instead of safetensors.
+        resolved = Path(
+            snapshot_download(
+                source,
+                revision=revision,
+                allow_patterns=[*_NVFP4_SNAPSHOT_ALLOW_PATTERNS, "*.bin", "pytorch_model.bin.index.json"],
+                ignore_patterns=list(_NVFP4_SNAPSHOT_IGNORE_PATTERNS),
+                local_files_only=offline,
+            )
+        )
     commit = resolved.name if resolved.parent.name == "snapshots" else revision
     return resolved, commit
 
@@ -1095,10 +1137,8 @@ def _resolve_concrete_model_class_and_config(
         get_class_from_dynamic_module,
         resolve_trust_remote_code,
     )
-    from transformers.models.auto.auto_factory import (
-        _get_model_class,
-        add_generation_mixin_to_remote_model,
-    )
+    from transformers.models.auto import auto_factory
+    from transformers.models.auto.auto_factory import _get_model_class
 
     has_remote_code = hasattr(clean_config, "auto_map") and auto_cls.__name__ in (clean_config.auto_map or {})
     mapping = getattr(auto_cls, "_model_mapping", None)
@@ -1112,19 +1152,27 @@ def _resolve_concrete_model_class_and_config(
         class_ref = str(clean_config.auto_map[auto_cls.__name__])
         if "--" in class_ref:
             upstream_repo = class_ref.split("--", 1)[0]
+    rtc_kwargs: dict[str, Any] = {}
+    try:
+        if "upstream_repo" in inspect.signature(resolve_trust_remote_code).parameters:
+            rtc_kwargs["upstream_repo"] = upstream_repo
+    except (TypeError, ValueError):
+        pass
     trc = resolve_trust_remote_code(
         trust_remote_code,
         str(snapshot_dir),
         has_local_code,
         has_remote_code,
-        upstream_repo=upstream_repo,
+        **rtc_kwargs,
     )
     if has_remote_code and trc and not explicit_local_code:
         model_class = get_class_from_dynamic_module(class_ref, str(snapshot_dir), trust_remote_code=True)
         if not has_local_code:
             auto_cls.register(clean_config.__class__, model_class, exist_ok=True)
         model_class.register_for_auto_class(auto_class=auto_cls)
-        model_class = add_generation_mixin_to_remote_model(model_class)
+        add_gen_mixin = getattr(auto_factory, "add_generation_mixin_to_remote_model", None)
+        if callable(add_gen_mixin):
+            model_class = add_gen_mixin(model_class)
         return model_class, clean_config
     if has_local_code:
         model_class = _get_model_class(clean_config, mapping)
@@ -1137,6 +1185,16 @@ def _resolve_concrete_model_class_and_config(
         f"Unrecognized configuration class {clean_config.__class__.__name__} for {auto_cls.__name__} "
         "during NVFP4 auto-dequantization (issue #1444)"
     )
+
+
+def _transformers_supports_lazy_state_dict() -> bool:
+    """True on transformers 5.x where `core_model_loading._materialize_copy` accepts slice-like lazy tensors."""
+    try:
+        from transformers import core_model_loading
+
+        return callable(getattr(core_model_loading, "_materialize_copy", None))
+    except ImportError:
+        return False
 
 
 def load_nvfp4_model_to_bf16(
@@ -1179,13 +1237,27 @@ def load_nvfp4_model_to_bf16(
         trust_remote_code=trust_remote_code,
     )
 
+    from .artifacts import _hf_offline_enabled
+
     gen_cfg = None
     if (snapshot_dir / "generation_config.json").is_file():
         try:
             gen_cfg = GenerationConfig.from_pretrained(str(snapshot_dir))
         except Exception:  # noqa: BLE001 - optional side file
             gen_cfg = None
+    elif not Path(source).is_dir():
+        # Partially cached Hub snapshots may hold all weight shards without `generation_config.json`; resolve it
+        # from the pinned Hub revision so EOS/generation defaults match a normal `from_pretrained` load.
+        try:
+            gen_cfg = GenerationConfig.from_pretrained(
+                source,
+                revision=resolved_commit or revision,
+                local_files_only=_hf_offline_enabled(),
+            )
+        except Exception:  # noqa: BLE001 - repo without generation_config.json or offline miss
+            gen_cfg = None
 
+    use_lazy = _transformers_supports_lazy_state_dict()
     with ExitStack() as stack:
         sf_handles: dict[str, Any] = {}
         bin_cache: dict[str, dict[str, torch.Tensor]] = {}
@@ -1211,7 +1283,7 @@ def load_nvfp4_model_to_bf16(
         lazy_state_dict: dict[str, Any] = {}
         group_size = int(plan.group_size or NVFP4_GROUP_SIZE)
         for spec in inspection.triplets:
-            lazy_state_dict[spec.target_key] = _LazyNVFP4Tensor(
+            lazy_tensor = _LazyNVFP4Tensor(
                 spec=spec,
                 weight_getter=_make_getter(spec.weight_shard, spec.weight_key),
                 scale_getter=_make_getter(spec.scale_shard, spec.scale_key),
@@ -1224,27 +1296,39 @@ def load_nvfp4_model_to_bf16(
                 group_size=group_size,
                 target_dtype=dtype,
             )
+            lazy_state_dict[spec.target_key] = lazy_tensor if use_lazy else lazy_tensor[...]
         for key, shard in inspection.passthrough.items():
             if shard in sf_handles:
-                lazy_state_dict[key] = sf_handles[shard].get_slice(key)
+                lazy_state_dict[key] = (
+                    sf_handles[shard].get_slice(key) if use_lazy else sf_handles[shard].get_tensor(key)
+                )
             else:
-                # Wrap pickled tensor lazily so `.bin` shards are loaded on demand.
                 getter = _make_getter(shard, key)
+                if not use_lazy:
+                    lazy_state_dict[key] = getter()
+                else:
+                    # Wrap pickled tensor lazily so `.bin` shards are loaded on demand.
+                    class _LazyBinSlice:
+                        def __init__(self, fn: Callable[[], torch.Tensor]) -> None:
+                            self._fn = fn
 
-                class _LazyBinSlice:
-                    def __init__(self, fn: Callable[[], torch.Tensor]) -> None:
-                        self._fn = fn
+                        def __getitem__(self, idx: Any) -> torch.Tensor:
+                            t = self._fn()
+                            return t if idx is Ellipsis else t[idx]
 
-                    def __getitem__(self, idx: Any) -> torch.Tensor:
-                        t = self._fn()
-                        return t if idx is Ellipsis else t[idx]
+                    lazy_state_dict[key] = _LazyBinSlice(getter)
 
-                lazy_state_dict[key] = _LazyBinSlice(getter)
-
+        dtype_kw = "dtype"
+        try:
+            fp_params = inspect.signature(model_class.from_pretrained).parameters
+            if "dtype" not in fp_params and "torch_dtype" in fp_params:
+                dtype_kw = "torch_dtype"
+        except (TypeError, ValueError):
+            pass
         fp_kwargs: dict[str, Any] = {
             "config": model_config,
             "state_dict": lazy_state_dict,
-            "dtype": dtype,
+            dtype_kw: dtype,
             "output_loading_info": True,
         }
         if device_map is not None:
@@ -1505,17 +1589,48 @@ def _iter_offloaded_weights_map_dtypes(model: Any):
                     yield full_name, val.dtype
 
 
+def _compile_dtype_plan(
+    dtype_plan: dict[str, torch.dtype],
+) -> tuple[re.Pattern[str] | None, dict[str, torch.dtype]]:
+    """Compile transformers `_get_dtype_plan` patterns using transformers' exact substring/glob search semantics.
+
+    In transformers 5.x, `_get_dtype_plan` returns module-name substrings/globs such as `"gate.weight"` or
+    `"e_score_correction_bias"` (from `_keep_in_fp32_modules_strict`) matched via `build_glob_alternation`
+    (`re.search(pat.replace("*", ".*"), param_name)`).
+    """
+    if not dtype_plan:
+        return None, {}
+    try:
+        from transformers.core_model_loading import build_glob_alternation
+
+        alt, _, group_to_pat = build_glob_alternation(list(dtype_plan.keys()))
+        return alt, {g: dtype_plan[pat] for g, pat in group_to_pat.items()}
+    except Exception:  # noqa: BLE001 - fallback when core_model_loading is unavailable
+        branches: list[str] = []
+        group_to_dt: dict[str, torch.dtype] = {}
+        for idx, (pat, dt) in enumerate(dtype_plan.items()):
+            gname = f"g{idx}"
+            body = pat.replace("*", r".*")
+            try:
+                re.compile(body)
+            except re.error:
+                body = re.escape(pat).replace(r"\*", r".*")
+            branches.append(f"(?P<{gname}>{body})")
+            group_to_dt[gname] = dt
+        return re.compile("|".join(branches)), group_to_dt
+
+
 def _expected_param_dtype_for_model(
-    model: Any,
     param_name: str,
     default_dtype: torch.dtype,
-    dtype_plan: dict[str, torch.dtype],
+    compiled_plan: tuple[re.Pattern[str] | None, dict[str, torch.dtype]],
 ) -> torch.dtype:
     """Resolve expected parameter dtype, honoring explicit strict FP32 patterns declared by `model._get_dtype_plan`."""
-    _ = model
-    for pattern, target_dt in dtype_plan.items():
-        if param_name == pattern or fnmatch(param_name, pattern):
-            return target_dt
+    alt, group_to_dt = compiled_plan
+    if alt is not None:
+        m = alt.search(param_name)
+        if m is not None and m.lastgroup in group_to_dt:
+            return group_to_dt[m.lastgroup]
     return default_dtype
 
 
@@ -1610,6 +1725,8 @@ def verify_dequantized_bf16_model(
         except Exception:  # noqa: BLE001
             dtype_plan = {}
 
+    compiled_dtype_plan = _compile_dtype_plan(dtype_plan)
+
     param_count = 0
     bad_params: list[str] = []
     all_param_names: set[str] = set()
@@ -1617,7 +1734,7 @@ def verify_dequantized_bf16_model(
         all_param_names.add(name)
     for name, param in model.named_parameters():
         param_count += 1
-        target_dt = _expected_param_dtype_for_model(model, name, expected_dtype, dtype_plan)
+        target_dt = _expected_param_dtype_for_model(name, expected_dtype, compiled_dtype_plan)
         if _has_residual_quant_suffix(name, QUANTIZED_TENSOR_SUFFIXES):
             bad_params.append(f"{name} (residual quantized tensor, dtype={param.dtype})")
         elif _is_quantized_tensor_dtype(param.dtype) or param.dtype != target_dt:
@@ -1628,7 +1745,7 @@ def verify_dequantized_bf16_model(
     for full_name, off_dtype in _iter_offloaded_weights_map_dtypes(model):
         offloaded_checked += 1
         is_param = full_name in all_param_names
-        target_dt = _expected_param_dtype_for_model(model, full_name, expected_dtype, dtype_plan)
+        target_dt = _expected_param_dtype_for_model(full_name, expected_dtype, compiled_dtype_plan)
         if _has_residual_quant_suffix(full_name, QUANTIZED_TENSOR_SUFFIXES):
             bad_params.append(f"{full_name} (offloaded residual quantized tensor, dtype={off_dtype})")
         elif is_param and (_is_quantized_tensor_dtype(off_dtype) or off_dtype != target_dt):

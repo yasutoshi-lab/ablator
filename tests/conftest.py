@@ -19,7 +19,7 @@ from pathlib import Path
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 # Keep the test suite offline by default so synthetic/real Hub repo IDs never hit huggingface.co or pollute the
 # host HF cache during unit tests (tests exercising remote fetch explicitly unset this via monkeypatch; #1445).
-_DEFAULT_HF_HUB_OFFLINE = os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
@@ -96,8 +96,8 @@ MINI_SETS = {
 
 @pytest.fixture(autouse=True)
 def _default_hf_hub_offline(monkeypatch):
-    """Ensure every test starts with the process's default `HF_HUB_OFFLINE` (1 unless opted out)."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", _DEFAULT_HF_HUB_OFFLINE)
+    """Ensure every test starts with `HF_HUB_OFFLINE=1` unless it explicitly opts out via monkeypatch."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
 
 @pytest.fixture(scope="session")
