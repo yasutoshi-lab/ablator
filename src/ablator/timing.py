@@ -1571,26 +1571,78 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
     return flags, not_captured, raw_objects
 
 
+def _cuda_rng_target_devices(
+    torch_mod: Any,
+    *,
+    device_index: int | None = None,
+    allow_initialize: bool = False,
+) -> list[int]:
+    """Return active CUDA device indices for RNG capture/restore without initializing unrelated GPUs."""
+    n_devs = int(torch_mod.cuda.device_count())
+    if n_devs <= 0:
+        return []
+    active = _cuda_active_device_indices(torch_mod)
+    if active is not None:
+        targets = sorted({int(d) for d in active if 0 <= int(d) < n_devs})
+        if targets:
+            return targets
+        if allow_initialize:
+            if device_index is not None and not isinstance(device_index, bool):
+                d_idx = int(device_index)
+                if 0 <= d_idx < n_devs:
+                    return [d_idx]
+            try:
+                cur = int(torch_mod.cuda.current_device())
+                if 0 <= cur < n_devs:
+                    return [cur]
+            except Exception:  # noqa: BLE001
+                pass
+        return []
+    # Fallback on older PyTorch without read-only primary-context query: capture ONLY the
+    # benchmarked/current device rather than calling get_rng_state_all() across every visible GPU.
+    targets_set: set[int] = set()
+    if device_index is not None and not isinstance(device_index, bool):
+        d_idx = int(device_index)
+        if 0 <= d_idx < n_devs:
+            targets_set.add(d_idx)
+    try:
+        cur = int(torch_mod.cuda.current_device())
+        if 0 <= cur < n_devs:
+            targets_set.add(cur)
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(targets_set)
+
+
 def snapshot_device_state(
     *,
     include_cuda_rng: bool | None = None,
+    device_index: int | None = None,
 ) -> dict[str, Any]:
-    """Capture CPU/CUDA RNG states, persisting L2 limit, and PyTorch/CUDA/cuDNN/mkldnn/SDP/autocast flags."""
+    """Capture CPU/CUDA RNG states (active GPUs only), persisting L2 limit, and PyTorch/CUDA/cuDNN flags."""
     import torch
 
     flags, not_captured, raw_objects = _read_torch_backend_flags(torch)
     cpu_rng = torch.random.get_rng_state().clone()
-    cuda_rng: list[Any] | None = None
-    cuda_digests: list[str] | None = None
+    cuda_rng: dict[int, Any] | None = None
+    cuda_digests: dict[str, str] | None = None
     cuda_active = False
     try:
         cuda_avail = bool(torch.cuda.is_available())
         cuda_init = bool(torch.cuda.is_initialized()) if cuda_avail else False
         should_read_cuda = cuda_avail and (cuda_init if include_cuda_rng is None else bool(include_cuda_rng))
         if should_read_cuda and int(torch.cuda.device_count()) > 0:
-            cuda_rng = [st.clone() for st in torch.cuda.get_rng_state_all()]
-            cuda_digests = [_tensor_digest(st) for st in cuda_rng]
-            cuda_active = True
+            rng_devices = _cuda_rng_target_devices(
+                torch,
+                device_index=device_index,
+                allow_initialize=(include_cuda_rng is True),
+            )
+            if rng_devices:
+                cuda_rng = {d: torch.cuda.get_rng_state(d).clone() for d in rng_devices}
+                cuda_digests = {str(d): _tensor_digest(st) for d, st in cuda_rng.items()}
+                cuda_active = True
+            else:
+                not_captured["cuda_rng_state"] = "CUDA not initialized"
         else:
             if not cuda_avail:
                 not_captured["cuda_rng_state"] = "CUDA unavailable"
@@ -1691,37 +1743,67 @@ def restore_device_state(
             "after": _tensor_digest(cur_cpu_rng),
         }
 
-    saved_cuda_rng = snapshot.get("cuda_rng_states")
+    saved_cuda_rng_raw = snapshot.get("cuda_rng_states")
+    saved_cuda_map: dict[int, Any] | None
+    if isinstance(saved_cuda_rng_raw, Mapping):
+        saved_cuda_map = {int(k): v for k, v in saved_cuda_rng_raw.items()}
+    elif isinstance(saved_cuda_rng_raw, list):
+        saved_cuda_map = {i: v for i, v in enumerate(saved_cuda_rng_raw)}
+    else:
+        saved_cuda_map = None
+
     cuda_lazily_initialized = False
-    if saved_cuda_rng is not None:
+    changed_cuda_rng_devices: list[int] = []
+    if saved_cuda_map is not None:
         try:
-            cur_cuda_rng = torch.cuda.get_rng_state_all()
-            changed = len(cur_cuda_rng) != len(saved_cuda_rng) or any(
-                not torch.equal(a, b) for a, b in zip(cur_cuda_rng, saved_cuda_rng)
-            )
-            if changed:
+            cur_digests: dict[str, str] = {}
+            for d_idx, saved_st in sorted(saved_cuda_map.items()):
+                cur_st = torch.cuda.get_rng_state(d_idx)
+                cur_digests[str(d_idx)] = _tensor_digest(cur_st)
+                if not torch.equal(cur_st, saved_st):
+                    changed_cuda_rng_devices.append(d_idx)
+            newly_initialized: list[int] = []
+            if snapshot.get("include_cuda_rng") is not False:
+                active_now = _cuda_active_device_indices(torch)
+                if active_now is not None:
+                    n_devs_now = int(torch.cuda.device_count())
+                    newly_initialized = sorted(
+                        {int(d) for d in active_now if 0 <= int(d) < n_devs_now and int(d) not in saved_cuda_map}
+                    )
+            if newly_initialized:
+                cuda_lazily_initialized = True
+                for d_new in newly_initialized:
+                    cur_digests[str(d_new)] = _tensor_digest(torch.cuda.get_rng_state(d_new))
+                restore_errors.append(
+                    f"cuda_rng_state: CUDA was lazily initialized on device(s) {newly_initialized} inside the "
+                    "isolated block before pre-call CUDA RNG could be captured/restored (initialize CUDA beforehand, "
+                    "pass include_cuda_rng=True, or use warmup >= 1 for paired benchmarks)"
+                )
+            if changed_cuda_rng_devices or newly_initialized:
                 mutated_fields.append("cuda_rng_state")
                 mutations["cuda_rng_state"] = {
                     "before": snapshot.get("cuda_rng_digests"),
-                    "after": [_tensor_digest(st) for st in cur_cuda_rng],
+                    "after": cur_digests,
                 }
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
     elif snapshot.get("include_cuda_rng") is not False:
         try:
             if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
-                cuda_lazily_initialized = True
-                cur_cuda_rng = torch.cuda.get_rng_state_all()
-                mutated_fields.append("cuda_rng_state")
-                mutations["cuda_rng_state"] = {
-                    "before": "<cuda_uninitialized>",
-                    "after": [_tensor_digest(st) for st in cur_cuda_rng],
-                }
-                restore_errors.append(
-                    "cuda_rng_state: CUDA was lazily initialized inside the isolated block before pre-call "
-                    "CUDA RNG could be captured/restored (initialize CUDA beforehand, pass include_cuda_rng=True, "
-                    "or use warmup >= 1 for paired benchmarks)"
-                )
+                now_devs = _cuda_rng_target_devices(torch, device_index=device_index, allow_initialize=False)
+                if now_devs:
+                    cuda_lazily_initialized = True
+                    cur_digests = {str(d): _tensor_digest(torch.cuda.get_rng_state(d)) for d in now_devs}
+                    mutated_fields.append("cuda_rng_state")
+                    mutations["cuda_rng_state"] = {
+                        "before": "<cuda_uninitialized>",
+                        "after": cur_digests,
+                    }
+                    restore_errors.append(
+                        "cuda_rng_state: CUDA was lazily initialized inside the isolated block before pre-call "
+                        "CUDA RNG could be captured/restored (initialize CUDA beforehand, pass include_cuda_rng=True, "
+                        "or use warmup >= 1 for paired benchmarks)"
+                    )
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
 
@@ -2039,11 +2121,12 @@ def restore_device_state(
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_cpu_rng_state: {type(exc).__name__}: {exc}")
 
-    if saved_cuda_rng is not None and "cuda_rng_state" in mutated_fields:
-        try:
-            torch.cuda.set_rng_state_all([st.clone() for st in saved_cuda_rng])
-        except Exception as exc:  # noqa: BLE001
-            restore_errors.append(f"restore_cuda_rng_state: {type(exc).__name__}: {exc}")
+    if saved_cuda_map is not None and changed_cuda_rng_devices:
+        for d_idx in changed_cuda_rng_devices:
+            try:
+                torch.cuda.set_rng_state(saved_cuda_map[d_idx].clone(), d_idx)
+            except Exception as exc:  # noqa: BLE001
+                restore_errors.append(f"restore_cuda_rng_state[{d_idx}]: {type(exc).__name__}: {exc}")
 
     # Post-restore verification of all captured scalar flags.
     post_flags, _, _ = _read_torch_backend_flags(torch)
@@ -2125,7 +2208,10 @@ class DeviceStateIsolation:
         }
 
     def __enter__(self) -> DeviceStateIsolation:
-        self._snapshot = snapshot_device_state(include_cuda_rng=self.include_cuda_rng)
+        self._snapshot = snapshot_device_state(
+            include_cuda_rng=self.include_cuda_rng,
+            device_index=self.device_index,
+        )
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
@@ -2469,11 +2555,12 @@ def _default_cuda_sync(
 ) -> None:
     try:
         import torch
-
-        if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
-            _sync_cuda_devices(torch, device_index=device_index, extra_devices=extra_devices)
-    except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
-        pass
+    except ImportError:
+        return
+    if not bool(torch.cuda.is_available()) or not bool(torch.cuda.is_initialized()):
+        return
+    # Propagate CUDA synchronization failures instead of swallowing them into invalid benchmark timings.
+    _sync_cuda_devices(torch, device_index=device_index, extra_devices=extra_devices)
 
 
 def _clone_tensor_payload(value: Any) -> Any:
@@ -2576,12 +2663,11 @@ def interleaved_paired_benchmark(
     if clear_cache_before_benchmark and sync_cuda:
         try:
             import torch
-
-            if bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
-                _sync_cuda_devices(torch, device_index=device_index)
-                torch.cuda.empty_cache()
-        except (ImportError, RuntimeError, AssertionError, OSError, AttributeError):
-            pass
+        except ImportError:
+            torch = None  # type: ignore[assignment]
+        if torch is not None and bool(torch.cuda.is_available()) and bool(torch.cuda.is_initialized()):
+            _sync_cuda_devices(torch, device_index=device_index)
+            torch.cuda.empty_cache()
 
     def _run_once(fn: Callable[[], Any], *, capture_copy: bool) -> tuple[float, Any, dict[str, Any] | None]:
         if isolate_device_state:

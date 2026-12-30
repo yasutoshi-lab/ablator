@@ -2117,13 +2117,20 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     assert subms_rec["response_audit"]["all_exact_match"] is False
     assert subms_rec["accepted"] is False
 
-    # 8. Missing or incomplete device_state in isolated child trials MUST fail closed (accepted=False)!
-    for missing_ds in (None, {}, {"device_state_restored": True}, {"execution_mutated_fields": []}):
+    # 8. Missing, incomplete, unrestored, or mutated device_state in isolated child trials MUST fail closed!
+    for bad_ds, expected_substr in (
+        (None, "device_state report"),
+        ({}, "device_state report"),
+        ({"device_state_restored": True}, "device_state report"),
+        ({"execution_mutated_fields": []}, "device_state report"),
+        ({"device_state_restored": False, "execution_mutated_fields": []}, "failed to restore device state"),
+        ({"device_state_restored": True, "execution_mutated_fields": ["cuda.matmul.allow_tf32"]}, "mutated execution state"),
+    ):
         m_idx = [0]
 
-        def _missing_ds_child(model, settings, prompts, budget, _ds=missing_ds, **kwargs):
-            idx = m_idx[0]
-            m_idx[0] += 1
+        def _bad_ds_child(model, settings, prompts, budget, _ds=bad_ds, _idx=m_idx, **kwargs):
+            idx = _idx[0]
+            _idx[0] += 1
             is_cand = settings.get("max_num_seqs") == 16
             jitter = 0.015 if idx % 3 == 0 else (-0.01 if idx % 3 == 1 else 0.005)
             sec = (0.70 if is_cand else 1.00) + jitter
@@ -2139,19 +2146,19 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
                 rec_child["device_state"] = _ds
             return rec_child
 
-        missing_rec = backend_trial.run_isolated_backend_comparison(
+        bad_ds_rec = backend_trial.run_isolated_backend_comparison(
             "dummy/model",
             {"max_num_seqs": 4},
             {"max_num_seqs": 16},
             ["p1", "p2"],
             32,
             n_pairs=6,
-            trial_runner=_missing_ds_child,
+            trial_runner=_bad_ds_child,
             clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
         )
-        assert missing_rec["verdict"] == "faster"
-        assert missing_rec["accepted"] is False
-        assert any("device_state report" in r for r in missing_rec["rejection_reasons"])
+        assert bad_ds_rec["verdict"] == "faster"
+        assert bad_ds_rec["accepted"] is False
+        assert any(expected_substr in r for r in bad_ds_rec["rejection_reasons"])
 
 
 def test_lightspeed_multidevice_cuda_sync(monkeypatch):
@@ -2243,19 +2250,56 @@ def test_lightspeed_multidevice_cuda_sync(monkeypatch):
     )
     assert set(synced_calls) == {0, 2, 3}
 
+    # 4. CUDA synchronization RuntimeError MUST propagate instead of silently recording bogus timings!
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: (_ for _ in ()).throw(RuntimeError("CUDA sync failed")))
+    with pytest.raises(RuntimeError, match="CUDA sync failed"):
+        timing.interleaved_paired_benchmark(
+            _ref,
+            _cand,
+            n_pairs=5,
+            warmup=0,
+            sync_cuda=True,
+            isolate_device_state=False,
+            timer=lambda: clk["t"],
+        )
+
 
 def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypatch):
-    """Lazy CUDA init during a measured call (e.g. warmup=0) fails closed; warmup>=1 succeeds cleanly."""
-    cuda_init_state = {"initialized": False, "rng": torch.tensor([1, 2, 3], dtype=torch.uint8)}
+    """Per-active-device CUDA RNG isolation: never touches unrelated GPUs; lazy init fails closed on measured pairs."""
+    cuda_init_state: dict[str, Any] = {
+        "initialized": False,
+        "active": [],
+        "rng": {0: torch.tensor([1, 2, 3], dtype=torch.uint8), 1: torch.tensor([10, 20, 30], dtype=torch.uint8)},
+        "touched_rng_devices": [],
+    }
+
+    def _fake_get_rng(device=0):
+        d = int(device)
+        cuda_init_state["touched_rng_devices"].append(d)
+        return cuda_init_state["rng"][d].clone()
+
+    def _fake_set_rng(state, device=0):
+        d = int(device)
+        cuda_init_state["touched_rng_devices"].append(d)
+        cuda_init_state["rng"][d] = state.clone()
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_init_state["initialized"])
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "get_rng_state_all", lambda: [cuda_init_state["rng"].clone()])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "_primary_context_devices", lambda: list(cuda_init_state["active"]), raising=False)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", _fake_get_rng)
+    monkeypatch.setattr(torch.cuda, "set_rng_state", _fake_set_rng)
+    # Fail loudly if get_rng_state_all / set_rng_state_all are ever called (would initialize unrelated GPUs!).
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_rng_state_all",
+        lambda: (_ for _ in ()).throw(AssertionError("get_rng_state_all must not be called")),
+    )
     monkeypatch.setattr(
         torch.cuda,
         "set_rng_state_all",
-        lambda states: cuda_init_state.__setitem__("rng", states[0].clone()),
+        lambda _states: (_ for _ in ()).throw(AssertionError("set_rng_state_all must not be called")),
     )
 
     clk = {"t": 0.0, "i": 0}
@@ -2264,18 +2308,24 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
         clk["i"] += 1
         clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
         cuda_init_state["initialized"] = True
-        cuda_init_state["rng"] = cuda_init_state["rng"] + 1
+        if 0 not in cuda_init_state["active"]:
+            cuda_init_state["active"].append(0)
+        cuda_init_state["rng"][0] = cuda_init_state["rng"][0] + 1
         return None
 
     def _lazy_cuda_cand():
         clk["i"] += 1
         clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
         cuda_init_state["initialized"] = True
-        cuda_init_state["rng"] = cuda_init_state["rng"] + 1
+        if 0 not in cuda_init_state["active"]:
+            cuda_init_state["active"].append(0)
+        cuda_init_state["rng"][0] = cuda_init_state["rng"][0] + 1
         return None
 
     # 1. warmup=0 with include_cuda_rng=None: pair 0 arm A lazily initializes CUDA -> fails closed!
     cuda_init_state["initialized"] = False
+    cuda_init_state["active"] = []
+    cuda_init_state["touched_rng_devices"].clear()
     bench_w0 = timing.interleaved_paired_benchmark(
         _lazy_cuda_ref,
         _lazy_cuda_cand,
@@ -2289,10 +2339,12 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     assert bench_w0["device_state"]["device_state_restored"] is False
     assert "cuda_rng_state" in bench_w0["device_state"]["rng_mutated_fields"]
     assert any("lazily initialized" in e for e in bench_w0["device_state"]["restore_errors"])
+    assert set(cuda_init_state["touched_rng_devices"]) == {0}  # GPUs 1, 2, 3 never touched!
 
     # 2. warmup=1 with include_cuda_rng=None: warmup initializes CUDA before pair 0, all measured pairs restore cleanly!
     cuda_init_state["initialized"] = False
-    cuda_init_state["rng"] = torch.tensor([1, 2, 3], dtype=torch.uint8)
+    cuda_init_state["active"] = []
+    cuda_init_state["rng"][0] = torch.tensor([1, 2, 3], dtype=torch.uint8)
     bench_w1 = timing.interleaved_paired_benchmark(
         _lazy_cuda_ref,
         _lazy_cuda_cand,
@@ -2315,21 +2367,27 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
         clk["i"] += 1
         clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
         cuda_init_state["initialized"] = True
+        if 1 not in cuda_init_state["active"]:
+            cuda_init_state["active"].append(1)
         return ref_t
 
     def _det_cuda_cand():
         clk["i"] += 1
         clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
         cuda_init_state["initialized"] = True
+        if 1 not in cuda_init_state["active"]:
+            cuda_init_state["active"].append(1)
         return ref_t
 
     cuda_init_state["initialized"] = False
-    cuda_init_state["rng"] = torch.tensor([4, 5, 6], dtype=torch.uint8)
+    cuda_init_state["active"] = []
+    cuda_init_state["touched_rng_devices"].clear()
     det_rec = backend_trial.run_lightspeed_comparison(
         _det_cuda_ref,
         _det_cuda_cand,
         n_pairs=5,
         warmup=1,
+        device_index=1,
         sync_cuda=False,
         timer=lambda: clk["t"],
         reject_rng_mutation=True,
@@ -2338,26 +2396,42 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     assert det_rec["device_state"]["device_state_restored"] is True
     assert det_rec["device_state"]["rng_mutated_fields"] == []
     assert det_rec["accepted"] is True
+    assert set(cuda_init_state["touched_rng_devices"]) == {1}  # ONLY active GPU 1 touched, NOT GPUs 0, 2, 3!
 
-    # 3. include_cuda_rng=True with warmup=0 captures upfront and restores cleanly!
+    # 3. include_cuda_rng=True with warmup=0 captures active/benchmarked device upfront and restores cleanly!
     cuda_init_state["initialized"] = False
-    cuda_init_state["rng"] = torch.tensor([7, 8, 9], dtype=torch.uint8)
+    cuda_init_state["active"] = []
+    cuda_init_state["touched_rng_devices"].clear()
+    cuda_init_state["rng"][0] = torch.tensor([7, 8, 9], dtype=torch.uint8)
     bench_explicit = timing.interleaved_paired_benchmark(
         _lazy_cuda_ref,
         _lazy_cuda_cand,
         n_pairs=5,
         warmup=0,
+        device_index=0,
         sync_cuda=False,
         isolate_device_state=True,
         include_cuda_rng=True,
         timer=lambda: clk["t"],
     )
     assert bench_explicit["device_state"]["device_state_restored"] is True
-    assert torch.equal(cuda_init_state["rng"], torch.tensor([7, 8, 9], dtype=torch.uint8))
+    assert torch.equal(cuda_init_state["rng"][0], torch.tensor([7, 8, 9], dtype=torch.uint8))
+    assert set(cuda_init_state["touched_rng_devices"]) == {0}
 
     # 4. include_cuda_rng=False explicitly disables CUDA RNG failure even when CUDA lazily initializes inside block.
     cuda_init_state["initialized"] = False
+    cuda_init_state["active"] = []
     with timing.DeviceStateIsolation(sync_cuda=False, include_cuda_rng=False) as iso_off:
         cuda_init_state["initialized"] = True
+        cuda_init_state["active"] = [1]
     assert iso_off.report["device_state_restored"] is True
     assert iso_off.report["restore_errors"] == []
+
+    # 5. Adding a second active GPU inside a measured isolated block fails closed!
+    cuda_init_state["initialized"] = True
+    cuda_init_state["active"] = [0]
+    with timing.DeviceStateIsolation(sync_cuda=False, include_cuda_rng=None) as iso_new_gpu:
+        cuda_init_state["active"] = [0, 1]
+    assert iso_new_gpu.report["device_state_restored"] is False
+    assert iso_new_gpu.report["cuda_lazily_initialized"] is True
+    assert any("device(s) [1]" in e for e in iso_new_gpu.report["restore_errors"])
