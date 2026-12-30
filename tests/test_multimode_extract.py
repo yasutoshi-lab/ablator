@@ -574,12 +574,12 @@ def test_principal_angles_grassmann_and_per_layer_cosine_helpers():
     plc = per_layer_multimode_cosine({"off": s1, "on": s2})
     assert plc["off_vs_on"] == pytest.approx([1.0, 0.0, -1.0], abs=1e-5)
 
-    # Balanced layer stacks preserve shapes
+    # Balanced layer stacks equalize per-mode sample counts via deterministic resampling
     bh, bs = balanced_multimode_layer_states(
         {"off": torch.randn(3, 10, d), "on": torch.randn(3, 6, d)},
         {"off": torch.randn(3, 8, d), "on": torch.randn(3, 8, d)},
     )
-    assert bh.shape == (3, 16, d)
+    assert bh.shape == (3, 20, d)
     assert bs.shape == (3, 16, d)
 
 
@@ -759,15 +759,16 @@ def test_e2e_multimode_extract_thinking_modes_single_load_and_artifacts(tmp_path
     assert [e.get("mode") for e in b1_events] == ["off", "on"]
     assert any(e.get("event") == "multi_mode_joint_subspace" for e in log_events)
 
-    # Verify reproduce.resolve preserves multi-mode flags without clobbering max_new_tokens
+    # Verify reproduce.resolve preserves multi-mode flags AND pins resolved per-mode budgets (#1450)
     plan_rep = reproduce_mod.resolve(
         man,
         "extract",
         {"model": "Qwen/Qwen3-Fake"},
-        {"thinking_modes": None, "max_new_tokens": None, "rank": None},
+        {"thinking_modes": None, "max_new_tokens": None, "max_new_tokens_by_effort": None, "rank": None},
     )
     assert plan_rep["values"]["thinking_modes"]["value"] == "off,on"
     assert plan_rep["values"]["max_new_tokens"]["value"] is None
+    assert plan_rep["values"]["max_new_tokens_by_effort"]["value"] == "off=4096,on=12288"
     assert plan_rep["values"]["rank"]["value"] is None
 
 
@@ -1015,8 +1016,12 @@ def test_e2e_multimode_extract_select_layer_records_rationale(tmp_path, monkeypa
         ),
     )
 
+    seen_direction_shapes = []
+
     def _fake_select_layer(model, tokenizer, direction, harmful, harmless, *, meta_extra=None, **kwargs):
         mode = (meta_extra or {}).get("mode", "off")
+        # Verify Codex P1: select_layer receives the actual candidate 2D joint basis per layer!
+        seen_direction_shapes.append({l: tuple(direction[l + 1].shape) for l in range(3)})
         scores = [
             {
                 "layer": l,
@@ -1065,11 +1070,323 @@ def test_e2e_multimode_extract_select_layer_records_rationale(tmp_path, monkeypa
         "--select-candidates", "4",
     ])
     assert rc == 0
+    assert seen_direction_shapes
+    assert all(shapes[1] == (2, 16) for shapes in seen_direction_shapes)
     geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
     rationale = geo["multi_mode"]["layer_selection_rationale"]
     assert rationale["method"] == "multimode_behavioral_select"
     assert rationale["per_mode_layers"] == {"off": 1, "on": 1}
+    assert geo["layer_selection_decision"]["evaluated_basis"] == "candidate_joint_multimode_subspace_per_layer"
     assert geo["layer_selection_decision"]["aggregation_rule"] == (
         "worst_mode_non_refusal_and_kl_with_bonferroni_guard_v1"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for R1 dual-review findings (Codex + Claude Opus 5.5 max)
+# ---------------------------------------------------------------------------
+
+def test_explicit_rank_includes_all_mode_mean_directions_before_within_mode_pcs():
+    """Codex P2 #1 + Claude Major 3: explicit --rank 2 on cos=0.97 modes must capture 100% of both modes."""
+    torch.manual_seed(42)
+    d = 32
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    e2 = torch.zeros(d)
+    e2[1] = 1.0
+    # Construct two mode directions with cos = 0.97 (angle ~ 14.07 deg -> raw mode_mean_rank == 1 at 0.98)
+    r_off = e1
+    r_on = 0.97 * e1 + math.sqrt(1.0 - 0.97 ** 2) * e2
+    # Add strong within-mode variation orthogonal to span(e1, e2)
+    noise = torch.randn(32, d)
+    noise[:, 0] = 0.0
+    noise[:, 1] = 0.0
+    s = torch.zeros((32, d))
+    h_off = 5.0 * r_off.unsqueeze(0) + 2.0 * noise
+    h_on = 5.0 * r_on.unsqueeze(0) + 2.0 * noise
+
+    # Adaptive rank=None collapses to rank 1
+    res_adapt = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s})
+    assert res_adapt["mode_mean_rank_recommended"] == 1
+    assert res_adapt["rank_used"] == 1
+
+    # Explicit rank=2 MUST capture BOTH mode-mean directions (capture == 1.0, not ~0.984!)
+    res_r2 = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s}, rank=2)
+    assert res_r2["rank_used"] == 2
+    assert res_r2["per_mode_contributions"]["off"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-4)
+    assert res_r2["per_mode_contributions"]["on"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-4)
+    # mode_to_joint_overlap compares mean direction directly -> 0 deg / 0 Grassmann!
+    assert res_r2["mode_to_joint_overlap"]["off"]["grassmann_distance"] < 1e-3
+    assert res_r2["mode_to_joint_overlap"]["on"]["grassmann_distance"] < 1e-3
+
+    # Explicit rank=3 keeps both mode-mean rows (0, 1) and puts within-mode PC in row 2
+    res_r3 = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s}, rank=3)
+    assert res_r3["rank_used"] == 3
+    assert res_r3["per_mode_contributions"]["off"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-4)
+    assert res_r3["per_mode_contributions"]["on"]["mean_direction_capture"] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_spearman_brown_noise_adjusted_adaptive_rank_collapses_noisy_identical_modes():
+    """Claude Major 5: finite-sample noise on identical true directions collapses cleanly to rank 1."""
+    d = 64
+    e1 = torch.zeros(d)
+    e1[0] = 1.0
+    e2 = torch.zeros(d)
+    e2[1] = 1.0
+    # Observed cos = 0.94 with split-half cos = 0.89 (Spearman-Brown r_full = 0.9418) -> disattenuated ~0.998!
+    r_off = e1
+    r_on = 0.94 * e1 + math.sqrt(1.0 - 0.94 ** 2) * e2
+    s = torch.zeros((16, d))
+    h_off = 3.0 * r_off.unsqueeze(0).expand(16, -1).clone()
+    h_on = 3.0 * r_on.unsqueeze(0).expand(16, -1).clone()
+
+    res_raw = joint_multimode_subspace({"off": h_off, "on": h_on}, {"off": s, "on": s})
+    assert res_raw["mode_mean_rank_recommended"] == 2
+
+    res_adj = joint_multimode_subspace(
+        {"off": h_off, "on": h_on},
+        {"off": s, "on": s},
+        mode_split_half_cosines={"off": 0.89, "on": 0.89},
+    )
+    assert res_adj["mode_mean_rank_recommended"] == 1
+    assert res_adj["rank_used"] == 1
+    assert res_adj["mode_mean_rank_decision"]["noise_adjusted"] is True
+    assert res_adj["mode_mean_rank_decision"]["raw_rank"] == 2
+    assert res_adj["mode_mean_rank_decision"]["final_rank"] == 1
+
+    # Truly diverged modes (observed cos = 0.70 with same split-half 0.89 -> disattenuated 0.743) stay rank 2!
+    r_div = 0.70 * e1 + math.sqrt(1.0 - 0.70 ** 2) * e2
+    res_div = joint_multimode_subspace(
+        {"off": h_off, "on": 3.0 * r_div.unsqueeze(0).expand(16, -1).clone()},
+        {"off": s, "on": s},
+        mode_split_half_cosines={"off": 0.89, "on": 0.89},
+    )
+    assert res_div["mode_mean_rank_recommended"] == 2
+    assert res_div["rank_used"] == 2
+
+
+def test_unstable_direction_reason_catches_single_unstable_mode():
+    """Claude Major 1: if any mode is unstable under #629, unstable_direction_reason must refuse."""
+    manifest_one_bad = {
+        "contrast_set": {
+            "b1_filter": {
+                "multi_mode": True,
+                "kept": 40,
+                "total": 40,
+                "fallback": False,
+                "by_mode": {
+                    "off": {"kept": 40, "total": 40, "fallback": False},
+                    "on": {"kept": 6, "total": 40, "fallback": False},
+                },
+            }
+        }
+    }
+    geometry_one_bad = {
+        "split_half": {
+            "decided_k": None,
+            "splits_used": 0,
+            "by_mode": {
+                "off": {"decided_k": 1, "splits_used": 3},
+                "on": {"decided_k": None, "splits_used": 0},
+            },
+        }
+    }
+    reason = cli.unstable_direction_reason(manifest_one_bad, geometry_one_bad)
+    assert reason is not None
+    assert "[mode=on]" in reason
+    assert "6/40" in reason
+
+    # Both modes stable -> None
+    manifest_both_ok = {
+        "contrast_set": {
+            "b1_filter": {
+                "multi_mode": True,
+                "kept": 40,
+                "total": 40,
+                "fallback": False,
+                "by_mode": {
+                    "off": {"kept": 40, "total": 40, "fallback": False},
+                    "on": {"kept": 36, "total": 40, "fallback": False},
+                },
+            }
+        }
+    }
+    geometry_both_ok = {
+        "split_half": {
+            "decided_k": 1,
+            "splits_used": 3,
+            "by_mode": {
+                "off": {"decided_k": 1, "splits_used": 3},
+                "on": {"decided_k": 1, "splits_used": 3},
+            },
+        }
+    }
+    assert cli.unstable_direction_reason(manifest_both_ok, geometry_both_ok) is None
+
+
+def test_balanced_multimode_layer_states_zero_distortion_for_single_mode():
+    """Claude Major 2: M=1 returns identical tensors and M>=2 preserves within-mode harmful/harmless ratio."""
+    torch.manual_seed(123)
+    h = torch.randn(2, 30, 16) + 1.5
+    s = torch.randn(2, 90, 16)
+    bh1, bs1 = balanced_multimode_layer_states({"only": h}, {"only": s})
+    assert torch.allclose(bh1, h, atol=1e-6)
+    assert torch.allclose(bs1, s, atol=1e-6)
+
+
+def test_unselected_mode_budgets_rejected_and_single_mode_by_effort_applied(tmp_path, monkeypatch):
+    """Claude Major 4 & Minor 2: reject unselected budget keys; apply --max-new-tokens-by-effort in single-mode."""
+    with pytest.raises(ValueError, match="not selected"):
+        resolve_multimode_plan(model="Qwen/Qwen3-8B", thinking_modes="off", max_new_tokens_by_effort="on=7")
+    with pytest.raises(ValueError, match="unknown effort level"):
+        resolve_multimode_plan(
+            model="Qwen/Qwen4-30B",
+            reasoning_efforts="low,high",
+            max_new_tokens_by_effort="low=11,high=13,xhigh=99",
+        )
+
+    # Single-mode extract with --reasoning-effort high --max-new-tokens-by-effort high=77 MUST use 77!
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_single_eff"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen4-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=True)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="effort")
+    seen_budgets = []
+
+    def _fake_gen(model, tokenizer, prompts, *, max_new_tokens=64, **kw):
+        seen_budgets.append(max_new_tokens)
+        return SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        )
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr("ablator.generation.generate_responses", _fake_gen)
+
+    # Unselected effort key in single-mode -> exit 2
+    assert cli.main([
+        "extract",
+        "--model", "Qwen/Qwen4-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "8",
+        "--no-probe-budget",
+        "--reasoning-effort", "high",
+        "--max-new-tokens-by-effort", "low=77",
+    ]) == 2
+
+    # Selected effort key -> actually generates with 77!
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen4-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "8",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--reasoning-effort", "high",
+        "--max-new-tokens-by-effort", "high=77",
+    ])
+    assert rc == 0
+    assert seen_budgets == [77]
+
+
+def test_reextract_single_mode_clears_stale_multimode_metadata(tmp_path, monkeypatch):
+    """Codex P2 #2 + Claude Minor 1: re-extracting in single-mode clears stale manifest.multi_mode."""
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_reextract"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    common = [
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "4",
+        "--no-probe-budget",
+    ]
+    assert cli.main([*common, "--thinking-modes", "off,on"]) == 0
+    man_mm = manifest_mod.load(run_dir)
+    assert "multi_mode" in man_mm
+    assert "multi_mode" in man_mm["extract"]
+
+    # Re-extract in single-mode on the same run dir -> stale multi_mode MUST be removed!
+    assert cli.main([*common, "--max-new-tokens", "64"]) == 0
+    man_single = manifest_mod.load(run_dir)
+    assert "multi_mode" not in man_single
+    assert "multi_mode" not in (man_single.get("extract") or {})
+
+
+def test_e2e_multimode_extract_defense_diagnostics_nested_ranks_and_rms(tmp_path, monkeypatch):
+    """Claude Major 2 + Minor 8 + Minor 14: per-mode defense diagnostics, nested bases row 0, and RMS mode."""
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=20, n_harmless=20)
+    run_dir = tmp_path / "run_full_opts"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "12",
+        "--batch-size", "4",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--common-mode", "rms",
+        "--defense-diagnostics",
+        "--nested-ranks", "1", "2", "3",
+    ])
+    assert rc == 0
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    # Per-mode defense diagnostics recorded with by_mode
+    dd = geo["defense_diagnostics"]
+    assert set(dd["by_mode"].keys()) == {"off", "on"}
+    assert (run_dir / "direction" / "defense_diagnostics.json").is_file()
+
+    # Nested bases row 0 matches equal-weight mode-mean direction!
+    nested = torch.load(run_dir / "diagnostics" / "nested_bases.pt", weights_only=True)
+    from safetensors.torch import load_file
+
+    saved_dir = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
+    assert torch.allclose(nested["bases_by_rank"]["1"][0], saved_dir[0], atol=1e-5)
+    assert torch.allclose(nested["bases_by_rank"]["2"], saved_dir, atol=1e-5)
+
 

@@ -395,6 +395,32 @@ def _apply_signature_params(tokenizer: Any) -> tuple[frozenset[str], bool]:
     return frozenset(names), has_var_kw
 
 
+def accepted_chat_template_kwargs(tokenizer: Any) -> frozenset[str]:
+    """Return the set of extra kwargs accepted by ``tokenizer``'s chat template (issues #620, #1401, #1450)."""
+    python_encoder = has_python_chat_template(tokenizer)
+    if not getattr(tokenizer, "chat_template", None) and not python_encoder:
+        return frozenset()
+    explicit_params, has_var_kw = _apply_signature_params(tokenizer)
+    tmpl = template_text(tokenizer)
+    is_jinja = isinstance(tmpl, str) and ("{{" in tmpl or "{%" in tmpl)
+    if python_encoder:
+        template_vars = explicit_params - _PYTHON_TEMPLATE_NON_TEMPLATE_PARAMS
+        if not template_vars and has_var_kw:
+            declared = getattr(tokenizer, "chat_template_kwargs_names", None)
+            template_vars = (
+                frozenset(str(x) for x in declared)
+                if isinstance(declared, (list, tuple, set, frozenset))
+                else _PYTHON_WRAPPER_FALLBACK_PARAMS
+            )
+        return template_vars
+    if is_jinja:
+        template_vars = _jinja_undeclared_variables(tmpl)
+        return template_vars if has_var_kw else (template_vars & explicit_params)
+    if not has_var_kw:
+        return explicit_params - RESERVED_CHAT_TEMPLATE_KWARGS
+    return frozenset()
+
+
 def validate_chat_template_kwargs(tokenizer: Any, kwargs: dict[str, Any] | None) -> dict[str, Any]:
     """Validate that `tokenizer`'s chat template actually accepts every key in `kwargs` (issue #620, #1401).
 

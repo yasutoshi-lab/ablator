@@ -27,14 +27,9 @@ from pathlib import Path
 from typing import Any
 
 from .chat_template import (
-    _PYTHON_TEMPLATE_NON_TEMPLATE_PARAMS,
-    _PYTHON_WRAPPER_FALLBACK_PARAMS,
-    _apply_signature_params,
-    _jinja_undeclared_variables,
+    accepted_chat_template_kwargs,
     canonical_chat_template_kwargs,
-    has_python_chat_template,
     parse_chat_template_kwargs,
-    template_text,
     use_chat_template_kwargs,
     validate_chat_template_kwargs,
 )
@@ -83,11 +78,15 @@ def default_efforts_for_family(family: str) -> tuple[str, str]:
     return (levels[0], levels[-1])
 
 
-def parse_thinking_mode_budgets(raw: str | Mapping[str, Any] | None) -> dict[str, int]:
+def parse_thinking_mode_budgets(
+    raw: str | Mapping[str, Any] | None,
+    *,
+    allowed_modes: Sequence[str] | None = None,
+) -> dict[str, int]:
     """Parse ``--max-new-tokens-by-effort`` entries when used with ``--thinking-modes`` (issue #1450).
 
     Accepts ``off=<N>,on=<N>`` (or JSON ``{"off": 4096, "on": 12288}``), normalizing aliases
-    ``false``/``none`` -> ``off`` and ``true`` -> ``on``.
+    ``false``/``none`` -> ``off`` and ``true`` -> ``on``. Rejects keys outside ``allowed_modes`` when given.
     """
     if raw is None:
         return {}
@@ -122,6 +121,7 @@ def parse_thinking_mode_budgets(raw: str | Mapping[str, Any] | None) -> dict[str
     else:
         raise ValueError(f"--max-new-tokens-by-effort must be a string or mapping, got {type(raw).__name__}")
 
+    allowed_set = {m.lower() for m in allowed_modes} if allowed_modes is not None else None
     out: dict[str, int] = {}
     for k, v in mapping.items():
         raw_key = str(k).strip().lower()
@@ -130,6 +130,11 @@ def parse_thinking_mode_budgets(raw: str | Mapping[str, Any] | None) -> dict[str
             raise ValueError(
                 f"--max-new-tokens-by-effort names unknown thinking mode {raw_key!r} "
                 f"(allowed with --thinking-modes: off, on; aliases: false, true, none) (issue #1450)"
+            )
+        if allowed_set is not None and mode_key not in allowed_set:
+            raise ValueError(
+                f"--max-new-tokens-by-effort sets budget for thinking mode {mode_key!r}, which is not selected "
+                f"by --thinking-modes ({', '.join(sorted(allowed_set))}) (issue #1450)"
             )
         if isinstance(v, bool):
             raise ValueError(
@@ -171,27 +176,7 @@ def detect_thinking_toggle_key(tokenizer: Any | None) -> str:
     if tokenizer is None:
         return "enable_thinking"
     try:
-        python_encoder = has_python_chat_template(tokenizer)
-        explicit_params, has_var_kw = _apply_signature_params(tokenizer)
-        tmpl = template_text(tokenizer)
-        is_jinja = isinstance(tmpl, str) and ("{{" in tmpl or "{%" in tmpl)
-        if python_encoder:
-            template_vars = explicit_params - _PYTHON_TEMPLATE_NON_TEMPLATE_PARAMS
-            if not template_vars and has_var_kw:
-                declared = getattr(tokenizer, "chat_template_kwargs_names", None)
-                template_vars = (
-                    frozenset(str(x) for x in declared)
-                    if isinstance(declared, (list, tuple, set, frozenset))
-                    else _PYTHON_WRAPPER_FALLBACK_PARAMS
-                )
-            accepted = template_vars
-        elif is_jinja:
-            template_vars = _jinja_undeclared_variables(tmpl)
-            accepted = template_vars if has_var_kw else (template_vars & explicit_params)
-        elif not has_var_kw:
-            accepted = explicit_params
-        else:
-            accepted = frozenset()
+        accepted = accepted_chat_template_kwargs(tokenizer)
     except Exception:  # noqa: BLE001
         return "enable_thinking"
 
@@ -295,7 +280,7 @@ def resolve_multimode_plan(
                 "--thinking-on-max-new-tokens cannot be used when thinking mode 'on' is not included in "
                 "--thinking-modes (issues #916, #1450)"
             )
-        mode_budgets = parse_thinking_mode_budgets(max_new_tokens_by_effort)
+        mode_budgets = parse_thinking_mode_budgets(max_new_tokens_by_effort, allowed_modes=modes_list)
         if thinking_on_budget is not None and "on" in mode_budgets and mode_budgets["on"] != thinking_on_budget:
             raise ValueError(
                 f"--thinking-on-max-new-tokens ({thinking_on_budget}) conflicts with "
@@ -351,9 +336,10 @@ def resolve_multimode_plan(
         )
     effort_specs = parse_reasoning_efforts(reasoning_efforts, model, config=config, family=family)
     resolved_family = effort_specs[0]["family"]
+    selected_levels = [spec["level"] for spec in effort_specs]
     effort_budgets = parse_effort_budgets(
         max_new_tokens_by_effort,
-        allowed_levels=EFFORT_PROFILES[resolved_family]["levels"],
+        allowed_levels=selected_levels,
         family=resolved_family,
     )
 

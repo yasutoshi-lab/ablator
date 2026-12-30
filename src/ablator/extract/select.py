@@ -79,7 +79,7 @@ def _gains(model, moe_experts: str) -> tuple[dict, str]:
 def select_layer(
     model,
     tokenizer,
-    direction: torch.Tensor,
+    direction: torch.Tensor | Mapping[int, torch.Tensor],
     harmful: PromptSet,
     harmless: PromptSet,
     *,

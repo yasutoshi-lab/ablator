@@ -37,7 +37,10 @@ NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
 # The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
-RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens"), "extract": ("max_new_tokens",)}
+RESPELLED_BY_A_REPLAY = {
+    "eval": ("adapter", "max_new_tokens"),
+    "extract": ("max_new_tokens", "max_new_tokens_by_effort"),
+}
 
 
 # The eval flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
@@ -177,7 +180,7 @@ INPUTS: dict[str, set[str]] = {
                 "covariance_ridge",
                 # Multi-mode reasoning extraction conditions (issue #1450).
                 "thinking_modes", "reasoning_efforts", "max_new_tokens_by_effort",
-                "thinking_on_max_new_tokens"},
+                "thinking_on_max_new_tokens", "multimode_energy_threshold"},
     "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
             # The row the stage projects is the row the disclaimer reading estimated, so dropping the flag reads a
             # different set of rows (issue #152).
@@ -483,10 +486,27 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
             and (step, field) != ("eval", "adapter")
             # A budget the eval or extract call did not name was resolved from the run, and the event put the one it
-            # read as `generation_budget` / `b1_filter.generation_budget`; that one is put back so the replay does not
-            # resolve it again under newer defaults (PR #756 review round 2, issue #1382).
-            and not (step in ("eval", "extract") and field == "max_new_tokens" and flags[field] is None)):
+            # read as `generation_budget` / `b1_filter.generation_budget` (or `manifest.multi_mode.modes[*].max_new_tokens`
+            # for multi-mode extract); restore the resolved budget so replay does not re-resolve under newer defaults
+            # (PR #756 review round 2, issues #1382, #1450).
+            and not (step in ("eval", "extract") and field == "max_new_tokens" and flags[field] is None)
+            and not (step == "extract" and field == "max_new_tokens_by_effort")):
         return flags[field], f"the flags the {step} event recorded", "input"
+    if step == "extract" and field == "max_new_tokens_by_effort":
+        mm = details.get("multi_mode") or manifest.get("multi_mode")
+        if isinstance(mm, dict) and isinstance(mm.get("modes"), list) and mm["modes"]:
+            pairs = []
+            for m in mm["modes"]:
+                if isinstance(m, dict) and m.get("name") and isinstance(m.get("max_new_tokens"), int):
+                    pairs.append(f"{m['name']}={m['max_new_tokens']}")
+            if pairs:
+                return (
+                    ",".join(pairs),
+                    "the resolved per-mode generation budgets recorded in multi_mode (issue #1450)",
+                    "input",
+                )
+        if isinstance(flags, dict) and field in flags:
+            return flags[field], "the flags the extract event recorded", "input"
     if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
             and (field not in details or field == "base_reading")):
         # A name the event put is read as before. The event's `base_reading` is what the base side read, not the

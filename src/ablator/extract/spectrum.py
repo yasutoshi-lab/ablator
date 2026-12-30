@@ -1891,6 +1891,12 @@ def compact_defense_diagnostics(diagnostics: Mapping[str, Any] | None) -> dict[s
             w_copy = {k: v for k, v in w_out.items() if k != "per_layer"}
             ddo_copy["swiglu_weight_outliers"] = w_copy
         out["ddo"] = ddo_copy
+    by_mode = diagnostics.get("by_mode")
+    if isinstance(by_mode, Mapping):
+        out["by_mode"] = {
+            str(m): compact_defense_diagnostics(sub) if isinstance(sub, Mapping) else sub
+            for m, sub in by_mode.items()
+        }
     return out
 
 
