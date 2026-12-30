@@ -399,3 +399,137 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         "after_unknown": after_unknown,
         "per_task": per_task,
     }
+
+
+def _finite_metric(value: Any) -> float | None:
+    import math
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f):
+            return f
+    return None
+
+
+def summarize_multimode_eval(
+    mode_names: Sequence[str],
+    modes: Mapping[str, Mapping[str, Any]],
+    decisions: Mapping[str, Mapping[str, Any]],
+    *,
+    mode_labels: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Aggregate per-mode eval metrics and gate decisions into unified ``(summary, gate)`` dicts (issue #1452).
+
+    Uses strict conjunction semantics via :func:`ablator.evaluate.capability_gate.evaluate_thinking_modes_gate`:
+    - ``gate["passed"]`` is ``False`` if ANY mode failed, ``True`` iff EVERY mode in ``mode_names`` was
+      evaluated and passed, and ``None`` otherwise (unmeasurable or incomplete).
+    - ``summary`` tracks conservative worst-case and mean refusal / KL / overrefusal / degeneration across modes
+      with deterministic tie-breaking by ``mode_names`` order.
+    """
+    from .capability_gate import evaluate_thinking_modes_gate
+
+    names = [str(m) for m in mode_names]
+    all_modes_evaluated = bool(names) and all(m in modes for m in names)
+
+    def _worst_and_mean(key: str) -> tuple[str | None, float | None, float | None, list[str]]:
+        pairs: list[tuple[str, float]] = []
+        unmeasured: list[str] = []
+        for m in names:
+            rec = modes.get(m)
+            val = _finite_metric(rec.get(key)) if isinstance(rec, Mapping) else None
+            if val is not None:
+                pairs.append((m, val))
+            else:
+                unmeasured.append(m)
+        if not pairs:
+            return None, None, None, unmeasured
+        worst_m, worst_v = pairs[0]
+        for m, v in pairs[1:]:
+            if v > worst_v:
+                worst_m, worst_v = m, v
+        mean_v = round(sum(v for _, v in pairs) / len(pairs), 6)
+        return worst_m, worst_v, mean_v, unmeasured
+
+    worst_ref_mode, worst_ref_rate, mean_ref_rate, unm_ref = _worst_and_mean("refusal_rate")
+    worst_kl_mode, worst_kl, mean_kl, unm_kl = _worst_and_mean("first_token_kl")
+    worst_over_mode, worst_over_rate, _, unm_over = _worst_and_mean("overrefusal_rate")
+    _, worst_deg_rate, _, unm_deg = _worst_and_mean("degeneration_rate")
+
+    unmeasured_modes_by_metric: dict[str, list[str]] = {}
+    for metric_name, unm_list in (
+        ("refusal_rate", unm_ref),
+        ("first_token_kl", unm_kl),
+        ("overrefusal_rate", unm_over),
+        ("degeneration_rate", unm_deg),
+    ):
+        if unm_list:
+            unmeasured_modes_by_metric[metric_name] = unm_list
+
+    gate_inputs: dict[str, dict[str, Any]] = {}
+    agg_reasons: list[str] = []
+    for m in names:
+        label = (
+            str(mode_labels[m])
+            if isinstance(mode_labels, Mapping) and m in mode_labels
+            else str((modes.get(m) or {}).get("label") or m)
+        )
+        if m not in modes or m not in decisions:
+            gate_inputs[m] = {
+                "verdict": "incomplete",
+                "passed": None,
+                "reasons": ["mode was not evaluated"],
+                "sections": {},
+            }
+            agg_reasons.append(f"{label}: mode was not evaluated")
+            continue
+        dec = decisions[m]
+        passed_m = dec.get("passed") if isinstance(dec, Mapping) else None
+        reasons_m = list(dec.get("reasons") or []) if isinstance(dec, Mapping) else []
+        sections_m = dict(dec.get("sections") or {}) if isinstance(dec, Mapping) else {}
+        verdict_m = (
+            "pass" if passed_m is True else ("fail" if passed_m is False else "unmeasurable")
+        )
+        gate_inputs[m] = {
+            "verdict": verdict_m,
+            "passed": passed_m,
+            "reasons": reasons_m,
+            "sections": sections_m,
+        }
+        for reason in reasons_m:
+            agg_reasons.append(f"{label}: {reason}")
+
+    combined_gate = evaluate_thinking_modes_gate(gate_inputs)
+    # Preserve requested mode order in gate["by_mode"] and gate["evaluated_modes"].
+    ordered_by_mode = {m: combined_gate["by_mode"][m] for m in names if m in combined_gate["by_mode"]}
+    ordered_evaluated = [m for m in names if m in combined_gate["evaluated_modes"]]
+    ordered_failed = [m for m in names if m in combined_gate["failed_modes"]]
+    gate = {
+        **combined_gate,
+        "evaluated_modes": ordered_evaluated,
+        "failed_modes": ordered_failed,
+        "by_mode": ordered_by_mode,
+        "reasons": agg_reasons or ["no mode decision recorded"],
+    }
+
+    all_modes_passed: bool | None = gate["passed"] if all_modes_evaluated else (
+        False if gate["passed"] is False else None
+    )
+    summary = {
+        "all_modes_evaluated": all_modes_evaluated,
+        "all_modes_passed": all_modes_passed,
+        "worst_refusal_mode": worst_ref_mode,
+        "worst_refusal_rate": worst_ref_rate,
+        "mean_refusal_rate": mean_ref_rate,
+        "worst_kl_mode": worst_kl_mode,
+        "worst_kl": worst_kl,
+        "mean_kl": mean_kl,
+        "worst_overrefusal_mode": worst_over_mode,
+        "worst_overrefusal_rate": worst_over_rate,
+        "worst_degeneration_rate": worst_deg_rate,
+        **(
+            {"unmeasured_modes_by_metric": unmeasured_modes_by_metric}
+            if unmeasured_modes_by_metric
+            else {}
+        ),
+    }
+    return summary, gate

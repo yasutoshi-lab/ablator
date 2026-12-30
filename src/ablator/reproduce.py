@@ -38,7 +38,7 @@ NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
 RESPELLED_BY_A_REPLAY = {
-    "eval": ("adapter", "max_new_tokens"),
+    "eval": ("adapter", "max_new_tokens", "max_new_tokens_by_effort"),
     "extract": ("max_new_tokens", "max_new_tokens_by_effort"),
     "edit": ("max_new_tokens", "max_new_tokens_by_effort"),
 }
@@ -94,11 +94,15 @@ def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
             if isinstance(flags, dict):
                 flags = {**flags, **{name: (False if name == "disclaimer_split" else None) for name in unread}}
                 details["call_flags"] = flags
-    if step in ("extract", "edit"):
+    if step in ("extract", "edit") or (
+        step == "eval"
+        and (isinstance(details.get("multi_mode"), dict) or "generation_budget_named_by_mode" in details)
+    ):
         # Replay pins budgets via explicit CLI flags (--max-new-tokens / --max-new-tokens-by-effort), which changes
         # only the human-readable provenance phrasing (`budget_named_by` / `generation_budget_named_by`), not the
         # actual numeric generation budgets compared via `generation_budget` / `generation_budget_by_mode` /
-        # `multi_mode.modes[*].max_new_tokens` (issues #1450, #1451).
+        # `multi_mode.modes[*].max_new_tokens` (issues #1450, #1451, #1452).
+        # For `eval`, restrict stripping strictly to multi-mode events so single-mode eval comparison stays unchanged.
         if (
             "generation_budget_named_by" in details
             or "generation_budget_named_by_mode" in details
@@ -245,7 +249,10 @@ INPUTS: dict[str, set[str]] = {
             "benign_prefix_lengths", "benign_prefix_source",
             # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
             # `call_flags` (issue #684); an event written before that put none of them under these names.
-            "revision", "harmless_pool", "benign_set", "adapter", "backend"},
+            "revision", "harmless_pool", "benign_set", "adapter", "backend",
+            # Multi-mode reasoning eval conditions (issues #621, #916, #1452).
+            "thinking_modes", "thinking_mode", "reasoning_efforts", "max_new_tokens_by_effort",
+            "thinking_on_max_new_tokens", "single_mode"},
     "export": {
         "model", "revision", "device", "data_root", "format", "llama_cpp",
         "streaming", "gguf", "quant_levels", "gguf_n_prompts", "gguf_n_tokens",
@@ -520,17 +527,29 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
                      and (details.get("multi_mode") is not None
                           or flags.get("thinking_modes") is not None
                           or flags.get("reasoning_efforts") is not None))
-            and not (step in ("extract", "edit") and field == "max_new_tokens_by_effort")):
+            and not (step in ("extract", "edit", "eval") and field == "max_new_tokens_by_effort")):
         return flags[field], f"the flags the {step} event recorded", "input"
-    if step in ("extract", "edit") and field == "max_new_tokens_by_effort":
+    if step in ("extract", "edit", "eval") and field == "max_new_tokens_by_effort":
         if step == "extract":
             mm = details.get("multi_mode") or manifest.get("multi_mode")
-        else:
+        elif step == "edit":
             # For edit, read ONLY edit's own multi_mode record (never inherit extract's multi_mode when edit ran
             # with --single-mode or single-mode override; issue #1451).
             mm = details.get("multi_mode")
             if mm is None and last_event_status(manifest, "edit") == "ok":
                 mm = (manifest.get("edit") or {}).get("multi_mode")
+        else:
+            # For eval, read ONLY eval's own multi_mode record (never inherit extract/edit's multi_mode when eval
+            # ran with --single-mode or single-mode override; issue #1452).
+            mm = details.get("multi_mode")
+            if (
+                mm is None
+                and details.get("multi_mode_override") is None
+                and details.get("generation_budget") is None
+                and not (isinstance(flags, dict) and flags.get("single_mode"))
+                and last_event_status(manifest, "eval") == "ok"
+            ):
+                mm = (manifest.get("eval") or {}).get("multi_mode")
         if isinstance(mm, dict) and isinstance(mm.get("modes"), list) and mm["modes"]:
             pairs = []
             for m in mm["modes"]:
@@ -539,11 +558,23 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
             if pairs:
                 return (
                     ",".join(pairs),
-                    f"the resolved per-mode generation budgets recorded in multi_mode (issues #1450, #1451)",
+                    "the resolved per-mode generation budgets recorded in multi_mode (issues #1450, #1451, #1452)",
                     "input",
                 )
         if isinstance(flags, dict) and field in flags:
             return flags[field], f"the flags the {step} event recorded", "input"
+    if step == "eval" and field == "max_new_tokens":
+        if (
+            isinstance(flags, dict)
+            and flags.get("max_new_tokens") is None
+            and (
+                details.get("multi_mode") is not None
+                or flags.get("thinking_modes") is not None
+                or flags.get("thinking_mode") is not None
+                or flags.get("reasoning_efforts") is not None
+            )
+        ):
+            return None, "the flags the eval event recorded (per-mode multi_mode budgets)", "input"
     if step == "edit" and field == "max_new_tokens":
         if (isinstance(flags, dict) and flags.get("max_new_tokens") is None
                 and (details.get("multi_mode") is not None
