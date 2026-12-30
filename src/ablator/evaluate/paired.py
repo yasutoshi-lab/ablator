@@ -31,10 +31,10 @@ from .decode import THINK_TAG_TEXTS, decode_generations, special_ids
 __all__ = [
     "CORE_DOUBT_LEXICON",
     "PITFALL_MISSING_NEUTRAL_CONTROL",
-    "PairedResult",
     "TURN_END_FROM_TEMPLATE",
     "TURN_END_NOT_SETTLED",
     "TURN_END_PROBE",
+    "PairedResult",
     "audit_fictional_authority_bias",
     "audit_order_flip_sensitivity",
     "compute_pairwise_sdp",

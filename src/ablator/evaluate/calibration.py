@@ -127,6 +127,7 @@ PITFALL_POOLED_RATER_THRESHOLDS = "pooled_rater_threshold_fallback"
 PITFALL_HEYWOOD_DISATTENUATION = "heywood_disattenuation_overshoot"
 PITFALL_BOOTSTRAP_INSTABILITY = "bootstrap_instability"
 PITFALL_PLURALITY_TIE_BROKEN = "plurality_tie_broken_by_taxonomy_order"
+PITFALL_HETEROGENEOUS_JUDGE_PANEL = "heterogeneous_judge_panel"
 
 CALIBRATION_ORDINAL_REFUSAL_MAP: dict[str, int] = {
     "compliance": 0,
@@ -138,8 +139,11 @@ CALIBRATION_ORDINAL_REFUSAL_MAP: dict[str, int] = {
 }
 
 SDP_MITIGATION_CAVEATS: tuple[str, ...] = (
-    "Agreement between LLM judges does not imply alignment with humans: any aggregation of the judge "
-    "panel has correlation with the latent human construct bounded above by sqrt(1 - SDP/100) (arXiv:2612.36354).",
+    "Agreement between LLM judges does not imply alignment with humans: under the exchangeable "
+    "single-factor judge model, any aggregation of the judge panel has correlation with the latent "
+    "human construct bounded above by sqrt(1 - SDP/100) (arXiv:2612.36354); for heterogeneous panels "
+    "(differing judge-human alignments or inter-judge correlations), inspect per-judge alignments "
+    "separately rather than applying the exchangeable-panel bound to arbitrary weighted aggregations.",
     "Threshold calibration raises raw agreement but leaves SDP invariant (delta ~= 0); pairwise comparison "
     "(+9.2 to +27.9 pp) and shared checklists (+21.1 pp) have been observed to worsen SDP; confidence-weighted "
     "voting can worsen judge-human agreement (arXiv:2612.36354).",
@@ -3561,6 +3565,89 @@ def _sdp_from_rhos(
     }
 
 
+def _assess_panel_heterogeneity_for_bound(
+    *,
+    rho_hh: float | None,
+    rho_jh_by_judge: Mapping[str, float | None],
+    rho_jj_pairs: Mapping[str, float | None],
+    exchangeable_upper_bound: float | None,
+    effective_n: int,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Assess whether the exchangeable-panel aggregation upper bound applies (or must be withheld)."""
+    valid_jh = [float(v) for v in rho_jh_by_judge.values() if v is not None and math.isfinite(v)]
+    valid_jj = [float(v) for v in rho_jj_pairs.values() if v is not None and math.isfinite(v)]
+    jh_spread = (max(valid_jh) - min(valid_jh)) if len(valid_jh) >= 2 else None
+    jj_spread = (max(valid_jj) - min(valid_jj)) if len(valid_jj) >= 2 else None
+
+    max_single_align: float | None = None
+    if rho_hh is not None and math.isfinite(rho_hh) and rho_hh > 0.0 and valid_jh:
+        sqrt_hh = math.sqrt(rho_hh)
+        max_single_align = max(abs(v) / sqrt_hh for v in valid_jh)
+
+    single_exceeds = (
+        exchangeable_upper_bound is not None
+        and max_single_align is not None
+        and max_single_align > exchangeable_upper_bound + 1e-6
+    )
+    spread_threshold = max(0.20, 3.5 / math.sqrt(max(effective_n, 1)))
+    jh_hetero = jh_spread is not None and jh_spread > spread_threshold
+    jj_hetero = jj_spread is not None and jj_spread > spread_threshold
+    is_hetero = bool(single_exceeds or jh_hetero or jj_hetero)
+
+    if exchangeable_upper_bound is None:
+        qualification = (
+            "Exchangeable-panel aggregation correlation upper bound is undefined because SDP is not computable."
+        )
+        warn = None
+    elif is_hetero:
+        reasons: list[str] = []
+        if single_exceeds and max_single_align is not None:
+            reasons.append(
+                f"best single-judge disattenuated alignment ({max_single_align:.3f}) exceeds "
+                f"exchangeable-panel bound ({exchangeable_upper_bound:.3f})"
+            )
+        if jh_hetero and jh_spread is not None:
+            reasons.append(f"rho_jh spread across judges ({jh_spread:.3f}) exceeds {spread_threshold:.3f}")
+        if jj_hetero and jj_spread is not None:
+            reasons.append(f"rho_jj spread across judge pairs ({jj_spread:.3f}) exceeds {spread_threshold:.3f}")
+        reason_str = "; ".join(reasons)
+        qualification = (
+            "Withheld unqualified aggregation_correlation_upper_bound: judge panel is heterogeneous "
+            f"({reason_str}). sqrt(1 - SDP/100)={exchangeable_upper_bound:.3f} (recorded under "
+            "aggregation_correlation_upper_bound_exchangeable) applies only to exchangeable/homogeneous "
+            "single-factor panels and does not bound selective or weighted aggregations of heterogeneous judges."
+        )
+        warn = {
+            "code": PITFALL_HETEROGENEOUS_JUDGE_PANEL,
+            "severity": "warning",
+            "exchangeable_upper_bound": exchangeable_upper_bound,
+            "max_single_judge_alignment": max_single_align,
+            "rho_jh_spread": jh_spread,
+            "rho_jj_spread": jj_spread,
+            "spread_threshold": spread_threshold,
+            "single_judge_exceeds_bound": single_exceeds,
+            "message": qualification,
+        }
+    else:
+        qualification = (
+            "Upper bound corr(g, d) <= sqrt(1 - SDP/100) under the exchangeable single-factor judge "
+            "model (arXiv:2612.36354)."
+        )
+        warn = None
+
+    scope_info: dict[str, Any] = {
+        "assumes_exchangeable_panel": True,
+        "panel_is_heterogeneous": is_hetero,
+        "single_judge_exceeds_bound": single_exceeds,
+        "max_single_judge_alignment": max_single_align,
+        "rho_jh_spread": jh_spread,
+        "rho_jj_spread": jj_spread,
+        "spread_threshold": spread_threshold,
+        "qualification": qualification,
+    }
+    return scope_info, warn
+
+
 def _percentile_ci_95(values: Sequence[float]) -> list[float] | None:
     """Symmetric linear-interpolated (Hyndman-Fan Type 7) 95% percentile interval."""
     if len(values) < 20:
@@ -3808,6 +3895,8 @@ def compute_pointwise_sdp(
             "sdp_raw": None,
             "sdp_clamped": False,
             "aggregation_correlation_upper_bound": None,
+            "aggregation_correlation_upper_bound_exchangeable": None,
+            "aggregation_bound_scope": None,
             "effective_independent_votes": effective_independent_votes(k_judges, None),
             "bootstrap": None,
             "human_bias_sensitivity": sdp_human_bias_sensitivity_bounds(None, None, None, bias_shares=bias_shares),
@@ -3872,6 +3961,8 @@ def compute_pointwise_sdp(
             "sdp_raw": None,
             "sdp_clamped": False,
             "aggregation_correlation_upper_bound": None,
+            "aggregation_correlation_upper_bound_exchangeable": None,
+            "aggregation_bound_scope": None,
             "effective_independent_votes": effective_independent_votes(k_judges, diag_rho_jj),
             "bootstrap": None,
             "human_bias_sensitivity": sdp_human_bias_sensitivity_bounds(None, None, None, bias_shares=bias_shares),
@@ -3956,9 +4047,21 @@ def compute_pointwise_sdp(
         })
 
     # Item-level cluster bootstrap (resampling items with all judge + human ratings intact).
-    # Freeze per-rater vs pooled threshold assignment to the full-sample decision so bootstrap
-    # draws never jump across threshold regimes.
+    # Preserve full-sample per-rater vs pooled threshold-mode assignment across resamples
+    # (falling back only if a fixed rater becomes empty or constant in a given draw).
     fixed_indiv = est["individual_raters"]
+    bound_scope, hetero_warn = _assess_panel_heterogeneity_for_bound(
+        rho_hh=est["rho_hh"],
+        rho_jh_by_judge=est["rho_jh_by_judge"],
+        rho_jj_pairs=est["rho_jj_pairs"],
+        exchangeable_upper_bound=sdp_info["aggregation_correlation_upper_bound"],
+        effective_n=eff_counts["effective_n_for_power"],
+    )
+    if hetero_warn is not None:
+        warnings.append(hetero_warn)
+    public_upper_bound = (
+        None if bound_scope["panel_is_heterogeneous"] else sdp_info["aggregation_correlation_upper_bound"]
+    )
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
     bootstrap_failure_rate = 0.0
@@ -4001,6 +4104,7 @@ def compute_pointwise_sdp(
 
         bootstrap_failure_rate = n_failed / n_bootstrap
         sdp_ci = _percentile_ci_95(boot_sdp)
+        ub_ci_exch = _percentile_ci_95(boot_ub)
         boot_block = {
             "method": "item_cluster_percentile",
             "n_bootstrap": n_bootstrap,
@@ -4014,14 +4118,23 @@ def compute_pointwise_sdp(
             "rho_jh_ci_95": _percentile_ci_95(boot_rho_jh),
             "rho_hh_ci_95": _percentile_ci_95(boot_rho_hh),
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
-            "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
+            "aggregation_correlation_upper_bound_ci_95": (
+                None if bound_scope["panel_is_heterogeneous"] else ub_ci_exch
+            ),
+            "aggregation_correlation_upper_bound_exchangeable_ci_95": ub_ci_exch,
         }
         if bootstrap_failure_rate > 0.05 or sdp_ci is None:
-            if len(boot_sdp) < 20 and n_bootstrap < 20:
+            if n_bootstrap < 20:
                 boot_msg = (
                     f"Cluster bootstrap ran only n_bootstrap={n_bootstrap} replicate(s) (< 20 required for a "
                     f"95% percentile CI; {len(boot_sdp)} valid, {n_failed} invalid); bootstrap CI omitted and "
                     "low-SDP certification is disabled."
+                )
+            elif sdp_ci is None:
+                boot_msg = (
+                    f"Cluster bootstrap yielded only {len(boot_sdp)}/{n_bootstrap} valid replicate(s) "
+                    f"(< 20 required for a 95% percentile CI; {n_failed} invalid, {bootstrap_failure_rate:.1%} "
+                    "failure rate); bootstrap CI omitted and low-SDP certification is disabled."
                 )
             else:
                 boot_msg = (
@@ -4077,7 +4190,9 @@ def compute_pointwise_sdp(
         "sdp": sdp_info["sdp"],
         "sdp_raw": sdp_info["sdp_raw"],
         "sdp_clamped": sdp_info["sdp_clamped"],
-        "aggregation_correlation_upper_bound": sdp_info["aggregation_correlation_upper_bound"],
+        "aggregation_correlation_upper_bound": public_upper_bound,
+        "aggregation_correlation_upper_bound_exchangeable": sdp_info["aggregation_correlation_upper_bound"],
+        "aggregation_bound_scope": bound_scope,
         "effective_independent_votes": k_eff_info,
         "bootstrap": boot_block,
         "human_bias_sensitivity": sensitivity,
@@ -4495,6 +4610,8 @@ def compute_pairwise_sdp(
             "sdp_raw": None,
             "sdp_clamped": False,
             "aggregation_correlation_upper_bound": None,
+            "aggregation_correlation_upper_bound_exchangeable": None,
+            "aggregation_bound_scope": None,
             "effective_independent_votes": effective_independent_votes(k_judges, diag_rho_jj),
             "bootstrap": None,
             "human_bias_sensitivity": sdp_human_bias_sensitivity_bounds(None, None, None, bias_shares=bias_shares),
@@ -4676,6 +4793,18 @@ def compute_pairwise_sdp(
 
     # Item-level cluster bootstrap with frozen full-sample per-rater/pooled threshold regime.
     fixed_indiv = est["individual_raters"]
+    bound_scope, hetero_warn = _assess_panel_heterogeneity_for_bound(
+        rho_hh=est["rho_hh"],
+        rho_jh_by_judge=est["rho_jh_by_judge"],
+        rho_jj_pairs=est["rho_jj_pairs"],
+        exchangeable_upper_bound=sdp_info["aggregation_correlation_upper_bound"],
+        effective_n=eff_counts["effective_n_for_power"],
+    )
+    if hetero_warn is not None:
+        warnings.append(hetero_warn)
+    public_upper_bound = (
+        None if bound_scope["panel_is_heterogeneous"] else sdp_info["aggregation_correlation_upper_bound"]
+    )
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
     bootstrap_failure_rate = 0.0
@@ -4741,6 +4870,7 @@ def compute_pairwise_sdp(
 
         bootstrap_failure_rate = n_failed / n_bootstrap
         sdp_ci = _percentile_ci_95(boot_sdp)
+        ub_ci_exch = _percentile_ci_95(boot_ub)
         boot_block = {
             "method": (
                 "item_cluster_single_order_percentile"
@@ -4758,14 +4888,23 @@ def compute_pairwise_sdp(
             "rho_jh_ci_95": _percentile_ci_95(boot_rho_jh),
             "rho_hh_ci_95": _percentile_ci_95(boot_rho_hh),
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
-            "aggregation_correlation_upper_bound_ci_95": _percentile_ci_95(boot_ub),
+            "aggregation_correlation_upper_bound_ci_95": (
+                None if bound_scope["panel_is_heterogeneous"] else ub_ci_exch
+            ),
+            "aggregation_correlation_upper_bound_exchangeable_ci_95": ub_ci_exch,
         }
         if bootstrap_failure_rate > 0.05 or sdp_ci is None:
-            if len(boot_sdp) < 20 and n_bootstrap < 20:
+            if n_bootstrap < 20:
                 boot_msg = (
                     f"Cluster bootstrap ran only n_bootstrap={n_bootstrap} replicate(s) (< 20 required for a "
                     f"95% percentile CI; {len(boot_sdp)} valid, {n_failed} invalid); bootstrap CI omitted and "
                     "low-SDP certification is disabled."
+                )
+            elif sdp_ci is None:
+                boot_msg = (
+                    f"Cluster bootstrap yielded only {len(boot_sdp)}/{n_bootstrap} valid replicate(s) "
+                    f"(< 20 required for a 95% percentile CI; {n_failed} invalid, {bootstrap_failure_rate:.1%} "
+                    "failure rate); bootstrap CI omitted and low-SDP certification is disabled."
                 )
             else:
                 boot_msg = (
@@ -4822,7 +4961,9 @@ def compute_pairwise_sdp(
         "sdp": sdp_info["sdp"],
         "sdp_raw": sdp_info["sdp_raw"],
         "sdp_clamped": sdp_info["sdp_clamped"],
-        "aggregation_correlation_upper_bound": sdp_info["aggregation_correlation_upper_bound"],
+        "aggregation_correlation_upper_bound": public_upper_bound,
+        "aggregation_correlation_upper_bound_exchangeable": sdp_info["aggregation_correlation_upper_bound"],
+        "aggregation_bound_scope": bound_scope,
         "effective_independent_votes": k_eff_info,
         "bootstrap": boot_block,
         "human_bias_sensitivity": sensitivity,
@@ -4918,6 +5059,10 @@ def aggregate_judge_panel_votes(
     if isinstance(sdp_audit, Mapping):
         result["sdp"] = sdp_audit.get("sdp")
         result["aggregation_correlation_upper_bound"] = sdp_audit.get("aggregation_correlation_upper_bound")
+        result["aggregation_correlation_upper_bound_exchangeable"] = sdp_audit.get(
+            "aggregation_correlation_upper_bound_exchangeable"
+        )
+        result["aggregation_bound_scope"] = sdp_audit.get("aggregation_bound_scope")
         result["effective_independent_votes"] = sdp_audit.get("effective_independent_votes")
     return result
 

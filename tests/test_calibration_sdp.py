@@ -29,6 +29,7 @@ from ablator.evaluate.calibration import (
     PITFALL_COHEN_KAPPA_SUBSTITUTION,
     PITFALL_CONFIDENCE_WEIGHTED_VOTING,
     PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
+    PITFALL_HETEROGENEOUS_JUDGE_PANEL,
     PITFALL_HEYWOOD_DISATTENUATION,
     PITFALL_MISSING_NEUTRAL_CONTROL,
     PITFALL_NEGATIVE_JUDGE_HUMAN_ALIGNMENT,
@@ -672,7 +673,7 @@ def test_pairwise_single_order_sdp_retains_ties_and_handles_presented_order():
     )
     assert abs(res_can["sdp"] - res_other_seed["sdp"]) < 1e-12
 
-    # Monte Carlo 200-draw mode matches Rao-Blackwellized expected single-order closely (within < 1.5 pp)!
+    # Monte Carlo 200-draw mode matches expected-table single-order closely (within < 1.5 pp)!
     res_mc = compute_pairwise_sdp(
         judge_pw_canonical,
         humans,
@@ -998,6 +999,42 @@ def test_bootstrap_freezes_rater_threshold_mode_at_boundary_and_warns_on_instabi
     assert res_few_boot["bootstrap"]["sdp_ci_95"] is None
     few_warns = [w for w in res_few_boot["warnings"] if w["code"] == PITFALL_BOOTSTRAP_INSTABILITY]
     assert len(few_warns) == 1 and "n_bootstrap=10" in few_warns[0]["message"]
+
+
+def test_heterogeneous_judge_panel_withholds_unqualified_aggregation_bound():
+    # Codex R3 P2 regression: one well-aligned judge (corr with d = 0.88) paired with a weakly
+    # aligned judge (corr with d = 0.15) sharing a spurious factor. The exchangeable-panel bound
+    # sqrt(1 - SDP/100) falls below the well-aligned judge's own alignment, so the unqualified
+    # aggregation_correlation_upper_bound MUST be withheld (None) with a heterogeneous-panel warning!
+    rng = np.random.default_rng(314)
+    n = 1200
+    d = rng.standard_normal(n)
+    s = rng.standard_normal(n)
+    # Strong judge aligned with d (loading 0.85) + shared bias s (loading 0.35)
+    z_strong = 0.85 * d + 0.35 * s + math.sqrt(1.0 - 0.85**2 - 0.35**2) * rng.standard_normal(n)
+    # Weak judge mostly tracking shared bias s (loading 0.75) with tiny d (loading 0.15)
+    z_weak = 0.15 * d + 0.75 * s + math.sqrt(1.0 - 0.15**2 - 0.75**2) * rng.standard_normal(n)
+    judges = {
+        "strong_judge": [int(v > 0.0) for v in z_strong],
+        "weak_judge": [int(v > 0.0) for v in z_weak],
+    }
+    rho_hh = 0.64
+    r_cols = [
+        [int((math.sqrt(rho_hh) * d[i] + math.sqrt(1.0 - rho_hh) * rng.standard_normal()) > 0.0) for i in range(n)]
+        for _ in range(3)
+    ]
+    humans = [{f"r{r}": r_cols[r][i] for r in range(3)} for i in range(n)]
+
+    res = compute_pointwise_sdp(judges, humans, n_bootstrap=40, bootstrap_seed=0)
+    assert res["computable"] is True
+    scope = res["aggregation_bound_scope"]
+    assert scope["panel_is_heterogeneous"] is True
+    assert scope["single_judge_exceeds_bound"] is True
+    assert res["aggregation_correlation_upper_bound"] is None
+    assert res["aggregation_correlation_upper_bound_exchangeable"] is not None
+    assert res["bootstrap"]["aggregation_correlation_upper_bound_ci_95"] is None
+    assert res["bootstrap"]["aggregation_correlation_upper_bound_exchangeable_ci_95"] is not None
+    assert any(w["code"] == PITFALL_HETEROGENEOUS_JUDGE_PANEL for w in res["warnings"])
 
 
 def test_pitfall_5_confidence_weighted_voting_warning():
