@@ -785,7 +785,10 @@ def _read_checkpoint_tensor_meta(where: Path) -> tuple[dict[str, tuple[str, str,
         try:
             state = torch.load(where / shard, map_location="cpu", mmap=True, weights_only=True)
         except Exception:  # noqa: BLE001
-            state = torch.load(where / shard, map_location="meta", weights_only=True)
+            try:
+                state = torch.load(where / shard, map_location="meta", weights_only=True)
+            except Exception:  # noqa: BLE001 - legacy UntypedStorage (e.g. float8_e4m3fn) fails on meta
+                state = torch.load(where / shard, map_location="cpu", weights_only=True)
         if not isinstance(state, dict):
             return None
         for name, tensor in state.items():
@@ -1210,6 +1213,17 @@ def _resolve_concrete_model_class_and_config(
     )
 
 
+def _load_torch_bin_state_dict(path: Path) -> dict[str, Any]:
+    """Load a PyTorch `.bin` shard with `mmap=True`, falling back to non-mmap for legacy serialization (Codex R4 P2)."""
+    try:
+        loaded = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    except Exception:  # noqa: BLE001 - legacy non-zipfile PyTorch checkpoints cannot be memory-mapped
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"PyTorch shard {path} did not contain a state_dict mapping")
+    return loaded
+
+
 def _transformers_supports_lazy_state_dict() -> bool:
     """True on transformers 5.x where `core_model_loading._materialize_copy` accepts slice-like lazy tensors."""
     try:
@@ -1300,7 +1314,7 @@ def load_nvfp4_model_to_bf16(
             def _read_bin(_shard: str = shard, _key: str = key) -> torch.Tensor:
                 sd = bin_cache.get(_shard)
                 if sd is None:
-                    sd = torch.load(snapshot_dir / _shard, map_location="cpu", mmap=True, weights_only=True)
+                    sd = _load_torch_bin_state_dict(snapshot_dir / _shard)
                     bin_cache[_shard] = sd
                 return sd[_key]
 
@@ -1443,7 +1457,7 @@ def load_dequantized_nvfp4_mtp_tensors(
         bin_cache: dict[str, dict[str, torch.Tensor]] = {}
         for shard in sorted(needed_shards):
             if shard.endswith(".bin"):
-                bin_cache[shard] = torch.load(src_dir / shard, map_location="cpu", mmap=True, weights_only=True)
+                bin_cache[shard] = _load_torch_bin_state_dict(src_dir / shard)
             else:
                 sf_handles[shard] = stack.enter_context(safe_open(src_dir / shard, framework="pt", device="cpu"))
 

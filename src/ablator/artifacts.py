@@ -1957,6 +1957,7 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
     from safetensors.torch import save_file
 
     dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
+    nvfp4_mtp_dequantized = False
     mtp_tensors: dict[str, Any] = {}
     if isinstance(dequant_meta, dict) and dequant_meta.get("source_format") == "nvfp4":
         import torch
@@ -1966,7 +1967,7 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
         try:
             mtp_tensors = load_dequantized_nvfp4_mtp_tensors(
                 src_dir,
-                dst_keys=set(dst_mapping.keys()),
+                dst_keys=set(dst_mapping),
                 dequant_meta=dequant_meta,
                 target_dtype=torch.bfloat16,
             )
@@ -1977,6 +1978,7 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
             ) from exc
         if not mtp_tensors:
             return {}
+        nvfp4_mtp_dequantized = True
     else:
         by_shard: dict[str, list[str]] = {}
         for k, shard in sorted(mtp_keys.items()):
@@ -2084,7 +2086,12 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
         "preserved_mtp_tensors": len(mtp_tensors),
         "preserved_mtp_bytes": int(mtp_bytes),
         "preserved_mtp_edited": False,
-        "preserved_mtp_note": "copied unedited from base checkpoint (ignored on load by Qwen4MoeForConditionalGeneration)",
+        "preserved_mtp_note": (
+            "dequantized to BF16 without editing from NVFP4 base checkpoint "
+            "(ignored on load by Qwen4MoeForConditionalGeneration)"
+            if nvfp4_mtp_dequantized
+            else "copied unedited from base checkpoint (ignored on load by Qwen4MoeForConditionalGeneration)"
+        ),
     }
 
 

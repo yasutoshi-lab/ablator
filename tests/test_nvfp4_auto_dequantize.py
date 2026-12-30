@@ -897,6 +897,7 @@ def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat
     plan = dequantize.detect_auto_dequant_plan(cfg, source=ckpt)
     assert plan is not None
 
+    real_checkpoint_dir = provenance.checkpoint_dir
     monkeypatch.setattr(provenance, "checkpoint_dir", lambda source, revision=None: snap)
     fetched_gen_calls: list[tuple[str, str | None]] = []
     real_gen_from_pretrained = GenerationConfig.from_pretrained
@@ -1029,7 +1030,17 @@ def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat
         return _DummyRemoteModel
 
     monkeypatch.setattr(dmu, "get_class_from_dynamic_module", _fake_get_class)
-    remote_cfg = SimpleNamespace(auto_map={"AutoModelForCausalLM": "modeling_custom.CustomForCausalLM"})
+    # Isolate global AutoModelForCausalLM registry so registering a dummy config never leaks to sibling tests (Claude R4 Major).
+    monkeypatch.setattr(
+        AutoModelForCausalLM._model_mapping,
+        "_extra_content",
+        dict(AutoModelForCausalLM._model_mapping._extra_content),
+    )
+
+    class _DummyRemoteConfig:
+        auto_map = {"AutoModelForCausalLM": "modeling_custom.CustomForCausalLM"}
+
+    remote_cfg = _DummyRemoteConfig()
     resolved_cls, _ = dequantize._resolve_concrete_model_class_and_config(
         AutoModelForCausalLM,
         remote_cfg,
@@ -1042,6 +1053,33 @@ def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat
     assert resolved_cls is _DummyRemoteModel
     assert dyn_calls == [("modeling_custom.CustomForCausalLM", "org/custom-nvfp4", sha, False)]
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    # 2e. PyTorch `.bin` NVFP4 shard falls back cleanly when `mmap=True` is unsupported (Codex R4 P2).
+    monkeypatch.setattr(provenance, "checkpoint_dir", real_checkpoint_dir)
+    legacy_bin_dir = tmp_path / "nvfp4-legacy-bin"
+    legacy_bin_dir.mkdir()
+    for fname in ("config.json", "hf_quant_config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json"):
+        src_f = ckpt / fname
+        if src_f.is_file():
+            (legacy_bin_dir / fname).write_bytes(src_f.read_bytes())
+    with safe_open(ckpt / "model.safetensors", framework="pt") as sf:
+        bin_sd = {k: sf.get_tensor(k) for k in sf.keys()}
+    torch.save(bin_sd, legacy_bin_dir / "pytorch_model.bin")
+    real_torch_load = torch.load
+    mmap_fallback_hits = []
+
+    def _no_mmap_torch_load(path, *args, **kw):
+        if kw.get("mmap"):
+            mmap_fallback_hits.append(str(path))
+            raise RuntimeError("mmap not supported for legacy pickle shard")
+        return real_torch_load(path, *args, **kw)
+
+    monkeypatch.setattr(torch, "load", _no_mmap_torch_load)
+    loaded_bin, _ = provenance.load_model_and_tokenizer(str(legacy_bin_dir), device="cpu")
+    assert mmap_fallback_hits
+    for k, ref_t in expected_bf16.items():
+        assert torch.equal(loaded_bin.state_dict()[k], ref_t)
+    monkeypatch.setattr(torch, "load", real_torch_load)
 
     # 3. Legacy transformers compat: missing add_generation_mixin_to_remote_model + eager state_dict fallback (Codex P1).
     monkeypatch.delattr(auto_factory, "add_generation_mixin_to_remote_model", raising=False)
