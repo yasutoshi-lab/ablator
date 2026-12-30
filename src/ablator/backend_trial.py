@@ -31,6 +31,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import math
@@ -150,6 +151,13 @@ def run_lightspeed_comparison(
          flushing the allocator cache mid-benchmark), rejecting trials that mutate execution flags.
     """
     captured_outputs: dict[str, Any] = {}
+    # Snapshot any caller-supplied reference_output BEFORE timing starts so a benchmarked callable
+    # reusing the same buffer cannot overwrite the ground truth before numerical auditing runs.
+    ref_output_snapshot = (
+        timing._clone_tensor_payload(reference_output)
+        if reference_output is not None
+        else None
+    )
 
     def _first_tensor_dtype(val: Any) -> Any:
         try:
@@ -168,10 +176,12 @@ def run_lightspeed_comparison(
                     return v.dtype
         return None
 
-    inferred_ref_dtype: list[Any] = [_first_tensor_dtype(reference_output) if reference_output is not None else None]
+    inferred_ref_dtype: list[Any] = [
+        _first_tensor_dtype(ref_output_snapshot) if ref_output_snapshot is not None else None
+    ]
 
     def _audit_one_pair(pair_idx: int, ref_pair_out: Any, cand_pair_out: Any) -> dict[str, Any]:
-        ref_out = reference_output if reference_output is not None else ref_pair_out
+        ref_out = ref_output_snapshot if ref_output_snapshot is not None else ref_pair_out
         if inferred_ref_dtype[0] is None:
             inferred_ref_dtype[0] = _first_tensor_dtype(ref_out)
         if not _is_tensor_payload(ref_out):
@@ -428,6 +438,82 @@ def run_lightspeed_comparison(
     return record
 
 
+def _resolve_isolated_trial_devices(
+    logical_card: int | None,
+    settings: Mapping[str, Any],
+) -> list[int]:
+    """Resolve the parent-visible logical CUDA device index(es) selected by ``backend.run_trial_child``."""
+    cfg = dict(settings)
+    card, _ = backend.child_mapping(logical_card, cfg)
+    spanned = max(1, int(backend.cards_spanned(cfg)))
+    named = cfg.get("cards_used")
+    if (
+        logical_card is None
+        and card is not None
+        and isinstance(named, list)
+        and len(named) == spanned
+        and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in named)
+    ):
+        return list(dict.fromkeys(int(c) for c in named))
+    if spanned > 1 and card is None:
+        return list(range(spanned))
+    return [int(backend.trial_view(card, logical_card, cfg))]
+
+
+def _merge_clock_windows(
+    monitors: Mapping[int, timing.GPUClockMonitor],
+    ordered_devices: Sequence[int],
+) -> dict[str, Any]:
+    """Merge per-device ``GPUClockMonitor`` summaries fail-closed when a comparison spans multiple cards."""
+    if len(ordered_devices) == 1:
+        return dict(monitors[ordered_devices[0]].summary)
+    summaries = {d: dict(monitors[d].summary) for d in ordered_devices}
+    merged = dict(summaries[ordered_devices[0]])
+    avail_summaries = [s for s in summaries.values() if s.get("available")]
+    if not avail_summaries:
+        clock_locked: bool | None = None
+    elif any(s.get("clock_locked") is False for s in avail_summaries):
+        clock_locked = False
+    elif all(s.get("clock_locked") is True for s in avail_summaries):
+        clock_locked = True
+    else:
+        clock_locked = None
+
+    sm_mins = [float(s["sm_clock_min_mhz"]) for s in summaries.values() if s.get("sm_clock_min_mhz") is not None]
+    sm_maxs = [float(s["sm_clock_max_mhz"]) for s in summaries.values() if s.get("sm_clock_max_mhz") is not None]
+    sm_ranges = [float(s["sm_clock_range_mhz"]) for s in summaries.values() if s.get("sm_clock_range_mhz") is not None]
+    mem_mins = [float(s["memory_clock_min_mhz"]) for s in summaries.values() if s.get("memory_clock_min_mhz") is not None]
+    mem_maxs = [float(s["memory_clock_max_mhz"]) for s in summaries.values() if s.get("memory_clock_max_mhz") is not None]
+    mem_ranges = [float(s["memory_clock_range_mhz"]) for s in summaries.values() if s.get("memory_clock_range_mhz") is not None]
+
+    throttling: set[str] = set()
+    merged_warnings: list[str] = []
+    for d in ordered_devices:
+        s = summaries[d]
+        for r in s.get("throttling_reasons_observed") or ():
+            throttling.add(str(r))
+        for w in s.get("warnings") or ():
+            tagged = f"[device {d}] {w}"
+            if tagged not in merged_warnings:
+                merged_warnings.append(tagged)
+
+    merged.update({
+        "available": bool(avail_summaries),
+        "monitored_devices": list(ordered_devices),
+        "clock_locked": clock_locked,
+        "sm_clock_min_mhz": min(sm_mins) if sm_mins else None,
+        "sm_clock_max_mhz": max(sm_maxs) if sm_maxs else None,
+        "sm_clock_range_mhz": max(sm_ranges) if sm_ranges else None,
+        "memory_clock_min_mhz": min(mem_mins) if mem_mins else None,
+        "memory_clock_max_mhz": max(mem_maxs) if mem_maxs else None,
+        "memory_clock_range_mhz": max(mem_ranges) if mem_ranges else None,
+        "throttling_reasons_observed": sorted(throttling),
+        "warnings": merged_warnings,
+        "per_device": {str(d): summaries[d] for d in ordered_devices},
+    })
+    return merged
+
+
 def run_isolated_backend_comparison(
     model: str,
     reference_settings: Mapping[str, Any],
@@ -494,7 +580,10 @@ def run_isolated_backend_comparison(
     runner = trial_runner if trial_runner is not None else backend.run_trial_child
     n_pairs_i = int(n_pairs)
     schedule = timing._build_pair_schedule(n_pairs_i, order_mode, seed)
-    device_index = 0 if logical_card is None else int(logical_card)
+    ref_devices = _resolve_isolated_trial_devices(logical_card, reference_settings)
+    cand_devices = _resolve_isolated_trial_devices(logical_card, candidate_settings)
+    monitored_devices = list(dict.fromkeys([*ref_devices, *cand_devices]))
+    device_index = monitored_devices[0]
 
     ref_seconds: list[float] = []
     cand_seconds: list[float] = []
@@ -514,14 +603,19 @@ def run_isolated_backend_comparison(
     any_exec_state_mutated = False
     all_device_states_restored = True
 
-    monitor = timing.GPUClockMonitor(
-        device_index,
-        sample_interval_s=clock_sample_interval_s,
-        query_runner=clock_query_runner,
-        harness_locked_clocks=harness_locked_clocks,
-        enable_background_sampling=enable_background_clock_sampling,
-    )
-    with monitor:
+    monitors = {
+        d: timing.GPUClockMonitor(
+            d,
+            sample_interval_s=clock_sample_interval_s,
+            query_runner=clock_query_runner,
+            harness_locked_clocks=harness_locked_clocks,
+            enable_background_sampling=enable_background_clock_sampling,
+        )
+        for d in monitored_devices
+    }
+    with contextlib.ExitStack() as stack:
+        for d in monitored_devices:
+            stack.enter_context(monitors[d])
         for pair_idx, (first_arm, second_arm) in enumerate(schedule):
             pair_sec: dict[str, float] = {}
             pair_tok: dict[str, int] = {}
@@ -662,7 +756,7 @@ def run_isolated_backend_comparison(
                         "all_exact_match": False,
                     })
 
-    clock_window = monitor.summary
+    clock_window = _merge_clock_windows(monitors, monitored_devices)
     warnings.extend(str(w) for w in (clock_window.get("warnings") or ()))
 
     workload_mismatched = bool(token_mismatch_pairs)
@@ -777,6 +871,9 @@ def run_isolated_backend_comparison(
         "reference_settings": dict(reference_settings),
         "candidate_settings": dict(candidate_settings),
         "device_index": device_index,
+        "monitored_devices": monitored_devices,
+        "reference_devices": ref_devices,
+        "candidate_devices": cand_devices,
         "order_mode": str(order_mode),
         "n_pairs": n_pairs_i,
         "warmup": int(max(warmup, 0)),

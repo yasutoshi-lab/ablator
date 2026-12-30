@@ -1312,6 +1312,11 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
             torch.tensor([2**64 - 1], dtype=torch.uint64),
         )
         assert u64_span["passed"] is False and u64_span["max_abs_err"] > 1e19
+        u64_mid = timing.audit_numerical_correctness(
+            torch.tensor([2**63], dtype=torch.uint64),
+            torch.tensor([0], dtype=torch.uint64),
+        )
+        assert u64_mid["passed"] is False and u64_mid["max_abs_err"] == pytest.approx(float(2**63))
 
     # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
@@ -1700,6 +1705,29 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     assert pair0_bad["numerical_audit"]["failed_pairs"] == [0]
     assert pair0_bad["numerical_audit"]["passed"] is False
     assert pair0_bad["accepted"] is False
+
+    # Caller-supplied reference_output sharing a buffer overwritten during timing MUST NOT mask wrong candidate output!
+    shared_ref_buf = ref_t.clone()
+
+    def _overwriting_cand():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        shared_ref_buf.fill_(999.0)
+        return shared_ref_buf.to(torch.bfloat16)
+
+    aliased_ref_rec = backend_trial.run_lightspeed_comparison(
+        _ref_fn,
+        _overwriting_cand,
+        reference_output=shared_ref_buf,
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=torch.bfloat16,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert aliased_ref_rec["numerical_audit"]["passed"] is False
+    assert aliased_ref_rec["accepted"] is False
 
     # Reference arm A mutating execution state names arm ['A'] accurately in rejection_reasons.
     def _ref_mutating_arm():
@@ -2216,6 +2244,60 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
         assert bad_ds_rec["verdict"] == "faster"
         assert bad_ds_rec["accepted"] is False
         assert any(expected_substr in r for r in bad_ds_rec["rejection_reasons"])
+
+    # 9. Non-leading cards_used (with logical_card=None) monitors the ACTUAL GPU(s) selected by child_mapping,
+    #    including when reference and candidate select different cards!
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    monkeypatch.setattr(timing, "_cuda_visible_uuids_from_torch", lambda: None)
+    multi_gpu_csv = (
+        _smi_row(index=0, pci_bus_id="00000000:01:00.0", app_gfx="1410", def_app_gfx="1590", active_mask="0x0", app_flag="Not Active", uuid="GPU-0") + "\n"
+        + _smi_row(index=1, pci_bus_id="00000000:02:00.0", app_gfx="1410", def_app_gfx="1590", active_mask="0x0", app_flag="Not Active", uuid="GPU-1") + "\n"
+        + _smi_row(index=2, pci_bus_id="00000000:03:00.0", sm="900", gfx="900", app_gfx="[N/A]", def_app_gfx="[N/A]", active_mask="0x20", app_flag="Not Active", uuid="GPU-2") + "\n"
+    )
+    queried_cmds: list[list[str]] = []
+
+    def _recording_multi_smi(cmd, **kwargs):
+        queried_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout=multi_gpu_csv, stderr="")
+
+    call_idx[0] = 0
+    card2_rec = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4, "cards_used": [2]},
+        {"max_num_seqs": 16, "cards_used": [2]},
+        ["p1", "p2"],
+        32,
+        n_pairs=6,
+        logical_card=None,
+        trial_runner=_fake_trial_child,
+        clock_query_runner=_recording_multi_smi,
+    )
+    assert card2_rec["device_index"] == 2
+    assert card2_rec["monitored_devices"] == [2]
+    assert card2_rec["gpu_clock_state"]["clock_locked"] is None
+    assert "sw_thermal_slowdown" in card2_rec["gpu_clock_state"]["throttling_reasons_observed"]
+
+    # Reference on card 1 (locked, clean) vs candidate on card 2 (throttled) -> monitors BOTH [1, 2] fail-closed!
+    call_idx[0] = 0
+    split_cards_rec = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4, "cards_used": [1]},
+        {"max_num_seqs": 16, "cards_used": [2]},
+        ["p1", "p2"],
+        32,
+        n_pairs=6,
+        logical_card=None,
+        trial_runner=_fake_trial_child,
+        clock_query_runner=_recording_multi_smi,
+    )
+    assert split_cards_rec["monitored_devices"] == [1, 2]
+    assert split_cards_rec["reference_devices"] == [1]
+    assert split_cards_rec["candidate_devices"] == [2]
+    assert set(split_cards_rec["gpu_clock_state"]["per_device"].keys()) == {"1", "2"}
+    assert split_cards_rec["gpu_clock_state"]["clock_locked"] is None  # card 2 unlocked -> fail-closed!
+    assert "sw_thermal_slowdown" in split_cards_rec["gpu_clock_state"]["throttling_reasons_observed"]
+    assert any("[device 2]" in w for w in split_cards_rec["warnings"])
 
 
 def test_lightspeed_multidevice_cuda_sync(monkeypatch):
