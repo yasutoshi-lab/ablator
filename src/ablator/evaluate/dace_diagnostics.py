@@ -1304,6 +1304,20 @@ def _select_top_k_neurons(
     return top_neurons, positive_score_count
 
 
+def _save_training_modes(model: nn.Module) -> list[tuple[nn.Module, bool]]:
+    """Snapshot every submodule's individual ``training`` flag before temporarily calling ``eval()``."""
+    return [(m, bool(m.training)) for m in model.modules()]
+
+
+def _restore_training_modes(saved: Sequence[tuple[nn.Module, bool]]) -> None:
+    """Restore each submodule's exact ``training`` flag without clobbering mixed train/eval subtrees."""
+    for mod, was_training in saved:
+        mod.train(was_training)
+    for mod, was_training in saved:
+        if bool(mod.training) != was_training:
+            mod.training = was_training
+
+
 def diagnose_dace_side_effect_neurons(
     base_model: nn.Module,
     edited_model: nn.Module,
@@ -1407,8 +1421,8 @@ def diagnose_dace_side_effect_neurons(
     sum_grad: dict[int, torch.Tensor] = {s.layer: torch.zeros(s.intermediate_size, dtype=torch.float64) for s in edit_specs}
     per_item_margins: list[float] = []
 
-    base_was_training = bool(base_model.training)
-    edit_was_training = bool(edited_model.training)
+    base_training_modes = _save_training_modes(base_model)
+    edit_training_modes = _save_training_modes(edited_model)
     base_model.eval()
     edited_model.eval()
     try:
@@ -1470,8 +1484,8 @@ def diagnose_dace_side_effect_neurons(
                 sum_t[layer] += t_i
                 pos_count[layer] += (t_i > 0.0).to(torch.float64)
     finally:
-        base_model.train(base_was_training)
-        edited_model.train(edit_was_training)
+        _restore_training_modes(base_training_modes)
+        _restore_training_modes(edit_training_modes)
 
     # Eq. 4 & Eq. 5: mean attribution, consistency, and final DACE score S_j = max(T_bar_j, 0) * c_j^2.
     scores_by_layer: dict[int, torch.Tensor] = {}
@@ -1921,7 +1935,7 @@ def verify_dace_causal_effect(
     dev = device if device is not None else real_device(model)
     fwd_kw = forward_no_cache_kwargs(model, keep_last_logit=False)
 
-    was_training = bool(model.training)
+    saved_training_modes = _save_training_modes(model)
     model.eval()
     try:
         baseline_margins = _score_pair_margins(model, tokenized, dev, fwd_kw, exclude_token_ids=eos_ids)
@@ -1946,7 +1960,7 @@ def verify_dace_causal_effect(
             hook_summary["prompt_lengths"] = [len(p) for p, _, _ in tokenized]
         post_exit_margins = _score_pair_margins(model, tokenized, dev, fwd_kw, exclude_token_ids=eos_ids)
     finally:
-        model.train(was_training)
+        _restore_training_modes(saved_training_modes)
 
     n = float(len(tokenized))
     base_mean = float(sum(baseline_margins) / n)

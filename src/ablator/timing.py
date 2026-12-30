@@ -1383,6 +1383,8 @@ def _fp32_precision_targets(torch_mod: Any) -> list[tuple[str, Any]]:
         ("cudnn.conv.fp32_precision", getattr(cudnn_mod, "conv", None)),
         ("cudnn.rnn.fp32_precision", getattr(cudnn_mod, "rnn", None)),
         ("mkldnn.fp32_precision", mkldnn_mod),
+        ("mkldnn.conv.fp32_precision", getattr(mkldnn_mod, "conv", None)),
+        ("mkldnn.rnn.fp32_precision", getattr(mkldnn_mod, "rnn", None)),
         ("mkldnn.matmul.fp32_precision", getattr(mkldnn_mod, "matmul", None)),
     ]
 
@@ -1718,16 +1720,18 @@ def restore_device_state(
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_backends.fp32_precision: {type(exc).__name__}: {exc}")
 
-    if (
-        mkldnn_mod is not None
-        and "mkldnn.fp32_precision" in saved_flags
-        and (generic_changed or current_flags.get("mkldnn.fp32_precision") != saved_flags["mkldnn.fp32_precision"])
-    ):
-        try:
-            if str(getattr(mkldnn_mod, "fp32_precision")) != str(saved_flags["mkldnn.fp32_precision"]):
-                setattr(mkldnn_mod, "fp32_precision", str(saved_flags["mkldnn.fp32_precision"]))
-        except Exception as exc:  # noqa: BLE001
-            restore_errors.append(f"restore_mkldnn.fp32_precision: {type(exc).__name__}: {exc}")
+    if mkldnn_mod is not None:
+        for key, obj in (
+            ("mkldnn.fp32_precision", mkldnn_mod),
+            ("mkldnn.conv.fp32_precision", getattr(mkldnn_mod, "conv", None)),
+            ("mkldnn.rnn.fp32_precision", getattr(mkldnn_mod, "rnn", None)),
+        ):
+            if obj is not None and key in saved_flags and (generic_changed or current_flags.get(key) != saved_flags[key]):
+                try:
+                    if str(getattr(obj, "fp32_precision")) != str(saved_flags[key]):
+                        setattr(obj, "fp32_precision", str(saved_flags[key]))
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_{key}: {type(exc).__name__}: {exc}")
 
     # Domain A: cuDNN TF32 / fp32_precision.
     cudnn_legacy_ok = "cudnn.allow_tf32" in current_flags
@@ -2411,6 +2415,11 @@ def interleaved_paired_benchmark(
     Preserves the CUDA allocator cache between timed invocations (never calls ``empty_cache()``
     inside the measurement loop) and snapshots independent cloned copies of tensor outputs immediately
     after each measured invocation so reused output buffers cannot mask numerical errors.
+
+    When ``pair_output_auditor`` is provided, it is invoked once per measured pair with
+    ``(pair_idx, ref_output_copy, cand_output_copy)`` and the resulting list is returned under
+    ``result["per_pair_audits"]`` (and mirrored to ``outputs_out["per_pair_audits"]`` when
+    ``outputs_out`` is also supplied).
     """
     if isinstance(n_pairs, bool) or int(n_pairs) < MIN_PAIRED_SAMPLES:
         raise ValueError(f"n_pairs must be >= {MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
@@ -2549,7 +2558,7 @@ def interleaved_paired_benchmark(
         min_speedup_margin=min_speedup_margin,
         min_pairs=MIN_PAIRED_SAMPLES,
     )
-    return {
+    result: dict[str, Any] = {
         "protocol": LIGHTSPEED_PROTOCOL,
         "order_mode": order_mode,
         "seed": seed if order_mode == "randomized_block" else None,
@@ -2573,6 +2582,9 @@ def interleaved_paired_benchmark(
             "restore_errors": all_restore_errors,
         },
     }
+    if need_per_pair_audit:
+        result["per_pair_audits"] = per_pair_audits
+    return result
 
 
 def _normalize_torch_dtype(dtype: Any) -> Any:
@@ -2675,7 +2687,7 @@ def _detect_silent_downcast(
                     "(stealth FP16 computation suspected)",
                 )
         tiny_mask = ref_finite & (ref_f64.abs() < 5e-8) & (ref_f64.abs() > 1e-30) & (exp_ref != 0)
-        if int(tiny_mask.sum().item()) >= 4:
+        if int(tiny_mask.sum().item()) >= 4 and bool((cand_f64 != 0.0).any().item()):
             c_tiny = cand_f64[tiny_mask]
             if bool((c_tiny == 0.0).all()):
                 return (
@@ -2685,11 +2697,17 @@ def _detect_silent_downcast(
                 )
 
     # 2b. Exact lower-precision mantissa grid-snapping inside FP32 / FP64 outputs.
+    # Exclude exact zeros (0.0 lies on every floating-point grid and provides zero evidence of mantissa truncation).
     if expected_dtype in (torch.float32, torch.float64) and cand_dt in (torch.float32, torch.float64):
         ref_f32 = ref_f64.to(torch.float32)
         cand_f32 = cand_f64.to(torch.float32)
 
-        ref_off_bf16 = both_finite & (ref_f32 != 0.0) & (ref_f32 != ref_f32.to(torch.bfloat16).to(torch.float32))
+        ref_off_bf16 = (
+            both_finite
+            & (ref_f32 != 0.0)
+            & (cand_f32 != 0.0)
+            & (ref_f32 != ref_f32.to(torch.bfloat16).to(torch.float32))
+        )
         n_off_bf16 = int(ref_off_bf16.sum().item())
         if n_off_bf16 >= 8:
             c_sel = cand_f32[ref_off_bf16]
@@ -2702,6 +2720,7 @@ def _detect_silent_downcast(
 
         ref_off_fp16 = (
             both_finite
+            & (cand_f32 != 0.0)
             & (ref_f32.abs() < 65504.0)
             & (ref_f32.abs() > 1e-4)
             & (ref_f32 != ref_f32.to(torch.float16).to(torch.float32))
@@ -2717,7 +2736,12 @@ def _detect_silent_downcast(
                 )
 
         if expected_dtype == torch.float64 and cand_dt == torch.float64:
-            ref_off_fp32 = both_finite & (ref_f64 != 0.0) & (ref_f64 != ref_f64.to(torch.float32).to(torch.float64))
+            ref_off_fp32 = (
+                both_finite
+                & (ref_f64 != 0.0)
+                & (cand_f64 != 0.0)
+                & (ref_f64 != ref_f64.to(torch.float32).to(torch.float64))
+            )
             n_off_fp32 = int(ref_off_fp32.sum().item())
             if n_off_fp32 >= 8:
                 c_sel64 = cand_f64[ref_off_fp32]
@@ -2869,10 +2893,10 @@ def _audit_single_tensor(
             ref_l2 = math.sqrt(max(0.0, ref_sq_sum))
             if ref_l2 > 0.0:
                 relative_l2_err = float(diff_l2 / ref_l2)
-                within_rel = relative_l2_err <= eff_rtol
             else:
                 relative_l2_err = 0.0 if diff_l2 == 0.0 else float(diff_l2)
-                within_rel = True
+            l2_tol = eff_atol * math.sqrt(float(numel)) + eff_rtol * ref_l2
+            within_rel = diff_l2 <= l2_tol
             elem_tol = eff_atol + eff_rtol * ref_f64.abs()
             within_elem = bool((abs_diff <= elem_tol).all().item())
             within_tolerance = bool(within_elem and within_rel)
@@ -2882,7 +2906,10 @@ def _audit_single_tensor(
                     f"(max_abs_err={max_abs_err:.6g})"
                 )
             if not within_rel:
-                failures.append(f"relative_l2_err={relative_l2_err:.6g} exceeds rtol={eff_rtol:.6g}")
+                failures.append(
+                    f"l2 error={diff_l2:.6g} (relative_l2_err={relative_l2_err:.6g}) exceeds "
+                    f"atol*sqrt(n) + rtol*||ref||_2={l2_tol:.6g}"
+                )
 
     passed = (
         shape_match
@@ -2948,9 +2975,11 @@ def audit_numerical_correctness(
         return report
 
     if isinstance(candidate, Mapping) and isinstance(reference, Mapping):
-        cand_keys = sorted(str(k) for k in candidate.keys())
-        ref_keys = sorted(str(k) for k in reference.keys())
-        if cand_keys != ref_keys:
+        cand_key_set = set(candidate.keys())
+        ref_key_set = set(reference.keys())
+        if cand_key_set != ref_key_set:
+            cand_keys_repr = sorted(repr(k) for k in cand_key_set)
+            ref_keys_repr = sorted(repr(k) for k in ref_key_set)
             return {
                 "passed": False,
                 "shape_match": False,
@@ -2964,10 +2993,22 @@ def audit_numerical_correctness(
                 "reference_has_nonfinite": False,
                 "silent_downcast_detected": False,
                 "silent_downcast_reason": None,
-                "failures": [f"output key mismatch: candidate={cand_keys} != reference={ref_keys}"],
+                "failures": [f"output key mismatch: candidate={cand_keys_repr} != reference={ref_keys_repr}"],
                 "per_tensor": {},
             }
-        items = [(k, candidate[k], reference[k]) for k in cand_keys]
+        ordered_keys = sorted(cand_key_set, key=lambda k: (type(k).__qualname__, repr(k)))
+        str_counts: dict[str, int] = {}
+        for k in ordered_keys:
+            s = str(k)
+            str_counts[s] = str_counts.get(s, 0) + 1
+        items = [
+            (
+                f"{type(k).__name__}:{k!r}" if str_counts[str(k)] > 1 else str(k),
+                candidate[k],
+                reference[k],
+            )
+            for k in ordered_keys
+        ]
         is_mapping = True
     elif (
         isinstance(candidate, Sequence)

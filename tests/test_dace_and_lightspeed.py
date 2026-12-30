@@ -5,7 +5,11 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import random
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -716,6 +720,23 @@ def test_dace_eq6_causal_verification_prefill_plus_steps_and_module_validation()
     assert torch.all(delta_seq_no_pf[3:5].abs() > 1e-3)
     assert torch.all(delta_seq_no_pf[5:] == 0.0)
 
+    # Mixed per-module training modes MUST be preserved exactly across BOTH diagnose and verify!
+    m0.train(True)
+    m0.model.layers[0].eval()
+    m0.model.layers[2].mlp.eval()
+    m_edit.train(False)
+    m_edit.model.layers[1].train(True)
+    m_edit.model.layers[3].mlp.gate_proj.train(True)
+    m0_modes_before = [(name, bool(mod.training)) for name, mod in m0.named_modules()]
+    me_modes_before = [(name, bool(mod.training)) for name, mod in m_edit.named_modules()]
+
+    _ = diagnose_dace_side_effect_neurons(m0, m_edit, pairs[:4], layer_fraction=2.0 / 3.0, top_k=5)
+    assert [(name, bool(mod.training)) for name, mod in m0.named_modules()] == m0_modes_before
+    assert [(name, bool(mod.training)) for name, mod in m_edit.named_modules()] == me_modes_before
+
+    _ = verify_dace_causal_effect(m_edit, pairs[:4], top_neuron, lam=-2.0)
+    assert [(name, bool(mod.training)) for name, mod in m_edit.named_modules()] == me_modes_before
+
 
 def test_dace_gradient_matches_finite_differences_and_consistency_penalty():
     """Verify exact Eq. 2 summed gradient via finite differences and Eq. 4-5 c_j^2 consistency weighting."""
@@ -1137,6 +1158,49 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert canary_caught["passed"] is False
     assert canary_caught["silent_downcast_detected"] is True
 
+    # 3b. Honor atol for small nonzero references (e.g. ref=1e-8 vs cand=0.0 with atol=1e-6 passes;
+    #     ref=1e-4 vs cand=0.0 with atol=1e-6 fails; selective sub-FP16 flush alongside normal values still caught).
+    tiny_ref = torch.full((4, 4), 1e-8, dtype=torch.float64)
+    tiny_cand = torch.zeros((4, 4), dtype=torch.float64)
+    tiny_ok = timing.audit_numerical_correctness(tiny_cand, tiny_ref, expected_dtype=torch.float64, atol=1e-6, rtol=1e-3)
+    assert tiny_ok["passed"] is True
+    assert tiny_ok["within_tolerance"] is True
+    assert tiny_ok["relative_l2_err"] == pytest.approx(1.0)
+    tiny_too_big = timing.audit_numerical_correctness(
+        tiny_cand, torch.full((4, 4), 1e-4, dtype=torch.float64), expected_dtype=torch.float64, atol=1e-6, rtol=1e-3
+    )
+    assert tiny_too_big["passed"] is False
+    assert tiny_too_big["within_tolerance"] is False
+    mixed_ref = torch.cat([torch.ones(8, dtype=torch.float64), torch.full((8,), 1e-10, dtype=torch.float64)])
+    mixed_flush = mixed_ref.to(torch.float16).to(torch.bfloat16)
+    mixed_caught = timing.audit_numerical_correctness(mixed_flush, mixed_ref, expected_dtype=torch.bfloat16)
+    assert mixed_caught["silent_downcast_detected"] is True
+    assert mixed_caught["passed"] is False
+
+    # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys, and key-type mismatch).
+    map_ok = timing.audit_numerical_correctness(
+        {0: ref_f64, 1: ref_f64 * 2.0},
+        {0: ref_f64, 1: ref_f64 * 2.0},
+        expected_dtype=torch.float64,
+    )
+    assert map_ok["passed"] is True
+    assert set(map_ok["per_tensor"].keys()) == {"0", "1"}
+    map_key_mismatch = timing.audit_numerical_correctness(
+        {0: ref_f64},
+        {"0": ref_f64},
+        expected_dtype=torch.float64,
+    )
+    assert map_key_mismatch["passed"] is False
+    assert any("key mismatch" in f for f in map_key_mismatch["failures"])
+    map_colliding = timing.audit_numerical_correctness(
+        {0: ref_f64, "0": ref_f64 * 2.0},
+        {0: ref_f64, "0": ref_f64 * 2.0},
+        expected_dtype=torch.float64,
+    )
+    assert map_colliding["passed"] is True
+    assert len(map_colliding["per_tensor"]) == 2
+    json.dumps(map_colliding, allow_nan=False)
+
     # 4. run_lightspeed_comparison FAILS CLOSED when check_numerical=True and outputs are non-tensors!
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(timing, "_cuda_visible_uuids_from_torch", lambda: None)
@@ -1481,14 +1545,52 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     assert canary_inf["fp16_canary_audit"]["expected_dtype"] == "torch.float32"
     assert canary_inf["fp16_canary_audit"]["passed"] is True
 
-    # Legacy cuDNN allow_tf32 (True->False AND False->True), mixed matmul TF32, and no-op highest precision!
+    # Canary inheriting reference dtype even when check_numerical=False, AND canary mutating TF32 is restored & rejected!
+    canary_no_num = backend_trial.run_lightspeed_comparison(
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 10.0 + (0.04 if clk["i"] % 2 else -0.04)), ref_f32_c)[2],
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 6.0 + (0.03 if clk["i"] % 2 else -0.03)), ref_f32_c)[2],
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        check_numerical=False,
+        expected_dtype=None,
+        fp16_canary_fn=lambda x: x * 1.0,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert canary_no_num["fp16_canary_audit"]["expected_dtype"] == "torch.float32"
+    assert canary_no_num["accepted"] is True
+
+    def _mutating_canary(x: torch.Tensor) -> torch.Tensor:
+        torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
+        return x * 1.0
+
+    canary_mut = backend_trial.run_lightspeed_comparison(
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 10.0 + (0.04 if clk["i"] % 2 else -0.04)), ref_f32_c)[2],
+        lambda: (clk.__setitem__("i", clk["i"] + 1), clk.__setitem__("t", clk["t"] + 6.0 + (0.03 if clk["i"] % 2 else -0.03)), ref_f32_c)[2],
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=torch.float32,
+        fp16_canary_fn=_mutating_canary,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert torch.backends.cuda.matmul.allow_tf32 == orig_tf32
+    assert canary_mut["fp16_canary_audit"]["device_state"]["device_state_restored"] is True
+    assert "cuda.matmul.allow_tf32" in canary_mut["fp16_canary_audit"]["device_state"]["execution_mutated_fields"]
+    assert canary_mut["accepted"] is False
+    assert any("fp16_canary mutated execution" in r for r in canary_mut["rejection_reasons"])
+
+    # Legacy cuDNN allow_tf32 (True->False AND False->True), mixed matmul TF32, mkldnn.conv/rnn, and fresh-process no-op highest!
     orig_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     with timing.DeviceStateIsolation(sync_cuda=False) as iso_cd1:
         torch.backends.cudnn.allow_tf32 = not orig_cudnn_tf32
     assert iso_cd1.report["device_state_restored"] is True
     assert iso_cd1.report["restore_errors"] == []
     assert torch.backends.cudnn.allow_tf32 == orig_cudnn_tf32
-    assert bool(torch.backends.cudnn.flags())
+    with torch.backends.cudnn.flags(enabled=True):
+        pass
 
     torch.backends.cudnn.allow_tf32 = False
     try:
@@ -1497,9 +1599,23 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
         assert iso_cd2.report["device_state_restored"] is True
         assert iso_cd2.report["restore_errors"] == []
         assert torch.backends.cudnn.allow_tf32 is False
-        assert bool(torch.backends.cudnn.flags())
+        with torch.backends.cudnn.flags(enabled=True):
+            pass
     finally:
         torch.backends.cudnn.allow_tf32 = orig_cudnn_tf32
+
+    # mkldnn.conv and mkldnn.rnn fp32_precision mutations MUST be detected and restored!
+    orig_mkldnn_conv = torch.backends.mkldnn.conv.fp32_precision
+    orig_mkldnn_rnn = torch.backends.mkldnn.rnn.fp32_precision
+    with timing.DeviceStateIsolation(sync_cuda=False) as iso_mkr:
+        torch.backends.mkldnn.conv.fp32_precision = "bf16"
+        torch.backends.mkldnn.rnn.fp32_precision = "tf32"
+    assert iso_mkr.report["device_state_restored"] is True
+    assert iso_mkr.report["restore_errors"] == []
+    assert "mkldnn.conv.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
+    assert "mkldnn.rnn.fp32_precision" in iso_mkr.report["execution_mutated_fields"]
+    assert torch.backends.mkldnn.conv.fp32_precision == orig_mkldnn_conv
+    assert torch.backends.mkldnn.rnn.fp32_precision == orig_mkldnn_rnn
 
     # Mixed legacy+new matmul inside a single trial restores without leaving RuntimeError in process!
     with timing.DeviceStateIsolation(sync_cuda=False) as iso_mix:
@@ -1510,11 +1626,31 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     assert torch.get_float32_matmul_precision() == "highest"
     assert torch.backends.cuda.matmul.allow_tf32 is False
 
-    # No-op set_float32_matmul_precision("highest") does NOT falsely trigger execution_mutated_fields!
-    with timing.DeviceStateIsolation(sync_cuda=False) as iso_noop:
-        torch.set_float32_matmul_precision("highest")
-    assert iso_noop.report["device_state_restored"] is True
-    assert iso_noop.report["execution_mutated_fields"] == []
+    # Fresh-process regression test: no-op set_float32_matmul_precision("highest") transitions
+    # {cuda,mkldnn}.matmul.fp32_precision from "none" -> "ieee" and MUST NOT flag a mutation!
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    fresh_env = dict(os.environ)
+    fresh_env["PYTHONPATH"] = src_dir + (os.pathsep + fresh_env["PYTHONPATH"] if fresh_env.get("PYTHONPATH") else "")
+    fresh_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import torch; from ablator import timing; "
+                "assert torch.backends.cuda.matmul.fp32_precision == 'none'; "
+                "assert torch.backends.mkldnn.matmul.fp32_precision == 'none'; "
+                "iso = timing.DeviceStateIsolation(sync_cuda=False); "
+                "iso.__enter__(); torch.set_float32_matmul_precision('highest'); iso.__exit__(None, None, None); "
+                "assert iso.report['device_state_restored'] is True, iso.report; "
+                "assert iso.report['execution_mutated_fields'] == [], iso.report"
+            ),
+        ],
+        env=fresh_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fresh_probe.returncode == 0, f"fresh-process no-op highest probe failed: {fresh_probe.stderr}"
 
     # Starting with cuda.matmul.allow_tf32=True (while mkldnn remains IEEE) and mutating to False or medium!
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -1762,6 +1898,48 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     assert runaway_rec["wall_seconds_comparison"]["verdict"] == "slower"
     assert runaway_rec["token_count_mismatch_pairs"] == [0, 1, 2, 3, 4, 5]
     assert runaway_rec["accepted"] is False
+
+    # 6b. Even with require_matching_token_counts=False, runaway 3.9x slower wall-clock candidate is STILL rejected!
+    r_idx[0] = 0
+    runaway_optout = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4},
+        {"max_num_seqs": 16},
+        ["long prompt"],
+        256,
+        n_pairs=6,
+        require_matching_token_counts=False,
+        trial_runner=_runaway_longer_child,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert runaway_optout["wall_seconds_comparison"]["verdict"] == "slower"
+    assert runaway_optout["accepted"] is False
+    assert any("wall-clock seconds" in r for r in runaway_optout["rejection_reasons"])
+
+    # 6c. Upfront validation of sigma_threshold / min_speedup_margin rejects BEFORE spawning any child trials!
+    spawn_count = [0]
+
+    def _counting_runner(*args, **kwargs):
+        spawn_count[0] += 1
+        return {}
+
+    for bad_kw in (
+        {"sigma_threshold": 0.0},
+        {"sigma_threshold": float("nan")},
+        {"min_speedup_margin": -0.5},
+    ):
+        with pytest.raises(ValueError):
+            backend_trial.run_isolated_backend_comparison(
+                "dummy/model",
+                {"max_num_seqs": 4},
+                {"max_num_seqs": 16},
+                ["p1"],
+                32,
+                n_pairs=6,
+                trial_runner=_counting_runner,
+                **bad_kw,
+            )
+    assert spawn_count[0] == 0
 
     # 7. Sub-millisecond seconds_precise is preserved (even when rounded seconds == 0.0) AND
     #    incomplete response lists ([] vs [] for 2 prompts) MUST fail exact-match audit!

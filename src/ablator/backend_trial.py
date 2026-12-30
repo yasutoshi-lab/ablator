@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -208,6 +209,9 @@ def run_lightspeed_comparison(
         harness_locked_clocks=harness_locked_clocks,
         enable_background_sampling=enable_background_clock_sampling,
     )
+    need_outputs_for_canary = (
+        fp16_canary_fn is not None and expected_dtype is None and inferred_ref_dtype[0] is None
+    )
     with monitor:
         bench = timing.interleaved_paired_benchmark(
             reference_fn,
@@ -224,10 +228,12 @@ def run_lightspeed_comparison(
             isolate_device_state=isolate_device_state,
             include_cuda_rng=include_cuda_rng,
             clear_cache_before_benchmark=clear_cache_before_benchmark,
-            outputs_out=captured_outputs if check_numerical else None,
+            outputs_out=captured_outputs if (check_numerical or need_outputs_for_canary) else None,
             pair_output_auditor=_audit_one_pair if check_numerical else None,
         )
     clock_window = monitor.summary
+    if inferred_ref_dtype[0] is None and "reference" in captured_outputs:
+        inferred_ref_dtype[0] = _first_tensor_dtype(captured_outputs.get("reference"))
 
     numerical_audit: dict[str, Any] | None = None
     if check_numerical:
@@ -280,6 +286,7 @@ def run_lightspeed_comparison(
             }
 
     fp16_canary_audit: dict[str, Any] | None = None
+    canary_iso_report: dict[str, Any] | None = None
     if fp16_canary_fn is not None:
         if expected_dtype is not None:
             canary_dtype: Any = expected_dtype
@@ -292,14 +299,31 @@ def run_lightspeed_comparison(
         else:
             canary_dtype = "bfloat16"
         try:
-            fp16_canary_audit = timing.probe_fp16_downcast_canary(
-                fp16_canary_fn,
-                fp16_canary_reference_fn,
-                expected_dtype=canary_dtype,
-                atol=atol,
-                rtol=rtol,
-            )
+            if isolate_device_state:
+                with timing.DeviceStateIsolation(
+                    sync_cuda=sync_cuda,
+                    empty_cuda_cache=False,
+                    include_cuda_rng=include_cuda_rng,
+                ) as canary_iso:
+                    fp16_canary_audit = timing.probe_fp16_downcast_canary(
+                        fp16_canary_fn,
+                        fp16_canary_reference_fn,
+                        expected_dtype=canary_dtype,
+                        atol=atol,
+                        rtol=rtol,
+                    )
+                canary_iso_report = canary_iso.report
+            else:
+                fp16_canary_audit = timing.probe_fp16_downcast_canary(
+                    fp16_canary_fn,
+                    fp16_canary_reference_fn,
+                    expected_dtype=canary_dtype,
+                    atol=atol,
+                    rtol=rtol,
+                )
         except Exception as exc:  # noqa: BLE001
+            if isolate_device_state and "canary_iso" in locals():
+                canary_iso_report = canary_iso.report
             fp16_canary_audit = {
                 "schema": "lightspeed_fp16_canary_v1",
                 "expected_dtype": str(canary_dtype),
@@ -307,6 +331,8 @@ def run_lightspeed_comparison(
                 "silent_downcast_detected": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+        if fp16_canary_audit is not None and canary_iso_report is not None:
+            fp16_canary_audit["device_state"] = canary_iso_report
 
     verdict = str(bench["verdict"])
     device_state = dict(bench["device_state"])
@@ -345,6 +371,16 @@ def run_lightspeed_comparison(
             fp16_canary_audit.get("error") or "FP16 canary probe failed"
         ]
         rejection_reasons.extend(f"fp16_canary: {f}" for f in canary_failures)
+    if canary_iso_report is not None:
+        canary_exec_mut = list(canary_iso_report.get("execution_mutated_fields") or [])
+        if canary_exec_mut:
+            rejection_reasons.append(
+                f"fp16_canary mutated execution or precision state ({', '.join(canary_exec_mut)}); "
+                "probe under altered precision/determinism flags is rejected (Lightspeed §3.4)"
+            )
+        if not canary_iso_report.get("device_state_restored", False):
+            errs = canary_iso_report.get("restore_errors") or ["fp16_canary device state restoration failed"]
+            rejection_reasons.extend(f"fp16_canary: {e}" for e in errs)
 
     if isolate_device_state and not device_state.get("device_state_restored", False):
         errs = device_state.get("restore_errors") or ["device state restoration failed"]
@@ -427,14 +463,25 @@ def run_isolated_backend_comparison(
     and KV-cache allocation remain completely uncontaminated.
 
     Evaluates paired Student-t 3-sigma significance on **seconds per generated token**
-    (``seconds / tokens``, equivalent to ``tokens_per_s`` throughput) rather than raw wall seconds,
-    so a candidate generating fewer tokens at equal throughput cannot falsely appear faster.
-    When ``emit_responses=True``, audits generated responses on EVERY measured pair.
+    (``seconds / tokens``, equivalent to ``tokens_per_s`` throughput) and also records a parallel
+    ``wall_seconds_comparison``. By default ``require_matching_token_counts=True`` fails closed as
+    ``indistinguishable_within_3sigma`` (``accepted=False``) whenever reference and candidate generate
+    different token counts, because unequal workloads confound both raw seconds (shorter output looks
+    faster) and seconds/token (longer output amortizes prefill fixed cost). Even when opted out
+    (``require_matching_token_counts=False``), a candidate whose ``wall_seconds_comparison`` is
+    significantly ``slower`` is still rejected. When ``emit_responses=True``, audits generated
+    responses on EVERY measured pair.
     """
     if isinstance(n_pairs, bool) or int(n_pairs) < timing.MIN_PAIRED_SAMPLES:
         raise ValueError(f"n_pairs must be >= {timing.MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
     if order_mode not in timing.LIGHTSPEED_ORDER_MODES:
         raise ValueError(f"order_mode must be one of {timing.LIGHTSPEED_ORDER_MODES}, got {order_mode!r}")
+    sigma_f = float(sigma_threshold)
+    if not math.isfinite(sigma_f) or sigma_f <= 0.0:
+        raise ValueError(f"sigma_threshold must be finite and > 0, got {sigma_threshold!r}")
+    margin_f = float(min_speedup_margin)
+    if not math.isfinite(margin_f) or margin_f < 0.0:
+        raise ValueError(f"min_speedup_margin must be finite and >= 0, got {min_speedup_margin!r}")
     if require_exact_response_match and not emit_responses:
         raise ValueError("require_exact_response_match=True requires emit_responses=True (cannot skip response audit)")
 
@@ -640,6 +687,17 @@ def run_isolated_backend_comparison(
             verdict = str(paired["verdict"])
             if paired.get("warning"):
                 warnings.append(str(paired["warning"]))
+            if (
+                workload_mismatched
+                and not require_matching_token_counts
+                and wall_seconds_comparison is not None
+                and wall_seconds_comparison.get("verdict") == "slower"
+                and verdict == "faster"
+            ):
+                rejection_reasons.append(
+                    "candidate had higher tokens/s under unequal token counts (require_matching_token_counts=False) "
+                    "but was significantly slower in wall-clock seconds (likely prefill amortization on longer output)"
+                )
     else:
         paired = {
             "n_pairs": n_pairs_i,
