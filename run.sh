@@ -1546,9 +1546,20 @@ build_command() {
         fi
         ;;
     esac
+    local _replaced_extra_ct=""
     case "$phase" in
-      provenance|extract|edit|eval)
+      provenance)
         [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+        [ -z "$REASONING_EFFORT" ] || cmd+=(--reasoning-effort "$REASONING_EFFORT")
+        ;;
+      extract|edit|eval)
+        if [ -n "$CHAT_TEMPLATE_KWARGS" ]; then
+          if [ -n "$MM_PASS_CHAT_TEMPLATE_KWARGS" ]; then
+            cmd+=(--chat-template-kwargs "$MM_PASS_CHAT_TEMPLATE_KWARGS")
+          else
+            cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+          fi
+        fi
         [ -z "$REASONING_EFFORT" ] || cmd+=(--reasoning-effort "$REASONING_EFFORT")
         ;;
     esac
@@ -1568,22 +1579,42 @@ build_command() {
                 && ! extra_names_flag "$phase" --reasoning-effort; then
               cmd+=(--reasoning-effort "$MM_PASS_REASONING_EFFORT")
             fi
-            if [ "$CHAT_TEMPLATE_KWARGS_GIVEN" != 1 ] && [ -n "$MM_PASS_CHAT_TEMPLATE_KWARGS" ] \
-                && ! extra_names_flag "$phase" --chat-template-kwargs; then
-              cmd+=(--chat-template-kwargs "$MM_PASS_CHAT_TEMPLATE_KWARGS")
+            if [ "$CHAT_TEMPLATE_KWARGS_GIVEN" != 1 ] && [ -n "$MM_PASS_CHAT_TEMPLATE_KWARGS" ]; then
+              if extra_flag_value "$phase" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ] && [ -n "$MM_PY" ]; then
+                _replaced_extra_ct="$(cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
+import sys
+from ablator.chat_template import format_chat_template_kwargs, parse_chat_template_kwargs
+base = parse_chat_template_kwargs(sys.argv[1]) or {}
+extra = parse_chat_template_kwargs(sys.argv[2]) or {}
+merged = {**base, **extra}
+print(format_chat_template_kwargs(merged) or "")
+' "$MM_PASS_CHAT_TEMPLATE_KWARGS" "$EXTRA_FLAG_VAL" 2>/dev/null || true)"
+              elif ! extra_names_flag "$phase" --chat-template-kwargs; then
+                cmd+=(--chat-template-kwargs "$MM_PASS_CHAT_TEMPLATE_KWARGS")
+              fi
             fi
           fi
-          if [ "$MM_PASS_BUDGETS_FLAG" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
-            if [ -n "$MM_PASS_BUDGETS_VALUE" ]; then
-              if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] || ! extra_names_flag "$phase" --max-new-tokens; then
-                cmd+=(--max-new-tokens-by-effort "$MM_PASS_BUDGETS_VALUE")
-              fi
-            elif [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ]; then
+          # When --<phase>-args names --max-new-tokens, pass the user's explicit CLI budget flags (not
+          # the manifest-merged spec) so per-mode > thinking-on > --max-new-tokens > manifest holds
+          # consistently with #611 / #1451 (Claude R3 #1).
+          if extra_names_flag "$phase" --max-new-tokens; then
+            if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
               cmd+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
             fi
-          fi
-          if [ -n "$MM_PASS_THINKING_ON_BUDGET" ] && ! extra_names_flag "$phase" --thinking-on-max-new-tokens; then
-            cmd+=(--thinking-on-max-new-tokens "$MM_PASS_THINKING_ON_BUDGET")
+            if [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] && ! extra_names_flag "$phase" --thinking-on-max-new-tokens; then
+              cmd+=(--thinking-on-max-new-tokens "$THINKING_ON_MAX_NEW_TOKENS")
+            fi
+          else
+            if [ "$MM_PASS_BUDGETS_FLAG" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
+              if [ -n "$MM_PASS_BUDGETS_VALUE" ]; then
+                cmd+=(--max-new-tokens-by-effort "$MM_PASS_BUDGETS_VALUE")
+              elif [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ]; then
+                cmd+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
+              fi
+            fi
+            if [ -n "$MM_PASS_THINKING_ON_BUDGET" ] && ! extra_names_flag "$phase" --thinking-on-max-new-tokens; then
+              cmd+=(--thinking-on-max-new-tokens "$MM_PASS_THINKING_ON_BUDGET")
+            fi
           fi
         fi
         ;;
@@ -1607,7 +1638,28 @@ build_command() {
     # A quoted group with spaces inside stays one argument, and nothing in it is evaluated.
     local -a words
     mapfile -td '' words < <(split_args "$extra")
-    cmd+=("${words[@]}")
+    if [ -n "${_replaced_extra_ct:-}" ]; then
+      local -a merged_words=()
+      local _wi=0 _wn="${#words[@]}" _ww _after_sep=0
+      while [ "$_wi" -lt "$_wn" ]; do
+        _ww="${words[$_wi]}"
+        if [ "$_after_sep" = 0 ] && [ "$_ww" = "--" ]; then
+          _after_sep=1
+          merged_words+=("$_ww")
+        elif [ "$_after_sep" = 0 ] && [ "$_ww" = "--chat-template-kwargs" ] && [ $((_wi + 1)) -lt "$_wn" ]; then
+          merged_words+=(--chat-template-kwargs "$_replaced_extra_ct")
+          _wi=$((_wi + 1))
+        elif [ "$_after_sep" = 0 ] && [[ "$_ww" == --chat-template-kwargs=* ]]; then
+          merged_words+=(--chat-template-kwargs "$_replaced_extra_ct")
+        else
+          merged_words+=("$_ww")
+        fi
+        _wi=$((_wi + 1))
+      done
+      cmd+=("${merged_words[@]}")
+    else
+      cmd+=("${words[@]}")
+    fi
   fi
   CMD=("${cmd[@]}")
 }
@@ -1685,20 +1737,53 @@ has_top_level = bool(existing_top)
 eval_sec = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
 sweep_path = run / "eval" / "reasoning_effort_sweep.json"
 
-def load_mode_map(latest_details: dict | None = None) -> dict | None:
-    if isinstance(latest_details, dict):
-        if isinstance(latest_details.get("modes"), dict) and latest_details["modes"]:
-            return latest_details["modes"]
-        if isinstance(latest_details.get("by_effort"), dict) and latest_details["by_effort"]:
-            return latest_details["by_effort"]
-    if isinstance(eval_sec.get("modes"), dict) and eval_sec["modes"]:
-        return eval_sec["modes"]
-    if isinstance(eval_sec.get("by_effort"), dict) and eval_sec["by_effort"]:
-        return eval_sec["by_effort"]
+def _has_run_dir_entries(m: object) -> bool:
+    if not isinstance(m, dict) or not m:
+        return False
+    for entry in m.values():
+        if not isinstance(entry, dict):
+            continue
+        sub_rel = entry.get("run_dir") or entry.get("dir")
+        if isinstance(sub_rel, str) and sub_rel.strip():
+            return True
+    return False
+
+def _has_evaluable_entries(m: object) -> bool:
+    if not isinstance(m, dict) or not m:
+        return False
+    if _has_run_dir_entries(m):
+        return True
+    for entry in m.values():
+        if not isinstance(entry, dict):
+            continue
+        dec = entry.get("decision")
+        if isinstance(dec, dict) and "passed" in dec:
+            return True
+        if "pass_decided" in entry:
+            return True
+    return False
+
+def load_mode_map(latest_details: dict | None = None, *, prefer_sweep: bool = False) -> dict | None:
+    sweep_by_effort = None
     if sweep_path.is_file():
         sweep_data = json.loads(sweep_path.read_text(encoding="utf-8"))
-        if isinstance(sweep_data, dict) and isinstance(sweep_data.get("by_effort"), dict) and sweep_data["by_effort"]:
-            return sweep_data["by_effort"]
+        if isinstance(sweep_data, dict) and isinstance(sweep_data.get("by_effort"), dict):
+            sweep_by_effort = sweep_data["by_effort"]
+    det_modes = latest_details.get("modes") if isinstance(latest_details, dict) else None
+    det_by_effort = latest_details.get("by_effort") if isinstance(latest_details, dict) else None
+    if prefer_sweep:
+        # Real `eval_efforts` events carry summary-only `by_effort` without `run_dir` or decisions;
+        # prefer sub-run paths from `reasoning_effort_sweep.json` / `manifest.eval.modes` so every
+        # mode is re-judged against criteria (Codex R3 P1, Claude R3 #2, issue #585).
+        candidates = [sweep_by_effort, eval_sec.get("modes"), eval_sec.get("by_effort"), det_modes, det_by_effort]
+    else:
+        candidates = [eval_sec.get("modes"), det_modes, sweep_by_effort, eval_sec.get("by_effort"), det_by_effort]
+    for cand in candidates:
+        if _has_run_dir_entries(cand):
+            return cand
+    for cand in candidates:
+        if _has_evaluable_entries(cand):
+            return cand
     return None
 
 def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
@@ -1768,7 +1853,9 @@ if latest_eval_ev is not None:
         or bool(latest_details.get("mode_names"))
     )
     if latest_is_mm:
-        lines, failed = evaluate_multimode(load_mode_map(latest_details))
+        lines, failed = evaluate_multimode(
+            load_mode_map(latest_details, prefer_sweep=(latest_eval_ev.get("event") == "eval_efforts"))
+        )
     else:
         lines, failed = evaluate_dir(run, crit)
 else:
@@ -1964,21 +2051,21 @@ for phase in "${SELECTED[@]}"; do
       print_multimode_summary "multi-mode (updated after provenance)"
     fi
   fi
-  # Re-sync from manifest after extract so any per-phase or partial budget override (e.g. --extract-args
-  # "--max-new-tokens 512" alongside --thinking-on-max-new-tokens 16384) recorded in manifest.multi_mode
-  # propagates across every mode to edit and eval under the same budget (issues #611, #1454).
-  if [ "$phase" = extract ] && [ "$MM_STEPPED_ASIDE" != 1 ] && [ "$DRY_RUN" != 1 ] \
+  # Re-sync from manifest after extract/edit so any per-phase or partial budget override (e.g. --extract-args
+  # "--max-new-tokens 512" alongside --thinking-on-max-new-tokens 16384, or --edit-args "--max-new-tokens 1024")
+  # recorded in manifest.multi_mode propagates across every mode to downstream phases (issues #611, #1454).
+  if { [ "$phase" = extract ] || [ "$phase" = edit ]; } && [ "$MM_STEPPED_ASIDE" != 1 ] && [ "$DRY_RUN" != 1 ] \
       && selected_needs_multimode; then
-    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}"
+    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}|${MM_PASS_REASONING_EFFORT}|${MM_PASS_CHAT_TEMPLATE_KWARGS}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
     if [ "$_mm_redetect_rc" != 0 ]; then
-      RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-extract multi-mode sync)"
+      RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-${phase} multi-mode sync)"
       break
     fi
-    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}"
+    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}|${MM_PASS_REASONING_EFFORT}|${MM_PASS_CHAT_TEMPLATE_KWARGS}"
     if [ "$_new_mm_sig" != "$_prev_mm_sig" ]; then
-      print_multimode_summary "multi-mode (updated after extract)"
+      print_multimode_summary "multi-mode (updated after ${phase})"
     fi
   fi
   if [ "$phase" = eval ]; then

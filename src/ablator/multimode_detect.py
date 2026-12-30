@@ -120,6 +120,10 @@ _QWEN3_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])qwen[-_]?3(?:\.[0-9]+|[-_](?:5|6|moe|next|vl|omni|[0-9]+(?:\.[0-9]+)?b)|(?![0-9]))",
     re.IGNORECASE,
 )
+_DEEPSEEK_R1_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])deepseek[-_]?r1(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 _DEEPSEEK_THINKING_TOGGLE_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])deepseek[-_]?v3\.[12](?:$|[^a-z0-9])",
     re.IGNORECASE,
@@ -701,6 +705,10 @@ def _detect_thinking_from_model_name(model: str | Path | None) -> str | None:
         return None
     base = _model_basename(model)
     full = str(model).strip()
+    # Official DeepSeek-R1 / R1-0528 / R1-Distill checkpoints (including DeepSeek-R1-0528-Qwen3-8B)
+    # emit <think> unconditionally without a template toggle; local chat_template still wins in Step 4.
+    if _DEEPSEEK_R1_NAME_RE.search(base) or _DEEPSEEK_R1_NAME_RE.search(full):
+        return None
     for text in (base, full):
         if not text:
             continue
@@ -1564,16 +1572,39 @@ def resolve_run_multimode(
             override_src = "cli:--chat-template-kwargs"
 
         # If resuming a manifest with recorded multi_mode using non-mode --chat-template-kwargs (e.g.
-        # {"preserve_thinking": true}), edit/eval's inherit_or_resolve_multimode_plan would otherwise
-        # inherit manifest.multi_mode; pass --single-mode so edit/eval match run.sh's resolved single mode.
+        # {"preserve_thinking": true}):
+        # - When manifest.edit recorded single_mode_override (via --reasoning-effort or mode-controlling kwargs),
+        #   restore that effort / merge those mode-control keys with the caller's non-mode kwargs so edit/eval
+        #   do not silently lose the recorded single-mode override condition (Claude R3 #3).
+        # - Otherwise pass --single-mode so edit/eval do not silently inherit manifest.multi_mode (Codex R1 P2).
         manifest_has_mm = isinstance(manifest, Mapping) and manifest.get("multi_mode") is not None
-        non_mode_ct_needs_opt_out = (
+        non_mode_ct_only = (
             has_ct
+            and not single_mode
             and not has_single_re
             and not has_mode_control_chat_template_kwargs(parsed_ct)
-            and manifest_has_mm
         )
-        need_single_mode_flag = bool(single_mode or non_mode_ct_needs_opt_out)
+        restored_eff = ""
+        restored_ct = ""
+        need_single_mode_flag = bool(single_mode)
+        if non_mode_ct_only and isinstance(manifest, Mapping):
+            edit_block = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+            if edit_block.get("multi_mode_override") == "single_mode_override":
+                rec_eff_lvl, rec_ct_json = _recorded_edit_single_mode_override_args(manifest)
+                if rec_eff_lvl:
+                    restored_eff = rec_eff_lvl
+                    if rec_ct_json:
+                        rec_ct_map = parse_chat_template_kwargs(rec_ct_json) or {}
+                        merged_ct = {**rec_ct_map, **(parsed_ct or {})}
+                        restored_ct = format_chat_template_kwargs(merged_ct) or ""
+                elif rec_ct_json:
+                    rec_ct_map = parse_chat_template_kwargs(rec_ct_json) or {}
+                    merged_ct = {**rec_ct_map, **(parsed_ct or {})}
+                    restored_ct = format_chat_template_kwargs(merged_ct) or ""
+                elif manifest_has_mm:
+                    need_single_mode_flag = True
+            elif manifest_has_mm:
+                need_single_mode_flag = True
 
         res = _build_detection_result(
             detected_type=auto["detected_type"],
@@ -1593,6 +1624,8 @@ def resolve_run_multimode(
             pass_single_mode=need_single_mode_flag,
             pass_budgets_flag=(max_new_tokens_by_effort is not None),
             pass_budgets_value=str(max_new_tokens_by_effort or ""),
+            pass_reasoning_effort=restored_eff,
+            pass_chat_template_kwargs=restored_ct,
         )
 
     # Branch 4: Auto-detected multi-mode.
