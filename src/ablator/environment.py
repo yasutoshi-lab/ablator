@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -640,8 +641,22 @@ def import_matplotlib_pyplot() -> Any | None:
     execute when running inside an isolated virtualenv that lacks ``matplotlib_inline``.
     """
     with _MPL_IMPORT_LOCK:
+        # Once matplotlib is already imported in this process, `import matplotlib` does not
+        # re-read MPLBACKEND, so avoid mutating os.environ unnecessarily.
+        if sys.modules.get("matplotlib") is not None:
+            try:
+                import matplotlib
+
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+            except ImportError:
+                return None
+            return plt
+
         prev_backend = os.environ.get("MPLBACKEND")
-        os.environ["MPLBACKEND"] = "Agg"
+        changed = prev_backend != "Agg"
+        if changed:
+            os.environ["MPLBACKEND"] = "Agg"
         try:
             import matplotlib
 
@@ -650,8 +665,11 @@ def import_matplotlib_pyplot() -> Any | None:
         except ImportError:
             return None
         finally:
-            if prev_backend is None:
-                os.environ.pop("MPLBACKEND", None)
-            else:
-                os.environ["MPLBACKEND"] = prev_backend
+            # Only restore if our temporary value is still in place so we never clobber a
+            # concurrent change or deletion of MPLBACKEND by another thread.
+            if changed and os.environ.get("MPLBACKEND") == "Agg":
+                if prev_backend is None:
+                    os.environ.pop("MPLBACKEND", None)
+                else:
+                    os.environ["MPLBACKEND"] = prev_backend
         return plt

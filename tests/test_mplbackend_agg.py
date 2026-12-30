@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from ablator import colab
 from ablator.environment import import_matplotlib_pyplot
-from tests.test_run_sh import MODEL, records_dir, run_sh
+from tests.test_run_sh import MODEL, records_dir
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_import_matplotlib_pyplot_ignores_jupyter_inline_mplbackend(tmp_path):
@@ -68,6 +72,21 @@ def test_import_matplotlib_pyplot_returns_none_when_matplotlib_missing(monkeypat
     assert import_matplotlib_pyplot() is None
     assert os.environ.get("MPLBACKEND") == "module://matplotlib_inline.backend_inline"
 
+    # Concurrent MPLBACKEND change during import must NOT be clobbered by finally restoration.
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _racing_import(name, *args, **kwargs):
+        if name == "matplotlib":
+            os.environ["MPLBACKEND"] = "pdf"
+            raise ImportError("simulated missing matplotlib after concurrent env update")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _racing_import)
+    assert import_matplotlib_pyplot() is None
+    assert os.environ.get("MPLBACKEND") == "pdf"
+
 
 def test_colab_scripts_and_run_sh_force_mplbackend_agg(tmp_path):
     # 1. Colab driver script explicitly exports MPLBACKEND=Agg.
@@ -117,7 +136,14 @@ def test_colab_scripts_and_run_sh_force_mplbackend_agg(tmp_path):
     assert proc_kr.returncode == 0, proc_kr.stdout + proc_kr.stderr
     assert "MPLBACKEND_SEEN=Agg" in log_file.read_text(encoding="utf-8")
 
-    # 3. run.sh forces MPLBACKEND=Agg for phases and for its summary matplotlib probe.
+    # 3. run.sh forces MPLBACKEND=Agg for phases and for its summary matplotlib probe
+    #    (isolated fake repo with .venv so test does not depend on checkout's own .venv).
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "src" / "ablator").mkdir(parents=True)
+    (fake_repo / ".venv").mkdir()
+    shutil.copy2(PROJECT_ROOT / "run.sh", fake_repo / "run.sh")
+    shutil.copy2(PROJECT_ROOT / "pyproject.toml", fake_repo / "pyproject.toml")
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     mpl_seen_file = tmp_path / "mpl_seen.txt"
@@ -139,7 +165,13 @@ def test_colab_scripts_and_run_sh_force_mplbackend_agg(tmp_path):
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         MPLBACKEND="module://matplotlib_inline.backend_inline",
     )
-    proc_sh = run_sh(MODEL, "--only", "report", "--run-dir", records_dir(tmp_path), env=run_env)
+    proc_sh = subprocess.run(
+        ["bash", str(fake_repo / "run.sh"), MODEL, "--only", "report", "--run-dir", records_dir(tmp_path)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert proc_sh.returncode == 0, proc_sh.stdout + proc_sh.stderr
     assert "matplotlib is not installed" not in proc_sh.stdout
     seen_lines = mpl_seen_file.read_text(encoding="utf-8").splitlines()
