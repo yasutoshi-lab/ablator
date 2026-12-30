@@ -15,6 +15,7 @@ taken on the edited weights would compare the edit against itself.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -50,14 +51,38 @@ def inputs_key(inputs: dict[str, Any]) -> tuple:
     return tuple(parts)
 
 
+def _active_mode_context_key() -> tuple[str | None, str | None] | None:
+    """Canonical discriminator for active chat-template kwargs / reasoning effort (issue #1451).
+
+    Returns ``None`` when no mode context is active so legacy single-mode keys remain unchanged,
+    and isolates multi-mode base readings even when two modes share tokenized inputs on stub templates.
+    """
+    from .chat_template import active_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
+
+    ct = active_chat_template_kwargs()
+    eff = active_reasoning_effort()
+    if ct is None and eff is None:
+        return None
+    ct_key = json.dumps(ct, sort_keys=True, separators=(",", ":")) if ct is not None else None
+    eff_key = json.dumps(eff, sort_keys=True, separators=(",", ":")) if eff is not None else None
+    return (ct_key, eff_key)
+
+
 def _generate_key(kwargs: dict[str, Any]) -> tuple:
     tensors = {k: v for k, v in kwargs.items() if isinstance(v, torch.Tensor)}
     settings = tuple(sorted((k, repr(v)) for k, v in kwargs.items() if not isinstance(v, torch.Tensor)))
-    return ("generate", inputs_key(tensors), settings)
+    mode_key = _active_mode_context_key()
+    if mode_key is None:
+        return ("generate", inputs_key(tensors), settings)
+    return ("generate", inputs_key(tensors), settings, mode_key)
 
 
 def _logits_key(inputs: dict[str, Any]) -> tuple:
-    return ("last_position_logits", inputs_key(inputs))
+    mode_key = _active_mode_context_key()
+    if mode_key is None:
+        return ("last_position_logits", inputs_key(inputs))
+    return ("last_position_logits", inputs_key(inputs), mode_key)
 
 
 @dataclass
@@ -67,6 +92,7 @@ class BaseReadings:
     generations: dict[tuple, torch.Tensor] = field(default_factory=dict)
     last_logits: dict[tuple, torch.Tensor] = field(default_factory=dict)
     values: dict[tuple, Any] = field(default_factory=dict)
+    by_mode: dict[str, dict[str, Any]] = field(default_factory=dict)
     served: dict[str, int] = field(default_factory=lambda: {"generations": 0, "last_logits": 0, "values": 0})
     device: str | None = None
     released: bool = False
@@ -83,7 +109,8 @@ class BaseReadings:
                 "kept": {"generations": len(self.generations), "last_logits": len(self.last_logits),
                          "values": len(self.values)},
                 "served": dict(self.served), "base_released_before_the_edited_side": self.released,
-                **({"base_reused_in_place": True} if self.reused_in_place else {})}
+                **({"base_reused_in_place": True} if self.reused_in_place else {}),
+                **({"by_mode": dict(self.by_mode)} if self.by_mode else {})}
 
 
 def resident_record() -> dict[str, Any]:

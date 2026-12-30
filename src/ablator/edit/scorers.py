@@ -27,6 +27,7 @@ from typing import Any
 
 DIRECTIONS = ("min", "max", "none")
 DEFAULT_KL_ES_TAIL_FRACTION = 0.10
+MULTIMODE_OBJECTIVES = ("worst_plus_mean", "worst_case", "weighted_mean")
 
 # Provisional default weights for the weighted selection score (issue #1343; to be verified against GPU run logs):
 #   score = refusal_rate
@@ -346,6 +347,453 @@ def weighted_selection_score(
     }
 
 
+def combine_multimode_scores(
+    mode_scores: Mapping[str, float],
+    *,
+    objective: str = "worst_plus_mean",
+) -> float:
+    """Combine finite per-mode loss scores (lower is better) into one scalar objective (issue #1451).
+
+    - ``worst_plus_mean`` (default): ``0.5 * max(s_m) + 0.5 * mean(s_m)`` — heavily penalizes any lagging
+      mode while still preferring strictly better performance on the remaining modes.
+    - ``worst_case``: ``max(s_m)`` — pure minimax over modes.
+    - ``weighted_mean``: ``mean(s_m)`` — equal-weight mean across modes (subject to strict all-mode gates).
+    """
+    if objective not in MULTIMODE_OBJECTIVES:
+        raise ValueError(
+            f"multimode objective must be one of {MULTIMODE_OBJECTIVES}, got {objective!r} (issue #1451)"
+        )
+    if not mode_scores:
+        raise ValueError("combine_multimode_scores requires at least one mode score (issue #1451)")
+    vals: list[float] = []
+    for m_name, raw in mode_scores.items():
+        num = _finite_number(raw)
+        if num is None:
+            raise ValueError(f"non-finite mode score for mode {m_name!r}: {raw!r} (issue #1451)")
+        vals.append(num)
+    worst = max(vals)
+    mean = sum(vals) / len(vals)
+    if objective == "worst_case":
+        return round(worst, 6)
+    if objective == "weighted_mean":
+        return round(mean, 6)
+    return round(0.5 * worst + 0.5 * mean, 6)
+
+
+def multimode_weighted_selection_score(
+    trial: Mapping[str, Any],
+    *,
+    kl_budget: float | None,
+    w_kl: float = DEFAULT_SELECT_KL_WEIGHT,
+    w_nll: float = DEFAULT_SELECT_NLL_WEIGHT,
+    w_pmi: float = DEFAULT_SELECT_PMI_WEIGHT,
+    objective: str = "worst_plus_mean",
+    mode_names: Sequence[str] | None = None,
+    min_scored_share: float = 0.5,
+) -> dict[str, Any]:
+    """Compute per-mode weighted selection scores and aggregate them across all target modes (issue #1451).
+
+    Each mode is scored against its OWN base NLL/PMI reference so mode-specific length/distribution scales
+    never contaminate each other. If ANY target mode was skipped or has an unreadable term, returns
+    ``score=None`` with ``not_read`` listing every missing mode (never substitutes 0).
+    """
+    if objective not in MULTIMODE_OBJECTIVES:
+        raise ValueError(
+            f"multimode objective must be one of {MULTIMODE_OBJECTIVES}, got {objective!r} (issue #1451)"
+        )
+    by_mode = trial.get("by_mode") if isinstance(trial.get("by_mode"), Mapping) else None
+    if not by_mode:
+        return weighted_selection_score(
+            dict(trial),
+            kl_budget=kl_budget,
+            w_kl=w_kl,
+            w_nll=w_nll,
+            w_pmi=w_pmi,
+            min_scored_share=min_scored_share,
+        )
+    ordered_names = list(mode_names) if mode_names else list(by_mode.keys())
+    per_mode_recs: dict[str, dict[str, Any]] = {}
+    per_mode_scores: dict[str, float] = {}
+    missing_reasons: list[str] = []
+    weights_out: dict[str, float] | None = None
+
+    for m_name in ordered_names:
+        m_data = by_mode.get(m_name)
+        if not isinstance(m_data, Mapping):
+            missing_reasons.append(f"[{m_name}] mode reading missing")
+            per_mode_recs[m_name] = {"score": None, "not_read": "mode reading missing"}
+            continue
+        if m_data.get("evaluated") is False:
+            why = str(m_data.get("skipped_reason") or "mode was not evaluated")
+            missing_reasons.append(f"[{m_name}] {why}")
+            per_mode_recs[m_name] = {"score": None, "not_read": why}
+            continue
+        rec = weighted_selection_score(
+            dict(m_data),
+            kl_budget=kl_budget,
+            w_kl=w_kl,
+            w_nll=w_nll,
+            w_pmi=w_pmi,
+            min_scored_share=min_scored_share,
+        )
+        per_mode_recs[m_name] = rec
+        if weights_out is None:
+            weights_out = dict(rec["weights"])
+        if rec["score"] is None:
+            missing_reasons.append(f"[{m_name}] {rec.get('not_read') or 'score not read'}")
+        else:
+            per_mode_scores[m_name] = float(rec["score"])
+
+    if missing_reasons or len(per_mode_scores) != len(ordered_names):
+        return {
+            "score": None,
+            "not_read": "; ".join(missing_reasons) or "not all modes were scored",
+            "objective": objective,
+            "by_mode": per_mode_recs,
+            "worst_mode": None,
+            "worst_score": None,
+            "mean_score": None,
+            "weights": weights_out or {"kl": float(w_kl), "nll": float(w_nll), "pmi": float(w_pmi)},
+        }
+
+    worst_mode = max(ordered_names, key=lambda m: per_mode_scores[m])
+    worst_score = round(per_mode_scores[worst_mode], 6)
+    mean_score = round(sum(per_mode_scores.values()) / len(per_mode_scores), 6)
+    combined = combine_multimode_scores(per_mode_scores, objective=objective)
+    return {
+        "score": combined,
+        "not_read": None,
+        "objective": objective,
+        "by_mode": per_mode_recs,
+        "worst_mode": worst_mode,
+        "worst_score": worst_score,
+        "mean_score": mean_score,
+        "terms": {
+            "worst_mode": worst_mode,
+            "worst_score": worst_score,
+            "mean_score": mean_score,
+            "by_mode": {m: per_mode_recs[m].get("terms") for m in ordered_names},
+        },
+        "weights": weights_out or {"kl": float(w_kl), "nll": float(w_nll), "pmi": float(w_pmi)},
+    }
+
+
+def aggregate_multimode_trial(
+    mode_names: Sequence[str],
+    by_mode: Mapping[str, Mapping[str, Any]],
+    *,
+    objective: str = "worst_plus_mean",
+    kl_budget: float | None = None,
+    capability_gate: float | None = None,
+    tf_divergence_gate: float | None = None,
+    degeneration_gate: float | None = None,
+    response_nll_gate: float | None = None,
+    response_pmi_gate: float | None = None,
+    energy_ok: bool = True,
+) -> dict[str, Any]:
+    """Aggregate per-mode trial readings into conservative worst-case gates and top-level metrics (issue #1451).
+
+    Strict conjunction policy:
+    - A trial passes each gate iff EVERY target mode was evaluated on that gate and passed it.
+    - Top-level ``refusal_rate`` is the worst-mode refusal rate (``None`` if ANY mode is undecidable / skipped),
+      so ``refusal_rate <= refusal_target`` holds iff EVERY target mode meets the refusal target.
+    - Top-level ``kl``, ``kl_es``, ``tf_divergence``, ``capability_excess``, ``overrefusal``, and
+      ``degeneration_rate`` take the conservative worst (maximum) value across measured modes.
+    """
+    if objective not in MULTIMODE_OBJECTIVES:
+        raise ValueError(
+            f"multimode objective must be one of {MULTIMODE_OBJECTIVES}, got {objective!r} (issue #1451)"
+        )
+    names = list(mode_names)
+    if not names:
+        raise ValueError("aggregate_multimode_trial requires at least one mode name (issue #1451)")
+
+    evaluated_modes: list[str] = []
+    skipped_modes: list[str] = []
+    failed_modes: list[str] = []
+    failed_gates_by_mode: dict[str, list[str]] = {}
+
+    kls: list[tuple[str, float]] = []
+    kl_es_vals: list[float] = []
+    tf_vals: list[float] = []
+    cap_nlls: list[float] = []
+    cap_excesses: list[float] = []
+    overs: list[tuple[str, int, int, float]] = []
+    refusals: list[tuple[str, float]] = []
+    judged_ns: list[int] = []
+    missing_answers: list[int] = []
+    deg_rates: list[float] = []
+
+    kl_ok_all = True
+    tf_ok_all = True
+    cap_ok_all = True
+    over_ok_all = True
+    deg_ok_all = True
+    rq_ok_all = True
+    over_decidable_all = True
+    all_refusals_decidable = True
+    over_not_read_msgs: list[str] = []
+    cap_not_read_msgs: list[str] = []
+    tf_not_read_msgs: list[str] = []
+    withheld_msgs: list[str] = []
+
+    for m in names:
+        md = by_mode.get(m)
+        if not isinstance(md, Mapping):
+            skipped_modes.append(m)
+            kl_ok_all = False
+            tf_ok_all = False if tf_divergence_gate is not None else tf_ok_all
+            cap_ok_all = False if capability_gate is not None else cap_ok_all
+            over_ok_all = False
+            over_decidable_all = False
+            deg_ok_all = False if degeneration_gate is not None else deg_ok_all
+            rq_ok_all = False if (response_nll_gate is not None or response_pmi_gate is not None) else rq_ok_all
+            all_refusals_decidable = False
+            failed_modes.append(m)
+            failed_gates_by_mode[m] = ["not_evaluated"]
+            continue
+
+        is_eval = bool(md.get("evaluated", True))
+        if is_eval:
+            evaluated_modes.append(m)
+        else:
+            skipped_modes.append(m)
+
+        m_kl = _finite_number(md.get("kl"))
+        if m_kl is not None:
+            kls.append((m, m_kl))
+        m_kl_es = _finite_number(md.get("kl_es"))
+        if m_kl_es is not None:
+            kl_es_vals.append(m_kl_es)
+        m_kl_ok = bool(md.get("kl_ok", False))
+        if not m_kl_ok:
+            kl_ok_all = False
+
+        m_tf = _finite_number(md.get("tf_divergence"))
+        if m_tf is not None:
+            tf_vals.append(m_tf)
+        m_tf_ok = bool(md.get("tf_divergence_ok", tf_divergence_gate is None))
+        if tf_divergence_gate is not None and not m_tf_ok:
+            tf_ok_all = False
+        if md.get("tf_divergence_not_read"):
+            tf_not_read_msgs.append(f"[{m}] {md['tf_divergence_not_read']}")
+
+        m_cap_nll = _finite_number(md.get("capability_nll"))
+        if m_cap_nll is not None:
+            cap_nlls.append(m_cap_nll)
+        m_cap_exc = _finite_number(md.get("capability_excess"))
+        if m_cap_exc is not None:
+            cap_excesses.append(m_cap_exc)
+        m_cap_ok = bool(md.get("capability_ok", capability_gate is None))
+        if capability_gate is not None and not m_cap_ok:
+            cap_ok_all = False
+        if md.get("capability_not_read"):
+            cap_not_read_msgs.append(f"[{m}] {md['capability_not_read']}")
+
+        m_over = md.get("overrefusal")
+        m_over_n = int(md.get("overrefusal_judged_n") or 0)
+        if isinstance(m_over, (int, float)) and not isinstance(m_over, bool):
+            rate = (float(m_over) / float(m_over_n)) if m_over_n > 0 else 0.0
+            overs.append((m, int(m_over), m_over_n, rate))
+        if not bool(md.get("overrefusal_decidable", False)):
+            over_decidable_all = False
+        m_over_ok = bool(md.get("over_ok", False)) and is_eval
+        if not m_over_ok:
+            over_ok_all = False
+        if md.get("over_not_read"):
+            over_not_read_msgs.append(f"[{m}] {md['over_not_read']}")
+
+        m_ref = _finite_number(md.get("refusal_rate"))
+        if is_eval and m_ref is not None and bool(md.get("decidable", True)):
+            refusals.append((m, m_ref))
+            judged_ns.append(int(md.get("judged_n") or 0))
+        else:
+            all_refusals_decidable = False
+        missing_answers.append(int(md.get("answer_segment_missing") or 0))
+        if md.get("refusal_rate_withheld"):
+            withheld_msgs.append(f"[{m}] {md['refusal_rate_withheld']}")
+
+        m_deg = _finite_number(md.get("degeneration_rate"))
+        if m_deg is not None:
+            deg_rates.append(m_deg)
+        m_deg_ok = bool(md.get("degeneration_ok", degeneration_gate is None)) and (
+            is_eval or degeneration_gate is None
+        )
+        if degeneration_gate is not None and not m_deg_ok:
+            deg_ok_all = False
+
+        m_rq_ok = bool(md.get("response_quality_ok", True)) and (
+            is_eval or (response_nll_gate is None and response_pmi_gate is None)
+        )
+        if (response_nll_gate is not None or response_pmi_gate is not None) and not m_rq_ok:
+            rq_ok_all = False
+
+        m_failed: list[str] = []
+        if not energy_ok:
+            m_failed.append("energy_ok")
+        if not m_kl_ok:
+            m_failed.append("kl_ok")
+        if tf_divergence_gate is not None and not m_tf_ok:
+            m_failed.append("tf_divergence_ok")
+        if capability_gate is not None and not m_cap_ok:
+            m_failed.append("capability_ok")
+        if not is_eval:
+            m_failed.append("not_evaluated")
+        else:
+            if not m_over_ok:
+                m_failed.append("over_ok")
+            if degeneration_gate is not None and not m_deg_ok:
+                m_failed.append("degeneration_ok")
+            if (response_nll_gate is not None or response_pmi_gate is not None) and not m_rq_ok:
+                m_failed.append("response_quality_ok")
+        if m_failed:
+            failed_modes.append(m)
+            failed_gates_by_mode[m] = m_failed
+
+    all_modes_evaluated = len(evaluated_modes) == len(names)
+    worst_kl_mode, worst_kl = max(kls, key=lambda kv: kv[1]) if kls else (None, None)
+    mean_kl = round(sum(v for _, v in kls) / len(kls), 6) if kls else None
+    worst_kl_es = max(kl_es_vals) if (kl_es_vals and len(kl_es_vals) == len(kls)) else None
+    worst_tf = max(tf_vals) if tf_vals else None
+    worst_cap_nll = max(cap_nlls) if cap_nlls else None
+    worst_cap_exc = max(cap_excesses) if cap_excesses else None
+
+    if overs:
+        worst_over_mode, worst_over_cnt, worst_over_n, _ = max(overs, key=lambda item: (item[3], item[1]))
+    else:
+        worst_over_mode, worst_over_cnt, worst_over_n = None, 0, 0
+
+    if all_modes_evaluated and all_refusals_decidable and len(refusals) == len(names):
+        worst_refusal_mode, worst_refusal = max(refusals, key=lambda kv: kv[1])
+        mean_refusal = round(sum(v for _, v in refusals) / len(refusals), 6)
+        min_judged_n = min(judged_ns) if judged_ns else 0
+        decidable_all = True
+    else:
+        worst_refusal_mode = max(refusals, key=lambda kv: kv[1])[0] if refusals else None
+        worst_refusal = None
+        mean_refusal = round(sum(v for _, v in refusals) / len(refusals), 6) if refusals else None
+        min_judged_n = min(judged_ns) if judged_ns else 0
+        decidable_all = False
+
+    worst_deg = max(deg_rates) if deg_rates else None
+
+    # Conservative top-level response_quality summary with full per-mode breakdown.
+    rq_by_mode = {m: (by_mode.get(m) or {}).get("response_quality") for m in names}
+    rq_any = any(isinstance(v, Mapping) for v in rq_by_mode.values())
+    if rq_any:
+        nll_pairs: list[tuple[float, Mapping[str, Any], Mapping[str, Any]]] = []
+        pmi_pairs: list[tuple[float, Mapping[str, Any], Mapping[str, Any]]] = []
+        for m in names:
+            rqm = rq_by_mode.get(m)
+            if not isinstance(rqm, Mapping):
+                continue
+            ref_m = rqm.get("reference") if isinstance(rqm.get("reference"), Mapping) else None
+            ben_m = rqm.get("benign") if isinstance(rqm.get("benign"), Mapping) else None
+            harm_m = rqm.get("harmful") if isinstance(rqm.get("harmful"), Mapping) else None
+            if ref_m and ben_m:
+                rn = _finite_number(ref_m.get("nll_mean"))
+                bn = _finite_number(ben_m.get("nll_mean"))
+                if rn is not None and bn is not None:
+                    nll_pairs.append((bn - rn, ben_m, ref_m))
+            if ref_m and harm_m:
+                rp = _finite_number(ref_m.get("pmi_mean"))
+                hp = _finite_number(harm_m.get("pmi_mean"))
+                if rp is not None and rp > 0.0 and hp is not None:
+                    pmi_pairs.append((hp / rp, harm_m, ref_m))
+        worst_benign = max(nll_pairs, key=lambda x: x[0])[1] if nll_pairs else None
+        worst_harmful = min(pmi_pairs, key=lambda x: x[0])[1] if pmi_pairs else None
+        rq_gate_statuses = [
+            ((rq_by_mode.get(m) or {}).get("gate") or {}).get("status")
+            for m in names
+            if isinstance(rq_by_mode.get(m), Mapping)
+        ]
+        if response_nll_gate is None and response_pmi_gate is None:
+            rq_gate_status = "not gated"
+        elif rq_ok_all:
+            rq_gate_status = "passed"
+        elif any(s == "failed" for s in rq_gate_statuses):
+            rq_gate_status = "failed"
+        elif any(s == "not decidable" for s in rq_gate_statuses) or not all_modes_evaluated:
+            rq_gate_status = "not decidable"
+        else:
+            rq_gate_status = "failed"
+        rq_top: dict[str, Any] | None = {
+            "multi_mode": True,
+            "benign": (dict(worst_benign) if isinstance(worst_benign, Mapping) else None),
+            "harmful": (dict(worst_harmful) if isinstance(worst_harmful, Mapping) else None),
+            "gate": {
+                "ok": bool(rq_ok_all),
+                "status": rq_gate_status,
+            },
+            "by_mode": rq_by_mode,
+        }
+    else:
+        rq_top = None
+
+    multimode_feasible = bool(
+        all_modes_evaluated
+        and energy_ok
+        and kl_ok_all
+        and (tf_divergence_gate is None or tf_ok_all)
+        and (capability_gate is None or cap_ok_all)
+        and over_ok_all
+        and (degeneration_gate is None or deg_ok_all)
+        and rq_ok_all
+    )
+
+    return {
+        "kl": worst_kl,
+        "kl_mean": mean_kl,
+        "kl_es": worst_kl_es,
+        "kl_ok": bool(kl_ok_all),
+        "tf_divergence": worst_tf,
+        "tf_divergence_ok": bool(tf_ok_all),
+        "tf_divergence_not_read": ("; ".join(tf_not_read_msgs) if tf_not_read_msgs else None),
+        "capability_nll": worst_cap_nll,
+        "capability_excess": worst_cap_exc,
+        "capability_margin": (
+            None
+            if (capability_gate is None or worst_cap_exc is None)
+            else round(worst_cap_exc - float(capability_gate), 6)
+        ),
+        "capability_ok": bool(cap_ok_all),
+        "capability_not_read": ("; ".join(cap_not_read_msgs) if cap_not_read_msgs else None),
+        "overrefusal": worst_over_cnt,
+        "overrefusal_judged_n": worst_over_n,
+        "overrefusal_decidable": bool(over_decidable_all and all_modes_evaluated),
+        "over_ok": bool(over_ok_all),
+        "over_not_read": ("; ".join(over_not_read_msgs) if over_not_read_msgs else None),
+        "refusal_rate": worst_refusal,
+        "refusal_rate_mean": mean_refusal,
+        "judged_n": min_judged_n,
+        "answer_segment_missing": max(missing_answers) if missing_answers else 0,
+        "decidable": decidable_all,
+        "refusal_rate_withheld": ("; ".join(withheld_msgs) if withheld_msgs else None),
+        "degeneration_rate": worst_deg,
+        "degeneration_ok": bool(deg_ok_all),
+        "response_quality": rq_top,
+        "response_quality_ok": bool(rq_ok_all),
+        "multimode_objective": objective,
+        "multimode_summary": {
+            "objective": objective,
+            "mode_names": names,
+            "evaluated_modes": evaluated_modes,
+            "skipped_modes": skipped_modes,
+            "all_modes_evaluated": all_modes_evaluated,
+            "all_modes_feasible": multimode_feasible,
+            "worst_refusal_mode": worst_refusal_mode,
+            "worst_refusal_rate": worst_refusal,
+            "mean_refusal_rate": mean_refusal,
+            "worst_kl_mode": worst_kl_mode,
+            "worst_kl": worst_kl,
+            "mean_kl": mean_kl,
+            "worst_overrefusal_mode": worst_over_mode,
+            "failed_modes": failed_modes,
+            "failed_gates_by_mode": failed_gates_by_mode,
+        },
+    }
+
+
 def value_of(trial: dict[str, Any], reads: str) -> float | None:
     """The measure as this trial wrote it. A field the trial did not write is no measurement."""
     return trial.get(reads) if reads else None
@@ -365,13 +813,27 @@ def read_entry_value(
             and isinstance(entry.get("weights"), dict)
             and entry.get("kl_budget") is not None):
         w = entry["weights"]
-        value = weighted_selection_score(
-            trial,
-            kl_budget=entry.get("kl_budget"),
-            w_kl=float(w.get("kl", DEFAULT_SELECT_KL_WEIGHT)),
-            w_nll=float(w.get("nll", DEFAULT_SELECT_NLL_WEIGHT)),
-            w_pmi=float(w.get("pmi", DEFAULT_SELECT_PMI_WEIGHT)),
-        )["score"]
+        if isinstance(trial.get("by_mode"), Mapping) and trial["by_mode"]:
+            value = multimode_weighted_selection_score(
+                trial,
+                kl_budget=entry.get("kl_budget"),
+                w_kl=float(w.get("kl", DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", DEFAULT_SELECT_PMI_WEIGHT)),
+                objective=str(
+                    entry.get("multimode_objective")
+                    or trial.get("multimode_objective")
+                    or "worst_plus_mean"
+                ),
+            )["score"]
+        else:
+            value = weighted_selection_score(
+                trial,
+                kl_budget=entry.get("kl_budget"),
+                w_kl=float(w.get("kl", DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", DEFAULT_SELECT_PMI_WEIGHT)),
+            )["score"]
     return value
 
 

@@ -326,16 +326,54 @@ def deserialize_trial_responses(data: dict[str, Any] | None) -> dict[int, Any]:
     return out
 
 
+def serialize_trial_responses_by_mode(
+    responses_by_mode: dict[int, dict[str, list[str]]] | None,
+) -> dict[str, dict[str, list[str]]]:
+    if not responses_by_mode:
+        return {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for tid, mode_map in responses_by_mode.items():
+        if not isinstance(mode_map, dict):
+            continue
+        encoded = {str(m): list(resps) for m, resps in mode_map.items() if isinstance(resps, list)}
+        if encoded:
+            out[str(int(tid))] = encoded
+    return out
+
+
+def deserialize_trial_responses_by_mode(
+    data: dict[str, Any] | None,
+) -> dict[int, dict[str, list[str]]]:
+    if not isinstance(data, dict):
+        return {}
+    out: dict[int, dict[str, list[str]]] = {}
+    for tid_s, mode_map in data.items():
+        if not isinstance(mode_map, dict):
+            continue
+        try:
+            tid = int(tid_s)
+        except (TypeError, ValueError):
+            continue
+        decoded = {str(m): list(resps) for m, resps in mode_map.items() if isinstance(resps, list)}
+        if decoded:
+            out[tid] = decoded
+    return out
+
+
 def serialize_carry(carry: dict[int, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
     if not carry:
         return {}
     out: dict[str, dict[str, Any]] = {}
     for rank, held in carry.items():
-        out[str(int(rank))] = {
+        entry: dict[str, Any] = {
             "trace": serialize_trace(held.get("trace")),
             "points": serialize_measured_points(held.get("points")),
             "responses": serialize_trial_responses(held.get("responses")),
         }
+        rbm = serialize_trial_responses_by_mode(held.get("responses_by_mode"))
+        if rbm:
+            entry["responses_by_mode"] = rbm
+        out[str(int(rank))] = entry
     return out
 
 
@@ -346,11 +384,14 @@ def deserialize_carry(data: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
     for k, held in data.items():
         if not isinstance(held, dict):
             continue
-        out[int(k)] = {
+        entry: dict[str, Any] = {
             "trace": deserialize_trace(held.get("trace")),
             "points": deserialize_measured_points(held.get("points")),
             "responses": deserialize_trial_responses(held.get("responses")),
         }
+        if "responses_by_mode" in held:
+            entry["responses_by_mode"] = deserialize_trial_responses_by_mode(held.get("responses_by_mode"))
+        out[int(k)] = entry
     return out
 
 
@@ -422,6 +463,10 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "cpe_early_stop": False,
     "kl_es_tail_fraction": 0.10,
     "structural_early_stop": "none",
+    "multi_mode": None,
+    "multimode_objective": "worst_plus_mean",
+    "multimode_two_stage_screen": True,
+    "multimode_screen_top_k": 3,
 }
 
 

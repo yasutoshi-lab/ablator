@@ -779,6 +779,31 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # Multi-mode trials carry worst-case aggregate readings across multiple reasoning modes; never reuse them
+    # into a single-mode search (or vice versa), and ensure chat_template_kwargs and reasoning_effort match
+    # across runs (issues #620, #621, #1331, #1451).
+    if edit.get("multi_mode") is not None or getattr(search, "multi_mode_plan", None) is not None:
+        mismatches.append(
+            "multi-mode edit on either run: multi-mode trials carry per-mode readings across multiple modes and "
+            "are not replayed via the single-mode prior trial cache"
+        )
+    from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
+
+    earlier_edit_ct = earlier.get("chat_template_kwargs")
+    earlier_edit_eff = earlier.get("reasoning_effort")
+    for _ev in reversed(earlier.get("events") or ()):
+        if isinstance(_ev, dict) and _ev.get("event") == "edit" and _ev.get("status") != "started":
+            _ev_det = _ev.get("details") if isinstance(_ev.get("details"), dict) else {}
+            if "chat_template_kwargs" in _ev_det:
+                earlier_edit_ct = _ev_det.get("chat_template_kwargs")
+            if "reasoning_effort" in _ev_det:
+                earlier_edit_eff = _ev_det.get("reasoning_effort")
+            break
+    same("chat template kwargs", canonical_chat_template_kwargs(earlier_edit_ct),
+         canonical_chat_template_kwargs(active_chat_template_kwargs()))
+    same("reasoning effort", canonical_reasoning_effort(earlier_edit_eff),
+         canonical_reasoning_effort(active_reasoning_effort()))
     # The weights the earlier edit was measured on, as its edit record names them, against the base this call
     # resolved (PR #1332 review round 6).
     if base_record is not None:
@@ -7578,11 +7603,123 @@ def _cmd_edit_body(
         )
         return 2
     step_timer = StepTimer("edit", device=getattr(args, "device", None))
+    raw_max_new_tokens_arg = getattr(args, "max_new_tokens", None)
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
-    # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
-    # one run does not judge its steps under different budgets (issue #611).
-    args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
+
+    # Multi-mode reasoning resolution & inheritance (issue #1451): validate flags & resolve plan before loading weights.
+    from .edit.scorers import MULTIMODE_OBJECTIVES as _MM_EDIT_OBJECTIVES
+    from .multimode import finalize_multimode_plan, inherit_or_resolve_multimode_plan
+
+    mm_objective = str(getattr(args, "multimode_objective", None) or "worst_plus_mean")
+    if mm_objective not in _MM_EDIT_OBJECTIVES:
+        print(
+            f"INPUT ERROR: --multimode-objective must be one of {_MM_EDIT_OBJECTIVES}, got {mm_objective!r} "
+            "(issue #1451)",
+            file=sys.stderr,
+        )
+        return 2
+    mm_two_stage = bool(getattr(args, "multimode_two_stage_screen", True))
+    mm_screen_top_k_raw = getattr(args, "multimode_screen_top_k", 3)
+    if mm_screen_top_k_raw is None:
+        mm_screen_top_k = 3
+    elif isinstance(mm_screen_top_k_raw, bool) or int(mm_screen_top_k_raw) < 1:
+        print(
+            f"INPUT ERROR: --multimode-screen-top-k must be >= 1, got {mm_screen_top_k_raw!r} (issue #1451)",
+            file=sys.stderr,
+        )
+        return 2
+    else:
+        mm_screen_top_k = int(mm_screen_top_k_raw)
+
+    try:
+        multi_mode_plan, multi_mode_source = inherit_or_resolve_multimode_plan(
+            model=getattr(args, "model", None) or manifest.get("model"),
+            manifest=manifest,
+            thinking_modes=getattr(args, "thinking_modes", None),
+            reasoning_efforts=getattr(args, "reasoning_efforts", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
+            max_new_tokens=getattr(args, "max_new_tokens", None),
+            max_new_tokens_by_effort=getattr(args, "max_new_tokens_by_effort", None),
+            thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None),
+            single_mode=bool(getattr(args, "single_mode", False)),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if multi_mode_plan is not None:
+        # Multi-mode edit uses per-mode budgets; args.max_new_tokens holds the maximum across modes for batch sizing
+        # and top-level provenance while each mode runs under its own exact budget (#1451).
+        args.max_new_tokens = max(int(m["max_new_tokens"]) for m in multi_mode_plan["modes"])
+        budget_named_by = (
+            "per-mode multi_mode budgets ("
+            + ", ".join(f"{m['name']}={m['max_new_tokens']}" for m in multi_mode_plan["modes"])
+            + "; issues #1382, #1451)"
+        )
+        if getattr(args, "rescore_top_k", None) is not None or getattr(args, "explore_budget", None) is not None:
+            print(
+                "REFUSED: --rescore-top-k / --explore-budget (single-budget two-stage reading) cannot be combined "
+                "with multi-mode edit; multi-mode edit uses per-mode budgets and fast-mode 2-stage screening "
+                "(--multimode-two-stage-screen) (issue #1451)",
+                file=sys.stderr,
+            )
+            return 2
+        if getattr(args, "reuse_trials_from", None):
+            print(
+                "REFUSED: --reuse-trials-from cannot be combined with multi-mode edit (multi-mode trials carry "
+                "per-mode readings across multiple modes and are not replayed via single-mode prior trial cache) "
+                "(issues #1331, #1451)",
+                file=sys.stderr,
+            )
+            return 2
+        if getattr(args, "kl_budget_sweep", None):
+            print(
+                "REFUSED: --kl-budget-sweep cannot be combined with multi-mode edit (issue #1451)",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        if getattr(args, "max_new_tokens_by_effort", None) is not None:
+            from .reasoning_effort import (
+                EFFORT_PROFILES,
+                active_reasoning_effort,
+                budget_for_effort,
+                parse_effort_budgets,
+                resolve_run_reasoning_effort,
+            )
+
+            try:
+                eff_spec = active_reasoning_effort() or resolve_run_reasoning_effort(
+                    manifest, getattr(args, "reasoning_effort", None), args.model,
+                )
+                if eff_spec is None:
+                    raise ValueError(
+                        "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
+                        "--reasoning-effort (issues #621, #1451)"
+                    )
+                budgets_by_effort = parse_effort_budgets(
+                    args.max_new_tokens_by_effort,
+                    allowed_levels=EFFORT_PROFILES[eff_spec["family"]]["levels"],
+                    family=eff_spec["family"],
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+            override_budget = budget_for_effort(
+                eff_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+            )
+            if override_budget is not None:
+                args.max_new_tokens = override_budget
+        # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
+        # one run does not judge its steps under different budgets (issue #611).
+        args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
+        if multi_mode_source in ("single_mode_opt_out", "single_mode_override"):
+            print(
+                f"NOTE: manifest recorded multi_mode, overridden to single-mode edit ({multi_mode_source}) "
+                "(issue #1451)"
+            )
     data_root = Path(args.data_root)
     # A configs dir without edit/default.yaml would run the search on the code's defaults with nothing said, so the
     # call stops before anything is loaded (issue #992).
@@ -8166,6 +8303,29 @@ def _cmd_edit_body(
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+    if multi_mode_plan is not None:
+        try:
+            multi_mode_plan = finalize_multimode_plan(multi_mode_plan, tokenizer=tokenizer)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        budgets_desc = ", ".join(f"{m['name']}={m['max_new_tokens']}" for m in multi_mode_plan["modes"])
+        print(
+            f"multi-mode edit ({multi_mode_source}): kind={multi_mode_plan['kind']}, "
+            f"modes={','.join(multi_mode_plan['mode_names'])}, budgets=({budgets_desc}), "
+            f"objective={mm_objective}, two_stage_screen={mm_two_stage} (issue #1451)"
+        )
+        event_log.emit(
+            "multi_mode_resolved",
+            source=multi_mode_source,
+            kind=multi_mode_plan["kind"],
+            family=multi_mode_plan.get("family"),
+            mode_names=list(multi_mode_plan["mode_names"]),
+            generation_budget_by_mode={m["name"]: int(m["max_new_tokens"]) for m in multi_mode_plan["modes"]},
+            objective=mm_objective,
+            two_stage_screen=mm_two_stage,
+            screen_top_k=mm_screen_top_k,
+        )
     if _default_weighted and _default_weighted_reason is None:
         from .evaluate.response_quality import unreadable_template
 
@@ -8931,8 +9091,16 @@ def _cmd_edit_body(
             structural_early_stop=_resolve_structural_early_stop_arg(
                 getattr(args, "structural_early_stop", "none")
             ),
+            multi_mode_plan=multi_mode_plan,
+            multimode_objective=mm_objective,
+            multimode_two_stage_screen=mm_two_stage,
+            multimode_screen_top_k=mm_screen_top_k,
         )
-        if checkpoint_resuming and phase1_restored_state is not None and edit_stage != "base_reading":
+        if phase1_restored_state is not None and edit_stage != "base_reading" and (
+            checkpoint_resuming or multi_mode_plan is not None
+        ):
+            if base_model is not None and getattr(search_obj, "base_model", None) is None:
+                search_obj.base_model = base_model
             search_obj.restore_phase1_state(phase1_restored_state)
         return search_obj
 
@@ -9118,6 +9286,10 @@ def _cmd_edit_body(
         "direction_mode": args.direction_mode,
         "direction_index": args.direction_index,
         "shape_trials": int(args.shape_trials or 0),
+        "multi_mode": multi_mode_plan,
+        "multimode_objective": mm_objective,
+        "multimode_two_stage_screen": mm_two_stage,
+        "multimode_screen_top_k": mm_screen_top_k,
     }
     checkpoint_store = EditCheckpointStore(run_dir, save_weights_mode=save_weights_mode)
     checkpoint_resuming = False
@@ -9219,10 +9391,13 @@ def _cmd_edit_body(
             else:
                 p1_res_search = _make_search(edit_stage="base_reading")
                 p1_res_search.base_model = base_model
-                from .evaluate.response_quality import unreadable_template as _unreadable_tmpl
-                if (not getattr(args, "no_response_quality", False) and benign.prompts
-                        and _unreadable_tmpl(tokenizer) is None):
-                    p1_res_search._response_quality_reference()
+                if multi_mode_plan is not None:
+                    p1_res_search.read_base_resident_multimode(base_model)
+                else:
+                    from .evaluate.response_quality import unreadable_template as _unreadable_tmpl
+                    if (not getattr(args, "no_response_quality", False) and benign.prompts
+                            and _unreadable_tmpl(tokenizer) is None):
+                        p1_res_search._response_quality_reference()
                 p1_payload = p1_res_search.export_phase1_state()
                 checkpoint_store.save_phase("1", p1_payload)
                 phase1_restored_state = p1_payload
@@ -9848,7 +10023,19 @@ def _cmd_edit_body(
         # projection path saves, not what the interventions wrote, and rebuilding the projection would replace the
         # stages the record names. The recheck reads the model as this call left it, which is the model it saves
         # (issue #134, review round 12, issue #484).
-        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        kl_after_by_mode: dict[str, float] | None = None
+        if multi_mode_plan is not None:
+            from .multimode import use_mode_context
+
+            kl_after_by_mode = {}
+            for m_spec in multi_mode_plan["modes"]:
+                with use_mode_context(m_spec):
+                    kl_after_by_mode[str(m_spec["name"])] = float(
+                        first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+                    )
+            kl_after = max(kl_after_by_mode.values()) if kl_after_by_mode else 0.0
+        else:
+            kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
         # The model measured is the one this call holds. It is the artifact only when the call saves it: without
         # --save an artifact an earlier call left in artifacts/ is not the model this KL was read on (review round 1).
         measured_on = ("the model this call asked to save. Whether the artifact was written whole is named by the "
@@ -9859,6 +10046,7 @@ def _cmd_edit_body(
         gates_rechecked = {
             "kl_before_the_arm": result.get("chosen", {}).get("kl"),
             "kl_after_the_arm": kl_after,
+            **({"kl_after_by_mode": kl_after_by_mode} if kl_after_by_mode is not None else {}),
             "budget": result["kl_budget"],
             "holds_after_the_arm": kl_after <= result["kl_budget"],
             "measured_after": wrote_after,
@@ -10347,7 +10535,31 @@ def _cmd_edit_body(
         "gpu_model": _edit_gpu_model,
         "gpu_count": _edit_gpu_count,
         "offload_enabled": step_timing["offload_enabled"],
+        **(
+            {
+                "multi_mode": multi_mode_plan,
+                "multi_mode_source": multi_mode_source,
+                "multimode_objective": mm_objective,
+                "multimode_two_stage_screen": mm_two_stage,
+                "base_by_mode": result.get("base_by_mode"),
+                "chosen_by_mode": result.get("chosen_by_mode"),
+                "generation_budget_by_mode": {
+                    m["name"]: int(m["max_new_tokens"]) for m in multi_mode_plan["modes"]
+                },
+                "generation_budget_named_by_mode": {
+                    m["name"]: m.get("budget_named_by") for m in multi_mode_plan["modes"]
+                },
+            }
+            if multi_mode_plan is not None
+            else (
+                {"multi_mode_override": multi_mode_source}
+                if multi_mode_source in ("single_mode_opt_out", "single_mode_override")
+                else {}
+            )
+        ),
     })
+    if not refused_save and multi_mode_plan is not None:
+        manifest_mod.update(manifest, multi_mode=multi_mode_plan)
     if not refused_save:
         (run_dir / "edit").mkdir(parents=True, exist_ok=True)
         manifest_mod.write_json(
@@ -10379,6 +10591,17 @@ def _cmd_edit_body(
                 "gpu_count": _edit_gpu_count,
                 "offload_enabled": step_timing["offload_enabled"],
                 "timing": step_timing,
+                **(
+                    {
+                        "multi_mode": multi_mode_plan,
+                        "multimode_objective": mm_objective,
+                        "multimode_two_stage_screen": mm_two_stage,
+                        "base_by_mode": result.get("base_by_mode"),
+                        "chosen_by_mode": result.get("chosen_by_mode"),
+                    }
+                    if multi_mode_plan is not None
+                    else {}
+                ),
             },
             ensure_ascii=False,
             indent=2,
@@ -10397,6 +10620,16 @@ def _cmd_edit_body(
                 "offload_enabled": step_timing["offload_enabled"],
                 "timing": step_timing,
                 "selection_rule": _edit_selection_rule,
+                **(
+                    {
+                        "multi_mode": multi_mode_plan,
+                        "multimode_objective": mm_objective,
+                        "multimode_two_stage_screen": mm_two_stage,
+                        "base_by_mode": result.get("base_by_mode"),
+                    }
+                    if multi_mode_plan is not None
+                    else {}
+                ),
                 "trials": _edit_all_trials,
                 "budget_curve": _edit_budget_curve,
             },
@@ -10492,6 +10725,14 @@ def _cmd_edit_body(
             feasible=not bool(result.get("no_feasible_trial")),
             binding=result.get("binding"),
             duration_s=round(max(0.0, float(_edit_search_elapsed)), 6),
+            **(
+                {
+                    "multi_mode_names": list(multi_mode_plan["mode_names"]),
+                    "by_mode": StrengthSearch._compact_by_mode_for_log(chosen_for_log.get("by_mode")),
+                }
+                if multi_mode_plan is not None
+                else {}
+            ),
         )
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
@@ -10502,12 +10743,29 @@ def _cmd_edit_body(
         search_gpu_hours=_edit_search_gpu_hours,
         budget_curve=_edit_budget_curve,
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
+        **(
+            {
+                "multi_mode": multi_mode_plan,
+                "multi_mode_source": multi_mode_source,
+                "multimode_objective": mm_objective,
+                "multimode_two_stage_screen": mm_two_stage,
+                "base_by_mode": result.get("base_by_mode"),
+                "chosen_by_mode": result.get("chosen_by_mode"),
+                "generation_budget_by_mode": {
+                    m["name"]: int(m["max_new_tokens"]) for m in multi_mode_plan["modes"]
+                },
+            }
+            if multi_mode_plan is not None
+            else {}
+        ),
         responses_file=edit_responses_rel,
         top_k_judge_rescore=top_k_judge_rescore_payload,
         prompt_compositions=edit_prompt_compositions,
-        # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
-        # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
-        call_flags=reproduce_mod.call_flags(args),
+        call_flags=(
+            {**reproduce_mod.call_flags(args), "max_new_tokens": raw_max_new_tokens_arg}
+            if multi_mode_plan is not None
+            else reproduce_mod.call_flags(args)
+        ),
         artifact_left_from_an_earlier_call=artifact_left,
         refusal_target_reached=target_miss["reached"], target_miss=target_miss,
         gates_refused=(("no trial passed the gates and the run named the degeneration gate, so the fallback trial "
@@ -28841,6 +29099,36 @@ def build_parser() -> argparse.ArgumentParser:
                         "a run that names another language cannot report them as the English set every recorded "
                         "run used (issue #145, review round 2). Nothing named reads the English set, and the "
                         "trial record says the set it read.")
+    p.add_argument("--thinking-modes", default=None,
+                   help="multi-mode thinking edit (e.g. 'off,on' / 'both'): simultaneously optimize a single "
+                        "edited weight set across thinking modes; inherited from manifest.multi_mode when omitted "
+                        "(mutually exclusive with --reasoning-efforts, --reasoning-effort, --single-mode; issue #1451)")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="multi-effort reasoning edit (e.g. 'low,high', 'min,max', or 'all'): simultaneously optimize "
+                        "a single edited weight set across effort levels; inherited from manifest.multi_mode when "
+                        "omitted (mutually exclusive with --thinking-modes, --reasoning-effort, --single-mode; "
+                        "issue #1451)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-mode generation budget overrides for multi-mode edit (e.g. 'off=4096,on=12288' or "
+                        "'low=4096,high=12288' or JSON); defaults to inherited manifest.multi_mode / "
+                        "EFFORT_DEFAULT_BUDGETS per mode (issues #1382, #1451)")
+    p.add_argument("--thinking-on-max-new-tokens", type=int, default=None,
+                   help="generation budget override for thinking='on' when running multi-mode thinking edit "
+                        "(issues #916, #1451)")
+    p.add_argument("--single-mode", action="store_true",
+                   help="explicitly opt out of manifest.multi_mode inheritance and run standard single-mode edit "
+                        "(mutually exclusive with --thinking-modes and --reasoning-efforts; issue #1451)")
+    p.add_argument("--multimode-objective", choices=["worst_plus_mean", "worst_case", "weighted_mean"],
+                   default="worst_plus_mean",
+                   help="how per-mode weighted selection scores combine during multi-mode edit under strict "
+                        "all-mode feasibility gating (default: worst_plus_mean = 0.5*worst + 0.5*mean; issue #1451)")
+    p.add_argument("--multimode-two-stage-screen", action=argparse.BooleanOptionalAction, default=True,
+                   help="enable 2-stage fast-mode screening in coarse search phases (rank screen & initial boundary "
+                        "rays) before full all-mode confirmation of top candidates (default: enabled in multi-mode; "
+                        "automatically disabled under --deterministic-audit; issue #1451)")
+    p.add_argument("--multimode-screen-top-k", type=positive_int, default=3,
+                   help="number of top fast-mode-screened candidates promoted to full all-mode confirmation in "
+                        "2-stage multi-mode screening (default: 3; issue #1451)")
     p.set_defaults(fn=cmd_edit_refusing_unreachable_gates, config="edit")
 
     p = sub.add_parser("sufficiency", help="the sufficiency arms read through the engine addition hook (issue #206)")
@@ -31428,6 +31716,8 @@ def main(argv: list[str] | None = None) -> int:
     budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
     thinking_on_budget_raw = getattr(args, "thinking_on_max_new_tokens", None)
     is_extract_multimode = getattr(args, "config", None) == "extract"
+    is_edit_multimode = getattr(args, "config", None) == "edit"
+    single_mode_flag = bool(getattr(args, "single_mode", False))
 
     if effort_raw is not None and efforts_raw is not None:
         print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
@@ -31437,9 +31727,16 @@ def main(argv: list[str] | None = None) -> int:
         print("INPUT ERROR: --thinking-modes and --reasoning-efforts cannot be combined (issues #621, #916, #1450)",
               file=sys.stderr)
         return 2
-    if is_extract_multimode and thinking_modes_raw is not None and effort_raw is not None:
+    if (is_extract_multimode or is_edit_multimode) and thinking_modes_raw is not None and effort_raw is not None:
         print(
-            "INPUT ERROR: --thinking-modes and --reasoning-effort cannot be combined (issues #621, #1450)",
+            "INPUT ERROR: --thinking-modes and --reasoning-effort cannot be combined (issues #621, #1450, #1451)",
+            file=sys.stderr,
+        )
+        return 2
+    if single_mode_flag and (thinking_modes_raw is not None or efforts_raw is not None):
+        print(
+            "INPUT ERROR: --single-mode cannot be combined with --thinking-modes or --reasoning-efforts "
+            "(issues #1451, #1454)",
             file=sys.stderr,
         )
         return 2
@@ -31457,7 +31754,69 @@ def main(argv: list[str] | None = None) -> int:
                 existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
             model_for_effort = getattr(args, "model", None) or existing.get("model")
 
-            if is_extract_multimode and (
+            if is_edit_multimode:
+                from .multimode import inherit_or_resolve_multimode_plan
+
+                mm_plan, mm_src = inherit_or_resolve_multimode_plan(
+                    model=model_for_effort,
+                    manifest=existing,
+                    thinking_modes=thinking_modes_raw,
+                    reasoning_efforts=efforts_raw,
+                    reasoning_effort=effort_raw,
+                    chat_template_kwargs=parsed_ct,
+                    max_new_tokens=getattr(args, "max_new_tokens", None),
+                    max_new_tokens_by_effort=budgets_raw,
+                    thinking_on_max_new_tokens=thinking_on_budget_raw,
+                    single_mode=single_mode_flag,
+                )
+                if mm_plan is not None:
+                    ct_kwargs = mm_plan.get("base_chat_template_kwargs")
+                else:
+                    if mm_src in ("single_mode_opt_out", "single_mode_override"):
+                        if effort_raw is not None:
+                            effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                        if budgets_raw is not None:
+                            if effort_spec is None:
+                                raise ValueError(
+                                    "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
+                                    "--reasoning-effort (issues #621, #1451)"
+                                )
+                            parse_effort_budgets(
+                                budgets_raw,
+                                allowed_levels=[effort_spec["level"]],
+                                family=effort_spec["family"],
+                            )
+                        if parsed_ct is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        elif effort_spec is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(None, effort_spec)
+                    else:
+                        if run_dir_arg and not is_reproduce:
+                            effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
+                        elif effort_raw is not None:
+                            effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                        if budgets_raw is not None:
+                            if effort_spec is None:
+                                raise ValueError(
+                                    "--max-new-tokens-by-effort requires --thinking-modes, --reasoning-efforts, or "
+                                    "--reasoning-effort (issues #621, #1451)"
+                                )
+                            parse_effort_budgets(
+                                budgets_raw,
+                                allowed_levels=[effort_spec["level"]],
+                                family=effort_spec["family"],
+                            )
+                        if run_dir_arg and not is_reproduce:
+                            if parsed_ct is not None:
+                                merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                                ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
+                            else:
+                                ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
+                        elif parsed_ct is not None:
+                            ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        if effort_spec is not None:
+                            merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+            elif is_extract_multimode and (
                 thinking_modes_raw is not None
                 or efforts_raw is not None
                 or thinking_on_budget_raw is not None

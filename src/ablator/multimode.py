@@ -50,8 +50,17 @@ from .reasoning_effort import (
 )
 
 MULTIMODE_SCHEMA_VERSION = 1
+MULTIMODE_OBJECTIVES = ("worst_plus_mean", "worst_case", "weighted_mean")
 
 _MODE_CONTROL_KWARG_KEYS: frozenset[str] = frozenset({"enable_thinking", "thinking", "reasoning_effort"})
+_EFFORT_COST_RANK: dict[str, int] = {
+    "none": 0,
+    "minimal": 1,
+    "low": 2,
+    "medium": 3,
+    "high": 4,
+    "xhigh": 5,
+}
 _THINKING_BUDGET_ALIASES: dict[str, str] = {
     "off": "off",
     "false": "off",
@@ -497,6 +506,211 @@ def recorded_multimode(manifest: Mapping[str, Any] | None) -> dict[str, Any] | N
         return None
     raw = manifest.get("multi_mode")
     return canonical_multimode_manifest(raw) if raw is not None else None
+
+
+def fast_mode_order(plan: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Order ``plan['modes']`` so the lightest / fastest mode screens first (issue #1451).
+
+    - For ``thinking_modes``: ``off`` always screens before ``on``.
+    - For ``reasoning_efforts``: smallest ``max_new_tokens`` first, breaking ties by canonical effort
+      cost rank (``none < minimal < low < medium < high < xhigh``), then original index.
+    """
+    modes = [dict(m) for m in (plan.get("modes") or []) if isinstance(m, Mapping)]
+    if len(modes) <= 1:
+        return modes
+    kind = str(plan.get("kind") or "")
+    indexed = list(enumerate(modes))
+
+    def _sort_key(pair: tuple[int, dict[str, Any]]) -> tuple:
+        idx, m = pair
+        name = str(m.get("name") or "").lower()
+        budget = m.get("max_new_tokens")
+        budget_key = int(budget) if isinstance(budget, int) and not isinstance(budget, bool) else 10**9
+        if kind == "thinking_modes":
+            return (0 if name == "off" else 1, budget_key, idx)
+        return (budget_key, _EFFORT_COST_RANK.get(name, 99), idx)
+
+    return [m for _, m in sorted(indexed, key=_sort_key)]
+
+
+def inherit_or_resolve_multimode_plan(
+    *,
+    model: str | Path | None,
+    manifest: Mapping[str, Any] | None = None,
+    thinking_modes: str | Sequence[str] | None = None,
+    reasoning_efforts: str | Sequence[str] | None = None,
+    reasoning_effort: str | None = None,
+    chat_template_kwargs: str | Mapping[str, Any] | None = None,
+    max_new_tokens: int | None = None,
+    max_new_tokens_by_effort: str | Mapping[str, Any] | None = None,
+    thinking_on_max_new_tokens: int | None = None,
+    single_mode: bool = False,
+    config: dict[str, Any] | None = None,
+    family: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve an explicit CLI multi-mode plan or inherit ``manifest['multi_mode']`` (issues #1451, #1452).
+
+    Returns ``(plan, source)`` where ``source`` is one of:
+    - ``"explicit_cli"``: explicitly requested via ``--thinking-modes`` or ``--reasoning-efforts``
+    - ``"inherited_from_manifest"``: automatically inherited from ``manifest['multi_mode']``
+    - ``"single_mode_opt_out"``: ``--single-mode`` explicitly opted out of ``manifest['multi_mode']``
+    - ``"single_mode_override"``: explicit ``--reasoning-effort`` or fixed mode-controlling
+      ``--chat-template-kwargs`` overrode ``manifest['multi_mode']`` into single mode
+    - ``None``: plain single-mode run (no ``manifest['multi_mode']`` present)
+    """
+    has_tm = thinking_modes is not None
+    has_re = reasoning_efforts is not None
+    if single_mode and (has_tm or has_re):
+        raise ValueError(
+            "--single-mode cannot be combined with --thinking-modes or --reasoning-efforts (issues #1451, #1454)"
+        )
+    inherited = recorded_multimode(manifest)
+    if single_mode:
+        if thinking_on_max_new_tokens is not None:
+            raise ValueError(
+                "--thinking-on-max-new-tokens cannot be combined with --single-mode (issue #1451)"
+            )
+        return None, ("single_mode_opt_out" if inherited is not None else None)
+
+    if has_tm or has_re:
+        plan = resolve_multimode_plan(
+            model=model,
+            thinking_modes=thinking_modes,
+            reasoning_efforts=reasoning_efforts,
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=chat_template_kwargs,
+            max_new_tokens=max_new_tokens,
+            max_new_tokens_by_effort=max_new_tokens_by_effort,
+            thinking_on_max_new_tokens=thinking_on_max_new_tokens,
+            manifest=manifest,
+            config=config,
+            family=family,
+        )
+        return plan, "explicit_cli"
+
+    parsed_ct = (
+        parse_chat_template_kwargs(dict(chat_template_kwargs))
+        if isinstance(chat_template_kwargs, Mapping)
+        else parse_chat_template_kwargs(chat_template_kwargs)
+    )
+    has_fixed_mode_ct = bool(parsed_ct and any(k in _MODE_CONTROL_KWARG_KEYS for k in parsed_ct))
+    if reasoning_effort is not None or has_fixed_mode_ct:
+        if thinking_on_max_new_tokens is not None:
+            raise ValueError(
+                "--thinking-on-max-new-tokens requires --thinking-modes containing 'on' (issues #916, #1450)"
+            )
+        return None, ("single_mode_override" if inherited is not None else None)
+
+    if inherited is not None:
+        # Inherit manifest['multi_mode'] and apply any explicit CLI budget / base chat_template_kwargs overrides.
+        kind = inherited["kind"]
+        mode_names = list(inherited["mode_names"])
+        thinking_on_budget = _validate_positive_int_opt(
+            thinking_on_max_new_tokens, "--thinking-on-max-new-tokens"
+        )
+        global_budget = _validate_positive_int_opt(max_new_tokens, "--max-new-tokens")
+        base_ct = (
+            dict(parsed_ct)
+            if parsed_ct is not None
+            else (dict(inherited["base_chat_template_kwargs"]) if inherited.get("base_chat_template_kwargs") else None)
+        )
+
+        if kind == "thinking_modes":
+            if thinking_on_budget is not None and "on" not in mode_names:
+                raise ValueError(
+                    "--thinking-on-max-new-tokens cannot be used when inherited thinking modes do not include 'on' "
+                    "(issues #916, #1451)"
+                )
+            budget_overrides = parse_thinking_mode_budgets(
+                max_new_tokens_by_effort, allowed_modes=mode_names
+            )
+            if (
+                thinking_on_budget is not None
+                and "on" in budget_overrides
+                and budget_overrides["on"] != thinking_on_budget
+            ):
+                raise ValueError(
+                    f"--thinking-on-max-new-tokens ({thinking_on_budget}) conflicts with "
+                    f"--max-new-tokens-by-effort on={budget_overrides['on']} (issue #1451)"
+                )
+        else:
+            if thinking_on_budget is not None:
+                raise ValueError(
+                    "--thinking-on-max-new-tokens cannot be combined with inherited reasoning_efforts; "
+                    "use --max-new-tokens-by-effort instead (issues #621, #1451)"
+                )
+            budget_overrides = parse_effort_budgets(
+                max_new_tokens_by_effort,
+                allowed_levels=mode_names,
+                family=inherited.get("family"),
+            )
+
+        updated_modes: list[dict[str, Any]] = []
+        for entry in inherited["modes"]:
+            m = dict(entry)
+            m_name = m["name"]
+            if m_name in budget_overrides:
+                m["max_new_tokens"] = int(budget_overrides[m_name])
+                m["budget_named_by"] = f"--max-new-tokens-by-effort ({m_name}={m['max_new_tokens']})"
+            elif kind == "thinking_modes" and m_name == "on" and thinking_on_budget is not None:
+                m["max_new_tokens"] = int(thinking_on_budget)
+                m["budget_named_by"] = f"--thinking-on-max-new-tokens ({m['max_new_tokens']})"
+            elif global_budget is not None:
+                m["max_new_tokens"] = int(global_budget)
+                m["budget_named_by"] = "the flag the call named (--max-new-tokens)"
+            elif m.get("max_new_tokens") is None:
+                default_key = ("true" if m_name == "on" else "off") if kind == "thinking_modes" else m_name
+                default_b = (
+                    int(EFFORT_DEFAULT_BUDGETS[default_key])
+                    if kind == "thinking_modes"
+                    else default_budget_for_effort(m_name)
+                )
+                if default_b is None:
+                    raise ValueError(
+                        f"no default generation budget is defined for inherited mode {m_name!r} (issue #1451)"
+                    )
+                m["max_new_tokens"] = int(default_b)
+                m["budget_named_by"] = f"the default for mode {m_name!r} (EFFORT_DEFAULT_BUDGETS, issue #1382)"
+
+            if parsed_ct is not None:
+                if kind == "thinking_modes":
+                    toggle_key = str(m.get("toggle_key") or "enable_thinking")
+                    ct = dict(base_ct or {})
+                    ct[toggle_key] = m_name == "on"
+                    m["chat_template_kwargs"] = ct
+                else:
+                    spec = canonical_reasoning_effort(m.get("reasoning_effort"))
+                    m["chat_template_kwargs"] = (
+                        merge_effort_into_chat_template_kwargs(base_ct, spec)
+                        if spec is not None
+                        else dict(base_ct or {})
+                    )
+            updated_modes.append(m)
+
+        return {
+            "schema_version": int(inherited.get("schema_version", MULTIMODE_SCHEMA_VERSION)),
+            "kind": kind,
+            "family": inherited.get("family"),
+            "mode_names": mode_names,
+            "modes": updated_modes,
+            "base_chat_template_kwargs": base_ct,
+        }, "inherited_from_manifest"
+
+    # Plain single-mode validation for stray multi-mode budget flags.
+    resolve_multimode_plan(
+        model=model,
+        thinking_modes=None,
+        reasoning_efforts=None,
+        reasoning_effort=reasoning_effort,
+        chat_template_kwargs=chat_template_kwargs,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_by_effort=max_new_tokens_by_effort,
+        thinking_on_max_new_tokens=thinking_on_max_new_tokens,
+        manifest=manifest,
+        config=config,
+        family=family,
+    )
+    return None, None
 
 
 @contextmanager
