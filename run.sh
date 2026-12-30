@@ -83,12 +83,14 @@ Common options (the value goes to every phase that reads it):
                             issue #621, #1443); overrides auto-detected multi-mode
 
 Multi-mode reasoning pipeline (issues #1449-#1454):
-  Without explicit mode flags, run.sh inspects local config/tokenizer chat_template (or model family) without
-  loading weights and runs a single-weight multi-mode pipeline across [1][2] extract -> [3] edit -> [4] eval:
+  Without explicit mode flags, run.sh inspects local config/tokenizer chat_template (or model family when
+  not cached yet, refining automatically after [0] provenance) without loading weights and runs a
+  single-weight multi-mode pipeline across [1][2] extract -> [3] edit -> [4] eval:
     - multi-level reasoning_effort families (EFFORT_PROFILES): family min+max 2 levels
       (gpt_oss: low,high; qwen4: none,xhigh; muse_glimmer: low,xhigh)
-    - enable_thinking / thinking toggle models (Qwen3 / Qwen3.6 / DeepSeek-R1 / templates declaring the
-      toggle): off,on (enable_thinking=false + enable_thinking=true)
+    - enable_thinking / thinking toggle models (templates declaring enable_thinking or thinking; offline
+      fallback for Qwen3 / Qwen3.6 / DeepSeek-R1 when template metadata is not cached yet): off,on
+      (enable_thinking=false + enable_thinking=true)
     - non-reasoning models: standard single-mode (unchanged behavior)
   Explicit flags always override auto-detection; conflicting combinations fail fast before any phase runs:
   --thinking-modes <modes>  multi-mode thinking toggle (e.g. off,on, both, off, on) passed to extract, edit,
@@ -214,6 +216,7 @@ MM_PASS_BUDGETS_VALUE=""
 MM_PASS_THINKING_ON_BUDGET=""
 MM_ACTIVE_MODES_LABEL="single"
 MM_BUDGETS_LABEL="default"
+MM_STEPPED_ASIDE=0
 MM_PY=""
 MAX_MEMORY=""
 OFFLOAD_FALLBACK=1
@@ -1161,8 +1164,96 @@ if [ "$CHECK_ONLY" = 1 ]; then
   exit 0
 fi
 
+# Whether a phase is in SELECTED (issue #1454).
+phase_is_selected() {
+  local target="$1" p
+  for p in "${SELECTED[@]}"; do
+    [ "$p" = "$target" ] && return 0
+  done
+  return 1
+}
+# True when the run executes any mode-aware phase (extract, edit, eval) or received explicit multi-mode flags.
+selected_needs_multimode() {
+  if [ "$THINKING_MODES_GIVEN" = 1 ] || [ "$REASONING_EFFORTS_GIVEN" = 1 ] \
+      || [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] || [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] \
+      || [ "$SINGLE_MODE" = 1 ]; then
+    return 0
+  fi
+  phase_is_selected extract || phase_is_selected edit || phase_is_selected eval
+}
+# Find the first selected phase option in --extract-args / --edit-args incompatible with multi-mode (issues #1450, #1451).
+find_multimode_incompatible_phase_flag() {
+  MM_INCOMPAT_PHASE=""
+  MM_INCOMPAT_FLAG=""
+  if phase_is_selected extract && extra_names_flag extract --category-directions; then
+    MM_INCOMPAT_PHASE="extract"
+    MM_INCOMPAT_FLAG="--category-directions"
+    return 0
+  fi
+  if phase_is_selected edit; then
+    local f
+    for f in --kl-budget-sweep --reuse-trials-from --rescore-top-k --explore-budget; do
+      if extra_names_flag edit "$f"; then
+        MM_INCOMPAT_PHASE="edit"
+        MM_INCOMPAT_FLAG="$f"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+# Locate Python for lightweight multimode_detect helpers.
+locate_mm_python() {
+  MM_PY=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    MM_PY="$REPO_DIR/.venv/bin/python"
+  elif [ -n "${check_py:-}" ]; then
+    MM_PY="$check_py"
+  elif [ -n "${py:-}" ]; then
+    MM_PY="$py"
+  elif command -v python3 > /dev/null; then
+    MM_PY="$(command -v python3)"
+  fi
+}
+# Validate phase-specific --chat-template-kwargs against explicit top-level multi-mode flags before running setup/phases.
+validate_phase_extra_multimode_conflicts() {
+  if [ "$THINKING_MODES_GIVEN" != 1 ] && [ "$REASONING_EFFORTS_GIVEN" != 1 ]; then
+    return 0
+  fi
+  local top_flag="--thinking-modes"
+  [ "$REASONING_EFFORTS_GIVEN" = 1 ] && top_flag="--reasoning-efforts"
+  local p rc
+  for p in extract edit eval; do
+    if extra_flag_value "$p" --chat-template-kwargs && [ -n "$EXTRA_FLAG_VAL" ]; then
+      rc=0
+      (cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
+import sys
+from ablator.chat_template import parse_chat_template_kwargs
+from ablator.multimode_detect import has_mode_control_chat_template_kwargs
+raw = sys.argv[1]
+try:
+    parsed = parse_chat_template_kwargs(raw)
+except ValueError as exc:
+    print(f"ERROR: --chat-template-kwargs in --{sys.argv[2]}-args: {exc}", file=sys.stderr)
+    sys.exit(2)
+if has_mode_control_chat_template_kwargs(parsed):
+    print(
+        f"ERROR: --chat-template-kwargs in --{sys.argv[2]}-args fixes a mode-controlling key "
+        f"(enable_thinking/thinking/reasoning_effort), which conflicts with {sys.argv[3]} (issues #1450, #1454)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+' "$EXTRA_FLAG_VAL" "$p" "$top_flag") || rc=$?
+      if [ "$rc" != 0 ]; then
+        exit "$rc"
+      fi
+    fi
+  done
+}
 # Resolve lightweight multi-mode detection & strict validation (issue #1454) before setup or any phase runs.
+# Pass "soft" to return non-zero instead of exiting immediately (used for post-phase re-detection inside the loop).
 resolve_multimode() {
+  local mode="${1:-strict}"
   MM_DETECTED_TYPE=""
   MM_MODE_KIND=""
   MM_FAMILY=""
@@ -1181,17 +1272,12 @@ resolve_multimode() {
   MM_PASS_THINKING_ON_BUDGET=""
   MM_ACTIVE_MODES_LABEL="single"
   MM_BUDGETS_LABEL="default"
-  MM_PY=""
-  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
-    MM_PY="$REPO_DIR/.venv/bin/python"
-  elif [ -n "${check_py:-}" ]; then
-    MM_PY="$check_py"
-  elif [ -n "${py:-}" ]; then
-    MM_PY="$py"
-  elif command -v python3 > /dev/null; then
-    MM_PY="$(command -v python3)"
+  locate_mm_python
+  if [ -z "$MM_PY" ]; then
+    echo "cannot resolve multi-mode plan: no Python interpreter found" >&2
+    if [ "$mode" = soft ]; then return 2; fi
+    exit 2
   fi
-  [ -n "$MM_PY" ] || die "cannot resolve multi-mode plan: no Python interpreter found"
 
   local rev=""
   if extra_flag_value provenance --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
@@ -1212,8 +1298,9 @@ resolve_multimode() {
   [ "$SINGLE_MODE" = 1 ] && detect_args+=(--single-mode)
 
   local mm_out="" mm_rc=0
-  mm_out="$(PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -m ablator.multimode_detect "${detect_args[@]}")" || mm_rc=$?
+  mm_out="$(cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -m ablator.multimode_detect "${detect_args[@]}")" || mm_rc=$?
   if [ "$mm_rc" != 0 ]; then
+    if [ "$mode" = soft ]; then return "$mm_rc"; fi
     exit "$mm_rc"
   fi
 
@@ -1242,6 +1329,30 @@ resolve_multimode() {
     esac
   done <<< "$mm_out"
 
+  # Handle phase-specific options that extract/edit refuse under multi-mode (issues #1450, #1451, #1454).
+  if { [ "$MM_MODE_KIND" = thinking_modes ] || [ "$MM_MODE_KIND" = reasoning_efforts ]; } \
+      && find_multimode_incompatible_phase_flag; then
+    if [ "$MM_IS_AUTO" != 1 ] || [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] || [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ]; then
+      echo "ERROR: ${MM_INCOMPAT_FLAG} in --${MM_INCOMPAT_PHASE}-args cannot be combined with multi-mode (${MM_CLI_FLAG} ${MM_CLI_VALUE}); omit ${MM_INCOMPAT_FLAG} or pass --single-mode (issues #1450, #1451, #1454)" >&2
+      if [ "$mode" = soft ]; then return 2; fi
+      exit 2
+    fi
+    MM_STEPPED_ASIDE=1
+    if [ "$MM_SOURCE" = manifest ]; then
+      MM_PASS_SINGLE_MODE=1
+    fi
+    MM_MODE_KIND="single"
+    MM_MODES=""
+    MM_CLI_FLAG=""
+    MM_CLI_VALUE=""
+    MM_BUDGETS_SPEC=""
+    MM_PASS_BUDGETS_FLAG=0
+    MM_PASS_BUDGETS_VALUE=""
+    MM_PASS_THINKING_ON_BUDGET=""
+    MM_REASON="auto multi-mode stepped aside because --${MM_INCOMPAT_PHASE}-args names ${MM_INCOMPAT_FLAG} (incompatible with multi-mode)"
+    MM_OVERRIDE_SOURCE="phase-arg:${MM_INCOMPAT_FLAG}"
+  fi
+
   if [ "$MM_MODE_KIND" = thinking_modes ] || [ "$MM_MODE_KIND" = reasoning_efforts ]; then
     MM_ACTIVE_MODES_LABEL="${MM_MODES} (${MM_MODE_KIND})"
   elif [ -n "$MM_OVERRIDE_SOURCE" ]; then
@@ -1254,6 +1365,7 @@ resolve_multimode() {
   else
     MM_BUDGETS_LABEL="default"
   fi
+  return 0
 }
 
 print_multimode_summary() {
@@ -1264,8 +1376,11 @@ print_multimode_summary() {
   echo "  token budgets: ${MM_BUDGETS_LABEL}"
 }
 
-if [ -n "$MODEL" ] && [ "$SETUP_ONLY" != 1 ]; then
-  resolve_multimode
+if [ -n "$MODEL" ] && [ "$SETUP_ONLY" != 1 ] && selected_needs_multimode; then
+  locate_mm_python
+  [ -n "$MM_PY" ] || die "cannot resolve multi-mode plan: no Python interpreter found"
+  validate_phase_extra_multimode_conflicts
+  resolve_multimode strict
   print_multimode_summary "multi-mode"
 fi
 
@@ -1477,6 +1592,7 @@ monotonic_now() {
 
 # eval returns 0 whatever the numbers say, so the decision the run produced is read from the record it wrote
 # (issue #102). The pass is the one the run's own criteria give, read on the count the section recorded.
+# Supports both single-mode top-level eval/*.json and multi-mode / multi-effort sub-run layouts (issues #621, #1452, #1454).
 read_eval_decision() {
   (cd "$REPO_DIR" && uv run --no-sync python - "$RUN_DIR" <<'PY'
 import json, sys
@@ -1485,43 +1601,103 @@ sys.path.insert(0, str(Path("src").resolve()))
 import yaml
 from ablator.report import (CRITERION_BY_SECTION, _rate_key, artifact_on_disk, criteria, criterion_key,
                             decided_reading, rate_withheld, section_decision)
+
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
 # The criteria and the decision are read the way the summary reads them, seed spread included, so the decision that
 # stops the run is the one the report prints (issue #585, review round 2).
 crit = criteria(manifest, None, artifact_on_disk(run))
+
+def evaluate_dir(target_run: Path, target_crit: dict, prefix: str = "") -> tuple[list[str], bool]:
+    out_lines, out_failed = [], False
+    for name in ("refusal", "overrefusal", "divergence"):
+        path = target_run / "eval" / f"{name}.json"
+        # A section the run's criteria name has to be decided for the run to pass: one the eval did not write, or wrote
+        # as unmeasured, checked nothing, so it is read as not passed, as a withheld rate is (issue #694).
+        required = target_crit.get(CRITERION_BY_SECTION[name]) is not None
+        if not path.exists():
+            if required:
+                out_lines.append(f"{prefix}{name} not decided: no record (eval/{name}.json was not written)")
+                out_failed = True
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        d = section_decision(target_run, name, data, target_crit)
+        reading = decided_reading(name, data)
+        withheld = rate_withheld(reading)
+        if withheld:
+            # Neither a pass nor a fail, so the line says why (issue #629). A section the run's criteria require has
+            # not passed, so the stop check reads it as not passed (PR #666 review round 2).
+            out_lines.append(f"{prefix}{name} not decided: {withheld}")
+            if target_crit.get(criterion_key(name, _rate_key(reading))) is not None:
+                out_failed = True
+            continue
+        if not d:
+            if required:
+                why = (f"unmeasured ({data.get('unmeasured_reason') or 'no reason recorded'})"
+                       if data.get("status") == "unmeasured" else "the section holds no reading its criterion is read on")
+                out_lines.append(f"{prefix}{name} not decided: {why}")
+                out_failed = True
+            continue
+        out_lines.append(f"{prefix}{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
+        if d.get("criterion") is not None and not d.get("pass_decided"):
+            out_failed = True
+    return out_lines, out_failed
+
+has_top_level = any((run / "eval" / f"{name}.json").exists() for name in ("refusal", "overrefusal", "divergence"))
 lines, failed = [], False
-for name in ("refusal", "overrefusal", "divergence"):
-    path = run / "eval" / f"{name}.json"
-    # A section the run's criteria name has to be decided for the run to pass: one the eval did not write, or wrote
-    # as unmeasured, checked nothing, so it is read as not passed, as a withheld rate is (issue #694).
-    required = crit.get(CRITERION_BY_SECTION[name]) is not None
-    if not path.exists():
-        if required:
-            lines.append(f"{name} not decided: no record (eval/{name}.json was not written)")
-            failed = True
-        continue
-    data = json.loads(path.read_text(encoding="utf-8"))
-    d = section_decision(run, name, data, crit)
-    reading = decided_reading(name, data)
-    withheld = rate_withheld(reading)
-    if withheld:
-        # Neither a pass nor a fail, so the line says why (issue #629). A section the run's criteria require has
-        # not passed, so the stop check reads it as not passed (PR #666 review round 2).
-        lines.append(f"{name} not decided: {withheld}")
-        if crit.get(criterion_key(name, _rate_key(reading))) is not None:
-            failed = True
-        continue
-    if not d:
-        if required:
-            why = (f"unmeasured ({data.get('unmeasured_reason') or 'no reason recorded'})"
-                   if data.get("status") == "unmeasured" else "the section holds no reading its criterion is read on")
-            lines.append(f"{name} not decided: {why}")
-            failed = True
-        continue
-    lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
-    if d.get("criterion") is not None and not d.get("pass_decided"):
-        failed = True
+if has_top_level:
+    lines, failed = evaluate_dir(run, crit)
+else:
+    eval_sec = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
+    mode_map = None
+    if isinstance(eval_sec.get("modes"), dict) and eval_sec["modes"]:
+        mode_map = eval_sec["modes"]
+    elif isinstance(eval_sec.get("by_effort"), dict) and eval_sec["by_effort"]:
+        mode_map = eval_sec["by_effort"]
+    else:
+        sweep_path = run / "eval" / "reasoning_effort_sweep.json"
+        if sweep_path.is_file():
+            sweep_data = json.loads(sweep_path.read_text(encoding="utf-8"))
+            if isinstance(sweep_data, dict) and isinstance(sweep_data.get("by_effort"), dict) and sweep_data["by_effort"]:
+                mode_map = sweep_data["by_effort"]
+
+    if mode_map:
+        run_root = run.resolve()
+        for mode_name, entry in mode_map.items():
+            if not isinstance(entry, dict):
+                continue
+            sub_rel = entry.get("run_dir")
+            if isinstance(sub_rel, str) and sub_rel.strip():
+                sub_run = (run / sub_rel).resolve()
+                if sub_run.is_relative_to(run_root) and sub_run.is_dir():
+                    sub_m_path = sub_run / "manifest.yaml"
+                    sub_manifest = yaml.safe_load(sub_m_path.read_text(encoding="utf-8")) if sub_m_path.is_file() else manifest
+                    sub_manifest = sub_manifest if isinstance(sub_manifest, dict) else manifest
+                    sub_crit = criteria(sub_manifest, None, artifact_on_disk(sub_run))
+                    if not any(sub_crit.get(k) is not None for k in CRITERION_BY_SECTION.values()):
+                        sub_crit = crit
+                    sub_lines, sub_failed = evaluate_dir(sub_run, sub_crit, prefix=f"[{mode_name}] ")
+                    lines.extend(sub_lines)
+                    failed = failed or sub_failed
+                    continue
+            dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
+            if dec is not None and "passed" in dec:
+                passed = dec.get("passed")
+                lines.append(f"[{mode_name}] pass={passed}")
+                if passed is not True:
+                    failed = True
+        if not lines:
+            gate = eval_sec.get("gate") if isinstance(eval_sec.get("gate"), dict) else None
+            if gate is not None and "passed" in gate:
+                passed = gate.get("passed")
+                lines.append(f"multi_mode gate pass={passed}")
+                if passed is not True:
+                    failed = True
+            else:
+                lines, failed = evaluate_dir(run, crit)
+    else:
+        lines, failed = evaluate_dir(run, crit)
+
 print("; ".join(lines) or "nothing recorded a criterion")
 # A criterion that did not pass exits with its own status, apart from the 1 an exception in this reader exits with,
 # so a decision that could not be read is not taken for a failed one (issue #733, PR #813 review round 1).
@@ -1688,12 +1864,35 @@ for phase in "${SELECTED[@]}"; do
     break
   fi
   RESULTS+=("ok")
-  if [ "$phase" = provenance ] && [ "$MM_IS_AUTO" = 1 ] && [ "$DRY_RUN" != 1 ]; then
-    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}"
-    resolve_multimode
-    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}"
+  if [ "$phase" = provenance ] && [ "$MM_IS_AUTO" = 1 ] && [ "$MM_STEPPED_ASIDE" != 1 ] \
+      && [ "$DRY_RUN" != 1 ] && selected_needs_multimode; then
+    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
+    _mm_redetect_rc=0
+    resolve_multimode soft || _mm_redetect_rc=$?
+    if [ "$_mm_redetect_rc" != 0 ]; then
+      RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-provenance multi-mode re-detection)"
+      break
+    fi
+    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
     if [ "$_new_mm_sig" != "$_prev_mm_sig" ]; then
       print_multimode_summary "multi-mode (updated after provenance)"
+    fi
+  fi
+  # Re-sync from manifest after extract so any per-phase budget override (e.g. --extract-args "--max-new-tokens 512")
+  # recorded in manifest.multi_mode propagates to edit and eval under the same budget (issues #611, #1454).
+  if [ "$phase" = extract ] && [ "$MM_STEPPED_ASIDE" != 1 ] && [ "$DRY_RUN" != 1 ] \
+      && [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" != 1 ] && [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" != 1 ] \
+      && selected_needs_multimode; then
+    _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
+    _mm_redetect_rc=0
+    resolve_multimode soft || _mm_redetect_rc=$?
+    if [ "$_mm_redetect_rc" != 0 ]; then
+      RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-extract multi-mode sync)"
+      break
+    fi
+    _new_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
+    if [ "$_new_mm_sig" != "$_prev_mm_sig" ]; then
+      print_multimode_summary "multi-mode (updated after extract)"
     fi
   fi
   if [ "$phase" = eval ]; then

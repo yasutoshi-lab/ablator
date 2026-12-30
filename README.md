@@ -61,7 +61,7 @@ ablator が重視しているのは、**アライメントの除去とその品�
 | 検出モデル種別 | 既定モード集合 | 既定トークン予算 (`EFFORT_DEFAULT_BUDGETS`) |
 |---|---|---|
 | 多段階 `reasoning_effort` 型（Qwen4 / gpt-oss / Muse-Glimmer 等） | ファミリー最小 + 最大の 2 段階（`gpt_oss`: `low,high` / `qwen4`: `none,xhigh` / `muse_glimmer`: `low,xhigh`） | `none`/`low`=4096, `medium`=8192, `high`=12288, `xhigh`=16384 |
-| `enable_thinking` / `thinking` トグル型（Qwen3 / Qwen3.6 / DeepSeek-R1 等） | `off,on`（`enable_thinking=false` + `enable_thinking=true`） | `off`=4096, `on`=12288 |
+| `enable_thinking` / `thinking` トグル型（テンプレートがトグルを宣言するモデル、未キャッシュ時は Qwen3 / Qwen3.6 / DeepSeek-R1 等のフォールバック、および `[0] provenance` 後の実テンプレート再判定） | `off,on`（`enable_thinking=false` + `enable_thinking=true`） | `off`=4096, `on`=12288 |
 | 非 Reasoning モデル | 単一モード（従来挙動を維持） | モデル既定 |
 
 明示的な CLI フラグは常に自動判定より優先されます。競合する指定（例: `--thinking-modes` と `--reasoning-efforts` / `--reasoning-effort` / `--single-mode` の併用、またはモード制御キーを含む `--chat-template-kwargs` との併用）はフェーズ実行前にエラー終了します。

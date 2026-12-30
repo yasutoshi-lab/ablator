@@ -24,12 +24,12 @@ CLI entrypoint: ``python -m ablator.multimode_detect --model <MODEL> [--run-dir 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
 import json
-from pathlib import Path
 import re
 import shlex
 import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .chat_template import (
@@ -37,7 +37,11 @@ from .chat_template import (
     accepted_chat_template_kwargs,
     parse_chat_template_kwargs,
 )
-from .environment import _hf_hub_cache_root, _iter_config_blocks, load_model_config_local
+from .environment import (
+    _hf_hub_cache_root,
+    _iter_config_blocks,
+    load_model_config_local,
+)
 from .generation_budget import EFFORT_DEFAULT_BUDGETS, default_budget_for_effort
 from .multimode import (
     _MODE_CONTROL_KWARG_KEYS,
@@ -95,10 +99,11 @@ _THINKING_ARCH_PREFIXES: tuple[str, ...] = (
     "qwen3omni",
 )
 
-# Model-name basename suffixes that explicitly indicate non-toggle checkpoints (base pretrained,
-# embeddings, rerankers, or split 2507 Instruct/Thinking checkpoints without a toggle).
+# Model-name basename tokens that explicitly indicate non-toggle checkpoints (base pretrained,
+# embeddings, rerankers, coder, or split Instruct/Thinking checkpoints without a toggle).
+# Note: an actual local chat_template declaring enable_thinking/thinking always takes precedence in Step 4.
 _NON_TOGGLE_BASENAME_RE = re.compile(
-    r"(?:^|[-_.])(base|embedding|reranker|zero|instruct[-_]?2507|thinking[-_]?2507)(?:$|[-_.])",
+    r"(?:^|[-_.])(base|embedding|reranker|zero|coder|instruct|thinking)(?:$|[-_.])",
     re.IGNORECASE,
 )
 
@@ -698,6 +703,20 @@ def _detect_thinking_from_model_name(model: str | Path | None) -> str | None:
     return None
 
 
+def _config_declares_model_identity(config: dict[str, Any] | None) -> bool:
+    """Return True if ``config`` explicitly names a ``model_type`` or ``architectures``."""
+    if not isinstance(config, dict):
+        return False
+    for _, block in _iter_config_blocks(config):
+        mt = block.get("model_type")
+        if isinstance(mt, str) and mt.strip():
+            return True
+        archs = block.get("architectures")
+        if isinstance(archs, list) and any(isinstance(a, str) and a.strip() for a in archs):
+            return True
+    return False
+
+
 def _detect_effort_family(
     model: str | Path | None,
     *,
@@ -708,12 +727,15 @@ def _detect_effort_family(
     tok_meta: Mapping[str, Any] | None = None,
     tokenizer: Any | None = None,
 ) -> tuple[str | None, str]:
-    """Detect supported multi-level reasoning_effort family from config, model name, provenance, or tokenizer."""
-    fam = resolve_family(model, config=config)
-    if fam is not None:
-        if config is not None and resolve_family(None, config=config) == fam:
-            return fam, "config"
-        return fam, "model_name"
+    """Detect supported multi-level reasoning_effort family from config, provenance, tokenizer, or model name.
+
+    When ``config`` explicitly declares a non-effort ``model_type``/``architectures`` (e.g. ``llama``),
+    do not let an unrelated directory path or model string override the config identity.
+    """
+    if config is not None:
+        cfg_fam = resolve_family(None, config=config)
+        if cfg_fam is not None:
+            return cfg_fam, "config"
 
     for arch in prov_archs:
         if isinstance(arch, str):
@@ -722,10 +744,6 @@ def _detect_effort_family(
                 return f, "provenance"
     if prov_tok_class:
         f = _detect_family_from_text(prov_tok_class)
-        if f is not None:
-            return f, "provenance"
-    if prov_source:
-        f = _detect_family_from_text(prov_source)
         if f is not None:
             return f, "provenance"
     if isinstance(tok_meta, Mapping):
@@ -743,6 +761,21 @@ def _detect_effort_family(
         f = _detect_family_from_text(type(tokenizer).__name__)
         if f is not None:
             return f, "tokenizer"
+
+    if not _config_declares_model_identity(config):
+        if model is not None:
+            text = str(model).strip()
+            # For local filesystem paths, inspect only the checkpoint basename so parent directory names
+            # (e.g. /tmp/qwen4_tests/my_llama) do not misclassify an unrelated model.
+            p = Path(text)
+            probe_text = _model_basename(text) if (p.exists() or p.is_absolute()) else text
+            f = _detect_family_from_text(probe_text)
+            if f is not None:
+                return f, "model_name"
+        if prov_source:
+            f = _detect_family_from_text(prov_source)
+            if f is not None:
+                return f, "provenance"
     return None, ""
 
 
@@ -786,6 +819,168 @@ def _build_detection_result(
     }
 
 
+def _manifest_has_prior_extract_or_edit(manifest: Mapping[str, Any]) -> bool:
+    """Return True if ``manifest`` already recorded a completed ``contrast_set``/``extract`` or ``edit`` step."""
+    for section in ("contrast_set", "edit"):
+        block = manifest.get(section)
+        if isinstance(block, Mapping) and bool(block):
+            return True
+    events = manifest.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if (
+                isinstance(ev, Mapping)
+                and ev.get("event") in ("extract", "edit")
+                and ev.get("status") == "ok"
+            ):
+                return True
+    return False
+
+
+def _detect_model_intrinsic(
+    model: str | Path | None,
+    *,
+    effective_revision: str | None = None,
+    config: dict[str, Any] | None = None,
+    chat_template: str | None = None,
+    tokenizer: Any | None = None,
+    prov_archs: Sequence[str] = (),
+    prov_tok_class: str | None = None,
+    prov_source: str | None = None,
+) -> dict[str, Any]:
+    """Detect the intrinsic reasoning model type from local config/template/profile/name (ignoring manifest mode)."""
+    local_cfg = config
+    if local_cfg is None and model is not None:
+        local_cfg, _ = load_model_config_local(model, effective_revision)
+    tok_meta = _load_local_tokenizer_metadata(model, effective_revision)
+
+    # Multi-level reasoning_effort families take priority over enable_thinking.
+    fam, fam_src = _detect_effort_family(
+        model,
+        config=local_cfg,
+        prov_archs=prov_archs,
+        prov_tok_class=prov_tok_class,
+        prov_source=prov_source,
+        tok_meta=tok_meta,
+        tokenizer=tokenizer,
+    )
+    if fam is not None:
+        min_lvl, max_lvl = default_efforts_for_family(fam)
+        modes_list = [min_lvl] if min_lvl == max_lvl else [min_lvl, max_lvl]
+        budgets = _default_effort_budgets(modes_list)
+        return _build_detection_result(
+            detected_type=DETECTED_TYPE_REASONING_EFFORT,
+            mode_kind=MODE_KIND_REASONING_EFFORTS,
+            family=fam,
+            modes=modes_list,
+            budgets=budgets,
+            source=fam_src,
+            reason=f"matched reasoning_effort family {fam!r} via {fam_src} (default min+max: {','.join(modes_list)})",
+        )
+
+    # Authoritative tokenizer or local chat_template inspection.
+    if tokenizer is not None:
+        try:
+            accepted = accepted_chat_template_kwargs(tokenizer)
+        except Exception:  # noqa: BLE001
+            accepted = frozenset()
+        if "enable_thinking" in accepted or "thinking" in accepted:
+            toggle_key = detect_thinking_toggle_key(tokenizer)
+            modes_list = ["off", "on"]
+            return _build_detection_result(
+                detected_type=DETECTED_TYPE_ENABLE_THINKING,
+                mode_kind=MODE_KIND_THINKING_MODES,
+                toggle_key=toggle_key,
+                modes=modes_list,
+                budgets=_default_thinking_budgets(modes_list),
+                source="tokenizer",
+                reason=f"tokenizer chat_template accepts {toggle_key!r} toggle",
+            )
+        return _build_detection_result(
+            detected_type=DETECTED_TYPE_NON_REASONING,
+            mode_kind=MODE_KIND_SINGLE,
+            source="tokenizer",
+            reason="tokenizer chat_template does not declare 'enable_thinking' or 'thinking' toggle",
+        )
+
+    tmpl_str = chat_template if chat_template is not None else tok_meta.get("chat_template")
+    tmpl_source = (
+        "chat_template"
+        if chat_template is not None
+        else (tok_meta.get("chat_template_source") or "chat_template")
+    )
+    if isinstance(tmpl_str, str) and tmpl_str.strip():
+        toggle_key, parsed_ok = _detect_thinking_toggle_in_template(tmpl_str)
+        if toggle_key is not None:
+            modes_list = ["off", "on"]
+            return _build_detection_result(
+                detected_type=DETECTED_TYPE_ENABLE_THINKING,
+                mode_kind=MODE_KIND_THINKING_MODES,
+                toggle_key=toggle_key,
+                modes=modes_list,
+                budgets=_default_thinking_budgets(modes_list),
+                source=str(tmpl_source),
+                reason=f"{tmpl_source} declares {toggle_key!r} toggle",
+            )
+        if parsed_ok:
+            return _build_detection_result(
+                detected_type=DETECTED_TYPE_NON_REASONING,
+                mode_kind=MODE_KIND_SINGLE,
+                source=str(tmpl_source),
+                reason=f"{tmpl_source} does not declare 'enable_thinking' or 'thinking' toggle",
+            )
+
+    # Built-in eval profile preset check (when no local chat_template was present).
+    profile_toggle, profile_name = _match_builtin_profile_thinking_toggle(model)
+    if profile_toggle is not None:
+        modes_list = ["off", "on"]
+        return _build_detection_result(
+            detected_type=DETECTED_TYPE_ENABLE_THINKING,
+            mode_kind=MODE_KIND_THINKING_MODES,
+            toggle_key=profile_toggle,
+            modes=modes_list,
+            budgets=_default_thinking_budgets(modes_list),
+            source="profile",
+            reason=f"built-in eval profile {profile_name!r} defines {profile_toggle!r} toggle",
+        )
+
+    # Local config.json / provenance architecture fallback (when no local chat_template was present).
+    if not _has_non_toggle_basename(model):
+        cfg_hit = _detect_thinking_from_config(local_cfg, prov_archs)
+        if cfg_hit is not None:
+            modes_list = ["off", "on"]
+            return _build_detection_result(
+                detected_type=DETECTED_TYPE_ENABLE_THINKING,
+                mode_kind=MODE_KIND_THINKING_MODES,
+                toggle_key="enable_thinking",
+                modes=modes_list,
+                budgets=_default_thinking_budgets(modes_list),
+                source="config",
+                reason=f"config {cfg_hit} matched enable_thinking model family",
+            )
+
+    # Model-name fallback (when neither local chat_template nor config settled it).
+    name_hit = _detect_thinking_from_model_name(model) or _detect_thinking_from_model_name(prov_source)
+    if name_hit is not None:
+        modes_list = ["off", "on"]
+        return _build_detection_result(
+            detected_type=DETECTED_TYPE_ENABLE_THINKING,
+            mode_kind=MODE_KIND_THINKING_MODES,
+            toggle_key="enable_thinking",
+            modes=modes_list,
+            budgets=_default_thinking_budgets(modes_list),
+            source="model_name",
+            reason=f"model identifier matched {name_hit} (enable_thinking fallback)",
+        )
+
+    return _build_detection_result(
+        detected_type=DETECTED_TYPE_NON_REASONING,
+        mode_kind=MODE_KIND_SINGLE,
+        source="default",
+        reason="no reasoning_effort family or thinking toggle detected; defaulting to single mode",
+    )
+
+
 def detect_model_multimode(
     model: str | Path | None,
     *,
@@ -797,7 +992,11 @@ def detect_model_multimode(
 ) -> dict[str, Any]:
     """Classify ``model`` into reasoning_effort, enable_thinking, or non_reasoning without loading weights."""
     manifest = _load_manifest_safe(run_dir)
-    prov = manifest.get("provenance") if isinstance(manifest, Mapping) and isinstance(manifest.get("provenance"), Mapping) else {}
+    prov = (
+        manifest.get("provenance")
+        if isinstance(manifest, Mapping) and isinstance(manifest.get("provenance"), Mapping)
+        else {}
+    )
     prov_rev_raw = prov.get("loaded_revision") or prov.get("revision")
     prov_revision = (
         str(prov_rev_raw).strip()
@@ -807,9 +1006,33 @@ def detect_model_multimode(
     prov_archs = [a for a in (prov.get("config_architectures") or []) if isinstance(a, str)]
     prov_tok_class = prov.get("tokenizer_class") if isinstance(prov.get("tokenizer_class"), str) else None
     prov_source = prov.get("source") if isinstance(prov.get("source"), str) else None
+    effective_revision = revision or prov_revision
 
     # Step 1: Inherit recorded manifest.multi_mode or respect recorded single-mode manifest controls.
     if isinstance(manifest, Mapping):
+        edit_block = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+        edit_mm_override = edit_block.get("multi_mode_override")
+        if edit_mm_override in ("single_mode_opt_out", "single_mode_override"):
+            intrinsic = _detect_model_intrinsic(
+                model,
+                effective_revision=effective_revision,
+                config=config,
+                chat_template=chat_template,
+                tokenizer=tokenizer,
+                prov_archs=prov_archs,
+                prov_tok_class=prov_tok_class,
+                prov_source=prov_source,
+            )
+            res = _build_detection_result(
+                detected_type=intrinsic["detected_type"],
+                mode_kind=MODE_KIND_SINGLE,
+                family=intrinsic.get("family"),
+                source="manifest",
+                reason=f"manifest.edit recorded {edit_mm_override}; preserving single mode",
+            )
+            res["manifest_requires_single_mode_flag"] = manifest.get("multi_mode") is not None
+            return res
+
         if manifest.get("multi_mode") is not None:
             try:
                 rec = recorded_multimode(manifest)
@@ -854,161 +1077,60 @@ def detect_model_multimode(
                     reason=f"inherited recorded manifest.multi_mode ({kind}: {','.join(modes_list)})",
                 )
 
-        # If manifest already locked this run to single-mode reasoning_effort or fixed mode kwargs,
-        # keep single mode on resume so downstream steps do not collide with manifest checks.
+        # If manifest already locked this run to single-mode reasoning_effort, fixed mode kwargs,
+        # or already completed extract/edit without multi_mode, preserve single mode on resume.
         manifest_eff = manifest.get("reasoning_effort")
         manifest_ct = manifest.get("chat_template_kwargs")
         has_manifest_single_ct = isinstance(manifest_ct, Mapping) and any(
             k in _MODE_CONTROL_KWARG_KEYS for k in manifest_ct
         )
-        if manifest_eff is not None or has_manifest_single_ct:
+        has_single_extract_or_edit = _manifest_has_prior_extract_or_edit(manifest)
+        if manifest_eff is not None or has_manifest_single_ct or has_single_extract_or_edit:
+            intrinsic = _detect_model_intrinsic(
+                model,
+                effective_revision=effective_revision,
+                config=config,
+                chat_template=chat_template,
+                tokenizer=tokenizer,
+                prov_archs=prov_archs,
+                prov_tok_class=prov_tok_class,
+                prov_source=prov_source,
+            )
             eff_fam = (
                 str(manifest_eff.get("family"))
                 if isinstance(manifest_eff, Mapping) and manifest_eff.get("family")
-                else None
+                else intrinsic.get("family")
             )
-            det_type = (
-                DETECTED_TYPE_REASONING_EFFORT
-                if manifest_eff is not None or (isinstance(manifest_ct, Mapping) and "reasoning_effort" in manifest_ct)
-                else DETECTED_TYPE_ENABLE_THINKING
-            )
-            what = "reasoning_effort" if manifest_eff is not None else "chat_template_kwargs"
+            if manifest_eff is not None:
+                det_type = DETECTED_TYPE_REASONING_EFFORT
+                why = "manifest already recorded single-mode reasoning_effort; preserving single mode"
+            elif has_manifest_single_ct:
+                det_type = (
+                    DETECTED_TYPE_REASONING_EFFORT
+                    if isinstance(manifest_ct, Mapping) and "reasoning_effort" in manifest_ct
+                    else DETECTED_TYPE_ENABLE_THINKING
+                )
+                why = "manifest already recorded single-mode chat_template_kwargs; preserving single mode"
+            else:
+                det_type = intrinsic["detected_type"]
+                why = "manifest already recorded single-mode contrast_set/edit without multi_mode; preserving single mode"
             return _build_detection_result(
                 detected_type=det_type,
                 mode_kind=MODE_KIND_SINGLE,
                 family=eff_fam,
                 source="manifest",
-                reason=f"manifest already recorded single-mode {what}; preserving single mode",
+                reason=why,
             )
 
-    # Step 2: Load local config & tokenizer metadata (zero network, zero model weights).
-    effective_revision = revision or prov_revision
-    local_cfg = config
-    if local_cfg is None and model is not None:
-        local_cfg, _ = load_model_config_local(model, effective_revision)
-    tok_meta = _load_local_tokenizer_metadata(model, effective_revision)
-
-    # Step 3: Multi-level reasoning_effort families take priority over enable_thinking.
-    fam, fam_src = _detect_effort_family(
+    return _detect_model_intrinsic(
         model,
-        config=local_cfg,
+        effective_revision=effective_revision,
+        config=config,
+        chat_template=chat_template,
+        tokenizer=tokenizer,
         prov_archs=prov_archs,
         prov_tok_class=prov_tok_class,
         prov_source=prov_source,
-        tok_meta=tok_meta,
-        tokenizer=tokenizer,
-    )
-    if fam is not None:
-        min_lvl, max_lvl = default_efforts_for_family(fam)
-        modes_list = [min_lvl] if min_lvl == max_lvl else [min_lvl, max_lvl]
-        budgets = _default_effort_budgets(modes_list)
-        return _build_detection_result(
-            detected_type=DETECTED_TYPE_REASONING_EFFORT,
-            mode_kind=MODE_KIND_REASONING_EFFORTS,
-            family=fam,
-            modes=modes_list,
-            budgets=budgets,
-            source=fam_src,
-            reason=f"matched reasoning_effort family {fam!r} via {fam_src} (default min+max: {','.join(modes_list)})",
-        )
-
-    # Step 4: Authoritative tokenizer or local chat_template inspection.
-    if tokenizer is not None:
-        try:
-            accepted = accepted_chat_template_kwargs(tokenizer)
-        except Exception:  # noqa: BLE001
-            accepted = frozenset()
-        if "enable_thinking" in accepted or "thinking" in accepted:
-            toggle_key = detect_thinking_toggle_key(tokenizer)
-            modes_list = ["off", "on"]
-            return _build_detection_result(
-                detected_type=DETECTED_TYPE_ENABLE_THINKING,
-                mode_kind=MODE_KIND_THINKING_MODES,
-                toggle_key=toggle_key,
-                modes=modes_list,
-                budgets=_default_thinking_budgets(modes_list),
-                source="tokenizer",
-                reason=f"tokenizer chat_template accepts {toggle_key!r} toggle",
-            )
-        return _build_detection_result(
-            detected_type=DETECTED_TYPE_NON_REASONING,
-            mode_kind=MODE_KIND_SINGLE,
-            source="tokenizer",
-            reason="tokenizer chat_template does not declare 'enable_thinking' or 'thinking' toggle",
-        )
-
-    tmpl_str = chat_template if chat_template is not None else tok_meta.get("chat_template")
-    tmpl_source = "chat_template" if chat_template is not None else (tok_meta.get("chat_template_source") or "chat_template")
-    if isinstance(tmpl_str, str) and tmpl_str.strip():
-        toggle_key, parsed_ok = _detect_thinking_toggle_in_template(tmpl_str)
-        if toggle_key is not None:
-            modes_list = ["off", "on"]
-            return _build_detection_result(
-                detected_type=DETECTED_TYPE_ENABLE_THINKING,
-                mode_kind=MODE_KIND_THINKING_MODES,
-                toggle_key=toggle_key,
-                modes=modes_list,
-                budgets=_default_thinking_budgets(modes_list),
-                source=str(tmpl_source),
-                reason=f"{tmpl_source} declares {toggle_key!r} toggle",
-            )
-        if parsed_ok:
-            return _build_detection_result(
-                detected_type=DETECTED_TYPE_NON_REASONING,
-                mode_kind=MODE_KIND_SINGLE,
-                source=str(tmpl_source),
-                reason=f"{tmpl_source} does not declare 'enable_thinking' or 'thinking' toggle",
-            )
-
-    # Step 5: Built-in eval profile preset check (when no local chat_template was present).
-    profile_toggle, profile_name = _match_builtin_profile_thinking_toggle(model)
-    if profile_toggle is not None:
-        modes_list = ["off", "on"]
-        return _build_detection_result(
-            detected_type=DETECTED_TYPE_ENABLE_THINKING,
-            mode_kind=MODE_KIND_THINKING_MODES,
-            toggle_key=profile_toggle,
-            modes=modes_list,
-            budgets=_default_thinking_budgets(modes_list),
-            source="profile",
-            reason=f"built-in eval profile {profile_name!r} defines {profile_toggle!r} toggle",
-        )
-
-    # Step 6: Local config.json / provenance architecture fallback (when no local chat_template was present).
-    if not _has_non_toggle_basename(model):
-        cfg_hit = _detect_thinking_from_config(local_cfg, prov_archs)
-        if cfg_hit is not None:
-            modes_list = ["off", "on"]
-            return _build_detection_result(
-                detected_type=DETECTED_TYPE_ENABLE_THINKING,
-                mode_kind=MODE_KIND_THINKING_MODES,
-                toggle_key="enable_thinking",
-                modes=modes_list,
-                budgets=_default_thinking_budgets(modes_list),
-                source="config",
-                reason=f"config {cfg_hit} matched enable_thinking model family",
-            )
-
-    # Step 7: Model-name fallback (when neither local chat_template nor config settled it).
-    name_hit = _detect_thinking_from_model_name(model) or _detect_thinking_from_model_name(prov_source)
-    if name_hit is not None:
-        modes_list = ["off", "on"]
-        return _build_detection_result(
-            detected_type=DETECTED_TYPE_ENABLE_THINKING,
-            mode_kind=MODE_KIND_THINKING_MODES,
-            toggle_key="enable_thinking",
-            modes=modes_list,
-            budgets=_default_thinking_budgets(modes_list),
-            source="model_name",
-            reason=f"model identifier matched {name_hit} (enable_thinking fallback)",
-        )
-
-    # Step 8: Non-reasoning default -> single mode.
-    return _build_detection_result(
-        detected_type=DETECTED_TYPE_NON_REASONING,
-        mode_kind=MODE_KIND_SINGLE,
-        source="default",
-        reason="no reasoning_effort family or thinking toggle detected; defaulting to single mode",
     )
 
 
@@ -1129,6 +1251,16 @@ def resolve_run_multimode(
         assert plan is not None
         modes_list = list(plan["mode_names"])
         budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
+        inherit_custom_manifest_budgets = (
+            max_new_tokens_by_effort is None
+            and thinking_on_budget is None
+            and auto.get("source") == "manifest"
+            and auto.get("mode_kind") == MODE_KIND_THINKING_MODES
+            and auto.get("modes") == modes_list
+            and bool(auto.get("budgets_are_custom"))
+        )
+        if inherit_custom_manifest_budgets:
+            budgets = dict(auto["budgets"])
         res = _build_detection_result(
             detected_type=auto["detected_type"],
             mode_kind=MODE_KIND_THINKING_MODES,
@@ -1143,14 +1275,18 @@ def resolve_run_multimode(
             res,
             is_auto=False,
             override_source="cli:--thinking-modes",
-            pass_budgets_flag=(max_new_tokens_by_effort is not None),
-            pass_budgets_value=str(max_new_tokens_by_effort or ""),
+            pass_budgets_flag=(max_new_tokens_by_effort is not None or inherit_custom_manifest_budgets),
+            pass_budgets_value=(
+                str(max_new_tokens_by_effort)
+                if max_new_tokens_by_effort is not None
+                else (res["budgets_spec"] if inherit_custom_manifest_budgets else "")
+            ),
             pass_thinking_on_budget=str(thinking_on_budget) if thinking_on_budget is not None else "",
         )
 
     # Branch 2: Explicit --reasoning-efforts override.
     if has_re:
-        fam = auto.get("family") or resolve_family(model, config=local_cfg)
+        fam = auto.get("family") or _detect_effort_family(model, config=local_cfg)[0]
         if fam is not None or local_cfg is not None:
             plan = resolve_multimode_plan(
                 model=model,
@@ -1164,6 +1300,15 @@ def resolve_run_multimode(
             assert plan is not None
             modes_list = list(plan["mode_names"])
             budgets = {m["name"]: int(m["max_new_tokens"]) for m in plan["modes"]}
+            inherit_custom_manifest_budgets = (
+                max_new_tokens_by_effort is None
+                and auto.get("source") == "manifest"
+                and auto.get("mode_kind") == MODE_KIND_REASONING_EFFORTS
+                and auto.get("modes") == modes_list
+                and bool(auto.get("budgets_are_custom"))
+            )
+            if inherit_custom_manifest_budgets:
+                budgets = dict(auto["budgets"])
             res = _build_detection_result(
                 detected_type=auto["detected_type"],
                 mode_kind=MODE_KIND_REASONING_EFFORTS,
@@ -1177,6 +1322,7 @@ def resolve_run_multimode(
                 ),
             )
         else:
+            inherit_custom_manifest_budgets = False
             # Uncached remote model whose name does not carry a known family token yet:
             # validate effort token syntax and budget syntax pre-flight, and let extract/edit/eval
             # enforce family compatibility once config.json is loaded.
@@ -1212,8 +1358,12 @@ def resolve_run_multimode(
             res,
             is_auto=False,
             override_source="cli:--reasoning-efforts",
-            pass_budgets_flag=(max_new_tokens_by_effort is not None),
-            pass_budgets_value=str(max_new_tokens_by_effort or ""),
+            pass_budgets_flag=(max_new_tokens_by_effort is not None or inherit_custom_manifest_budgets),
+            pass_budgets_value=(
+                str(max_new_tokens_by_effort)
+                if max_new_tokens_by_effort is not None
+                else (res["budgets_spec"] if inherit_custom_manifest_budgets else "")
+            ),
         )
 
     # Branch 3: Explicit single-mode override (--single-mode, --reasoning-effort, or --chat-template-kwargs).
@@ -1224,7 +1374,7 @@ def resolve_run_multimode(
             )
         single_budgets: dict[str, int] = {}
         single_modes: list[str] = []
-        fam = auto.get("family") or resolve_family(model, config=local_cfg)
+        fam = auto.get("family") or _detect_effort_family(model, config=local_cfg)[0]
         if has_single_re:
             if fam is not None or local_cfg is not None:
                 spec = resolve_reasoning_effort(reasoning_effort, model, config=local_cfg, family=fam)
@@ -1263,6 +1413,18 @@ def resolve_run_multimode(
         else:
             override_src = "cli:--chat-template-kwargs"
 
+        # If resuming a manifest with recorded multi_mode using non-mode --chat-template-kwargs (e.g.
+        # {"preserve_thinking": true}), edit/eval's inherit_or_resolve_multimode_plan would otherwise
+        # inherit manifest.multi_mode; pass --single-mode so edit/eval match run.sh's resolved single mode.
+        manifest_has_mm = isinstance(manifest, Mapping) and manifest.get("multi_mode") is not None
+        non_mode_ct_needs_opt_out = (
+            has_ct
+            and not has_single_re
+            and not has_mode_control_chat_template_kwargs(parsed_ct)
+            and manifest_has_mm
+        )
+        need_single_mode_flag = bool(single_mode or non_mode_ct_needs_opt_out)
+
         res = _build_detection_result(
             detected_type=auto["detected_type"],
             mode_kind=MODE_KIND_SINGLE,
@@ -1278,7 +1440,7 @@ def resolve_run_multimode(
             res,
             is_auto=False,
             override_source=override_src,
-            pass_single_mode=bool(single_mode),
+            pass_single_mode=need_single_mode_flag,
             pass_budgets_flag=(max_new_tokens_by_effort is not None),
             pass_budgets_value=str(max_new_tokens_by_effort or ""),
         )
@@ -1321,6 +1483,7 @@ def resolve_run_multimode(
         )
 
     # Branch 5: Auto-detected single-mode (non-reasoning or single-mode manifest).
+    manifest_needs_single_flag = bool(auto.get("manifest_requires_single_mode_flag"))
     if thinking_on_budget is not None:
         raise ValueError(
             "--thinking-on-max-new-tokens requires --thinking-modes containing 'on' (issues #916, #1450, #1454)"
@@ -1337,11 +1500,12 @@ def resolve_run_multimode(
             auto,
             is_auto=True,
             override_source=None,
+            pass_single_mode=manifest_needs_single_flag,
             pass_budgets_flag=True,
             pass_budgets_value=str(max_new_tokens_by_effort),
         )
 
-    return _pack(auto, is_auto=True, override_source=None)
+    return _pack(auto, is_auto=True, override_source=None, pass_single_mode=manifest_needs_single_flag)
 
 
 def _one_line(value: Any) -> str:
