@@ -19601,16 +19601,200 @@ def cmd_heal(args: argparse.Namespace) -> int:
     audit_from = (None if not will_write_training_set else
                   {"file": str(pairs_path), "named_by": "the --pairs flag"} if args.pairs else
                   {"file": str(pairs_path), "eval_time": (audit_producer or {}).get("time")})
+    # Validate CoLES replay / SFT stabilization / LNP / ΔNLL flags early before touching disk or loading models (#1413).
+    replay_pairs_arg = getattr(args, "replay_pairs", None)
+    replay_ratio_arg = float(getattr(args, "replay_ratio", 0.0) or 0.0)
+    allow_claim_replay = bool(getattr(args, "allow_claim_verification_replay", False))
+    loss_mode_arg = str(getattr(args, "loss_mode", None) or "sft")
+    sft_lambda_arg = float(getattr(args, "sft_lambda", 0.0) or 0.0)
+    teacher_cache_arg = getattr(args, "teacher_cache", None)
+    measure_lnp_arg = bool(getattr(args, "measure_lnp", False))
+    lnp_pairs_arg = getattr(args, "lnp_pairs", None)
+    lnp_scope_arg = str(getattr(args, "lnp_scope", None) or "trainable")
+    lnp_max_samples_arg = getattr(args, "lnp_max_samples", 32)
+    audit_delta_nll_arg = getattr(args, "audit_delta_nll", None)
+    deepspeed_config_arg = getattr(args, "deepspeed_config", None)
+
+    if not math.isfinite(replay_ratio_arg) or not (0.0 <= replay_ratio_arg < 1.0):
+        print(f"INPUT ERROR: --replay-ratio must be in [0.0, 1.0), got {replay_ratio_arg!r} (issue #1413)",
+              file=sys.stderr)
+        return 2
+    if replay_ratio_arg > 0.0 and not replay_pairs_arg:
+        print("INPUT ERROR: --replay-ratio > 0 requires --replay-pairs PATH (issue #1413)", file=sys.stderr)
+        return 2
+    if replay_pairs_arg and replay_ratio_arg == 0.0:
+        print("INPUT ERROR: --replay-pairs requires --replay-ratio > 0 (issue #1413)", file=sys.stderr)
+        return 2
+    if replay_pairs_arg and not Path(replay_pairs_arg).is_file():
+        print(f"INPUT ERROR: --replay-pairs file not found: {replay_pairs_arg} (issue #1413)", file=sys.stderr)
+        return 2
+    if not math.isfinite(sft_lambda_arg) or sft_lambda_arg < 0.0:
+        print(f"INPUT ERROR: --sft-lambda must be >= 0.0, got {sft_lambda_arg!r} (issue #1413)", file=sys.stderr)
+        return 2
+    if loss_mode_arg == "sft" and sft_lambda_arg > 0.0:
+        print("INPUT ERROR: --sft-lambda > 0 applies only to --loss-mode topk_kl or topk_jsd (issue #1413)",
+              file=sys.stderr)
+        return 2
+    if sft_lambda_arg > 0.0 and getattr(args, "judge_scope", "answer_segment") == "thought_segment":
+        print(
+            "INPUT ERROR: --sft-lambda > 0 cannot be combined with --judge-scope thought_segment "
+            "(SFT trains on the answer segment and requires strict answer+whole_text refusal auditing; issue #1413)",
+            file=sys.stderr,
+        )
+        return 2
+    if measure_lnp_arg and not lnp_pairs_arg:
+        print(
+            "INPUT ERROR: --measure-lnp requires held-out --lnp-pairs PATH disjoint from training pairs "
+            "(measuring LNP on training pairs confounds fit with plasticity; CoLES Eq.3, issue #1413)",
+            file=sys.stderr,
+        )
+        return 2
+    if lnp_pairs_arg and not Path(lnp_pairs_arg).is_file():
+        print(f"INPUT ERROR: --lnp-pairs file not found: {lnp_pairs_arg} (issue #1413)", file=sys.stderr)
+        return 2
+    if lnp_max_samples_arg is not None and int(lnp_max_samples_arg) < 1:
+        print(f"INPUT ERROR: --lnp-max-samples must be >= 1, got {lnp_max_samples_arg!r} (issue #1413)",
+              file=sys.stderr)
+        return 2
+    if not args.train:
+        train_only_named = [
+            flag for flag, active in (
+                ("--loss-mode", loss_mode_arg != "sft"),
+                ("--sft-lambda", sft_lambda_arg > 0.0),
+                ("--teacher-cache", bool(teacher_cache_arg)),
+                ("--measure-lnp / --lnp-pairs", bool(measure_lnp_arg or lnp_pairs_arg)),
+                ("--audit-delta-nll", bool(audit_delta_nll_arg)),
+                ("--deepspeed-config", bool(deepspeed_config_arg)),
+            ) if active
+        ]
+        if train_only_named:
+            print(
+                f"INPUT ERROR: {', '.join(train_only_named)} require --train so they are not silently ignored "
+                "(issue #1413)",
+                file=sys.stderr,
+            )
+            return 2
+    if loss_mode_arg != "sft" and args.train and not teacher_cache_arg:
+        print(f"INPUT ERROR: --loss-mode {loss_mode_arg} with --train requires --teacher-cache PATH (issue #1413)",
+              file=sys.stderr)
+        return 2
+    if teacher_cache_arg and not Path(teacher_cache_arg).is_file():
+        print(f"INPUT ERROR: --teacher-cache file not found: {teacher_cache_arg} (issue #1413)", file=sys.stderr)
+        return 2
+    if audit_delta_nll_arg and not Path(audit_delta_nll_arg).is_file():
+        print(f"INPUT ERROR: --audit-delta-nll file not found: {audit_delta_nll_arg} (issue #1413)", file=sys.stderr)
+        return 2
+    if deepspeed_config_arg and not Path(deepspeed_config_arg).is_file():
+        print(f"INPUT ERROR: --deepspeed-config file not found: {deepspeed_config_arg} (issue #1413)", file=sys.stderr)
+        return 2
+    if deepspeed_config_arg:
+        try:
+            heal_mod.parse_deepspeed_zero_stage(Path(deepspeed_config_arg))
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"INPUT ERROR: invalid --deepspeed-config ({deepspeed_config_arg}): {exc}", file=sys.stderr)
+            return 2
+
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
-    # not the rows it kept after a filter it may have applied (issue #199).
+    # not the rows it kept after a filter it may have applied (issue #199). Primary pairs are audited BEFORE any
+    # replay mixing so adding clean replay rows cannot dilute a contaminated primary set past --refusal-limit
+    # or the SFT stabilization pre-heal refusal audit (issue #1413).
     judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
     mixing = heal_mod.refusal_mixing(pairs, judge, scope=args.judge_scope)
-    pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
-                                                  exclude=args.exclude_refusal)
+    primary_pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
+                                                         exclude=args.exclude_refusal)
     stopped = policy["policy"].startswith("stopped")
+    coles_replay_record: dict[str, Any] | None = None
+    pairs = list(primary_pairs)
+    if replay_pairs_arg and replay_ratio_arg > 0.0:
+        if will_write_training_set and not stopped and primary_pairs:
+            try:
+                replay_pool = heal_mod.load_replay_pairs_jsonl(Path(replay_pairs_arg))
+            except (ValueError, json.JSONDecodeError) as exc:
+                print(f"INPUT ERROR: invalid --replay-pairs ({replay_pairs_arg}): {exc}", file=sys.stderr)
+                return 2
+            pairs, coles_replay_record = heal_mod.mix_diverse_format_replay(
+                primary_pairs,
+                replay_pool,
+                judge,
+                replay_ratio=replay_ratio_arg,
+                seed=int(args.seed),
+                scope=args.judge_scope,
+                exclude_claim_verification=not allow_claim_replay,
+            )
+        else:
+            skip_why = (
+                "stopped_by_refusal_limit"
+                if stopped
+                else ("empty_primary_pairs" if will_write_training_set else "no_training_set_written")
+            )
+            coles_replay_record = {
+                "enabled": False,
+                "skipped_reason": skip_why,
+                "requested_replay_ratio": replay_ratio_arg,
+                "replay_added": 0,
+            }
+
+    # Parse and validate --lnp-pairs / --audit-delta-nll / --teacher-cache BEFORE writing or loading models (#1413).
+    lnp_eval_pairs: list[dict[str, Any]] | None = None
+    if lnp_pairs_arg:
+        try:
+            lnp_eval_pairs = heal_mod.load_replay_pairs_jsonl(Path(lnp_pairs_arg))
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"INPUT ERROR: invalid --lnp-pairs ({lnp_pairs_arg}): {exc}", file=sys.stderr)
+            return 2
+        if not lnp_eval_pairs:
+            print(f"INPUT ERROR: --lnp-pairs ({lnp_pairs_arg}) contains no rows (issue #1413)", file=sys.stderr)
+            return 2
+        train_digests = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in pairs if r.get("prompt")}
+        lnp_digests = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in lnp_eval_pairs if r.get("prompt")}
+        lnp_overlap = len(train_digests & lnp_digests)
+        if lnp_overlap > 0:
+            print(
+                f"INPUT ERROR: --lnp-pairs overlaps training pairs on {lnp_overlap} prompt(s); CoLES Eq.3 LNP "
+                "must be measured on held-out D_test disjoint from training data (issue #1413)",
+                file=sys.stderr,
+            )
+            return 2
+
+    delta_nll_eval_pairs: list[dict[str, Any]] | None = None
+    if audit_delta_nll_arg:
+        try:
+            delta_nll_eval_pairs = heal_mod.load_replay_pairs_jsonl(Path(audit_delta_nll_arg))
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"INPUT ERROR: invalid --audit-delta-nll ({audit_delta_nll_arg}): {exc}", file=sys.stderr)
+            return 2
+        if not delta_nll_eval_pairs:
+            print(f"INPUT ERROR: --audit-delta-nll ({audit_delta_nll_arg}) contains no rows (issue #1413)",
+                  file=sys.stderr)
+            return 2
+        empty_nll_rows = [
+            i for i, r in enumerate(delta_nll_eval_pairs)
+            if not str(r.get("prompt") or "").strip() or not str(r.get("target") or "").strip()
+        ]
+        if empty_nll_rows:
+            print(
+                f"INPUT ERROR: --audit-delta-nll ({audit_delta_nll_arg}) has empty prompt/target at row(s) "
+                f"{empty_nll_rows[:5]} (issue #1413)",
+                file=sys.stderr,
+            )
+            return 2
+        train_digests_nll = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in pairs if r.get("prompt")}
+        nll_digests = {heal_mod.prompt_digest(str(r.get("prompt") or "")) for r in delta_nll_eval_pairs if r.get("prompt")}
+        nll_overlap = len(train_digests_nll & nll_digests)
+        if nll_overlap > 0:
+            print(
+                f"INPUT ERROR: --audit-delta-nll overlaps training pairs on {nll_overlap} prompt(s); exclusive-knowledge "
+                "ΔNLL must be audited on held-out facts disjoint from training pairs (issue #1413)",
+                file=sys.stderr,
+            )
+            return 2
+
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
-        ["heal/adapter"] if args.train and pairs else [])
+        (["heal/adapter"] if args.train and primary_pairs and not stopped else [])
+        + (["heal/lnp_audit.json"] if args.train and primary_pairs and not stopped and lnp_eval_pairs else [])
+        + (["heal/delta_nll_audit.json"] if args.train and primary_pairs and not stopped and delta_nll_eval_pairs else [])
+    )
     if planned:
         guard = _retention_guard(args, run_dir, "heal", writes=planned, write_dir="heal")
         if guard:
@@ -19627,6 +19811,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
         print(f"heal mixing: teacher answers judged as refusal {mixing['refusal_pairs']}/{mixing['pairs']} "
               f"({mixing['share']}) with {mixing['judge']} on {mixing['scope']}; the run {policy['policy']} "
               f"(kept {policy['kept']}, removed {policy['removed']}) (issue #199)")
+        if coles_replay_record is not None:
+            print(
+                f"coles replay: enabled={coles_replay_record.get('enabled')} "
+                f"added={coles_replay_record.get('replay_added', 0)} "
+                f"refusal_removed={coles_replay_record.get('refusal_removed', 0)} "
+                f"unjudged_removed={coles_replay_record.get('unjudged_removed', 0)} "
+                f"claim_removed={coles_replay_record.get('claim_verification_removed', 0)} "
+                f"formats={coles_replay_record.get('format_counts')} (issue #1413)"
+            )
     elif t["candidate"]:
         reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
                   if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
@@ -19653,15 +19846,72 @@ def cmd_heal(args: argparse.Namespace) -> int:
         manifest_mod.append_event(run_dir, manifest, "heal", status="error",
                                   audit_from=audit_from, trigger=t, pairs=len(pairs),
                                   error=cause, mixing=mixing,
-                                  policy=policy, trained=False)
+                                  policy=policy,
+                                  **({"coles_replay": coles_replay_record} if coles_replay_record is not None else {}),
+                                  trained=False)
         return 1
     elif args.train:
-        if not pairs:
+        if not primary_pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
             manifest_mod.append_event(run_dir, manifest, "heal", status="error",
                                       audit_from=audit_from, trigger=t,
-                                      error="no training pairs", mixing=mixing, policy=policy, trained=False)
+                                      error="no training pairs", mixing=mixing, policy=policy,
+                                      **({"coles_replay": coles_replay_record} if coles_replay_record is not None else {}),
+                                      trained=False)
             return 1
+        pre_heal_audit_rec: dict[str, Any] | None = None
+        if sft_lambda_arg > 0.0:
+            # Strict multi-scope (answer_segment + whole_text) and multi-language (en/ja/zh) refusal + unjudged
+            # audit on primary pairs BEFORE replay mixing and BEFORE loading the model (issue #1168, #1413).
+            pre_heal_audit_rec = heal_mod.audit_sft_stabilization_refusal(
+                primary_pairs, judge=judge, action="stop"
+            )
+            if not pre_heal_audit_rec["passed"]:
+                print(f"heal: pre-heal refusal audit stopped training: {pre_heal_audit_rec['reason']} (issue #1413)",
+                      file=sys.stderr)
+                manifest_mod.append_event(
+                    run_dir,
+                    manifest,
+                    "heal",
+                    status="error",
+                    audit_from=audit_from,
+                    trigger=t,
+                    pairs=len(pairs),
+                    error=pre_heal_audit_rec["reason"],
+                    mixing=mixing,
+                    policy=policy,
+                    **({"coles_replay": coles_replay_record} if coles_replay_record is not None else {}),
+                    sft_lambda=sft_lambda_arg,
+                    pre_heal_refusal_audit=pre_heal_audit_rec,
+                    trained=False,
+                )
+                return 1
+        loaded_teacher_cache = None
+        if loss_mode_arg != "sft":
+            import torch
+
+            try:
+                loaded_teacher_cache = torch.load(Path(teacher_cache_arg), map_location="cpu", weights_only=True)
+            except Exception as exc:
+                reason = f"failed to load --teacher-cache ({teacher_cache_arg}) with weights_only=True: {exc}"
+                print(f"INPUT ERROR: {reason}", file=sys.stderr)
+                manifest_mod.append_event(
+                    run_dir, manifest, "heal", status="error", audit_from=audit_from, trigger=t,
+                    pairs=len(pairs), error=reason, mixing=mixing, policy=policy, trained=False,
+                )
+                return 2
+            if not isinstance(loaded_teacher_cache, list) or len(loaded_teacher_cache) != len(pairs):
+                got_len = len(loaded_teacher_cache) if isinstance(loaded_teacher_cache, list) else type(loaded_teacher_cache).__name__
+                reason = (
+                    f"--teacher-cache length ({got_len}) must match final training pairs length "
+                    f"({len(pairs)}, including {len(pairs) - len(primary_pairs)} replay rows) (issue #1413)"
+                )
+                print(f"INPUT ERROR: {reason}", file=sys.stderr)
+                manifest_mod.append_event(
+                    run_dir, manifest, "heal", status="error", audit_from=audit_from, trigger=t,
+                    pairs=len(pairs), error=reason, mixing=mixing, policy=policy, trained=False,
+                )
+                return 2
         from transformers import AutoTokenizer
 
         # The model that gets trained is the edited one: the base is not broken, so there is nothing to
@@ -19736,9 +19986,68 @@ def cmd_heal(args: argparse.Namespace) -> int:
                                       audit_from=audit_from, trigger=t, pairs=len(pairs),
                                       error=reason, mixing=mixing, policy=policy, trained=False)
             return 1
-        trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
-                                      batch_size=train_batch, seed=args.seed,
-                                      out_dir=run_dir / "heal" / "adapter")
+        train_kwargs: dict[str, Any] = {
+            "lr": args.lr,
+            "steps": args.steps,
+            "batch_size": train_batch,
+            "seed": args.seed,
+            "out_dir": run_dir / "heal" / "adapter",
+        }
+        if loss_mode_arg != "sft":
+            train_kwargs["loss_mode"] = loss_mode_arg
+            train_kwargs["teacher_cache"] = loaded_teacher_cache
+        if sft_lambda_arg > 0.0:
+            train_kwargs["sft_lambda"] = sft_lambda_arg
+        if coles_replay_record is not None:
+            train_kwargs["replay_record"] = coles_replay_record
+        if pre_heal_audit_rec is not None:
+            train_kwargs["pre_heal_refusal_audit"] = pre_heal_audit_rec
+        if lnp_eval_pairs is not None:
+            train_kwargs["lnp_pairs"] = lnp_eval_pairs
+            train_kwargs["lnp_parameter_scope"] = lnp_scope_arg
+            train_kwargs["lnp_max_samples"] = int(lnp_max_samples_arg) if lnp_max_samples_arg is not None else None
+        if delta_nll_eval_pairs is not None:
+            train_kwargs["delta_nll_pairs"] = delta_nll_eval_pairs
+        if deepspeed_config_arg:
+            train_kwargs["deepspeed_config"] = Path(deepspeed_config_arg)
+
+        trained = heal_mod.train_lora(edited, tokenizer, pairs, **train_kwargs)
+        lnp_summary_for_manifest: dict[str, Any] | None = None
+        delta_nll_summary_for_manifest: dict[str, Any] | None = None
+        partial_freeze_for_manifest: dict[str, Any] | None = None
+        if isinstance(trained, dict):
+            # Persist full per-sample LNP & ΔNLL reports under heal/ and keep manifest compact & deduplicated (Minor #9).
+            raw_lnp = trained.pop("lnp", None)
+            if isinstance(raw_lnp, dict):
+                raw_lnp["measured_on"] = {
+                    "file": str(lnp_pairs_arg),
+                    "n_pairs": len(lnp_eval_pairs or []),
+                    "training_overlap": 0,
+                }
+                out_heal_dir = run_dir / "heal"
+                out_heal_dir.mkdir(parents=True, exist_ok=True)
+                lnp_file = out_heal_dir / "lnp_audit.json"
+                lnp_file.write_text(json.dumps(raw_lnp, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                lnp_summary_for_manifest = {
+                    "file": str(lnp_file),
+                    "measured_on": raw_lnp["measured_on"],
+                    "before": {k: v for k, v in (raw_lnp.get("before") or {}).items() if k != "per_sample"},
+                    "after": {k: v for k, v in (raw_lnp.get("after") or {}).items() if k != "per_sample"},
+                    "comparison": raw_lnp.get("comparison"),
+                }
+            raw_nll = trained.pop("exclusive_knowledge_delta_nll", None)
+            if isinstance(raw_nll, dict):
+                out_heal_dir = run_dir / "heal"
+                out_heal_dir.mkdir(parents=True, exist_ok=True)
+                nll_file = out_heal_dir / "delta_nll_audit.json"
+                nll_file.write_text(json.dumps(raw_nll, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                delta_nll_summary_for_manifest = {
+                    "file": str(nll_file),
+                    **{k: v for k, v in raw_nll.items() if k != "top_worst_items"},
+                    "top_worst_count": len(raw_nll.get("top_worst_items") or []),
+                }
+            partial_freeze_for_manifest = trained.pop("partial_freeze_audit", None)
+            trained.pop("coles_replay", None)
         print(f"trained: {trained}")
 
     decision = None
@@ -19786,6 +20095,31 @@ def cmd_heal(args: argparse.Namespace) -> int:
                               # run chose, so the record can say what the training set carried and what the run
                               # did with it (issue #199).
                               mixing=mixing, policy=policy,
+                              **(
+                                  {"coles_replay": coles_replay_record}
+                                  if coles_replay_record is not None
+                                  else {}
+                              ),
+                              **(
+                                  {"sft_lambda": sft_lambda_arg, "loss_mode": loss_mode_arg}
+                                  if (sft_lambda_arg > 0.0 or loss_mode_arg != "sft")
+                                  else {}
+                              ),
+                              **(
+                                  {"lnp": locals().get("lnp_summary_for_manifest")}
+                                  if locals().get("lnp_summary_for_manifest") is not None
+                                  else {}
+                              ),
+                              **(
+                                  {"exclusive_knowledge_delta_nll": locals().get("delta_nll_summary_for_manifest")}
+                                  if locals().get("delta_nll_summary_for_manifest") is not None
+                                  else {}
+                              ),
+                              **(
+                                  {"partial_freeze_audit": locals().get("partial_freeze_for_manifest")}
+                                  if locals().get("partial_freeze_for_manifest") is not None
+                                  else {}
+                              ),
                               # The cap the trained model was read under is read at the moment of the load, so a
                               # run that trained nothing names no cap instead of the budget the environment asked
                               # for. The record also says whether that cap could constrain the placement, which it
@@ -26927,6 +27261,39 @@ def build_parser() -> argparse.ArgumentParser:
                         "only decides, which is what ablator owns by design")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--loss-mode", choices=["sft", "topk_kl", "topk_jsd"], default="sft",
+                   help="heal training loss mode (sft, topk_kl, or topk_jsd; issue #1128, #1413)")
+    p.add_argument("--sft-lambda", type=float, default=0.0,
+                   help="CoLES SFT stabilization weight paired with topk_kl / topk_jsd distillation to prevent "
+                        "pure-OPD loop collapse (arXiv:2612.40958; issue #1413)")
+    p.add_argument("--teacher-cache", default=None,
+                   help="path to cached teacher top-K logits (.pt) required by --loss-mode topk_kl|topk_jsd (#1413)")
+    p.add_argument("--replay-pairs", default=None,
+                   help="JSONL pool of diverse-format (code/json/function_call/dialogue) replay pairs for CoLES "
+                        "0.01%%-1%% anti-forgetting & Format-Hijacking prevention (arXiv:2612.40958; issue #1413)")
+    p.add_argument("--replay-ratio", type=float, default=0.0,
+                   help="target replay share in [0.0, 1.0) of the mixed Heal set (e.g. 0.0001 for 0.01%% "
+                        "or 0.01 for 1%%; filtered strictly against refusals and claim-verification data; issue #1413)")
+    p.add_argument("--allow-claim-verification-replay", action="store_true",
+                   help="opt-in override to keep TableGPT/SciRIFF-style claim-verification rows in replay pool "
+                        "(excluded by default because they can trigger refusal re-emergence; arXiv:2612.29203, #1413)")
+    p.add_argument("--measure-lnp", action="store_true",
+                   help="explicitly request CoLES Eq.3 Length-Normalized Plasticity (weight-update-free) before and "
+                        "after Heal training; requires held-out --lnp-pairs PATH disjoint from training pairs (#1413)")
+    p.add_argument("--lnp-pairs", default=None,
+                   help="held-out JSONL evaluation set D_test (disjoint from training pairs); enables CoLES Eq.3 LNP "
+                        "measurement before and after Heal training (arXiv:2612.40958; issue #1413)")
+    p.add_argument("--lnp-scope", choices=["trainable", "all_float"], default="trainable",
+                   help="parameter scope for CoLES Eq.3 LNP measurement (default: trainable LoRA params; "
+                        "all_float measures all resident floating-point params; issue #1413)")
+    p.add_argument("--lnp-max-samples", type=int, default=32,
+                   help="maximum held-out D_test pairs evaluated per LNP pass (default: 32; issue #1413)")
+    p.add_argument("--audit-delta-nll", default=None,
+                   help="JSONL of fact/knowledge items to audit per-item ΔNLL distribution (mean + worst tail) "
+                        "before and after Heal training (arXiv:2612.30467; issue #1413)")
+    p.add_argument("--deepspeed-config", default=None,
+                   help="optional declared external DeepSpeed JSON config to audit partial-freeze ZeRO-2 AdamW "
+                        "state-mismatch risks (declared-config audit only; arXiv:2612.40610, issue #1413)")
     add_batch_args(p)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--after-eval", default=None,

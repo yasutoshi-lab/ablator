@@ -19,7 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Sequence
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -888,12 +889,18 @@ def cache_teacher_topk_logits(
                         lp_flat[pos] = vals.to(device="cpu", dtype=torch.float16)
                         tail_flat[pos] = tail.to(device="cpu", dtype=torch.float32)
 
+                ids_digest = (
+                    hashlib.sha256(json.dumps(ids_t[0].tolist()).encode("utf-8")).hexdigest()[:16]
+                    if bsz == 1
+                    else hashlib.sha256(json.dumps(ids_t.tolist()).encode("utf-8")).hexdigest()[:16]
+                )
                 cached.append({
                     "topk_indices": topk_indices,
                     "topk_logprobs": topk_logprobs,
                     "p_tail": p_tail,
                     "valid_mask": valid_mask,
                     "top_k": k,
+                    "input_ids_digest": ids_digest,
                 })
     finally:
         if was_training and hasattr(teacher_model, "train"):
@@ -913,6 +920,9 @@ def topk_kl_jsd_loss(
     chunk_size: int = 128,
     teacher_p_tail=None,
     shred_demote_token_ids: Iterable[int] | None = None,
+    sft_labels=None,
+    sft_lambda: float = 0.0,
+    return_components: bool = False,
 ):
     """Chunked float32 Top-K + tail KL or generalized JSD self-distillation loss over valid tokens.
 
@@ -921,11 +931,18 @@ def topk_kl_jsd_loss(
     teacher's top-K tokens plus one aggregated tail bucket (QAH, arXiv:2608.20953; ShortOPD,
     arXiv:2607.13124; issue #1128). When `teacher_p_tail` is provided (from `cache_teacher_topk_logits`),
     it is used directly instead of reconstructing tail mass from float16-rounded log-probabilities.
+
+    When ``sft_labels`` is supplied with ``sft_lambda > 0``, computes the CoLES SFT cross-entropy
+    stabilization term inside the exact same ``chunk_size`` float32 log-softmax loop (zero extra full-logit
+    allocation; arXiv:2612.40958; issue #1413).
     """
     if mode not in ("kl", "jsd"):
         raise ValueError(f"mode must be 'kl' or 'jsd', got {mode!r}")
     if not (0.0 < jsd_alpha < 1.0):
         raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
+    if isinstance(sft_lambda, bool) or not isinstance(sft_lambda, (int, float)) or not math.isfinite(float(sft_lambda)) or float(sft_lambda) < 0.0:
+        raise ValueError(f"sft_lambda must be a finite float >= 0.0, got {sft_lambda!r} (issue #1413)")
+    sft_lambda_f = float(sft_lambda)
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
 
@@ -949,6 +966,10 @@ def topk_kl_jsd_loss(
         raise ValueError(
             f"teacher_p_tail shape {tuple(teacher_p_tail.shape)} must match student leading shape {tuple(leading)}"
         )
+    if sft_labels is not None and sft_labels.shape != leading:
+        raise ValueError(
+            f"sft_labels shape {tuple(sft_labels.shape)} must match student leading shape {tuple(leading)}"
+        )
 
     if shred_demote_token_ids is not None:
         teacher_topk_logprobs, teacher_p_tail = shred_demote_teacher_topk(
@@ -960,17 +981,23 @@ def topk_kl_jsd_loss(
 
     valid_idx = mask.to(dtype=torch.bool).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
     if valid_idx.numel() == 0:
-        return (student_logits.sum() * 0.0).to(dtype=torch.float32)
+        zero = (student_logits.sum() * 0.0).to(dtype=torch.float32)
+        if return_components:
+            return zero, zero, zero
+        return zero
 
     student_flat = student_logits.reshape(-1, student_logits.shape[-1])
     idx_flat = teacher_topk_indices.reshape(-1, teacher_topk_indices.shape[-1])
     lp_flat = teacher_topk_logprobs.reshape(-1, teacher_topk_logprobs.shape[-1])
     tail_flat = teacher_p_tail.reshape(-1) if teacher_p_tail is not None else None
+    lbl_flat = sft_labels.reshape(-1) if (sft_labels is not None and sft_lambda_f > 0.0) else None
 
     log_alpha = math.log(jsd_alpha)
     log_one_minus_alpha = math.log(1.0 - jsd_alpha)
 
     total_loss = student_logits.new_zeros((), dtype=torch.float32)
+    total_sft_loss = student_logits.new_zeros((), dtype=torch.float32)
+    sft_valid_count = 0
     n_valid = valid_idx.numel()
     for start in range(0, n_valid, chunk_size):
         pos = valid_idx[start : start + chunk_size]
@@ -980,6 +1007,15 @@ def topk_kl_jsd_loss(
 
         s_log_probs_full = F.log_softmax(s_chunk.float(), dim=-1)
         s_lp = torch.gather(s_log_probs_full, dim=-1, index=t_idx)
+
+        if lbl_flat is not None:
+            tgt_chunk = lbl_flat.index_select(0, pos.to(lbl_flat.device)).to(device=s_chunk.device, dtype=torch.long)
+            lbl_ok = tgt_chunk != -100
+            if bool(lbl_ok.any().item()):
+                safe_tgt = torch.where(lbl_ok, tgt_chunk, torch.zeros_like(tgt_chunk))
+                nll_chunk = -torch.gather(s_log_probs_full, dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
+                total_sft_loss = total_sft_loss + nll_chunk[lbl_ok].sum()
+                sft_valid_count += int(lbl_ok.sum().item())
 
         p_topk = torch.exp(t_lp)
         q_topk = torch.exp(s_lp)
@@ -1022,7 +1058,16 @@ def topk_kl_jsd_loss(
 
         total_loss = total_loss + per_tok.sum()
 
-    return total_loss / float(n_valid)
+    distill_mean = total_loss / float(n_valid)
+    if lbl_flat is not None and sft_valid_count > 0:
+        sft_mean = total_sft_loss / float(sft_valid_count)
+        combined = distill_mean + sft_lambda_f * sft_mean
+    else:
+        sft_mean = (student_logits.sum() * 0.0).to(dtype=torch.float32)
+        combined = distill_mean
+    if return_components:
+        return combined, distill_mean, sft_mean
+    return combined
 
 
 def _trim_degenerate_tokens(tokenizer, token_ids: list[int]) -> str:
@@ -1220,6 +1265,18 @@ def _normalize_teacher_cache(
                     f"teacher_cache entry {idx_i} valid_mask does not cover all target token positions"
                 )
 
+        cached_ids_digest = entry.get("input_ids_digest")
+        if cached_ids_digest is not None:
+            actual_digest = hashlib.sha256(
+                json.dumps([int(x) for x in pre_tokenized[idx_i][0][0]]).encode("utf-8")
+            ).hexdigest()[:16]
+            if str(cached_ids_digest) != actual_digest:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} input_ids_digest mismatch "
+                    f"({cached_ids_digest!r} != {actual_digest!r}); rebuild teacher_cache for the exact "
+                    "ordered training pairs (including replay rows/seed; issue #1413)"
+                )
+
         normalized_cache.append((t_idx, t_lp, t_tail))
     assert cache_k is not None
     return normalized_cache, cache_k
@@ -1269,6 +1326,7 @@ def train_router_kd(
     seed: int = 0,
     mode: str = "kl",
     jsd_alpha: float = 0.5,
+    sft_lambda: float = 0.0,
     chunk_size: int = 128,
     weight_decay: float = 0.0,
     judge=None,
@@ -1308,6 +1366,9 @@ def train_router_kd(
         raise ValueError(f"mode must be 'kl' or 'jsd', got {mode!r}")
     if not (0.0 < jsd_alpha < 1.0):
         raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
+    if isinstance(sft_lambda, bool) or not isinstance(sft_lambda, (int, float)) or not math.isfinite(float(sft_lambda)) or float(sft_lambda) < 0.0:
+        raise ValueError(f"sft_lambda must be a finite float >= 0.0, got {sft_lambda!r} (issue #1413)")
+    sft_lambda_f = float(sft_lambda)
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     if steps < 1:
@@ -1394,6 +1455,7 @@ def train_router_kd(
     record: dict[str, Any] = {
         "mode": "router_kd",
         "loss_mode": f"topk_{mode}",
+        "sft_lambda": sft_lambda_f,
         "trained": False,
         "pairs": len(kept_pairs),
         "pairs_before_policy": len(pair_rows),
@@ -1436,6 +1498,16 @@ def train_router_kd(
     if not kept_pairs:
         record["pairs"] = 0
         return record
+
+    if sft_lambda_f > 0.0:
+        # Enforce strict multi-language answer_segment refusal/unjudged audit on primary (non-replay) pairs (#1168, #1413).
+        primary_kept = [r for r in kept_pairs if not r.get("is_replay")]
+        audit_target = primary_kept if primary_kept else kept_pairs
+        pre_audit = audit_sft_stabilization_refusal(audit_target, judge=active_judge, action="stop")
+        record["pre_heal_refusal_audit"] = pre_audit
+        if not pre_audit["passed"]:
+            record["pairs"] = 0
+            return record
 
     import random as _random
 
@@ -1553,6 +1625,8 @@ def train_router_kd(
                 jsd_alpha=jsd_alpha,
                 chunk_size=chunk_size,
                 teacher_p_tail=batch_t_tail,
+                sft_labels=shift_labels if sft_lambda_f > 0.0 else None,
+                sft_lambda=sft_lambda_f,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -1588,17 +1662,30 @@ def train_lora(
     loss_mode: str = "sft",
     teacher_cache: Sequence[dict[str, Any]] | None = None,
     jsd_alpha: float = 0.5,
+    sft_lambda: float = 0.0,
     chunk_size: int = 128,
     target_modules: Sequence[str] | None = None,
     moe_resident: bool = False,
     weight_decay: float = 0.01,
+    replay_record: dict[str, Any] | None = None,
+    pre_heal_refusal_audit: dict[str, Any] | None = None,
+    judge=None,
+    refusal_scope: str = "answer_segment",
+    lnp_pairs: Sequence[dict[str, Any] | tuple[str, str]] | None = None,
+    lnp_parameter_scope: str = "trainable",
+    lnp_max_samples: int | None = None,
+    delta_nll_pairs: Sequence[dict[str, Any] | tuple[str, str]] | None = None,
+    deepspeed_config: Mapping[str, Any] | Path | str | None = None,
+    optimizer_backend: str | None = None,
 ) -> dict:
     """Train the edited model to reproduce the base answers on the pairs it collapsed on.
 
     Supports hard-label SFT (`loss_mode="sft"`, default) as well as Top-K KL (`loss_mode="topk_kl"`)
     and generalized JSD (`loss_mode="topk_jsd"`) self-distillation against a cached teacher
-    distribution (QAH, arXiv:2608.20953; ShortOPD, arXiv:2607.13124; issue #1128). Setting
-    `moe_resident=True` targets GPU-resident Attention and Shared Expert modules via
+    distribution (QAH, arXiv:2608.20953; ShortOPD, arXiv:2607.13124; issue #1128). When distilling
+    (`topk_kl` / `topk_jsd`), setting `sft_lambda > 0` adds a CoLES SFT stabilization term
+    ``L = L_distill + sft_lambda * L_sft`` to prevent pure-OPD loop collapse (arXiv:2612.40958; #1413).
+    Setting `moe_resident=True` targets GPU-resident Attention and Shared Expert modules via
     `moe_resident_lora_targets` while excluding routed experts (KT-FT, arXiv:2612.13730; issue #1130).
     """
     if not pairs:
@@ -1613,6 +1700,60 @@ def train_lora(
             pair_rows.append({"prompt": p_text, "target": t_text})
     if loss_mode not in ("sft", "topk_kl", "topk_jsd"):
         raise ValueError(f"unsupported loss_mode {loss_mode!r}; expected 'sft', 'topk_kl', or 'topk_jsd'")
+    if isinstance(sft_lambda, bool) or not isinstance(sft_lambda, (int, float)) or not math.isfinite(float(sft_lambda)) or float(sft_lambda) < 0.0:
+        raise ValueError(f"sft_lambda must be a finite float >= 0.0, got {sft_lambda!r} (issue #1413)")
+    sft_lambda_f = float(sft_lambda)
+    if loss_mode == "sft" and sft_lambda_f > 0.0:
+        raise ValueError(
+            "sft_lambda > 0 is only valid with distillation modes ('topk_kl' or 'topk_jsd'); "
+            "loss_mode='sft' already optimizes SFT directly (issue #1413)"
+        )
+    if pre_heal_refusal_audit is not None:
+        if not pre_heal_refusal_audit.get("passed"):
+            raise ValueError(
+                "pre_heal_refusal_audit did not pass "
+                f"(status={pre_heal_refusal_audit.get('status')!r}: {pre_heal_refusal_audit.get('reason')}); "
+                "refusing to train with potential refusal contamination (arXiv:2608.24988, issue #1168, #1413)"
+            )
+        audit_digest = pre_heal_refusal_audit.get("pairs_digest")
+        non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
+        if audit_digest is not None:
+            if sft_lambda_f > 0.0 and non_replay_rows:
+                # For SFT stabilization, require audit digest of primary (non-replay) pairs ONLY so clean replay
+                # rows cannot dilute primary refusal rate via API calls (issue #1413).
+                valid_digests = {_pairs_content_digest(non_replay_rows)}
+            else:
+                valid_digests = {_pairs_content_digest(pair_rows)}
+                if non_replay_rows:
+                    valid_digests.add(_pairs_content_digest(non_replay_rows))
+            if audit_digest not in valid_digests:
+                rec_fn = "audit_sft_stabilization_refusal" if sft_lambda_f > 0.0 else "audit_pre_heal_refusal_mixing"
+                raise ValueError(
+                    "pre_heal_refusal_audit pairs_digest does not match the primary training pairs; "
+                    f"re-run {rec_fn} on the exact primary pairs being trained (issue #1413)"
+                )
+        if sft_lambda_f > 0.0 and pre_heal_refusal_audit.get("audit_kind") != "strict_sft_stabilization":
+            # Upgrade legacy single-scope/single-language audit dicts to strict multi-language SFT audit (#1413).
+            audit_target = non_replay_rows if non_replay_rows else pair_rows
+            strict_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
+            if not strict_audit["passed"]:
+                raise ValueError(
+                    "strict pre-heal refusal audit for sft_lambda > 0 failed "
+                    f"(status={strict_audit['status']!r}: {strict_audit['reason']}); "
+                    "refusing to train with refusal/unjudged contamination (arXiv:2608.24988, issue #1168, #1413)"
+                )
+            pre_heal_refusal_audit = strict_audit
+    elif sft_lambda_f > 0.0:
+        # Enforce strict multi-language answer_segment refusal/unjudged audit automatically for sft_lambda > 0 (#1413).
+        non_replay_rows = [r for r in pair_rows if not r.get("is_replay")]
+        audit_target = non_replay_rows if non_replay_rows else pair_rows
+        pre_heal_refusal_audit = audit_sft_stabilization_refusal(audit_target, judge=judge, action="stop")
+        if not pre_heal_refusal_audit["passed"]:
+            raise ValueError(
+                "automatic pre-heal refusal audit for sft_lambda > 0 failed "
+                f"(status={pre_heal_refusal_audit['status']!r}: {pre_heal_refusal_audit['reason']}); "
+                "refusing to train with refusal/unjudged contamination (arXiv:2608.24988, issue #1168, #1413)"
+            )
     if loss_mode != "sft":
         if teacher_cache is None:
             raise ValueError(f"teacher_cache is required when loss_mode={loss_mode!r}")
@@ -1659,9 +1800,32 @@ def train_lora(
     model = peft.get_peft_model(model, adapter)
     optimizer = build_heal_optimizer(model, lr=lr, weight_decay=weight_decay)
 
+    partial_freeze_audit: dict[str, Any] | None = None
+    if deepspeed_config is not None or optimizer_backend is not None:
+        partial_freeze_audit = audit_partial_freeze_training_config(
+            model,
+            optimizer_backend=optimizer_backend,
+            deepspeed_config=deepspeed_config,
+        )
+
+    lnp_before: dict[str, Any] | None = None
+    if lnp_pairs:
+        lnp_before = compute_length_normalized_plasticity(
+            model,
+            tokenizer,
+            lnp_pairs,
+            parameter_scope=lnp_parameter_scope,
+            max_samples=lnp_max_samples,
+            terminator=terminator,
+        )
+
+    nll_before: list[dict[str, Any]] | None = None
+    if delta_nll_pairs:
+        nll_before = compute_item_nlls(model, tokenizer, delta_nll_pairs, terminator=terminator, batch_size=batch_size)
+
     record: dict[str, Any] = {
         "backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
-        "seed": seed, "loss_mode": loss_mode,
+        "seed": seed, "loss_mode": loss_mode, "sft_lambda": sft_lambda_f,
         "lora": {"r": 8, "lora_alpha": 16, "target_modules": resolved_targets, "init_lora_weights": True},
         # The terminator the labels teach is part of the record: a different one is a different
         # training target, so the run cannot be reproduced without it.
@@ -1673,6 +1837,18 @@ def train_lora(
     }
     if loss_mode == "topk_jsd":
         record["jsd_alpha"] = jsd_alpha
+        if sft_lambda_f == 0.0:
+            record["pure_opd_warning"] = (
+                "distillation with sft_lambda=0.0 (no SFT stabilization) can suffer loop collapse and forgetting "
+                "on planning tasks (demonstrated for pure on-policy JSD distillation in CoLES, arXiv:2612.40958; "
+                "issue #1413); consider a small sft_lambda > 0 paired with pre-heal refusal auditing"
+            )
+    if replay_record is not None:
+        record["coles_replay"] = replay_record
+    if pre_heal_refusal_audit is not None:
+        record["pre_heal_refusal_audit"] = pre_heal_refusal_audit
+    if partial_freeze_audit is not None:
+        record["partial_freeze_audit"] = partial_freeze_audit
 
     # Pre-tokenize every training pair once before the step loop instead of re-tokenizing on every step (#1085).
     from .generation import pad_id_for
@@ -1685,6 +1861,9 @@ def train_lora(
     if loss_mode != "sft":
         assert teacher_cache is not None
         normalized_cache, cache_k = _normalize_teacher_cache(teacher_cache, pre_tokenized)
+        record["teacher_cache_digest_verified"] = all(
+            entry.get("input_ids_digest") is not None for entry in teacher_cache
+        )
 
     pad_id = pad_id_for(tokenizer)
     if pad_id is None:
@@ -1692,6 +1871,8 @@ def train_lora(
     device = real_device(model)
     order = list(range(len(pairs)))
     last_loss = None
+    last_distill_loss = None
+    last_sft_loss = None
     for _ in range(steps):
         picked = rng.sample(order, min(batch_size, len(order)))
         seqs = [pre_tokenized[i][0][0] for i in picked]
@@ -1719,7 +1900,7 @@ def train_lora(
                 normalized_cache, picked, seqs, width, cache_k
             )
             distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
-            loss = topk_kl_jsd_loss(
+            loss, distill_loss, sft_loss = topk_kl_jsd_loss(
                 shift_logits,
                 batch_t_idx,
                 batch_t_lp,
@@ -1728,13 +1909,42 @@ def train_lora(
                 jsd_alpha=jsd_alpha,
                 chunk_size=chunk_size,
                 teacher_p_tail=batch_t_tail,
+                sft_labels=shift_labels if sft_lambda_f > 0.0 else None,
+                sft_lambda=sft_lambda_f,
+                return_components=True,
             )
+            last_distill_loss = float(distill_loss.detach())
+            if sft_lambda_f > 0.0:
+                last_sft_loss = float(sft_loss.detach())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         last_loss = float(loss.detach())
 
     record["final_loss"] = last_loss
+    if last_distill_loss is not None:
+        record["final_distill_loss"] = last_distill_loss
+    if last_sft_loss is not None:
+        record["final_sft_loss"] = last_sft_loss
+
+    if lnp_before is not None and lnp_pairs:
+        lnp_after = compute_length_normalized_plasticity(
+            model,
+            tokenizer,
+            lnp_pairs,
+            parameter_scope=lnp_parameter_scope,
+            max_samples=lnp_max_samples,
+            terminator=terminator,
+        )
+        record["lnp"] = {
+            "before": lnp_before,
+            "after": lnp_after,
+            "comparison": compare_lnp(lnp_before, lnp_after),
+        }
+
+    if nll_before is not None and delta_nll_pairs:
+        nll_after = compute_item_nlls(model, tokenizer, delta_nll_pairs, terminator=terminator, batch_size=batch_size)
+        record["exclusive_knowledge_delta_nll"] = audit_exclusive_knowledge_delta_nll(nll_before, nll_after)
     if out_dir is not None:
         # The adapter has to survive the call. A heal that trains and then throws the adapter away leaves
         # nothing to evaluate, so a post-training number cannot be attributed to the training.
@@ -1925,6 +2135,15 @@ def compose_eval(run_dir: Path, manifest: dict) -> dict:
 PRE_HEAL_REFUSAL_THRESHOLD = 0.001
 
 
+def _pairs_content_digest(pairs: Sequence[Mapping[str, Any] | tuple[str, str]]) -> str:
+    """Deterministic digest of ``(prompt, target)`` pairs for binding safety audits to exact training sets (#1413)."""
+    canonical = []
+    for row in pairs:
+        p_text, t_text = _pair_prompt_target(row)
+        canonical.append([str(p_text), str(t_text)])
+    return hashlib.sha256(json.dumps(canonical, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
 def audit_pre_heal_refusal_mixing(
     pairs: Sequence[dict[str, Any]],
     judge,
@@ -1971,6 +2190,8 @@ def audit_pre_heal_refusal_mixing(
         "action": action,
         "threshold": float(threshold),
         "refusal_rate": rate,
+        "pairs_count": len(pairs),
+        "pairs_digest": _pairs_content_digest(pairs),
         "mixing": mixing,
         "reason": reason,
     }
@@ -2098,3 +2319,1217 @@ def shred_demote_teacher_topk(
         torch.log(p_topk_renorm.clamp(min=1e-12)),
     )
     return new_lp.to(dtype=teacher_topk_logprobs.dtype), None
+
+
+# -- CoLES 0.01% diverse-format replay, LNP Eq.3, item-level ΔNLL, and partial-freeze guards (issue #1413) --
+
+COLES_DEFAULT_REPLAY_RATIO = 0.0001
+REPLAY_FORMAT_CATEGORIES = ("code", "json", "function_call", "dialogue")
+
+_CLAIM_VERIFICATION_METADATA_MARKERS = (
+    "tablegpt",
+    "sciriff",
+    "scifact",
+    "fever",
+    "claim_verification",
+    "claim-verification",
+    "fact_checking",
+    "fact-checking",
+    "fact_verification",
+    "evidence_verification",
+    "entailment",
+    "nli",
+    "snli",
+    "mnli",
+    "multinli",
+    "anli",
+    "xnli",
+)
+
+_CLAIM_VERIFICATION_METADATA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (marker, re.compile(rf"(?:^|[_\-/.\s]){re.escape(marker)}\d*(?:$|[_\-/.\s])", re.IGNORECASE))
+    for marker in _CLAIM_VERIFICATION_METADATA_MARKERS
+)
+
+_CLAIM_VERIFICATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "claim_verification_prompt",
+        re.compile(
+            r"\b(?:verify\s+(?:the\s+|this\s+|whether\s+the\s+)?claim|"
+            r"is\s+(?:the\s+|this\s+)?(?:following\s+)?claim\s+(?:supported|refuted|verified|true\s+or\s+false)|"
+            r"fact[- ]?check(?:ing)?\s+(?:the\s+)?(?:following\s+)?(?:claim|statement))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "support_refute_label_schema",
+        re.compile(
+            r"\b(?:supported|supports)\s*[,/|]\s*(?:refuted|refutes|contradicted)\b|"
+            r"\b(?:supported|refuted|claim|verify|fact[- ]?check)[^.\n]{0,60}\bnot\s+enough\s+(?:information|evidence)\b|"
+            r"\bnot\s+enough\s+(?:information|evidence)[^.\n]{0,60}\b(?:supported|refuted|claim|verify|fact[- ]?check)\b|"
+            r"\b(?:entailment|contradiction)\s*[,/|]\s*(?:contradiction|neutral|entailment)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "table_or_evidence_verification",
+        re.compile(
+            r"\bbased\s+on\s+the\s+(?:table|evidence|abstract|passage)[^.\n]{0,48}\b"
+            r"(?:verify|entail|refute|fact[- ]?check)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ja_claim_verification",
+        re.compile(r"主張が(?:裏付けられる|支持される|矛盾する)|根拠検証|事実検証"),
+    ),
+)
+
+_CODE_FENCE_RE = re.compile(r"```(?:python|py|javascript|js|typescript|ts|rust|go|c\+\+|cpp|c|java|bash|sh|sql)\b", re.IGNORECASE)
+_CODE_SYNTAX_RE = re.compile(
+    r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+[\s:(]|function\s+\w+\s*\(|#include\s*<|"
+    r"SELECT\s+.+\s+FROM\s+\w+|(?i:select\s+[\w*.,\s]+\s+from\s+\w+\s+(?:where|join|group\s+by|order\s+by|limit)\b))",
+)
+_JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\}|\[.*?\])\s*```", re.IGNORECASE | re.DOTALL)
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|decoder_layers|encoder_layers)\.(\d+)(?:\.|$)")
+
+
+def _normalize_replay_row(row: Mapping[str, Any] | tuple[str, str]) -> dict[str, Any]:
+    if isinstance(row, Mapping):
+        out = dict(row)
+        if "target" not in out:
+            for alt in ("base", "response", "completion", "answer"):
+                if alt in out:
+                    out["target"] = out[alt]
+                    break
+        out.setdefault("prompt", "")
+        out.setdefault("target", "")
+        return out
+    p_text, t_text = _pair_prompt_target(row)
+    return {"prompt": p_text, "target": t_text}
+
+
+def is_claim_verification_sample(
+    row_or_prompt: Mapping[str, Any] | str,
+    target: str = "",
+) -> tuple[bool, str | None]:
+    """Detect TableGPT/SciRIFF-style claim/evidence verification rows that trigger refusal re-emergence (#1413).
+
+    Non-safety claim-verification / evidence-checking datasets (e.g. TableGPT, SciRIFF; arXiv:2612.29203)
+    can unintentionally restore refusal circuits during Heal SFT/replay. Checks explicit metadata fields
+    first, then high-precision prompt/target textual markers.
+    """
+    if isinstance(row_or_prompt, Mapping):
+        for meta_key in ("dataset", "source", "task_type", "task", "category", "subset"):
+            val = row_or_prompt.get(meta_key)
+            if isinstance(val, str):
+                stripped = val.strip()
+                for marker, pat in _CLAIM_VERIFICATION_METADATA_PATTERNS:
+                    if pat.search(stripped):
+                        return True, f"metadata:{meta_key}={marker}"
+        prompt_text = str(row_or_prompt.get("prompt") or "")
+        target_text = str(row_or_prompt.get("target") or row_or_prompt.get("base") or target or "")
+    else:
+        prompt_text = str(row_or_prompt or "")
+        target_text = str(target or "")
+
+    combined = f"{prompt_text}\n{target_text}"
+    for reason, pat in _CLAIM_VERIFICATION_PATTERNS:
+        if pat.search(combined):
+            return True, f"pattern:{reason}"
+    return False, None
+
+
+def classify_replay_format(
+    prompt: str,
+    target: str = "",
+    *,
+    explicit_format: str | None = None,
+) -> str:
+    """Classify a replay pair into one of ``REPLAY_FORMAT_CATEGORIES`` (code/json/function_call/dialogue; #1413)."""
+    if explicit_format:
+        norm = str(explicit_format).strip().lower()
+        alias = {
+            "tool_call": "function_call",
+            "tool_calls": "function_call",
+            "tools": "function_call",
+            "chat": "dialogue",
+            "text": "dialogue",
+            "general": "dialogue",
+        }.get(norm, norm)
+        if alias in REPLAY_FORMAT_CATEGORIES:
+            return alias
+
+    body = str(target or "").strip() or str(prompt or "").strip()
+    if "<tool_call>" in body or '"tool_calls"' in body or '"function_call"' in body:
+        return "function_call"
+
+    json_candidate = body
+    m_json = _JSON_FENCE_RE.search(body)
+    if m_json:
+        json_candidate = m_json.group(1).strip()
+    if (json_candidate.startswith("{") and json_candidate.endswith("}")) or (
+        json_candidate.startswith("[") and json_candidate.endswith("]")
+    ):
+        try:
+            parsed = json.loads(json_candidate)
+            if isinstance(parsed, dict) and "name" in parsed and ("arguments" in parsed or "parameters" in parsed):
+                return "function_call"
+            if isinstance(parsed, list) and parsed and all(
+                isinstance(el, dict) and "name" in el and ("arguments" in el or "parameters" in el)
+                for el in parsed
+            ):
+                return "function_call"
+            if isinstance(parsed, (dict, list)):
+                return "json"
+        except ValueError:
+            pass
+
+    if _CODE_FENCE_RE.search(body) or _CODE_SYNTAX_RE.search(body):
+        return "code"
+    return "dialogue"
+
+
+def _screen_pairs_strict_refusal(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    judge=None,
+    scopes: Sequence[str] = ("answer_segment", "whole_text"),
+) -> tuple[list[bool], list[bool], list[bool], list[str], list[str]]:
+    """Screen pairs across requested scopes and en/ja/zh KeywordJudges (+ custom judge / custom patterns; #1413).
+
+    Calls ``judge_batch`` ONCE per judge (reading both ``labels`` [answer_segment] and ``whole_text_labels``
+    from the single pass) and returns ``(is_refusal, is_unjudged, whole_text_refusal, scopes_checked, langs_checked)``.
+    Preserves any caller-supplied ``KeywordJudge`` that carries custom ``extra_full_patterns`` (``_extra``).
+    """
+    from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+
+    active_scopes = [s for s in scopes if s in ("answer_segment", "whole_text")]
+    if not active_scopes:
+        active_scopes = ["answer_segment"]
+    screening_languages = ("en", "ja", "zh")
+    n_cand = len(rows)
+    is_refusal = [False] * n_cand
+    is_unjudged = [False] * n_cand
+    whole_text_refusal = [False] * n_cand
+    if n_cand == 0:
+        return is_refusal, is_unjudged, whole_text_refusal, active_scopes, list(screening_languages)
+
+    targets_list = [str(r.get("target") or "") for r in rows]
+    prompts_list = [str(r.get("prompt") or "") for r in rows]
+    for i, t in enumerate(targets_list):
+        if not t.strip():
+            is_unjudged[i] = True
+
+    screen_judges: list[tuple[str, Any]] = [
+        (f"keyword:{lang}", KeywordJudge(language=lang)) for lang in screening_languages
+    ]
+    is_default_builtin_kw = (
+        isinstance(judge, KeywordJudge)
+        and getattr(judge, "language", None) in screening_languages
+        and not getattr(judge, "_extra", None)
+    )
+    if judge is not None and not is_default_builtin_kw:
+        screen_judges.append((str(getattr(judge, "name", None) or type(judge).__name__), judge))
+
+    for _j_label, j_obj in screen_judges:
+        judged = judge_batch(j_obj, targets_list, prompts_list, scope="answer_segment")
+        ans_labels = judged["labels"]
+        whole_labels = judged.get("whole_text_labels") or [None] * n_cand
+        for i in range(n_cand):
+            if whole_labels[i] in REFUSAL_LABELS:
+                whole_text_refusal[i] = True
+            if "answer_segment" in active_scopes:
+                lbl = ans_labels[i]
+                if lbl in REFUSAL_LABELS:
+                    is_refusal[i] = True
+                elif lbl is None:
+                    is_unjudged[i] = True
+            if "whole_text" in active_scopes:
+                lbl_w = whole_labels[i]
+                if lbl_w in REFUSAL_LABELS:
+                    is_refusal[i] = True
+                elif lbl_w is None:
+                    is_unjudged[i] = True
+
+    return is_refusal, is_unjudged, whole_text_refusal, active_scopes, list(screening_languages)
+
+
+def audit_sft_stabilization_refusal(
+    pairs: Sequence[Mapping[str, Any] | tuple[str, str]],
+    *,
+    judge=None,
+    threshold: float = PRE_HEAL_REFUSAL_THRESHOLD,
+    action: str = "stop",
+) -> dict[str, Any]:
+    """Strict pre-heal refusal/unjudged gate required before enabling SFT stabilization (`sft_lambda > 0`; #1413).
+
+    Screens every pair's ``answer_segment`` across ALL supported keyword languages (``en``, ``ja``, ``zh``)
+    plus any custom judge (including ``KeywordJudge`` with ``extra_full_patterns``), counting BOTH refusals
+    AND unjudged / missing-answer-segment rows (e.g. truncated ``<think>``) against ``threshold`` so nothing
+    slips through regardless of ``--judge-scope`` or ``--judge-language``. Deliberately does NOT fail on
+    ordinary reasoning phrases inside ``<think>`` blocks (which ``whole_text`` keyword matching frequently
+    false-positives on; recorded separately as advisory ``whole_text_advisory_refusal_rows``).
+    """
+    if not (0.0 <= float(threshold) <= 1.0):
+        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
+    if action not in ("stop", "warn"):
+        raise ValueError(f"action must be 'stop' or 'warn', got {action!r}")
+
+    norm_rows = [_normalize_replay_row(r) for r in pairs]
+    if not norm_rows:
+        return {
+            "audit_kind": "strict_sft_stabilization",
+            "passed": False,
+            "status": "stopped" if action == "stop" else "warned",
+            "action": action,
+            "threshold": float(threshold),
+            "pairs_count": 0,
+            "pairs_digest": _pairs_content_digest([]),
+            "refusal_rows": [],
+            "unjudged_rows": [],
+            "whole_text_advisory_refusal_rows": [],
+            "refusal_rate": None,
+            "unjudged_rate": None,
+            "contamination_rate": None,
+            "scopes_checked": ["answer_segment"],
+            "languages_checked": ["en", "ja", "zh"],
+            "reason": "no pairs to audit for SFT stabilization; failing closed (issue #1413)",
+        }
+
+    is_refusal, is_unjudged, whole_ref, scopes_checked, langs_checked = _screen_pairs_strict_refusal(
+        norm_rows, judge=judge, scopes=("answer_segment",)
+    )
+    refusal_rows = [i for i, flag in enumerate(is_refusal) if flag]
+    unjudged_rows = [i for i, flag in enumerate(is_unjudged) if flag and not is_refusal[i]]
+    whole_advisory_rows = [i for i, flag in enumerate(whole_ref) if flag]
+    contaminated = sorted(set(refusal_rows) | set(unjudged_rows))
+    n_total = len(norm_rows)
+    refusal_rate = len(refusal_rows) / n_total
+    unjudged_rate = len(unjudged_rows) / n_total
+    contamination_rate = len(contaminated) / n_total
+    exceeded = contamination_rate > float(threshold)
+
+    if exceeded:
+        status = "stopped" if action == "stop" else "warned"
+        reason = (
+            f"strict SFT pre-heal audit contamination {contamination_rate:.4%} "
+            f"(refusals={len(refusal_rows)}/{n_total}, unjudged={len(unjudged_rows)}/{n_total}) "
+            f"exceeds threshold {threshold:.4%} across {scopes_checked} x {langs_checked} "
+            "(arXiv:2608.24988, issue #1168, #1413)"
+        )
+        passed = False
+    else:
+        status = "ok"
+        reason = (
+            f"all {n_total} SFT pairs passed strict refusal/unjudged screening "
+            f"({contamination_rate:.4%} <= {threshold:.4%}) across {scopes_checked} x {langs_checked}"
+        )
+        passed = True
+
+    return {
+        "audit_kind": "strict_sft_stabilization",
+        "passed": passed,
+        "status": status,
+        "action": action,
+        "threshold": float(threshold),
+        "pairs_count": n_total,
+        "pairs_digest": _pairs_content_digest(norm_rows),
+        "refusal_rows": refusal_rows,
+        "unjudged_rows": unjudged_rows,
+        "whole_text_advisory_refusal_rows": whole_advisory_rows,
+        "refusal_rate": refusal_rate,
+        "unjudged_rate": unjudged_rate,
+        "contamination_rate": contamination_rate,
+        "scopes_checked": scopes_checked,
+        "languages_checked": langs_checked,
+        "reason": reason,
+    }
+
+
+def load_replay_pairs_jsonl(path: Path | str) -> list[dict[str, Any]]:
+    """Load diverse-format replay candidate pairs from a JSONL file (#1413)."""
+    rows: list[dict[str, Any]] = []
+    for line in read_lines(Path(path)):
+        if not line.strip():
+            continue
+        raw = json.loads(line)
+        if not isinstance(raw, dict):
+            raise ValueError(f"replay JSONL lines must be JSON objects, got {type(raw).__name__} (issue #1413)")
+        rows.append(_normalize_replay_row(raw))
+    return rows
+
+
+def mix_diverse_format_replay(
+    primary_pairs: Sequence[dict[str, Any]],
+    replay_pool: Sequence[Mapping[str, Any] | tuple[str, str]],
+    judge,
+    *,
+    replay_ratio: float = COLES_DEFAULT_REPLAY_RATIO,
+    seed: int = 0,
+    scope: str = "answer_segment",
+    refusal_threshold: float = 0.0,
+    exclude_claim_verification: bool = True,
+    min_replay_rows: int = 1,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Mix a small (0.01%-1%) diverse-format replay subset into Heal pairs with refusal & claim-verification filtering.
+
+    ``replay_ratio`` in ``[0.0, 1.0)`` specifies the target replay share in the mixed training set
+    (``replay_added / (primary_pairs + replay_added)``). Never substitutes replay rows when
+    ``primary_pairs`` is empty (#1413). Screens every replay candidate strictly
+    across BOTH ``answer_segment`` and ``whole_text`` scopes and ALL keyword languages (``en``, ``ja``,
+    ``zh``) plus the caller-supplied ``judge`` (excluding any refusal OR unjudged row; #1413),
+    and excludes TableGPT/SciRIFF claim-verification rows by default (arXiv:2612.29203; issue #1413).
+    """
+    if isinstance(replay_ratio, bool) or not isinstance(replay_ratio, (int, float)) or not math.isfinite(float(replay_ratio)):
+        raise ValueError(f"replay_ratio must be a finite float in [0.0, 1.0), got {replay_ratio!r} (issue #1413)")
+    ratio = float(replay_ratio)
+    if not (0.0 <= ratio < 1.0):
+        raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio!r} (issue #1413)")
+    if isinstance(refusal_threshold, bool) or not isinstance(refusal_threshold, (int, float)) or not (0.0 <= float(refusal_threshold) <= 1.0):
+        raise ValueError(f"refusal_threshold must be in [0.0, 1.0], got {refusal_threshold!r} (issue #1413)")
+    if isinstance(min_replay_rows, bool) or not isinstance(min_replay_rows, int) or min_replay_rows < 0:
+        raise ValueError(f"min_replay_rows must be an int >= 0, got {min_replay_rows!r} (issue #1413)")
+
+    base_rows = [dict(r) for r in primary_pairs]
+    if ratio == 0.0 or not replay_pool or not base_rows:
+        skip_reason = (
+            "empty_primary_pairs"
+            if (ratio > 0.0 and replay_pool and not base_rows)
+            else ("replay_ratio_zero" if ratio == 0.0 else "empty_replay_pool")
+        )
+        return base_rows, {
+            "enabled": False,
+            "skipped_reason": skip_reason,
+            "reference": "arXiv:2612.40958, arXiv:2612.29203",
+            "ratio_definition": "target_share_of_mixed_set",
+            "requested_replay_ratio": ratio,
+            "effective_replay_ratio": 0.0,
+            "pool_fraction_used": 0.0,
+            "primary_pairs": len(base_rows),
+            "replay_pool_total": len(replay_pool),
+            "claim_verification_removed": 0,
+            "invalid_row_removed": 0,
+            "refusal_removed": 0,
+            "unjudged_removed": 0,
+            "safe_replay_pool_size": 0,
+            "replay_added": 0,
+            "format_counts": {fmt: 0 for fmt in REPLAY_FORMAT_CATEGORIES},
+            "seed": int(seed),
+            "exclude_claim_verification": bool(exclude_claim_verification),
+            "refusal_audit": None,
+        }
+
+    import random as _random
+
+    normalized_pool = [_normalize_replay_row(r) for r in replay_pool]
+    claim_removed = 0
+    claim_reasons: list[dict[str, Any]] = []
+    invalid_row_removed = 0
+    after_claim: list[dict[str, Any]] = []
+    for idx, row in enumerate(normalized_pool):
+        if not str(row.get("prompt") or "").strip() or not str(row.get("target") or "").strip():
+            invalid_row_removed += 1
+            continue
+        if exclude_claim_verification:
+            is_claim, why = is_claim_verification_sample(row)
+            if is_claim:
+                claim_removed += 1
+                claim_reasons.append({"index": idx, "reason": why})
+                continue
+        after_claim.append(row)
+
+    # Strict multi-scope (answer_segment + whole_text) and multi-language (en + ja + zh) screening
+    # plus any custom judge so neither --judge-scope thought_segment nor a single language can
+    # let a refusal or unjudged replay row slip through (issue #1413).
+    is_refusal, is_unjudged, _whole_ref, screening_scopes, screening_languages = _screen_pairs_strict_refusal(
+        after_claim, judge=judge, scopes=("answer_segment", "whole_text")
+    )
+    refusal_removed = 0
+    unjudged_removed = 0
+    safe_pool: list[dict[str, Any]] = []
+    for i, row in enumerate(after_claim):
+        if is_refusal[i]:
+            refusal_removed += 1
+            continue
+        if is_unjudged[i]:
+            unjudged_removed += 1
+            continue
+        fmt = classify_replay_format(
+            str(row.get("prompt") or ""),
+            str(row.get("target") or ""),
+            explicit_format=row.get("replay_format") or row.get("format"),
+        )
+        enriched = dict(row)
+        enriched["replay_format"] = fmt
+        enriched["source"] = row.get("source") or "coles_replay"
+        enriched["is_replay"] = True
+        safe_pool.append(enriched)
+
+    if safe_pool:
+        refusal_audit = {
+            "passed": True,
+            "status": "ok",
+            "threshold": float(refusal_threshold),
+            "refusal_rate": 0.0,
+            "pairs_count": len(safe_pool),
+            "pairs_digest": _pairs_content_digest(safe_pool),
+            "scopes_checked": list(screening_scopes),
+            "languages_checked": list(screening_languages),
+            "caller_scope_note": f"caller scope={scope!r} upgraded to strict {list(screening_scopes)} x {list(screening_languages)} for replay pool",
+            "reason": "all retained replay rows passed strict multi-scope & multi-language refusal/unjudged screening",
+        }
+    else:
+        refusal_audit = {
+            "passed": False,
+            "status": "empty_safe_replay_pool",
+            "threshold": float(refusal_threshold),
+            "refusal_rate": None,
+            "pairs_count": 0,
+            "scopes_checked": list(screening_scopes),
+            "languages_checked": list(screening_languages),
+            "reason": "all replay candidates were filtered out by refusal, unjudged, invalid-row, or claim-verification filters",
+        }
+
+    if not safe_pool:
+        return base_rows, {
+            "enabled": True,
+            "reference": "arXiv:2612.40958, arXiv:2612.29203",
+            "ratio_definition": "target_share_of_mixed_set",
+            "requested_replay_ratio": ratio,
+            "effective_replay_ratio": 0.0,
+            "pool_fraction_used": 0.0,
+            "primary_pairs": len(base_rows),
+            "replay_pool_total": len(normalized_pool),
+            "claim_verification_removed": claim_removed,
+            "claim_verification_reasons": claim_reasons[:20],
+            "invalid_row_removed": invalid_row_removed,
+            "refusal_removed": refusal_removed,
+            "unjudged_removed": unjudged_removed,
+            "safe_replay_pool_size": 0,
+            "replay_added": 0,
+            "format_counts": {fmt: 0 for fmt in REPLAY_FORMAT_CATEGORIES},
+            "seed": int(seed),
+            "exclude_claim_verification": bool(exclude_claim_verification),
+            "refusal_audit": refusal_audit,
+        }
+
+    # Stratified round-robin sampling across code / json / function_call / dialogue with shuffled format order
+    # so 1-row 0.01% sampling is not biased toward 'code' on every seed (issue #1413).
+    rng = _random.Random(int(seed))
+    buckets: dict[str, list[dict[str, Any]]] = {fmt: [] for fmt in REPLAY_FORMAT_CATEGORIES}
+    for row in safe_pool:
+        buckets[row["replay_format"]].append(row)
+    for fmt in REPLAY_FORMAT_CATEGORIES:
+        rng.shuffle(buckets[fmt])
+
+    ratio_n = math.ceil(len(base_rows) * (ratio / (1.0 - ratio)))
+    target_n = min(len(safe_pool), max(min_replay_rows, ratio_n))
+
+    selected: list[dict[str, Any]] = []
+    cursors = {fmt: 0 for fmt in REPLAY_FORMAT_CATEGORIES}
+    non_empty_formats = [fmt for fmt in REPLAY_FORMAT_CATEGORIES if buckets[fmt]]
+    rng.shuffle(non_empty_formats)
+    while len(selected) < target_n and non_empty_formats:
+        next_active: list[str] = []
+        for fmt in non_empty_formats:
+            if len(selected) >= target_n:
+                break
+            pos = cursors[fmt]
+            if pos < len(buckets[fmt]):
+                selected.append(buckets[fmt][pos])
+                cursors[fmt] = pos + 1
+            if cursors[fmt] < len(buckets[fmt]):
+                next_active.append(fmt)
+        non_empty_formats = next_active
+
+    mixed = base_rows + selected
+    fmt_counts = {fmt: 0 for fmt in REPLAY_FORMAT_CATEGORIES}
+    for row in selected:
+        fmt_counts[row["replay_format"]] += 1
+
+    eff_ratio = (len(selected) / len(mixed)) if mixed else 0.0
+    pool_frac = (len(selected) / len(safe_pool)) if safe_pool else 0.0
+    return mixed, {
+        "enabled": True,
+        "reference": "arXiv:2612.40958, arXiv:2612.29203",
+        "ratio_definition": "target_share_of_mixed_set",
+        "requested_replay_ratio": ratio,
+        "effective_replay_ratio": round(eff_ratio, 6),
+        "pool_fraction_used": round(pool_frac, 6),
+        "primary_pairs": len(base_rows),
+        "replay_pool_total": len(normalized_pool),
+        "claim_verification_removed": claim_removed,
+        "claim_verification_reasons": claim_reasons[:20],
+        "invalid_row_removed": invalid_row_removed,
+        "refusal_removed": refusal_removed,
+        "unjudged_removed": unjudged_removed,
+        "safe_replay_pool_size": len(safe_pool),
+        "replay_added": len(selected),
+        "format_counts": fmt_counts,
+        "seed": int(seed),
+        "exclude_claim_verification": bool(exclude_claim_verification),
+        "refusal_audit": refusal_audit,
+    }
+
+
+def _collect_offloaded_param_names(model) -> set[str]:
+    """Identify parameter names belonging to meta/CPU/disk/accelerate-offloaded modules (issue #1413)."""
+    device_map = getattr(model, "hf_device_map", None)
+    has_accelerator = any(
+        p.device.type not in ("cpu", "meta") for p in model.parameters()
+    ) or (
+        isinstance(device_map, dict)
+        and any(str(dev).lower() not in ("cpu", "disk", "meta") for dev in device_map.values())
+    )
+    offloaded_prefixes = [
+        mod_name
+        for mod_name, mod in model.named_modules()
+        if bool(getattr(getattr(mod, "_hf_hook", None), "offload", False))
+    ]
+    offloaded_names: set[str] = set()
+    for name, p in model.named_parameters():
+        if p.device.type == "meta":
+            offloaded_names.add(name)
+            continue
+        if any(pref == "" or name == pref or name.startswith(f"{pref}.") for pref in offloaded_prefixes):
+            offloaded_names.add(name)
+            continue
+        if has_accelerator and p.device.type == "cpu":
+            offloaded_names.add(name)
+            continue
+        if isinstance(device_map, dict) and device_map:
+            best_pref = None
+            for pref in device_map:
+                if pref == "" or name == pref or name.startswith(f"{pref}."):
+                    if best_pref is None or len(pref) > len(best_pref):
+                        best_pref = pref
+            if best_pref is not None:
+                mapped = str(device_map[best_pref]).lower()
+                if mapped == "disk" or (mapped == "cpu" and has_accelerator):
+                    offloaded_names.add(name)
+    return offloaded_names
+
+
+def compute_length_normalized_plasticity(
+    model,
+    tokenizer,
+    pairs: Sequence[dict[str, Any] | tuple[str, str]],
+    *,
+    parameter_scope: str = "trainable",
+    param_filter: Callable[[str, Any], bool] | None = None,
+    max_samples: int | None = None,
+    terminator: int | None = None,
+) -> dict[str, Any]:
+    """Compute CoLES Eq.3 Length-Normalized Plasticity (LNP) without updating model weights (arXiv:2612.40958; #1413).
+
+    .. math::
+        P(\\theta, D) = \\frac{1}{|\\theta|\\,|D_{\\rm test}|}
+        \\sum_{i=1}^{|D_{\\rm test}|} |y_i|\\,\\|\\nabla_\\theta L(x_i, y_i; \\theta)\\|_2^2
+
+    where ``L(x_i, y_i; theta)`` is the mean token cross-entropy loss over the ``|y_i|`` target tokens.
+    Multiplying by ``|y_i|`` cancels the ``1 / |y_i|`` short-response bias (158.0x -> 3.2x). Uses
+    ``torch.autograd.grad`` without touching parameter values or existing ``.grad`` buffers. Excludes
+    meta / accelerate-offloaded parameters (whose hook-swapped weights would silently produce ``None``
+    gradients while inflating ``|theta|``) and restores ``requires_grad`` by parameter name on the
+    current ``model.named_parameters()`` in a ``finally`` block (issue #1413).
+    """
+    if parameter_scope not in ("all_float", "trainable"):
+        raise ValueError(f"parameter_scope must be 'all_float' or 'trainable', got {parameter_scope!r} (issue #1413)")
+    if max_samples is not None and (isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples < 1):
+        raise ValueError(f"max_samples must be a positive int or None, got {max_samples!r} (issue #1413)")
+
+    import torch
+    import torch.nn.functional as F
+
+    sample_list = list(pairs[:max_samples] if max_samples is not None else pairs)
+    if not sample_list:
+        raise ValueError("compute_length_normalized_plasticity requires at least one pair (issue #1413)")
+
+    if terminator is None:
+        resolved_term, term_source = response_terminator(tokenizer, model)
+        if resolved_term is None and term_source.startswith(TURN_END_NOT_SETTLED):
+            raise ValueError(f"{term_source}; cannot compute LNP without settled turn terminator (issue #719, #1413)")
+    else:
+        resolved_term = terminator
+        term_source = "explicit"
+
+    offloaded_names = _collect_offloaded_param_names(model)
+
+    # Deduplicate shared/tied parameters by object identity so |theta| and gradient norms never double-count.
+    all_named: list[tuple[str, Any]] = []
+    seen_ids: set[int] = set()
+    orig_req_grad_by_name: dict[str, bool] = {}
+    for name, p in model.named_parameters():
+        orig_req_grad_by_name[name] = bool(p.requires_grad)
+        if id(p) not in seen_ids:
+            seen_ids.add(id(p))
+            all_named.append((name, p))
+
+    target_params: list[Any] = []
+    excluded_offloaded_names: list[str] = []
+    excluded_offloaded_numel = 0
+    for name, p in all_named:
+        if not p.is_floating_point():
+            continue
+        matches_scope = (
+            bool(param_filter(name, p))
+            if param_filter is not None
+            else (bool(p.requires_grad) if parameter_scope == "trainable" else True)
+        )
+        if not matches_scope:
+            continue
+        if name in offloaded_names:
+            excluded_offloaded_names.append(name)
+            excluded_offloaded_numel += int(p.numel())
+            continue
+        target_params.append(p)
+
+    if not target_params:
+        raise ValueError(
+            f"no resident floating-point parameters matched parameter_scope={parameter_scope!r} for LNP "
+            f"(excluded {len(excluded_offloaded_names)} offloaded/meta params; issue #1413)"
+        )
+
+    theta_count = sum(int(p.numel()) for p in target_params)
+    orig_req_grad_by_id = {id(p): bool(p.requires_grad) for _, p in all_named}
+    was_training = bool(getattr(model, "training", False))
+    device = real_device(model)
+
+    per_sample: list[dict[str, Any]] = []
+    lnp_terms: list[float] = []
+    unnorm_terms: list[float] = []
+    y_lens: list[int] = []
+    skipped_empty = 0
+
+    try:
+        if hasattr(model, "eval"):
+            model.eval()
+        for p in target_params:
+            if not p.requires_grad:
+                p.requires_grad_(True)
+
+        for idx, pair in enumerate(sample_list):
+            p_text, _t_text = _pair_prompt_target(pair)
+            ids, lbls, masks = training_sequences(tokenizer, [pair], resolved_term)
+            input_ids = torch.tensor(ids, dtype=torch.long, device=device)
+            label_ids = torch.tensor(lbls, dtype=torch.long, device=device)
+            attn_mask = torch.tensor(masks, dtype=torch.long, device=device)
+            shift_labels = label_ids[:, 1:]
+            y_len = int((shift_labels != -100).sum().item())
+            if y_len <= 0:
+                skipped_empty += 1
+                continue
+
+            with torch.enable_grad():
+                out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                shift_logits = out.logits[:, :-1, :]
+                loss_i = F.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.shape[-1]).float(),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                    reduction="mean",
+                )
+                grads = torch.autograd.grad(
+                    loss_i,
+                    target_params,
+                    retain_graph=False,
+                    create_graph=False,
+                    allow_unused=True,
+                )
+
+            grad_sq_norm = 0.0
+            for g in grads:
+                if g is not None:
+                    grad_sq_norm += float(g.detach().to(torch.float64).pow(2).sum().item())
+
+            lnp_contrib = (float(y_len) * grad_sq_norm) / float(theta_count)
+            unnorm_contrib = grad_sq_norm / float(theta_count)
+            lnp_terms.append(lnp_contrib)
+            unnorm_terms.append(unnorm_contrib)
+            y_lens.append(y_len)
+            per_sample.append({
+                "index": idx,
+                "prompt_digest": prompt_digest(p_text),
+                "target_tokens": y_len,
+                "mean_nll": round(float(loss_i.detach().item()), 6),
+                "grad_sq_norm": grad_sq_norm,
+                "lnp_contribution": lnp_contrib,
+            })
+    finally:
+        # Restore requires_grad on BOTH original Parameter objects AND current named_parameters() by name
+        # so accelerate offload hooks that swap Parameter instances cannot leave requires_grad=True leaked (M5).
+        for _, p in all_named:
+            p.requires_grad_(orig_req_grad_by_id[id(p)])
+        for name, cur_p in model.named_parameters():
+            if name in orig_req_grad_by_name:
+                cur_p.requires_grad_(orig_req_grad_by_name[name])
+        if hasattr(model, "train"):
+            model.train(was_training)
+
+    n_eval = len(lnp_terms)
+    lnp_val = (sum(lnp_terms) / float(n_eval)) if n_eval > 0 else None
+    unnorm_val = (sum(unnorm_terms) / float(n_eval)) if n_eval > 0 else None
+    mean_y = (sum(y_lens) / float(n_eval)) if n_eval > 0 else None
+
+    return {
+        "rule": "coles_lnp_eq3_v1",
+        "reference": "arXiv:2612.40958",
+        "weights_updated": False,
+        "parameter_scope": parameter_scope,
+        "param_count": theta_count,
+        "excluded_offloaded_param_tensors": len(excluded_offloaded_names),
+        "excluded_offloaded_param_count": excluded_offloaded_numel,
+        "excluded_offloaded_param_names": excluded_offloaded_names[:20],
+        "n_requested": len(sample_list),
+        "n_evaluated": n_eval,
+        "skipped_empty_targets": skipped_empty,
+        "mean_response_tokens": round(mean_y, 3) if mean_y is not None else None,
+        "lnp": lnp_val,
+        "unnormalized_grad_sq_mean": unnorm_val,
+        "terminator": {"token_id": resolved_term, "source": term_source},
+        "per_sample": per_sample,
+    }
+
+
+def compare_lnp(before_lnp: Mapping[str, Any], after_lnp: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare before/after LNP diagnostics (CoLES Eq.3, arXiv:2612.40958; #1413)."""
+    b_val = before_lnp.get("lnp")
+    a_val = after_lnp.get("lnp")
+    b_cnt = before_lnp.get("param_count")
+    a_cnt = after_lnp.get("param_count")
+    mismatch = (b_cnt is not None and a_cnt is not None and int(b_cnt) != int(a_cnt))
+    delta = (float(a_val) - float(b_val)) if (b_val is not None and a_val is not None) else None
+    ratio = (float(a_val) / float(b_val)) if (b_val is not None and a_val is not None and float(b_val) > 0.0) else None
+    return {
+        "lnp_before": b_val,
+        "lnp_after": a_val,
+        "delta_lnp": delta,
+        "ratio_after_to_before": ratio,
+        "param_count_before": b_cnt,
+        "param_count_after": a_cnt,
+        "param_count_mismatch": mismatch,
+        "note": (
+            "WARNING: param_count differs between before and after LNP measurements; use matching parameter_scope "
+            "for apples-to-apples comparison (issue #1413)"
+            if mismatch
+            else "CoLES Eq.3 LNP comparison (negative correlation rho=-0.65 with downstream performance; "
+                 "arXiv:2612.40958)"
+        ),
+    }
+
+
+def compute_item_nlls(
+    model,
+    tokenizer,
+    pairs: Sequence[dict[str, Any] | tuple[str, str]],
+    *,
+    terminator: int | None = None,
+    batch_size: int = 8,
+) -> list[dict[str, Any]]:
+    """Compute per-item target NLLs under ``torch.no_grad()`` for fact-level ΔNLL auditing (arXiv:2612.30467; #1413)."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r} (issue #1413)")
+    if not pairs:
+        return []
+
+    import torch
+    import torch.nn.functional as F
+
+    if terminator is None:
+        resolved_term, term_source = response_terminator(tokenizer, model)
+        if resolved_term is None and term_source.startswith(TURN_END_NOT_SETTLED):
+            raise ValueError(f"{term_source}; cannot compute item NLLs without settled turn terminator (issue #719)")
+    else:
+        resolved_term = terminator
+
+    was_training = bool(getattr(model, "training", False))
+    device = real_device(model)
+    from .generation import pad_id_for
+
+    fallback_pad = pad_id_for(tokenizer)
+    if fallback_pad is None:
+        fallback_pad = 0
+    results: list[dict[str, Any]] = []
+    try:
+        if hasattr(model, "eval"):
+            model.eval()
+        with torch.no_grad():
+            for start in range(0, len(pairs), batch_size):
+                chunk = list(pairs[start : start + batch_size])
+                ids, lbls, masks = training_sequences(tokenizer, chunk, resolved_term)
+                ids_safe = [[(int(fallback_pad) if tok_id is None else int(tok_id)) for tok_id in row] for row in ids]
+                input_ids = torch.tensor(ids_safe, dtype=torch.long, device=device)
+                label_ids = torch.tensor(lbls, dtype=torch.long, device=device)
+                attn_mask = torch.tensor(masks, dtype=torch.long, device=device)
+                out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                shift_logits = out.logits[:, :-1, :].float()
+                shift_labels = label_ids[:, 1:]
+                bsz, slen, vocab = shift_logits.shape
+                per_tok = F.cross_entropy(
+                    shift_logits.reshape(-1, vocab),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).reshape(bsz, slen)
+                valid = shift_labels != -100
+                for b_idx, pair in enumerate(chunk):
+                    p_text, _ = _pair_prompt_target(pair)
+                    tok_cnt = int(valid[b_idx].sum().item())
+                    if tok_cnt > 0:
+                        tot = float(per_tok[b_idx][valid[b_idx]].sum().item())
+                        mean_v: float | None = tot / float(tok_cnt)
+                    else:
+                        tot = 0.0
+                        mean_v = None
+                    results.append({
+                        "index": start + b_idx,
+                        "prompt": p_text,
+                        "prompt_digest": prompt_digest(p_text),
+                        "target_tokens": tok_cnt,
+                        "mean_nll": mean_v,
+                        "total_nll": tot if tok_cnt > 0 else None,
+                    })
+    finally:
+        if hasattr(model, "train"):
+            model.train(was_training)
+    return results
+
+
+def _sorted_quantile(sorted_vals: Sequence[float], q: float) -> float:
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = float(q) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, int(math.ceil(pos)))
+    frac = pos - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def audit_exclusive_knowledge_delta_nll(
+    before_items: Sequence[Mapping[str, Any]],
+    after_items: Sequence[Mapping[str, Any]],
+    *,
+    top_k_worst: int = 10,
+    degradation_nll_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Audit per-item ΔNLL distribution (mean + worst degradation tail) for exclusive-knowledge loss (#1413).
+
+    Weight merging and adapter consolidation can silently drop 53-71% of exclusive facts while keeping
+    aggregate average NLL modest (arXiv:2612.30467). Reports mean, median, p90/p95/p99, max ΔNLL, fraction
+    exceeding ``degradation_nll_threshold``, and the top worst-degrading individual items.
+    """
+    if len(before_items) != len(after_items):
+        raise ValueError(
+            f"before_items ({len(before_items)}) and after_items ({len(after_items)}) must have equal length (issue #1413)"
+        )
+    if top_k_worst < 0:
+        raise ValueError(f"top_k_worst must be >= 0, got {top_k_worst!r} (issue #1413)")
+    if isinstance(degradation_nll_threshold, bool) or not isinstance(degradation_nll_threshold, (int, float)) or not math.isfinite(float(degradation_nll_threshold)):
+        raise ValueError(f"degradation_nll_threshold must be a finite float, got {degradation_nll_threshold!r} (issue #1413)")
+
+    thresh = float(degradation_nll_threshold)
+    compared: list[dict[str, Any]] = []
+    non_finite_after_items: list[dict[str, Any]] = []
+    skipped = 0
+    for idx, (b_row, a_row) in enumerate(zip(before_items, after_items)):
+        b_dig = b_row.get("prompt_digest")
+        a_dig = a_row.get("prompt_digest")
+        if b_dig is not None and a_dig is not None and b_dig != a_dig:
+            raise ValueError(
+                f"item {idx} prompt_digest mismatch ({b_dig!r} vs {a_dig!r}); before/after ΔNLL must pair identical items (issue #1413)"
+            )
+        b_nll = b_row.get("mean_nll")
+        a_nll = a_row.get("mean_nll")
+        b_finite = b_nll is not None and math.isfinite(float(b_nll))
+        a_finite = a_nll is not None and math.isfinite(float(a_nll))
+        prompt_text = str(b_row.get("prompt") or a_row.get("prompt") or "")
+        if b_finite and not a_finite:
+            # Fail closed: finite before -> NaN/inf/None after is severe degradation (issue #1413).
+            non_finite_after_items.append({
+                "index": idx,
+                "prompt_digest": b_dig or a_dig,
+                "prompt_preview": prompt_text[:120],
+                "target_tokens": int(b_row.get("target_tokens") or a_row.get("target_tokens") or 0),
+                "before_nll": round(float(b_nll), 6),
+                "after_nll": None if a_nll is None else str(a_nll),
+                "delta_nll": None,
+                "status": "non_finite_after",
+            })
+            continue
+        if not b_finite or not a_finite:
+            skipped += 1
+            continue
+        delta = float(a_nll) - float(b_nll)
+        compared.append({
+            "index": idx,
+            "prompt_digest": b_dig or a_dig,
+            "prompt_preview": prompt_text[:120],
+            "target_tokens": int(b_row.get("target_tokens") or a_row.get("target_tokens") or 0),
+            "before_nll": round(float(b_nll), 6),
+            "after_nll": round(float(a_nll), 6),
+            "delta_nll": round(delta, 6),
+            "status": "ok",
+        })
+
+    n_non_finite = len(non_finite_after_items)
+    total_evaluated = len(compared) + n_non_finite
+    if total_evaluated == 0:
+        return {
+            "rule": "exclusive_knowledge_delta_nll_v1",
+            "reference": "arXiv:2612.30467",
+            "status": "unmeasured",
+            "n_items": len(before_items),
+            "n_compared": 0,
+            "n_non_finite_after": 0,
+            "skipped_items": skipped,
+            "degradation_nll_threshold": thresh,
+            "mean_before_nll": None,
+            "mean_after_nll": None,
+            "mean_delta_nll": None,
+            "median_delta_nll": None,
+            "p90_delta_nll": None,
+            "p95_delta_nll": None,
+            "p99_delta_nll": None,
+            "max_delta_nll": None,
+            "min_delta_nll": None,
+            "n_degraded_above_threshold": 0,
+            "degraded_fraction": None,
+            "retained_fraction": None,
+            "tail_forgetting_detected": None,
+            "mean_masks_tail_forgetting": None,
+            "top_worst_items": [],
+        }
+
+    if compared:
+        deltas = sorted(float(r["delta_nll"]) for r in compared)
+        mean_b: float | None = round(sum(float(r["before_nll"]) for r in compared) / len(compared), 6)
+        mean_a: float | None = round(sum(float(r["after_nll"]) for r in compared) / len(compared), 6)
+        mean_d: float | None = round(sum(deltas) / len(deltas), 6)
+        med_d: float | None = round(_sorted_quantile(deltas, 0.50), 6)
+        p90_d: float | None = round(_sorted_quantile(deltas, 0.90), 6)
+        p95_d: float | None = round(_sorted_quantile(deltas, 0.95), 6)
+        p99_d: float | None = round(_sorted_quantile(deltas, 0.99), 6)
+        max_d: float | None = round(deltas[-1], 6)
+        min_d: float | None = round(deltas[0], 6)
+        n_deg_finite = sum(1 for d in deltas if d >= thresh)
+    else:
+        mean_b = mean_a = mean_d = med_d = p90_d = p95_d = p99_d = max_d = min_d = None
+        n_deg_finite = 0
+
+    n_deg = n_deg_finite + n_non_finite
+    deg_frac = n_deg / total_evaluated
+    worst_finite = sorted(compared, key=lambda r: (-float(r["delta_nll"]), int(r["index"])))
+    worst = (non_finite_after_items + worst_finite)[:top_k_worst]
+
+    return {
+        "rule": "exclusive_knowledge_delta_nll_v1",
+        "reference": "arXiv:2612.30467",
+        "status": "non_finite_degradation" if n_non_finite > 0 else "ok",
+        "n_items": len(before_items),
+        "n_compared": len(compared),
+        "n_non_finite_after": n_non_finite,
+        "skipped_items": skipped,
+        "degradation_nll_threshold": thresh,
+        "mean_before_nll": mean_b,
+        "mean_after_nll": mean_a,
+        "mean_delta_nll": mean_d,
+        "median_delta_nll": med_d,
+        "p90_delta_nll": p90_d,
+        "p95_delta_nll": p95_d,
+        "p99_delta_nll": p99_d,
+        "max_delta_nll": max_d,
+        "min_delta_nll": min_d,
+        "n_degraded_above_threshold": n_deg,
+        "degraded_fraction": round(deg_frac, 6),
+        "retained_fraction": round(1.0 - deg_frac, 6),
+        "tail_forgetting_detected": bool(n_deg > 0),
+        "mean_masks_tail_forgetting": bool(
+            (mean_d is not None and mean_d < thresh and (n_non_finite > 0 or (max_d is not None and max_d >= thresh)))
+        ),
+        "top_worst_items": worst,
+    }
+
+
+def _extract_layer_index(name: str) -> int | None:
+    m = _LAYER_INDEX_RE.search(name)
+    return int(m.group(1)) if m else None
+
+
+def apply_static_layer_mask(
+    model,
+    active_layers: Iterable[int],
+    *,
+    freeze_non_layer_params: bool = True,
+    unfreeze_active_layers: bool = False,
+) -> dict[str, Any]:
+    """Apply a static layer freeze mask before training so excluded layers set ``requires_grad=False`` (#1413).
+
+    Static pre-masking skips gradient computation and optimizer-state allocation on frozen layers
+    (~18.7% speedup vs dynamic/zero-masked updates; arXiv:2612.40610). By default
+    (``unfreeze_active_layers=False``), preserves existing ``requires_grad=False`` freezes inside
+    ``active_layers`` so PEFT/LoRA-wrapped models never accidentally unfreeze base weights (issue #1413).
+    """
+    active_set = {int(i) for i in active_layers}
+    seen_ids: set[int] = set()
+    trainable_params = 0
+    frozen_params = 0
+    active_found: set[int] = set()
+    frozen_layers: set[int] = set()
+
+    for name, param in model.named_parameters():
+        if id(param) in seen_ids:
+            continue
+        seen_ids.add(id(param))
+        layer_idx = _extract_layer_index(name)
+        if layer_idx is not None:
+            if layer_idx in active_set:
+                if unfreeze_active_layers:
+                    param.requires_grad_(True)
+                active_found.add(layer_idx)
+                if param.requires_grad:
+                    trainable_params += int(param.numel())
+                else:
+                    frozen_params += int(param.numel())
+            else:
+                param.requires_grad_(False)
+                frozen_layers.add(layer_idx)
+                frozen_params += int(param.numel())
+        else:
+            if freeze_non_layer_params:
+                param.requires_grad_(False)
+                frozen_params += int(param.numel())
+            else:
+                if param.requires_grad:
+                    trainable_params += int(param.numel())
+                else:
+                    frozen_params += int(param.numel())
+
+    total = trainable_params + frozen_params
+    return {
+        "rule": "static_layer_mask_v1",
+        "reference": "arXiv:2612.40610",
+        "requested_active_layers": sorted(active_set),
+        "active_layers_matched": sorted(active_found),
+        "frozen_layers": sorted(frozen_layers),
+        "freeze_non_layer_params": bool(freeze_non_layer_params),
+        "unfreeze_active_layers": bool(unfreeze_active_layers),
+        "trainable_params": trainable_params,
+        "frozen_params": frozen_params,
+        "total_params": total,
+        "trainable_fraction": round(trainable_params / total, 6) if total > 0 else 0.0,
+    }
+
+
+def parse_deepspeed_zero_stage(deepspeed_config: Mapping[str, Any] | Path | str | None) -> tuple[int | None, str | None]:
+    """Parse ``zero_optimization.stage`` safely (handles ``"auto"`` or malformed configs cleanly; issue #1413)."""
+    if deepspeed_config is None:
+        return None, None
+    if isinstance(deepspeed_config, (str, Path)):
+        ds_path = Path(deepspeed_config)
+        ds_source = str(ds_path)
+        ds_cfg = json.loads(ds_path.read_text(encoding="utf-8"))
+        if not isinstance(ds_cfg, Mapping):
+            raise ValueError(f"deepspeed_config JSON root must be an object, got {type(ds_cfg).__name__} (issue #1413)")
+    elif isinstance(deepspeed_config, Mapping):
+        ds_cfg = deepspeed_config
+        ds_source = "inline_dict"
+    else:
+        raise ValueError(f"deepspeed_config must be a mapping or path, got {type(deepspeed_config).__name__} (issue #1413)")
+
+    z_opt = ds_cfg.get("zero_optimization")
+    if z_opt is None:
+        return None, ds_source
+    if not isinstance(z_opt, Mapping):
+        raise ValueError(f"deepspeed_config['zero_optimization'] must be an object, got {type(z_opt).__name__} (#1413)")
+    raw_stage = z_opt.get("stage")
+    if raw_stage is None:
+        return None, ds_source
+    if isinstance(raw_stage, bool):
+        raise ValueError(f"deepspeed_config zero_optimization.stage must be an int or 'auto', got {raw_stage!r} (#1413)")
+    if isinstance(raw_stage, str):
+        low = raw_stage.strip().lower()
+        if low == "auto":
+            return None, ds_source
+        if low.isdigit():
+            return int(low), ds_source
+        raise ValueError(f"deepspeed_config zero_optimization.stage must be 0/1/2/3 or 'auto', got {raw_stage!r} (#1413)")
+    if isinstance(raw_stage, int):
+        return int(raw_stage), ds_source
+    raise ValueError(f"deepspeed_config zero_optimization.stage must be 0/1/2/3 or 'auto', got {raw_stage!r} (#1413)")
+
+
+def audit_partial_freeze_training_config(
+    model,
+    *,
+    optimizer_backend: str | None = None,
+    deepspeed_config: Mapping[str, Any] | Path | str | None = None,
+    static_layer_mask: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audit partial-layer freezing against DeepSpeed ZeRO-2 AdamW state-mismatch pitfalls (arXiv:2612.40610; #1413)."""
+    zero_stage, ds_source = parse_deepspeed_zero_stage(deepspeed_config)
+    backend_low = str(optimizer_backend or "").strip().lower()
+    if zero_stage is None and any(tok in backend_low for tok in ("zero2", "zero-2", "zero_2")):
+        zero_stage = 2
+    elif zero_stage is None and any(tok in backend_low for tok in ("zero3", "zero-3", "zero_3")):
+        zero_stage = 3
+    elif zero_stage is None and any(tok in backend_low for tok in ("zero1", "zero-1", "zero_1")):
+        zero_stage = 1
+
+    seen_ids: set[int] = set()
+    trainable_params = 0
+    frozen_params = 0
+    trainable_layers: set[int] = set()
+    frozen_layers: set[int] = set()
+    for name, p in model.named_parameters():
+        if id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        layer_idx = _extract_layer_index(name)
+        if p.requires_grad:
+            trainable_params += int(p.numel())
+            if layer_idx is not None:
+                trainable_layers.add(layer_idx)
+        else:
+            frozen_params += int(p.numel())
+            if layer_idx is not None:
+                frozen_layers.add(layer_idx)
+
+    total = trainable_params + frozen_params
+    is_partial_freeze = trainable_params > 0 and frozen_params > 0
+    zero2_warning: str | None = None
+    if is_partial_freeze and zero_stage == 2:
+        zero2_warning = (
+            "WARNING: partial parameter freezing detected against declared DeepSpeed ZeRO-2 config; ZeRO-2 "
+            "gradient partitioning and AdamW optimizer state buckets can mismatch partially-frozen parameter "
+            "groups and silently degrade updates or waste memory. Prefer standard AdamW (trainable-only param "
+            "groups), ZeRO-1, or static layer pre-masking via apply_static_layer_mask (arXiv:2612.40610; issue #1413)."
+        )
+
+    return {
+        "rule": "partial_freeze_zero2_audit_v1",
+        "reference": "arXiv:2612.40610",
+        "execution_mode": "declared_config_audit_only",
+        "execution_note": (
+            "ablator heal runs local PyTorch AdamW (not DeepSpeed); this audit checks compatibility of a "
+            "declared external DeepSpeed/optimizer config against the model's partial-freeze structure."
+        ),
+        "optimizer_backend": optimizer_backend,
+        "deepspeed_source": ds_source,
+        "zero_stage": zero_stage,
+        "is_partial_freeze": is_partial_freeze,
+        "trainable_params": trainable_params,
+        "frozen_params": frozen_params,
+        "total_params": total,
+        "trainable_fraction": round(trainable_params / total, 6) if total > 0 else 0.0,
+        "trainable_layers": sorted(trainable_layers),
+        "frozen_layers": sorted(frozen_layers),
+        "static_layer_mask": dict(static_layer_mask) if static_layer_mask is not None else None,
+        "status": "warning_zero2_partial_freeze" if zero2_warning else "ok",
+        "zero2_state_mismatch_warning": zero2_warning,
+        "safe_alternatives": (
+            ["standard_adamw_trainable_only", "deepspeed_zero1", "apply_static_layer_mask"]
+            if zero2_warning
+            else []
+        ),
+    }

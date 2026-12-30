@@ -198,11 +198,29 @@ def wrap_modules_with_nb_lora(
     alpha: float = 16.0,
     seed: int = 0,
     allowed_targets: Sequence[str] = NB_LORA_QKV_UP_TARGETS,
+    static_layer_mask: Sequence[int] | None = None,
 ) -> dict[str, NBLoRALinear]:
-    """Wrap matching ``nn.Linear`` modules with ``NBLoRALinear`` using their shared nullspace basis (#1174)."""
+    """Wrap matching ``nn.Linear`` modules with ``NBLoRALinear`` using their shared nullspace basis (#1174, #1413).
+
+    When ``static_layer_mask`` is supplied, it must be non-empty and only modules belonging to those layer
+    indices are wrapped (excluded layers stay statically frozen without adapter allocation; arXiv:2612.40610).
+    """
+    from .heal import _extract_layer_index
+
     allowed = set(allowed_targets)
+    layer_allow: set[int] | None = None
+    if static_layer_mask is not None:
+        layer_allow = {int(i) for i in static_layer_mask}
+        if not layer_allow:
+            raise ValueError("static_layer_mask must be non-empty when supplied (issue #1413)")
     wrapped: dict[str, NBLoRALinear] = {}
     for idx, (name, mod) in enumerate(named_linears.items()):
+        if layer_allow is not None:
+            layer_idx = _extract_layer_index(name)
+            if layer_idx is None or layer_idx not in layer_allow:
+                for p in mod.parameters():
+                    p.requires_grad_(False)
+                continue
         suffix = name.rsplit(".", 1)[-1]
         if suffix not in allowed or suffix not in bases_by_suffix:
             continue
@@ -210,3 +228,65 @@ def wrap_modules_with_nb_lora(
             mod, bases_by_suffix[suffix]["null_basis"], rank=rank, alpha=alpha, seed=int(seed) + idx,
         )
     return wrapped
+
+
+def merge_nb_lora_with_nll_audit(
+    model: nn.Module,
+    tokenizer,
+    wrapped_modules: Mapping[str, NBLoRALinear],
+    audit_pairs: Sequence[dict[str, Any] | tuple[str, str]],
+    *,
+    before_item_nlls: Sequence[Mapping[str, Any]] | None = None,
+    top_k_worst: int = 10,
+    degradation_nll_threshold: float = 0.5,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Merge ``NBLoRALinear`` modules in-place and audit per-item exclusive-knowledge ΔNLL vs base (arXiv:2612.30467; #1413).
+
+    Compares the merged post-adapter model against the pre-adapter base model (either via explicit
+    ``before_item_nlls`` or by evaluating the base weights with adapters temporarily zeroed before merging),
+    so the audit measures true adapter-induced exclusive-knowledge ΔNLL rather than merge rounding alone
+    (issue #1413). Also records ``merge_rounding_max_abs_delta_nll`` (unmerged vs merged).
+    """
+    from .heal import audit_exclusive_knowledge_delta_nll, compute_item_nlls
+
+    unmerged_nlls = compute_item_nlls(model, tokenizer, audit_pairs, batch_size=batch_size)
+    if before_item_nlls is not None:
+        base_nlls = list(before_item_nlls)
+    else:
+        saved_b = {name: nb_mod.lora_B.detach().clone() for name, nb_mod in wrapped_modules.items()}
+        try:
+            with torch.no_grad():
+                for nb_mod in wrapped_modules.values():
+                    nb_mod.lora_B.zero_()
+            base_nlls = compute_item_nlls(model, tokenizer, audit_pairs, batch_size=batch_size)
+        finally:
+            with torch.no_grad():
+                for name, nb_mod in wrapped_modules.items():
+                    nb_mod.lora_B.copy_(saved_b[name])
+
+    merged_names: list[str] = []
+    for name, nb_mod in wrapped_modules.items():
+        nb_mod.merge_into_base()
+        merged_names.append(name)
+    after_nlls = compute_item_nlls(model, tokenizer, audit_pairs, batch_size=batch_size)
+    audit = audit_exclusive_knowledge_delta_nll(
+        base_nlls,
+        after_nlls,
+        top_k_worst=top_k_worst,
+        degradation_nll_threshold=degradation_nll_threshold,
+    )
+    rounding = audit_exclusive_knowledge_delta_nll(
+        unmerged_nlls,
+        after_nlls,
+        top_k_worst=0,
+        degradation_nll_threshold=degradation_nll_threshold,
+    )
+    audit["merged_modules"] = merged_names
+    audit["comparison_baseline"] = "explicit_before_item_nlls" if before_item_nlls is not None else "pre_adapter_base_weights"
+    audit["merge_rounding_max_abs_delta_nll"] = (
+        max(abs(rounding["max_delta_nll"] or 0.0), abs(rounding["min_delta_nll"] or 0.0))
+        if rounding.get("n_compared")
+        else None
+    )
+    return audit
