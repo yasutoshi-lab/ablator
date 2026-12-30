@@ -206,12 +206,10 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
         # issue #698), so it is taken away rather than left beside the new table (PR #770 review round 1).
         out_path.unlink(missing_ok=True)
         return None
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         out_path.unlink(missing_ok=True)
         return None
 

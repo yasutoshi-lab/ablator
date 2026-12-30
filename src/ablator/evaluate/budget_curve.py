@@ -995,12 +995,10 @@ def plot_budget_curve(
         dest.unlink(missing_ok=True)
         return None
 
-    try:
-        import matplotlib
+    from ..environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         dest.unlink(missing_ok=True)
         return None
 
