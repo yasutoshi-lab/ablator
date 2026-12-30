@@ -12,6 +12,9 @@ set -uo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST_NAME="manifest.yaml"
+# Headless pipeline: ignore Jupyter/Colab inherited MPLBACKEND (e.g. module://matplotlib_inline.backend_inline)
+# which causes `import matplotlib` to raise ValueError inside an isolated .venv (issue #1456).
+export MPLBACKEND=Agg
 
 # Pipeline order. `extract` is the pair [1][2], so it answers to 1, 2 and 1-2.
 PHASES=(provenance extract edit eval export report publish)
@@ -1371,7 +1374,7 @@ if [ "$FALLBACK_ON" = 1 ]; then
   echo "  offload fallback: on (${FALLBACK_REASON}; ABULATOR_MAX_MEMORY=${FALLBACK_MAX_MEMORY})"
 fi
 echo "  report out: ${OUT}"
-if [ "$DRY_RUN" != 1 ] && [ -d "$REPO_DIR/.venv" ] && ! (cd "$REPO_DIR" && uv run --no-sync python -c 'import matplotlib' > /dev/null 2>&1); then
+if [ "$DRY_RUN" != 1 ] && [ -d "$REPO_DIR/.venv" ] && ! (cd "$REPO_DIR" && MPLBACKEND=Agg uv run --no-sync python -c 'import matplotlib' > /dev/null 2>&1); then
   echo "  graph output: matplotlib is not installed, so report printed no figure (--setup dev adds it)"
 fi
 if [ -n "$EVAL_DECISION" ]; then

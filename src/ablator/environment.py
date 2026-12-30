@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -626,3 +627,31 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
         "missing_kernels": missing,
         "warning": warning,
     }
+
+
+_MPL_IMPORT_LOCK = threading.Lock()
+
+
+def import_matplotlib_pyplot() -> Any | None:
+    """Import ``matplotlib.pyplot`` with the headless ``Agg`` backend (issue #1456).
+
+    Jupyter and Google Colab kernels export ``MPLBACKEND=module://matplotlib_inline.backend_inline``,
+    which causes ``import matplotlib`` to raise ``ValueError`` before ``matplotlib.use("Agg")`` can
+    execute when running inside an isolated virtualenv that lacks ``matplotlib_inline``.
+    """
+    with _MPL_IMPORT_LOCK:
+        prev_backend = os.environ.get("MPLBACKEND")
+        os.environ["MPLBACKEND"] = "Agg"
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            return None
+        finally:
+            if prev_backend is None:
+                os.environ.pop("MPLBACKEND", None)
+            else:
+                os.environ["MPLBACKEND"] = prev_backend
+        return plt

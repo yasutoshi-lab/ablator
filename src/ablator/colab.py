@@ -1029,6 +1029,7 @@ def build_remote_driver_script(
         "}",
         'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
         "export PYTHONUNBUFFERED=1",
+        "export MPLBACKEND=Agg",
     ]
     if source_commit and re.fullmatch(r"[0-9a-fA-F]{40}", source_commit):
         lines.append(f"export ABLATOR_SOURCE_COMMIT={shlex.quote(source_commit.lower())}")
@@ -1646,11 +1647,14 @@ def main() -> None:
     try:
         log_fp = open(log_file, "wb")
         try:
+            driver_env = os.environ.copy()
+            driver_env["MPLBACKEND"] = "Agg"
             proc = subprocess.Popen(
                 ["bash", CFG["driver_script_path"]],
                 stdin=subprocess.DEVNULL,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
+                env=driver_env,
                 start_new_session=True,
                 close_fds=True,
             )

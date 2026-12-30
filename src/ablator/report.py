@@ -6555,12 +6555,10 @@ def format_budget_curve_section(
 def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     """Seed-variation plot: per-seed residual refusal with a min/max band
     (docs/evaluation.md 4.5). Returns None when matplotlib is missing."""
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     seeds, refusals = [], []
@@ -7286,12 +7284,10 @@ def build_tradeoff_figure(
     Returns `(fig, data)` (caller is responsible for closing `fig`), or `None` when matplotlib
     is unavailable or no valid trade-off points exist (issue #929).
     """
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     data = collect_tradeoff_data(
@@ -7403,7 +7399,11 @@ def plot_tradeoff(
     if built is None:
         return None
     fig, _ = built
-    import matplotlib.pyplot as plt
+    from .environment import import_matplotlib_pyplot
+
+    plt = import_matplotlib_pyplot()
+    if plt is None:
+        return None
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150)
@@ -7678,12 +7678,10 @@ def plot_layer_direction_norms(
     else:
         xs = list(range(len(values)))
 
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     out_path = Path(out_path)
@@ -7750,12 +7748,10 @@ def plot_adjacent_layer_cosine(
     else:
         xs = list(range(len(values)))
 
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     out_path = Path(out_path)
@@ -7822,12 +7818,10 @@ def plot_cosine_similarity_matrix(
     else:
         labels = list(range(n))
 
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     out_path = Path(out_path)
@@ -7937,12 +7931,10 @@ def plot_category_cosine_matrix(
             float(sh_v) if isinstance(sh_v, (int, float)) and not isinstance(sh_v, bool) else None
         )
 
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     n = len(categories)
@@ -10332,12 +10324,10 @@ def build_capability_forest_figure(
     - When `thinking_mode` is None and multiple thinking modes exist (#916), renders one
       side-by-side single-y-axis panel per mode so think-off and think-on are never conflated.
     """
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     data = collect_capability_forest_data(
@@ -10404,12 +10394,10 @@ def plot_capability_deltas(
     (`capability_deltas_thinking_off.png`, `capability_deltas_thinking_on.png`, etc.) when
     thinking-mode records (#916) are present. Returns the list of written PNG paths.
     """
-    try:
-        import matplotlib
+    from .environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return []
 
     data = collect_capability_forest_data(

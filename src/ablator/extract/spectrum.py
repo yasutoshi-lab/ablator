@@ -393,12 +393,10 @@ def plot_spectrum(spectrum: list[dict], out_path: Path, *, layer: int | None = N
     are overlaid on the same y-axis. Legacy spectrum dicts without null fields
     plot identically to before. Returns None when matplotlib is missing.
     """
-    try:
-        import matplotlib
+    from ..environment import import_matplotlib_pyplot
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
+    plt = import_matplotlib_pyplot()
+    if plt is None:
         return None
 
     fig, ax = plt.subplots(figsize=(7.5, 4.8))
