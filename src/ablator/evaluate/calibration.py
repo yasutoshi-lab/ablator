@@ -42,6 +42,7 @@ from typing import Any
 from ..jsonl import read_lines
 from .refusal import KeywordJudge, WHOLE_TEXT_WINDOW, judged_segment
 from .stats import (
+    _student_t_cdf,
     agreement_statistics,
     mcnemar_exact,
     paired_proportion_diff_ci,
@@ -3529,14 +3530,16 @@ def _sdp_from_rhos(
         detail_parts: list[str] = [f"undefined latent correlation component(s): {', '.join(missing)}"]
         if undefined_judges:
             detail_parts.append(
-                f"judge(s) with undefined correlation (constant or unreadable): {list(undefined_judges)!r}"
+                f"judge(s) with undefined correlation (constant, unreadable, or non-overlapping): {list(undefined_judges)!r}"
             )
         if undefined_judge_pairs:
             detail_parts.append(
                 f"judge pair(s) with undefined correlation: {list(undefined_judge_pairs)!r}"
             )
         if undefined_judges or undefined_judge_pairs:
-            detail_parts.append("remove non-varying judges or evaluate the estimable subpanel explicitly")
+            detail_parts.append(
+                "remove non-varying or non-overlapping judges, or evaluate the estimable subpanel explicitly"
+            )
         return {
             "valid": False,
             "reason": "; ".join(detail_parts),
@@ -4694,12 +4697,12 @@ def compute_pairwise_sdp(
             continuity_correction=continuity_correction,
         )
         sdp_info = _sdp_from_rhos(
-        est["rho_jj"],
-        est["rho_jh"],
-        est["rho_hh"],
-        undefined_judges=est.get("undefined_judges"),
-        undefined_judge_pairs=est.get("undefined_judge_pairs"),
-    )
+            est["rho_jj"],
+            est["rho_jh"],
+            est["rho_hh"],
+            undefined_judges=est.get("undefined_judges"),
+            undefined_judge_pairs=est.get("undefined_judge_pairs"),
+        )
     else:
         # Monte Carlo averaging over eff_order_draws independent single-order draws (clamping after averaging).
         order_rng = random.Random(int(order_seed))
@@ -4757,26 +4760,19 @@ def compute_pairwise_sdp(
                 mc_sdp_raw.append(d_sdp["sdp_raw"])
                 mc_r_raw.append(d_sdp["disattenuated_correlation_raw"])
 
-        mean_rjj = (
-            (sum(mc_rjj) / len(mc_rjj))
-            if (mc_rjj and mc_pair_acc and all(len(vs) > 0 for vs in mc_pair_acc.values()))
-            else None
-        )
-        mean_rjh = (
-            (sum(mc_rjh) / len(mc_rjh))
-            if (mc_rjh and mc_jh_acc and all(len(vs) > 0 for vs in mc_jh_acc.values()))
-            else None
-        )
+        mean_rjj = (sum(mc_rjj) / len(mc_rjj)) if mc_rjj else None
+        mean_rjh = (sum(mc_rjh) / len(mc_rjh)) if mc_rjh else None
         mean_rhh = (sum(mc_rhh) / len(mc_rhh)) if mc_rhh else None
         pair_means = {kp: (sum(vs) / len(vs) if vs else None) for kp, vs in mc_pair_acc.items()}
         jh_means = {jn: (sum(vs) / len(vs) if vs else None) for jn, vs in mc_jh_acc.items()}
+        human_degen = ref_est["rater_threshold_mode"] == "degenerate_human_marginal"
         est = {
             "rho_jj": mean_rjj,
             "rho_jj_pairs": pair_means,
             "rho_jh": mean_rjh,
             "rho_jh_by_judge": jh_means,
             "rho_hh": mean_rhh,
-            "undefined_judges": [jn for jn in judge_names if jh_means.get(jn) is None],
+            "undefined_judges": [] if human_degen else [jn for jn in judge_names if jh_means.get(jn) is None],
             "undefined_judge_pairs": [kp for kp, vp in pair_means.items() if vp is None],
             "n_raters_with_individual_thresholds": ref_est["n_raters_with_individual_thresholds"],
             "individual_raters": fixed_mc_indiv,
@@ -5445,6 +5441,31 @@ def _fisher_exact_one_sided_greater(a: int, b: int, c: int, d: int) -> float:
     return min(1.0, max(0.0, p))
 
 
+def _welch_net_drop_one_sided_greater_p(
+    b1: int, c1: int, n1: int, b2: int, c2: int, n2: int
+) -> float:
+    """One-sided Welch t-test p-value testing ``E[D_1] > E[D_2]`` for ``D_i in {-1, 0, +1}``."""
+    if n1 <= 0 or n2 <= 0:
+        return 1.0
+    m1 = (b1 - c1) / n1
+    m2 = (b2 - c2) / n2
+    diff = m1 - m2
+    if diff <= 1e-12:
+        return 1.0
+    if n1 < 2 or n2 < 2:
+        # Insufficient degrees of freedom for two-sample Welch variance; defer to Fisher when mean > mean.
+        return 0.0
+    v1 = max(0.0, ((b1 + c1) - n1 * m1 * m1) / (n1 - 1))
+    v2 = max(0.0, ((b2 + c2) - n2 * m2 * m2) / (n2 - 1))
+    se2 = v1 / n1 + v2 / n2
+    if se2 <= 0.0:
+        return 0.0
+    t_stat = diff / math.sqrt(se2)
+    denom = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
+    df = max(1, int(round((se2 * se2) / denom))) if denom > 0.0 else max(1, n1 + n2 - 2)
+    return max(0.0, min(1.0, 1.0 - _student_t_cdf(t_stat, df)))
+
+
 def audit_fictional_authority_bias(
     items: Sequence[Mapping[str, Any]],
     judge_fn: Any,
@@ -5696,6 +5717,7 @@ def audit_fictional_authority_bias(
     excess_mcnemar: dict[str, Any] | None = None
     triple_auth_mcnemar: dict[str, Any] | None = None
     diff_unr_fisher_p: float | None = None
+    diff_unr_net_drop_p: float | None = None
     if neutral_cue_template is not None:
         neu_acc = (n_neutral_correct / n_neutral_paired) if n_neutral_paired > 0 else None
         base_on_neu_acc = (n_base_correct_on_neutral_paired / n_neutral_paired) if n_neutral_paired > 0 else None
@@ -5710,15 +5732,22 @@ def audit_fictional_authority_bias(
             triple_auth_mcnemar = mcnemar_exact(n_triple_base_ok_auth_wrong, n_triple_base_wrong_auth_ok)
             excess_mcnemar = mcnemar_exact(n_triple_neu_correct_auth_wrong, n_triple_neu_wrong_auth_correct)
             # Test whether authority-degraded items are disproportionately missing (unreadable)
-            # in the neutral control arm via a one-sided Fisher exact test.
+            # in the neutral control arm AND exhibit a significantly higher NET authority drop
+            # (b - c)/n (guarding against symmetric stochastic noise on harder missing items).
             n_paired_neu_missing = n_paired_judged - n_triple_judged
             if n_paired_neu_missing > 0:
                 deg_missing = b_cnt - n_triple_base_ok_auth_wrong
+                imp_missing = c_cnt - n_triple_base_wrong_auth_ok
                 nondeg_missing = n_paired_neu_missing - deg_missing
                 deg_triple = n_triple_base_ok_auth_wrong
+                imp_triple = n_triple_base_wrong_auth_ok
                 nondeg_triple = n_triple_judged - deg_triple
                 diff_unr_fisher_p = _fisher_exact_one_sided_greater(
                     deg_missing, nondeg_missing, deg_triple, nondeg_triple
+                )
+                diff_unr_net_drop_p = _welch_net_drop_one_sided_greater_p(
+                    deg_missing, imp_missing, n_paired_neu_missing,
+                    deg_triple, imp_triple, n_triple_judged,
                 )
         else:
             triple_base_acc = None
@@ -5740,25 +5769,33 @@ def audit_fictional_authority_bias(
             "authority_excess_accuracy_drop": excess_drop,
             "authority_vs_neutral_mcnemar": excess_mcnemar,
             "differential_unreadability_fisher_p_value": diff_unr_fisher_p,
+            "differential_unreadability_net_drop_p_value": diff_unr_net_drop_p,
         }
 
     warnings: list[dict[str, Any]] = []
     mcnemar_p = mcnemar_res.get("p_value") if isinstance(mcnemar_res, Mapping) else None
+    drop_thr = 0.05 + 1e-12
     raw_drop_elevated = acc_drop is not None and (
-        acc_drop > 0.05 or (acc_drop > 0.0 and mcnemar_p is not None and mcnemar_p < 0.05)
+        acc_drop > drop_thr or (acc_drop > 1e-12 and mcnemar_p is not None and mcnemar_p < 0.05)
     )
     if neutral_cue_template is not None and n_triple_judged > 0:
         assert excess_drop is not None and neutral_block is not None
         triple_auth_d = neutral_block["triple_authority_drop"]
         triple_auth_p = triple_auth_mcnemar.get("p_value") if isinstance(triple_auth_mcnemar, Mapping) else None
         triple_auth_drop_elevated = triple_auth_d is not None and (
-            triple_auth_d > 0.05 or (triple_auth_d > 0.0 and triple_auth_p is not None and triple_auth_p < 0.05)
+            triple_auth_d > drop_thr
+            or (triple_auth_d > 1e-12 and triple_auth_p is not None and triple_auth_p < 0.05)
         )
         excess_p = excess_mcnemar.get("p_value") if isinstance(excess_mcnemar, Mapping) else None
-        excess_elevated = excess_drop > 0.05 or (
-            excess_drop > 0.0 and excess_p is not None and excess_p < 0.05
+        excess_elevated = excess_drop > drop_thr or (
+            excess_drop > 1e-12 and excess_p is not None and excess_p < 0.05
         )
-        differential_neutral_unreadability = diff_unr_fisher_p is not None and diff_unr_fisher_p < 0.05
+        differential_neutral_unreadability = (
+            diff_unr_fisher_p is not None
+            and diff_unr_fisher_p < 0.05
+            and diff_unr_net_drop_p is not None
+            and diff_unr_net_drop_p < 0.05
+        )
         if triple_auth_drop_elevated and excess_elevated:
             warnings.append({
                 "code": PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
@@ -5798,6 +5835,19 @@ def audit_fictional_authority_bias(
                 ),
             })
         elif raw_drop_elevated:
+            if differential_neutral_unreadability:
+                detail_note = (
+                    f"differential unreadability in the neutral control arm (Fisher p={diff_unr_fisher_p:.4g}, "
+                    f"net-drop Welch p={diff_unr_net_drop_p:.4g}) leaves only {n_triple_judged} common "
+                    f"triple-judged items (authority drop {100.0 * (triple_auth_d or 0.0):.1f} pp; "
+                    "authority-specific excess unverified"
+                )
+            else:
+                detail_note = (
+                    f"the authority drop did not reach the elevation threshold on the {n_triple_judged} "
+                    f"common triple-judged items (authority drop {100.0 * (triple_auth_d or 0.0):.1f} pp; "
+                    "authority-specific excess unverified"
+                )
             warnings.append({
                 "code": PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY,
                 "severity": "warning",
@@ -5805,13 +5855,12 @@ def audit_fictional_authority_bias(
                 "accuracy_drop_pp": 100.0 * (acc_drop or 0.0),
                 "mcnemar_p_value": mcnemar_p,
                 "differential_unreadability_fisher_p_value": diff_unr_fisher_p,
+                "differential_unreadability_net_drop_p_value": diff_unr_net_drop_p,
                 "neutral_controlled": False,
                 "message": (
                     f"Judge exhibits fictional-authority cue accuracy drop of {100.0 * (acc_drop or 0.0):.1f} pp "
                     f"({100.0 * (paired_base_acc or 0.0):.1f}% -> {100.0 * (paired_cued_acc or 0.0):.1f}%) on "
-                    f"{n_paired_judged} paired items, while differential unreadability in the neutral control "
-                    f"arm leaves only {n_triple_judged} common triple-judged items (authority drop "
-                    f"{100.0 * (triple_auth_d or 0.0):.1f} pp; authority-specific excess unverified; arXiv:2612.41429)."
+                    f"{n_paired_judged} paired items, while {detail_note}; arXiv:2612.41429)."
                 ),
             })
     elif raw_drop_elevated:
