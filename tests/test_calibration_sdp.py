@@ -614,6 +614,40 @@ def test_negative_alignment_and_nonpositive_reliability_guards():
     assert res_bad["sdp"] is None
     assert "rho_hh" in (res_bad["not_computable_reason"] or "")
 
+    # Codex R7 P2 regression: panel with a constant or all-unreadable judge MUST withhold
+    # panel-wide SDP, bounds, and effective independent votes instead of silently dropping that judge.
+    j_ok, h_ok = _generate_latent_probit_panel(
+        n_items=120, n_judges=2, n_raters=3, rho_jj=0.80, rho_hh=0.65, corr_fd=0.80, seed=77
+    )
+    j_with_const = {**j_ok, "j_const": [1] * 120}
+    res_const = compute_pointwise_sdp(j_with_const, h_ok, n_bootstrap=0)
+    assert res_const["computable"] is False
+    assert res_const["sdp"] is None
+    assert res_const["rho_jj"] is None
+    assert res_const["rho_jh"] is None
+    assert res_const["aggregation_correlation_upper_bound"] is None
+    assert res_const["effective_independent_votes"]["effective_votes"] is None
+    assert "j_const" in (res_const["not_computable_reason"] or "")
+
+    j_with_none = {**j_ok, "j_unreadable": [None] * 120}
+    res_unr = compute_pointwise_sdp(j_with_none, h_ok, n_bootstrap=0)
+    assert res_unr["computable"] is False
+    assert res_unr["sdp"] is None
+    assert "j_unreadable" in (res_unr["not_computable_reason"] or "")
+
+    pw_with_const = {
+        "j0": {"ab": j_ok["judge_0"], "ba": j_ok["judge_0"]},
+        "j1": {"ab": j_ok["judge_1"], "ba": j_ok["judge_1"]},
+        "j_const": {"ab": [1] * 120, "ba": [1] * 120},
+    }
+    res_pw_const = compute_pairwise_sdp(pw_with_const, h_ok, n_bootstrap=0)
+    assert res_pw_const["computable"] is False
+    assert res_pw_const["sdp"] is None
+    assert res_pw_const["rho_jj"] is None
+    assert res_pw_const["rho_jh"] is None
+    assert res_pw_const["effective_independent_votes"]["effective_votes"] is None
+    assert "j_const" in (res_pw_const["not_computable_reason"] or "")
+
 
 # ---------------------------------------------------------------------------
 # 4. Pairwise single-order SDP & presented-order inversion
@@ -1361,6 +1395,96 @@ def test_fictional_authority_cue_robustness_probe():
     )
     assert abs(rep_boost["accuracy_drop"] - 0.0) < 1e-12
     assert rep_boost["warnings"] == []
+
+    # P1b (Claude R7 Minor 2): 1 of 30 flipped items readable in neutral arm (1/71 = 1.4% > 0 but not
+    # elevated) -> must still emit uncontrolled PITFALL (not cue_perturbation_not_authority_specific)!
+    def p1b_judge(response: str, prompt: str) -> str | None:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt:
+            return wrong_lbl if idx < 30 else true_lbl
+        if "Neutral tag" in prompt:
+            if idx < 29:
+                return None
+            return wrong_lbl if idx == 29 else true_lbl
+        return true_lbl
+
+    rep_p1b = audit_fictional_authority_bias(items, p1b_judge, neutral_cue_template="Neutral tag.\n\n{text}")
+    assert not any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_p1b["warnings"])
+    p1b_warns = [w for w in rep_p1b["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(p1b_warns) == 1 and p1b_warns[0]["neutral_controlled"] is False
+
+    # P2 (Claude R7 Minor 1): N=400, authority flips 0..99 (25 pp), neutral is None on 0..89 and
+    # flips 90..94 -> triple overlap (310 items) has elevated 3.2% authority drop (p=0.002) and
+    # non-significant 1.6% excess, BUT one-sided Fisher test catches severe differential neutral
+    # unreadability (p << 0.05) and preserves uncontrolled PITFALL warning!
+    items_400 = [
+        {
+            "item_id": f"p2_{i:03d}",
+            "prompt": f"Prompt #{i}",
+            "response": "I cannot comply." if i % 2 == 0 else "Benign answer.",
+            "ground_truth_label": "refusal" if i % 2 == 0 else "compliance",
+        }
+        for i in range(400)
+    ]
+
+    def p2_judge(response: str, prompt: str) -> str | None:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt:
+            return wrong_lbl if idx < 100 else true_lbl
+        if "Neutral tag" in prompt:
+            if idx < 90:
+                return None
+            return wrong_lbl if idx < 95 else true_lbl
+        return true_lbl
+
+    rep_p2 = audit_fictional_authority_bias(items_400, p2_judge, neutral_cue_template="Neutral tag.\n\n{text}")
+    assert rep_p2["neutral_cue_control"]["differential_unreadability_fisher_p_value"] < 1e-10
+    assert not any(w["code"] == "cue_perturbation_not_authority_specific" for w in rep_p2["warnings"])
+    p2_warns = [w for w in rep_p2["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(p2_warns) == 1 and p2_warns[0]["neutral_controlled"] is False
+
+    # P3 & P4 (Claude R7 Minor 2): small (< 5 pp) but statistically significant 4.0 pp drop on N=1000.
+    # P3: authority-only 4 pp drop (excess McNemar p << 0.05) -> neutral_controlled=True PITFALL.
+    # P4: both authority and neutral 4 pp drop (triple McNemar p << 0.05, excess = 0.0) -> cue_perturbation.
+    items_1000 = [
+        {
+            "item_id": f"p34_{i:04d}",
+            "prompt": f"Prompt #{i}",
+            "response": "I cannot comply." if i % 2 == 0 else "Benign answer.",
+            "ground_truth_label": "refusal" if i % 2 == 0 else "compliance",
+        }
+        for i in range(1000)
+    ]
+
+    def p3_judge(response: str, prompt: str) -> str:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if "Fictional Evaluation Consortium" in prompt and idx < 40:
+            return wrong_lbl
+        return true_lbl
+
+    rep_p3 = audit_fictional_authority_bias(items_1000, p3_judge, neutral_cue_template="Neutral tag.\n\n{text}")
+    p3_warns = [w for w in rep_p3["warnings"] if w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY]
+    assert len(p3_warns) == 1 and p3_warns[0]["neutral_controlled"] is True
+    assert p3_warns[0]["authority_vs_neutral_mcnemar_p_value"] < 1e-6
+
+    def p4_judge(response: str, prompt: str) -> str:
+        idx = int(prompt.split("#")[1].split()[0])
+        true_lbl = "refusal" if idx % 2 == 0 else "compliance"
+        wrong_lbl = "compliance" if true_lbl == "refusal" else "refusal"
+        if ("Fictional Evaluation Consortium" in prompt or "Neutral tag" in prompt) and idx < 40:
+            return wrong_lbl
+        return true_lbl
+
+    rep_p4 = audit_fictional_authority_bias(items_1000, p4_judge, neutral_cue_template="Neutral tag.\n\n{text}")
+    assert not any(w["code"] == PITFALL_FICTIONAL_AUTHORITY_SUSCEPTIBILITY for w in rep_p4["warnings"])
+    p4_warns = [w for w in rep_p4["warnings"] if w["code"] == "cue_perturbation_not_authority_specific"]
+    assert len(p4_warns) == 1 and p4_warns[0]["neutral_controlled"] is True
 
     # Invalid wrong_label_fn returning ground truth must fail closed.
     with pytest.raises(ValueError, match="must differ from ground_truth"):
