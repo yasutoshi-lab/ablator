@@ -15354,6 +15354,7 @@ def _cmd_eval_multimode(
     cmd_eval_patched = cmd_eval is not _ORIG_CMD_EVAL
     data_root = Path(getattr(args, "data_root", None) or "data")
     eval_dir = run_dir / "eval"
+    judge_cal_path: Path | None = None
 
     # Pre-flight validation before creating eval/ or loading models (skip heavy checks when cli.cmd_eval is stubbed).
     if not cmd_eval_patched:
@@ -15564,7 +15565,7 @@ def _cmd_eval_multimode(
         m_name = m_spec["name"]
         sub_dir = eval_dir / f"{subdir_prefix}_{m_name}"
         sub_dir.mkdir(parents=True, exist_ok=True)
-        for link_name in ("artifacts", "direction", "adapter"):
+        for link_name in ("artifacts", "direction", "adapter", "transplant"):
             src = run_dir / link_name
             dst = sub_dir / link_name
             if src.exists():
@@ -15630,6 +15631,10 @@ def _cmd_eval_multimode(
         sub_args.runner_defaults = None
         sub_args.reasoning_effort = m_name if kind == "reasoning_efforts" else None
         sub_args.max_new_tokens = int(m_spec["max_new_tokens"])
+        if getattr(sub_args, "judge_calibration", None) is None and judge_cal_path is not None:
+            # Propagate parent-discovered calibration report (e.g. `<run_dir>/eval/calibration.json`)
+            # so mode sub-evaluations do not miss it when searching their own subdir (Codex R6 P2).
+            sub_args.judge_calibration = str(judge_cal_path.resolve())
         for _decl_attr in (
             "preregister_config",
             "declare_target_diff",
@@ -16261,17 +16266,7 @@ def _cmd_eval_multimode(
                     rq_record["scorer"] = nll_sc or pmi_sc
 
                 nll_nr = rq_record.get("nll_not_read")
-                if nll_nr is None and not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
-                    nll_nr = str(prev_rq["not_read"])
                 pmi_nr = rq_record.get("pmi_not_read") if refusal_active else None
-                if (
-                    refusal_active
-                    and pmi_nr is None
-                    and not ref_recomputed
-                    and rq_record.get("pmi_mean") is None
-                    and prev_rq.get("not_read")
-                ):
-                    pmi_nr = str(prev_rq["not_read"])
 
                 rq_record["nll_prompt_set"] = "benign"
                 if refusal_active:

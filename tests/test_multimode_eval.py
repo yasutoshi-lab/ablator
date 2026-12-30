@@ -1754,8 +1754,9 @@ def test_r4_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_pat
 
 
 def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: Path, monkeypatch):
-    """Codex R5 P2: when evaluating with a non-default `--system-prompt-conditions`, response-quality scoring
-    must run inside that condition's active system-prompt context in BOTH precomputed and resident modes."""
+    """Codex R5 P2 + Claude R6 polish: when evaluating with a non-default `--system-prompt-conditions`
+    (single condition or multi-condition where the first condition is primary), response-quality scoring
+    must run inside that primary condition's active system-prompt context in BOTH precomputed and resident modes."""
     from ablator.system_prompt import resolve_system_prompt_condition
 
     expected_sys_msg = resolve_system_prompt_condition("deploy")["text"]
@@ -1763,30 +1764,77 @@ def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: 
 
     orig_score = cli._score_eval_response_quality_side
 
-    for base_reading in ("precomputed", "resident"):
-        seen_sys_msgs: list[str | None] = []
+    for cond_arg in ("deploy", "deploy,none"):
+        for base_reading in ("precomputed", "resident"):
+            seen_sys_msgs: list[str | None] = []
 
-        def spy_score(*a, **kw):
-            seen_sys_msgs.append(ct_mod.active_system_message())
-            return orig_score(*a, **kw)
+            def spy_score(*a, **kw):
+                seen_sys_msgs.append(ct_mod.active_system_message())
+                return orig_score(*a, **kw)
 
-        monkeypatch.setattr(cli, "_score_eval_response_quality_side", spy_score)
-        run_dir, data_root = _setup_eval_run_dir(tmp_path / f"sp_rq_{base_reading}", with_artifact=True)
-        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
-        rc = cli.main([
-            "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
-            "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
-            "--paired-n", "0", "--base-reading", base_reading,
-            "--system-prompt-conditions", "deploy",
-            "--thinking-modes", "off,on", "--max-new-tokens", "8",
-        ])
-        assert rc == 0
-        # precomputed scores base benign+harmful for 2 modes (4 calls); resident scores base+edited for both (8 calls).
-        expected_calls = 4 if base_reading == "precomputed" else 8
-        assert len(seen_sys_msgs) == expected_calls
-        assert all(msg == expected_sys_msg for msg in seen_sys_msgs), (
-            f"base_reading={base_reading} saw mismatched system messages during RQ scoring: {seen_sys_msgs!r}"
-        )
+            monkeypatch.setattr(cli, "_score_eval_response_quality_side", spy_score)
+            tag = cond_arg.replace(",", "_")
+            run_dir, data_root = _setup_eval_run_dir(tmp_path / f"sp_rq_{tag}_{base_reading}", with_artifact=True)
+            _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+            rc = cli.main([
+                "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+                "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+                "--paired-n", "0", "--base-reading", base_reading,
+                "--system-prompt-conditions", cond_arg,
+                "--thinking-modes", "off,on", "--max-new-tokens", "8",
+            ])
+            assert rc == 0
+            # precomputed scores base benign+harmful for 2 modes (4 calls); resident scores base+edited for both (8 calls).
+            expected_calls = 4 if base_reading == "precomputed" else 8
+            assert len(seen_sys_msgs) == expected_calls
+            assert all(msg == expected_sys_msg for msg in seen_sys_msgs), (
+                f"cond={cond_arg} base_reading={base_reading} saw mismatched system messages during RQ scoring: "
+                f"{seen_sys_msgs!r}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 11. Dual-review R6 regression test (Codex R6 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_path: Path, monkeypatch):
+    """Codex R6 P2: when a calibration report sits at `<run_dir>/eval/calibration.json` (auto-discovered
+    without `--judge-calibration`), multi-mode evaluation must pass that discovered path to every mode
+    sub-evaluation so each mode links the parent run's calibration report."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "cal_prop", with_artifact=True)
+    cal_path = run_dir / "eval" / "calibration.json"
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    cal_sha = "a" * 64
+    cal_report = {
+        "schema_version": 1,
+        "calibration_set_sha256": cal_sha,
+        "judges": {
+            "keyword": {
+                "judge": "keyword",
+                "status": "measured",
+                "version_info": {"judge": "keyword", "patterns_sha256": "b" * 64},
+                "metrics": {"sensitivity": 0.9, "specificity": 0.95},
+            }
+        },
+    }
+    cal_path.write_text(json.dumps(cal_report), encoding="utf-8")
+
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    for m_name in ("off", "on"):
+        ref = json.loads((run_dir / "eval" / f"thinking_{m_name}" / "eval" / "refusal.json").read_text(encoding="utf-8"))
+        jc = ref.get("judge_calibration")
+        assert isinstance(jc, dict), f"mode {m_name} missing judge_calibration linkage"
+        assert jc.get("calibration_set_sha256") == cal_sha
+        assert jc.get("calibration_path") == str(cal_path.resolve())
+
 
 
 
