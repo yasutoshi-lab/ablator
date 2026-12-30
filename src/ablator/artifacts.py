@@ -2111,6 +2111,23 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         )
         companion_files = _collect_companion_files(model_obj)
         save_meta = _save_pretrained_safe(model_obj, staging)
+        dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
+        if isinstance(dequant_meta, dict):
+            from .provenance import quantization_named_by
+
+            staged_cfg = staging / "config.json"
+            if staged_cfg.is_file():
+                try:
+                    staged_data = json.loads(staged_cfg.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    staged_data = None
+                leftover_q = quantization_named_by(staged_data)
+                if leftover_q is not None:
+                    raise RuntimeError(
+                        f"saved auto-dequantized artifact {staged_cfg} still declares {leftover_q}; "
+                        "refusing to publish hybrid BF16 weights with quantization metadata (issue #1445)"
+                    )
+            save_meta = {**save_meta, "auto_dequantized": dict(dequant_meta)}
         mtp_meta = _preserve_ignored_checkpoint_tensors(model_obj, staging)
         if mtp_meta:
             save_meta = {**save_meta, **mtp_meta}

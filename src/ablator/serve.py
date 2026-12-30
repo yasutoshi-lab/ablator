@@ -291,6 +291,16 @@ def _validate_unquantized_config_file(config_path: Path) -> None:
         raise ValueError(f"checkpoint config {config_path} is not a JSON object")  # noqa: TRY004
     q_key = _find_quantization_in_config(data)
     if q_key is not None:
+        from .dequantize import detect_auto_dequant_plan
+
+        plan = detect_auto_dequant_plan(data)
+        if plan is not None:
+            raise ValueError(
+                f"checkpoint config {config_path} sets {q_key} ({plan.format.upper()}), which is still quantized on "
+                "disk and causes vLLM to load quantized weights instead of BF16 (violating the BF16 policy; issue "
+                "#1445). Serve `--side edited` for the auto-dequantized BF16 edited artifact, or materialize an "
+                "unquantized BF16 copy of the base before serving `--side base`."
+            )
         raise ValueError(
             f"checkpoint config {config_path} sets {q_key}, which causes vLLM to load quantized weights "
             f"and violates the BF16 policy"
@@ -439,6 +449,19 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
         raise ValueError(
             f"{run_dir / manifest_mod.MANIFEST_NAME} names no base model; run "
             f"`ablator provenance --model <model> --run-dir {run_dir}` first"
+        )
+
+    auto_dq = provenance.get("auto_dequantized")
+    if not (isinstance(auto_dq, dict) and auto_dq.get("dequantized_on_load")):
+        auto_dq = writer_details.get("auto_dequantized")
+    if isinstance(auto_dq, dict) and auto_dq.get("dequantized_on_load"):
+        src_fmt = str(auto_dq.get("source_format") or auto_dq.get("source_quant_method") or "quantized").upper()
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} provenance records that base model {model!r} is a "
+            f"{src_fmt} checkpoint auto-dequantized to BF16 on load (issue #1445); `ablator serve --side base` "
+            f"refuses to serve the raw {src_fmt} checkpoint in vLLM because it would compare quantized base weights "
+            "against the pure BF16 edited artifact. Serve `--side edited` for the BF16 edited artifact, or "
+            "materialize an unquantized BF16 copy of the base before serving `--side base`."
         )
 
     rev_str = str(raw_rev).strip() if raw_rev is not None else ""

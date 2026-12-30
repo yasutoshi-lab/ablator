@@ -2027,7 +2027,9 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         # The class the load resolved is part of the event, not the class the caller named (issue #153). The
         # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
         # event has to say which class this call read before any generation rate is attributed to the model.
-        trc_extra = {"trust_remote_code": True} if trust_remote_code_enabled() else {}
+        trc_extra: dict[str, Any] = {"trust_remote_code": True} if trust_remote_code_enabled() else {}
+        if isinstance(info.get("auto_dequantized"), dict):
+            trc_extra["auto_dequantized"] = dict(info["auto_dequantized"])
         manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
                                   loader=info.get("loader"),
                                   # The cap is named as the number this call read at the moment of its load, so a
@@ -2036,6 +2038,12 @@ def cmd_provenance(args: argparse.Namespace) -> int:
                                   read_under=slot, **trc_extra)
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
+        if isinstance(info.get("auto_dequantized"), dict):
+            ad = info["auto_dequantized"]
+            print(
+                f"auto-dequantized: {ad.get('source_format')} -> {ad.get('target_dtype')} "
+                f"({ad.get('method')}; issue #1445)"
+            )
         la_info = info.get("linear_attention") if isinstance(info.get("linear_attention"), dict) else None
         if la_info and la_info.get("warning"):
             print(f"warning: {la_info['warning']}")
@@ -17545,8 +17553,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         }
 
     if not info.get("streamed"):
+        extra_stream_err = (
+            {"auto_dequant_format": info["auto_dequant_format"]}
+            if info.get("auto_dequant_format")
+            else {}
+        )
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
-                                  method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
+                                  method="shard by shard", loaded_by_this_call=False, reason=info["reason"],
+                                  **extra_stream_err)
         print(f"NOT STREAMED: {info['reason']} (issue #151)")
         return False
 
