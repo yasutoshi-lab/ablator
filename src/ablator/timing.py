@@ -2837,8 +2837,12 @@ def _detect_silent_downcast(
 
     is_complex_pair = bool(cand.is_complex() or ref.is_complex() or expected_dtype.is_complex)
     if is_complex_pair:
-        ref_f64 = torch.view_as_real(ref.detach().to(device="cpu", dtype=torch.complex128))
-        cand_f64 = torch.view_as_real(cand.detach().to(device="cpu", dtype=torch.complex128))
+        ref_f64 = torch.view_as_real(
+            ref.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
+        )
+        cand_f64 = torch.view_as_real(
+            cand.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
+        )
         complex_to_real = {
             torch.complex128: torch.float64,
             torch.complex64: torch.float32,
@@ -3033,8 +3037,8 @@ def _audit_single_tensor(
 
     is_complex_pair = bool(candidate.is_complex() or reference.is_complex())
     if is_complex_pair:
-        cand_eval = candidate.detach().to(device="cpu", dtype=torch.complex128)
-        ref_eval = reference.detach().to(device="cpu", dtype=torch.complex128)
+        cand_eval = candidate.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
+        ref_eval = reference.detach().to(device="cpu", dtype=torch.complex128).resolve_conj().resolve_neg()
         if cand_eval.numel() > 0:
             has_nan = bool((torch.isnan(cand_eval.real) | torch.isnan(cand_eval.imag)).any().item())
             has_inf = bool((torch.isinf(cand_eval.real) | torch.isinf(cand_eval.imag)).any().item())

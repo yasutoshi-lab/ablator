@@ -591,15 +591,30 @@ def run_isolated_backend_comparison(
                         if isinstance(texts, list):
                             pair_resp[arm] = [str(t) for t in texts]
                 ds = child.get("device_state")
-                if isinstance(ds, Mapping):
-                    if ds.get("execution_mutated_fields"):
-                        any_exec_state_mutated = True
-                        rejection_reasons.append(
-                            f"pair {pair_idx} arm {arm} mutated execution state: {ds.get('execution_mutated_fields')}"
-                        )
-                    if ds.get("device_state_restored") is False:
+                if not isinstance(ds, Mapping):
+                    all_device_states_restored = False
+                    rejection_reasons.append(
+                        f"pair {pair_idx} arm {arm} missing device_state report (fail-closed)"
+                    )
+                else:
+                    restored_val = ds.get("device_state_restored")
+                    exec_mut_val = ds.get("execution_mutated_fields")
+                    if not isinstance(restored_val, bool) or not (
+                        isinstance(exec_mut_val, Sequence) and not isinstance(exec_mut_val, (str, bytes))
+                    ):
                         all_device_states_restored = False
-                        rejection_reasons.append(f"pair {pair_idx} arm {arm} failed to restore device state")
+                        rejection_reasons.append(
+                            f"pair {pair_idx} arm {arm} incomplete device_state report (fail-closed)"
+                        )
+                    else:
+                        if exec_mut_val:
+                            any_exec_state_mutated = True
+                            rejection_reasons.append(
+                                f"pair {pair_idx} arm {arm} mutated execution state: {list(exec_mut_val)}"
+                            )
+                        if restored_val is not True:
+                            all_device_states_restored = False
+                            rejection_reasons.append(f"pair {pair_idx} arm {arm} failed to restore device state")
 
             ref_seconds.append(pair_sec["A"])
             cand_seconds.append(pair_sec["B"])

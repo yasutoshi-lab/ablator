@@ -550,13 +550,21 @@ def test_dace_architecture_validation_and_rejection():
     # (Gate classes added in newer transformers so the test also runs cleanly on older PyTorch 2.1 / transformers <= 4.53.)
     import transformers.activations as hf_acts
 
-    silu_model = DummyCustomActGatedCausalLM(hf_acts.SiLUActivation(), config=SimpleNamespace(hidden_act="silu"))
+    silu_cls = getattr(hf_acts, "SiLUActivation", nn.SiLU)
+    silu_model = DummyCustomActGatedCausalLM(silu_cls(), config=SimpleNamespace(hidden_act="silu"))
     _, silu_val = discover_swiglu_layers(silu_model)
     assert silu_val["supported"] is True
 
     bad_act_classes = [
         getattr(hf_acts, cls_name)
-        for cls_name in ("GELUTanh", "AccurateGELUActivation", "MishActivation", "XIELUActivation", "LinearActivation")
+        for cls_name in (
+            "GELUTanh",
+            "PytorchGELUTanh",
+            "AccurateGELUActivation",
+            "MishActivation",
+            "XIELUActivation",
+            "LinearActivation",
+        )
         if hasattr(hf_acts, cls_name)
     ]
     assert bad_act_classes
@@ -1227,6 +1235,26 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     c_real_dropped = timing.audit_numerical_correctness(c_ref.real.clone(), c_ref, expected_dtype=torch.complex128)
     assert c_real_dropped["silent_downcast_detected"] is True
     assert c_real_dropped["passed"] is False
+
+    # Conjugate views (.conj() / .mH) on CPU complex128 MUST audit cleanly without RuntimeError!
+    c_conj_ref = c_ref.conj()
+    c_conj_ok = timing.audit_numerical_correctness(c_conj_ref, c_conj_ref, expected_dtype=torch.complex128)
+    assert c_conj_ok["passed"] is True
+    c_conj_bad = timing.audit_numerical_correctness(c_ref, c_conj_ref, expected_dtype=torch.complex128)
+    assert c_conj_bad["passed"] is False
+    assert c_conj_bad["max_abs_err"] == pytest.approx(5.0)
+
+    # Complex128 tight default tolerance (1e-7) & stealth complex64-in-complex128 (including imaginary-only)!
+    c_perturb_1e5 = torch.complex(c_ref.real.clone(), c_ref.imag + 1e-5)
+    c_tight_bad = timing.audit_numerical_correctness(c_perturb_1e5, c_ref, expected_dtype=torch.complex128)
+    assert c_tight_bad["passed"] is False
+    c_imag_only_ref = torch.complex(torch.ones(16, dtype=torch.float64), torch.linspace(0.1, 2.3, 16, dtype=torch.float64))
+    c_stealth_imag = c_imag_only_ref.to(torch.complex64).to(torch.complex128)
+    c_stealth_rep = timing.audit_numerical_correctness(
+        c_stealth_imag, c_imag_only_ref, expected_dtype=torch.complex128, atol=1e-2, rtol=1e-2
+    )
+    assert c_stealth_rep["silent_downcast_detected"] is True
+    assert c_stealth_rep["passed"] is False
 
     # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
@@ -2088,6 +2116,42 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
     assert subms_rec["verdict"] == "faster"  # sub-ms seconds_precise preserved!
     assert subms_rec["response_audit"]["all_exact_match"] is False
     assert subms_rec["accepted"] is False
+
+    # 8. Missing or incomplete device_state in isolated child trials MUST fail closed (accepted=False)!
+    for missing_ds in (None, {}, {"device_state_restored": True}, {"execution_mutated_fields": []}):
+        m_idx = [0]
+
+        def _missing_ds_child(model, settings, prompts, budget, _ds=missing_ds, **kwargs):
+            idx = m_idx[0]
+            m_idx[0] += 1
+            is_cand = settings.get("max_num_seqs") == 16
+            jitter = 0.015 if idx % 3 == 0 else (-0.01 if idx % 3 == 1 else 0.005)
+            sec = (0.70 if is_cand else 1.00) + jitter
+            rec_child: dict[str, Any] = {
+                "status": "measured",
+                "tokens": 64,
+                "seconds": round(sec, 3),
+                "seconds_precise": sec,
+                "tokens_per_s": 64.0 / sec,
+                "responses": ["answer 1", "answer 2"],
+            }
+            if _ds is not None:
+                rec_child["device_state"] = _ds
+            return rec_child
+
+        missing_rec = backend_trial.run_isolated_backend_comparison(
+            "dummy/model",
+            {"max_num_seqs": 4},
+            {"max_num_seqs": 16},
+            ["p1", "p2"],
+            32,
+            n_pairs=6,
+            trial_runner=_missing_ds_child,
+            clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+        )
+        assert missing_rec["verdict"] == "faster"
+        assert missing_rec["accepted"] is False
+        assert any("device_state report" in r for r in missing_rec["rejection_reasons"])
 
 
 def test_lightspeed_multidevice_cuda_sync(monkeypatch):
