@@ -369,7 +369,20 @@ def harness_gen_kwargs(tokens: list[str]) -> dict[str, Any]:
     """
     plugin = _lm_eval_plugin()
     parsed = plugin.cli_gen_kwargs(list(tokens)) if plugin is not None else None
-    return parsed if parsed is not None else parse_gen_kwargs(" ".join(str(t) for t in tokens))
+    if parsed is not None:
+        return parsed
+    # lm-eval's MergeDictAction tries json.loads(values[0]) on the first argv token before key=value splitting,
+    # so a JSON token containing spaces (e.g. '{"reasoning_effort": "high"}') parses as a dict.
+    if tokens:
+        import json
+
+        try:
+            first = json.loads(str(tokens[0]))
+        except ValueError:
+            first = None
+        if isinstance(first, dict):
+            return dict(first)
+    return parse_gen_kwargs(" ".join(str(t) for t in tokens))
 
 
 def harness_cap(gen: dict, backend: str | None) -> Any:

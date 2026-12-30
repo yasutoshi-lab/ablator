@@ -2,8 +2,12 @@
 
 Different reasoning model families expose distinct effort levels and delivery mechanisms:
 - Qwen4 (`none`, `low`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`).
-- gpt-oss (`none`, `low`, `medium`, `high`): passed via a Harmony system message (`Reasoning: <level>`), with
-  thinking and final answers separated by Harmony channels rather than `<think>` tags.
+- gpt-oss (`none`, `low`, `medium`, `high`; official Harmony levels are `low`, `medium`, `high`, while `none` is
+  retained for backward compatibility and renders `Reasoning: none`): passed via chat-template kwargs
+  (`{"reasoning_effort": <level>}`) so the template emits `Reasoning: <level>` once in `<|start|>system` instead of
+  duplicating it into `<|start|>developer` (issue #1443), with thinking and final answers separated by Harmony
+  channels rather than `<think>` tags. Legacy manifests that recorded `"delivery": "harmony_system"` remain readable
+  and are preserved verbatim through `canonical_reasoning_effort` / `use_reasoning_effort`.
 - Muse-Glimmer (`low`, `medium`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`),
   with thinking and final answers separated by recipient headers (`to=self` / `to=commentary` / `to=user`).
 
@@ -18,6 +22,7 @@ from contextvars import ContextVar
 import json
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
+import warnings
 
 from .chat_template import (
     active_chat_template_kwargs,
@@ -39,10 +44,13 @@ EFFORT_PROFILES: dict[str, dict[str, Any]] = {
         "answer_format": "think_tags",
     },
     "gpt_oss": {
+        # Official gpt-oss Harmony levels are `low`, `medium`, and `high`; `none` is retained for backward
+        # compatibility (accepted by `openai/gpt-oss-20b`'s Jinja template as `Reasoning: none`, though the
+        # model may still emit a brief `analysis` channel) (issue #1443).
         "levels": ("none", "low", "medium", "high"),
         "aliases": {},
         "template_values": {},
-        "delivery": "harmony_system",
+        "delivery": "template_kwargs",
         "answer_format": "harmony_channel",
     },
     "muse_glimmer": {
@@ -111,6 +119,25 @@ def _normalize_family_level(family: str, raw: str) -> str:
     return aliases.get(raw, raw)
 
 
+def _harmony_system_message(family: str, level: str) -> str:
+    """Format the legacy `harmony_system` system message for `(family, level)` (issue #621, #1443)."""
+    template_values: dict[str, str] = EFFORT_PROFILES[family].get("template_values") or {}
+    delivered_value = template_values.get(level, level)
+    return f"Reasoning: {delivered_value}"
+
+
+def _warn_gpt_oss_legacy_none(family: str, level: str) -> None:
+    """Warn when `gpt_oss` selects legacy-compatible `none` (including via `min` or `all`; issue #1443)."""
+    if family == "gpt_oss" and level == "none":
+        warnings.warn(
+            "gpt_oss official Harmony reasoning_effort levels are 'low', 'medium', and 'high'; 'none' is retained "
+            "for backward compatibility and emits 'Reasoning: none' in <|start|>system (the model may still emit a "
+            "brief analysis channel, and vLLM Harmony rejects 'none') (issue #1443)",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _build_spec(family: str, level: str) -> dict[str, Any]:
     profile = EFFORT_PROFILES[family]
     level = _normalize_family_level(family, level)
@@ -123,7 +150,7 @@ def _build_spec(family: str, level: str) -> dict[str, Any]:
         "delivery": delivery,
         "answer_format": profile["answer_format"],
         "template_kwargs": {"reasoning_effort": delivered_value} if delivery == "template_kwargs" else None,
-        "system_message": f"Reasoning: {delivered_value}" if delivery == "harmony_system" else None,
+        "system_message": _harmony_system_message(family, level) if delivery == "harmony_system" else None,
     }
 
 
@@ -164,6 +191,7 @@ def resolve_reasoning_effort(
             f"reasoning effort {level!r} is not valid for family {fam!r} "
             f"(valid levels: {', '.join(levels)}, or min/max) (issue #621)"
         )
+    _warn_gpt_oss_legacy_none(fam, resolved)
     return _build_spec(fam, resolved)
 
 
@@ -211,6 +239,7 @@ def parse_reasoning_efforts(
     for lvl in expanded:
         if lvl not in seen:
             seen.add(lvl)
+            _warn_gpt_oss_legacy_none(fam, lvl)
             specs.append(_build_spec(fam, lvl))
     return specs
 
@@ -231,13 +260,16 @@ def canonical_reasoning_effort(value: Any) -> dict[str, Any] | None:
         if norm_level in EFFORT_PROFILES[family]["levels"]:
             spec = _build_spec(family, norm_level)
             if delivery != spec["delivery"]:
+                sys_msg = value.get("system_message")
+                if str(delivery) == "harmony_system" and sys_msg is None:
+                    sys_msg = _harmony_system_message(family, norm_level)
                 return {
                     "family": str(family),
                     "level": norm_level,
                     "delivery": str(delivery),
                     "answer_format": str(value.get("answer_format") or spec["answer_format"]),
                     "template_kwargs": value.get("template_kwargs"),
-                    "system_message": value.get("system_message"),
+                    "system_message": sys_msg,
                 }
             return spec
     return {
@@ -358,6 +390,20 @@ def resolve_run_reasoning_effort(
         return recorded
     requested = resolve_reasoning_effort(cli_level, model, config=config)
     if has_recorded and requested != recorded:
+        if (
+            isinstance(recorded, dict)
+            and isinstance(requested, dict)
+            and recorded.get("family") == requested.get("family")
+            and recorded.get("level") == requested.get("level")
+            and recorded.get("delivery") == "harmony_system"
+            and requested.get("delivery") == "template_kwargs"
+        ):
+            raise ValueError(
+                f"run manifest recorded legacy reasoning_effort delivery 'harmony_system' for "
+                f"{recorded['family']}/{recorded['level']}, which disagrees with current delivery "
+                f"'template_kwargs' (issue #1443); omit --reasoning-effort to continue this run under its "
+                "recorded 'harmony_system' delivery, or start a new run dir to measure under 'template_kwargs'"
+            )
         raise ValueError(
             f"run manifest already recorded reasoning_effort={recorded!r}, which disagrees with "
             f"--reasoning-effort={requested!r}; use one level for the whole run or start a new run dir "

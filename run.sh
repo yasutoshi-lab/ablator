@@ -73,8 +73,8 @@ Common options (the value goes to every phase that reads it):
   --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
                             (e.g. '{"enable_thinking": false}', issue #620)
   --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
-                            eval (e.g. Qwen4: none|low|high|xhigh; gpt-oss: none|low|medium|high; or
-                            min|max; issue #621)
+                            eval (Qwen4: none|low|high|xhigh; gpt-oss: low|medium|high [legacy compat: none];
+                            Muse-Glimmer: low|medium|high|xhigh; or min|max; issue #621, #1443)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
   --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
   --allow-disk-offload      allow weights to spill to disk when GPU + CPU memory is exceeded (off by default, issue #1353)

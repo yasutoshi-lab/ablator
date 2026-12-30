@@ -1281,6 +1281,11 @@ def thinking_probe_matches_conditions(
     if target_effort is not None or recorded_effort is not None:
         if target_effort != recorded_effort:
             return False
+    if isinstance(reasoning_effort, Mapping) and isinstance(probe.get("reasoning_effort"), Mapping):
+        target_deliv = str(reasoning_effort.get("delivery") or "").strip().lower()
+        recorded_deliv = str(probe["reasoning_effort"].get("delivery") or "").strip().lower()
+        if target_deliv and recorded_deliv and target_deliv != recorded_deliv:
+            return False
 
     recorded_sampling = probe.get("probe_sampling")
     if isinstance(recorded_sampling, Mapping):

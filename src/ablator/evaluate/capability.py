@@ -809,6 +809,56 @@ def _raise_lm_eval_subprocess_failure(
     raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
 
+_GPT_OSS_OFFICIAL_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high"})
+
+
+def _resolve_gpt_oss_api_reasoning_effort(
+    effective_effort: dict[str, Any] | None,
+    effective_ct_kwargs: dict[str, Any] | None,
+    *model_candidates: Any,
+    context_label: str,
+) -> str | None:
+    """Resolve and validate top-level `reasoning_effort` for `gpt_oss` OpenAI-compatible API servers (issue #1443).
+
+    vLLM's Harmony online renderer reads top-level `request.reasoning_effort` (ignoring `chat_template_kwargs`) and
+    accepts only official levels (`low`, `medium`, `high`). Returns the validated level string when targeting
+    `gpt_oss`, or `None` for non-`gpt_oss` models (so e.g. Qwen4 is unaffected).
+    """
+    raw_val: Any = None
+    is_gpt_oss = False
+    if (
+        effective_effort is not None
+        and effective_effort.get("family") == "gpt_oss"
+        and effective_effort.get("delivery") == "template_kwargs"
+    ):
+        is_gpt_oss = True
+        tk = effective_effort.get("template_kwargs") or {}
+        raw_val = tk["reasoning_effort"] if "reasoning_effort" in tk else effective_effort.get("level")
+    elif effective_ct_kwargs and "reasoning_effort" in effective_ct_kwargs:
+        from ..reasoning_effort import resolve_family as _resolve_effort_family
+
+        for cand in model_candidates:
+            if cand and _resolve_effort_family(cand) == "gpt_oss":
+                is_gpt_oss = True
+                raw_val = effective_ct_kwargs["reasoning_effort"]
+                break
+    if not is_gpt_oss:
+        return None
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise ValueError(
+            f"{context_label} requires a non-empty string for gpt-oss reasoning_effort "
+            f"(official levels: low, medium, high), got {raw_val!r} (issue #1443)"
+        )
+    norm = raw_val.strip().lower()
+    if norm not in _GPT_OSS_OFFICIAL_EFFORT_LEVELS:
+        raise ValueError(
+            f"{context_label} does not support gpt-oss reasoning_effort={raw_val!r}: "
+            "vLLM's Harmony online renderer only accepts official levels (low, medium, high) and rejects "
+            f"{raw_val!r}; pass low, medium, or high instead (issue #1443)"
+        )
+    return norm
+
+
 def run_lm_eval(
     model_path: str,
     out_dir: Path,
@@ -927,8 +977,25 @@ def run_lm_eval(
                         f"system_message={sys_msg!r} (issue #621)"
                     )
                 effective_sys = str(sys_msg)
+    is_chat_api_backend = "chat-completions" in eff_backend.strip().lower() or "openai" in eff_backend.strip().lower()
+    gpt_oss_top_effort: str | None = None
+    if is_chat_api_backend and provider is None:
+        from ..chat_template import _parse_lm_eval_model_args
+
+        parsed_ma = _parse_lm_eval_model_args(base_model_args)
+        gpt_oss_top_effort = _resolve_gpt_oss_api_reasoning_effort(
+            effective_effort,
+            effective_ct_kwargs,
+            model_path,
+            parsed_ma.get("model"),
+            parsed_ma.get("pretrained"),
+            context_label=f"lm-eval backend {eff_backend!r}",
+        )
     effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
-        base_model_args, effective_ct_kwargs, eff_backend,
+        base_model_args,
+        effective_ct_kwargs,
+        eff_backend,
+        top_level_reasoning_effort=gpt_oss_top_effort,
     )
     vllm_determinism: dict[str, Any] | None = None
     if eff_backend == "vllm":
@@ -962,7 +1029,17 @@ def run_lm_eval(
             # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
             requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), eff_backend)
             if api_gen_patch:
-                merged_gen = {**harness_gen_kwargs(extra[start:end]), **api_gen_patch}
+                existing_gen = harness_gen_kwargs(extra[start:end])
+                if (
+                    gpt_oss_top_effort is not None
+                    and "reasoning_effort" in existing_gen
+                    and str(existing_gen["reasoning_effort"]).strip().lower() != gpt_oss_top_effort
+                ):
+                    raise ValueError(
+                        f"--gen_kwargs already sets reasoning_effort={existing_gen['reasoning_effort']!r}, "
+                        f"which conflicts with gpt-oss reasoning_effort={gpt_oss_top_effort!r} (issue #1443)"
+                    )
+                merged_gen = {**existing_gen, **api_gen_patch}
                 extra[start:end] = [json.dumps(merged_gen, ensure_ascii=False, sort_keys=True)]
         elif api_gen_patch:
             extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
@@ -2258,8 +2335,24 @@ def run_agentic(
                 f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
                 "refusing to run rather than recording an unapplied template setting (issue #620)"
             )
+        server_candidates = (
+            (server.get("model"), server.get("model_path"))
+            if isinstance(server, dict)
+            else ()
+        )
         try:
-            gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+            gpt_oss_top_effort = _resolve_gpt_oss_api_reasoning_effort(
+                effective_effort,
+                effective_ct_kwargs,
+                model_name,
+                *server_candidates,
+                context_label=f"Runner '{runner}'",
+            )
+            gen_kwargs = merge_evalscope_chat_template_kwargs(
+                gen_kwargs,
+                effective_ct_kwargs,
+                top_level_reasoning_effort=gpt_oss_top_effort,
+            )
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
