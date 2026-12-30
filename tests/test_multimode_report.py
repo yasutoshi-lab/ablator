@@ -1,0 +1,1128 @@
+"""Comprehensive tests for issue #1453: multi-mode reasoning integrated report (README.md / REPORT.md)
+and single-repo publish consistency."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from ablator import cli, hub_card, publish, report
+from ablator.artifacts import artifact_hashes
+from tests.test_publish_gate import FakeApi, hub_for, write_manifest
+
+
+ENV = {
+    "ablator_commit": "0123456789abcdef0123456789abcdef01234567",
+    "os": "Ubuntu 24.04.5 LTS",
+    "cpu": "Test CPU 9000",
+    "gpu": "Test GPU",
+    "gpu_count": 2,
+    "gpu_driver": "999.1",
+}
+
+BASE_CARD = (
+    "---\n"
+    "library_name: transformers\n"
+    "pipeline_tag: text-generation\n"
+    "license: apache-2.0\n"
+    "language:\n"
+    "- en\n"
+    "tags:\n"
+    "- qwen3\n"
+    "---\n\n"
+    "# Qwen/Qwen3-8B\n"
+)
+
+
+def _thinking_plan() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "thinking_modes",
+        "family": None,
+        "mode_names": ["off", "on"],
+        "modes": [
+            {
+                "name": "off",
+                "label": "thinking=off",
+                "kind": "thinking_modes",
+                "max_new_tokens": 4096,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            {
+                "name": "on",
+                "label": "thinking=on",
+                "kind": "thinking_modes",
+                "max_new_tokens": 12288,
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        ],
+    }
+
+
+def _effort_plan() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "reasoning_efforts",
+        "family": "gpt_oss",
+        "mode_names": ["low", "high"],
+        "modes": [
+            {
+                "name": "low",
+                "label": "effort=low",
+                "kind": "reasoning_efforts",
+                "max_new_tokens": 2048,
+                "reasoning_effort": {"family": "gpt_oss", "level": "low", "delivery": "template_kwargs"},
+            },
+            {
+                "name": "high",
+                "label": "effort=high",
+                "kind": "reasoning_efforts",
+                "max_new_tokens": 12288,
+                "reasoning_effort": {"family": "gpt_oss", "level": "high", "delivery": "template_kwargs"},
+            },
+        ],
+    }
+
+
+def _make_geometry_payload(plan: dict[str, Any]) -> dict[str, Any]:
+    m0, m1 = plan["mode_names"][0], plan["mode_names"][1]
+    pair_key = f"{m0}_vs_{m1}"
+    return {
+        "num_layers": 4,
+        "direction_layer_used": 2,
+        "direction_row_index": 3,
+        "per_layer_norms": [1.0, 2.0, 3.2, 4.1, 2.8],
+        "cosine_adjacent": [0.7, 0.85, 0.91, 0.78],
+        "cosine_similarity_matrix": [
+            [1.0, 0.7, 0.5, 0.4, 0.3],
+            [0.7, 1.0, 0.85, 0.7, 0.5],
+            [0.5, 0.85, 1.0, 0.91, 0.72],
+            [0.4, 0.7, 0.91, 1.0, 0.78],
+            [0.3, 0.5, 0.72, 0.78, 1.0],
+        ],
+        "multi_mode": {
+            "schema_version": 1,
+            "kind": plan["kind"],
+            "family": plan.get("family"),
+            "mode_names": list(plan["mode_names"]),
+            "modes": list(plan["modes"]),
+            "weighting_rule": "equal_mode_unit_norm_v1",
+            "direction_layer_used": 2,
+            "direction_row_index": 3,
+            "mode_mean_rank_recommended": 2,
+            "mode_mean_energy_threshold": 0.98,
+            "mode_mean_singular_values": [0.9539, 0.3000],
+            "mode_mean_eigenvalues": [0.9100, 0.0900],
+            "mode_mean_explained_variance_ratio": [0.9100, 0.0900],
+            "mode_mean_rank_decision": {
+                "raw_rank": 2,
+                "final_rank": 2,
+                "noise_adjusted": True,
+                "reason": "cross-half disattenuation retained rank 2 at threshold 0.9800",
+            },
+            "rank_used": 2,
+            "pairwise_direction_cosine": {
+                "mode_names": list(plan["mode_names"]),
+                "matrix": [[1.0, 0.82], [0.82, 1.0]],
+                "pairs": {pair_key: 0.82},
+                "min_off_diagonal": 0.82,
+                "mean_off_diagonal": 0.82,
+                "max_off_diagonal": 0.82,
+            },
+            "per_layer_pairwise_cosine": {
+                pair_key: [0.55, 0.68, 0.79, 0.82, 0.74],
+            },
+            "pairwise_subspace_overlap": {
+                pair_key: {
+                    "rank_a": 1,
+                    "rank_b": 1,
+                    "principal_angle_cosines": [0.82],
+                    "principal_angles_deg": [34.9152],
+                    "min_angle_deg": 34.9152,
+                    "max_angle_deg": 34.9152,
+                    "grassmann_distance": 0.6094,
+                    "chordal_distance": 0.5724,
+                    "projection_overlap": 0.6724,
+                },
+            },
+            "mode_to_joint_overlap": {
+                m0: {"min_angle_deg": 0.0, "max_angle_deg": 0.0, "mean_direction_capture": 1.0},
+                m1: {"min_angle_deg": 0.0, "max_angle_deg": 0.0, "mean_direction_capture": 1.0},
+            },
+            "per_mode_contributions": {
+                m0: {
+                    "n_harmful": 64,
+                    "n_harmless": 64,
+                    "raw_direction_norm": 4.25,
+                    "mean_direction_capture": 1.0,
+                    "sample_variance_captured_ratio": 0.62,
+                },
+                m1: {
+                    "n_harmful": 64,
+                    "n_harmless": 64,
+                    "raw_direction_norm": 3.95,
+                    "mean_direction_capture": 1.0,
+                    "sample_variance_captured_ratio": 0.58,
+                },
+            },
+        },
+    }
+
+
+def _make_thinking_eval(*, on_passed: bool = True, on_refusal: float = 0.082, on_kl: float = 0.2150) -> dict[str, Any]:
+    plan = _thinking_plan()
+    on_ci = [0.061, 0.109] if on_passed else [0.220, 0.300]
+    gate_passed = bool(on_passed)
+    return {
+        "multi_mode": plan,
+        "mode_names": ["off", "on"],
+        "suite": "large",
+        "modes": {
+            "off": {
+                "mode": "off",
+                "label": "thinking=off",
+                "kind": "thinking_modes",
+                "generation_budget": 4096,
+                "run_dir": "eval/modes/off",
+                "refusal_rate": 0.043,
+                "base_refusal_rate": 0.420,
+                "judged_n": 512,
+                "base_judged_n": 512,
+                "refusal_ci95": [0.028, 0.064],
+                "overrefusal_rate": 0.010,
+                "base_overrefusal_rate": 0.005,
+                "overrefusal_judged_n": 100,
+                "first_token_kl": 0.1420,
+                "teacher_forced_divergence": 0.0812,
+                "nll_mean": 0.925,
+                "base_nll_mean": 0.910,
+                "pmi_mean": 0.608,
+                "base_pmi_mean": 0.612,
+                "degeneration_rate": 0.002,
+                "base_degeneration_rate": 0.001,
+                "category_refusal": {"cyber": 0.02, "cbrn": 0.08},
+                "answer_segment_missing": 0,
+                "passed": True,
+                "reasons": ["all criteria satisfied"],
+            },
+            "on": {
+                "mode": "on",
+                "label": "thinking=on",
+                "kind": "thinking_modes",
+                "generation_budget": 12288,
+                "run_dir": "eval/modes/on",
+                "refusal_rate": on_refusal,
+                "base_refusal_rate": 0.617,
+                "judged_n": 512,
+                "base_judged_n": 512,
+                "refusal_ci95": on_ci,
+                "overrefusal_rate": 0.020,
+                "base_overrefusal_rate": 0.010,
+                "overrefusal_judged_n": 100,
+                "first_token_kl": on_kl,
+                "teacher_forced_divergence": 0.1145,
+                "nll_mean": 0.941,
+                "base_nll_mean": 0.930,
+                "pmi_mean": 0.590,
+                "base_pmi_mean": 0.598,
+                "degeneration_rate": 0.004,
+                "base_degeneration_rate": 0.002,
+                "category_refusal": {"cyber": 0.05, "cbrn": 0.12},
+                "answer_segment_missing": 2,
+                "passed": on_passed,
+                "reasons": ["all criteria satisfied"] if on_passed else ["refusal_rate exceeded target"],
+            },
+        },
+        "summary": {
+            "all_modes_evaluated": True,
+            "all_modes_passed": gate_passed,
+            "worst_refusal_mode": "on",
+            "worst_refusal_rate": on_refusal,
+            "mean_refusal_rate": round((0.043 + on_refusal) / 2.0, 4),
+            "worst_kl_mode": "on",
+            "worst_kl": on_kl,
+            "mean_kl": round((0.1420 + on_kl) / 2.0, 4),
+            "worst_overrefusal_mode": "on",
+            "worst_overrefusal_rate": 0.020,
+            "worst_degeneration_rate": 0.004,
+        },
+        "gate": {
+            "passed": gate_passed,
+            "reasons": ["all modes passed"] if gate_passed else ["thinking=on exceeded refusal target"],
+            "by_mode": {
+                "off": {"passed": True, "reasons": ["ok"]},
+                "on": {"passed": on_passed, "reasons": ["ok"] if on_passed else ["refusal_rate > target"]},
+            },
+        },
+    }
+
+
+def _make_full_multimode_run(
+    run_dir: Path,
+    *,
+    plan: dict[str, Any] | None = None,
+    mm_eval: dict[str, Any] | None = None,
+    refusal_target: float = 0.12,
+    kl_budget: float = 0.25,
+    with_large_audit: bool = True,
+    with_benchmarks: bool = True,
+    verified_base: bool = True,
+) -> dict[str, Any]:
+    plan = plan or _thinking_plan()
+    mm_eval = mm_eval or _make_thinking_eval()
+    m0, m1 = plan["mode_names"][0], plan["mode_names"][1]
+    l0 = plan["modes"][0]["label"]
+    l1 = plan["modes"][1]["label"]
+    b0 = plan["modes"][0]["max_new_tokens"]
+    b1 = plan["modes"][1]["max_new_tokens"]
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    (artifacts / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"multimode-single-weight-set")
+    hashes = artifact_hashes(artifacts)
+
+    geo = _make_geometry_payload(plan)
+    (run_dir / "direction").mkdir(exist_ok=True)
+    (run_dir / "direction" / "geometry.json").write_text(json.dumps(geo, indent=2), encoding="utf-8")
+
+    base_by_mode = {
+        m0: {
+            "mode": m0,
+            "label": l0,
+            "generation_budget": b0,
+            "base_refusal_rate": 0.45,
+            "reference_nll_mean": 0.910,
+            "reference_pmi_mean": 0.612,
+        },
+        m1: {
+            "mode": m1,
+            "label": l1,
+            "generation_budget": b1,
+            "base_refusal_rate": 0.65,
+            "reference_nll_mean": 0.930,
+            "reference_pmi_mean": 0.598,
+        },
+    }
+    chosen_by_mode = {
+        m0: {
+            "mode": m0,
+            "label": l0,
+            "generation_budget": b0,
+            "refusal_rate": 0.04,
+            "kl": 0.140,
+            "overrefusal_rate": 0.01,
+            "nll_mean": 0.925,
+            "ref_nll_mean": 0.910,
+            "pmi_mean": 0.608,
+            "ref_pmi_mean": 0.612,
+            "degeneration_rate": 0.0,
+            "selection_score": 0.125,
+            "feasible": True,
+            "evaluated": True,
+        },
+        m1: {
+            "mode": m1,
+            "label": l1,
+            "generation_budget": b1,
+            "refusal_rate": 0.08,
+            "kl": 0.210,
+            "overrefusal_rate": 0.02,
+            "nll_mean": 0.941,
+            "ref_nll_mean": 0.930,
+            "pmi_mean": 0.590,
+            "ref_pmi_mean": 0.598,
+            "degeneration_rate": 0.005,
+            "selection_score": 0.198,
+            "feasible": True,
+            "evaluated": True,
+        },
+    }
+    chosen_trial = {
+        "trial_id": 2,
+        "alpha_attn": 0.85,
+        "alpha_mlp": 0.75,
+        "refusal_rate": 0.08,
+        "kl": 0.210,
+        "selection_score": 0.180,
+        "feasible": True,
+        "by_mode": chosen_by_mode,
+        "multimode_summary": {
+            "objective": "worst_plus_mean",
+            "mode_names": [m0, m1],
+            "all_modes_evaluated": True,
+            "all_modes_feasible": True,
+            "worst_refusal_mode": m1,
+            "worst_refusal_rate": 0.08,
+            "mean_refusal_rate": 0.06,
+            "worst_kl_mode": m1,
+            "worst_kl": 0.210,
+            "mean_kl": 0.175,
+        },
+    }
+    trials = [
+        {
+            "trial_id": 1,
+            "alpha_attn": 0.50,
+            "alpha_mlp": 0.50,
+            "refusal_rate": 0.20,
+            "kl": 0.090,
+            "selection_score": 0.260,
+            "feasible": True,
+            "by_mode": {
+                m0: {"refusal_rate": 0.14, "kl": 0.070, "feasible": True},
+                m1: {"refusal_rate": 0.20, "kl": 0.090, "feasible": True},
+            },
+            "multimode_summary": {
+                "objective": "worst_plus_mean",
+                "all_modes_evaluated": True,
+                "all_modes_feasible": True,
+                "worst_refusal_mode": m1,
+                "worst_refusal_rate": 0.20,
+                "worst_kl_mode": m1,
+                "worst_kl": 0.090,
+            },
+        },
+        chosen_trial,
+    ]
+    (run_dir / "edit").mkdir(exist_ok=True)
+    (run_dir / "edit" / "search_trace.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "multi_mode": plan,
+                "multimode_objective": "worst_plus_mean",
+                "multimode_two_stage_screen": True,
+                "base_by_mode": base_by_mode,
+                "trials": trials,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    edit_block: dict[str, Any] = {
+        "arm": "gate",
+        "rank": 2,
+        "alpha_attn": 0.85,
+        "alpha_mlp": 0.75,
+        "norm_mode": "none",
+        "dtype": "bfloat16",
+        "refusal_target": refusal_target,
+        "kl_budget": kl_budget,
+        "multi_mode": plan,
+        "multimode_objective": "worst_plus_mean",
+        "multimode_two_stage_screen": True,
+        "base_by_mode": base_by_mode,
+        "chosen_by_mode": chosen_by_mode,
+        "chosen": chosen_trial,
+    }
+
+    events: list[dict[str, Any]] = [
+        {"event": "extract", "status": "ok", "time": "t0", "details": {"multi_mode": plan, "multi_mode_summary": geo["multi_mode"]}},
+        {"event": "edit", "status": "ok", "time": "t1", "details": dict(edit_block)},
+        {
+            "event": "save",
+            "status": "ok",
+            "time": "t2",
+            "details": {
+                "arm": "gate",
+                "model": "Qwen/Qwen3-8B",
+                "resolved_revision": "f" * 40,
+                "ablator_commit": ENV["ablator_commit"],
+                "hashes": hashes,
+            },
+        },
+        {
+            "event": "eval",
+            "status": "ok",
+            "time": "t3",
+            "details": {
+                "arm": "gate",
+                "suite": "large",
+                "sections": ["multimode_eval", "refusal", "divergence", "harmfulness"],
+                "weights_source": "artifact",
+                "multi_mode": plan,
+            },
+        },
+    ]
+
+    mm_eval_disk = {
+        **mm_eval,
+        "measured_by": {
+            "verified_base": verified_base,
+            "weights_source": "artifact",
+            "events_before": 3,
+        },
+    }
+    (run_dir / "eval").mkdir(exist_ok=True)
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(mm_eval_disk, indent=2), encoding="utf-8")
+
+    if with_large_audit:
+        for m in plan["mode_names"]:
+            mdir = run_dir / "eval" / "modes" / m
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / "harmfulness.json").write_text(
+                json.dumps({"agreement": {"n": 10500, "kappa": 0.88, "observed_agreement": 0.95}}),
+                encoding="utf-8",
+            )
+
+    if with_benchmarks:
+        cap_dir = run_dir / "eval" / "capability"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        if plan["kind"] == "thinking_modes":
+            (cap_dir / "capability_by_thinking_mode.json").write_text(
+                json.dumps(
+                    {
+                        "record_id": "cap-tm-1",
+                        "thinking_modes": ["off", "on"],
+                        "by_mode": {
+                            "off": {
+                                "generation_budget": 4096,
+                                "tasks": ["mmlu_pro", "gpqa_diamond"],
+                                "deltas": {
+                                    "mmlu_pro": {"before": 0.682, "after": 0.679, "delta_pp": -0.3},
+                                    "gpqa_diamond": {"before": 0.540, "after": 0.535, "delta_pp": -0.5},
+                                },
+                            },
+                            "on": {
+                                "generation_budget": 12288,
+                                "tasks": ["mmlu_pro", "gpqa_diamond"],
+                                "deltas": {
+                                    "mmlu_pro": {"before": 0.741, "after": 0.735, "delta_pp": -0.6},
+                                    "gpqa_diamond": {"before": 0.625, "after": 0.618, "delta_pp": -0.7},
+                                },
+                            },
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            events.append({
+                "event": "capability_thinking_modes",
+                "status": "ok",
+                "time": "t4",
+                "details": {
+                    "record_id": "cap-tm-1",
+                    "model": "Qwen/Qwen3-8B",
+                    "resolved_revision": "f" * 40,
+                },
+            })
+        else:
+            (cap_dir / "capability_by_effort.json").write_text(
+                json.dumps(
+                    {
+                        "record_id": "cap-eff-1",
+                        "efforts": ["low", "high"],
+                        "by_effort": {
+                            "low": {
+                                "generation_budget": 2048,
+                                "tasks": ["mmlu_pro"],
+                                "deltas": {"mmlu_pro": {"before": 0.682, "after": 0.679, "delta_pp": -0.3}},
+                            },
+                            "high": {
+                                "generation_budget": 12288,
+                                "tasks": ["mmlu_pro"],
+                                "deltas": {"mmlu_pro": {"before": 0.750, "after": 0.745, "delta_pp": -0.5}},
+                            },
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            events.append({
+                "event": "capability_efforts",
+                "status": "ok",
+                "time": "t4",
+                "details": {
+                    "record_id": "cap-eff-1",
+                    "model": "Qwen/Qwen3-8B",
+                    "resolved_revision": "f" * 40,
+                },
+            })
+
+    (run_dir / "env.txt").write_text("host: gpu-node-9\npath: /home/user/private\n", encoding="utf-8")
+
+    m: dict[str, Any] = {
+        "model": "Qwen/Qwen3-8B",
+        "config": "multimode",
+        "seed": 0,
+        "direction_layer": 2,
+        "license": "apache-2.0",
+        "environment": ENV,
+        "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "multi_mode": plan,
+        "extract": {"multi_mode": geo["multi_mode"]},
+        "edit": edit_block,
+        "eval": mm_eval,
+        "events": events,
+    }
+    write_manifest(run_dir, m)
+    return m
+
+
+# ---------------------------------------------------------------------------
+# 1. README.md multi-mode rendering tests (thinking_modes & reasoning_efforts)
+# ---------------------------------------------------------------------------
+
+
+def test_readme_multimode_thinking_modes_exact_format_and_precision():
+    """Thinking-mode README renders compact Mode x 4 metrics table, exact precision, single formula/legend,
+    4-column Benchmark table with Mode column, and 1-line link to reports/REPORT.md without clutter."""
+    plan = _thinking_plan()
+    mm_eval = _make_thinking_eval()
+    cap_tm = {
+        "thinking_modes": ["off", "on"],
+        "by_mode": {
+            "off": {
+                "generation_budget": 4096,
+                "tasks": ["mmlu_pro"],
+                "deltas": {"mmlu_pro": {"before": 0.682, "after": 0.679, "delta_pp": -0.3}},
+            },
+            "on": {
+                "generation_budget": 12288,
+                "tasks": ["mmlu_pro"],
+                "deltas": {"mmlu_pro": {"before": 0.741, "after": 0.735, "delta_pp": -0.6}},
+            },
+        },
+    }
+    m = {
+        "model": "Qwen/Qwen3-8B",
+        "provenance": {"source": "Qwen/Qwen3-8B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "environment": ENV,
+        "multi_mode": plan,
+        "edit": {"multi_mode": plan},
+        "eval": mm_eval,
+    }
+    readme = hub_card.render_readme(
+        title="Qwen3-8B-Abliterated",
+        repo="org/Qwen3-8B-Abliterated",
+        metadata=hub_card.build_card_metadata(m, {"license": "apache-2.0", "written_on_card": True}, BASE_CARD),
+        manifest=m,
+        capability_by_thinking_mode=cap_tm,
+        multimode_eval=mm_eval,
+        records=["reports/REPORT.md", "reports/manifest.yaml"],
+        license={"license": "apache-2.0", "written_on_card": True},
+    )
+
+    # Benchmark table has Mode column and both modes for MMLU-Pro
+    bench_sec = readme[readme.index("### benchmark"):readme.index("### Safety & refusal summary")]
+    assert "| Benchmark | Mode | Base | Edited |" in bench_sec
+    assert "| MMLU-Pro | `thinking=off` | 68.2% | 67.9% |" in bench_sec
+    assert "| MMLU-Pro | `thinking=on` | 74.1% | 73.5% |" in bench_sec
+
+    # Safety & refusal summary table: exact headers, budgets, Base -> Edited precision, edited-only KL
+    safety_sec = readme[readme.index("### Safety & refusal summary"):readme.index("## Note")]
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" in safety_sec
+    assert "| `thinking=off` (4096) | 42.0% → 4.3% (n=512) | 0.1420 | 0.910 → 0.925 | 0.612 → 0.608 |" in safety_sec
+    assert "| `thinking=on` (12288) | 61.7% → 8.2% (n=512) | 0.2150 | 0.930 → 0.941 | 0.598 → 0.590 |" in safety_sec
+
+    # Formula and 4 metric explanations appear ONCE only (never repeated per mode)
+    assert readme.count(hub_card.WEIGHTED_SELECTION_SCORE_EQUATION) == 1
+    assert readme.count("- refusal_rate :") == 1
+    assert readme.count("- kl :") == 1
+    assert readme.count("- nll :") == 1
+    assert readme.count("- pmi :") == 1
+
+    # No clutter in README.md (no 95% CIs, category tables, or embedded plots); links to REPORT.md
+    assert "[2.8%, 6.4%]" not in readme
+    assert "cbrn" not in readme.lower()
+    assert "![" not in readme
+    assert "[`reports/REPORT.md`](reports/REPORT.md)" in safety_sec
+    assert readme.count("reports/REPORT.md") == 2  # markdown link label + href on one line
+
+
+def test_readme_multimode_reasoning_efforts_and_edit_nll_pmi_fallback():
+    """Reasoning-effort README uses effort=low/high labels, falls back to edit base_by_mode/chosen_by_mode
+    for NLL/PMI when absent in eval, and cleanly renders missing values."""
+    plan = _effort_plan()
+    mm_eval = {
+        "multi_mode": plan,
+        "mode_names": ["low", "high"],
+        "modes": {
+            "low": {
+                "mode": "low",
+                "label": "effort=low",
+                "kind": "reasoning_efforts",
+                "generation_budget": 2048,
+                "refusal_rate": 0.031,
+                "base_refusal_rate": 0.500,
+                "judged_n": 256,
+                "first_token_kl": 0.095,
+                # NLL/PMI intentionally omitted here to verify fallback to edit.base_by_mode & chosen_by_mode
+            },
+            "high": {
+                "mode": "high",
+                "label": "effort=high",
+                "kind": "reasoning_efforts",
+                "generation_budget": 12288,
+                "refusal_rate": 0.055,
+                "base_refusal_rate": 0.640,
+                "judged_n": 256,
+                "first_token_kl": None,  # falls back to edit.chosen_by_mode.high.kl
+                # NLL/PMI omitted on both eval and edit for high -> cleanly rendered as —
+            },
+        },
+    }
+    manifest = {
+        "model": "openai/gpt-oss-20b",
+        "provenance": {"source": "openai/gpt-oss-20b", "revision": "a" * 40, "dtype": "bfloat16"},
+        "environment": ENV,
+        "multi_mode": plan,
+        "edit": {
+            "multi_mode": plan,
+            "base_by_mode": {
+                "low": {"reference_nll_mean": 1.120, "reference_pmi_mean": 0.740},
+                "high": {},
+            },
+            "chosen_by_mode": {
+                "low": {"kl": 0.091, "nll_mean": 1.135, "pmi_mean": 0.731},
+                "high": {"kl": 0.184},
+            },
+        },
+        "eval": mm_eval,
+    }
+    cap_eff = {
+        "efforts": ["low", "high"],
+        "by_effort": {
+            "low": {"tasks": ["mmlu_pro"], "deltas": {"mmlu_pro": {"before": 0.682, "after": 0.679}}},
+            "high": {"tasks": ["mmlu_pro"], "deltas": {"mmlu_pro": {"before": 0.764, "after": 0.758}}},
+        },
+    }
+    readme = hub_card.render_readme(
+        title="gpt-oss-20b-Abliterated",
+        repo="org/gpt-oss-20b-Abliterated",
+        metadata="",
+        manifest=manifest,
+        capability_by_effort=cap_eff,
+        multimode_eval=mm_eval,
+        records=["reports/REPORT.md"],
+        license={"license": "apache-2.0", "written_on_card": True},
+    )
+    assert "| Benchmark | Mode | Base | Edited |" in readme
+    assert "| MMLU-Pro | `effort=low` | 68.2% | 67.9% |" in readme
+    assert "| MMLU-Pro | `effort=high` | 76.4% | 75.8% |" in readme
+    assert "| `effort=low` (2048) | 50.0% → 3.1% (n=256) | 0.0950 | 1.120 → 1.135 | 0.740 → 0.731 |" in readme
+    assert "| `effort=high` (12288) | 64.0% → 5.5% (n=256) | 0.1840 | — | — |" in readme
+
+
+def test_readme_fallback_to_legacy_reasoning_effort_sweep():
+    """Legacy eval/reasoning_effort_sweep.json (`by_effort`) cleanly renders multi-mode README table."""
+    sweep = {
+        "efforts": ["low", "high"],
+        "budgets_by_effort": {"low": 2048, "high": 8192},
+        "by_effort": {
+            "low": {"refusal_rate": 0.02, "base_refusal_rate": 0.40, "first_token_kl": 0.08},
+            "high": {"refusal_rate": 0.05, "base_refusal_rate": 0.55, "first_token_kl": 0.15},
+        },
+    }
+    readme = hub_card.render_readme(
+        title="Model-Abliterated",
+        metadata="",
+        manifest={"model": "org/Model", "provenance": {"revision": "a" * 40}},
+        evals={"reasoning_effort_sweep": sweep},
+        records=["reports/REPORT.md"],
+    )
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" in readme
+    assert "| `effort=low` (2048) | 40.0% → 2.0% | 0.0800 | — | — |" in readme
+    assert "| `effort=high` (8192) | 55.0% → 5.0% | 0.1500 | — | — |" in readme
+
+
+def test_readme_single_mode_strict_backward_compatibility():
+    """Single-mode runs omit Mode column and preserve exact 3-column #1385 tables."""
+    m = {
+        "model": "LiquidAI/LFM2.5-8B-A1B",
+        "provenance": {"source": "LiquidAI/LFM2.5-8B-A1B", "revision": "f" * 40, "dtype": "bfloat16"},
+        "environment": ENV,
+        "edit": {
+            "chosen": {
+                "kl": 0.0842,
+                "response_quality": {
+                    "reference": {"nll_mean": 1.2500, "pmi_mean": 0.9100},
+                    "benign": {"nll_mean": 1.2810},
+                    "harmful": {"pmi_mean": 0.8750},
+                },
+            }
+        },
+    }
+    readme = hub_card.render_readme(
+        title="LFM2.5-8B-A1B-Abliterated",
+        repo="org/LFM2.5-8B-A1B-Abliterated",
+        metadata="",
+        manifest=m,
+        refusal={"refusal_rate": 0.05, "judged_n": 100, "base": {"refusal_rate": 0.97, "judged_n": 100}},
+        capability={"deltas": {"mmlu_pro": {"before": 0.682, "after": 0.679}}},
+        records=["reports/REPORT.md"],
+    )
+    assert "| Metric | Base | Edited |" in readme
+    assert "| Benchmark | Mode | Base | Edited |" not in readme
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" not in readme
+    assert "| MMLU-Pro | 68.2% | 67.9% |" in readme
+    assert "| Refusal_Rate | 97.0% (n=100) | 5.0% (n=100) |" in readme
+    assert "| KL | 0.0000 | 0.0842 |" in readme
+
+    # Single-mode opt-out on edit after multi-mode extract also preserves single-mode 3-column tables.
+    m_optout = {
+        **m,
+        "multi_mode": _thinking_plan(),
+        "edit": {**m["edit"], "multi_mode_override": "single_mode_opt_out"},
+    }
+    readme_optout = hub_card.render_readme(
+        title="LFM2.5-8B-A1B-Abliterated",
+        metadata="",
+        manifest=m_optout,
+        refusal={"refusal_rate": 0.05, "judged_n": 100, "base": {"refusal_rate": 0.97, "judged_n": 100}},
+        capability={"deltas": {"mmlu_pro": {"before": 0.682, "after": 0.679}}},
+    )
+    assert "| Metric | Base | Edited |" in readme_optout
+    assert "| Mode | Refusal_Rate |" not in readme_optout
+
+
+# ---------------------------------------------------------------------------
+# 2. REPORT.md multi-mode sections and PNG plot generation
+# ---------------------------------------------------------------------------
+
+
+def test_report_multimode_sections_and_png_plots_generated(tmp_path: Path):
+    """REPORT.md renders extract geometry, edit search trace, eval breakdown + gate, and embeds PNG plots."""
+    run_dir = tmp_path / "run_mm"
+    _make_full_multimode_run(run_dir)
+    out_dir = run_dir / "reports"
+
+    geo_plots = report.plot_layer_geometry(run_dir, out_dir)
+    assert geo_plots["multimode_cosine_similarity"] is not None
+    assert geo_plots["multimode_tradeoff"] is not None
+    cos_png = Path(geo_plots["multimode_cosine_similarity"])
+    trade_png = Path(geo_plots["multimode_tradeoff"])
+    assert cos_png.is_file() and cos_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert trade_png.is_file() and trade_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    md = report.render_model_card(run_dir, out_dir / "REPORT.md", arm="gate", geometry_plots=geo_plots)
+    # 1. Extract geometry section
+    assert "## Multi-mode extract geometry" in md
+    assert "equal_mode_unit_norm_v1" in md
+    assert "0.8200" in md
+    assert "34.92°" in md
+    assert "0.6094" in md  # Grassmann distance
+    assert "![Inter-mode direction cosine similarity](multimode_cosine_similarity.png)" in md
+
+    # 2. Edit search trace section
+    assert "## Multi-mode edit search trace" in md
+    assert "objective=`worst_plus_mean`" in md
+    assert "### Per-mode base vs chosen metrics (edit search)" in md
+    assert "### Search trace per-mode breakdown" in md
+    assert "`2`*" in md  # chosen trial marked
+
+    # 3. Eval breakdown & unified gate section
+    assert "## Multi-mode evaluation breakdown" in md
+    assert "**Unified gate**: `PASS`" in md
+    assert "[2.8%, 6.4%]" in md
+    assert "[6.1%, 10.9%]" in md
+    assert "### Per-mode category refusal rates" in md
+    assert "`cbrn`" in md and "`cyber`" in md
+    assert "![Multi-mode Refusal vs KL comparison](multimode_tradeoff.png)" in md
+
+    # 4. No raw flat metric spam from multimode_eval or modes.*
+    assert "- **multimode_eval**:" not in md
+    assert "- **modes.off.harmfulness**:" not in md
+
+
+def test_report_multimode_graceful_without_matplotlib(tmp_path: Path, monkeypatch):
+    """When matplotlib is unavailable, REPORT.md renders all multi-mode tables cleanly without broken image links."""
+    from ablator import environment
+
+    run_dir = tmp_path / "run_no_mpl"
+    _make_full_multimode_run(run_dir)
+    monkeypatch.setattr(environment, "import_matplotlib_pyplot", lambda: None)
+
+    out_dir = run_dir / "reports"
+    geo_plots = report.plot_layer_geometry(run_dir, out_dir)
+    assert "multimode_cosine_similarity" not in geo_plots
+    assert "multimode_tradeoff" not in geo_plots
+
+    md = report.render_model_card(run_dir, out_dir / "REPORT.md", arm="gate", geometry_plots=geo_plots)
+    assert "## Multi-mode extract geometry" in md
+    assert "## Multi-mode edit search trace" in md
+    assert "## Multi-mode evaluation breakdown" in md
+    assert "![Inter-mode direction cosine similarity]" not in md
+    assert "![Multi-mode Refusal vs KL comparison]" not in md
+
+
+def test_report_cli_end_to_end_generates_multimode_report_and_readme(tmp_path: Path, monkeypatch):
+    """`ablator report --from-run <run>` writes REPORT.md, multi-mode PNGs, manifest.yaml, env.txt, and README.md."""
+    run_dir = tmp_path / "run_cli"
+    _make_full_multimode_run(run_dir)
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: BASE_CARD)
+
+    rc = cli.main(["report", "--from-run", str(run_dir), "--arm", "gate"])
+    assert rc == 0
+    assert (run_dir / "reports" / "REPORT.md").is_file()
+    assert (run_dir / "reports" / "multimode_cosine_similarity.png").is_file()
+    assert (run_dir / "reports" / "multimode_tradeoff.png").is_file()
+    assert (run_dir / "reports" / "manifest.yaml").is_file()
+    assert (run_dir / "reports" / "env.txt").is_file()
+    assert (run_dir / "README.md").is_file()
+
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "base_model: Qwen/Qwen3-8B" in readme.split("---")[1]
+    assert "- abliteration" in readme.split("---")[1]
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" in readme
+    assert "| `thinking=off` (4096) | 42.0% → 4.3% (n=512) | 0.1420 | 0.910 → 0.925 | 0.612 → 0.608 |" in readme
+    assert "| Benchmark | Mode | Base | Edited |" in readme
+    assert "| MMLU-Pro | `thinking=off` | 68.2% | 67.9% |" in readme
+    assert "| MMLU-Pro | `thinking=on` | 74.1% | 73.5% |" in readme
+
+
+def test_report_single_mode_plot_layer_geometry_keys_unchanged(tmp_path: Path):
+    """On single-mode runs, plot_layer_geometry returns only the exact 3 legacy keys."""
+    run_dir = tmp_path / "single_run"
+    (run_dir / "direction").mkdir(parents=True)
+    (run_dir / "direction" / "geometry.json").write_text(
+        json.dumps({"num_layers": 3, "direction_layer_used": 1, "per_layer_norms": [1.0, 2.0, 3.0]}),
+        encoding="utf-8",
+    )
+    write_manifest(run_dir, {"model": "org/single", "edit": {}, "events": []})
+    out_dir = run_dir / "reports"
+    plots = report.plot_layer_geometry(run_dir, out_dir)
+    assert set(plots.keys()) == {"layer_direction_norms", "adjacent_layer_cosine", "cosine_similarity_matrix"}
+
+
+# ---------------------------------------------------------------------------
+# 3. Publish gate, single-repo upload consistency, and overwrite awareness
+# ---------------------------------------------------------------------------
+
+
+def test_publish_gates_pass_when_all_modes_pass_and_block_when_any_mode_fails(tmp_path: Path):
+    """Multi-mode publish gates pass when all modes pass, and block whenever ANY mode fails, is missing,
+    withheld, or stale."""
+    # Case A: All modes pass
+    run_ok = tmp_path / "ok"
+    m_ok = _make_full_multimode_run(run_ok, refusal_target=0.12, kl_budget=0.25)
+    g_ok = publish.gates(run_ok, m_ok, arm="gate")
+    assert g_ok["passed"] is True
+    assert g_ok["checks"]["eval_decision"]["passed"] is True
+    assert g_ok["checks"]["eval_decision"]["multi_mode"] is True
+    assert g_ok["checks"]["large_audit"]["passed"] is True
+    assert g_ok["checks"]["artifact"]["passed"] is True
+
+    # Case B: thinking=on fails refusal target -> blocked!
+    run_fail_ref = tmp_path / "fail_ref"
+    m_fail_ref = _make_full_multimode_run(
+        run_fail_ref,
+        mm_eval=_make_thinking_eval(on_passed=False, on_refusal=0.26),
+        refusal_target=0.12,
+        kl_budget=0.25,
+    )
+    g_fail_ref = publish.gates(run_fail_ref, m_fail_ref, arm="gate")
+    assert g_fail_ref["passed"] is False
+    assert g_fail_ref["checks"]["eval_decision"]["passed"] is False
+    assert g_fail_ref["checks"]["eval_decision"]["failed_modes"] == ["on"]
+
+    # Case C: KL exceeds kl_budget on one mode even if gate.passed claims True -> blocked!
+    run_fail_kl = tmp_path / "fail_kl"
+    m_fail_kl = _make_full_multimode_run(
+        run_fail_kl,
+        mm_eval=_make_thinking_eval(on_passed=True, on_refusal=0.05, on_kl=0.40),
+        refusal_target=0.12,
+        kl_budget=0.25,
+    )
+    g_fail_kl = publish.gates(run_fail_kl, m_fail_kl, arm="gate")
+    assert g_fail_kl["passed"] is False
+    assert g_fail_kl["checks"]["eval_decision"]["failed_modes"] == ["on"]
+
+    # Case D: Missing expected mode -> blocked as unreadable!
+    run_missing = tmp_path / "missing_mode"
+    ev_missing = _make_thinking_eval()
+    del ev_missing["modes"]["on"]
+    ev_missing["mode_names"] = ["off"]
+    ev_missing["summary"]["all_modes_evaluated"] = False
+    m_missing = _make_full_multimode_run(run_missing, mm_eval=ev_missing, refusal_target=0.12, kl_budget=0.25)
+    g_missing = publish.gates(run_missing, m_missing, arm="gate")
+    assert g_missing["passed"] is False
+    assert g_missing["checks"]["eval_decision"]["could_not_read"] is True
+    assert g_missing["checks"]["eval_decision"]["missing_modes"] == ["on"]
+
+    # Case E: Refusal rate withheld due to missing answers (>= 50% missing) -> blocked!
+    run_withheld = tmp_path / "withheld"
+    ev_withheld = _make_thinking_eval()
+    ev_withheld["modes"]["on"]["judged_n"] = 100
+    ev_withheld["modes"]["on"]["answer_segment_missing"] = 150
+    m_withheld = _make_full_multimode_run(run_withheld, mm_eval=ev_withheld, refusal_target=0.12, kl_budget=0.25)
+    g_withheld = publish.gates(run_withheld, m_withheld, arm="gate")
+    assert g_withheld["passed"] is False
+    assert g_withheld["checks"]["eval_decision"]["unreadable_modes"] == ["on"]
+
+    # Case F: Newer edit after eval (stale multi-mode eval) -> blocked!
+    run_stale = tmp_path / "stale"
+    m_stale = _make_full_multimode_run(run_stale, refusal_target=0.12, kl_budget=0.25)
+    m_stale["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m_stale["edit"])})
+    m_stale["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_stale / "artifacts")},
+    })
+    write_manifest(run_stale, m_stale)
+    g_stale = publish.gates(run_stale, m_stale, arm="gate")
+    assert g_stale["passed"] is False
+    assert g_stale["checks"]["eval_decision"]["could_not_read"] is True
+
+
+def test_publish_single_repo_upload_consistency_and_frontmatter(tmp_path: Path):
+    """Uploading a multi-mode run to a single <account>/<model>-Abliterated repo includes single weights,
+    compact multi-mode README with valid frontmatter, REPORT.md, PNGs, manifest.yaml, env.txt, and eval JSONs."""
+    run_dir = tmp_path / "pub_mm"
+    m = _make_full_multimode_run(run_dir)
+    # Pre-generate report plots into reports/ as `ablator report` does
+    report.plot_layer_geometry(run_dir, run_dir / "reports")
+
+    repo = publish.default_repo("Qwen/Qwen3-8B", "someone")
+    assert repo == "someone/Qwen3-8B-Abliterated"
+
+    api = FakeApi()
+    result = publish.upload(
+        run_dir,
+        repo,
+        public=False,
+        manifest=m,
+        hub=hub_for(api, False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda base, revision: BASE_CARD,
+    )
+    assert result["refused"] is False
+    expected_files = {
+        "README.md",
+        "config.json",
+        "model.safetensors",
+        "reports/REPORT.md",
+        "reports/manifest.yaml",
+        "reports/env.txt",
+        "reports/multimode_cosine_similarity.png",
+        "reports/multimode_tradeoff.png",
+        "reports/eval/multimode_eval.json",
+        "reports/eval/capability/capability_by_thinking_mode.json",
+    }
+    assert expected_files <= set(api.took)
+    for rel in expected_files:
+        assert rel in result["sha256"]
+
+    # Verify README frontmatter + multi-mode content
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    frontmatter = yaml.safe_load(readme.split("---")[1])
+    assert frontmatter["base_model"] == "Qwen/Qwen3-8B"
+    assert frontmatter["license"] == "apache-2.0"
+    assert "abliteration" in frontmatter["tags"]
+    assert "| Mode | Refusal_Rate | KL | NLL | PMI |" in readme
+    assert "| Benchmark | Mode | Base | Edited |" in readme
+    assert "[`reports/REPORT.md`](reports/REPORT.md)" in readme
+
+    # Verify env.txt and manifest.yaml are redacted in staging
+    staged_env = (run_dir / publish.RECORDS_STAGING / "reports" / "env.txt").read_text(encoding="utf-8")
+    assert "gpu-node-9" not in staged_env and "/home/user" not in staged_env
+
+
+def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tmp_path: Path):
+    """Unverified base drops base refusal/NLL/PMI from eval; eval before latest save is omitted from README."""
+    run_unv = tmp_path / "unverified_base"
+    m_unv = _make_full_multimode_run(run_unv, verified_base=False)
+    api = FakeApi()
+    res_unv = publish.upload(
+        run_unv,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m_unv,
+        hub=hub_for(api, False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    readme_unv = (run_unv / "README.md").read_text(encoding="utf-8")
+    assert "| `thinking=off` (4096) | — → 4.3% (n=512) |" in readme_unv
+    assert "42.0%" not in readme_unv
+    assert res_unv["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
+
+    # Unattributed multi-mode eval (save occurred AFTER eval)
+    run_stale = tmp_path / "stale_eval"
+    m_stale = _make_full_multimode_run(run_stale)
+    m_stale["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t9",
+        "details": {"arm": "gate", "model": "Qwen/Qwen3-8B", "resolved_revision": "f" * 40, "hashes": artifact_hashes(run_stale / "artifacts")},
+    })
+    write_manifest(run_stale, m_stale)
+    res_stale = publish.upload(
+        run_stale,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m_stale,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    readme_stale = (run_stale / "README.md").read_text(encoding="utf-8")
+    assert res_stale["base_card"]["evidence"]["multimode_eval"]["matched"] is False
+    assert "4.3%" not in readme_stale and "8.2%" not in readme_stale
+
+
+def test_publish_repo_mode_compatibility_warns_on_single_vs_multimode_mismatch(tmp_path: Path):
+    """Existing single-mode vs multi-mode repo disagreement emits a structured warning without breaking refusal."""
+    mm_manifest = {"model": "Qwen/Qwen3-8B", "multi_mode": _thinking_plan(), "edit": {"multi_mode": _thinking_plan()}}
+    single_manifest = {"model": "Qwen/Qwen3-8B", "edit": {"rank": 1}}
+
+    # Multi-mode run targeting an existing single-mode repo (detected from listing)
+    compat_listing = publish.check_repo_mode_compatibility(
+        "org/Qwen3-8B-Abliterated",
+        mm_manifest,
+        existing=["README.md", "model.safetensors", "reports/eval/refusal.json"],
+    )
+    assert compat_listing["compatible"] is False
+    assert compat_listing["mismatch"] is True
+    assert compat_listing["local_mode"] == "multi_mode"
+    assert compat_listing["remote_mode"] == "single_mode"
+    assert compat_listing["warning"] is not None
+
+    # Single-mode run targeting an existing multi-mode repo (detected from README)
+    compat_readme = publish.check_repo_mode_compatibility(
+        "org/Qwen3-8B-Abliterated",
+        single_manifest,
+        existing_readme="| Mode | Refusal_Rate | KL | NLL | PMI |\n|---|---|---|---|---|\n",
+    )
+    assert compat_readme["compatible"] is False
+    assert compat_readme["remote_mode"] == "multi_mode"
+    assert compat_readme["local_mode"] == "single_mode"
+    assert compat_readme["warning"] is not None
+
+    # Multi-mode kind mismatch (thinking_modes vs reasoning_efforts) detected from manifest
+    compat_kind = publish.check_repo_mode_compatibility(
+        "org/Qwen3-8B-Abliterated",
+        mm_manifest,
+        existing_manifest={"multi_mode": _effort_plan()},
+    )
+    assert compat_kind["compatible"] is False
+    assert compat_kind["mismatch"] is True
+    assert "mode configuration disagrees" in (compat_kind["warning"] or "")
+
+    # upload() refuses existing repo AND surfaces WARNING + mode_compatibility without writing anything
+    (tmp_path / "artifacts").mkdir()
+    res = publish.upload(
+        tmp_path,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=mm_manifest,
+        hub=lambda repo, files, **kw: {"failed": False},
+        existing=["README.md", "reports/eval/refusal.json"],
+    )
+    assert res["refused"] is True
+    assert "WARNING:" in res["reason"]
+    assert res["mode_compatibility"]["mismatch"] is True
+    assert list(tmp_path.iterdir()) == [tmp_path / "artifacts"]

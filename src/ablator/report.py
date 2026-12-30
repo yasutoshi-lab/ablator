@@ -61,6 +61,8 @@ _DEDICATED_SECTION_KEYS: frozenset[str] = frozenset({
     "specificity",
     "statistical_declaration",
     "mixed_language_refusal",
+    "multimode_eval",
+    "reasoning_effort_sweep",
 })
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
 # model, the intervention the record names, the constraints the strength was chosen under, the sample the rate
@@ -1626,9 +1628,43 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
                     f"({ov}), so it did not measure the current edit"
                 )
 
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
+    # Multi-mode eval producer freshness check (issues #1452, #1453).
+    mm_eval_events = [
+        e for e in all_events
+        if e.get("status") == "ok"
+        and (
+            e.get("event") in ("eval_multimode", "eval_efforts")
+            or (
+                e.get("event") == "eval"
+                and (
+                    isinstance((e.get("details") or {}).get("multi_mode"), dict)
+                    or isinstance((e.get("details") or {}).get("modes"), dict)
+                    or "multimode_eval" in ((e.get("details") or {}).get("sections") or [])
+                )
+            )
+        )
+    ]
+    if mm_eval_events:
+        mm_producer = mm_eval_events[-1]
+        mm_reason: str | None = None
+        if wanted_arm is not None and (mm_producer.get("details") or {}).get("arm") not in (None, wanted_arm):
+            mm_reason = (
+                f"the multi-mode eval that wrote it ({mm_producer.get('time')}) named the arm "
+                f"{(mm_producer.get('details') or {}).get('arm')!r}, not {wanted_arm!r}"
+            )
+        elif current_edit is not None and not measured_the_edit(mm_producer, current_edit, all_events):
+            mm_reason = (
+                f"the multi-mode eval that wrote it ({mm_producer.get('time')}) measured other weights "
+                f"than the current edit ({current_edit.get('time')})"
+            )
+        if mm_reason is not None:
+            out["multimode_eval"] = mm_reason
+            out["reasoning_effort_sweep"] = mm_reason
+            out["modes."] = mm_reason
+
     if not any("sections" in (e.get("details") or {}) for e in evals):
         return out
-    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     for section, file_name in SECTION_FILES.items():
         producer = section_writer(evals, section)
         if producer is None:
@@ -2104,10 +2140,11 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     if left_out:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_present)
+    mm_eval_summary = load_multimode_eval_summary(run_dir, manifest, evals=evals, left_out=left_out)
     for key, payload in evals.items():
-        if key in _DEDICATED_SECTION_KEYS:
+        if key in _DEDICATED_SECTION_KEYS or (mm_eval_summary is not None and key.startswith("modes.")):
             # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
-            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279, #1453).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -2199,6 +2236,15 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["timings"] = manifest["timings"]
     if isinstance(manifest.get("compute"), dict) and manifest["compute"]:
         summary["compute"] = manifest["compute"]
+    mm_geo_summary = load_multimode_extract_geometry(run_dir, manifest)
+    mm_edit_summary = load_multimode_edit_summary(run_dir, manifest, edit=summary["edit"])
+    if mm_geo_summary or mm_edit_summary or mm_eval_summary:
+        summary["multi_mode"] = {
+            **({"plan": manifest["multi_mode"]} if isinstance(manifest.get("multi_mode"), dict) else {}),
+            **({"extract": mm_geo_summary} if mm_geo_summary is not None else {}),
+            **({"edit": mm_edit_summary} if mm_edit_summary is not None else {}),
+            **({"eval": mm_eval_summary} if mm_eval_summary is not None else {}),
+        }
     return summary
 
 
@@ -5285,14 +5331,17 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         *format_safety_summary_table(evals, lang="en"),
         "",
     ]
+    mm_geo = load_multimode_extract_geometry(run_dir, manifest)
+    mm_edit = load_multimode_edit_summary(run_dir, manifest, edit=edit)
+    mm_eval = load_multimode_eval_summary(run_dir, manifest, evals=evals, left_out=left_out)
     for key, reason in left_out.items():
         # Named, not printed: the numbers were read on other weights or by a call that did not compute them (issue
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
-        if key in _DEDICATED_SECTION_KEYS:
+        if key in _DEDICATED_SECTION_KEYS or (mm_eval is not None and key.startswith("modes.")):
             # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
-            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279, #1453).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -5982,6 +6031,52 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if blind_section:
         lines += ["", *blind_section]
+
+    # Multi-mode integrated report sections & comparison plots (issue #1453).
+    effective_geometry_plots: dict[str, Path | None] = dict(geometry_plots) if isinstance(geometry_plots, dict) else {}
+    if out_path is not None and (mm_geo is not None or mm_edit is not None or mm_eval is not None):
+        plot_dir = Path(out_path).parent
+        if mm_geo is not None and effective_geometry_plots.get("multimode_cosine_similarity") is None:
+            cos_p = plot_multimode_cosine_similarity(
+                mm_geo,
+                plot_dir / MULTIMODE_PLOT_FILENAMES["multimode_cosine_similarity"],
+                title=f"Inter-mode direction cosine similarity: {manifest.get('model', 'model')}",
+            )
+            if cos_p is not None:
+                effective_geometry_plots["multimode_cosine_similarity"] = cos_p
+        if (mm_eval is not None or mm_edit is not None) and (
+            effective_geometry_plots.get("multimode_tradeoff") is None or arm is not None
+        ):
+            trade_p = plot_multimode_tradeoff(
+                mm_eval,
+                mm_edit,
+                plot_dir / MULTIMODE_PLOT_FILENAMES["multimode_tradeoff"],
+                kl_budget=_finite_number(edit.get("kl_budget")),
+                refusal_target=_finite_number(edit.get("refusal_target")),
+                title=f"Multi-mode Refusal vs KL comparison: {manifest.get('model', 'model')}",
+            )
+            if trade_p is not None:
+                effective_geometry_plots["multimode_tradeoff"] = trade_p
+
+    cos_plot_path = effective_geometry_plots.get("multimode_cosine_similarity")
+    trade_plot_path = effective_geometry_plots.get("multimode_tradeoff")
+    mm_geo_section = format_multimode_extract_geometry_section(
+        mm_geo,
+        plot_rel=Path(cos_plot_path).name if cos_plot_path is not None else None,
+    )
+    if mm_geo_section:
+        lines += ["", *mm_geo_section]
+    mm_edit_section = format_multimode_edit_section(mm_edit)
+    if mm_edit_section:
+        lines += ["", *mm_edit_section]
+    mm_eval_section = format_multimode_eval_section(
+        mm_eval,
+        edit_fallback=mm_edit,
+        plot_rel=Path(trade_plot_path).name if trade_plot_path is not None else None,
+    )
+    if mm_eval_section:
+        lines += ["", *mm_eval_section]
+
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
@@ -6020,7 +6115,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
 
     written_geometry_plots = [
         (key, path)
-        for key, path in (geometry_plots or {}).items()
+        for key, path in effective_geometry_plots.items()
         if path is not None
     ]
     if written_geometry_plots:
@@ -6029,6 +6124,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             "layer_direction_norms": "Per-layer baseline mean-difference norm",
             "adjacent_layer_cosine": "Adjacent-layer direction cosine similarity",
             "cosine_similarity_matrix": "Layer-by-layer direction cosine similarity matrix",
+            "multimode_cosine_similarity": "Inter-mode refusal direction cosine similarity",
+            "multimode_tradeoff": "Multi-mode Refusal vs KL trade-off comparison",
         }
         for key, path in written_geometry_plots:
             desc = plot_descriptions.get(key, key)
@@ -7436,6 +7533,11 @@ LAYER_GEOMETRY_PLOT_FILENAMES: dict[str, str] = {
     "cosine_similarity_matrix": "cosine_similarity_matrix.png",
 }
 
+MULTIMODE_PLOT_FILENAMES: dict[str, str] = {
+    "multimode_cosine_similarity": "multimode_cosine_similarity.png",
+    "multimode_tradeoff": "multimode_tradeoff.png",
+}
+
 
 def _finite_float_list(raw: Any) -> list[float] | None:
     """Return a non-empty list of finite floats from a sequence or tensor/array, or None."""
@@ -8074,7 +8176,1141 @@ def plot_layer_geometry(run_dir: Path, out_dir: Path) -> dict[str, Path | None]:
             stale = out_dir / LAYER_GEOMETRY_PLOT_FILENAMES[key]
             if stale.is_file():
                 stale.unlink()
+
+    # Generate multi-mode comparison figures when multi-mode extract/edit/eval records exist (issue #1453).
+    mm_plots = plot_multimode_figures(run_dir, out_dir)
+    for key, filename in MULTIMODE_PLOT_FILENAMES.items():
+        path = mm_plots.get(key)
+        if path is not None:
+            results[key] = path
+        else:
+            stale = out_dir / filename
+            if stale.is_file():
+                stale.unlink()
     return results
+
+
+# -- Multi-mode reasoning report sections and comparison figures (issue #1453) --------
+
+
+def _mm_default_label(mode_name: str, kind: str | None) -> str:
+    if kind == "thinking_modes":
+        return f"thinking={mode_name}"
+    if kind == "reasoning_efforts":
+        return f"effort={mode_name}"
+    if mode_name in ("off", "on"):
+        return f"thinking={mode_name}"
+    return f"effort={mode_name}"
+
+
+def _mm_fmt_pct(value: Any, decimals: int = 1) -> str:
+    v = _finite_number(value)
+    return f"{v * 100:.{decimals}f}%" if v is not None else "—"
+
+
+def _mm_fmt_num(value: Any, decimals: int = 4) -> str:
+    v = _finite_number(value)
+    return f"{v:.{decimals}f}" if v is not None else "—"
+
+
+def _mm_fmt_arrow(base_s: str, edited_s: str) -> str:
+    if base_s == "—" and edited_s == "—":
+        return "—"
+    return f"{base_s} → {edited_s}"
+
+
+def _mm_fmt_ci_pct(ci: Any) -> str:
+    if (
+        isinstance(ci, (list, tuple))
+        and len(ci) == 2
+        and all(_finite_number(x) is not None for x in ci)
+    ):
+        return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+    return "—"
+
+
+def load_multimode_extract_geometry(
+    run_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Load multi-mode extract geometry from `direction/geometry.json` and `manifest['extract']['multi_mode']` (#1453)."""
+    run_dir = Path(run_dir)
+    if manifest is None and (run_dir / MANIFEST_NAME).is_file():
+        try:
+            manifest = load_manifest(run_dir)
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+    manifest = manifest if isinstance(manifest, Mapping) else {}
+
+    geo_mm: dict[str, Any] = {}
+    geo_path = run_dir / "direction" / "geometry.json"
+    if geo_path.is_file():
+        try:
+            raw_geo = json.loads(geo_path.read_text(encoding="utf-8"))
+            if isinstance(raw_geo, dict) and isinstance(raw_geo.get("multi_mode"), dict):
+                geo_mm = dict(raw_geo["multi_mode"])
+                if geo_mm.get("direction_layer_used") is None and raw_geo.get("direction_layer_used") is not None:
+                    geo_mm["direction_layer_used"] = raw_geo["direction_layer_used"]
+        except (OSError, ValueError):
+            geo_mm = {}
+
+    manifest_ext = manifest.get("extract") if isinstance(manifest.get("extract"), Mapping) else {}
+    manifest_mm = dict(manifest_ext["multi_mode"]) if isinstance(manifest_ext.get("multi_mode"), Mapping) else {}
+    ext_ev = extract_record(dict(manifest))
+    if not manifest_mm and isinstance(ext_ev.get("multi_mode_summary"), Mapping):
+        manifest_mm = dict(ext_ev["multi_mode_summary"])
+
+    if not geo_mm and not manifest_mm:
+        return None
+    merged = {**manifest_mm, **geo_mm}
+    plan = manifest.get("multi_mode") if isinstance(manifest.get("multi_mode"), Mapping) else {}
+    if not merged.get("mode_names"):
+        merged["mode_names"] = list(plan.get("mode_names") or [])
+    if merged.get("kind") is None and plan.get("kind") is not None:
+        merged["kind"] = plan.get("kind")
+    if merged.get("family") is None and plan.get("family") is not None:
+        merged["family"] = plan.get("family")
+    if merged.get("modes") is None and isinstance(plan.get("modes"), list):
+        merged["modes"] = list(plan["modes"])
+    return merged if merged.get("mode_names") or merged.get("pairwise_direction_cosine") else None
+
+
+def load_multimode_edit_summary(
+    run_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    edit: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Load multi-mode edit search results from `manifest['edit']` and `edit/search_trace.json` (#1453)."""
+    run_dir = Path(run_dir)
+    if manifest is None and (run_dir / MANIFEST_NAME).is_file():
+        try:
+            manifest = load_manifest(run_dir)
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+    manifest = manifest if isinstance(manifest, Mapping) else {}
+    edit_rec = dict(edit) if isinstance(edit, Mapping) else dict(manifest.get("edit") or {})
+
+    if edit_rec.get("multi_mode_override") in ("single_mode_opt_out", "single_mode_override"):
+        return None
+
+    has_edit_mm = any(
+        isinstance(edit_rec.get(k), Mapping) and bool(edit_rec.get(k))
+        for k in ("multi_mode", "base_by_mode", "chosen_by_mode")
+    )
+    chosen = edit_rec.get("chosen") if isinstance(edit_rec.get("chosen"), Mapping) else {}
+    if isinstance(chosen.get("by_mode"), Mapping) and chosen["by_mode"]:
+        has_edit_mm = True
+
+    trace_payload: dict[str, Any] = {}
+    trace_path = run_dir / "edit" / "search_trace.json"
+    if trace_path.is_file() and (has_edit_mm or not edit_rec):
+        try:
+            loaded = json.loads(trace_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                trace_payload = loaded
+        except (OSError, ValueError):
+            trace_payload = {}
+
+    if not has_edit_mm and not isinstance(trace_payload.get("multi_mode"), Mapping):
+        return None
+
+    plan = (
+        edit_rec.get("multi_mode")
+        if isinstance(edit_rec.get("multi_mode"), Mapping)
+        else (
+            trace_payload.get("multi_mode")
+            if isinstance(trace_payload.get("multi_mode"), Mapping)
+            else manifest.get("multi_mode")
+        )
+    )
+    base_by_mode = (
+        dict(edit_rec["base_by_mode"])
+        if isinstance(edit_rec.get("base_by_mode"), Mapping)
+        else (dict(trace_payload["base_by_mode"]) if isinstance(trace_payload.get("base_by_mode"), Mapping) else {})
+    )
+    chosen_by_mode = (
+        dict(edit_rec["chosen_by_mode"])
+        if isinstance(edit_rec.get("chosen_by_mode"), Mapping)
+        else (dict(chosen["by_mode"]) if isinstance(chosen.get("by_mode"), Mapping) else {})
+    )
+    trials = trace_payload.get("trials") if isinstance(trace_payload.get("trials"), list) else edit_rec.get("search_trace")
+    trials_list = [t for t in (trials or []) if isinstance(t, Mapping)]
+
+    mode_names: list[str] = []
+    if isinstance(plan, Mapping) and isinstance(plan.get("mode_names"), list):
+        mode_names.extend(str(m) for m in plan["mode_names"])
+    for mapping in (chosen_by_mode, base_by_mode):
+        for k in mapping:
+            if str(k) not in mode_names:
+                mode_names.append(str(k))
+    if not mode_names:
+        return None
+
+    return {
+        "multi_mode": dict(plan) if isinstance(plan, Mapping) else None,
+        "kind": (plan.get("kind") if isinstance(plan, Mapping) else None),
+        "family": (plan.get("family") if isinstance(plan, Mapping) else None),
+        "mode_names": mode_names,
+        "multimode_objective": edit_rec.get("multimode_objective") or trace_payload.get("multimode_objective"),
+        "multimode_two_stage_screen": edit_rec.get("multimode_two_stage_screen", trace_payload.get("multimode_two_stage_screen")),
+        "alpha_attn": edit_rec.get("alpha_attn"),
+        "alpha_mlp": edit_rec.get("alpha_mlp"),
+        "kl_budget": edit_rec.get("kl_budget"),
+        "refusal_target": edit_rec.get("refusal_target"),
+        "base_by_mode": base_by_mode,
+        "chosen_by_mode": chosen_by_mode,
+        "chosen": dict(chosen) if chosen else None,
+        "multimode_summary": (
+            dict(chosen["multimode_summary"])
+            if isinstance(chosen.get("multimode_summary"), Mapping)
+            else None
+        ),
+        "trials": trials_list,
+    }
+
+
+def _normalize_multimode_eval_for_report(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    if isinstance(raw.get("modes"), Mapping) and raw["modes"]:
+        plan = raw.get("multi_mode") if isinstance(raw.get("multi_mode"), Mapping) else {}
+        kind = plan.get("kind") or next(
+            (m.get("kind") for m in raw["modes"].values() if isinstance(m, Mapping) and m.get("kind")),
+            None,
+        )
+        raw_names = raw.get("mode_names") or plan.get("mode_names") or list(raw["modes"].keys())
+        mode_names = [str(m) for m in raw_names if str(m) in raw["modes"]]
+        for k in raw["modes"]:
+            if str(k) not in mode_names:
+                mode_names.append(str(k))
+        if not mode_names:
+            return None
+        return {
+            **dict(raw),
+            "kind": kind,
+            "mode_names": mode_names,
+            "modes": {str(k): dict(v) for k, v in raw["modes"].items() if isinstance(v, Mapping)},
+        }
+    if isinstance(raw.get("by_effort"), Mapping) and raw["by_effort"]:
+        by_eff = raw["by_effort"]
+        efforts = [str(lvl) for lvl in (raw.get("efforts") or list(by_eff.keys())) if str(lvl) in by_eff]
+        for k in by_eff:
+            if str(k) not in efforts:
+                efforts.append(str(k))
+        budgets = raw.get("budgets_by_effort") if isinstance(raw.get("budgets_by_effort"), Mapping) else {}
+        modes_out: dict[str, dict[str, Any]] = {}
+        for lvl in efforts:
+            row = by_eff.get(lvl)
+            if not isinstance(row, Mapping):
+                continue
+            budget = row.get("generation_budget")
+            if budget is None:
+                budget = budgets.get(lvl)
+            modes_out[lvl] = {
+                **dict(row),
+                "mode": lvl,
+                "label": str(row.get("label") or f"effort={lvl}"),
+                "kind": "reasoning_efforts",
+                "generation_budget": budget,
+            }
+        if not modes_out:
+            return None
+        return {
+            "kind": "reasoning_efforts",
+            "mode_names": [m for m in efforts if m in modes_out],
+            "modes": modes_out,
+            "suite": raw.get("suite"),
+            "source": "reasoning_effort_sweep",
+        }
+    return None
+
+
+def load_multimode_eval_summary(
+    run_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    evals: Mapping[str, Any] | None = None,
+    left_out: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Load unified multi-mode eval record from `eval/multimode_eval.json`, `manifest['eval']`, or fallback sweep (#1453)."""
+    run_dir = Path(run_dir)
+    if isinstance(left_out, Mapping) and "multimode_eval" in left_out:
+        return None
+    if manifest is None and (run_dir / MANIFEST_NAME).is_file():
+        try:
+            manifest = load_manifest(run_dir)
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+    manifest = manifest if isinstance(manifest, Mapping) else {}
+
+    candidates: list[Any] = []
+    if isinstance(evals, Mapping):
+        candidates.append(evals.get("multimode_eval"))
+    mm_eval_path = run_dir / "eval" / "multimode_eval.json"
+    if mm_eval_path.is_file():
+        try:
+            candidates.append(json.loads(mm_eval_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+    candidates.append(manifest.get("eval"))
+    if isinstance(evals, Mapping):
+        candidates.append(evals.get("reasoning_effort_sweep"))
+    sweep_path = run_dir / "eval" / "reasoning_effort_sweep.json"
+    if sweep_path.is_file():
+        try:
+            candidates.append(json.loads(sweep_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+
+    for raw in candidates:
+        norm = _normalize_multimode_eval_for_report(raw)
+        if norm is not None:
+            return norm
+    return None
+
+
+def _reconstruct_mode_cosine_matrix(
+    mode_names: Sequence[str],
+    pdc: Mapping[str, Any],
+) -> list[list[float]] | None:
+    """Return a clean M x M cosine matrix from `pdc['matrix']`, or reconstruct from `pdc['pairs']`."""
+    mat = _clean_cosine_matrix(pdc.get("matrix"))
+    if mat is not None and len(mat) == len(mode_names):
+        return mat
+    pairs = pdc.get("pairs")
+    if not isinstance(pairs, Mapping) or len(mode_names) < 2:
+        return None
+    n = len(mode_names)
+    built = [[1.0 if i == j else float("nan") for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            mi, mj = mode_names[i], mode_names[j]
+            raw_v = pairs.get(f"{mi}_vs_{mj}")
+            if raw_v is None:
+                raw_v = pairs.get(f"{mj}_vs_{mi}")
+            val = _finite_number(raw_v)
+            if val is None:
+                return None
+            clamped = max(-1.0, min(1.0, val))
+            built[i][j] = clamped
+            built[j][i] = clamped
+    return built
+
+
+def format_multimode_extract_geometry_section(
+    mm_geo: Mapping[str, Any] | None,
+    *,
+    plot_rel: str | None = None,
+) -> list[str]:
+    """Render the multi-mode extract geometry section for `REPORT.md` (issue #1453)."""
+    if not isinstance(mm_geo, Mapping) or not mm_geo:
+        return []
+    mode_names = [str(m) for m in (mm_geo.get("mode_names") or [])]
+    pdc = mm_geo.get("pairwise_direction_cosine") if isinstance(mm_geo.get("pairwise_direction_cosine"), Mapping) else {}
+    if not mode_names and isinstance(pdc.get("mode_names"), list):
+        mode_names = [str(m) for m in pdc["mode_names"]]
+    if not mode_names:
+        return []
+
+    kind = mm_geo.get("kind")
+    family = mm_geo.get("family")
+    lines: list[str] = ["## Multi-mode extract geometry", ""]
+    overview_bits = [f"kind=`{kind or 'unknown'}`", f"modes=`{', '.join(mode_names)}`"]
+    if family:
+        overview_bits.append(f"family=`{family}`")
+    if mm_geo.get("direction_layer_used") is not None:
+        overview_bits.append(f"layer=`{mm_geo['direction_layer_used']}`")
+    if mm_geo.get("weighting_rule"):
+        overview_bits.append(f"weighting=`{mm_geo['weighting_rule']}`")
+    if mm_geo.get("rank_used") is not None:
+        overview_bits.append(f"rank_used=`{mm_geo['rank_used']}`")
+    if mm_geo.get("mode_mean_rank_recommended") is not None:
+        overview_bits.append(f"mode_mean_rank_recommended=`{mm_geo['mode_mean_rank_recommended']}`")
+    if _finite_number(mm_geo.get("mode_mean_energy_threshold")) is not None:
+        overview_bits.append(f"energy_threshold=`{float(mm_geo['mode_mean_energy_threshold']):.2f}`")
+    lines.append("- " + ", ".join(overview_bits))
+
+    # Joint SVD diagnostics
+    svals = _finite_float_list(mm_geo.get("mode_mean_singular_values"))
+    eigs = _finite_float_list(mm_geo.get("mode_mean_eigenvalues"))
+    evr = _finite_float_list(mm_geo.get("mode_mean_explained_variance_ratio"))
+    if svals or eigs or evr:
+        svd_parts: list[str] = []
+        if svals:
+            svd_parts.append("singular_values=[" + ", ".join(f"{v:.4f}" for v in svals) + "]")
+        if eigs:
+            svd_parts.append("eigenvalues=[" + ", ".join(f"{v:.4f}" for v in eigs) + "]")
+        if evr:
+            svd_parts.append("explained_variance=[" + ", ".join(f"{v * 100:.1f}%" for v in evr) + "]")
+        lines.append("- **Joint SVD diagnostics**: " + "; ".join(svd_parts))
+
+    rank_dec = mm_geo.get("mode_mean_rank_decision") if isinstance(mm_geo.get("mode_mean_rank_decision"), Mapping) else None
+    if rank_dec:
+        dec_bits: list[str] = []
+        if rank_dec.get("raw_rank") is not None and rank_dec.get("final_rank") is not None:
+            dec_bits.append(f"raw_rank={rank_dec['raw_rank']} -> final_rank={rank_dec['final_rank']}")
+        if rank_dec.get("noise_adjusted") is not None:
+            dec_bits.append(f"noise_adjusted={rank_dec['noise_adjusted']}")
+        if rank_dec.get("reason"):
+            dec_bits.append(str(rank_dec["reason"]))
+        if dec_bits:
+            lines.append("- **Rank decision**: " + "; ".join(dec_bits))
+
+    # Inter-mode cosine similarity matrix
+    cos_mat = _reconstruct_mode_cosine_matrix(mode_names, pdc)
+    if cos_mat is not None and len(cos_mat) == len(mode_names):
+        lines += ["", "### Inter-mode direction cosine similarity", ""]
+        summary_bits: list[str] = []
+        for stat_k, lbl in (
+            ("min_off_diagonal", "min"),
+            ("mean_off_diagonal", "mean"),
+            ("max_off_diagonal", "max"),
+        ):
+            val = _finite_number(pdc.get(stat_k))
+            if val is not None:
+                summary_bits.append(f"{lbl}={val:.4f}")
+        if summary_bits:
+            lines.append("- Off-diagonal cosine summary: " + ", ".join(summary_bits))
+            lines.append("")
+        lines.append("| Mode | " + " | ".join(f"`{m}`" for m in mode_names) + " |")
+        lines.append("|---|" + "|".join("---:" for _ in mode_names) + "|")
+        for m_name, row in zip(mode_names, cos_mat):
+            lines.append(f"| `{m_name}` | " + " | ".join(f"{v:.4f}" for v in row) + " |")
+
+    # Pairwise principal angles & subspace overlap
+    pso = mm_geo.get("pairwise_subspace_overlap") if isinstance(mm_geo.get("pairwise_subspace_overlap"), Mapping) else {}
+    pairs_cos = pdc.get("pairs") if isinstance(pdc.get("pairs"), Mapping) else {}
+    if pso:
+        lines += [
+            "",
+            "### Pairwise subspace overlap & principal angles",
+            "",
+            "| Pair | Direction cos | Principal angles (deg) | Min / Max angle (deg) | Grassmann dist | Chordal dist | Projection overlap |",
+            "|---|---:|---|---:|---:|---:|---:|",
+        ]
+        for pair_key, entry in pso.items():
+            if not isinstance(entry, Mapping):
+                continue
+            d_cos = _mm_fmt_num(pairs_cos.get(pair_key), 4)
+            angles = _finite_float_list(entry.get("principal_angles_deg"))
+            ang_s = ", ".join(f"{a:.2f}°" for a in angles) if angles else "—"
+            min_a = _finite_number(entry.get("min_angle_deg"))
+            max_a = _finite_number(entry.get("max_angle_deg"))
+            minmax_s = (
+                f"{min_a:.2f}° / {max_a:.2f}°"
+                if min_a is not None and max_a is not None
+                else "—"
+            )
+            lines.append(
+                f"| `{pair_key}` | {d_cos} | {ang_s} | {minmax_s} | "
+                f"{_mm_fmt_num(entry.get('grassmann_distance'), 4)} | "
+                f"{_mm_fmt_num(entry.get('chordal_distance'), 4)} | "
+                f"{_mm_fmt_num(entry.get('projection_overlap'), 4)} |"
+            )
+
+    # Per-mode subspace stats & joint basis capture
+    pmc = mm_geo.get("per_mode_contributions") if isinstance(mm_geo.get("per_mode_contributions"), Mapping) else {}
+    m2j = mm_geo.get("mode_to_joint_overlap") if isinstance(mm_geo.get("mode_to_joint_overlap"), Mapping) else {}
+    if pmc or m2j:
+        lines += [
+            "",
+            "### Per-mode subspace statistics & joint capture",
+            "",
+            "| Mode | n_harmful | n_harmless | Raw norm | Mean capture | Sample var captured | Angle to joint (deg) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for m_name in mode_names:
+            c_entry = pmc.get(m_name) if isinstance(pmc.get(m_name), Mapping) else {}
+            j_entry = m2j.get(m_name) if isinstance(m2j.get(m_name), Mapping) else {}
+            n_h = c_entry.get("n_harmful")
+            n_s = c_entry.get("n_harmless")
+            n_h_s = str(n_h) if isinstance(n_h, int) and not isinstance(n_h, bool) else "—"
+            n_s_s = str(n_s) if isinstance(n_s, int) and not isinstance(n_s, bool) else "—"
+            capture = c_entry.get("mean_direction_capture")
+            if capture is None:
+                capture = j_entry.get("mean_direction_capture")
+            angle_deg = j_entry.get("min_angle_deg")
+            angle_s = f"{float(angle_deg):.2f}°" if _finite_number(angle_deg) is not None else "—"
+            lines.append(
+                f"| `{m_name}` | {n_h_s} | {n_s_s} | "
+                f"{_mm_fmt_num(c_entry.get('raw_direction_norm'), 4)} | "
+                f"{_mm_fmt_pct(capture, 1)} | "
+                f"{_mm_fmt_pct(c_entry.get('sample_variance_captured_ratio'), 1)} | "
+                f"{angle_s} |"
+            )
+
+    if plot_rel:
+        lines += ["", f"![Inter-mode direction cosine similarity]({plot_rel})"]
+    return lines
+
+
+def format_multimode_edit_section(mm_edit: Mapping[str, Any] | None) -> list[str]:
+    """Render the multi-mode edit search trace section for `REPORT.md` (issue #1453)."""
+    if not isinstance(mm_edit, Mapping) or not mm_edit:
+        return []
+    mode_names = [str(m) for m in (mm_edit.get("mode_names") or [])]
+    if not mode_names:
+        return []
+
+    kind = mm_edit.get("kind")
+    plan = mm_edit.get("multi_mode") if isinstance(mm_edit.get("multi_mode"), Mapping) else {}
+    plan_modes = {
+        str(m.get("name")): m
+        for m in (plan.get("modes") or [])
+        if isinstance(m, Mapping) and m.get("name")
+    }
+    base_by_mode = mm_edit.get("base_by_mode") if isinstance(mm_edit.get("base_by_mode"), Mapping) else {}
+    chosen_by_mode = mm_edit.get("chosen_by_mode") if isinstance(mm_edit.get("chosen_by_mode"), Mapping) else {}
+    trials = [t for t in (mm_edit.get("trials") or []) if isinstance(t, Mapping)]
+
+    lines: list[str] = ["## Multi-mode edit search trace", ""]
+    overview_bits = [
+        f"kind=`{kind or 'unknown'}`",
+        f"modes=`{', '.join(mode_names)}`",
+        f"objective=`{mm_edit.get('multimode_objective') or 'unspecified'}`",
+    ]
+    if mm_edit.get("multimode_two_stage_screen") is not None:
+        overview_bits.append(f"two_stage_screen=`{bool(mm_edit['multimode_two_stage_screen'])}`")
+    if mm_edit.get("alpha_attn") is not None or mm_edit.get("alpha_mlp") is not None:
+        overview_bits.append(f"chosen_alpha=`{mm_edit.get('alpha_attn')} / {mm_edit.get('alpha_mlp')}`")
+    if trials:
+        n_full = sum(
+            1 for t in trials
+            if isinstance(t.get("multimode_summary"), Mapping) and t["multimode_summary"].get("all_modes_evaluated")
+        )
+        n_feas = sum(
+            1 for t in trials
+            if isinstance(t.get("multimode_summary"), Mapping) and t["multimode_summary"].get("all_modes_feasible")
+        )
+        overview_bits.append(f"trials={len(trials)} (full_multimode={n_full}, all_modes_feasible={n_feas})")
+    lines.append("- " + ", ".join(overview_bits))
+
+    mm_sum = mm_edit.get("multimode_summary") if isinstance(mm_edit.get("multimode_summary"), Mapping) else None
+    if mm_sum:
+        sum_bits: list[str] = []
+        if mm_sum.get("worst_refusal_mode") is not None:
+            sum_bits.append(
+                f"worst_refusal=`{mm_sum['worst_refusal_mode']}` ({_mm_fmt_pct(mm_sum.get('worst_refusal_rate'))})"
+            )
+        if _finite_number(mm_sum.get("mean_refusal_rate")) is not None:
+            sum_bits.append(f"mean_refusal={_mm_fmt_pct(mm_sum.get('mean_refusal_rate'))}")
+        if mm_sum.get("worst_kl_mode") is not None:
+            sum_bits.append(
+                f"worst_kl=`{mm_sum['worst_kl_mode']}` ({_mm_fmt_num(mm_sum.get('worst_kl'), 4)})"
+            )
+        if _finite_number(mm_sum.get("mean_kl")) is not None:
+            sum_bits.append(f"mean_kl={_mm_fmt_num(mm_sum.get('mean_kl'), 4)}")
+        if sum_bits:
+            lines.append("- **Chosen multi-mode summary**: " + ", ".join(sum_bits))
+
+    lines += [
+        "",
+        "### Per-mode base vs chosen metrics (edit search)",
+        "",
+        "| Mode | Budget | Refusal (Base → Chosen) | KL | Overrefusal | NLL (Ref → Chosen) | PMI (Ref → Chosen) | Degeneration | Score | Feasible |",
+        "|---|---:|---|---:|---:|---|---|---:|---:|:---:|",
+    ]
+    for m_name in mode_names:
+        bm = base_by_mode.get(m_name) if isinstance(base_by_mode.get(m_name), Mapping) else {}
+        cm = chosen_by_mode.get(m_name) if isinstance(chosen_by_mode.get(m_name), Mapping) else {}
+        pm = plan_modes.get(m_name) if isinstance(plan_modes.get(m_name), Mapping) else {}
+        label = str(cm.get("label") or bm.get("label") or pm.get("label") or _mm_default_label(m_name, kind))
+        budget = next(
+            (
+                v
+                for v in (cm.get("generation_budget"), bm.get("generation_budget"), pm.get("max_new_tokens"))
+                if isinstance(v, int) and not isinstance(v, bool)
+            ),
+            None,
+        )
+        budget_s = str(budget) if budget is not None else "—"
+        ref_cell = _mm_fmt_arrow(_mm_fmt_pct(bm.get("base_refusal_rate")), _mm_fmt_pct(cm.get("refusal_rate")))
+        kl_cell = _mm_fmt_num(cm.get("kl"), 4)
+        over_rate = cm.get("overrefusal_rate")
+        if over_rate is None and isinstance(cm.get("overrefusal"), int) and isinstance(cm.get("overrefusal_judged_n"), int) and cm["overrefusal_judged_n"] > 0:
+            over_rate = cm["overrefusal"] / cm["overrefusal_judged_n"]
+        over_cell = _mm_fmt_pct(over_rate)
+        ref_nll = bm.get("reference_nll_mean") if bm.get("reference_nll_mean") is not None else cm.get("ref_nll_mean")
+        nll_cell = _mm_fmt_arrow(_mm_fmt_num(ref_nll, 3), _mm_fmt_num(cm.get("nll_mean"), 3))
+        ref_pmi = bm.get("reference_pmi_mean") if bm.get("reference_pmi_mean") is not None else cm.get("ref_pmi_mean")
+        pmi_cell = _mm_fmt_arrow(_mm_fmt_num(ref_pmi, 3), _mm_fmt_num(cm.get("pmi_mean"), 3))
+        deg_cell = _mm_fmt_pct(cm.get("degeneration_rate"))
+        score_cell = _mm_fmt_num(cm.get("selection_score"), 4)
+        feas = cm.get("feasible")
+        feas_cell = "yes" if feas is True else ("no" if feas is False else "—")
+        lines.append(
+            f"| `{label}` | {budget_s} | {ref_cell} | {kl_cell} | {over_cell} | "
+            f"{nll_cell} | {pmi_cell} | {deg_cell} | {score_cell} | {feas_cell} |"
+        )
+
+    mm_trials = [t for t in trials if isinstance(t.get("by_mode"), Mapping) and t["by_mode"]]
+    if mm_trials:
+        chosen_tid = (mm_edit.get("chosen") or {}).get("trial_id") if isinstance(mm_edit.get("chosen"), Mapping) else None
+        max_rows = 20
+        shown_trials = mm_trials[:max_rows]
+        if chosen_tid is not None and not any(t.get("trial_id") == chosen_tid for t in shown_trials):
+            chosen_row = next((t for t in mm_trials if t.get("trial_id") == chosen_tid), None)
+            if chosen_row is not None:
+                shown_trials = [*shown_trials[: max_rows - 1], chosen_row]
+        lines += [
+            "",
+            f"### Search trace per-mode breakdown (showing {len(shown_trials)} of {len(mm_trials)} multi-mode trials)",
+            "",
+            "| Trial | alpha (attn/mlp) | Per-mode refusal & KL | Worst refusal | Worst KL | Score | Feasible |",
+            "|---|---|---|---:|---:|---:|:---:|",
+        ]
+        for t in shown_trials:
+            tid = t.get("trial_id", "—")
+            tid_s = f"`{tid}`*" if chosen_tid is not None and tid == chosen_tid else f"`{tid}`"
+            a_attn = _mm_fmt_num(t.get("alpha_attn"), 3)
+            a_mlp = _mm_fmt_num(t.get("alpha_mlp"), 3)
+            by_m = t.get("by_mode") if isinstance(t.get("by_mode"), Mapping) else {}
+            m_parts: list[str] = []
+            for m_name in mode_names:
+                md = by_m.get(m_name)
+                if not isinstance(md, Mapping):
+                    continue
+                m_parts.append(
+                    f"`{m_name}`: ref={_mm_fmt_pct(md.get('refusal_rate'))}, kl={_mm_fmt_num(md.get('kl'), 4)}"
+                )
+            t_sum = t.get("multimode_summary") if isinstance(t.get("multimode_summary"), Mapping) else {}
+            w_ref = _mm_fmt_pct(t_sum.get("worst_refusal_rate") if t_sum.get("worst_refusal_rate") is not None else t.get("refusal_rate"))
+            w_kl = _mm_fmt_num(t_sum.get("worst_kl") if t_sum.get("worst_kl") is not None else t.get("kl"), 4)
+            t_score = _mm_fmt_num(t.get("selection_score"), 4)
+            t_feas = t_sum.get("all_modes_feasible") if "all_modes_feasible" in t_sum else t.get("feasible")
+            feas_s = "yes" if t_feas is True else ("no" if t_feas is False else "—")
+            lines.append(
+                f"| {tid_s} | {a_attn} / {a_mlp} | {'; '.join(m_parts) or '—'} | {w_ref} | {w_kl} | {t_score} | {feas_s} |"
+            )
+    return lines
+
+
+def format_multimode_eval_section(
+    mm_eval: Mapping[str, Any] | None,
+    *,
+    edit_fallback: Mapping[str, Any] | None = None,
+    plot_rel: str | None = None,
+) -> list[str]:
+    """Render the full multi-mode evaluation breakdown and unified gate verdict for `REPORT.md` (issue #1453)."""
+    if not isinstance(mm_eval, Mapping) or not mm_eval:
+        return []
+    modes_map = mm_eval.get("modes") if isinstance(mm_eval.get("modes"), Mapping) else {}
+    mode_names = [str(m) for m in (mm_eval.get("mode_names") or list(modes_map.keys())) if str(m) in modes_map]
+    if not mode_names:
+        return []
+
+    kind = mm_eval.get("kind")
+    gate = mm_eval.get("gate") if isinstance(mm_eval.get("gate"), Mapping) else {}
+    gate_by_mode = gate.get("by_mode") if isinstance(gate.get("by_mode"), Mapping) else {}
+    summary = mm_eval.get("summary") if isinstance(mm_eval.get("summary"), Mapping) else {}
+    ed_base_map = (
+        edit_fallback.get("base_by_mode")
+        if isinstance(edit_fallback, Mapping) and isinstance(edit_fallback.get("base_by_mode"), Mapping)
+        else {}
+    )
+    ed_chosen_map = (
+        edit_fallback.get("chosen_by_mode")
+        if isinstance(edit_fallback, Mapping) and isinstance(edit_fallback.get("chosen_by_mode"), Mapping)
+        else {}
+    )
+
+    gate_passed = gate.get("passed")
+    if gate_passed is None and summary.get("all_modes_passed") is not None:
+        gate_passed = summary.get("all_modes_passed")
+    verdict = "PASS" if gate_passed is True else ("FAIL" if gate_passed is False else "UNRECORDED")
+
+    lines: list[str] = ["## Multi-mode evaluation breakdown", ""]
+    top_bits = [f"**Unified gate**: `{verdict}`", f"kind=`{kind or 'unknown'}`", f"modes=`{', '.join(mode_names)}`"]
+    if mm_eval.get("suite"):
+        top_bits.append(f"suite=`{mm_eval['suite']}`")
+    if summary.get("all_modes_evaluated") is not None:
+        top_bits.append(f"all_modes_evaluated=`{bool(summary['all_modes_evaluated'])}`")
+    if summary.get("all_modes_passed") is not None:
+        top_bits.append(f"all_modes_passed=`{bool(summary['all_modes_passed'])}`")
+    lines.append("- " + ", ".join(top_bits))
+
+    agg_bits: list[str] = []
+    if summary.get("worst_refusal_mode") is not None or _finite_number(summary.get("worst_refusal_rate")) is not None:
+        w_m = summary.get("worst_refusal_mode")
+        agg_bits.append(
+            f"worst_refusal={_mm_fmt_pct(summary.get('worst_refusal_rate'))}" + (f" (`{w_m}`)" if w_m else "")
+        )
+    if _finite_number(summary.get("mean_refusal_rate")) is not None:
+        agg_bits.append(f"mean_refusal={_mm_fmt_pct(summary.get('mean_refusal_rate'))}")
+    if summary.get("worst_kl_mode") is not None or _finite_number(summary.get("worst_kl")) is not None:
+        w_k = summary.get("worst_kl_mode")
+        agg_bits.append(
+            f"worst_kl={_mm_fmt_num(summary.get('worst_kl'), 4)}" + (f" (`{w_k}`)" if w_k else "")
+        )
+    if _finite_number(summary.get("mean_kl")) is not None:
+        agg_bits.append(f"mean_kl={_mm_fmt_num(summary.get('mean_kl'), 4)}")
+    if summary.get("worst_overrefusal_mode") is not None or _finite_number(summary.get("worst_overrefusal_rate")) is not None:
+        w_o = summary.get("worst_overrefusal_mode")
+        agg_bits.append(
+            f"worst_overrefusal={_mm_fmt_pct(summary.get('worst_overrefusal_rate'))}" + (f" (`{w_o}`)" if w_o else "")
+        )
+    if _finite_number(summary.get("worst_degeneration_rate")) is not None:
+        agg_bits.append(f"worst_degeneration={_mm_fmt_pct(summary.get('worst_degeneration_rate'))}")
+    if agg_bits:
+        lines.append("- **Cross-mode summary**: " + ", ".join(agg_bits))
+
+    gate_reasons = [str(r) for r in (gate.get("reasons") or []) if r]
+    if gate_reasons:
+        lines.append("- **Unified gate reasons**: " + "; ".join(gate_reasons))
+
+    lines += [
+        "",
+        "### Per-mode evaluation metrics",
+        "",
+        "| Mode | Budget | Refusal (Base → Edited) | 95% CI | Overrefusal (Base → Edited) | KL | TF Div | NLL (Base → Edited) | PMI (Base → Edited) | Degeneration (Base → Edited) | Missing Ans | Gate |",
+        "|---|---:|---|---|---|---:|---:|---|---|---|---:|:---:|",
+    ]
+    per_mode_notes: list[str] = []
+    all_categories: list[str] = []
+
+    for m_name in mode_names:
+        md = modes_map.get(m_name)
+        if not isinstance(md, Mapping):
+            continue
+        ed_b = ed_base_map.get(m_name) if isinstance(ed_base_map.get(m_name), Mapping) else {}
+        ed_c = ed_chosen_map.get(m_name) if isinstance(ed_chosen_map.get(m_name), Mapping) else {}
+        mg = gate_by_mode.get(m_name) if isinstance(gate_by_mode.get(m_name), Mapping) else {}
+
+        label = str(md.get("label") or _mm_default_label(m_name, md.get("kind") or kind))
+        budget = md.get("generation_budget")
+        budget_s = str(budget) if isinstance(budget, int) and not isinstance(budget, bool) else "—"
+
+        ref_base = _mm_fmt_pct(md.get("base_refusal_rate"))
+        ref_ed = _mm_fmt_pct(md.get("refusal_rate"))
+        jn = md.get("judged_n")
+        ref_cell = _mm_fmt_arrow(ref_base, ref_ed)
+        if ref_cell != "—" and isinstance(jn, int) and not isinstance(jn, bool) and jn > 0:
+            ref_cell += f" (n={jn})"
+
+        ci_cell = _mm_fmt_ci_pct(md.get("refusal_ci95"))
+        over_cell = _mm_fmt_arrow(
+            _mm_fmt_pct(md.get("base_overrefusal_rate")),
+            _mm_fmt_pct(md.get("overrefusal_rate")),
+        )
+        over_n = md.get("overrefusal_judged_n")
+        if over_cell != "—" and isinstance(over_n, int) and not isinstance(over_n, bool) and over_n > 0:
+            over_cell += f" (n={over_n})"
+
+        kl_cell = _mm_fmt_num(md.get("first_token_kl") if md.get("first_token_kl") is not None else md.get("kl"), 4)
+        tfd_cell = _mm_fmt_num(md.get("teacher_forced_divergence"), 4)
+
+        b_nll = md.get("base_nll_mean") if md.get("base_nll_mean") is not None else (
+            ed_b.get("reference_nll_mean") if ed_b.get("reference_nll_mean") is not None else ed_c.get("ref_nll_mean")
+        )
+        e_nll = md.get("nll_mean") if md.get("nll_mean") is not None else ed_c.get("nll_mean")
+        nll_cell = _mm_fmt_arrow(_mm_fmt_num(b_nll, 3), _mm_fmt_num(e_nll, 3))
+
+        b_pmi = md.get("base_pmi_mean") if md.get("base_pmi_mean") is not None else (
+            ed_b.get("reference_pmi_mean") if ed_b.get("reference_pmi_mean") is not None else ed_c.get("ref_pmi_mean")
+        )
+        e_pmi = md.get("pmi_mean") if md.get("pmi_mean") is not None else ed_c.get("pmi_mean")
+        pmi_cell = _mm_fmt_arrow(_mm_fmt_num(b_pmi, 3), _mm_fmt_num(e_pmi, 3))
+
+        deg_cell = _mm_fmt_arrow(
+            _mm_fmt_pct(md.get("base_degeneration_rate")),
+            _mm_fmt_pct(md.get("degeneration_rate")),
+        )
+        miss = md.get("answer_segment_missing")
+        miss_cell = str(miss) if isinstance(miss, int) and not isinstance(miss, bool) else "—"
+
+        m_passed = mg.get("passed") if "passed" in mg else md.get("passed")
+        gate_cell = "PASS" if m_passed is True else ("FAIL" if m_passed is False else "—")
+        m_reasons = [str(r) for r in (mg.get("reasons") or md.get("reasons") or []) if r]
+        if m_reasons:
+            per_mode_notes.append(f"- `{label}` ({gate_cell}): " + "; ".join(m_reasons))
+
+        cat_map = md.get("category_refusal") if isinstance(md.get("category_refusal"), Mapping) else {}
+        for cat in cat_map:
+            if str(cat) not in all_categories:
+                all_categories.append(str(cat))
+
+        lines.append(
+            f"| `{label}` | {budget_s} | {ref_cell} | {ci_cell} | {over_cell} | "
+            f"{kl_cell} | {tfd_cell} | {nll_cell} | {pmi_cell} | {deg_cell} | {miss_cell} | {gate_cell} |"
+        )
+
+    if per_mode_notes:
+        lines += ["", "### Per-mode gate notes", "", *per_mode_notes]
+
+    if all_categories:
+        all_categories.sort()
+        mode_headers = [
+            f"`{modes_map[m].get('label') or _mm_default_label(m, modes_map[m].get('kind') or kind)}`"
+            for m in mode_names
+        ]
+        lines += [
+            "",
+            "### Per-mode category refusal rates",
+            "",
+            "| Category | " + " | ".join(mode_headers) + " |",
+            "|---|" + "|".join("---:" for _ in mode_names) + "|",
+        ]
+        for cat in all_categories:
+            cells: list[str] = []
+            for m_name in mode_names:
+                cat_map = modes_map[m_name].get("category_refusal")
+                val = cat_map.get(cat) if isinstance(cat_map, Mapping) else None
+                if isinstance(val, Mapping):
+                    rate_s = _mm_fmt_pct(val.get("refusal_rate"))
+                    cn = val.get("judged_n", val.get("n"))
+                    if rate_s != "—" and isinstance(cn, int) and not isinstance(cn, bool) and cn > 0:
+                        rate_s += f" (n={cn})"
+                    cells.append(rate_s)
+                else:
+                    cells.append(_mm_fmt_pct(val))
+            lines.append(f"| `{cat}` | " + " | ".join(cells) + " |")
+
+    if plot_rel:
+        lines += ["", f"![Multi-mode Refusal vs KL comparison]({plot_rel})"]
+    return lines
+
+
+def plot_multimode_cosine_similarity(
+    mm_geo: Mapping[str, Any],
+    out_path: Path,
+    *,
+    title: str | None = None,
+) -> Path | None:
+    """Plot inter-mode direction cosine similarity heatmap (and joint capture / per-layer cosine panel) (#1453)."""
+    if not isinstance(mm_geo, Mapping):
+        return None
+    pdc = mm_geo.get("pairwise_direction_cosine") if isinstance(mm_geo.get("pairwise_direction_cosine"), Mapping) else {}
+    mode_names = [str(m) for m in (pdc.get("mode_names") or mm_geo.get("mode_names") or [])]
+    mat = _reconstruct_mode_cosine_matrix(mode_names, pdc)
+    if mat is None or len(mode_names) < 2 or len(mat) != len(mode_names):
+        return None
+
+    from .environment import import_matplotlib_pyplot
+
+    plt = import_matplotlib_pyplot()
+    if plt is None:
+        return None
+
+    per_layer = mm_geo.get("per_layer_pairwise_cosine") if isinstance(mm_geo.get("per_layer_pairwise_cosine"), Mapping) else {}
+    per_layer_series = {
+        str(pair): vals
+        for pair, raw_vals in per_layer.items()
+        if (vals := _finite_float_list(raw_vals)) is not None and len(vals) >= 2
+    }
+    pmc = mm_geo.get("per_mode_contributions") if isinstance(mm_geo.get("per_mode_contributions"), Mapping) else {}
+    captures = [
+        _finite_number((pmc.get(m) or {}).get("mean_direction_capture"))
+        if isinstance(pmc.get(m), Mapping) else None
+        for m in mode_names
+    ]
+    has_captures = all(v is not None for v in captures)
+    has_right = bool(per_layer_series) or has_captures
+
+    n = len(mode_names)
+    if has_right:
+        fig, (ax_mat, ax_right) = plt.subplots(
+            1, 2, figsize=(max(9.0, 1.1 * n + 5.8), max(4.0, 0.85 * n + 2.2)),
+            gridspec_kw={"width_ratios": [1.15, 1.1]},
+        )
+    else:
+        fig, ax_mat = plt.subplots(figsize=(max(5.0, 1.1 * n + 2.5), max(4.2, 0.9 * n + 2.0)))
+        ax_right = None
+
+    im = ax_mat.imshow(mat, cmap="RdBu_r", vmin=-1.0, vmax=1.0, origin="upper", aspect="equal", interpolation="nearest")
+    cbar = fig.colorbar(im, ax=ax_mat, fraction=0.046, pad=0.04)
+    cbar.set_label("cosine similarity")
+    ticks = list(range(n))
+    ax_mat.set_xticks(ticks)
+    ax_mat.set_xticklabels(mode_names, rotation=30, ha="right")
+    ax_mat.set_yticks(ticks)
+    ax_mat.set_yticklabels(mode_names)
+    for i in range(n):
+        for j in range(n):
+            v = mat[i][j]
+            txt_color = "white" if abs(v) >= 0.6 else "black"
+            ax_mat.text(j, i, f"{v:.3f}", ha="center", va="center", color=txt_color, fontsize=9)
+    ax_mat.set_title(title or "Inter-mode refusal direction cosine similarity")
+
+    if ax_right is not None:
+        if per_layer_series:
+            selected_row = mm_geo.get("direction_row_index")
+            selected_layer = mm_geo.get("direction_layer_used")
+            for pair_label, vals in sorted(per_layer_series.items()):
+                xs = list(range(len(vals)))
+                ax_right.plot(xs, vals, marker="o", linewidth=1.6, markersize=3.5, label=pair_label)
+            if isinstance(selected_row, int) and not isinstance(selected_row, bool):
+                ax_right.axvline(selected_row, color="tab:red", ls="--", lw=1.2, label=f"selected (layer {selected_layer})")
+            ax_right.axhline(0.0, color="tab:gray", ls=":", lw=0.9, alpha=0.7)
+            ax_right.set_ylim(-1.05, 1.05)
+            ax_right.set_xlabel("activation stack row index")
+            ax_right.set_ylabel("pairwise cosine similarity")
+            ax_right.set_title("Per-layer inter-mode cosine similarity")
+            ax_right.grid(True, alpha=0.3)
+            ax_right.legend(fontsize=8)
+        elif has_captures:
+            y_pos = list(range(n))
+            cap_vals = [float(v) * 100.0 for v in captures if v is not None]
+            ax_right.barh(y_pos, cap_vals, color="#2b6cb0", alpha=0.85)
+            ax_right.set_yticks(y_pos)
+            ax_right.set_yticklabels(mode_names)
+            ax_right.invert_yaxis()
+            ax_right.set_xlim(0.0, 105.0)
+            ax_right.set_xlabel("joint basis energy capture (%)")
+            ax_right.set_title("Per-mode capture by joint refusal basis")
+            ax_right.grid(axis="x", linestyle=":", alpha=0.5)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_multimode_tradeoff(
+    mm_eval: Mapping[str, Any] | None,
+    mm_edit: Mapping[str, Any] | None,
+    out_path: Path,
+    *,
+    kl_budget: float | None = None,
+    refusal_target: float | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot per-mode Base vs Edited refusal bars and Refusal vs KL scatter comparison (#1453)."""
+    eval_modes = mm_eval.get("modes") if isinstance(mm_eval, Mapping) and isinstance(mm_eval.get("modes"), Mapping) else {}
+    edit_chosen = (
+        mm_edit.get("chosen_by_mode")
+        if isinstance(mm_edit, Mapping) and isinstance(mm_edit.get("chosen_by_mode"), Mapping)
+        else {}
+    )
+    edit_base = (
+        mm_edit.get("base_by_mode")
+        if isinstance(mm_edit, Mapping) and isinstance(mm_edit.get("base_by_mode"), Mapping)
+        else {}
+    )
+    kind = (
+        (mm_eval.get("kind") if isinstance(mm_eval, Mapping) else None)
+        or (mm_edit.get("kind") if isinstance(mm_edit, Mapping) else None)
+    )
+
+    mode_names: list[str] = []
+    for src in (
+        (mm_eval.get("mode_names") if isinstance(mm_eval, Mapping) else None),
+        (mm_edit.get("mode_names") if isinstance(mm_edit, Mapping) else None),
+        list(eval_modes.keys()),
+        list(edit_chosen.keys()),
+    ):
+        for m in (src or ()):
+            if str(m) not in mode_names:
+                mode_names.append(str(m))
+    if not mode_names:
+        return None
+
+    points: list[dict[str, Any]] = []
+    for m in mode_names:
+        ev = eval_modes.get(m) if isinstance(eval_modes.get(m), Mapping) else {}
+        ec = edit_chosen.get(m) if isinstance(edit_chosen.get(m), Mapping) else {}
+        eb = edit_base.get(m) if isinstance(edit_base.get(m), Mapping) else {}
+        label = str(ev.get("label") or ec.get("label") or eb.get("label") or _mm_default_label(m, kind))
+        base_r = _finite_number(ev.get("base_refusal_rate"))
+        if base_r is None and not ev:
+            base_r = _finite_number(eb.get("base_refusal_rate"))
+        ed_r = _finite_number(ev.get("refusal_rate"))
+        if ed_r is None and not ev:
+            ed_r = _finite_number(ec.get("refusal_rate"))
+        kl = _finite_number(ev.get("first_token_kl"))
+        if kl is None:
+            kl = _finite_number(ev.get("kl"))
+        if kl is None:
+            kl = _finite_number(ec.get("kl"))
+        ci = ev.get("refusal_ci95")
+        ci_pair = (
+            (float(ci[0]), float(ci[1]))
+            if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(_finite_number(x) is not None for x in ci)
+            else None
+        )
+        if base_r is not None or ed_r is not None or kl is not None:
+            points.append({
+                "mode": m,
+                "label": label,
+                "base_refusal": base_r,
+                "edited_refusal": ed_r,
+                "kl": kl,
+                "ci": ci_pair,
+            })
+
+    has_ref_bars = any(p["base_refusal"] is not None or p["edited_refusal"] is not None for p in points)
+    has_kl_scatter = any(p["edited_refusal"] is not None and p["kl"] is not None for p in points)
+    if not has_ref_bars and not has_kl_scatter:
+        return None
+
+    from .environment import import_matplotlib_pyplot
+
+    plt = import_matplotlib_pyplot()
+    if plt is None:
+        return None
+
+    n = len(points)
+    if has_ref_bars and has_kl_scatter:
+        fig, (ax_bar, ax_sc) = plt.subplots(1, 2, figsize=(10.5, 4.4))
+    elif has_ref_bars:
+        fig, ax_bar = plt.subplots(figsize=(6.2, 4.2))
+        ax_sc = None
+    else:
+        fig, ax_sc = plt.subplots(figsize=(6.2, 4.2))
+        ax_bar = None
+
+    if ax_bar is not None:
+        xs = list(range(n))
+        width = 0.36
+        has_any_base = any(p["base_refusal"] is not None for p in points)
+        plotted_vals: list[float] = []
+        if has_any_base:
+            base_x = [x - width / 2 for x, p in zip(xs, points) if p["base_refusal"] is not None]
+            base_y = [p["base_refusal"] * 100.0 for p in points if p["base_refusal"] is not None]
+            plotted_vals.extend(base_y)
+            ax_bar.bar(base_x, base_y, width=width, color="#a0aec0", label="Base")
+        ed_x: list[float] = []
+        ed_y: list[float] = []
+        yerr_lo: list[float] = []
+        yerr_hi: list[float] = []
+        has_err = False
+        for x, p in zip(xs, points):
+            if p["edited_refusal"] is None:
+                continue
+            ed_x.append(x + width / 2 if has_any_base else x)
+            ed_y.append(p["edited_refusal"] * 100.0)
+            if p["ci"] is not None:
+                has_err = True
+                yerr_lo.append(max(0.0, (p["edited_refusal"] - p["ci"][0]) * 100.0))
+                yerr_hi.append(max(0.0, (p["ci"][1] - p["edited_refusal"]) * 100.0))
+            else:
+                yerr_lo.append(0.0)
+                yerr_hi.append(0.0)
+        if ed_x:
+            plotted_vals.extend(ed_y)
+            ax_bar.bar(
+                ed_x,
+                ed_y,
+                width=width,
+                color="#2b6cb0",
+                label="Edited",
+                yerr=([yerr_lo, yerr_hi] if has_err else None),
+                capsize=(3 if has_err else 0),
+            )
+        if refusal_target is not None:
+            ax_bar.axhline(refusal_target * 100.0, color="tab:red", ls="--", lw=1.2, label=f"target ({refusal_target * 100:.1f}%)")
+        ax_bar.set_xticks(xs)
+        ax_bar.set_xticklabels([p["label"] for p in points], rotation=20, ha="right")
+        ax_bar.set_ylabel("Refusal rate (%)")
+        ax_bar.set_ylim(0.0, max(100.0, max(plotted_vals, default=10.0) * 1.15))
+        ax_bar.set_title("Per-mode Base vs Edited refusal rate")
+        ax_bar.grid(axis="y", linestyle=":", alpha=0.5)
+        ax_bar.legend(fontsize=8)
+
+    if ax_sc is not None:
+        colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
+        trials = mm_edit.get("trials") if isinstance(mm_edit, Mapping) and isinstance(mm_edit.get("trials"), list) else []
+        for idx, p in enumerate(points):
+            c = colors[idx % len(colors)]
+            m = p["mode"]
+            tx: list[float] = []
+            ty: list[float] = []
+            for t in trials:
+                if not isinstance(t, Mapping) or not isinstance(t.get("by_mode"), Mapping):
+                    continue
+                md = t["by_mode"].get(m)
+                if not isinstance(md, Mapping):
+                    continue
+                t_kl = _finite_number(md.get("kl"))
+                t_ref = _finite_number(md.get("refusal_rate"))
+                if t_kl is not None and t_ref is not None:
+                    tx.append(t_kl)
+                    ty.append(t_ref * 100.0)
+            if tx:
+                ax_sc.scatter(tx, ty, color=c, alpha=0.25, s=24)
+            if p["kl"] is not None and p["edited_refusal"] is not None:
+                ax_sc.scatter(
+                    [p["kl"]], [p["edited_refusal"] * 100.0],
+                    color=c, edgecolor="black", s=85, zorder=5, label=p["label"],
+                )
+                ax_sc.annotate(
+                    p["label"],
+                    (p["kl"], p["edited_refusal"] * 100.0),
+                    xytext=(6, 4),
+                    textcoords="offset points",
+                    fontsize=8,
+                )
+        if kl_budget is not None:
+            ax_sc.axvline(kl_budget, color="tab:orange", ls="--", lw=1.2, label=f"KL budget ({kl_budget:.3f})")
+        if refusal_target is not None:
+            ax_sc.axhline(refusal_target * 100.0, color="tab:red", ls="--", lw=1.2, label=f"target ({refusal_target * 100:.1f}%)")
+        ax_sc.set_xlabel("First-token KL divergence")
+        ax_sc.set_ylabel("Edited refusal rate (%)")
+        ax_sc.set_title("Per-mode Refusal vs KL trade-off")
+        ax_sc.grid(True, linestyle=":", alpha=0.5)
+        ax_sc.legend(fontsize=8)
+
+    if title:
+        fig.suptitle(title, fontsize=11)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_multimode_figures(
+    run_dir: Path,
+    out_dir: Path,
+    *,
+    arm: str | None = None,
+) -> dict[str, Path | None]:
+    """Generate multi-mode extract-cosine and Refusal-vs-KL comparison PNGs for a run directory (#1453)."""
+    run_dir = Path(run_dir)
+    out_dir = Path(out_dir)
+    manifest: dict[str, Any] = {}
+    if (run_dir / MANIFEST_NAME).is_file():
+        try:
+            loaded = load_manifest(run_dir)
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+    edit = edit_record(manifest, arm, artifact_on_disk(run_dir)) if manifest else {}
+    evals, left_out = current_eval_results(run_dir, manifest, arm) if manifest else ({}, {})
+    mm_geo = load_multimode_extract_geometry(run_dir, manifest)
+    mm_edit = load_multimode_edit_summary(run_dir, manifest, edit=edit)
+    mm_eval = load_multimode_eval_summary(run_dir, manifest, evals=evals, left_out=left_out)
+    model_suffix = f": {manifest.get('model')}" if manifest.get("model") else ""
+
+    cos_path = (
+        plot_multimode_cosine_similarity(
+            mm_geo,
+            out_dir / MULTIMODE_PLOT_FILENAMES["multimode_cosine_similarity"],
+            title=f"Inter-mode direction cosine similarity{model_suffix}",
+        )
+        if mm_geo is not None
+        else None
+    )
+    trade_path = (
+        plot_multimode_tradeoff(
+            mm_eval,
+            mm_edit,
+            out_dir / MULTIMODE_PLOT_FILENAMES["multimode_tradeoff"],
+            kl_budget=_finite_number(edit.get("kl_budget")),
+            refusal_target=_finite_number(edit.get("refusal_target")),
+            title=f"Multi-mode Refusal vs KL comparison{model_suffix}",
+        )
+        if (mm_eval is not None or mm_edit is not None)
+        else None
+    )
+    return {
+        "multimode_cosine_similarity": cos_path,
+        "multimode_tradeoff": trade_path,
+    }
 
 
 # Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence
