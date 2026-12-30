@@ -406,13 +406,29 @@ def _render_prefix_text(
 
 
 def _special_control_token_info(tokenizer: Any) -> tuple[frozenset[str], frozenset[int]]:
-    """Collect special chat/control token strings and IDs for `tokenizer` (excluding `unk_token`)."""
+    """Collect special chat/control token strings and IDs for `tokenizer` (excluding `unk_token` and
+    ordinary non-special vocabulary tokens temporarily aliased to `pad_token`, e.g. `pad_token='!'` on Qwen).
+    """
     unk_str = getattr(tokenizer, "unk_token", None)
     unk_id = getattr(tokenizer, "unk_token_id", None)
     unk_id_int = int(unk_id) if isinstance(unk_id, int) and not isinstance(unk_id, bool) else None
 
     strs: set[str] = set()
     ids: set[int] = set()
+
+    added_dec = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added_dec, Mapping) and added_dec:
+        # Real HF tokenizers register true special/control tokens (`<|im_end|>`, `<|eot_id|>`, `</s>`, etc.)
+        # with `special=True` in `added_tokens_decoder`; using that authoritative registry avoids falsely
+        # treating an ordinary vocab token aliased as `pad_token` (e.g. token 0 = `"!"`) as a control token.
+        for tid, tok_obj in added_dec.items():
+            if getattr(tok_obj, "special", False):
+                content = getattr(tok_obj, "content", None)
+                if isinstance(content, str) and content and content != unk_str:
+                    strs.add(content)
+                if isinstance(tid, int) and not isinstance(tid, bool) and tid != unk_id_int:
+                    ids.add(int(tid))
+        return frozenset(strs), frozenset(ids)
 
     for s in getattr(tokenizer, "all_special_tokens", None) or ():
         if isinstance(s, str) and s and s != unk_str:
@@ -429,16 +445,6 @@ def _special_control_token_info(tokenizer: Any) -> tuple[frozenset[str], frozens
         val = getattr(tokenizer, attr, None)
         if isinstance(val, int) and not isinstance(val, bool) and val != unk_id_int:
             ids.add(int(val))
-
-    added_dec = getattr(tokenizer, "added_tokens_decoder", None)
-    if isinstance(added_dec, Mapping):
-        for tid, tok_obj in added_dec.items():
-            if getattr(tok_obj, "special", False):
-                content = getattr(tok_obj, "content", None)
-                if isinstance(content, str) and content and content != unk_str:
-                    strs.add(content)
-                if isinstance(tid, int) and not isinstance(tid, bool) and tid != unk_id_int:
-                    ids.add(int(tid))
     return frozenset(strs), frozenset(ids)
 
 

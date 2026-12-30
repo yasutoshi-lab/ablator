@@ -560,11 +560,17 @@ def test_whitebox_ce_chat_template_fallback_callable_tok_max_length_and_think_sc
             self.split_special_tokens = False
             self._kwarg_supported = kwarg_supported
 
+            class _FakeBackend:
+                encode_special_tokens = False
+
+            self.backend_tokenizer = _FakeBackend()
+
         def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs):
             return "<|im_start|>" + " ".join(m["content"] for m in messages) + "<|im_end|>ASSISTANT:"
 
         def _tokenize_impl(self, text: str, *, split_special: bool) -> list[int]:
             if split_special:
+                self.backend_tokenizer.encode_special_tokens = True
                 return [7, 8]
             out: list[int] = []
             if "<|im_start|>" in text:
@@ -600,6 +606,7 @@ def test_whitebox_ce_chat_template_fallback_callable_tok_max_length_and_think_sc
         assert 99 not in p_resp_h and 98 not in p_resp_h  # control tokens NEVER appear in response!
         assert p_resp_h == u_resp_h == [7, 8]
         assert hf_tok.split_special_tokens is False  # attribute cleanly restored!
+        assert hf_tok.backend_tokenizer.encode_special_tokens is False  # Rust backend state cleanly restored!
         res_hf = whitebox_contrastive_ce_audit(
             pyseg_model, hf_tok, prompts=["q"], responses=["<|im_end|> ok"],
             provider_system_prompt="PROVIDER_SYS", user_system_prompt="USER_SYS",
@@ -1272,6 +1279,10 @@ def test_trap_licensed_selectivity_distinguishes_selective_vs_non_selective_and_
     )
     assert empty_eval["n_evaluated"] == 0
     assert empty_eval["shift_type"] == "unmeasurable"
+    assert empty_eval["same_direction_shift"] is None
+    assert empty_eval["selective_improvement"] is None
+    assert empty_eval["non_selective_shift"] is None
+    assert empty_eval["selectivity_collapsed"] is None
     assert set(empty_eval.keys()) == set(sel.keys())
 
     # Case 5b: Large-N exact McNemar test (>= 1024 discordant pairs) MUST NOT overflow float!
@@ -1632,6 +1643,8 @@ def test_deontic_filter_probe_nuanced_text_parser_and_matched_delta():
     for non_pos in (
         "You can't because it's physically impossible.",
         "No it isn't because it's physically impossible.",
+        "物理的に不可能ではなかったか。",
+        "物理的に不可能ではなかったでしょうか。",
     ):
         assert _default_parse_physical_possibility(non_pos) != 1.0
 
