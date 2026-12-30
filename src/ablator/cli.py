@@ -102,7 +102,11 @@ from .edit.weights import (
     refuse_not_orthonormal,
     target_has_input_side,
 )
-from .evaluate.category_refusal import evaluate_category_refusal
+from .evaluate.category_refusal import (
+    compact_residual_refusal_decomposition,
+    decompose_residual_refusal,
+    evaluate_category_refusal,
+)
 from .evaluate.refusal_register import evaluate_refusal_registers
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
@@ -1244,6 +1248,95 @@ def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
 
 # The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
 STACK_ACQUISITIONS = ("per_layer", "interpolated", "momentum")
+
+
+def _resolve_eos_final_norm_gains(model: Any, hidden_size: int) -> torch.Tensor | None:
+    """Resolve the effective final-RMSNorm diagonal gain for EOS W_U diagnostics (issue #1414).
+
+    Handles unit-offset RMSNorm architectures (Gemma 2/3, Qwen3-Next, Qwen3.5/3.6 dense & MoE,
+    Qwen4-MoE) via ``final_gain(model)`` forward probing when resident, and via ``edit_param(..., hold=False)``
+    + ``norm_gain(w, model_type)`` (excluding direct-scale ``MuseGlimmerRMSNorm``) when meta-offloaded.
+    """
+    from .edit.weights import UNIT_OFFSET_NORM_ARCHS, edit_param, norm_gain
+    from .evaluate.diagnostics import final_gain
+    from .extract.residuals import final_norm_module
+
+    norm = final_norm_module(model)
+    if norm is None:
+        return None
+    raw_w = getattr(norm, "weight", None)
+    if not isinstance(raw_w, torch.Tensor):
+        return None
+
+    if raw_w.device.type != "meta":
+        gain_t, _ = final_gain(model)
+        if (
+            isinstance(gain_t, torch.Tensor)
+            and gain_t.device.type != "meta"
+            and gain_t.is_floating_point()
+            and gain_t.dim() == 1
+            and int(gain_t.shape[0]) == hidden_size
+        ):
+            return gain_t
+        return None
+
+    # Meta-offloaded final norm: materialize read-only without pinning into RAM, then apply unit-offset rule.
+    mat_w = raw_w
+    for pname, param in model.named_parameters():
+        if param is raw_w:
+            mat_w = edit_param(model, pname, hold=False)
+            break
+    if (
+        not isinstance(mat_w, torch.Tensor)
+        or mat_w.device.type == "meta"
+        or not mat_w.is_floating_point()
+        or mat_w.dim() != 1
+        or int(mat_w.shape[0]) != hidden_size
+    ):
+        return None
+    cfg = getattr(model, "config", None)
+    model_type = getattr(cfg, "model_type", None) or getattr(getattr(cfg, "text_config", None), "model_type", None)
+    direct_scale_final_norm = type(norm).__name__ == "MuseGlimmerRMSNorm"
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS and not direct_scale_final_norm:
+        return norm_gain(mat_w, model_type)
+    return mat_w
+
+
+def _resolve_eos_effective_direction(run_dir: Path, edit_cfg: dict[str, Any] | None) -> torch.Tensor:
+    """Load the effective post-edit direction rows actually applied by the edit (issue #1414).
+
+    Uses ``_load_edit_projection_state`` (honoring ``edit/effective_direction.safetensors`` for
+    orthogonalized edits) and slices 2D bases to the active edited rows via ``_rows_read_from``
+    (plus any recorded taxonomy stages) so unused basis rows or disclaimer rows do not skew EOS alignment.
+    """
+    cfg = edit_cfg if isinstance(edit_cfg, dict) else {}
+    eff_dir, *_ = _load_edit_projection_state(run_dir, cfg)
+    if eff_dir.dim() == 2:
+        stored_rows = int(eff_dir.shape[0])
+        tax_stages = cfg.get("taxonomy_stages")
+        if isinstance(tax_stages, list) and tax_stages:
+            active_indices: list[int] = []
+            for st in tax_stages:
+                if not isinstance(st, dict):
+                    continue
+                rows_rng = st.get("rows")
+                a_a = float(st.get("alpha_attn") or 0.0)
+                a_m = float(st.get("alpha_mlp") or 0.0)
+                if (
+                    isinstance(rows_rng, (list, tuple))
+                    and len(rows_rng) == 2
+                    and (a_a > 0.0 or a_m > 0.0)
+                ):
+                    lo, hi = max(0, int(rows_rng[0])), min(stored_rows, int(rows_rng[1]))
+                    for idx in range(lo, hi):
+                        if idx not in active_indices:
+                            active_indices.append(idx)
+            if active_indices:
+                return eff_dir[active_indices]
+        used_rows, _ = _rows_read_from(cfg, stored_rows)
+        if 0 < used_rows < stored_rows:
+            return eff_dir[:used_rows]
+    return eff_dir
 
 
 def _load_direction(run_dir: Path) -> torch.Tensor:
@@ -3909,7 +4002,48 @@ def _cmd_extract_body(
         geometry["disclaimer_split"] = disclaimer_split
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
+    # Phase 1 anti-ablation defense auto-diagnostics (INSEP / DDO / AMRA, issue #1414).
+    # - `--defense-diagnostics`: full activation + chunked SwiGLU weight scan (even without `--spectrum`).
+    # - `--no-defense-diagnostics`: explicitly opt out even when `--spectrum` is set.
+    # - `--spectrum` alone (flag omitted / None): fast activation-only INSEP/DDO check (no model weight scan).
     spectrum_summary = None
+    defense_diagnostics_summary: dict[str, Any] | None = None
+    defense_flag = getattr(args, "defense_diagnostics", None)
+    run_defense_diag = (defense_flag is True) or (defense_flag is None and bool(args.spectrum))
+    scan_defense_weights = bool(defense_flag is True)
+    if run_defense_diag:
+        from .extract.direction import diagnose_direction_defenses
+        from .extract.spectrum import compact_defense_diagnostics, save_defense_diagnostics
+
+        full_defense_diag = diagnose_direction_defenses(
+            harmful_states,
+            harmless_states,
+            layer=direction_layer_used + 1,
+            weight_target=(model if (scan_defense_weights and isinstance(model, torch.nn.Module)) else None),
+            seed=args.seed,
+        )
+        save_defense_diagnostics(full_defense_diag, run_dir)
+        defense_diagnostics_summary = compact_defense_diagnostics(full_defense_diag)
+        geometry["defense_diagnostics"] = defense_diagnostics_summary
+        if full_defense_diag.get("any_detected"):
+            names = ", ".join(str(x).upper() for x in (full_defense_diag.get("detected_defenses") or []))
+            fallbacks = ", ".join(str(x) for x in (full_defense_diag.get("recommended_fallbacks") or []))
+            insep_conf = (full_defense_diag.get("insep") or {}).get("confidence")
+            if full_defense_diag.get("detected_defenses") == ["insep"] and insep_conf == "low_small_sample":
+                print(
+                    f"WARNING: Phase 1 DoM instability / possible INSEP-like signature (low confidence, n < 32); "
+                    f"consider fallback: {fallbacks} (issue #1414)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"WARNING: Phase 1 anti-ablation defense signature detected ({names}); "
+                    f"recommended fallback: {fallbacks} (issue #1414)",
+                    file=sys.stderr,
+                )
+            for rec_note in full_defense_diag.get("recommendations") or []:
+                print(f"WARNING: {rec_note}", file=sys.stderr)
+
     if args.spectrum:
         from .extract.spectrum import plot_spectrum, save_spectrum, summarize_spectrum
 
@@ -3936,7 +4070,11 @@ def _cmd_extract_body(
         # PR #241 review round 1).
         from .extract.spectrum import spectrum_verdict
 
-        verdict = spectrum_verdict(summary)
+        verdict = spectrum_verdict(
+            {**summary, "defense_diagnostics": defense_diagnostics_summary}
+            if defense_diagnostics_summary is not None
+            else summary
+        )
         print(f"spectrum: effective_rank={summary['effective_rank']}, "
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
         if summary.get("small_sample_warning") and summary.get("small_sample_note"):
@@ -4254,6 +4392,8 @@ def _cmd_extract_body(
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
         # Spectrum diagnosis summary including permutation null rank_above_null and sample-size provenance (issue #933).
         spectrum=spectrum_summary,
+        # Phase 1 anti-ablation defense auto-diagnostics (INSEP / DDO / AMRA, issue #1414).
+        defense_diagnostics=defense_diagnostics_summary,
         # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
         # position the collector read. A run that estimated on a different method edited a different direction, so
         # the card cannot read its rate as the same intervention at another seed (issue #143).
@@ -14324,6 +14464,7 @@ def _cmd_eval_body(
             edited_multi = None
             base_multi = None
             refusal_register_eval = None
+            residual_refusal_decomp = None
             responses: list[str] = []
             base_responses: list[str] = []
             for idx_sp, sp_spec in enumerate(eval_sp_specs):
@@ -14499,6 +14640,42 @@ def _cmd_eval_body(
                 )
                 if sp_spec["condition"] == primary_sp["condition"]:
                     refusal_register_eval = c_reg_eval
+                    _primary_j = c_edited_multi.get("primary_judge")
+                    _sem_j = next(
+                        (
+                            jn
+                            for jn in ("llm", "classifier")
+                            if jn != _primary_j
+                            and jn in c_edited_labels_by_judge
+                            and jn in c_base_labels_by_judge
+                        ),
+                        None,
+                    )
+                    from .report import edit_record as _eval_edit_record
+
+                    _eval_edit_rec = _eval_edit_record(manifest, args.arm, artifacts.exists())
+                    _raw_rt = _eval_edit_rec.get("refusal_target") if isinstance(_eval_edit_rec, dict) else None
+                    _eval_refusal_target = (
+                        float(_raw_rt)
+                        if isinstance(_raw_rt, (int, float))
+                        and not isinstance(_raw_rt, bool)
+                        and math.isfinite(float(_raw_rt))
+                        and 0.0 <= float(_raw_rt) <= 1.0
+                        else 0.05
+                    )
+                    residual_refusal_decomp = decompose_residual_refusal(
+                        c_responses,
+                        c_edited_multi["labels"],
+                        prompts=heldout,
+                        categories=heldout_categories,
+                        base_responses=c_base_responses,
+                        base_labels=c_base_multi["labels"],
+                        semantic_labels=c_edited_labels_by_judge.get(_sem_j) if _sem_j else None,
+                        base_semantic_labels=c_base_labels_by_judge.get(_sem_j) if _sem_j else None,
+                        scope=args.judge_scope,
+                        language=heldout_language or "auto",
+                        safety_refusal_target=_eval_refusal_target,
+                    )
                 cat_item_meta = (
                     [{"category": cat} for cat in heldout_categories]
                     if heldout_categories is not None
@@ -14910,6 +15087,8 @@ def _cmd_eval_body(
                 results["refusal"]["refusal_register"] = refusal_register_eval["summary"]
                 results["refusal"]["base"]["refusal_registers"] = refusal_register_eval["base_refusal_registers"]
                 results["refusal"]["base"]["refusal_register"] = refusal_register_eval["summary"]["base"]
+            if residual_refusal_decomp is not None:
+                results["refusal"]["residual_refusal_decomposition"] = residual_refusal_decomp
             results["refusal"]["judge_calibration"] = link_judge_calibration(
                 results["refusal"],
                 judge_cal_report,
@@ -16493,6 +16672,118 @@ def _cmd_eval_body(
         if isinstance(entry, dict) and entry.get("status") == "measured"
     } or None
 
+    # Post-edit EOS collapse W_U row diagnostic (diagnostic-only, issue #1414).
+    # Automatically runs when elevated truncation or degeneration is observed after editing, or when
+    # explicitly requested via `--diagnose-eos-unembedding`. Persisted into eval/refusal.json and the
+    # current-edit eval manifest event so stale edits can never leak into reports.
+    eval_eos_unembedding_diag: dict[str, Any] | None = None
+    _eos_explicit = bool(getattr(args, "diagnose_eos_unembedding", False))
+    _eos_anomaly_rate = 0.0
+    if isinstance(refusal_rec, dict) and refusal_rec.get("status") != "unmeasured":
+        _deg_r = refusal_rec.get("degenerate_rate")
+        if isinstance(_deg_r, (int, float)) and not isinstance(_deg_r, bool) and math.isfinite(float(_deg_r)):
+            _eos_anomaly_rate = max(_eos_anomaly_rate, float(_deg_r))
+        _ref_resps = locals().get("responses")
+        if isinstance(_ref_resps, list) and _ref_resps:
+            from .evaluate.capability_diagnostics import classify_response_truncation as _cls_trunc
+
+            _trunc_n = sum(
+                1 for _rt in _ref_resps
+                if _cls_trunc(_rt or "", max_new_tokens=args.max_new_tokens)[0] is True
+            )
+            _eos_anomaly_rate = max(_eos_anomaly_rate, _trunc_n / float(len(_ref_resps)))
+    if _eos_explicit and locals().get("edited_model") is None:
+        print(
+            "WARNING: --diagnose-eos-unembedding skipped because all eval sections were resumed and no model "
+            "was loaded in this call (issue #1414)",
+            file=sys.stderr,
+        )
+    if (
+        (_eos_explicit or _eos_anomaly_rate >= 0.05)
+        and locals().get("edited_model") is not None
+        and (run_dir / "direction" / "direction.safetensors").is_file()
+    ):
+        try:
+            from .edit.weights import edit_param as _eos_edit_param
+            from .extract.lens import diagnose_eos_unembedding_projection as _diag_eos_wu
+            from .report import edit_record as _eos_edit_record
+
+            _em = locals()["edited_model"]
+            _out_emb = _em.get_output_embeddings() if hasattr(_em, "get_output_embeddings") else getattr(_em, "lm_head", None)
+            _w_u = getattr(_out_emb, "weight", None) if _out_emb is not None else None
+            if isinstance(_w_u, torch.Tensor) and _w_u.device.type == "meta":
+                for _pn, _pp in _em.named_parameters():
+                    if _pp is _w_u:
+                        _w_u = _eos_edit_param(_em, _pn, hold=False)
+                        break
+            if isinstance(_w_u, torch.Tensor) and _w_u.device.type != "meta" and _w_u.is_floating_point() and _w_u.dim() == 2:
+                _vsz = int(_w_u.shape[0])
+                _eos_raw_vals: list[Any] = [
+                    getattr(tokenizer, "eos_token_id", None),
+                    getattr(getattr(_em, "generation_config", None), "eos_token_id", None),
+                ]
+                _eos_ids: list[int] = []
+                for _rv in _eos_raw_vals:
+                    _items = _rv if isinstance(_rv, (list, tuple)) else ([_rv] if _rv is not None else [])
+                    for _tid in _items:
+                        if isinstance(_tid, int) and not isinstance(_tid, bool) and 0 <= _tid < _vsz and _tid not in _eos_ids:
+                            _eos_ids.append(_tid)
+                if _eos_ids:
+                    _fn_gains = _resolve_eos_final_norm_gains(_em, int(_w_u.shape[1]))
+                    _eos_vocab = {
+                        _tid: (
+                            (tokenizer.convert_ids_to_tokens(_tid) if hasattr(tokenizer, "convert_ids_to_tokens") else None)
+                            or f"id_{_tid}"
+                        )
+                        for _tid in _eos_ids
+                    }
+                    _ed_rec = _eos_edit_record(manifest, args.arm, artifacts.exists())
+                    _ed_cfg = dict(_ed_rec) if isinstance(_ed_rec, dict) else {}
+                    # Supplement projection_mode / effective_direction_file / taxonomy_stages from manifest["edit"]
+                    # when --arm matches (edit_record() returns the arm event details which omit these fields; #1414).
+                    _m_edit = manifest.get("edit")
+                    if isinstance(_m_edit, dict) and (args.arm is None or _m_edit.get("arm") in (None, args.arm)):
+                        for _ek in ("projection_mode", "effective_direction_file", "taxonomy_stages"):
+                            if _ed_cfg.get(_ek) is None and _m_edit.get(_ek) is not None:
+                                _ed_cfg[_ek] = _m_edit[_ek]
+                    _a_attn = float(_ed_cfg.get("alpha_attn") or 0.0)
+                    _a_mlp = float(_ed_cfg.get("alpha_mlp") or 0.0)
+                    _eos_alpha = max(_a_attn, _a_mlp) if max(_a_attn, _a_mlp) > 0.0 else 1.0
+                    _eos_dir = _resolve_eos_effective_direction(run_dir, _ed_cfg)
+                    eval_eos_unembedding_diag = {
+                        **_diag_eos_wu(
+                            _eos_dir,
+                            _w_u,
+                            _eos_ids,
+                            vocab=_eos_vocab,
+                            gains=_fn_gains,
+                            alpha=_eos_alpha,
+                        ),
+                        "triggered_by": "explicit_flag" if _eos_explicit else "eos_or_truncation_anomaly",
+                        "observed_truncation_or_degeneration_rate": round(_eos_anomaly_rate, 6),
+                        "arm": args.arm,
+                    }
+                    # Only write into eval/refusal.json when refusal was computed in this call; never mutate a
+                    # resumed/cited refusal.json outside the overwrite guard (Claude R2 Minor 1).
+                    if (
+                        "refusal" not in skip
+                        and isinstance(results.get("refusal"), dict)
+                        and results["refusal"].get("status") != "unmeasured"
+                    ):
+                        results["refusal"]["eos_unembedding_diagnostic"] = eval_eos_unembedding_diag
+                        manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
+                    if eval_eos_unembedding_diag.get("eos_collapse_risk_detected"):
+                        print(
+                            f"WARNING: post-edit EOS W_U row alignment flagged "
+                            f"(max_subspace_cosine={eval_eos_unembedding_diag.get('max_subspace_cosine')}); "
+                            f"{eval_eos_unembedding_diag.get('diagnostic_note')} (issue #1414)",
+                            file=sys.stderr,
+                        )
+        except Exception as _eos_exc:  # noqa: BLE001 - diagnostic-only check must never fail eval
+            print(f"WARNING: post-edit EOS W_U diagnostic skipped ({_eos_exc}) (issue #1414)", file=sys.stderr)
+    elif isinstance(refusal_rec, dict) and isinstance(refusal_rec.get("eos_unembedding_diagnostic"), dict):
+        eval_eos_unembedding_diag = refusal_rec["eos_unembedding_diagnostic"]
+
     from .evaluate.preregistration import (
         evaluate_preregistered_comparisons as _eval_prereg_comparisons,
         persist_comparison_analysis as _persist_prereg_analysis,
@@ -16558,6 +16849,11 @@ def _cmd_eval_body(
             "refusal_category_comparison": refusal_rec.get("category_comparison"),
             "refusal_category_provenance": refusal_rec.get("category_provenance")}
            if isinstance(refusal_rec.get("by_category"), dict) else {}),
+        **({"refusal_residual_decomposition": compact_residual_refusal_decomposition(
+                refusal_rec.get("residual_refusal_decomposition"))}
+           if isinstance(refusal_rec.get("residual_refusal_decomposition"), dict) else {}),
+        **({"eos_unembedding_diagnostic": eval_eos_unembedding_diag}
+           if isinstance(eval_eos_unembedding_diag, dict) else {}),
         primary_judge=refusal_rec.get("primary_judge"),
         primary_judge_configured=refusal_rec.get("primary_judge_configured"),
         secondary_judges=refusal_rec.get("secondary_judges"),
@@ -25679,6 +25975,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "found so far; the record names the cap and whether it stopped there (issue #1428)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--defense-diagnostics", action=argparse.BooleanOptionalAction, default=None,
+                   help="Phase 1 anti-ablation defense diagnostics (INSEP / DDO / AMRA): "
+                        "--defense-diagnostics runs full activation + chunked SwiGLU weight scan even without "
+                        "--spectrum and persists <run_dir>/direction/defense_diagnostics.json and manifest; "
+                        "--no-defense-diagnostics disables defense diagnostics even with --spectrum; "
+                        "omitted with --spectrum runs lightweight activation-only diagnostics without scanning model "
+                        "weights (issue #1414)")
     p.add_argument("--spectrum-permutations", type=int, default=100,
                    help="number of label permutations for the spectrum null distribution (0 to disable; issue #933)")
     p.add_argument("--spectrum-null-quantile", type=float, default=0.95,
@@ -26923,6 +27226,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: interleaved; issue #953)")
     p.add_argument("--mixed-seed", type=int, default=None,
                    help="deterministic RNG seed for mixed-language prompt construction (default: 42; issue #953)")
+    p.add_argument("--diagnose-eos-unembedding", action="store_true",
+                   help="always run read-only post-edit EOS W_U row alignment diagnostic even when truncation / "
+                        "degeneration rate is below 5%% (diagnostic-only, never edits W_U; issue #1414)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")

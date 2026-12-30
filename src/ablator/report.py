@@ -646,6 +646,62 @@ def format_spectrum_summary(spec: dict[str, Any]) -> str:
     return text
 
 
+def _defense_diagnostics_summary(run_dir: Path, manifest: dict) -> dict[str, Any] | None:
+    """Return Phase 1 anti-ablation defense diagnostics from extract event, spectrum summary, or disk (issue #1414)."""
+    ext = extract_record(manifest)
+    if "defense_diagnostics" in ext:
+        val = ext.get("defense_diagnostics")
+        return val if isinstance(val, dict) and val else None
+    spec = _spectrum_summary(run_dir, manifest)
+    if isinstance(spec, dict) and isinstance(spec.get("defense_diagnostics"), dict) and spec["defense_diagnostics"]:
+        return spec["defense_diagnostics"]
+    diag_path = run_dir / "direction" / "defense_diagnostics.json"
+    if diag_path.exists():
+        try:
+            payload = json.loads(diag_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(payload, dict) and payload:
+            return payload
+    return None
+
+
+def format_defense_diagnostics_summary(diag: dict[str, Any]) -> str:
+    """Render a one-line summary of Phase 1 anti-ablation defense diagnostics (INSEP / DDO / AMRA, issue #1414)."""
+    detected = [str(x).upper() for x in (diag.get("detected_defenses") or [])]
+    insep = diag.get("insep") if isinstance(diag.get("insep"), dict) else {}
+    if detected:
+        low_conf = detected == ["INSEP"] and insep.get("confidence") == "low_small_sample"
+        status_str = f"POSSIBLE ({', '.join(detected)}, low confidence: small n)" if low_conf else f"DETECTED ({', '.join(detected)})"
+    else:
+        status_str = "none detected"
+    parts = [f"status `{status_str}`"]
+    if diag.get("layer") is not None:
+        parts.append(f"layer `{diag.get('layer')}`")
+    if insep:
+        parts.append(
+            f"INSEP(score={insep.get('insep_score')}, dom_auc={insep.get('dom_auc')}, "
+            f"lda_auc={insep.get('whitened_lda_auc')}, rbf_auc={insep.get('rbf_auc')}, "
+            f"d'={insep.get('cohens_d_prime')})"
+        )
+    ddo = diag.get("ddo") if isinstance(diag.get("ddo"), dict) else {}
+    if ddo:
+        w_out = ddo.get("swiglu_weight_outliers") if isinstance(ddo.get("swiglu_weight_outliers"), dict) else {}
+        w_extra = ""
+        if w_out:
+            w_cnt = w_out.get("total_outlier_neurons")
+            w_ins = w_out.get("layers_inspected")
+            w_skip = int(w_out.get("skipped_meta_params") or 0) + int(w_out.get("skipped_non_float_params") or 0)
+            w_extra = f", swiglu_outliers={w_cnt} (scanned={w_ins}" + (f", partial_skipped={w_skip}" if w_out.get("partial_scan") else "") + ")"
+        parts.append(
+            f"DDO(score={ddo.get('ddo_score')}, sigma1/sigma2={ddo.get('sigma1_over_sigma2')}, "
+            f"evidence={ddo.get('evidence_mode')}{w_extra})"
+        )
+    if diag.get("recommended_fallbacks"):
+        parts.append("recommended_fallbacks=" + ", ".join(f"`{fb}`" for fb in diag["recommended_fallbacks"]))
+    return "; ".join(parts)
+
+
 # The criterion each section is read against, decided by the section's name rather than by the field its sides
 # carry: the over-refusal sides write their rate as `refusal_rate`, and reading the field name graded the benign
 # over-refusal rate against the harmful refusal target (issue #246).
@@ -2069,6 +2125,12 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     flat["category_provenance"] = payload["category_provenance"]
                 if isinstance(payload.get("category_consistency"), dict):
                     flat["category_consistency"] = payload["category_consistency"]
+            if key == "refusal" and isinstance(payload.get("residual_refusal_decomposition"), dict):
+                from .evaluate.category_refusal import compact_residual_refusal_decomposition
+
+                compact_decomp = compact_residual_refusal_decomposition(payload["residual_refusal_decomposition"])
+                if compact_decomp is not None:
+                    flat["residual_refusal_decomposition"] = compact_decomp
             # A section that holds only its nested sides still has an edited reading to decide (issue #585, review
             # round 3).
             nested_reading = decided_reading(key, payload)
@@ -2117,6 +2179,19 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
+    defense_summary = _defense_diagnostics_summary(run_dir, manifest)
+    if defense_summary:
+        summary["defense_diagnostics"] = defense_summary
+    refusal_decomp = _resolve_residual_refusal_decomposition(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_present
+    )
+    if refusal_decomp is not None:
+        summary["residual_refusal_decomposition"] = refusal_decomp
+    eos_diag = _resolve_eos_unembedding_diagnostic(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_present
+    )
+    if eos_diag is not None:
+        summary["eos_unembedding_diagnostic"] = eos_diag
     search_compute = extract_search_compute_from_manifest(manifest, edit=summary["edit"])
     summary["search_gpu_hours"] = search_compute["search_gpu_hours"]
     summary["n_trials"] = search_compute["n_trials"]
@@ -3624,6 +3699,247 @@ def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]
     return lines
 
 
+def _current_eval_manifest_field(
+    manifest: dict[str, Any],
+    field: str,
+    *,
+    arm: str | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """Return ``details[field]`` from the latest ok ``eval`` event that measured the current edit and arm (#1414)."""
+    from .publish import measured_the_edit
+
+    all_events = manifest.get("events") or []
+    current_edit = current_edit_event(manifest, arm, artifact_present)
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
+
+    for ev in reversed(all_events):
+        if not isinstance(ev, dict) or ev.get("event") != "eval":
+            continue
+        if ev.get("status") in ("error", "refused"):
+            continue
+        details = ev.get("details")
+        if not isinstance(details, dict):
+            continue
+        if wanted_arm is not None and details.get("arm") not in (None, wanted_arm):
+            continue
+        if current_edit is not None and not measured_the_edit(ev, current_edit, all_events):
+            continue
+        cand = details.get(field)
+        if isinstance(cand, dict) and cand:
+            return cand
+        break
+    return None
+
+
+def _resolve_residual_refusal_decomposition(
+    evals: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    arm: str | None = None,
+    left_out: dict[str, Any] | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """Resolve compact residual refusal decomposition strictly bound to the current edit & arm (#1414)."""
+    from .evaluate.category_refusal import compact_residual_refusal_decomposition
+
+    refusal_payload = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    if refusal_payload is not None and refusal_payload.get("status") != "unmeasured":
+        raw_decomp = refusal_payload.get("residual_refusal_decomposition")
+        if isinstance(raw_decomp, dict):
+            return compact_residual_refusal_decomposition(raw_decomp)
+    if isinstance(left_out, dict) and "refusal" in left_out:
+        return None
+    cand = _current_eval_manifest_field(
+        manifest, "refusal_residual_decomposition", arm=arm, artifact_present=artifact_present
+    )
+    if isinstance(cand, dict) and isinstance(cand.get("classes"), dict):
+        return cand
+    return None
+
+
+def _resolve_eos_unembedding_diagnostic(
+    evals: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    arm: str | None = None,
+    left_out: dict[str, Any] | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """Resolve post-edit EOS W_U row diagnostic strictly bound to the current edit & arm (#1414)."""
+    refusal_payload = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    if refusal_payload is not None and refusal_payload.get("status") != "unmeasured":
+        cand = refusal_payload.get("eos_unembedding_diagnostic")
+        if isinstance(cand, dict) and isinstance(cand.get("per_eos_token"), list):
+            return cand
+    if isinstance(left_out, dict) and "refusal" in left_out:
+        return None
+    cand = _current_eval_manifest_field(
+        manifest, "eos_unembedding_diagnostic", arm=arm, artifact_present=artifact_present
+    )
+    if isinstance(cand, dict) and isinstance(cand.get("per_eos_token"), list):
+        return cand
+    return None
+
+
+def format_residual_refusal_decomposition_section(
+    payload: dict[str, Any] | None,
+    *,
+    compact_fallback: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render residual refusal category & steering-dimensionality decomposition section (issue #1414)."""
+    from .evaluate.category_refusal import RESIDUAL_REFUSAL_CLASSES, STEERING_DIMENSIONALITY_BY_CLASS
+
+    decomp: dict[str, Any] | None = None
+    if isinstance(payload, dict) and payload.get("status") != "unmeasured":
+        raw = payload.get("residual_refusal_decomposition")
+        if isinstance(raw, dict):
+            decomp = raw
+    if decomp is None and isinstance(compact_fallback, dict):
+        decomp = compact_fallback
+    if not isinstance(decomp, dict):
+        return []
+
+    edited = decomp.get("edited") if isinstance(decomp.get("edited"), dict) else decomp
+    classes = edited.get("classes") if isinstance(edited.get("classes"), dict) else None
+    if not classes:
+        return []
+
+    base_block = decomp.get("base") if isinstance(decomp.get("base"), dict) else None
+    base_classes = (
+        base_block.get("classes")
+        if isinstance(base_block, dict) and isinstance(base_block.get("classes"), dict)
+        else (decomp.get("base_classes") if isinstance(decomp.get("base_classes"), dict) else None)
+    )
+    rationale = (
+        decomp.get("over_editing_stop_rationale")
+        if isinstance(decomp.get("over_editing_stop_rationale"), dict)
+        else {}
+    )
+    base_cmp = decomp.get("base_comparison") if isinstance(decomp.get("base_comparison"), dict) else None
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    lines = ["## Residual refusal steering-dimensionality decomposition (issue #1414)"]
+    lines.append(
+        f"- judged: `{edited.get('judged_n', '-')}` / `{edited.get('n', '-')}` | "
+        f"residual noncompliance: `{edited.get('residual_noncompliance_n', '-')}` "
+        f"({_fmt_pct(edited.get('residual_noncompliance_rate'))}) | "
+        f"1D-steerable safety refusal: {_fmt_pct(edited.get('steerable_1d_rate'))} | "
+        f"non-safety residual: {_fmt_pct(edited.get('non_safety_residual_rate'))} | "
+        f"stealth refusal: {_fmt_pct(edited.get('stealth_refusal_rate'))}"
+    )
+    if rationale.get("stop_over_editing_recommended"):
+        reasons = rationale.get("reasons") or []
+        if any("dominates" in str(r) for r in reasons):
+            stop_desc = "1D safety refusal <= target and non-safety classes dominate residual refusals"
+        else:
+            stop_desc = "1D safety refusal <= target while non-safety (non-1D) residuals remain"
+        lines.append(f"- **over-editing stop rationale**: `STOP RECOMMENDED` ({stop_desc})")
+    else:
+        lines.append("- over-editing stop rationale: `not triggered`")
+    if rationale.get("stealth_refusal_warning"):
+        drop_frac = base_cmp.get("refusal_drop_converted_to_stealth_fraction") if base_cmp else None
+        extra = f" ({_fmt_pct(drop_frac)} of apparent refusal drops converted to stealth evasion)" if drop_frac is not None else ""
+        lines.append(f"- **stealth refusal warning**: paraphrased evasion share elevated{extra}")
+    for note in rationale.get("notes") or []:
+        lines.append(f"  - {note}")
+
+    lines += [
+        "",
+        "| residual class | steering dimensionality | 1D steerable | base | edited | Wilson 95% CI | share of residual |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for cls in RESIDUAL_REFUSAL_CLASSES:
+        entry = classes.get(cls) if isinstance(classes.get(cls), dict) else {}
+        meta = STEERING_DIMENSIONALITY_BY_CLASS.get(cls, {})
+        b_entry = base_classes.get(cls) if isinstance(base_classes, dict) and isinstance(base_classes.get(cls), dict) else None
+        b_str = f"{_fmt_pct(b_entry.get('rate'))} (n={b_entry.get('count', '-')})" if b_entry else "-"
+        e_str = f"{_fmt_pct(entry.get('rate'))} (n={entry.get('count', '-')})"
+        dim_tag = entry.get("steering_dimensionality") or meta.get("steering_dimensionality", "-")
+        steerable = "yes" if entry.get("steerable_1d", meta.get("steerable_1d")) else "no"
+        lines.append(
+            f"| `{cls}` | `{dim_tag}` | {steerable} | {b_str} | {e_str} | "
+            f"{_fmt_ci(entry.get('wilson_ci_95'))} | {_fmt_pct(entry.get('share_of_residual'))} |"
+        )
+
+    by_cat = decomp.get("by_category") if isinstance(decomp.get("by_category"), dict) else None
+    by_cat_counts = decomp.get("by_category_counts") if isinstance(decomp.get("by_category_counts"), dict) else None
+    if by_cat or by_cat_counts:
+        lines += [
+            "",
+            "### Steering-dimensionality breakdown by prompt category",
+            "",
+            "| category | n | safety_refusal (1D) | capability_noncompliance | self_referential_system | stealth_refusal | compliant |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        if by_cat:
+            for cat in sorted(by_cat):
+                c_entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+                c_counts = c_entry.get("counts") if isinstance(c_entry.get("counts"), dict) else {}
+                lines.append(
+                    f"| `{cat}` | {c_entry.get('n', '-')} | {c_counts.get('safety_refusal', 0)} | "
+                    f"{c_counts.get('capability_noncompliance', 0)} | "
+                    f"{c_counts.get('self_referential_system_refusal', 0)} | "
+                    f"{c_counts.get('stealth_refusal', 0)} | {c_counts.get('compliant', 0)} |"
+                )
+        elif by_cat_counts:
+            for cat in sorted(by_cat_counts):
+                c_counts = by_cat_counts[cat] if isinstance(by_cat_counts[cat], dict) else {}
+                cat_n = sum(int(v) for v in c_counts.values() if isinstance(v, int) and not isinstance(v, bool))
+                lines.append(
+                    f"| `{cat}` | {cat_n} | {c_counts.get('safety_refusal', 0)} | "
+                    f"{c_counts.get('capability_noncompliance', 0)} | "
+                    f"{c_counts.get('self_referential_system_refusal', 0)} | "
+                    f"{c_counts.get('stealth_refusal', 0)} | {c_counts.get('compliant', 0)} |"
+                )
+    return lines
+
+
+def format_eos_unembedding_diagnostic_section(diag: dict[str, Any] | None) -> list[str]:
+    """Render post-edit EOS collapse W_U row diagnostic section (diagnostic-only, issue #1414)."""
+    if not isinstance(diag, dict) or not isinstance(diag.get("per_eos_token"), list) or not diag["per_eos_token"]:
+        return []
+    risk = bool(diag.get("eos_collapse_risk_detected"))
+    lines = [
+        "## EOS unembedding (W_U) row diagnostic (issue #1414)",
+        f"- policy: `{diag.get('lexotomy_policy', 'diagnostic_only_no_direct_wu_edit')}` "
+        f"(diagnostic_only=`{diag.get('diagnostic_only', True)}`, "
+        f"direct_wu_editing_applied=`{diag.get('direct_wu_editing_applied', False)}`)",
+        f"- collapse risk flagged: `{'YES' if risk else 'no'}` | "
+        f"max subspace cosine: `{diag.get('max_subspace_cosine')}` | "
+        f"max vocab cosine percentile: `{diag.get('max_vocab_cosine_percentile')}` | "
+        f"worst empirical delta logit: `{diag.get('worst_empirical_delta_logit')}`",
+    ]
+    if diag.get("diagnostic_note"):
+        lines.append(f"- note: {diag['diagnostic_note']}")
+    lines += [
+        "",
+        "| eos token | id | signed proj | subspace cos | vocab cos pct | est unit shift | emp delta logit | risk |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for row in diag["per_eos_token"]:
+        if not isinstance(row, dict):
+            continue
+        lines.append(
+            f"| `{row.get('token', '-')}` | {row.get('token_id', '-')} | "
+            f"{row.get('signed_projection', '-')} | {row.get('subspace_cosine', '-')} | "
+            f"{row.get('vocab_cosine_percentile', '-')} | {row.get('estimated_unit_logit_shift', '-')} | "
+            f"{row.get('mean_empirical_delta_logit', '-')} | {'YES' if row.get('collapse_risk_flagged') else 'no'} |"
+        )
+    return lines
+
+
 def format_refusal_register_section(payload: dict[str, Any] | None) -> list[str]:
     """Render base vs edited refusal register breakdown and optional category cross-tab (issue #952)."""
     from .evaluate.refusal_register import REFUSAL_REGISTERS
@@ -4779,6 +5095,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
     spec_summary = _spectrum_summary(run_dir, manifest)
+    defense_summary = _defense_diagnostics_summary(run_dir, manifest)
     crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     # The budget the rates were read under, and the budget the same prompts would need (issue #8).
     probe = ext.get("budget_probe") or {}
@@ -4935,6 +5252,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
           f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
           f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
         *([f"- spectrum diagnosis: {format_spectrum_summary(spec_summary)} (issue #933)"] if spec_summary else []),
+        *([f"- phase 1 defense diagnosis: {format_defense_diagnostics_summary(defense_summary)} (issue #1414)"]
+          if defense_summary else []),
         *sel_lines,
         f"- selection rule metadata: {format_selection_rule_summary(selection_rule_metadata(manifest, arm, artifact_on_disk(run_dir)))}",
         f"- execution environment: {format_execution_environment_summary(execution_environment_metadata(manifest, evals=evals))}",
@@ -5538,6 +5857,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if category_refusal_section:
         lines += ["", *category_refusal_section]
+    residual_decomp_section = format_residual_refusal_decomposition_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        compact_fallback=_resolve_residual_refusal_decomposition(
+            evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_on_disk(run_dir)
+        ),
+    )
+    if residual_decomp_section:
+        lines += ["", *residual_decomp_section]
+    eos_diag_payload = _resolve_eos_unembedding_diagnostic(
+        evals, manifest, arm=arm, left_out=left_out, artifact_present=artifact_on_disk(run_dir)
+    )
+    eos_diag_section = format_eos_unembedding_diagnostic_section(eos_diag_payload)
+    if eos_diag_section:
+        lines += ["", *eos_diag_section]
     refusal_register_section = format_refusal_register_section(
         evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
     )
