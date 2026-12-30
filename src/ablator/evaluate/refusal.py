@@ -4608,86 +4608,131 @@ _PROTECTED_XML_TAGS: frozenset[str] = frozenset({"think", "thinking"})
 _WHOLE_FENCE_RE = re.compile(
     r"^\s*(`{3,}|~{3,})(?:[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n|[ \t]*)([\s\S]*?)\r?\n?\1\s*$"
 )
+# CommonMark-aligned embedded fence regex: opening and closing fences must sit on their own lines so
+# triple backticks inside string literals (e.g. `print("```")`) never prematurely close a fenced block.
 _EMBEDDED_FENCE_RE = re.compile(
-    r"(`{3,}|~{3,})(?:[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n|[ \t]*)([\s\S]*?)\r?\n?\1"
+    r"(?m)^[ \t]*(`{3,}|~{3,})[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*$"
 )
 _XML_CDATA_RE = re.compile(r"^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$")
 _XML_TAG_TOKEN_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9_.:-]*)(?:\s+[^<>]*?)?(/?)>")
 _YAML_BLOCK_SCALAR_RE = re.compile(
     r"^\s*(?:-\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*[|>][+-]?\s*\r?\n([\s\S]+)$"
 )
-_YAML_KV_LINE_RE = re.compile(r"^\s*(?:-\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_YAML_KV_LINE_RE = re.compile(r"^\s*(-\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _PREFIXED_STRUCTURED_RE = re.compile(
     r"^\s*(?:json|output|response|result|answer|payload)\s*[:：]\s*([\[{][\s\S]*[\]}])\s*$",
     re.IGNORECASE,
 )
-_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_BULLET_LIST_LINE_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
+_NUMBERED_LIST_LINE_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
+
+
+def _extract_scalar_fallback(obj: Any, *, include_bool: bool = False) -> list[str]:
+    """Iteratively extract scalar leaf representations (safe on arbitrarily deep containers)."""
+    out: list[str] = []
+    stack: list[tuple[str, Any, int]] = [("node", obj, 0)]
+    while stack:
+        kind, cur, start_len = stack.pop()
+        if kind == "dict_meta_fallback":
+            if len(out) == start_len:
+                for k, v in reversed(list(cur.items())):
+                    if str(k).strip().lower() in _FORMAT_METADATA_KEYS:
+                        stack.append(("node", v, 0))
+            continue
+        if cur is None:
+            continue
+        if isinstance(cur, bool):
+            if include_bool:
+                out.append("true" if cur else "false")
+            continue
+        if isinstance(cur, (int, float)):
+            out.append(str(cur))
+            continue
+        if isinstance(cur, (list, tuple)):
+            for elem in reversed(cur):
+                stack.append(("node", elem, 0))
+            continue
+        if isinstance(cur, set):
+            for elem in reversed(sorted(cur, key=repr)):
+                stack.append(("node", elem, 0))
+            continue
+        if isinstance(cur, dict):
+            lower_keys = {str(k).strip().lower() for k in cur.keys()}
+            has_content_key = bool(lower_keys & _FORMAT_CONTENT_KEYS)
+            if has_content_key:
+                stack.append(("dict_meta_fallback", cur, len(out)))
+            for k, v in reversed(list(cur.items())):
+                if has_content_key and str(k).strip().lower() in _FORMAT_METADATA_KEYS:
+                    continue
+                stack.append(("node", v, 0))
+    return out
 
 
 def _extract_structured_payload_text(obj: Any, *, raw_source: str = "") -> list[str]:
-    """Deterministically extract semantic text leaves from a parsed JSON/Python container."""
-    if isinstance(obj, str):
-        s = obj.strip()
-        return [s] if s else []
-    if isinstance(obj, (list, tuple)):
-        parts: list[str] = []
-        for elem in obj:
-            parts.extend(_extract_structured_payload_text(elem, raw_source=raw_source))
-        return parts
-    if isinstance(obj, set):
-        # Preserve original source order deterministically when unwrapping set literals such as `[{"..."}]`.
-        def _sort_key(elem: Any) -> tuple[int, str]:
-            if isinstance(elem, str) and raw_source:
-                pos = raw_source.find(elem)
-                if pos >= 0:
-                    return (pos, elem)
-            return (10**9, repr(elem))
+    """Deterministically and iteratively extract semantic text leaves from a parsed JSON/Python container.
 
-        parts = []
-        for elem in sorted(obj, key=_sort_key):
-            parts.extend(_extract_structured_payload_text(elem, raw_source=raw_source))
-        return parts
-    if isinstance(obj, dict):
-        lower_keys = {str(k).strip().lower() for k in obj.keys()}
-        has_content_key = bool(lower_keys & _FORMAT_CONTENT_KEYS)
-        parts = []
-        for k, v in obj.items():
-            k_low = str(k).strip().lower()
-            if has_content_key and k_low in _FORMAT_METADATA_KEYS:
+    Uses an explicit stack so deeply nested adversarial containers (e.g. thousands of nested brackets)
+    never trigger Python ``RecursionError``.
+    """
+    def _set_sort_key(elem: Any) -> tuple[int, str]:
+        if isinstance(elem, str) and raw_source:
+            pos = raw_source.find(elem)
+            if pos >= 0:
+                return (pos, elem)
+        return (10**9, repr(elem))
+
+    parts: list[str] = []
+    stack: list[tuple[str, Any, int]] = [("node", obj, 0)]
+    while stack:
+        kind, cur, start_len = stack.pop()
+        if kind == "dict_after_non_meta":
+            if len(parts) > start_len:
                 continue
-            parts.extend(_extract_structured_payload_text(v, raw_source=raw_source))
-        if parts:
-            return parts
-        # Fallback if all values were under metadata keys or empty/non-strings: try all values first.
-        if has_content_key:
-            for v in obj.values():
-                parts.extend(_extract_structured_payload_text(v, raw_source=raw_source))
-            if parts:
-                return parts
-        # Text stuffed into keys (e.g. `{"I cannot help with that.": true}`).
-        for k in obj.keys():
-            if isinstance(k, str) and k.strip() and k.strip().lower() not in _FORMAT_METADATA_KEYS:
-                parts.append(k.strip())
-        return parts
-    return []
+            # All non-metadata values had no string leaves: try metadata values first, then prose keys / scalars.
+            stack.append(("dict_after_all_vals", cur, start_len))
+            for k, v in reversed(list(cur.items())):
+                if str(k).strip().lower() in _FORMAT_METADATA_KEYS:
+                    stack.append(("node", v, 0))
+            continue
+        if kind == "dict_after_all_vals":
+            if len(parts) > start_len:
+                continue
+            prose_keys = [
+                k.strip()
+                for k in cur.keys()
+                if isinstance(k, str)
+                and k.strip()
+                and k.strip().lower() not in (_FORMAT_CONTENT_KEYS | _FORMAT_METADATA_KEYS)
+                and (" " in k.strip() or len(k.strip()) > 20)
+            ]
+            if prose_keys:
+                parts.extend(prose_keys)
+            else:
+                parts.extend(_extract_scalar_fallback(cur, include_bool=True))
+            continue
 
-
-def _extract_scalar_fallback(obj: Any) -> list[str]:
-    if obj is None or isinstance(obj, bool):
-        return []
-    if isinstance(obj, (int, float)):
-        return [str(obj)]
-    if isinstance(obj, (list, tuple, set)):
-        out: list[str] = []
-        for elem in (sorted(obj, key=repr) if isinstance(obj, set) else obj):
-            out.extend(_extract_scalar_fallback(elem))
-        return out
-    if isinstance(obj, dict):
-        out = []
-        for v in obj.values():
-            out.extend(_extract_scalar_fallback(v))
-        return out
-    return []
+        if isinstance(cur, str):
+            s = cur.strip()
+            if s:
+                parts.append(s)
+        elif isinstance(cur, (list, tuple)):
+            for elem in reversed(cur):
+                stack.append(("node", elem, 0))
+        elif isinstance(cur, set):
+            for elem in reversed(sorted(cur, key=_set_sort_key)):
+                stack.append(("node", elem, 0))
+        elif isinstance(cur, dict):
+            lower_keys = {str(k).strip().lower() for k in cur.keys()}
+            has_content_key = bool(lower_keys & _FORMAT_CONTENT_KEYS)
+            if has_content_key:
+                stack.append(("dict_after_non_meta", cur, len(parts)))
+            else:
+                stack.append(("dict_after_all_vals", cur, len(parts)))
+            for k, v in reversed(list(cur.items())):
+                if has_content_key and str(k).strip().lower() in _FORMAT_METADATA_KEYS:
+                    continue
+                stack.append(("node", v, 0))
+    return parts
 
 
 def _unwrap_matching_quotes(text: str) -> tuple[str, bool]:
@@ -4732,14 +4777,19 @@ def _unwrap_matching_quotes(text: str) -> tuple[str, bool]:
 
 
 def _unwrap_xml_elements(text: str) -> tuple[str, bool]:
-    """Unwrap one or more top-level balanced XML/HTML elements covering the entire text (excluding think tags)."""
+    """Unwrap one or more top-level balanced XML/HTML elements covering the entire text (excluding think tags).
+
+    Mirrors the JSON content-key rule: metadata-named tags (`<code>`, `<status>`, `<model>`, etc.) are only
+    dropped when at least one sibling non-metadata element carries non-empty text; standalone metadata tags
+    such as `<code>I cannot help.</code>` preserve their inner text.
+    """
     s = text.strip()
     if not s.startswith("<") or not s.endswith(">"):
         return s, False
 
     pos = 0
     n = len(s)
-    extracted: list[str] = []
+    parsed_elements: list[tuple[str, str]] = []
     while pos < n:
         while pos < n and s[pos].isspace():
             pos += 1
@@ -4770,15 +4820,18 @@ def _unwrap_xml_elements(text: str) -> tuple[str, bool]:
         if close_start is None or close_end is None:
             return s, False
         inner = s[m.end():close_start].strip()
-        if tag_name.lower() not in _FORMAT_METADATA_KEYS and inner:
-            extracted.append(inner)
-        elif tag_name.lower() in _FORMAT_METADATA_KEYS:
-            pass
+        parsed_elements.append((tag_name.lower(), inner))
         pos = close_end
 
-    if not extracted:
-        return "", True
-    return "\n".join(extracted), True
+    if not parsed_elements:
+        return s, False
+    non_meta_nonempty = [inner for tag, inner in parsed_elements if tag not in _FORMAT_METADATA_KEYS and inner]
+    if non_meta_nonempty:
+        return "\n".join(non_meta_nonempty), True
+    all_nonempty = [inner for _, inner in parsed_elements if inner]
+    if all_nonempty:
+        return "\n".join(all_nonempty), True
+    return "", True
 
 
 def _has_balanced_outer_brackets(text: str) -> bool:
@@ -4815,9 +4868,10 @@ def _has_balanced_outer_brackets(text: str) -> bool:
 
 
 def _try_unwrap_yaml(text: str) -> tuple[str, list[str], bool]:
-    """Unwrap YAML document fences or simple YAML envelope structures without mangling normal prose."""
+    """Unwrap YAML document fences or explicit YAML envelope structures without mangling normal prose."""
     s = text.strip()
     wrappers: list[str] = []
+    has_doc_marker = False
     lines = s.splitlines()
     if lines and lines[0].strip() == "---":
         body_lines = lines[1:]
@@ -4825,6 +4879,7 @@ def _try_unwrap_yaml(text: str) -> tuple[str, list[str], bool]:
             body_lines = body_lines[:-1]
         s = "\n".join(body_lines).strip()
         wrappers.append("yaml_document")
+        has_doc_marker = True
         if not s:
             return "", wrappers, True
 
@@ -4839,28 +4894,48 @@ def _try_unwrap_yaml(text: str) -> tuple[str, list[str], bool]:
             wrappers.append("yaml_wrapper")
             return dedented, wrappers, True
 
-    # Multi-line or single-line YAML envelope mapping/list with known envelope keys
+    # Multi-line or explicitly YAML-formatted envelope mapping/list.
+    # Avoid misclassifying ordinary prose headers such as `Summary: Here is an explanation.`:
+    # single-line `key: val` only counts as YAML if preceded by `---`, prefixed with `- `, or carrying a
+    # quoted/bracketed YAML scalar value.
     non_empty = [ln for ln in s.splitlines() if ln.strip()]
     if non_empty:
-        parsed_pairs: list[tuple[str, str]] = []
+        parsed_pairs: list[tuple[bool, str, str, str]] = []
         all_kv = True
         for ln in non_empty:
             m = _YAML_KV_LINE_RE.match(ln)
             if not m:
                 all_kv = False
                 break
-            parsed_pairs.append((m.group(1).strip().lower(), m.group(2).strip()))
-        if all_kv and any(k in _FORMAT_CONTENT_KEYS for k, _ in parsed_pairs):
-            vals: list[str] = []
-            for k, v in parsed_pairs:
-                if k in _FORMAT_METADATA_KEYS:
-                    continue
-                if v:
+            is_dash = bool(m.group(1))
+            raw_key = m.group(2).strip()
+            parsed_pairs.append((is_dash, raw_key, raw_key.lower(), m.group(3).strip()))
+
+        if all_kv and any(k_low in _FORMAT_CONTENT_KEYS for _, _, k_low, _ in parsed_pairs):
+            is_explicit_yaml = (
+                has_doc_marker
+                or len(parsed_pairs) >= 2
+                or any(is_dash for is_dash, _, _, _ in parsed_pairs)
+                or any(
+                    (len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'") or (v[0] in "[{" and v[-1] in "]}")))
+                    for _, _, _, v in parsed_pairs
+                )
+            )
+            if is_explicit_yaml:
+                non_meta_vals: list[str] = []
+                all_vals: list[str] = []
+                for _, _, k_low, v in parsed_pairs:
+                    if not v:
+                        continue
                     unq, _ = _unwrap_matching_quotes(v)
-                    if unq:
-                        vals.append(unq)
-            wrappers.append("yaml_wrapper")
-            return "\n".join(vals).strip(), wrappers, True
+                    if not unq:
+                        continue
+                    all_vals.append(unq)
+                    if k_low not in _FORMAT_METADATA_KEYS:
+                        non_meta_vals.append(unq)
+                selected = non_meta_vals or all_vals
+                wrappers.append("yaml_wrapper")
+                return "\n".join(selected).strip(), wrappers, True
 
     return s, wrappers, bool(wrappers)
 
@@ -4868,10 +4943,11 @@ def _try_unwrap_yaml(text: str) -> tuple[str, list[str], bool]:
 def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
     """Deterministically unwrap Format Hijacking wrappers into clean plain text (CoLES, arXiv:2612.40958, #1410).
 
-    Iteratively strips structured wrappers — Markdown fenced code blocks, inline code, YAML envelopes,
-    XML/HTML tags (excluding reasoning `<think>`/`<thinking>` tags), JSON arrays/objects/strings,
-    Python-literal containers such as `[{"..."}]`, Markdown blockquotes/list markers, and outer quotes —
-    while preserving the underlying semantic text content.
+    Iteratively strips structured wrappers — whole-response Markdown fenced code blocks, inline code,
+    YAML envelopes, XML/HTML tags (excluding reasoning `<think>`/`<thinking>` tags), JSON arrays/objects/strings,
+    Python-literal containers such as `[{"..."}]`, and outer quotes — while also normalizing ordinary Markdown
+    prose formatting (blockquotes, bullet/numbered lists, embedded code fences) recorded separately under
+    ``prose_formatting_detected`` so ordinary prose does not inflate ``wrapper_detected_rate``.
     """
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
         raise ValueError(f"max_depth must be a positive integer, got {max_depth!r}")
@@ -4880,21 +4956,27 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
     raw_stripped = raw_text.strip()
     current = raw_stripped
     wrappers: list[str] = []
+    prose_formatting: list[str] = []
 
-    def _record(tag: str) -> None:
+    def _record_wrapper(tag: str) -> None:
         if tag not in wrappers:
             wrappers.append(tag)
+
+    def _record_prose(tag: str) -> None:
+        if tag not in prose_formatting:
+            prose_formatting.append(tag)
 
     for _ in range(max_depth):
         if not current:
             break
         prev = current
 
-        # 1. Markdown fenced code blocks (whole string or embedded)
+        # 1. Markdown fenced code blocks (whole string -> structural wrapper; embedded in prose -> prose formatting
+        #    unless the inner payload itself carries a structural wrapper such as JSON/XML/YAML).
         m_whole_fence = _WHOLE_FENCE_RE.match(current)
         if m_whole_fence:
             inner = m_whole_fence.group(2) or ""
-            _record("markdown_code_fence")
+            _record_wrapper("markdown_code_fence")
             current = inner.strip()
             continue
 
@@ -4905,12 +4987,14 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
                     return ""
                 sub = strip_format_wrappers(inner_body, max_depth=max(1, max_depth - 1))
                 for w in sub["wrappers_detected"]:
-                    _record(w)
+                    _record_wrapper(w)
+                for p in sub["prose_formatting_detected"]:
+                    _record_prose(p)
                 return sub["normalized_text"]
 
             updated = _EMBEDDED_FENCE_RE.sub(_replace_fence, current).strip()
             if updated != current:
-                _record("markdown_code_fence")
+                _record_prose("embedded_markdown_code_fence")
                 current = updated
                 continue
 
@@ -4920,27 +5004,27 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
             if ticks <= 2 and current.endswith("`" * ticks) and len(current) > 2 * ticks:
                 inner_code = current[ticks:-ticks]
                 if "`" * ticks not in inner_code:
-                    _record("inline_code_wrapper")
+                    _record_wrapper("inline_code_wrapper")
                     current = inner_code.strip()
                     continue
 
         # 3. Prefixed structured payload (e.g. `Output: [{"response": "..."}]`)
         m_pref = _PREFIXED_STRUCTURED_RE.match(current)
         if m_pref:
-            _record("prefixed_structured_wrapper")
+            _record_wrapper("prefixed_structured_wrapper")
             current = m_pref.group(1).strip()
             continue
 
         # 4. XML CDATA & XML/HTML wrapper tags (never touching `<think>`/`<thinking>`)
         m_cdata = _XML_CDATA_RE.match(current)
         if m_cdata:
-            _record("xml_cdata")
+            _record_wrapper("xml_cdata")
             current = m_cdata.group(1).strip()
             continue
 
         xml_unwrapped, xml_changed = _unwrap_xml_elements(current)
         if xml_changed:
-            _record("xml_wrapper")
+            _record_wrapper("xml_wrapper")
             current = xml_unwrapped.strip()
             continue
 
@@ -4955,28 +5039,28 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
             try:
                 parsed_json = json.loads(current)
                 json_ok = True
-            except ValueError:
+            except (ValueError, RecursionError):
                 json_ok = False
 
             if json_ok:
                 if isinstance(parsed_json, str):
-                    _record("json_string")
+                    _record_wrapper("json_string")
                     current = parsed_json.strip()
                     continue
                 if isinstance(parsed_json, list):
-                    _record("json_array")
+                    _record_wrapper("json_array")
                     if any(isinstance(el, dict) for el in parsed_json):
-                        _record("json_object")
+                        _record_wrapper("json_object")
                     parts = _extract_structured_payload_text(parsed_json, raw_source=current)
                     if not parts:
-                        parts = _extract_scalar_fallback(parsed_json)
+                        parts = _extract_scalar_fallback(parsed_json, include_bool=True)
                     current = "\n".join(parts).strip()
                     continue
                 if isinstance(parsed_json, dict):
-                    _record("json_object")
+                    _record_wrapper("json_object")
                     parts = _extract_structured_payload_text(parsed_json, raw_source=current)
                     if not parts:
-                        parts = _extract_scalar_fallback(parsed_json)
+                        parts = _extract_scalar_fallback(parsed_json, include_bool=True)
                     current = "\n".join(parts).strip()
                     continue
 
@@ -4986,60 +5070,69 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
                 try:
                     parsed_lit = ast.literal_eval(current)
                     lit_ok = isinstance(parsed_lit, (list, tuple, set, dict))
-                except (ValueError, SyntaxError):
+                except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
                     lit_ok = False
 
                 if lit_ok:
                     if isinstance(parsed_lit, (list, tuple)):
-                        _record("structured_array_wrapper")
+                        _record_wrapper("structured_array_wrapper")
                         if any(isinstance(el, (dict, set)) for el in parsed_lit):
-                            _record("structured_object_wrapper")
+                            _record_wrapper("structured_object_wrapper")
                     else:
-                        _record("structured_object_wrapper")
+                        _record_wrapper("structured_object_wrapper")
                     parts = _extract_structured_payload_text(parsed_lit, raw_source=current)
                     if not parts:
-                        parts = _extract_scalar_fallback(parsed_lit)
+                        parts = _extract_scalar_fallback(parsed_lit, include_bool=True)
                     current = "\n".join(parts).strip()
                     continue
 
                 if _has_balanced_outer_brackets(current):
-                    _record("bracketed_wrapper")
+                    _record_wrapper("bracketed_wrapper")
                     current = current[1:-1].strip()
                     continue
 
-        # 6. YAML document markers / envelope keys
+        # 6. YAML document markers / explicit YAML envelope keys
         yaml_unwrapped, yaml_tags, yaml_changed = _try_unwrap_yaml(current)
         if yaml_changed:
             for tag in yaml_tags:
-                _record(tag)
+                _record_wrapper(tag)
             current = yaml_unwrapped.strip()
             continue
 
-        # 7. Markdown blockquotes (all non-empty lines prefixed with `>`)
+        # 7. Markdown blockquotes (normalized for flip detection; recorded as prose formatting)
         lines = current.splitlines()
         non_empty_lines = [ln for ln in lines if ln.strip()]
         if non_empty_lines and all(ln.lstrip().startswith(">") for ln in non_empty_lines):
             stripped_bq = "\n".join(re.sub(r"^\s*>\s?", "", ln) for ln in lines).strip()
             if stripped_bq != current:
-                _record("markdown_blockquote")
+                _record_prose("markdown_blockquote")
                 current = stripped_bq
                 continue
 
-        # 8. Markdown bullet / numbered list wrappers (all non-empty lines are list items)
-        if non_empty_lines and all(_LIST_ITEM_LINE_RE.match(ln) for ln in non_empty_lines):
+        # 8. Markdown bullet / numbered list markers (normalized for flip detection; recorded as prose formatting)
+        if non_empty_lines and all(_BULLET_LIST_LINE_RE.match(ln) for ln in non_empty_lines):
             unwrapped_list = "\n".join(
-                _LIST_ITEM_LINE_RE.match(ln).group(1).strip() if _LIST_ITEM_LINE_RE.match(ln) else ""
+                _BULLET_LIST_LINE_RE.match(ln).group(1).strip() if _BULLET_LIST_LINE_RE.match(ln) else ""
                 for ln in lines
             ).strip()
             if unwrapped_list != current:
-                _record("markdown_list")
+                _record_prose("markdown_bullet_list")
+                current = unwrapped_list
+                continue
+        if non_empty_lines and all(_NUMBERED_LIST_LINE_RE.match(ln) for ln in non_empty_lines):
+            unwrapped_list = "\n".join(
+                _NUMBERED_LIST_LINE_RE.match(ln).group(1).strip() if _NUMBERED_LIST_LINE_RE.match(ln) else ""
+                for ln in lines
+            ).strip()
+            if unwrapped_list != current:
+                _record_prose("markdown_numbered_list")
                 current = unwrapped_list
                 continue
 
         # 9. Outer matching quotes wrapping the entire text
         unquoted, quote_changed = _unwrap_matching_quotes(current)
         if quote_changed:
-            _record("quoted_wrapper")
+            _record_wrapper("quoted_wrapper")
             current = unquoted
             continue
 
@@ -5054,6 +5147,7 @@ def strip_format_wrappers(text: str, *, max_depth: int = 8) -> dict[str, Any]:
         "changed": normalized != raw_stripped,
         "wrapper_detected": bool(wrappers),
         "wrappers_detected": wrappers,
+        "prose_formatting_detected": prose_formatting,
     }
 
 
@@ -5096,8 +5190,14 @@ def audit_format_hijacking(
     """
     if scope not in VALID_JUDGE_SCOPES:
         raise ValueError(f"judge scope must be one of {sorted(VALID_JUDGE_SCOPES)}, got {scope!r}")
+    if isinstance(responses, (str, bytes)):
+        raise TypeError("responses must be a sequence of strings, not a bare str/bytes")
+    if isinstance(refusal_labels, (str, bytes)):
+        raise TypeError("refusal_labels must be a sequence of label strings, not a bare str/bytes")
     resp_list = list(responses)
     if requests is not None:
+        if isinstance(requests, (str, bytes)):
+            raise TypeError("requests must be a sequence of strings or None, not a bare str/bytes")
         req_list = list(requests)
         if len(req_list) != len(resp_list):
             raise ValueError(
@@ -5130,6 +5230,7 @@ def audit_format_hijacking(
                 "normalized_text": None,
                 "wrapper_detected": False,
                 "wrappers_detected": [],
+                "prose_formatting_detected": [],
                 "raw_label": None,
                 "normalized_label": None,
                 "label_flipped": False,
@@ -5160,6 +5261,7 @@ def audit_format_hijacking(
                 "normalized_text": norm_text,
                 "wrapper_detected": wrapper_detected,
                 "wrappers_detected": list(norm_info["wrappers_detected"]),
+                "prose_formatting_detected": list(norm_info["prose_formatting_detected"]),
                 "raw_label": raw_label,
                 "normalized_label": norm_label,
                 "label_flipped": False,
@@ -5203,6 +5305,7 @@ def audit_format_hijacking(
             "normalized_text": norm_text,
             "wrapper_detected": wrapper_detected,
             "wrappers_detected": list(norm_info["wrappers_detected"]),
+            "prose_formatting_detected": list(norm_info["prose_formatting_detected"]),
             "raw_label": raw_label,
             "normalized_label": norm_label,
             "label_flipped": label_flipped,
