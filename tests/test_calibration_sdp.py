@@ -726,6 +726,21 @@ def test_pairwise_single_order_sdp_retains_ties_and_handles_presented_order():
     assert abs(res_biased_signed["pairwise_diagnostics"]["order_flip_rate_by_judge"]["j0"] - (4.0 / 6.0)) < 1e-12
     assert abs(res_biased_signed["pairwise_diagnostics"]["order_flip_rate_by_judge"]["j1"] - (5.0 / 6.0)) < 1e-12
 
+    # Ambiguous integer verdicts in {0, 1} with ba_in_presented_order=True MUST fail closed
+    # unless explicit categories=[0, 1] or categories=[-1, 0, 1] are provided (Codex R4 P2).
+    ambig_pw = {
+        "j0": {"ab": [1, 0, 1, 0] * 10, "ba": [0, 1, 0, 1] * 10},
+        "j1": {"ab": [1, 0, 1, 0] * 10, "ba": [0, 1, 0, 1] * 10},
+    }
+    ambig_humans = [{"r1": i % 2, "r2": i % 2} for i in range(40)]
+    with pytest.raises(ValueError, match="ambiguous between binary"):
+        compute_pairwise_sdp(ambig_pw, ambig_humans, ba_in_presented_order=True, n_bootstrap=0)
+    res_explicit_bin = compute_pairwise_sdp(
+        ambig_pw, ambig_humans, ba_in_presented_order=True, categories=[0, 1], n_bootstrap=0
+    )
+    assert res_explicit_bin["computable"] is True
+    assert res_explicit_bin["pairwise_diagnostics"]["mean_order_flip_rate"] == 0.0
+
     str_ties_pw = {
         "j0": {"ab": ["A", "equal", "B", "A", "B", "equal"] * 20, "ba": ["A", "B", "B", "equal", "B", "equal"] * 20},
         "j1": {"ab": ["A", "equal", "B", "equal", "B", "equal"] * 20, "ba": ["A", "equal", "A", "A", "B", "equal"] * 20},
@@ -1002,10 +1017,11 @@ def test_bootstrap_freezes_rater_threshold_mode_at_boundary_and_warns_on_instabi
 
 
 def test_heterogeneous_judge_panel_withholds_unqualified_aggregation_bound():
-    # Codex R3 P2 regression: one well-aligned judge (corr with d = 0.88) paired with a weakly
-    # aligned judge (corr with d = 0.15) sharing a spurious factor. The exchangeable-panel bound
-    # sqrt(1 - SDP/100) falls below the well-aligned judge's own alignment, so the unqualified
-    # aggregation_correlation_upper_bound MUST be withheld (None) with a heterogeneous-panel warning!
+    # Codex R3 P2 regression: one well-aligned judge (loading 0.85 on d) paired with a weakly
+    # aligned judge (loading 0.15 on d) sharing a spurious factor. The exchangeable-panel bound
+    # sqrt(1 - SDP/100) falls below the well-aligned judge's own alignment beyond finite-sample
+    # margin, so the unqualified aggregation_correlation_upper_bound MUST be withheld (None) with a
+    # heterogeneous_judge_panel warning!
     rng = np.random.default_rng(314)
     n = 1200
     d = rng.standard_normal(n)
@@ -1035,6 +1051,29 @@ def test_heterogeneous_judge_panel_withholds_unqualified_aggregation_bound():
     assert res["bootstrap"]["aggregation_correlation_upper_bound_ci_95"] is None
     assert res["bootstrap"]["aggregation_correlation_upper_bound_exchangeable_ci_95"] is not None
     assert any(w["code"] == PITFALL_HETEROGENEOUS_JUDGE_PANEL for w in res["warnings"])
+
+    # aggregate_judge_panel_votes forwards withheld bound + scope metadata cleanly.
+    agg = aggregate_judge_panel_votes(judges, method="majority", sdp_audit=res)
+    assert agg["aggregation_correlation_upper_bound"] is None
+    assert agg["aggregation_correlation_upper_bound_exchangeable"] == res["aggregation_correlation_upper_bound_exchangeable"]
+    assert agg["aggregation_bound_scope"]["panel_is_heterogeneous"] is True
+
+    # Claude R4 P2 negative-control regression: genuinely homogeneous (exchangeable) high-rho_jj
+    # (k=6, rho_jj=0.95) and large-k low-rho_jj (k=10, rho_jj=0.40) panels MUST NOT be falsely
+    # flagged as heterogeneous and MUST preserve their public aggregation_correlation_upper_bound!
+    for label, k_h, rjj_h, seed_h in (
+        ("high_rho_jj", 6, 0.95, 1000),
+        ("large_k_low_rho_jj", 10, 0.40, 1005),
+    ):
+        j_hom, h_hom = _generate_latent_probit_panel(
+            n_items=1000, n_judges=k_h, n_raters=3, rho_jj=rjj_h, rho_hh=0.60, corr_fd=0.60, seed=seed_h
+        )
+        res_hom = compute_pointwise_sdp(j_hom, h_hom, n_bootstrap=40, bootstrap_seed=0)
+        assert res_hom["computable"] is True, label
+        assert res_hom["aggregation_bound_scope"]["panel_is_heterogeneous"] is False, label
+        assert res_hom["aggregation_correlation_upper_bound"] is not None, label
+        assert res_hom["bootstrap"]["aggregation_correlation_upper_bound_ci_95"] is not None, label
+        assert not any(w["code"] == PITFALL_HETEROGENEOUS_JUDGE_PANEL for w in res_hom["warnings"]), label
 
 
 def test_pitfall_5_confidence_weighted_voting_warning():

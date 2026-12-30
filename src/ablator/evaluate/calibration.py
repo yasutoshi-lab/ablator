@@ -3572,8 +3572,17 @@ def _assess_panel_heterogeneity_for_bound(
     rho_jj_pairs: Mapping[str, float | None],
     exchangeable_upper_bound: float | None,
     effective_n: int,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Assess whether the exchangeable-panel aggregation upper bound applies (or must be withheld)."""
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Assess whether the exchangeable-panel aggregation upper bound applies (or must be withheld).
+
+    Uses finite-sample margins that account for sampling variance and multiplicity (number of
+    judges / judge pairs) so genuinely homogeneous high-rho_jj or large-k panels are not
+    falsely flagged as heterogeneous while clear single-judge exceedances or large alignment /
+    inter-judge spreads withhold the unqualified exchangeable-panel bound.
+    """
+    if exchangeable_upper_bound is None:
+        return None, None
+
     valid_jh = [float(v) for v in rho_jh_by_judge.values() if v is not None and math.isfinite(v)]
     valid_jj = [float(v) for v in rho_jj_pairs.values() if v is not None and math.isfinite(v)]
     jh_spread = (max(valid_jh) - min(valid_jh)) if len(valid_jh) >= 2 else None
@@ -3584,32 +3593,30 @@ def _assess_panel_heterogeneity_for_bound(
         sqrt_hh = math.sqrt(rho_hh)
         max_single_align = max(abs(v) / sqrt_hh for v in valid_jh)
 
+    inv_sqrt_n = 1.0 / math.sqrt(max(effective_n, 1))
+    single_judge_margin = 2.0 * inv_sqrt_n
     single_exceeds = (
-        exchangeable_upper_bound is not None
-        and max_single_align is not None
-        and max_single_align > exchangeable_upper_bound + 1e-6
+        max_single_align is not None
+        and (max_single_align - exchangeable_upper_bound) > single_judge_margin
     )
-    spread_threshold = max(0.20, 3.5 / math.sqrt(max(effective_n, 1)))
-    jh_hetero = jh_spread is not None and jh_spread > spread_threshold
-    jj_hetero = jj_spread is not None and jj_spread > spread_threshold
+    jh_spread_threshold = max(0.20, 4.5 * math.sqrt(math.log(max(len(valid_jh), 2))) * inv_sqrt_n)
+    jj_spread_threshold = max(0.20, 4.5 * math.sqrt(math.log(max(len(valid_jj), 2))) * inv_sqrt_n)
+    jh_hetero = jh_spread is not None and jh_spread > jh_spread_threshold
+    jj_hetero = jj_spread is not None and jj_spread > jj_spread_threshold
     is_hetero = bool(single_exceeds or jh_hetero or jj_hetero)
 
-    if exchangeable_upper_bound is None:
-        qualification = (
-            "Exchangeable-panel aggregation correlation upper bound is undefined because SDP is not computable."
-        )
-        warn = None
-    elif is_hetero:
+    if is_hetero:
         reasons: list[str] = []
         if single_exceeds and max_single_align is not None:
             reasons.append(
                 f"best single-judge disattenuated alignment ({max_single_align:.3f}) exceeds "
-                f"exchangeable-panel bound ({exchangeable_upper_bound:.3f})"
+                f"exchangeable-panel bound ({exchangeable_upper_bound:.3f}) by more than "
+                f"margin {single_judge_margin:.3f}"
             )
         if jh_hetero and jh_spread is not None:
-            reasons.append(f"rho_jh spread across judges ({jh_spread:.3f}) exceeds {spread_threshold:.3f}")
+            reasons.append(f"rho_jh spread across judges ({jh_spread:.3f}) exceeds {jh_spread_threshold:.3f}")
         if jj_hetero and jj_spread is not None:
-            reasons.append(f"rho_jj spread across judge pairs ({jj_spread:.3f}) exceeds {spread_threshold:.3f}")
+            reasons.append(f"rho_jj spread across judge pairs ({jj_spread:.3f}) exceeds {jj_spread_threshold:.3f}")
         reason_str = "; ".join(reasons)
         qualification = (
             "Withheld unqualified aggregation_correlation_upper_bound: judge panel is heterogeneous "
@@ -3617,14 +3624,16 @@ def _assess_panel_heterogeneity_for_bound(
             "aggregation_correlation_upper_bound_exchangeable) applies only to exchangeable/homogeneous "
             "single-factor panels and does not bound selective or weighted aggregations of heterogeneous judges."
         )
-        warn = {
+        warn: dict[str, Any] | None = {
             "code": PITFALL_HETEROGENEOUS_JUDGE_PANEL,
             "severity": "warning",
             "exchangeable_upper_bound": exchangeable_upper_bound,
             "max_single_judge_alignment": max_single_align,
+            "single_judge_margin": single_judge_margin,
             "rho_jh_spread": jh_spread,
             "rho_jj_spread": jj_spread,
-            "spread_threshold": spread_threshold,
+            "jh_spread_threshold": jh_spread_threshold,
+            "jj_spread_threshold": jj_spread_threshold,
             "single_judge_exceeds_bound": single_exceeds,
             "message": qualification,
         }
@@ -3640,9 +3649,11 @@ def _assess_panel_heterogeneity_for_bound(
         "panel_is_heterogeneous": is_hetero,
         "single_judge_exceeds_bound": single_exceeds,
         "max_single_judge_alignment": max_single_align,
+        "single_judge_margin": single_judge_margin,
         "rho_jh_spread": jh_spread,
         "rho_jj_spread": jj_spread,
-        "spread_threshold": spread_threshold,
+        "jh_spread_threshold": jh_spread_threshold,
+        "jj_spread_threshold": jj_spread_threshold,
         "qualification": qualification,
     }
     return scope_info, warn
@@ -4059,9 +4070,8 @@ def compute_pointwise_sdp(
     )
     if hetero_warn is not None:
         warnings.append(hetero_warn)
-    public_upper_bound = (
-        None if bound_scope["panel_is_heterogeneous"] else sdp_info["aggregation_correlation_upper_bound"]
-    )
+    panel_hetero = bool(bound_scope is not None and bound_scope["panel_is_heterogeneous"])
+    public_upper_bound = None if panel_hetero else sdp_info["aggregation_correlation_upper_bound"]
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
     bootstrap_failure_rate = 0.0
@@ -4119,7 +4129,7 @@ def compute_pointwise_sdp(
             "rho_hh_ci_95": _percentile_ci_95(boot_rho_hh),
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
             "aggregation_correlation_upper_bound_ci_95": (
-                None if bound_scope["panel_is_heterogeneous"] else ub_ci_exch
+                None if panel_hetero else ub_ci_exch
             ),
             "aggregation_correlation_upper_bound_exchangeable_ci_95": ub_ci_exch,
         }
@@ -4220,7 +4230,11 @@ def _infer_ba_inversion_mode(
         if vals <= {-1, 0, 1} and (-1 in vals):
             return "signed_unit"
         if vals <= {0, 1}:
-            return "binary_int"
+            raise ValueError(
+                "ba_in_presented_order=True with integer verdicts in {0, 1} is ambiguous between "
+                "binary {0, 1} (where 0 inverts to 1) and signed {-1, 0, 1} without observed -1 "
+                "(where 0 is a tie); pass explicit categories=[0, 1] or categories=[-1, 0, 1]."
+            )
         raise ValueError(
             f"ba_in_presented_order=True with integer verdicts {sorted(vals)} requires explicit 'categories' "
             "to specify how presented-order verdicts invert."
@@ -4251,8 +4265,6 @@ def _invert_presented_ba_label(
         return cat_list[len(cat_list) - 1 - idx]
     if mode == "bool":
         return not val
-    if mode == "binary_int":
-        return 1 - int(val)
     if mode == "signed_unit":
         return -int(val)
     if mode == "pairwise_str":
@@ -4802,9 +4814,8 @@ def compute_pairwise_sdp(
     )
     if hetero_warn is not None:
         warnings.append(hetero_warn)
-    public_upper_bound = (
-        None if bound_scope["panel_is_heterogeneous"] else sdp_info["aggregation_correlation_upper_bound"]
-    )
+    panel_hetero = bool(bound_scope is not None and bound_scope["panel_is_heterogeneous"])
+    public_upper_bound = None if panel_hetero else sdp_info["aggregation_correlation_upper_bound"]
     boot_block: dict[str, Any] | None = None
     sdp_ci: list[float] | None = None
     bootstrap_failure_rate = 0.0
@@ -4889,7 +4900,7 @@ def compute_pairwise_sdp(
             "rho_hh_ci_95": _percentile_ci_95(boot_rho_hh),
             "effective_independent_votes_ci_95": _percentile_ci_95(boot_keff),
             "aggregation_correlation_upper_bound_ci_95": (
-                None if bound_scope["panel_is_heterogeneous"] else ub_ci_exch
+                None if panel_hetero else ub_ci_exch
             ),
             "aggregation_correlation_upper_bound_exchangeable_ci_95": ub_ci_exch,
         }
