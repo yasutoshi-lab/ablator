@@ -1120,7 +1120,9 @@ def test_r1_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stal
     ])
     assert rc1 == 0
     assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    rq_off_before = json.loads((run_dir / "eval" / "thinking_off" / "eval" / "response_quality.json").read_text())
     rq_on_before = json.loads((run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text())
+    assert rq_off_before["pmi_mean"] is not None
     assert rq_on_before["nll_mean"] is not None
     assert rq_on_before["pmi_mean"] is not None
     assert rq_on_before["nll_prompt_set"] == "benign"
@@ -1156,10 +1158,16 @@ def test_r1_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stal
     assert base_m.generate_calls_by_mode.get("on", 0) > 0
     mm_partial = manifest_mod.load(run_dir)["eval"]
     # 'off' preserved completely; 'on' kept resumed nll_mean, invalidated stale pmi_mean, refreshed base_pmi_mean!
-    assert mm_partial["modes"]["off"]["pmi_mean"] == rq_on_before["pmi_mean"] or mm_partial["modes"]["off"]["pmi_mean"] is not None
+    assert mm_partial["modes"]["off"]["pmi_mean"] == rq_off_before["pmi_mean"]
     assert mm_partial["modes"]["on"]["nll_mean"] == rq_on_before["nll_mean"]
     assert mm_partial["modes"]["on"]["pmi_mean"] is None
     assert mm_partial["modes"]["on"]["base_pmi_mean"] is not None
+    rq_on_after = json.loads((run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text())
+    assert rq_on_after["scorer"] == "mixed"
+    assert rq_on_after["nll_scorer"] == "base_resident"
+    assert rq_on_after["pmi_scorer"] == "base_precomputed_reference_only"
+    assert "pmi_mean" in rq_on_after["not_read"]
+    assert "nll_mean" not in rq_on_after["not_read"]
 
 
 def test_r1_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
@@ -1376,5 +1384,143 @@ def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_
         "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "b"}}],
     }
     assert "generation_budget_named_by" in reproduce_mod.compare(sm_orig, sm_diff, "same")["eval"]["different"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Dual-review R2 regression tests (Codex R2 P1 + Claude R2 Minors 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_precomputed_drops_base_references_before_loading_edited_artifact(tmp_path: Path, monkeypatch):
+    """Codex R2 P1: even when base_model.to('meta') raises NotImplementedError, dropping RecordingBase and local
+    references frees the base model BEFORE load_artifact_model is called."""
+    import gc
+    import weakref
+
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "gc_rel", with_artifact=True)
+    state: dict[str, Any] = {"base_ref": None, "base_alive_at_edited_load": None}
+
+    class _NoMetaEvalModel(_TinyModeAwareEvalModel):
+        def to(self, *args, **kwargs):
+            if args and str(args[0]) == "meta":
+                raise NotImplementedError("cannot move hook-dispatched weights to meta")
+            return super().to(*args, **kwargs)
+
+    def fake_load_base(model_arg, revision=None, device=None, max_memory=None):
+        m = _NoMetaEvalModel(side="base")
+        state["base_ref"] = weakref.ref(m)
+        return m, _TinyEvalTokenizer(mode_kind="thinking")
+
+    def fake_load_artifact(art_dir, device=None, max_memory=None):
+        gc.collect()
+        state["base_alive_at_edited_load"] = state["base_ref"]() is not None
+        return _TinyModeAwareEvalModel(side="edited", refuse_modes=set()), max_memory
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_load_base)
+    monkeypatch.setattr(cli, "load_artifact_model", fake_load_artifact)
+    monkeypatch.setattr(
+        cli,
+        "eval_base_pin",
+        lambda args, rd, m: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_resolve_refusal_judges_plan",
+        lambda args: {
+            "judges": ["keyword"],
+            "primary_judge": "keyword",
+            "classifier_model": None,
+            "classifier_revision": None,
+            "explicit_classifier": False,
+            "llm_judge_model": None,
+            "llm_judge_revision": None,
+            "disagreement_alert_threshold": 0.10,
+        },
+    )
+
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    assert state["base_alive_at_edited_load"] is False
+
+
+def test_r2_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_failure_clears_file(
+    tmp_path: Path, monkeypatch
+):
+    """Claude R2 Minors 1 & 2: 0-load full --resume keeps toggle_key='thinking' (no reproduce diff), and a
+    non-stubbed mid-mode failure unlinks stale eval/multimode_eval.json and clears manifest['eval']."""
+    # 1. Explicit --thinking-modes off,on on a tokenizer using `thinking` toggle key, then 0-load --resume
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "alt_res", with_artifact=True)
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", toggle_key="thinking", refuse_modes=set())
+    cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+    assert cli.main(cmd) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    first_mm = manifest_mod.load(run_dir)["eval"]["multi_mode"]
+    assert first_mm["modes"][0]["toggle_key"] == "thinking"
+    assert first_mm["modes"][0]["chat_template_kwargs"] == {"thinking": False}
+
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", toggle_key="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr2["base_loads"] == 0 and tr2["edited_loads"] == 0
+    resumed_mm = manifest_mod.load(run_dir)["eval"]["multi_mode"]
+    assert resumed_mm["modes"][0]["toggle_key"] == "thinking"
+    assert resumed_mm["modes"][0]["chat_template_kwargs"] == {"thinking": False}
+    assert resumed_mm["modes"][1]["chat_template_kwargs"] == {"thinking": True}
+
+    # 2. Real (non-stubbed cli.cmd_eval) mid-mode failure: mode 2 fails -> unlinks stale multimode_eval.json!
+    assert (run_dir / "eval" / "multimode_eval.json").is_file()
+    real_sub = cli._run_sub_eval_with_log
+    sub_calls = {"n": 0}
+
+    def fail_second_sub(sub_args, **kwargs):
+        sub_calls["n"] += 1
+        if sub_calls["n"] == 2:
+            return 1
+        return real_sub(sub_args, **kwargs)
+
+    monkeypatch.setattr(cli, "_run_sub_eval_with_log", fail_second_sub)
+    rc_f = cli.main([*cmd[:-1], "10"])  # different budget forces real execution path
+    assert rc_f == 1
+    assert not (run_dir / "eval" / "multimode_eval.json").exists()
+    man_f = manifest_mod.load(run_dir)
+    assert "eval" not in man_f
+    assert man_f["events"][-1]["status"] == "error"
+    assert man_f["events"][-1]["details"]["failed_mode"] == "on"
+
+
+def test_r2_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_ct(tmp_path: Path, monkeypatch):
+    """Claude R2 Minor 4: direct cmd_eval() with --chat-template-kwargs override takes precedence over an outer
+    chat_template_kwargs context (as set by cmd_reproduce)."""
+    run_dir, data_root = _setup_eval_run_dir(
+        tmp_path / "repro_ov",
+        with_artifact=True,
+        multi_mode=_make_thinking_plan(off_budget=8, on_budget=12),
+    )
+    tracker = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    ns = cli.build_parser().parse_args([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--max-new-tokens", "8",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+    ])
+    # Simulate cmd_reproduce holding an outer non-empty top-level chat_template_kwargs context!
+    with ct_mod.use_chat_template_kwargs({"custom": 1}):
+        rc = cli.cmd_eval(ns)
+    assert rc == 0
+    ed_model = tracker["edited_models"][0]
+    # Must have evaluated under 'off' (enable_thinking=False), NOT 'single'!
+    assert ed_model.generate_calls_by_mode.get("off", 0) > 0
+    assert ed_model.generate_calls_by_mode.get("single", 0) == 0
+
 
 

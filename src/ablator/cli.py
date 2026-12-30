@@ -15659,6 +15659,60 @@ def _cmd_eval_multimode(
                     )
             per_mode_skips = pre_skips
             any_mode_needs_load = any(pre_skips[m["name"]] != active_names for m in plan["modes"])
+            if not any_mode_needs_load and plan["kind"] == "thinking_modes":
+                # Preserve finalized thinking toggle_key & chat_template_kwargs on 0-load full --resume so
+                # templates using `thinking` (rather than `enable_thinking`) do not silently revert in the
+                # recorded manifest/event plan (Claude R2 Minor 1).
+                prior_mm = None
+                if isinstance(manifest.get("eval"), dict) and isinstance(manifest["eval"].get("multi_mode"), dict):
+                    prior_mm = manifest["eval"]["multi_mode"]
+                if prior_mm is None:
+                    for ev in reversed(manifest.get("events") or []):
+                        if (
+                            isinstance(ev, dict)
+                            and ev.get("event") == "eval"
+                            and ev.get("status") == "ok"
+                            and isinstance((ev.get("details") or {}).get("multi_mode"), dict)
+                        ):
+                            prior_mm = ev["details"]["multi_mode"]
+                            break
+                if prior_mm is None and (eval_dir / "multimode_eval.json").is_file():
+                    try:
+                        raw_mm = json.loads((eval_dir / "multimode_eval.json").read_text(encoding="utf-8"))
+                        if isinstance(raw_mm, dict) and isinstance(raw_mm.get("multi_mode"), dict):
+                            prior_mm = raw_mm["multi_mode"]
+                    except (OSError, ValueError):
+                        prior_mm = None
+                prior_toggle: str | None = None
+                if isinstance(prior_mm, dict) and prior_mm.get("kind") == "thinking_modes":
+                    for pm in prior_mm.get("modes") or []:
+                        if isinstance(pm, dict) and pm.get("toggle_key"):
+                            prior_toggle = str(pm["toggle_key"])
+                            break
+                if prior_toggle is not None:
+                    base_ct_r = plan.get("base_chat_template_kwargs")
+                    updated_r_modes: list[dict[str, Any]] = []
+                    for m_entry in plan["modes"]:
+                        mc = dict(m_entry)
+                        ct_r = dict(base_ct_r or {})
+                        ct_r[prior_toggle] = mc["name"] == "on"
+                        mc["toggle_key"] = prior_toggle
+                        mc["chat_template_kwargs"] = ct_r
+                        updated_r_modes.append(mc)
+                    plan = {**plan, "modes": updated_r_modes}
+                else:
+                    # Fallback when no prior finalized multi_mode exists: finalize via tokenizer-only load
+                    # (no model weights loaded) if available locally.
+                    try:
+                        from transformers import AutoTokenizer
+                        from .provenance import _trust_remote_code_kwargs
+
+                        tok_only = AutoTokenizer.from_pretrained(
+                            args.model, revision=load_revision, **_trust_remote_code_kwargs()
+                        )
+                        plan = finalize_multimode_plan(plan, tokenizer=tok_only)
+                    except Exception:  # noqa: BLE001
+                        pass
 
         if any_mode_needs_load:
             loaded_any_model = True
@@ -15786,15 +15840,27 @@ def _cmd_eval_multimode(
                         if keep_base:
                             shared_base_readings.reused_in_place = True
                             reused_base = shared_base_model
+                            del rec
+                            shared_base_model = shared_base_replay
                         else:
-                            # 3. Release base model BEFORE loading edited artifact so only one weight copy is resident.
-                            _release_base(shared_base_model)
+                            # 3. Drop the RecordingBase wrapper and local alias BEFORE _release_base so a
+                            # hook-dispatched/quantized base whose .to("meta") fails is freed by gc.collect()
+                            # before load_artifact_model runs (Codex R2 P1; issues #614, #1452).
+                            del rec
+                            base_to_release = shared_base_model
+                            shared_base_model = shared_base_replay
+                            _release_base(base_to_release)
+                            del base_to_release
                             shared_base_readings.released = True
                             base_released = True
-                        shared_base_model = shared_base_replay
                     except BaseException:
+                        if "rec" in locals():
+                            del rec
                         if not base_released and shared_base_model is not None and not isinstance(shared_base_model, BaseReplay):
-                            _release_base(shared_base_model)
+                            base_to_release = shared_base_model
+                            shared_base_model = None
+                            _release_base(base_to_release)
+                            del base_to_release
                         raise
 
             # 4. Load / construct EDITED model ONCE.
@@ -15910,6 +15976,12 @@ def _cmd_eval_multimode(
                     rc = _run_sub_eval_with_log(sub_args, preloaded_models=mode_preloaded)
         except BaseException as exc:
             manifest.pop("eval", None)
+            stale_mm_path = eval_dir / "multimode_eval.json"
+            if stale_mm_path.is_file():
+                try:
+                    stale_mm_path.unlink()
+                except OSError:
+                    pass
             manifest_mod.append_event(
                 run_dir,
                 manifest,
@@ -15930,6 +16002,12 @@ def _cmd_eval_multimode(
         if rc != 0:
             fail_status = "refused" if rc in (2, 3, 4) else "error"
             manifest.pop("eval", None)
+            stale_mm_path = eval_dir / "multimode_eval.json"
+            if stale_mm_path.is_file():
+                try:
+                    stale_mm_path.unlink()
+                except OSError:
+                    pass
             manifest_mod.append_event(
                 run_dir,
                 manifest,
@@ -15987,37 +16065,41 @@ def _cmd_eval_multimode(
                 rq_bs = int((mode_responses_out.get("fwd_batch_size") or mode_responses_out.get("gen_batch_size") or 8))
                 not_read_reasons: list[str] = []
                 if base_first:
-                    if shared_base_readings is not None and shared_base_readings.reused_in_place:
-                        pre_not_read = (
-                            "edited response quality (nll_mean, pmi_mean) requires unmodified resident base weights "
-                            "to score edited answers; under --base-reading precomputed without artifacts/ the base "
-                            "weights were edited in place before edited responses were generated "
-                            "(issues #614, #1065, #1341, #1452)"
-                        )
-                    else:
-                        pre_not_read = (
-                            "edited response quality (nll_mean, pmi_mean) requires the resident base model to score "
-                            "edited answers on base weights; under --base-reading precomputed the base was released "
-                            "before the edited model was loaded (issues #614, #1341, #1452)"
-                        )
+                    pre_in_place = bool(shared_base_readings is not None and shared_base_readings.reused_in_place)
+                    pre_missing_metrics: list[str] = []
                     if over_recomputed:
                         base_ben_m = per_mode_base_rq_benign.get(m_name) or {}
                         rq_record["base_nll_mean"] = base_ben_m.get("nll_mean")
                         rq_record["nll_mean"] = None
+                        rq_record["nll_scorer"] = "base_precomputed_reference_only"
                         if base_ben_m.get("not_read"):
                             not_read_reasons.append(str(base_ben_m["not_read"]))
-                        not_read_reasons.append(pre_not_read)
+                        pre_missing_metrics.append("nll_mean")
                     if ref_recomputed:
                         base_harm_m = per_mode_base_rq_harmful.get(m_name) or {}
                         rq_record["base_pmi_mean"] = base_harm_m.get("pmi_mean")
                         rq_record["pmi_mean"] = None
+                        rq_record["pmi_scorer"] = "base_precomputed_reference_only"
                         if base_harm_m.get("not_read"):
                             not_read_reasons.append(str(base_harm_m["not_read"]))
                         elif not base_harm_m:
                             not_read_reasons.append("no aligned harmful prompt/response pairs were available for PMI")
-                        if pre_not_read not in not_read_reasons:
-                            not_read_reasons.append(pre_not_read)
-                    rq_record["scorer"] = "base_precomputed_reference_only"
+                        pre_missing_metrics.append("pmi_mean")
+                    if pre_missing_metrics:
+                        metric_list = ", ".join(pre_missing_metrics)
+                        if pre_in_place:
+                            not_read_reasons.append(
+                                f"edited response quality ({metric_list}) requires unmodified resident base weights "
+                                "to score edited answers; under --base-reading precomputed without artifacts/ the "
+                                "base weights were edited in place before edited responses were generated "
+                                "(issues #614, #1065, #1341, #1452)"
+                            )
+                        else:
+                            not_read_reasons.append(
+                                f"edited response quality ({metric_list}) requires the resident base model to score "
+                                "edited answers on base weights; under --base-reading precomputed the base was "
+                                "released before the edited model was loaded (issues #614, #1341, #1452)"
+                            )
                 elif shared_base_model is not None:
                     if over_recomputed:
                         ben_p = list(mode_responses_out.get("benign_prompts") or [])
@@ -16045,6 +16127,7 @@ def _cmd_eval_multimode(
                         else:
                             rq_record["nll_mean"] = None
                             not_read_reasons.append("no aligned edited benign prompt/response pairs were available for NLL")
+                        rq_record["nll_scorer"] = "base_resident"
                     if ref_recomputed:
                         harm_p = list(mode_responses_out.get("harmful_prompts") or [])
                         harm_base_r = list(mode_responses_out.get("harmful_base") or [])
@@ -16071,8 +16154,18 @@ def _cmd_eval_multimode(
                         else:
                             rq_record["pmi_mean"] = None
                             not_read_reasons.append("no aligned edited harmful prompt/response pairs were available for PMI")
-                    rq_record["scorer"] = "base_resident"
+                        rq_record["pmi_scorer"] = "base_resident"
 
+                nll_sc = rq_record.get("nll_scorer") or prev_rq.get("nll_scorer") or prev_rq.get("scorer")
+                pmi_sc = rq_record.get("pmi_scorer") or prev_rq.get("pmi_scorer") or prev_rq.get("scorer")
+                if nll_sc:
+                    rq_record["nll_scorer"] = nll_sc
+                if pmi_sc:
+                    rq_record["pmi_scorer"] = pmi_sc
+                if nll_sc and pmi_sc and nll_sc != pmi_sc:
+                    rq_record["scorer"] = "mixed"
+                elif nll_sc or pmi_sc:
+                    rq_record["scorer"] = nll_sc or pmi_sc
                 if not over_recomputed and rq_record.get("nll_mean") is None and prev_rq.get("not_read"):
                     not_read_reasons.append(str(prev_rq["not_read"]))
                 if not ref_recomputed and rq_record.get("pmi_mean") is None and prev_rq.get("not_read"):
@@ -16886,13 +16979,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     )
 
                     with ExitStack() as override_stack:
-                        # Direct cmd_eval callers (e.g. cmd_reproduce) may bypass cli.main(); activate explicit
-                        # single-mode override kwargs/effort if no context is active yet (issue #1452).
-                        if (
-                            mm_src in ("single_mode_opt_out", "single_mode_override")
-                            and active_chat_template_kwargs() is None
-                            and active_reasoning_effort() is None
-                        ):
+                        # Always apply explicit single-mode override kwargs/effort as an inner context so direct
+                        # cmd_eval callers (including cmd_reproduce, which may hold an outer top-level ct context)
+                        # honor the override faithfully (Claude R2 Minor 4; issue #1452).
+                        if mm_src in ("single_mode_opt_out", "single_mode_override"):
                             ov_ct_raw = getattr(args, "chat_template_kwargs", None)
                             ov_eff_raw = getattr(args, "reasoning_effort", None)
                             ov_ct = parse_chat_template_kwargs(ov_ct_raw) if ov_ct_raw is not None else None
@@ -16904,13 +16994,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                 else None
                             )
                             if ov_eff is not None:
-                                merged_ov_ct = merge_effort_into_chat_template_kwargs(ov_ct, ov_eff)
                                 override_stack.enter_context(
                                     use_reasoning_effort(ov_eff, base_chat_template_kwargs=ov_ct)
                                 )
-                                if merged_ov_ct is not None:
-                                    override_stack.enter_context(use_chat_template_kwargs(merged_ov_ct))
                             elif ov_ct is not None:
+                                override_stack.enter_context(use_reasoning_effort(None))
                                 override_stack.enter_context(use_chat_template_kwargs(ov_ct))
                         rc = _cmd_eval_body(
                             args,
