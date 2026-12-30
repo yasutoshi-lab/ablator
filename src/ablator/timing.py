@@ -1775,8 +1775,8 @@ def restore_device_state(
                     cur_digests[str(d_new)] = _tensor_digest(torch.cuda.get_rng_state(d_new))
                 restore_errors.append(
                     f"cuda_rng_state: CUDA was lazily initialized on device(s) {newly_initialized} inside the "
-                    "isolated block before pre-call CUDA RNG could be captured/restored (initialize CUDA beforehand, "
-                    "pass include_cuda_rng=True, or use warmup >= 1 for paired benchmarks)"
+                    "isolated block before pre-call CUDA RNG could be captured/restored (initialize CUDA on those "
+                    "device(s) beforehand, pass include_cuda_rng=True with device_index, or use warmup >= 1)"
                 )
             if changed_cuda_rng_devices or newly_initialized:
                 mutated_fields.append("cuda_rng_state")
@@ -2875,7 +2875,7 @@ def _default_tolerances_for_dtype(dtype: Any) -> tuple[float, float]:
 
 
 def _exact_discrete_abs_diff(cand_cpu: Any, ref_cpu: Any) -> tuple[Any, Any]:
-    """Compute exact, overflow-free ``(|cand - ref|, |ref|)`` for integer/bool tensors without float64 rounding."""
+    """Compute overflow-free ``(|cand - ref|, |ref|)`` for integer/bool tensors preserving exact equality."""
     import torch
 
     if cand_cpu.dtype == torch.bool and ref_cpu.dtype == torch.bool:
@@ -2884,9 +2884,16 @@ def _exact_discrete_abs_diff(cand_cpu: Any, ref_cpu: Any) -> tuple[Any, Any]:
     u64 = getattr(torch, "uint64", None)
     if u64 is not None and (cand_cpu.dtype == u64 or ref_cpu.dtype == u64):
         if cand_cpu.dtype == u64 and ref_cpu.dtype == u64:
-            hi = torch.maximum(cand_cpu, ref_cpu)
-            lo = torch.minimum(cand_cpu, ref_cpu)
-            return (hi - lo).to(torch.float64), ref_cpu.to(torch.float64)
+            # PyTorch has no UInt64 subtraction kernel; flipping the sign bit maps unsigned order
+            # and pairwise differences identically onto int64.
+            sign_bit = torch.tensor(-(2**63), dtype=torch.int64)
+            c64 = cand_cpu.view(torch.int64) ^ sign_bit
+            r64 = ref_cpu.view(torch.int64) ^ sign_bit
+            hi = torch.maximum(c64, r64)
+            lo = torch.minimum(c64, r64)
+            same_sign = (hi >= 0) == (lo >= 0)
+            abs_diff = torch.where(same_sign, (hi - lo).to(torch.float64), hi.to(torch.float64) - lo.to(torch.float64))
+            return abs_diff, ref_cpu.to(torch.float64)
         # Mixed signed + uint64: compute exact integer diffs via Python int to avoid signed/unsigned wrap.
         c_vals = cand_cpu.reshape(-1).tolist()
         r_vals = ref_cpu.reshape(-1).tolist()

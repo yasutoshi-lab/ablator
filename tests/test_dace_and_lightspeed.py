@@ -1273,7 +1273,7 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     )
     assert span_bad["passed"] is False
     assert span_bad["max_abs_err"] > 1e18
-    # Narrowing integer downcast (int32 returned when int64 expected) caught!
+    # Narrowing integer downcast (int32 returned when int64 expected) and float/bool vs int mismatch caught!
     int_downcast = timing.audit_numerical_correctness(
         torch.tensor([1, 2, 3], dtype=torch.int32),
         torch.tensor([1, 2, 3], dtype=torch.int64),
@@ -1281,6 +1281,37 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     )
     assert int_downcast["silent_downcast_detected"] is True
     assert int_downcast["passed"] is False
+    flt_for_int = timing.audit_numerical_correctness(
+        torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+        torch.tensor([1, 2, 3], dtype=torch.int64),
+        expected_dtype=torch.int64,
+    )
+    assert flt_for_int["silent_downcast_detected"] is True and flt_for_int["passed"] is False
+    bool_for_int = timing.audit_numerical_correctness(
+        torch.tensor([True, False], dtype=torch.bool),
+        torch.tensor([1, 0], dtype=torch.int64),
+        expected_dtype=torch.int64,
+    )
+    assert bool_for_int["silent_downcast_detected"] is True and bool_for_int["passed"] is False
+    int_for_bool = timing.audit_numerical_correctness(
+        torch.tensor([1, 0], dtype=torch.uint8),
+        torch.tensor([True, False], dtype=torch.bool),
+        expected_dtype=torch.bool,
+    )
+    assert int_for_bool["silent_downcast_detected"] is True and int_for_bool["passed"] is False
+    # uint64-vs-uint64 audit (when supported by PyTorch) works without NotImplementedError and detects 1-LSB diffs!
+    if hasattr(torch, "uint64"):
+        u64_ref = torch.tensor([0, 2**53, 2**64 - 2], dtype=torch.uint64)
+        u64_bad = torch.tensor([0, 2**53 + 1, 2**64 - 2], dtype=torch.uint64)
+        u64_ok = timing.audit_numerical_correctness(u64_ref.clone(), u64_ref)
+        assert u64_ok["passed"] is True and u64_ok["max_abs_err"] == 0.0
+        u64_diff = timing.audit_numerical_correctness(u64_bad, u64_ref)
+        assert u64_diff["passed"] is False and u64_diff["max_abs_err"] == pytest.approx(1.0)
+        u64_span = timing.audit_numerical_correctness(
+            torch.tensor([0], dtype=torch.uint64),
+            torch.tensor([2**64 - 1], dtype=torch.uint64),
+        )
+        assert u64_span["passed"] is False and u64_span["max_abs_err"] > 1e19
 
     # 3c. Non-string mapping keys ({0: t0, 1: t1}, mixed/colliding keys including {0, "0", "int:0"}, and mismatch).
     map_ok = timing.audit_numerical_correctness(
