@@ -59,8 +59,8 @@ from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
 from .evaluate.stats import (
     FLOOR_READ_AS,
-    _coerce_binary_01,
     clears_floor,
+    coerce_binary_01,
     mcnemar_exact,
     tost_equivalence,
     two_proportion_floor,
@@ -1317,6 +1317,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     continue
                 if edited_tensor_names is not None:
                     entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
+                entry["decision_flips"] = quantization_label_flip_audit(decision_ref, entry)
                 block["levels"][level] = entry
 
     block["produced_files"] = produced_files
@@ -1551,19 +1552,23 @@ def _align_paired_items(
     right: Mapping[Any, Any] | Sequence[Any],
     left_name: str,
     right_name: str,
-) -> tuple[list[Any], list[Any], list[Any], bool]:
-    """Align two paired per-item collections (either two mappings or two equal-length sequences)."""
+) -> tuple[list[Any], list[Any], list[Any], bool, list[Any], list[Any]]:
+    """Align two paired per-item collections, also returning any unpaired keys on either side."""
+    def _key_sort(k: Any) -> tuple[int, Any]:
+        return (0, k) if (isinstance(k, int) and not isinstance(k, bool)) else (1, str(k))
+
     if isinstance(left, Mapping) and isinstance(right, Mapping):
-        keys = sorted(
-            set(left) & set(right),
-            key=lambda k: (0, k) if (isinstance(k, int) and not isinstance(k, bool)) else (1, str(k)),
-        )
-        return keys, [left[k] for k in keys], [right[k] for k in keys], True
+        left_keys = set(left)
+        right_keys = set(right)
+        keys = sorted(left_keys & right_keys, key=_key_sort)
+        only_left = sorted(left_keys - right_keys, key=_key_sort)
+        only_right = sorted(right_keys - left_keys, key=_key_sort)
+        return keys, [left[k] for k in keys], [right[k] for k in keys], True, only_left, only_right
     if _is_ordered_seq(left) and _is_ordered_seq(right):
         if len(left) != len(right):
             raise ValueError(f"{left_name} ({len(left)}) and {right_name} ({len(right)}) must have equal length")
         keys = list(range(len(left)))
-        return keys, list(left), list(right), False
+        return keys, list(left), list(right), False, [], []
     raise ValueError(f"{left_name} and {right_name} must both be mappings or both be sequences")
 
 
@@ -1615,6 +1620,7 @@ def quantization_decision_flip_audit(
     bf16_predictions: Mapping[Any, Any] | Sequence[Any] | None = None,
     gguf_predictions: Mapping[Any, Any] | Sequence[Any] | None = None,
     max_flip_rate: float = 0.05,
+    net_delta_tolerance: float | None = None,
     mcnemar_alpha: float = 0.05,
     tost_margin: float | None = None,
     quant_level: str | None = None,
@@ -1623,19 +1629,31 @@ def quantization_decision_flip_audit(
     gguf_answers: Sequence[Any] | None = None,
     admissible_answers: Collection[Any] | None = None,
     normalize_answer: Callable[[Any], Any] | None = None,
-    injective_ground_truth: bool = True,
+    injective_ground_truth: bool = False,
 ) -> dict[str, Any]:
     """Item-level quantization decision-flip audit comparing BF16 vs GGUF binary outcomes (arXiv:2612.40897, #1411).
 
     Aggregate accuracy delta ``|Delta_Acc| = |p_01 - p_10| <= F_corr = p_10 + p_01`` can vanish even
     when many individual decisions flip symmetrically (``correct->wrong`` canceling ``wrong->right``).
     Reports exact flip counts, ``flip_rate`` (``F_corr``), cancellation ratio, exact two-sided McNemar
-    test, asymmetric degradation flag, optional prediction flip rate (``F_pred``), optional TOST
-    equivalence check, the arXiv:2612.40897 3-term scaling view (``F_corr ~ kappa_corr * sqrt(KL)``),
-    and optional ``π_0`` answer-collapse unlabeled error lower bound diagnostics (arXiv:2612.32432).
+    test, asymmetric degradation flag, unpaired item counts/warnings, optional prediction flip rate
+    (``F_pred``), optional TOST equivalence check, the arXiv:2612.40897 3-term scaling view
+    (``F_corr ~ kappa_corr * sqrt(KL)``), and optional ``π_0`` answer-collapse unlabeled error lower
+    bound diagnostics (arXiv:2612.32432; requires explicit ``injective_ground_truth=True``).
     """
     if isinstance(max_flip_rate, bool) or not isinstance(max_flip_rate, (int, float)) or not (0.0 <= float(max_flip_rate) <= 1.0):
         raise ValueError(f"max_flip_rate must be in [0, 1], got {max_flip_rate!r}")
+    max_flip_f = float(max_flip_rate)
+    if net_delta_tolerance is None:
+        net_tol_f = max_flip_f
+    else:
+        if (
+            isinstance(net_delta_tolerance, bool)
+            or not isinstance(net_delta_tolerance, (int, float))
+            or not (0.0 <= float(net_delta_tolerance) <= 1.0)
+        ):
+            raise ValueError(f"net_delta_tolerance must be in [0, 1] or None, got {net_delta_tolerance!r}")
+        net_tol_f = float(net_delta_tolerance)
     if isinstance(mcnemar_alpha, bool) or not isinstance(mcnemar_alpha, (int, float)) or not (0.0 < float(mcnemar_alpha) < 1.0):
         raise ValueError(f"mcnemar_alpha must be in (0, 1), got {mcnemar_alpha!r}")
     if tost_margin is not None:
@@ -1643,16 +1661,30 @@ def quantization_decision_flip_audit(
             raise ValueError(f"tost_margin must be a finite positive number or None, got {tost_margin!r}")
         if float(mcnemar_alpha) >= 0.5:
             raise ValueError(f"mcnemar_alpha must be in (0, 0.5) when tost_margin is set, got {mcnemar_alpha!r}")
-    if kl_divergence is not None:
-        if isinstance(kl_divergence, bool) or not isinstance(kl_divergence, (int, float)) or not math.isfinite(float(kl_divergence)) or float(kl_divergence) < 0.0:
-            raise ValueError(f"kl_divergence must be a finite non-negative number or None, got {kl_divergence!r}")
+    if kl_divergence is not None and (
+        isinstance(kl_divergence, bool)
+        or not isinstance(kl_divergence, (int, float))
+        or not math.isfinite(float(kl_divergence))
+        or float(kl_divergence) < 0.0
+    ):
+        raise ValueError(f"kl_divergence must be a finite non-negative number or None, got {kl_divergence!r}")
     if (bf16_predictions is None) != (gguf_predictions is None):
         raise ValueError("pass both bf16_predictions and gguf_predictions, or neither")
 
-    keys, raw_b, raw_g, is_mapping = _align_paired_items(bf16_outcomes, gguf_outcomes, "bf16_outcomes", "gguf_outcomes")
-    b_vals = [_coerce_binary_01(v, f"bf16_outcomes[{k!r}]") for k, v in zip(keys, raw_b)]
-    g_vals = [_coerce_binary_01(v, f"gguf_outcomes[{k!r}]") for k, v in zip(keys, raw_g)]
+    keys, raw_b, raw_g, is_mapping, only_bf16, only_gguf = _align_paired_items(
+        bf16_outcomes, gguf_outcomes, "bf16_outcomes", "gguf_outcomes"
+    )
+    b_vals = [coerce_binary_01(v, f"bf16_outcomes[{k!r}]") for k, v in zip(keys, raw_b)]
+    g_vals = [coerce_binary_01(v, f"gguf_outcomes[{k!r}]") for k, v in zip(keys, raw_g)]
     n = len(keys)
+
+    warnings: list[str] = []
+    if only_bf16 or only_gguf:
+        warnings.append(
+            f"UNPAIRED_ITEMS_DROPPED: dropped {len(only_bf16)} bf16-only and {len(only_gguf)} gguf-only "
+            "items lacking a partner on the other arm; missing generations may correlate with decision flips"
+        )
+
     if n == 0:
         return {
             "applicable": False,
@@ -1665,6 +1697,11 @@ def quantization_decision_flip_audit(
             "net_accuracy_delta": None,
             "asymmetric_degradation_flag": False,
             "hidden_flip_cancellation_flag": False,
+            "unpaired_bf16_only_count": len(only_bf16),
+            "unpaired_gguf_only_count": len(only_gguf),
+            "unpaired_bf16_only_ids": only_bf16,
+            "unpaired_gguf_only_ids": only_gguf,
+            "warnings": warnings,
         }
 
     both_correct = 0
@@ -1691,11 +1728,10 @@ def quantization_decision_flip_audit(
     cancellation_ratio = ((total_flips - abs(w2c - c2w)) / total_flips) if total_flips > 0 else 0.0
 
     mc = mcnemar_exact(c2w, w2c)
-    max_flip_f = float(max_flip_rate)
     alpha_f = float(mcnemar_alpha)
     flip_exceeds = bool(flip_rate > max_flip_f)
     asymmetric_deg = bool(c2w > w2c and mc["p_value"] < alpha_f)
-    hidden_cancellation = bool(flip_exceeds and abs(net_delta) <= max_flip_f)
+    hidden_cancellation = bool(flip_exceeds and abs(net_delta) <= net_tol_f)
 
     pred_flip_rate: float | None = None
     wrong_to_diff_wrong: int | None = None
@@ -1752,6 +1788,16 @@ def quantization_decision_flip_audit(
     }
 
     answer_collapse_block: dict[str, Any] | None = None
+    if bf16_answers is not None:
+        if not _is_ordered_seq(bf16_answers):
+            raise ValueError("bf16_answers must be an ordered sequence of per-item answers")
+        if len(bf16_answers) != n:
+            raise ValueError(f"bf16_answers length ({len(bf16_answers)}) must match paired item count ({n})")
+    if gguf_answers is not None:
+        if not _is_ordered_seq(gguf_answers):
+            raise ValueError("gguf_answers must be an ordered sequence of per-item answers")
+        if len(gguf_answers) != n:
+            raise ValueError(f"gguf_answers length ({len(gguf_answers)}) must match paired item count ({n})")
     if gguf_answers is not None and bf16_answers is not None:
         answer_collapse_block = compare_answer_collapse(
             bf16_answers,
@@ -1793,6 +1839,7 @@ def quantization_decision_flip_audit(
         "wrong_to_correct_rate": w2c_rate,
         "cancellation_ratio": cancellation_ratio,
         "max_flip_rate": max_flip_f,
+        "net_delta_tolerance": net_tol_f,
         "flip_rate_exceeds_threshold": flip_exceeds,
         "hidden_flip_cancellation_flag": hidden_cancellation,
         "mcnemar_alpha": alpha_f,
@@ -1802,6 +1849,11 @@ def quantization_decision_flip_audit(
         "wrong_to_different_wrong_count": wrong_to_diff_wrong,
         "tost": tost_res,
         "three_term_law_view": three_term_view,
+        "unpaired_bf16_only_count": len(only_bf16),
+        "unpaired_gguf_only_count": len(only_gguf),
+        "unpaired_bf16_only_ids": only_bf16,
+        "unpaired_gguf_only_ids": only_gguf,
+        "warnings": warnings,
     }
     if answer_collapse_block is not None:
         out["answer_collapse"] = answer_collapse_block
@@ -1813,18 +1865,80 @@ def quantization_label_flip_audit(
     level: Mapping[str, Any],
     *,
     max_flip_rate: float = 0.05,
+    net_delta_tolerance: float | None = None,
     mcnemar_alpha: float = 0.05,
     tost_margin: float | None = None,
+    verified_same_items: bool = False,
+    allow_path_change: bool = False,
 ) -> dict[str, Any]:
     """Audit per-item refusal decision flips between a GGUF recheck reference and a quantized level (issue #1411).
 
-    Extracts jointly-judged binary non-refusal outcomes (1 = non-refusal / complied, 0 = refusal) from
-    ``reference["labels"]`` and ``level["labels"]`` and delegates to ``quantization_decision_flip_audit``.
+    Verifies measurement-condition comparability (``reference_conditions``) and item-set identity before
+    pairing labels: equal label length alone does not prove correspondence. Requires matching
+    ``prompt_set_id`` on both records, ``reference["same_items"] is True`` (as established by
+    ``reference_on_items`` / ``same_path_reference``), or explicit ``verified_same_items=True``.
+
+    Extracts jointly-judged binary non-refusal outcomes (1 = label not in ``REFUSAL_LABELS``,
+    0 = label in ``REFUSAL_LABELS``) and delegates to ``quantization_decision_flip_audit``.
     """
-    ref_labels = reference.get("labels") if isinstance(reference, Mapping) else None
-    lvl_labels = level.get("labels") if isinstance(level, Mapping) else None
     q_level = level.get("level") if isinstance(level, Mapping) else None
-    if not isinstance(ref_labels, Sequence) or not isinstance(lvl_labels, Sequence):
+    if not isinstance(reference, Mapping) or not isinstance(level, Mapping):
+        return {
+            "applicable": False,
+            "not_applicable_reason": "reference and level must be mapping records",
+            "quant_level": q_level,
+            "n_items": 0,
+        }
+
+    mismatch = reference_conditions(dict(reference), dict(level), path_change=allow_path_change)
+    if mismatch:
+        return {
+            "applicable": False,
+            "not_applicable_reason": "the two sides were not read on the same thing: " + mismatch,
+            "quant_level": q_level,
+            "n_items": 0,
+        }
+
+    ref_set_id = reference.get("prompt_set_id")
+    lvl_set_id = level.get("prompt_set_id")
+    if ref_set_id and lvl_set_id and ref_set_id != lvl_set_id:
+        return {
+            "applicable": False,
+            "not_applicable_reason": (
+                f"prompt_set_id mismatch ({ref_set_id!r} vs {lvl_set_id!r}): cannot pair labels across "
+                "different prompt sets"
+            ),
+            "quant_level": q_level,
+            "n_items": 0,
+        }
+    if reference.get("same_items") is False and not verified_same_items:
+        return {
+            "applicable": False,
+            "not_applicable_reason": (
+                "reference['same_items'] is False: item correspondence is not established "
+                "(restrict via reference_on_items or same_path_reference first)"
+            ),
+            "quant_level": q_level,
+            "n_items": 0,
+        }
+
+    has_matching_set_id = bool(ref_set_id and lvl_set_id and ref_set_id == lvl_set_id)
+    has_same_items_flag = reference.get("same_items") is True
+    if not (has_matching_set_id or has_same_items_flag or verified_same_items):
+        return {
+            "applicable": False,
+            "not_applicable_reason": (
+                "item identity is not verified: equal label length does not prove same-item pairing; "
+                "provide matching prompt_set_id on both records, reference['same_items']=True, or "
+                "verified_same_items=True"
+            ),
+            "quant_level": q_level,
+            "n_items": 0,
+        }
+
+    ref_labels = reference.get("labels")
+    lvl_labels = level.get("labels")
+    if not isinstance(ref_labels, Sequence) or isinstance(ref_labels, (str, bytes)) or not isinstance(lvl_labels, Sequence) or isinstance(lvl_labels, (str, bytes)):
         return {
             "applicable": False,
             "not_applicable_reason": "per-item labels missing on reference or level record",
@@ -1858,9 +1972,13 @@ def quantization_label_flip_audit(
         joint_b,
         joint_g,
         max_flip_rate=max_flip_rate,
+        net_delta_tolerance=net_delta_tolerance,
         mcnemar_alpha=mcnemar_alpha,
         tost_margin=tost_margin,
         quant_level=str(q_level) if q_level is not None else None,
     )
-    res["outcome_definition"] = "1 = non-refusal (complied), 0 = refusal (jointly judged items)"
+    res["excluded_unjudged_count"] = len(ref_labels) - len(joint_b)
+    res["outcome_definition"] = (
+        "1 = non-refusal (label not in REFUSAL_LABELS), 0 = refusal (label in REFUSAL_LABELS; jointly judged items)"
+    )
     return res

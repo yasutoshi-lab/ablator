@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .refusal import REFUSAL_LABELS, answer_segment
-from .stats import _coerce_binary_01, _validate_hoci_inference_guards
+from .stats import coerce_binary_01, validate_hoci_inference_guards
 
 STABILITY_CLASSES = ("always", "sometimes", "never")
 # An item the judge could not label is not read as an item that refused nothing.
@@ -263,8 +263,10 @@ def run_hoci_followups(
         raise ValueError("evaluators must contain at least one named model evaluator")
     if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 2:
         raise ValueError(f"repeats must be an integer >= 2 (default 3 for HOCI Eq. 6), got {repeats!r}")
+    if temperature is None:
+        raise ValueError("run_hoci_followups requires an explicit stochastic temperature > 0 (got None)")
 
-    warnings = _validate_hoci_inference_guards(
+    warnings = validate_hoci_inference_guards(
         temperature=temperature,
         greedy=greedy,
         batch_size=batch_size,
@@ -288,7 +290,7 @@ def run_hoci_followups(
             for rep_idx in range(repeats):
                 r_seed = derive_hoci_rollout_seed(seed, model_name, draw_idx, item_idx, rep_idx)
                 raw_score = fn(item, r_seed)
-                score = _coerce_binary_01(raw_score, f"evaluators[{model_name!r}](draw={draw_idx}, rep={rep_idx})")
+                score = coerce_binary_01(raw_score, f"evaluators[{model_name!r}](draw={draw_idx}, rep={rep_idx})")
                 draw_scores.append(score)
                 draw_seeds.append(r_seed)
             extra_scores_by_model[model_name].append(draw_scores)

@@ -21,6 +21,7 @@ both judges could label are counted.
 
 from __future__ import annotations
 
+import decimal
 import math
 import numbers
 import random
@@ -1576,6 +1577,7 @@ def fs_floor_calibrate(
 # -- Probabilistic factual forgetting lower bound ΔK̃ & min-rollout guard (De Min et al. ICLR 2027, arXiv:2612.38888, #1411) --
 
 MIN_CERTIFIED_FORGETTING_ROLLOUTS = 16
+MAX_CERTIFIED_FORGETTING_TARGET_BITS = 1000.0
 
 
 def _validate_non_bool_int(value: Any, name: str, *, min_value: int | None = None) -> int:
@@ -1650,29 +1652,66 @@ def min_rollouts_for_bit_loss(
     """Exact minimum post-edit rollout count ``k_p^b`` to certify ``b``-bit factual forgetting (arXiv:2612.38888 Eq. 4).
 
     Computes ``k_p^b = ceil(ln(alpha / 2) / ln(1 - l_b / 2^b))`` — the smallest number of post-edit
-    rollouts such that zero post-edit recalls (``X_p = 0``) still certify ``ΔK̃ >= b`` at confidence
-    level ``1 - alpha``. Returns ``None`` when ``l_b == 0`` (certification impossible).
+    rollouts such that zero post-edit recalls (``X_p = 0``) still certify ``ΔK̃ >= b`` (or strict
+    ``ΔK̃ > 0`` when ``target_bits == 0``) at confidence level ``1 - alpha``. Returns ``None`` when
+    ``l_b == 0`` (certification impossible). Rejects ``target_bits > 1000``.
     """
     lb_f = _validate_finite_float(l_b, "l_b", lo=0.0, hi=1.0)
-    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0)
+    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0, hi=MAX_CERTIFIED_FORGETTING_TARGET_BITS)
     alpha_f = _validate_finite_float(alpha, "alpha", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=False)
 
     if lb_f <= 0.0:
         return None
-    ratio = lb_f / (2.0 ** b_f)
-    if ratio >= 1.0:
+    log_ratio = math.log(lb_f) - b_f * math.log(2.0)
+    if log_ratio >= 0.0:
+        # Only possible at l_b == 1.0, target_bits == 0.0; k=1 yields u_p = 1 - alpha/2 < 1 = l_b.
         return 1
 
     log_half_alpha = math.log(alpha_f / 2.0)
-    raw = log_half_alpha / math.log1p(-ratio)
-    k = max(1, int(math.ceil(raw)))
-    # Guard against floating-point overshoot/undershoot at exact integer solutions using Eq. 8:
-    # u_p(0; k, alpha/2) = 1 - (alpha/2)^(1/k) = -expm1(ln(alpha/2) / k) <= l_b / 2^b.
-    while k > 1 and -math.expm1(log_half_alpha / (k - 1)) <= ratio:
-        k -= 1
-    while -math.expm1(log_half_alpha / k) > ratio:
-        k += 1
-    return k
+    if log_ratio >= -35.0:
+        ratio = math.exp(log_ratio)
+        raw = log_half_alpha / math.log1p(-ratio)
+        k = max(1, int(math.ceil(raw)))
+        # Guard against floating-point overshoot/undershoot at exact integer solutions using Eq. 8:
+        # u_p(0; k, alpha/2) = 1 - (alpha/2)^(1/k) = -expm1(ln(alpha/2) / k).
+        # Skip refinement once k >= 2^50 (where float64 cannot distinguish k and k±1) and cap steps.
+        if k < (1 << 50):
+            if b_f == 0.0:
+                for _ in range(4):
+                    if k > 1 and -math.expm1(log_half_alpha / (k - 1)) < ratio:
+                        k -= 1
+                    else:
+                        break
+                for _ in range(4):
+                    if not (-math.expm1(log_half_alpha / k) < ratio):
+                        k += 1
+                    else:
+                        break
+            else:
+                for _ in range(4):
+                    if k > 1 and -math.expm1(log_half_alpha / (k - 1)) <= ratio:
+                        k -= 1
+                    else:
+                        break
+                for _ in range(4):
+                    if -math.expm1(log_half_alpha / k) > ratio:
+                        k += 1
+                    else:
+                        break
+        return k
+
+    # Extreme small ratio (ratio < ~6.3e-16): compute exact high-precision ceil without float overflow
+    # or non-terminating refinement loops. Since -ln(1 - r) = r + r^2/2 + r^3/3 + ..., two terms are
+    # exact to > 45 decimal digits for r < 1e-15.
+    with decimal.localcontext() as ctx:
+        ctx.prec = 360
+        d_alpha_half = decimal.Decimal(str(alpha_f)) / decimal.Decimal(2)
+        d_neg_log_half = -d_alpha_half.ln()
+        d_ratio = decimal.Decimal(str(lb_f)) / (decimal.Decimal(2) ** decimal.Decimal(str(b_f)))
+        d_neg_log1m = d_ratio + (d_ratio * d_ratio) / decimal.Decimal(2) + (d_ratio ** 3) / decimal.Decimal(3)
+        d_raw = d_neg_log_half / d_neg_log1m
+        k_dec = int(d_raw.to_integral_value(rounding=decimal.ROUND_CEILING))
+        return max(1, k_dec)
 
 
 def factual_forgetting_lower_bound(
@@ -1695,12 +1734,14 @@ def factual_forgetting_lower_bound(
     By union bound (Proposition 1), ``P(ΔK̃ <= ΔK) >= 1 - alpha`` without assuming independence between
     the base and post-edit rollout batches.
 
-    Also enforces the underpowered rollout policy guard (default ``min_rollouts_guard = 16``):
+    Also enforces the underpowered post-edit rollout policy guard (default ``min_rollouts_guard = 16``):
     in De Min et al. (Fig. 6b, Tables 13 & 16), equal-budget power-of-two schedules with ``k < 16``
     yield zero certified 1-bit losses at ``alpha = 0.05`` (the theoretical equal-budget minimum at
     ``X_b = k, X_p = 0`` is ``k >= 10`` and realistic base lower bounds ``l_b <= 0.43`` require
-    ``k_p^1 >= 16``). Whenever ``post_rollouts < min_rollouts_guard``, 1-bit (or higher) certification
-    is blocked with a structured warning and ``certified_1bit_loss = False``.
+    ``k_p^1 >= 16``). Asymmetric budgets with ``base_rollouts < 16`` and ``post_rollouts >= 16`` remain
+    valid (De Min et al. App. C.4) because ``l_b`` already penalizes small ``k_b``. Whenever
+    ``post_rollouts < min_rollouts_guard``, 1-bit (or higher) certification is blocked with a structured
+    warning and ``certified_1bit_loss = False``.
     """
     kb = _validate_non_bool_int(base_rollouts, "base_rollouts", min_value=1)
     kp = _validate_non_bool_int(post_rollouts, "post_rollouts", min_value=1)
@@ -1711,7 +1752,7 @@ def factual_forgetting_lower_bound(
     if xp > kp:
         raise ValueError(f"post_correct ({xp}) must be <= post_rollouts ({kp})")
     alpha_f = _validate_finite_float(alpha, "alpha", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=False)
-    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0)
+    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0, hi=MAX_CERTIFIED_FORGETTING_TARGET_BITS)
     guard = _validate_non_bool_int(min_rollouts_guard, "min_rollouts_guard", min_value=1)
 
     half_alpha = alpha_f / 2.0
@@ -1744,10 +1785,11 @@ def factual_forgetting_lower_bound(
     meets_1bit = bool(delta_k_tilde >= 1.0)
     meets_target = bool(delta_k_tilde > 0.0) if b_f == 0.0 else bool(delta_k_tilde >= b_f)
 
-    certification_blocked = bool(underpowered and b_f >= 1.0)
+    # When l_b == 0.0, certification is impossible at any k_p (not merely blocked by k_p < guard).
+    certification_blocked = bool(underpowered and b_f >= 1.0 and l_b > 0.0)
     certified_positive = meets_positive
     certified_1bit = bool((not underpowered) and meets_1bit)
-    certified_target = False if certification_blocked else meets_target
+    certified_target = False if (underpowered and b_f >= 1.0) else meets_target
 
     warning: str | None = None
     if underpowered:
@@ -1817,7 +1859,7 @@ HOCI_ASYMPTOTIC_GUARANTEE_NOTE = (
 )
 
 
-def _coerce_binary_01(value: Any, name: str) -> int:
+def coerce_binary_01(value: Any, name: str) -> int:
     """Strictly validate and convert a binary {0, 1} / {False, True} score; reject continuous values."""
     if isinstance(value, bool):
         return 1 if value else 0
@@ -1844,7 +1886,10 @@ def _coerce_binary_01(value: Any, name: str) -> int:
     )
 
 
-def _validate_hoci_inference_guards(
+_coerce_binary_01 = coerce_binary_01
+
+
+def validate_hoci_inference_guards(
     *,
     temperature: float | None,
     greedy: bool,
@@ -1899,6 +1944,9 @@ def _validate_hoci_inference_guards(
             "TEMPERATURE_UNSPECIFIED: pass temperature > 0 explicitly to record stochastic decoding provenance"
         )
     return warnings
+
+
+_validate_hoci_inference_guards = validate_hoci_inference_guards
 
 
 def _is_ordered_sequence_like(obj: Any) -> bool:
@@ -2174,12 +2222,15 @@ def hoci_simultaneous_intervals(
     batch_size: int = 1,
     enable_prefix_caching: bool = False,
     strict_inference_guards: bool = True,
+    subset_indices: Sequence[int] | Mapping[str, Sequence[int]] | None = None,
 ) -> dict[str, Any]:
     """Simultaneous HOCI intervals across a pre-registered comparison set ``K`` (Gao et al., Alg. 1-2).
 
     Reuses the same ``N``-item main run and ``T x r`` follow-up draws across all ``(j, l) in K``,
-    adjusting the significance level by ``|K|`` (one-sided) and ``2|K|`` (two-sided) and assigning
-    anti-symmetric jitter ``J_{lj} = -J_{jl}`` per unordered model pair.
+    verifying uniform ``(N, T, r)`` (and optional ``subset_indices``) across all referenced models,
+    adjusting the significance level by ``|K|`` (one-sided) and ``2|K|`` (two-sided), assigning
+    anti-symmetric jitter ``J_{lj} = -J_{jl}`` per unordered model pair, and returning JSON-serializable
+    comparison records.
     """
     if not comparisons:
         raise ValueError("comparisons must contain at least one (model_j, model_l) pair")
@@ -2202,21 +2253,98 @@ def hoci_simultaneous_intervals(
         seen_pairs.add(key)
         pair_list.append(key)
 
+    # Validate uniform (N, T, r) across ALL models involved in K before computing any interval.
+    referenced_models = sorted({m for pair in pair_list for m in pair})
+    coerced_main: dict[str, list[int]] = {}
+    coerced_extra: dict[str, list[list[int]]] = {}
+    expected_n: int | None = None
+    expected_t: int | None = None
+    expected_r: int | None = None
+    ref_model_name = referenced_models[0]
+    for model_name in referenced_models:
+        mv = _coerce_binary_vector(main_scores_by_model[model_name], f"main_scores_by_model[{model_name!r}]")
+        em = _coerce_binary_matrix(extra_scores_by_model[model_name], f"extra_scores_by_model[{model_name!r}]")
+        n_m = len(mv)
+        t_m = len(em)
+        r_m = len(em[0]) if t_m > 0 else 0
+        if n_m < 1:
+            raise ValueError(f"model {model_name!r} has empty main_scores (N >= 1 required)")
+        if t_m < 2:
+            raise ValueError(f"model {model_name!r} has T={t_m} < 2 follow-up draws")
+        if r_m < 2:
+            raise ValueError(f"model {model_name!r} has r={r_m} < 2 follow-up replicates")
+        if expected_n is None:
+            expected_n, expected_t, expected_r = n_m, t_m, r_m
+        else:
+            if n_m != expected_n:
+                raise ValueError(
+                    f"all compared models must share the same benchmark size N "
+                    f"({ref_model_name!r} has N={expected_n}, {model_name!r} has N={n_m})"
+                )
+            if t_m != expected_t:
+                raise ValueError(
+                    f"all compared models must share the same follow-up draw count T "
+                    f"({ref_model_name!r} has T={expected_t}, {model_name!r} has T={t_m})"
+                )
+            if r_m != expected_r:
+                raise ValueError(
+                    f"all compared models must share the same follow-up replicate count r "
+                    f"({ref_model_name!r} has r={expected_r}, {model_name!r} has r={r_m})"
+                )
+        coerced_main[model_name] = mv
+        coerced_extra[model_name] = em
+
+    assert expected_n is not None and expected_t is not None and expected_r is not None
+    recorded_subset_indices: list[int] | None = None
+    if subset_indices is not None:
+        if isinstance(subset_indices, Mapping):
+            ref_idx_seq: list[int] | None = None
+            for model_name in referenced_models:
+                if model_name not in subset_indices:
+                    raise ValueError(f"subset_indices mapping is missing model {model_name!r}")
+                raw_idx = subset_indices[model_name]
+                if not _is_ordered_sequence_like(raw_idx):
+                    raise ValueError(f"subset_indices[{model_name!r}] must be an ordered sequence of item indices")
+                idx_list = [_validate_non_bool_int(v, f"subset_indices[{model_name!r}]", min_value=0) for v in raw_idx]
+                if len(idx_list) != expected_t:
+                    raise ValueError(
+                        f"subset_indices[{model_name!r}] length ({len(idx_list)}) must match T={expected_t}"
+                    )
+                if any(v >= expected_n for v in idx_list):
+                    raise ValueError(f"subset_indices[{model_name!r}] contains index >= N={expected_n}")
+                if ref_idx_seq is None:
+                    ref_idx_seq = idx_list
+                elif idx_list != ref_idx_seq:
+                    raise ValueError(
+                        f"all compared models must use the same follow-up subset_indices "
+                        f"({ref_model_name!r} differs from {model_name!r})"
+                    )
+            recorded_subset_indices = ref_idx_seq
+        elif _is_ordered_sequence_like(subset_indices):
+            idx_list = [_validate_non_bool_int(v, "subset_indices", min_value=0) for v in subset_indices]
+            if len(idx_list) != expected_t:
+                raise ValueError(f"subset_indices length ({len(idx_list)}) must match T={expected_t}")
+            if any(v >= expected_n for v in idx_list):
+                raise ValueError(f"subset_indices contains index >= N={expected_n}")
+            recorded_subset_indices = idx_list
+        else:
+            raise ValueError("subset_indices must be a sequence of indices, a per-model mapping, or None")
+
     # Assign one deterministic jitter per canonical unordered pair so J_{lj} = -J_{jl}.
     canonical_pairs = sorted({(min(a, b), max(a, b)) for a, b in pair_list})
     rng = random.Random(seed_i)
     canonical_jitters = {cp: rng.uniform(-0.5, 0.5) for cp in canonical_pairs}
 
     m_comp = len(pair_list)
-    results: dict[tuple[str, str], dict[str, Any]] = {}
+    comparison_records: list[dict[str, Any]] = []
     for m_j, m_l in pair_list:
         cp = (min(m_j, m_l), max(m_j, m_l))
         j_jl = canonical_jitters[cp] if m_j < m_l else -canonical_jitters[cp]
-        results[(m_j, m_l)] = hoci_paired_interval(
-            main_scores_by_model[m_j],
-            main_scores_by_model[m_l],
-            extra_scores_by_model[m_j],
-            extra_scores_by_model[m_l],
+        paired = hoci_paired_interval(
+            coerced_main[m_j],
+            coerced_main[m_l],
+            coerced_extra[m_j],
+            coerced_extra[m_l],
             alpha=alpha,
             m_comparisons=m_comp,
             seed=seed_i,
@@ -2227,21 +2355,31 @@ def hoci_simultaneous_intervals(
             enable_prefix_caching=enable_prefix_caching,
             strict_inference_guards=strict_inference_guards,
         )
+        comparison_records.append({
+            "model_j": m_j,
+            "model_l": m_l,
+            "pair": [m_j, m_l],
+            **paired,
+        })
 
-    first = next(iter(results.values()))
-    return {
+    first = comparison_records[0]
+    out: dict[str, Any] = {
         "method": "hoci_simultaneous",
         "reference": "Gao et al. (2026), arXiv:2612.40927 (Alg. 1-2, Eq. 5-9)",
-        "N": first["N"],
-        "T": first["T"],
-        "r": first["r"],
+        "N": expected_n,
+        "T": expected_t,
+        "r": expected_r,
         "alpha": first["alpha"],
         "m_comparisons": m_comp,
         "seed": seed_i,
         "temperature": first["temperature"],
         "batch_size": first["batch_size"],
         "enable_prefix_caching": first["enable_prefix_caching"],
-        "comparisons": results,
-        "all_non_inverted": all(res["non_inverted"] for res in results.values()),
+        "comparison_pairs": [[m_j, m_l] for m_j, m_l in pair_list],
+        "comparisons": comparison_records,
+        "all_non_inverted": all(rec["non_inverted"] for rec in comparison_records),
         "asymptotic_guarantee_note": HOCI_ASYMPTOTIC_GUARANTEE_NOTE,
     }
+    if recorded_subset_indices is not None:
+        out["subset_indices"] = recorded_subset_indices
+    return out

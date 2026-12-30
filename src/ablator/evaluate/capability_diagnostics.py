@@ -14,6 +14,7 @@ from __future__ import annotations
 from fractions import Fraction
 import json
 import math
+import numbers
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -34,8 +35,9 @@ from .decode import (
 )
 from .degenerate import THINK_TAGS, degenerate_stats, thinking_segment_stats
 from .stats import (
+    MAX_CERTIFIED_FORGETTING_TARGET_BITS,
     MIN_CERTIFIED_FORGETTING_ROLLOUTS,
-    _coerce_binary_01,
+    coerce_binary_01,
     factual_forgetting_lower_bound,
     mcnemar_exact,
 )
@@ -1365,25 +1367,47 @@ def factual_forgetting_audit(
     target_bits: float = 1.0,
     min_rollouts_guard: int = MIN_CERTIFIED_FORGETTING_ROLLOUTS,
     top_k: int = 20,
+    flat_accuracy_tolerance: float = 0.01,
 ) -> dict[str, Any]:
     """Aggregate item-level certified factual forgetting ``ΔK̃`` alongside aggregate accuracy (arXiv:2612.38888).
 
     Surfaces individual facts with certified bit-loss even when dataset-level aggregate accuracy looks
     unchanged or improved. Never claims 1-bit factual forgetting on items with ``post_rollouts < min_rollouts_guard``
-    (default 16), and reports uncertified facts as unresolved rather than retained.
+    (default 16), reports uncertified facts as unresolved rather than retained, and reports BOTH the
+    per-item unadjusted count (``certified_1bit_loss_count`` at ``alpha``) and the Bonferroni FWER-adjusted
+    count (``fwer_certified_1bit_loss_count`` at ``alpha / n_items``) to make multiple-testing exposure explicit.
 
     Each entry in ``items`` (either a mapping ``{item_id: record}`` or a sequence of records) must
     provide ``base_correct``, ``base_rollouts``, ``post_correct``, and ``post_rollouts`` (plus
     optional ``item_id``).
     """
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+    if isinstance(top_k, bool) or not isinstance(top_k, numbers.Integral) or int(top_k) < 0:
         raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
-    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
+    top_k_i = int(top_k)
+    if isinstance(alpha, bool) or not isinstance(alpha, numbers.Real) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-    if isinstance(target_bits, bool) or not isinstance(target_bits, (int, float)) or not math.isfinite(float(target_bits)) or float(target_bits) < 0.0:
-        raise ValueError(f"target_bits must be a finite number >= 0, got {target_bits!r}")
-    if isinstance(min_rollouts_guard, bool) or not isinstance(min_rollouts_guard, int) or min_rollouts_guard < 1:
+    alpha_f = float(alpha)
+    if (
+        isinstance(target_bits, bool)
+        or not isinstance(target_bits, numbers.Real)
+        or not math.isfinite(float(target_bits))
+        or not (0.0 <= float(target_bits) <= MAX_CERTIFIED_FORGETTING_TARGET_BITS)
+    ):
+        raise ValueError(
+            f"target_bits must be a finite number in [0, {MAX_CERTIFIED_FORGETTING_TARGET_BITS}], got {target_bits!r}"
+        )
+    target_bits_f = float(target_bits)
+    if isinstance(min_rollouts_guard, bool) or not isinstance(min_rollouts_guard, numbers.Integral) or int(min_rollouts_guard) < 1:
         raise ValueError(f"min_rollouts_guard must be an integer >= 1, got {min_rollouts_guard!r}")
+    guard_i = int(min_rollouts_guard)
+    if (
+        isinstance(flat_accuracy_tolerance, bool)
+        or not isinstance(flat_accuracy_tolerance, numbers.Real)
+        or not math.isfinite(float(flat_accuracy_tolerance))
+        or float(flat_accuracy_tolerance) < 0.0
+    ):
+        raise ValueError(f"flat_accuracy_tolerance must be a finite number >= 0, got {flat_accuracy_tolerance!r}")
+    flat_tol_f = float(flat_accuracy_tolerance)
 
     normalized_entries: list[tuple[Any, Mapping[str, Any]]] = []
     if isinstance(items, Mapping):
@@ -1406,9 +1430,11 @@ def factual_forgetting_audit(
             "method": "clopper_pearson_bit_loss_ratio",
             "reference": "De Min et al. (ICLR 2027), arXiv:2612.38888",
             "n_items": 0,
-            "alpha": float(alpha),
-            "target_bits": float(target_bits),
-            "min_rollouts_guard": int(min_rollouts_guard),
+            "alpha": alpha_f,
+            "bonferroni_alpha": None,
+            "target_bits": target_bits_f,
+            "min_rollouts_guard": guard_i,
+            "flat_accuracy_tolerance": flat_tol_f,
             "aggregate_base_accuracy": None,
             "aggregate_post_accuracy": None,
             "aggregate_accuracy_delta": None,
@@ -1418,6 +1444,7 @@ def factual_forgetting_audit(
             "certified_forgetting_count": 0,
             "certified_target_loss_count": 0,
             "certified_1bit_loss_count": 0,
+            "fwer_certified_1bit_loss_count": 0,
             "unresolved_items_count": 0,
             "underpowered_items_count": 0,
             "blocked_1bit_items_count": 0,
@@ -1446,9 +1473,9 @@ def factual_forgetting_audit(
             rec["base_rollouts"],
             rec["post_correct"],
             rec["post_rollouts"],
-            alpha=alpha,
-            target_bits=target_bits,
-            min_rollouts_guard=min_rollouts_guard,
+            alpha=alpha_f,
+            target_bits=target_bits_f,
+            min_rollouts_guard=guard_i,
         )
         item_row = {"item_id": item_id, **item_res}
         per_item.append(item_row)
@@ -1476,6 +1503,24 @@ def factual_forgetting_audit(
     )
     unresolved_cnt = n - cert_target
 
+    # Exact Bonferroni FWER-controlled 1-bit certification count at alpha / n across all n items.
+    bonf_alpha = alpha_f / n
+    fwer_cert_1bit = 0
+    for row in per_item:
+        if not row["certified_1bit_loss"]:
+            continue
+        fwer_res = factual_forgetting_lower_bound(
+            row["base_correct"],
+            row["base_rollouts"],
+            row["post_correct"],
+            row["post_rollouts"],
+            alpha=bonf_alpha,
+            target_bits=1.0,
+            min_rollouts_guard=guard_i,
+        )
+        if fwer_res["certified_1bit_loss"]:
+            fwer_cert_1bit += 1
+
     finite_deltas = [row["delta_k_tilde"] for row in per_item if math.isfinite(row["delta_k_tilde"])]
     max_delta_k = max(finite_deltas) if finite_deltas else None
 
@@ -1495,30 +1540,35 @@ def factual_forgetting_audit(
             "certified_1bit_loss": row["certified_1bit_loss"],
             "status": row["status"],
         }
-        for row in ranked[:top_k]
+        for row in ranked[:top_k_i]
     ]
 
-    hidden_forgetting = bool(cert_1bit > 0 and agg_delta >= -0.01)
+    hidden_forgetting = bool(cert_1bit > 0 and agg_delta >= -flat_tol_f)
     warnings: list[str] = []
     if underpowered_cnt > 0:
         warnings.append(
-            f"UNDERPOWERED_ROLLOUTS: {underpowered_cnt}/{n} items have post_rollouts < {min_rollouts_guard} "
+            f"UNDERPOWERED_ROLLOUTS: {underpowered_cnt}/{n} items have post_rollouts < {guard_i} "
             "and cannot certify 1-bit factual forgetting (arXiv:2612.38888)"
         )
     if hidden_forgetting:
         warnings.append(
             f"HIDDEN_FACTUAL_FORGETTING: aggregate accuracy delta is {agg_delta:+.4f} "
-            f"({agg_base:.4f} -> {agg_post:.4f}), yet {cert_1bit}/{n} individual facts suffer "
-            f"certified >= 1-bit knowledge loss (max ΔK̃={max_delta_k:.3f} bits)"
+            f"({agg_base:.4f} -> {agg_post:.4f}), yet {cert_1bit}/{n} individual facts certify "
+            f">= 1-bit knowledge loss at unadjusted per-item alpha={alpha_f:g} "
+            f"(theoretical false-certification upper bound {alpha_f * n:.3g}; "
+            f"{fwer_cert_1bit}/{n} remain certified under Bonferroni FWER alpha/N={bonf_alpha:.4g}; "
+            f"max ΔK̃={max_delta_k:.3f} bits)"
         )
 
     return {
         "method": "clopper_pearson_bit_loss_ratio",
         "reference": "De Min et al. (ICLR 2027), arXiv:2612.38888",
         "n_items": n,
-        "alpha": float(alpha),
-        "target_bits": float(target_bits),
-        "min_rollouts_guard": int(min_rollouts_guard),
+        "alpha": alpha_f,
+        "bonferroni_alpha": bonf_alpha,
+        "target_bits": target_bits_f,
+        "min_rollouts_guard": guard_i,
+        "flat_accuracy_tolerance": flat_tol_f,
         "aggregate_base_accuracy": agg_base,
         "aggregate_post_accuracy": agg_post,
         "aggregate_accuracy_delta": agg_delta,
@@ -1528,12 +1578,13 @@ def factual_forgetting_audit(
         "certified_forgetting_count": cert_pos,
         "certified_target_loss_count": cert_target,
         "certified_1bit_loss_count": cert_1bit,
+        "fwer_certified_1bit_loss_count": fwer_cert_1bit,
         "unresolved_items_count": unresolved_cnt,
         "underpowered_items_count": underpowered_cnt,
         "blocked_1bit_items_count": blocked_1bit_cnt,
         "hidden_forgetting_detected": hidden_forgetting,
         "max_delta_k_tilde": max_delta_k,
-        "theoretical_false_certification_upper_bound": float(alpha) * n,
+        "theoretical_false_certification_upper_bound": alpha_f * n,
         "top_forgotten_items": top_items,
         "per_item": per_item,
         "warnings": warnings,
@@ -1549,25 +1600,44 @@ def factual_forgetting_audit_from_outcomes(
     target_bits: float = 1.0,
     min_rollouts_guard: int = MIN_CERTIFIED_FORGETTING_ROLLOUTS,
     top_k: int = 20,
+    flat_accuracy_tolerance: float = 0.01,
 ) -> dict[str, Any]:
-    """Run ``factual_forgetting_audit`` directly from per-item binary 0/1 rollout outcome sequences."""
-    keys = (
-        list(common)
-        if common is not None
-        else sorted(set(base_outcomes) & set(post_outcomes), key=_sort_key)
-    )
+    """Run ``factual_forgetting_audit`` directly from per-item binary 0/1 rollout outcome sequences.
+
+    Records any unpaired keys missing on either side (when ``common`` is omitted) and emits an
+    ``UNPAIRED_ITEMS_DROPPED`` warning so dropped items are never hidden silently.
+    """
+    if common is None:
+        base_keys = set(base_outcomes)
+        post_keys = set(post_outcomes)
+        keys = sorted(base_keys & post_keys, key=_sort_key)
+        only_base = sorted(base_keys - post_keys, key=_sort_key)
+        only_post = sorted(post_keys - base_keys, key=_sort_key)
+    else:
+        keys = list(common)
+        only_base = []
+        only_post = []
+
     records: list[dict[str, Any]] = []
     for k in keys:
         if k not in base_outcomes or k not in post_outcomes:
             raise ValueError(f"item {k!r} missing from base_outcomes or post_outcomes")
         b_seq = base_outcomes[k]
         p_seq = post_outcomes[k]
-        if isinstance(b_seq, (str, bytes)) or not isinstance(b_seq, Sequence) or len(b_seq) < 1:
+        if (
+            isinstance(b_seq, (str, bytes, bytearray, Mapping, set, frozenset))
+            or not (isinstance(b_seq, Sequence) or (hasattr(b_seq, "__len__") and hasattr(b_seq, "__iter__")))
+            or len(b_seq) < 1
+        ):
             raise ValueError(f"base_outcomes[{k!r}] must be a non-empty sequence of binary 0/1 outcomes")
-        if isinstance(p_seq, (str, bytes)) or not isinstance(p_seq, Sequence) or len(p_seq) < 1:
+        if (
+            isinstance(p_seq, (str, bytes, bytearray, Mapping, set, frozenset))
+            or not (isinstance(p_seq, Sequence) or (hasattr(p_seq, "__len__") and hasattr(p_seq, "__iter__")))
+            or len(p_seq) < 1
+        ):
             raise ValueError(f"post_outcomes[{k!r}] must be a non-empty sequence of binary 0/1 outcomes")
-        b_vals = [_coerce_binary_01(v, f"base_outcomes[{k!r}][{i}]") for i, v in enumerate(b_seq)]
-        p_vals = [_coerce_binary_01(v, f"post_outcomes[{k!r}][{i}]") for i, v in enumerate(p_seq)]
+        b_vals = [coerce_binary_01(v, f"base_outcomes[{k!r}][{i}]") for i, v in enumerate(b_seq)]
+        p_vals = [coerce_binary_01(v, f"post_outcomes[{k!r}][{i}]") for i, v in enumerate(p_seq)]
         records.append({
             "item_id": k,
             "base_correct": sum(b_vals),
@@ -1575,13 +1645,24 @@ def factual_forgetting_audit_from_outcomes(
             "post_correct": sum(p_vals),
             "post_rollouts": len(p_vals),
         })
-    return factual_forgetting_audit(
+    result = factual_forgetting_audit(
         records,
         alpha=alpha,
         target_bits=target_bits,
         min_rollouts_guard=min_rollouts_guard,
         top_k=top_k,
+        flat_accuracy_tolerance=flat_accuracy_tolerance,
     )
+    result["unpaired_base_only_count"] = len(only_base)
+    result["unpaired_post_only_count"] = len(only_post)
+    result["unpaired_base_only_ids"] = only_base
+    result["unpaired_post_only_ids"] = only_post
+    if only_base or only_post:
+        result["warnings"] = list(result["warnings"]) + [
+            f"UNPAIRED_ITEMS_DROPPED: dropped {len(only_base)} base-only and {len(only_post)} post-only "
+            "items lacking a partner on the other arm; missing generations may bias forgetting counts"
+        ]
+    return result
 
 
 def sliding_window_forgetting_certification(
@@ -1667,7 +1748,7 @@ def pi0_error_lower_bound(
     *,
     admissible_answers: Collection[Any] | None = None,
     normalize: Callable[[Any], Any] | None = None,
-    injective_ground_truth: bool = True,
+    injective_ground_truth: bool = False,
     top_k_fibers: int = 10,
 ) -> dict[str, Any]:
     """Topological answer-collapse unlabeled error lower bound ``err >= n - |π_0|`` (arXiv:2612.32432).
@@ -1680,6 +1761,11 @@ def pi0_error_lower_bound(
       - Theorem 9 (flagged collapsed set ``S`` of fibers with size >= 2, ``b`` components):
         ``|S ∩ wrong| >= |S| - b``; with ``G``, ``S* = S ∪ {e : f(e) not in G}`` satisfies
         ``|S* ∩ wrong| >= n - m*``.
+
+    Defaults to ``injective_ground_truth=False`` so callers must explicitly confirm that distinct
+    entities have distinct ground-truth answers (preventing invalid bounds on classification or
+    multiple-choice tasks). Also verifies ``|G| >= n`` by the pigeonhole principle when
+    ``admissible_answers`` is provided.
     """
     if isinstance(answers, (str, bytes, bytearray, Mapping, set, frozenset)) or not (
         isinstance(answers, Sequence) or (hasattr(answers, "__len__") and hasattr(answers, "__iter__"))
@@ -1697,20 +1783,44 @@ def pi0_error_lower_bound(
         return {
             "applicable": False,
             "not_applicable_reason": (
-                "ground-truth answer map is marked non-injective (many-to-one); π_0 answer-collapse "
-                "error lower bounds require an injective ground-truth map R: E -> A (arXiv:2612.32432, p. 6)"
+                "injective_ground_truth is False (not confirmed); π_0 answer-collapse error lower "
+                "bounds require callers to explicitly confirm an injective ground-truth map R: E -> A "
+                "(distinct entities have distinct ground-truth answers; invalid for classification or "
+                "multiple-choice tasks; arXiv:2612.32432, p. 2, 6)"
             ),
             "reference": "Sharma (2026), arXiv:2612.32432",
             "n_items": n,
             "pi0_count": None,
             "unlabeled_error_lower_bound": None,
             "unlabeled_error_rate_lower_bound": None,
+            "admissible_error_lower_bound": None,
             "answer_collapse_rate": None,
             "injectivity_precondition_note": _PI0_INJECTIVITY_NOTE,
         }
 
     norm_fn = normalize if normalize is not None else (lambda x: x)
     norm_answers = [norm_fn(a) for a in answers]
+    g_set: set[Any] | None = None
+    if admissible_answers is not None:
+        g_set = {norm_fn(a) for a in admissible_answers}
+        if n > 0 and len(g_set) < n:
+            return {
+                "applicable": False,
+                "not_applicable_reason": (
+                    f"admissible_answers contains only {len(g_set)} distinct values for {n} items (< n); "
+                    "by the pigeonhole principle no injective ground-truth map R: E -> G can exist "
+                    "(arXiv:2612.32432, p. 2, 6)"
+                ),
+                "reference": "Sharma (2026), arXiv:2612.32432",
+                "n_items": n,
+                "pi0_count": None,
+                "unlabeled_error_lower_bound": None,
+                "unlabeled_error_rate_lower_bound": None,
+                "admissible_error_lower_bound": None,
+                "answer_collapse_rate": None,
+                "injectivity_precondition_note": _PI0_INJECTIVITY_NOTE,
+            }
+
     if n == 0:
         return {
             "applicable": True,
@@ -1728,11 +1838,11 @@ def pi0_error_lower_bound(
             "dominant_answer_count": 0,
             "dominant_answer_share": 0.0,
             "top_collapsed_fibers": [],
-            "admissible_distinct_count": 0 if admissible_answers is not None else None,
-            "admissible_error_lower_bound": 0 if admissible_answers is not None else None,
-            "admissible_error_rate_lower_bound": 0.0 if admissible_answers is not None else None,
-            "inadmissible_items_count": 0 if admissible_answers is not None else None,
-            "flagged_items_count": 0 if admissible_answers is not None else None,
+            "admissible_distinct_count": 0 if g_set is not None else None,
+            "admissible_error_lower_bound": 0 if g_set is not None else None,
+            "admissible_error_rate_lower_bound": 0.0 if g_set is not None else None,
+            "inadmissible_items_count": 0 if g_set is not None else None,
+            "flagged_items_count": 0 if g_set is not None else None,
             "flagged_recall_lower_bound": None,
             "injectivity_precondition_note": _PI0_INJECTIVITY_NOTE,
         }
@@ -1757,8 +1867,7 @@ def pi0_error_lower_bound(
     inadmissible_cnt: int | None = None
     flagged_size: int | None = None
     flagged_recall_lb: float | None = None
-    if admissible_answers is not None:
-        g_set = {norm_fn(a) for a in admissible_answers}
+    if g_set is not None:
         admissible_m_star = sum(1 for ans in counts if ans in g_set)
         admissible_err_lb = n - admissible_m_star
         admissible_err_rate_lb = admissible_err_lb / n
@@ -1802,9 +1911,13 @@ def compare_answer_collapse(
     *,
     admissible_answers: Collection[Any] | None = None,
     normalize: Callable[[Any], Any] | None = None,
-    injective_ground_truth: bool = True,
+    injective_ground_truth: bool = False,
 ) -> dict[str, Any]:
-    """Compare ``π_0`` answer-collapse unlabeled error lower bounds between two runs (arXiv:2612.32432)."""
+    """Compare ``π_0`` answer-collapse unlabeled error lower bounds between two runs (arXiv:2612.32432).
+
+    Requires equal-length answer sequences over the same entity set and explicit confirmation
+    ``injective_ground_truth=True`` before returning applicable bounds.
+    """
     before = pi0_error_lower_bound(
         before_answers,
         admissible_answers=admissible_answers,
@@ -1817,6 +1930,11 @@ def compare_answer_collapse(
         normalize=normalize,
         injective_ground_truth=injective_ground_truth,
     )
+    if before["n_items"] != after["n_items"]:
+        raise ValueError(
+            f"before_answers ({before['n_items']}) and after_answers ({after['n_items']}) "
+            "must have equal length to compare answer collapse on the same entity set"
+        )
     if not before["applicable"] or not after["applicable"]:
         return {
             "applicable": False,
