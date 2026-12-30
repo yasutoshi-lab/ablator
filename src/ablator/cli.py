@@ -25858,9 +25858,10 @@ def build_parser() -> argparse.ArgumentParser:
                             "in the manifest (issue #620)")
         p.add_argument("--reasoning-effort", default=None,
                        help="model-family reasoning effort level (Qwen4: none|low|high|xhigh; gpt-oss: "
-                            "none|low|medium|high; or min|max). Converted to the family's delivery mechanism "
-                            "(template kwargs or Harmony system message), recorded in the manifest, and refused "
-                            "for unsupported models (issue #621)")
+                            "low|medium|high [legacy compat: none]; Muse-Glimmer: low|medium|high|xhigh; or "
+                            "min|max). Converted to the family's delivery mechanism (chat-template kwargs; legacy "
+                            "harmony_system manifests remain readable), recorded in the manifest, and refused "
+                            "for unsupported models (issue #621, #1443)")
         add_retention_args(p)
 
     def add_generation_server_args(p) -> None:

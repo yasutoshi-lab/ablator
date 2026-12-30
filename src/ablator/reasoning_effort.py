@@ -2,8 +2,12 @@
 
 Different reasoning model families expose distinct effort levels and delivery mechanisms:
 - Qwen4 (`none`, `low`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`).
-- gpt-oss (`none`, `low`, `medium`, `high`): passed via a Harmony system message (`Reasoning: <level>`), with
-  thinking and final answers separated by Harmony channels rather than `<think>` tags.
+- gpt-oss (`none`, `low`, `medium`, `high`; official Harmony levels are `low`, `medium`, `high`, while `none` is
+  retained for backward compatibility and renders `Reasoning: none`): passed via chat-template kwargs
+  (`{"reasoning_effort": <level>}`) so the template emits `Reasoning: <level>` once in `<|start|>system` instead of
+  duplicating it into `<|start|>developer` (issue #1443), with thinking and final answers separated by Harmony
+  channels rather than `<think>` tags. Legacy manifests that recorded `"delivery": "harmony_system"` remain readable
+  and are preserved verbatim through `canonical_reasoning_effort` / `use_reasoning_effort`.
 - Muse-Glimmer (`low`, `medium`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`),
   with thinking and final answers separated by recipient headers (`to=self` / `to=commentary` / `to=user`).
 
@@ -39,10 +43,13 @@ EFFORT_PROFILES: dict[str, dict[str, Any]] = {
         "answer_format": "think_tags",
     },
     "gpt_oss": {
+        # Official gpt-oss Harmony levels are `low`, `medium`, and `high`; `none` is retained for backward
+        # compatibility (accepted by `openai/gpt-oss-20b`'s Jinja template as `Reasoning: none`, though the
+        # model may still emit a brief `analysis` channel) (issue #1443).
         "levels": ("none", "low", "medium", "high"),
         "aliases": {},
         "template_values": {},
-        "delivery": "harmony_system",
+        "delivery": "template_kwargs",
         "answer_format": "harmony_channel",
     },
     "muse_glimmer": {
@@ -231,13 +238,18 @@ def canonical_reasoning_effort(value: Any) -> dict[str, Any] | None:
         if norm_level in EFFORT_PROFILES[family]["levels"]:
             spec = _build_spec(family, norm_level)
             if delivery != spec["delivery"]:
+                sys_msg = value.get("system_message")
+                if str(delivery) == "harmony_system" and sys_msg is None:
+                    template_values: dict[str, str] = EFFORT_PROFILES[family].get("template_values") or {}
+                    delivered_value = template_values.get(norm_level, norm_level)
+                    sys_msg = f"Reasoning: {delivered_value}"
                 return {
                     "family": str(family),
                     "level": norm_level,
                     "delivery": str(delivery),
                     "answer_format": str(value.get("answer_format") or spec["answer_format"]),
                     "template_kwargs": value.get("template_kwargs"),
-                    "system_message": value.get("system_message"),
+                    "system_message": sys_msg,
                 }
             return spec
     return {
