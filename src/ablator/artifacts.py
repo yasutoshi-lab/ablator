@@ -1956,19 +1956,40 @@ def _preserve_ignored_checkpoint_tensors(model_obj: Any, staging: Path) -> dict[
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    dequant_meta = getattr(model_obj, "_ablator_dequantization", None)
     mtp_tensors: dict[str, Any] = {}
-    by_shard: dict[str, list[str]] = {}
-    for k, shard in sorted(mtp_keys.items()):
-        by_shard.setdefault(shard, []).append(k)
-    try:
-        for shard, keys in sorted(by_shard.items()):
-            with safe_open(src_dir / shard, framework="pt") as f:
-                for k in keys:
-                    mtp_tensors[k] = f.get_tensor(k).contiguous()
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            f"failed to read ignored mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} (issue #1401)"
-        ) from exc
+    if isinstance(dequant_meta, dict) and dequant_meta.get("source_format") == "nvfp4":
+        import torch
+
+        from .dequantize import load_dequantized_nvfp4_mtp_tensors
+
+        try:
+            mtp_tensors = load_dequantized_nvfp4_mtp_tensors(
+                src_dir,
+                dst_keys=set(dst_mapping.keys()),
+                dequant_meta=dequant_meta,
+                target_dtype=torch.bfloat16,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"failed to dequantize ignored NVFP4 mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} "
+                "(issue #1444)"
+            ) from exc
+        if not mtp_tensors:
+            return {}
+    else:
+        by_shard: dict[str, list[str]] = {}
+        for k, shard in sorted(mtp_keys.items()):
+            by_shard.setdefault(shard, []).append(k)
+        try:
+            for shard, keys in sorted(by_shard.items()):
+                with safe_open(src_dir / shard, framework="pt") as f:
+                    for k in keys:
+                        mtp_tensors[k] = f.get_tensor(k).contiguous()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"failed to read ignored mtp.* tensors from base checkpoint {str(src_dir)!r}: {exc} (issue #1401)"
+            ) from exc
 
     mtp_bytes = sum(int(t.numel()) * int(t.element_size()) for t in mtp_tensors.values())
     mtp_params = sum(int(t.numel()) for t in mtp_tensors.values())

@@ -1076,26 +1076,29 @@ _NVFP4_SNAPSHOT_IGNORE_PATTERNS: tuple[str, ...] = (
 )
 
 
+def _has_complete_local_shards(where: Path) -> bool:
+    """True when `where` holds a readable shard map and every referenced shard file exists on disk."""
+    from .shard_export import shard_map
+
+    try:
+        mapping, _, pickle_shards = shard_map(where)
+    except Exception:  # noqa: BLE001
+        return False
+    shards = set(mapping.values()) | set(pickle_shards)
+    return bool(shards) and all((where / s).is_file() for s in shards)
+
+
 def _resolve_nvfp4_snapshot_dir(source: str, revision: str | None = None) -> tuple[Path, str | None]:
     """Ensure every weight shard of `source` is locally available and return `(snapshot_dir, resolved_commit)`."""
     from .artifacts import _hf_offline_enabled
     from .provenance import checkpoint_dir
-    from .shard_export import shard_map
 
     p = Path(source)
     if p.is_dir():
         return p, None
 
-    def _is_complete(where: Path) -> bool:
-        try:
-            mapping, _, pickle_shards = shard_map(where)
-        except Exception:  # noqa: BLE001
-            return False
-        shards = set(mapping.values()) | set(pickle_shards)
-        return bool(shards) and all((where / s).is_file() for s in shards)
-
     cached = checkpoint_dir(source, revision)
-    if cached is not None and _is_complete(cached):
+    if cached is not None and _has_complete_local_shards(cached):
         commit = cached.name if cached.parent.name == "snapshots" else revision
         return cached, commit
 
@@ -1111,7 +1114,7 @@ def _resolve_nvfp4_snapshot_dir(source: str, revision: str | None = None) -> tup
             local_files_only=offline,
         )
     )
-    if not _is_complete(resolved):
+    if not _has_complete_local_shards(resolved):
         # Fallback for repositories that ship PyTorch `.bin` weights instead of safetensors.
         resolved = Path(
             snapshot_download(
@@ -1130,7 +1133,10 @@ def _resolve_concrete_model_class_and_config(
     auto_cls: Any,
     clean_config: Any,
     *,
+    source: str,
     snapshot_dir: Path,
+    revision: str | None,
+    resolved_commit: str | None,
     trust_remote_code: bool,
 ) -> tuple[Any, Any]:
     """Mirror `transformers.models.auto.auto_factory._BaseAutoModelClass.from_pretrained` class resolution."""
@@ -1140,6 +1146,8 @@ def _resolve_concrete_model_class_and_config(
     )
     from transformers.models.auto import auto_factory
     from transformers.models.auto.auto_factory import _get_model_class
+
+    from .artifacts import _hf_offline_enabled
 
     has_remote_code = hasattr(clean_config, "auto_map") and auto_cls.__name__ in (clean_config.auto_map or {})
     mapping = getattr(auto_cls, "_model_mapping", None)
@@ -1159,15 +1167,29 @@ def _resolve_concrete_model_class_and_config(
             rtc_kwargs["upstream_repo"] = upstream_repo
     except (TypeError, ValueError):
         pass
+    is_local_source = Path(source).is_dir()
     trc = resolve_trust_remote_code(
         trust_remote_code,
-        str(snapshot_dir),
+        str(snapshot_dir) if is_local_source else source,
         has_local_code,
         has_remote_code,
         **rtc_kwargs,
     )
     if has_remote_code and trc and not explicit_local_code:
-        model_class = get_class_from_dynamic_module(class_ref, str(snapshot_dir), trust_remote_code=True)
+        offline = _hf_offline_enabled()
+        mod_rel = class_ref.split("--", 1)[-1].rsplit(".", 1)[0].replace(".", "/") + ".py"
+        if is_local_source or (offline and upstream_repo is None and (snapshot_dir / mod_rel).is_file()):
+            model_class = get_class_from_dynamic_module(class_ref, str(snapshot_dir), trust_remote_code=True)
+        else:
+            # Resolve custom modeling `.py` from the pinned Hub revision so snapshots with cached weights but
+            # uncached Python files still fetch remote code cleanly (Codex R3 P2).
+            model_class = get_class_from_dynamic_module(
+                class_ref,
+                source,
+                revision=resolved_commit or revision,
+                local_files_only=offline,
+                trust_remote_code=True,
+            )
         if not has_local_code:
             auto_cls.register(clean_config.__class__, model_class, exist_ok=True)
         model_class.register_for_auto_class(auto_class=auto_cls)
@@ -1234,7 +1256,10 @@ def load_nvfp4_model_to_bf16(
     model_class, model_config = _resolve_concrete_model_class_and_config(
         auto_cls,
         clean_config,
+        source=source,
         snapshot_dir=snapshot_dir,
+        revision=revision,
+        resolved_commit=resolved_commit,
         trust_remote_code=trust_remote_code,
     )
 
@@ -1360,6 +1385,93 @@ def load_nvfp4_model_to_bf16(
     return model, loading_info, load_stats
 
 
+def load_dequantized_nvfp4_mtp_tensors(
+    src_dir: Path,
+    *,
+    dst_keys: set[str],
+    dequant_meta: dict[str, Any],
+    target_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Read ignored `mtp.*` tensors from an NVFP4 source checkpoint, dequantizing quantized layers to BF16 and
+    dropping NVFP4 auxiliary scale tensors so saved artifacts stay pure BF16 (Codex R3 P1, issue #1444)."""
+    from safetensors import safe_open
+
+    src_cfg = _read_config_json_path(src_dir / "config.json")
+    src_hfq = _read_hf_quant_config_file(src_dir / HF_QUANT_CONFIG_FILENAME)
+    plan = detect_auto_dequant_plan(src_cfg, hf_quant_config=src_hfq)
+    if plan is None or plan.format != "nvfp4":
+        scheme = str(dequant_meta.get("source_scheme") or (
+            "compressed_tensors" if dequant_meta.get("source_quant_method") == "compressed-tensors" else "modelopt"
+        ))
+        plan = AutoDequantPlan(
+            format="nvfp4",
+            quant_method=str(dequant_meta.get("source_quant_method") or "modelopt"),
+            quant_algo=dequant_meta.get("source_quant_algo"),
+            group_size=int(dequant_meta.get("group_size") or NVFP4_GROUP_SIZE),
+            scheme=scheme,
+            requires_custom_loader=True,
+        )
+
+    inspection, err = _inspect_nvfp4_checkpoint(src_dir, plan)
+    if err is not None or inspection is None:
+        raise RuntimeError(
+            f"failed to inspect NVFP4 ignored mtp.* tensors in {str(src_dir)!r}: {err or 'unreadable shards'} "
+            "(issue #1444)"
+        )
+
+    mtp_triplets = [
+        spec for spec in inspection.triplets
+        if spec.target_key.startswith("mtp.") and spec.target_key not in dst_keys
+    ]
+    mtp_passthrough = {
+        k: shard for k, shard in inspection.passthrough.items()
+        if k.startswith("mtp.") and k not in dst_keys
+    }
+    if not mtp_triplets and not mtp_passthrough:
+        return {}
+
+    needed_shards: set[str] = set(mtp_passthrough.values())
+    for spec in mtp_triplets:
+        needed_shards.update((spec.weight_shard, spec.scale_shard, spec.global_scale_shard))
+        if spec.shape_shard is not None:
+            needed_shards.add(spec.shape_shard)
+
+    mtp_tensors: dict[str, torch.Tensor] = {}
+    group_size = int(plan.group_size or NVFP4_GROUP_SIZE)
+    with ExitStack() as stack:
+        sf_handles: dict[str, Any] = {}
+        bin_cache: dict[str, dict[str, torch.Tensor]] = {}
+        for shard in sorted(needed_shards):
+            if shard.endswith(".bin"):
+                bin_cache[shard] = torch.load(src_dir / shard, map_location="cpu", mmap=True, weights_only=True)
+            else:
+                sf_handles[shard] = stack.enter_context(safe_open(src_dir / shard, framework="pt", device="cpu"))
+
+        def _get(shard: str, key: str) -> torch.Tensor:
+            return sf_handles[shard].get_tensor(key) if shard in sf_handles else bin_cache[shard][key]
+
+        for spec in mtp_triplets:
+            if spec.shape_key is not None and spec.shape_shard is not None:
+                ws = _get(spec.shape_shard, spec.shape_key)
+                rec_shape = tuple(int(x) for x in ws.reshape(-1).tolist())
+                if rec_shape != spec.unpacked_shape:
+                    raise RuntimeError(
+                        f"NVFP4 {spec.shape_key} records shape {rec_shape}, expected {spec.unpacked_shape} "
+                        "(issue #1444)"
+                    )
+            mtp_tensors[spec.target_key] = dequantize_nvfp4_tensor(
+                _get(spec.weight_shard, spec.weight_key),
+                _get(spec.scale_shard, spec.scale_key),
+                _get(spec.global_scale_shard, spec.global_scale_key),
+                group_size=group_size,
+                global_scale_is_reciprocal=spec.global_scale_is_reciprocal,
+                target_dtype=target_dtype,
+            ).contiguous()
+        for key, shard in sorted(mtp_passthrough.items()):
+            mtp_tensors[key] = _get(shard, key).contiguous()
+    return mtp_tensors
+
+
 def is_expected_auto_dequant_tensor(name: str, dtype: str, plan: AutoDequantPlan) -> bool:
     """Whether `(name, dtype)` is an expected quantized tensor converted by `plan`'s dequantizer."""
     spelled = dtype.lower().replace("torch.", "")
@@ -1412,7 +1524,9 @@ def validate_auto_dequant_checkpoint_files(
 
     Returns a refusal reason string if an incompatible quantized tensor (e.g. FP8 weight/scale, GPTQ/AWQ
     qweight/qzeros, unsupported `*_blocks`/`*_scales` outside `mlp.experts.{gate_up_proj,down_proj}`, unpaired
-    blocks/scales or NVFP4 scale triplets, or unexpected integer projection weight) is present; otherwise returns `None`.
+    blocks/scales or NVFP4 scale triplets, or unexpected integer projection weight) is present. Returns `None`
+    when all inspected files are valid, or when a non-local Hub snapshot has incomplete shards locally (in which
+    case full shard validation runs inside `load_nvfp4_model_to_bf16` or post-load after shards are fetched).
     """
     from .provenance import QUANTIZED_TENSOR_SUFFIXES, checkpoint_dir
     from .shard_export import quantized_dtype, shard_map, stored_dtypes
@@ -1421,16 +1535,10 @@ def validate_auto_dequant_checkpoint_files(
     if where is None:
         return None
     if plan.format == "nvfp4":
-        if not Path(source).is_dir():
-            try:
-                mapping, _, pickle_shards = shard_map(where)
-            except Exception:  # noqa: BLE001
-                return None
-            shards = set(mapping.values()) | set(pickle_shards)
-            if not shards or not all((where / s).is_file() for s in shards):
-                # Partially cached Hub snapshot: defer full shard inspection until `load_nvfp4_model_to_bf16`
-                # downloads all missing shards via `_resolve_nvfp4_snapshot_dir` and validates the complete set.
-                return None
+        if not Path(source).is_dir() and not _has_complete_local_shards(where):
+            # Partially cached Hub snapshot: defer full shard inspection until `load_nvfp4_model_to_bf16`
+            # downloads all missing shards via `_resolve_nvfp4_snapshot_dir` and validates the complete set.
+            return None
         _, err = _inspect_nvfp4_checkpoint(where, plan)
         return err
 

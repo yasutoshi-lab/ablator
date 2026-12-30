@@ -979,6 +979,70 @@ def test_nvfp4_partial_hub_generation_config_snapshot_patterns_and_legacy_compat
     for k, ref_t in sharded_expected.items():
         assert torch.equal(loaded_sharded.state_dict()[k], ref_t)
 
+    # 2c. S2b: partially cached Hub snapshot whose uncached shard 2 holds an incompatible `pre_quant_scale` tensor:
+    # preliminary check defers, and `load_nvfp4_model_to_bf16` refuses with the exact `pre_quant_scale` reason (Claude R3 Minor).
+    bad_full = tmp_path / "hub-bad-full" / "models--org--nvfp4-bad" / "snapshots" / partial_sha
+    bad_full.mkdir(parents=True)
+    for fname in (
+        "config.json",
+        "hf_quant_config.json",
+        "generation_config.json",
+        "model-00001-of-00002.safetensors",
+    ):
+        (bad_full / fname).write_bytes((full_snap / fname).read_bytes())
+    with safe_open(full_snap / "model-00002-of-00002.safetensors", framework="pt") as sf:
+        s2_bad = {k: sf.get_tensor(k) for k in sf.keys()}
+    s2_bad["model.layers.0.self_attn.q_proj.pre_quant_scale"] = torch.ones(32, dtype=torch.bfloat16)
+    save_file(s2_bad, bad_full / "model-00002-of-00002.safetensors", metadata={"format": "pt"})
+    idx_bad = json.loads((full_snap / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    idx_bad["weight_map"]["model.layers.0.self_attn.q_proj.pre_quant_scale"] = "model-00002-of-00002.safetensors"
+    (bad_full / "model.safetensors.index.json").write_text(json.dumps(idx_bad), encoding="utf-8")
+
+    monkeypatch.setattr(provenance, "checkpoint_dir", lambda source, revision=None: partial_snap)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, **kw: str(bad_full))
+    with pytest.raises(ValueError, match="pre_quant_scale"):
+        dequantize.load_nvfp4_model_to_bf16(
+            AutoModelForCausalLM,
+            "org/nvfp4-bad",
+            sharded_cfg,
+            partial_plan,
+            dtype=torch.bfloat16,
+            device_map="cpu",
+        )
+
+    # 2d. Remote custom modeling code with cached weight shards missing the `.py` file resolves from pinned Hub revision (Codex R3 P2).
+    import transformers.dynamic_module_utils as dmu
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+    dyn_calls: list[tuple[str, str, str | None, bool]] = []
+
+    class _DummyRemoteModel:
+        @classmethod
+        def register_for_auto_class(cls, auto_class=None):
+            return None
+
+    def _fake_get_class(class_ref, pretrained_model_name_or_path, **kw):
+        dyn_calls.append(
+            (class_ref, str(pretrained_model_name_or_path), kw.get("revision"), bool(kw.get("local_files_only")))
+        )
+        return _DummyRemoteModel
+
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", _fake_get_class)
+    remote_cfg = SimpleNamespace(auto_map={"AutoModelForCausalLM": "modeling_custom.CustomForCausalLM"})
+    resolved_cls, _ = dequantize._resolve_concrete_model_class_and_config(
+        AutoModelForCausalLM,
+        remote_cfg,
+        source="org/custom-nvfp4",
+        snapshot_dir=snap,
+        revision="main",
+        resolved_commit=sha,
+        trust_remote_code=True,
+    )
+    assert resolved_cls is _DummyRemoteModel
+    assert dyn_calls == [("modeling_custom.CustomForCausalLM", "org/custom-nvfp4", sha, False)]
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
     # 3. Legacy transformers compat: missing add_generation_mixin_to_remote_model + eager state_dict fallback (Codex P1).
     monkeypatch.delattr(auto_factory, "add_generation_mixin_to_remote_model", raising=False)
     monkeypatch.setattr(dequantize, "_transformers_supports_lazy_state_dict", lambda: False)
@@ -1145,3 +1209,58 @@ def test_nvfp4_artifacts_shard_export_serve_external_guards_and_report(tmp_path,
     manifest_mod.write(card_run, card_man)
     card = report.render_model_card(card_run)
     assert "- auto-dequantized on load: `nvfp4` -> `bfloat16` (`ablator_nvfp4_pytorch_streaming`)" in card
+
+
+def test_nvfp4_preserve_ignored_mtp_tensors_dequantizes_before_staging(tmp_path):
+    """Quantized NVFP4 `mtp.*` tensors ignored on load are dequantized to pure BF16 on save (Codex R3 P1)."""
+    from ablator import artifacts, manifest as manifest_mod, provenance
+    from ablator.dequantize import HF_QUANT_CONFIG_FILENAME
+
+    ckpt, _ = _build_nvfp4_llama_checkpoint(tmp_path / "nvfp4-with-mtp", scheme="modelopt", hf_quant_only=True)
+    # Append a quantized NVFP4 `mtp.0.proj` layer + unquantized `mtp.0.norm.weight` to the source checkpoint.
+    torch.manual_seed(77)
+    mtp_raw = torch.randn(32, 32, dtype=torch.bfloat16) * 0.2
+    mtp_packed, mtp_ws, mtp_gs, mtp_expected_bf16 = _quantize_to_nvfp4(mtp_raw, scheme="modelopt")
+    mtp_norm = torch.ones(32, dtype=torch.bfloat16)
+
+    with safe_open(ckpt / "model.safetensors", framework="pt") as sf:
+        tensors = {k: sf.get_tensor(k) for k in sf.keys()}
+    tensors["mtp.0.proj.weight"] = mtp_packed
+    tensors["mtp.0.proj.weight_scale"] = mtp_ws
+    tensors["mtp.0.proj.weight_scale_2"] = mtp_gs
+    tensors["mtp.0.proj.input_scale"] = torch.tensor(0.25, dtype=torch.float32)
+    tensors["mtp.0.norm.weight"] = mtp_norm
+    save_file(tensors, ckpt / "model.safetensors", metadata={"format": "pt"})
+
+    model, tokenizer = provenance.load_model_and_tokenizer(str(ckpt), device="cpu")
+    # Simulate a Qwen4-style model that ignores `mtp.*` on load and preserves them during `save_and_verify`.
+    model.config.model_type = "qwen4_moe_text"
+    model._keys_to_ignore_on_load_unexpected = [r"^mtp\."]
+    model._ablator_companion_files = {}
+    model._ablator_companion_files_complete = True
+
+    run_dir = tmp_path / "mtp-run"
+    run_dir.mkdir()
+    man = manifest_mod.init_manifest(run_dir, model=str(ckpt), config="cfg")
+    art_dir = run_dir / "artifacts"
+    info = artifacts.save_and_verify(model, tokenizer, art_dir, run_dir=run_dir, manifest=man)
+    assert info["ok"] is True
+    assert not (art_dir / HF_QUANT_CONFIG_FILENAME).exists()
+
+    # Verify the saved MTP shard holds pure BF16 dequantized weights and ZERO NVFP4 auxiliary tensors.
+    idx = json.loads((art_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wmap = idx["weight_map"]
+    assert "mtp.0.proj.weight" in wmap
+    assert "mtp.0.norm.weight" in wmap
+    assert not any(
+        k.endswith(("weight_scale", "weight_scale_2", "input_scale", "weight_packed", "weight_global_scale"))
+        for k in wmap
+    )
+    mtp_shard = art_dir / wmap["mtp.0.proj.weight"]
+    with safe_open(mtp_shard, framework="pt") as sf:
+        saved_mtp_proj = sf.get_tensor("mtp.0.proj.weight")
+        saved_mtp_norm = sf.get_tensor("mtp.0.norm.weight")
+    assert saved_mtp_proj.dtype == torch.bfloat16
+    assert torch.equal(saved_mtp_proj, mtp_expected_bf16)
+    assert torch.equal(saved_mtp_norm, mtp_norm)
+
