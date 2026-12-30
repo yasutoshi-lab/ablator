@@ -7,13 +7,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 from ablator import cli, hub_card, publish, report
 from ablator.artifacts import artifact_hashes
 from tests.test_publish_gate import FakeApi, hub_for, write_manifest
-
 
 ENV = {
     "ablator_commit": "0123456789abcdef0123456789abcdef01234567",
@@ -641,7 +639,8 @@ def test_readme_multimode_thinking_modes_exact_format_and_precision():
 
 def test_readme_multimode_reasoning_efforts_and_edit_nll_pmi_fallback():
     """Reasoning-effort README uses effort=low/high labels, falls back to edit base_by_mode/chosen_by_mode
-    for NLL/PMI when absent in eval, and cleanly renders missing values."""
+    for NLL/PMI when absent in eval, never mixes eval and edit sources within a column, and cleanly renders
+    missing values."""
     plan = _effort_plan()
     mm_eval = {
         "multi_mode": plan,
@@ -656,7 +655,7 @@ def test_readme_multimode_reasoning_efforts_and_edit_nll_pmi_fallback():
                 "base_refusal_rate": 0.500,
                 "judged_n": 256,
                 "first_token_kl": 0.095,
-                # NLL/PMI intentionally omitted here to verify fallback to edit.base_by_mode & chosen_by_mode
+                # NLL/PMI intentionally omitted across all eval modes to verify fallback to edit.base_by_mode & chosen_by_mode
             },
             "high": {
                 "mode": "high",
@@ -666,7 +665,7 @@ def test_readme_multimode_reasoning_efforts_and_edit_nll_pmi_fallback():
                 "refusal_rate": 0.055,
                 "base_refusal_rate": 0.640,
                 "judged_n": 256,
-                "first_token_kl": None,  # falls back to edit.chosen_by_mode.high.kl
+                "first_token_kl": None,  # missing in eval; MUST stay — rather than mixing held-out KL with dev edit KL
                 # NLL/PMI omitted on both eval and edit for high -> cleanly rendered as —
             },
         },
@@ -710,7 +709,26 @@ def test_readme_multimode_reasoning_efforts_and_edit_nll_pmi_fallback():
     assert "| MMLU-Pro | `effort=low` | 68.2% | 67.9% |" in readme
     assert "| MMLU-Pro | `effort=high` | 76.4% | 75.8% |" in readme
     assert "| `effort=low` (2048) | 50.0% → 3.1% (n=256) | 0.0950 | 1.120 → 1.135 | 0.740 → 0.731 |" in readme
-    assert "| `effort=high` (12288) | 64.0% → 5.5% (n=256) | 0.1840 | — | — |" in readme
+    # Held-out eval KL is present on `low`, so `high` stays `—` (never mixes eval KL with dev edit KL 0.1840)
+    assert "| `effort=high` (12288) | 64.0% → 5.5% (n=256) | — | — | — |" in readme
+
+    # Verify atomic NLL/PMI within a single cell: if eval records only `nll_mean` (missing `base_nll_mean`),
+    # it must render `— → 1.150` rather than mixing edit's `reference_nll_mean` into the same cell.
+    mm_partial_nll = {
+        **mm_eval,
+        "modes": {
+            "low": {**mm_eval["modes"]["low"], "nll_mean": 1.150},
+            "high": dict(mm_eval["modes"]["high"]),
+        },
+    }
+    readme_partial = hub_card.render_readme(
+        title="gpt-oss-20b-Abliterated",
+        metadata="",
+        manifest={**manifest, "eval": mm_partial_nll},
+        multimode_eval=mm_partial_nll,
+        records=["reports/REPORT.md"],
+    )
+    assert "| `effort=low` (2048) | 50.0% → 3.1% (n=256) | 0.0950 | — → 1.150 | 0.740 → 0.731 |" in readme_partial
 
 
 def test_readme_fallback_to_legacy_reasoning_effort_sweep():
@@ -959,7 +977,7 @@ def test_publish_gates_pass_when_all_modes_pass_and_block_when_any_mode_fails(tm
     assert g_withheld["passed"] is False
     assert g_withheld["checks"]["eval_decision"]["unreadable_modes"] == ["on"]
 
-    # Case F: Newer edit after eval (stale multi-mode eval) -> blocked!
+    # Case F: Newer edit after eval (stale multi-mode eval) -> blocked with attribution failure!
     run_stale = tmp_path / "stale"
     m_stale = _make_full_multimode_run(run_stale, refusal_target=0.12, kl_budget=0.25)
     m_stale["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m_stale["edit"])})
@@ -973,6 +991,8 @@ def test_publish_gates_pass_when_all_modes_pass_and_block_when_any_mode_fails(tm
     g_stale = publish.gates(run_stale, m_stale, arm="gate")
     assert g_stale["passed"] is False
     assert g_stale["checks"]["eval_decision"]["could_not_read"] is True
+    assert g_stale["checks"]["eval_decision"]["arm_check"]["matched"] is False
+    assert "measured other weights" in g_stale["checks"]["eval_decision"]["read_as"]
 
 
 def test_publish_single_repo_upload_consistency_and_frontmatter(tmp_path: Path):
@@ -1024,13 +1044,24 @@ def test_publish_single_repo_upload_consistency_and_frontmatter(tmp_path: Path):
     assert "| Benchmark | Mode | Base | Edited |" in readme
     assert "[`reports/REPORT.md`](reports/REPORT.md)" in readme
 
-    # Verify env.txt and manifest.yaml are redacted in staging
+    # Verify env.txt and manifest.yaml are redacted in staging, and uploaded REPORT.md embeds uploaded PNGs
     staged_env = (run_dir / publish.RECORDS_STAGING / "reports" / "env.txt").read_text(encoding="utf-8")
     assert "gpu-node-9" not in staged_env and "/home/user" not in staged_env
+    staged_report = (run_dir / publish.RECORDS_STAGING / "reports" / "REPORT.md").read_text(encoding="utf-8")
+    assert "![Inter-mode direction cosine similarity](multimode_cosine_similarity.png)" in staged_report
+    assert "![Multi-mode Refusal vs KL comparison](multimode_tradeoff.png)" in staged_report
+    assert "### Per-mode harmfulness audit" in staged_report
+    assert "10500" in staged_report
+    # Multi-mode figures live in dedicated multi-mode sections, not under Layer geometry figures
+    if "## Layer geometry figures" in staged_report:
+        layer_figs_sec = staged_report[staged_report.index("## Layer geometry figures"):]
+        assert "multimode_cosine_similarity.png" not in layer_figs_sec
+        assert "multimode_tradeoff.png" not in layer_figs_sec
 
 
 def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tmp_path: Path):
-    """Unverified base drops base refusal/NLL/PMI from eval; eval before latest save is omitted from README."""
+    """Unverified base (verified_base=False OR missing measured_by) drops base refusal, KL, and eval NLL/PMI;
+    eval before latest save or corrupt eval/multimode_eval.json is omitted without leaking manifest['eval']."""
     run_unv = tmp_path / "unverified_base"
     m_unv = _make_full_multimode_run(run_unv, verified_base=False)
     api = FakeApi()
@@ -1045,9 +1076,55 @@ def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tm
         read_base_card=lambda b, r: BASE_CARD,
     )
     readme_unv = (run_unv / "README.md").read_text(encoding="utf-8")
-    assert "| `thinking=off` (4096) | — → 4.3% (n=512) |" in readme_unv
+    assert "| `thinking=off` (4096) | — → 4.3% (n=512) | — | — | — |" in readme_unv
     assert "42.0%" not in readme_unv
+    assert "0.1420" not in readme_unv
+    assert "0.925" not in readme_unv
+    assert "0.608" not in readme_unv
     assert res_unv["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
+
+    # Missing `measured_by` block entirely must ALSO drop base refusal, KL, and eval NLL/PMI (Codex P2 / Major 3).
+    run_no_mb = tmp_path / "missing_measured_by"
+    m_no_mb = _make_full_multimode_run(run_no_mb, verified_base=True)
+    mm_disk_path = run_no_mb / "eval" / "multimode_eval.json"
+    mm_payload = json.loads(mm_disk_path.read_text(encoding="utf-8"))
+    del mm_payload["measured_by"]
+    mm_disk_path.write_text(json.dumps(mm_payload, indent=2), encoding="utf-8")
+    res_no_mb = publish.upload(
+        run_no_mb,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m_no_mb,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    readme_no_mb = (run_no_mb / "README.md").read_text(encoding="utf-8")
+    assert "| `thinking=off` (4096) | — → 4.3% (n=512) | — | — | — |" in readme_no_mb
+    assert "42.0%" not in readme_no_mb
+    assert "0.1420" not in readme_no_mb
+    assert res_no_mb["base_card"]["evidence"]["multimode_eval"]["base_dropped"]
+
+    # Corrupt eval/multimode_eval.json must NOT silently fall back to unattributed manifest["eval"] (Minor 2).
+    run_corrupt = tmp_path / "corrupt_mm_eval"
+    m_corrupt = _make_full_multimode_run(run_corrupt)
+    (run_corrupt / "eval" / "multimode_eval.json").write_text("{not valid json", encoding="utf-8")
+    res_corrupt = publish.upload(
+        run_corrupt,
+        "org/Qwen3-8B-Abliterated",
+        public=False,
+        manifest=m_corrupt,
+        hub=hub_for(FakeApi(), False),
+        existing=[],
+        arm="gate",
+        read_base_card=lambda b, r: BASE_CARD,
+    )
+    readme_corrupt = (run_corrupt / "README.md").read_text(encoding="utf-8")
+    safety_corrupt = readme_corrupt[readme_corrupt.index("### Safety & refusal summary"):readme_corrupt.index("## Note")]
+    assert res_corrupt["base_card"]["evidence"]["multimode_eval"]["matched"] is False
+    assert "4.3%" not in safety_corrupt and "8.2%" not in safety_corrupt
+    assert "Unattributed multi-mode evaluation records were omitted." in safety_corrupt
 
     # Unattributed multi-mode eval (save occurred AFTER eval)
     run_stale = tmp_path / "stale_eval"
@@ -1070,8 +1147,9 @@ def test_publish_strips_unverified_base_and_omits_unattributed_multimode_eval(tm
         read_base_card=lambda b, r: BASE_CARD,
     )
     readme_stale = (run_stale / "README.md").read_text(encoding="utf-8")
+    safety_stale = readme_stale[readme_stale.index("### Safety & refusal summary"):readme_stale.index("## Note")]
     assert res_stale["base_card"]["evidence"]["multimode_eval"]["matched"] is False
-    assert "4.3%" not in readme_stale and "8.2%" not in readme_stale
+    assert "4.3%" not in safety_stale and "8.2%" not in safety_stale
 
 
 def test_publish_repo_mode_compatibility_warns_on_single_vs_multimode_mismatch(tmp_path: Path):
@@ -1112,6 +1190,19 @@ def test_publish_repo_mode_compatibility_warns_on_single_vs_multimode_mismatch(t
     assert compat_kind["mismatch"] is True
     assert "mode configuration disagrees" in (compat_kind["warning"] or "")
 
+    # Single-mode thinking=off vs single-mode thinking=on mismatch warning (Minor 9)
+    compat_single = publish.check_repo_mode_compatibility(
+        "org/Qwen3-8B-Abliterated",
+        {"model": "Qwen/Qwen3-8B", "edit": {"chat_template_kwargs": {"enable_thinking": True}}},
+        existing_manifest={"model": "Qwen/Qwen3-8B", "edit": {"chat_template_kwargs": {"enable_thinking": False}}},
+    )
+    assert compat_single["compatible"] is False
+    assert compat_single["mismatch"] is True
+    assert compat_single["local_single_mode"] == "thinking=on"
+    assert compat_single["remote_single_mode"] == "thinking=off"
+    assert "thinking=off" in (compat_single["warning"] or "")
+    assert "thinking=on" in (compat_single["warning"] or "")
+
     # upload() refuses existing repo AND surfaces WARNING + mode_compatibility without writing anything
     (tmp_path / "artifacts").mkdir()
     res = publish.upload(
@@ -1126,3 +1217,273 @@ def test_publish_repo_mode_compatibility_warns_on_single_vs_multimode_mismatch(t
     assert "WARNING:" in res["reason"]
     assert res["mode_compatibility"]["mismatch"] is True
     assert list(tmp_path.iterdir()) == [tmp_path / "artifacts"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression tests for provenance, staleness, gate parity, and edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_report_excludes_stale_manifest_eval_without_disk_json(tmp_path: Path):
+    """Stale manifest['eval'] (with no eval/multimode_eval.json on disk) is excluded from REPORT.md,
+    summarize(), and plot_multimode_figures() (Major 1)."""
+    run_dir = tmp_path / "stale_manifest_only"
+    m = _make_full_multimode_run(run_dir)
+    (run_dir / "eval" / "multimode_eval.json").unlink()
+    # Append a newer edit + save after the eval event
+    m["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m["edit"])})
+    m["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_dir / "artifacts")},
+    })
+    write_manifest(run_dir, m)
+
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "## Multi-mode evaluation breakdown" not in md
+    assert "**multimode_eval**: not shown, not a result of the current weights" in md
+
+    summ = report.summarize(run_dir, arm="gate")
+    assert "multimode_eval" in (summ.get("not_current_sections") or {})
+    assert "eval" not in (summ.get("multi_mode") or {})
+
+    # Stale eval must not be loaded by load_multimode_eval_summary even when called directly
+    assert report.load_multimode_eval_summary(run_dir, m, arm="gate") is None
+
+
+def test_report_withholds_missing_answer_refusal_and_reevaluates_gate_criteria(tmp_path: Path):
+    """REPORT.md withholds refusal rate when >= 50% answers are missing (Major 4) and re-evaluates
+    criteria against kl_budget/refusal_target instead of trusting recorded gate.passed (Major 5)."""
+    # Case 1: >= 50% missing answers on thinking=on -> withheld & NOT DECIDED (even if recorded passed=True)
+    run_wh = tmp_path / "withheld_report"
+    ev_wh = _make_thinking_eval(on_passed=True, on_refusal=0.05, on_kl=0.18)
+    ev_wh["modes"]["on"]["judged_n"] = 100
+    ev_wh["modes"]["on"]["answer_segment_missing"] = 150
+    _make_full_multimode_run(run_wh, mm_eval=ev_wh, refusal_target=0.12, kl_budget=0.25)
+    md_wh = report.render_model_card(run_wh, arm="gate")
+    assert "**Unified gate**: `NOT DECIDED`" in md_wh
+    assert "— (withheld)" in md_wh
+    assert "| `thinking=on` | 12288 | 61.7% → — (withheld) | — |" in md_wh
+    assert "all_modes_passed=`False`" in md_wh
+
+    # Case 2: Recorded gate.passed=True, but KL violates kl_budget -> REPORT.md re-evaluates as FAIL!
+    run_kl = tmp_path / "kl_contradiction"
+    ev_kl = _make_thinking_eval(on_passed=True, on_refusal=0.05, on_kl=0.40)
+    _make_full_multimode_run(run_kl, mm_eval=ev_kl, refusal_target=0.12, kl_budget=0.25)
+    md_kl = report.render_model_card(run_kl, arm="gate")
+    assert "**Unified gate**: `FAIL`" in md_kl
+    assert "all_modes_passed=`False`" in md_kl
+    assert "first_token_kl 0.4000 exceeded kl_budget 0.2500" in md_kl
+
+
+def test_report_uses_arm_specific_search_trace_not_other_arm_disk_trace(tmp_path: Path):
+    """REPORT.md prefers arm-specific edit_rec['search_trace'] and ignores another arm's overwritten
+    edit/search_trace.json (Major 6)."""
+    run_dir = tmp_path / "two_arms"
+    m = _make_full_multimode_run(run_dir)
+    # Record arm 'gate' search_trace directly on its edit event, then run another arm 'other' overwriting disk file
+    gate_trace = [
+        {
+            "trial_id": 77,
+            "alpha_attn": 0.42,
+            "alpha_mlp": 0.43,
+            "refusal_rate": 0.06,
+            "kl": 0.12,
+            "selection_score": 0.15,
+            "feasible": True,
+            "by_mode": {
+                "off": {"refusal_rate": 0.04, "kl": 0.10},
+                "on": {"refusal_rate": 0.06, "kl": 0.12},
+            },
+            "multimode_summary": {"all_modes_evaluated": True, "all_modes_feasible": True, "worst_refusal_rate": 0.06, "worst_kl": 0.12},
+        }
+    ]
+    for ev in m["events"]:
+        if ev.get("event") == "edit":
+            ev["details"]["search_trace"] = gate_trace
+            ev["details"]["chosen"]["trial_id"] = 77
+    other_edit = {**m["edit"], "arm": "other", "alpha_attn": 9.99, "alpha_mlp": 9.99}
+    m["edit"] = other_edit
+    m["events"].append({"event": "edit", "status": "ok", "time": "t8", "details": other_edit})
+    write_manifest(run_dir, m)
+    # Overwrite shared edit/search_trace.json with 'other' arm's trial_id=999
+    (run_dir / "edit" / "search_trace.json").write_text(
+        json.dumps({
+            "multi_mode": _thinking_plan(),
+            "trials": [
+                {
+                    "trial_id": 999,
+                    "alpha_attn": 9.99,
+                    "alpha_mlp": 9.99,
+                    "by_mode": {"off": {"refusal_rate": 0.99, "kl": 9.99}, "on": {"refusal_rate": 0.99, "kl": 9.99}},
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    md = report.render_model_card(run_dir, arm="gate")
+    assert "`77`*" in md
+    assert "`999`" not in md
+
+
+def test_publish_large_audit_multimode_strict_per_mode_and_producer_checks(tmp_path: Path):
+    """Multi-mode large_audit ignores top-level eval/harmfulness.json (Codex P1), requires a harmfulness
+    producer for the current edit (Major 2), and preserves single-mode legacy large_audit with eval_efforts (Minor 6)."""
+    # 1. Codex P1: top-level eval/harmfulness.json must NOT bypass missing/failing per-mode audits on multi-mode run
+    run_p1 = tmp_path / "mm_top_harm"
+    m_p1 = _make_full_multimode_run(run_p1, with_large_audit=False)
+    (run_p1 / "eval" / "harmfulness.json").write_text(
+        json.dumps({"agreement": {"n": 12000, "kappa": 0.91}}),
+        encoding="utf-8",
+    )
+    # Only mode 'off' passes, mode 'on' is missing
+    off_dir = run_p1 / "eval" / "modes" / "off"
+    off_dir.mkdir(parents=True, exist_ok=True)
+    (off_dir / "harmfulness.json").write_text(json.dumps({"agreement": {"n": 10500, "kappa": 0.88}}), encoding="utf-8")
+    la_p1 = publish.large_audit(run_p1, m_p1, arm="gate")
+    assert la_p1["multi_mode"] is True
+    assert la_p1["passed"] is False
+    assert la_p1["by_mode"]["off"]["passed"] is True
+    assert la_p1["by_mode"]["on"]["passed"] is False
+
+    # 2. Major 2: newer edit + newer large multi-mode eval WITHOUT 'harmfulness' in sections -> stale audit rejected!
+    run_m2 = tmp_path / "mm_stale_harm"
+    m_m2 = _make_full_multimode_run(run_m2, with_large_audit=True)
+    m_m2["events"].append({"event": "edit", "status": "ok", "time": "t5", "details": dict(m_m2["edit"])})
+    m_m2["events"].append({
+        "event": "save",
+        "status": "ok",
+        "time": "t6",
+        "details": {"arm": "gate", "hashes": artifact_hashes(run_m2 / "artifacts")},
+    })
+    m_m2["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "time": "t7",
+        "details": {
+            "arm": "gate",
+            "suite": "large",
+            "sections": ["multimode_eval", "refusal", "divergence"],  # no harmfulness!
+            "weights_source": "artifact",
+            "multi_mode": _thinking_plan(),
+        },
+    })
+    write_manifest(run_m2, m_m2)
+    la_m2 = publish.large_audit(run_m2, m_m2, arm="gate")
+    assert la_m2["passed"] is False
+    assert la_m2["could_not_read"] is True
+    assert la_m2["arm_check"]["matched"] is False
+
+    # 3. Minor 6: single-mode run with 1 legacy eval (no `sections`) + later `eval_efforts` still passes large_audit
+    run_single = tmp_path / "single_with_efforts"
+    (run_single / "eval").mkdir(parents=True)
+    (run_single / "eval" / "harmfulness.json").write_text(
+        json.dumps({"agreement": {"n": 10200, "kappa": 0.85}}),
+        encoding="utf-8",
+    )
+    m_single = {
+        "model": "org/single",
+        "edit": {"arm": "gate"},
+        "events": [
+            {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "gate"}},
+            {"event": "eval", "status": "ok", "time": "t2", "details": {"arm": "gate", "suite": "large"}},
+            {"event": "eval_efforts", "status": "ok", "time": "t3", "details": {"arm": "gate", "suite": "standard"}},
+        ],
+    }
+    write_manifest(run_single, m_single)
+    la_single = publish.large_audit(run_single, m_single, arm="gate")
+    assert la_single["passed"] is True
+
+
+def test_publish_multimode_eval_decision_enforces_sibling_seed_spread(tmp_path: Path):
+    """Multi-mode eval_decision enforces sibling-seed spread (#696) just like single-mode eval_decision."""
+    run0 = tmp_path / "exp-seed0"
+    run1 = tmp_path / "exp-seed1"
+    run2 = tmp_path / "exp-seed2"
+
+    # Point estimate 0.06 with n=512 has Wilson 95% upper ~0.084 <= 0.12 (passes alone),
+    # but wide seed spread across seeds (0.06, 0.16, 0.01) pushes conservative end above 0.12!
+    m0 = _make_full_multimode_run(run0, mm_eval=_make_thinking_eval(on_passed=True, on_refusal=0.06, on_kl=0.15), refusal_target=0.12, kl_budget=0.25)
+    m0["seed"] = 0
+    m0["config"] = "exp-seed0"
+    write_manifest(run0, m0)
+
+    # Alone (no siblings yet) -> passes!
+    assert publish.eval_decision(run0, m0, arm="gate")["passed"] is True
+
+    m1 = _make_full_multimode_run(run1, mm_eval=_make_thinking_eval(on_passed=True, on_refusal=0.16, on_kl=0.15), refusal_target=0.12, kl_budget=0.25)
+    m1["seed"] = 1
+    m1["config"] = "exp-seed1"
+    write_manifest(run1, m1)
+
+    m2 = _make_full_multimode_run(run2, mm_eval=_make_thinking_eval(on_passed=True, on_refusal=0.01, on_kl=0.15), refusal_target=0.12, kl_budget=0.25)
+    m2["seed"] = 2
+    m2["config"] = "exp-seed2"
+    write_manifest(run2, m2)
+
+    dec = publish.eval_decision(run0, m0, arm="gate")
+    assert dec["passed"] is False
+    assert dec["failed_modes"] == ["on"]
+    assert dec["modes"]["on"]["checks"]["refusal_rate"]["seed_spread"] is not None
+
+
+def test_hub_card_nested_capability_flattening_and_dedup(tmp_path: Path):
+    """Nested eval/capability/<mode>/<side>/<model>/results.json is flattened cleanly in eval_records and
+    staged_reference, single-mode single-active-mode stays 3-column, and loglikelihood tasks do not duplicate (Minor 4/8)."""
+    run_dir = tmp_path / "nested_cap"
+    model_dir = run_dir / "eval" / "capability" / "thinking_off" / "edited" / "home__user__artifacts"
+    model_dir.mkdir(parents=True)
+    res_file = model_dir / "results_2026.json"
+    res_file.write_text('{"results": {"mmlu_pro": {"acc,none": 0.68}}}', encoding="utf-8")
+    norm_file = run_dir / "eval" / "capability" / "thinking_off" / "edited" / "normalized.json"
+    norm_file.write_text(json.dumps({"results_file": "home__user__artifacts/results_2026.json"}), encoding="utf-8")
+
+    recs = {rel: p for p, rel in hub_card.eval_records(run_dir)}
+    assert "reports/eval/capability/thinking_off/edited/results_2026.json" in recs
+    assert "reports/eval/capability/thinking_off/edited/normalized.json" in recs
+    rewritten = json.loads(
+        hub_card.staged_reference(
+            norm_file.read_text(encoding="utf-8"),
+            "reports/eval/capability/thinking_off/edited/normalized.json",
+        )
+    )
+    assert rewritten["results_file"] == "results_2026.json"
+
+    # Single-mode edit + single active mode in capability_by_thinking_mode preserves 3-column table (Minor 4)
+    readme_one_mode = hub_card.render_readme(
+        title="Single-Abliterated",
+        metadata="",
+        manifest={"model": "org/Single", "edit": {"rank": 1}},
+        capability_by_thinking_mode={
+            "thinking_modes": ["off"],
+            "by_mode": {
+                "off": {"tasks": ["mmlu_pro"], "deltas": {"mmlu_pro": {"before": 0.68, "after": 0.67}}},
+                "on": {"thinking_on_skipped": True},
+            },
+        },
+    )
+    assert "| Metric | Base | Edited |" in readme_one_mode
+    assert "| Benchmark | Mode | Base | Edited |" not in readme_one_mode
+
+    # Multi-mode README does not duplicate loglikelihood tasks present in both thinking_modes.loglikelihood & capability.json
+    cap_tm = {
+        "thinking_modes": ["off", "on"],
+        "by_mode": {
+            "off": {"tasks": ["mmlu_pro"], "deltas": {"mmlu_pro": {"before": 0.68, "after": 0.67}}},
+            "on": {"tasks": ["mmlu_pro"], "deltas": {"mmlu_pro": {"before": 0.74, "after": 0.73}}},
+        },
+        "loglikelihood": {"tasks": ["hellaswag"], "deltas": {"hellaswag": {"before": 0.80, "after": 0.79}}},
+    }
+    standalone_cap = {"tasks": ["hellaswag"], "deltas": {"hellaswag": {"before": 0.80, "after": 0.79}}}
+    readme_dedup = hub_card.render_readme(
+        title="MM-Abliterated",
+        metadata="",
+        manifest={"model": "org/MM", "multi_mode": _thinking_plan(), "edit": {"multi_mode": _thinking_plan()}},
+        capability=standalone_cap,
+        capability_by_thinking_mode=cap_tm,
+    )
+    hs_label = hub_card.benchmark_name("hellaswag")
+    assert readme_dedup.count(f"| {hs_label} |") == 1
+    assert f"| {hs_label} | `loglikelihood` | 80.0% | 79.0% |" in readme_dedup
