@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import yaml
 
 from ablator import backend, backend_trial, timing
 from ablator.evaluate.dace_diagnostics import (
@@ -216,12 +217,31 @@ class DummyHybridLinearAttentionCausalLM(DummySwiGLUCausalLM):
         self.model.layers[1].linear_attn = nn.Linear(12, 12, bias=False)
 
 
-class DummyLFM2ConvHybridCausalLM(DummySwiGLUCausalLM):
-    def __init__(self) -> None:
-        super().__init__(num_layers=3)
-        self.config.layer_types = ["conv", "full_attention", "conv"]
-        self.model.layers[0].conv = nn.Conv1d(12, 12, kernel_size=3, padding=1)
-        self.model.layers[2].conv = nn.Conv1d(12, 12, kernel_size=3, padding=1)
+class DummyLFM2ConvHybridCausalLM(nn.Module):
+    """LFM2-style conv + full_attention hybrid with feed_forward.{w1, w3, w2} and SiLU."""
+
+    def __init__(self, d_model: int = 12, d_inter: int = 16) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_act="silu",
+            layer_types=["conv", "full_attention", "conv"],
+        )
+        self.model = nn.Module()
+        layers = []
+        for idx in range(3):
+            layer = nn.Module()
+            if idx in (0, 2):
+                layer.conv = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1)
+            else:
+                layer.self_attn = DummyCausalAttention(d_model)
+            ff = nn.Module()
+            ff.w1 = nn.Linear(d_model, d_inter)
+            ff.w3 = nn.Linear(d_model, d_inter)
+            ff.w2 = nn.Linear(d_inter, d_model)
+            ff.act_fn = nn.SiLU()
+            layer.feed_forward = ff
+            layers.append(layer)
+        self.model.layers = nn.ModuleList(layers)
 
 
 class SimpleWhitespaceTokenizer:
@@ -441,7 +461,27 @@ def test_dace_asymmetric_lengths_eos_exclusion_multi_candidate_and_nonfinite_gua
     )
     assert math.isfinite(multi_report.mean_behavioral_margin)
 
-    # Non-finite logits must raise ValueError cleanly rather than producing -inf/NaN reports.
+    # Non-target vocab entries masked with -inf are allowed; +inf / NaN / target -inf fail closed!
+    m_masked = copy.deepcopy(m_edit)
+    with torch.no_grad():
+        # Vocab token 30 is NOT in prompt, pos_seq, or neg_seq -> masking it to -inf must work cleanly.
+        m_masked.lm_head.weight[30].zero_()
+
+    orig_fwd = m_masked.forward
+
+    def _masked_fwd(input_ids, attention_mask=None, use_cache=False):
+        out = orig_fwd(input_ids, attention_mask=attention_mask, use_cache=use_cache)
+        logits = out.logits.clone()
+        logits[..., 30] = float("-inf")
+        return SimpleNamespace(logits=logits)
+
+    m_masked.forward = _masked_fwd  # type: ignore[method-assign]
+    masked_rep = diagnose_dace_side_effect_neurons(
+        m0, m_masked, [pair], layer_fraction=2.0 / 3.0, eos_token_id=eos_id
+    )
+    assert math.isfinite(masked_rep.mean_behavioral_margin)
+
+    # Non-finite +inf logits (or -inf on a target continuation token) must raise ValueError cleanly.
     m_bad = copy.deepcopy(m_edit)
     with torch.no_grad():
         m_bad.lm_head.weight[20].fill_(float("inf"))
@@ -572,8 +612,11 @@ def test_dace_eq6_causal_verification_prefill_plus_steps_and_module_validation()
     assert suppress["max_post_exit_restore_diff"] <= 1e-6
     assert suppress["design_boundary"] == build_dace_design_boundary(max_intervention_steps=16)
     assert suppress["design_boundary"]["eq6_max_intervention_steps"] == 16
+    assert "first 16 decoding steps" in suppress["design_boundary"]["coherence_degradation_warning"]
     assert suppress["hook"]["prompt_length"] is None
     assert suppress["hook"]["prompt_lengths"] == [4] * 6
+    assert suppress["hook"]["prefill_applied"] is True
+    assert suppress["hook"]["decode_steps_applied"] > 0
     assert suppress["hook"]["total_applied_calls"] == 12  # 6 pairs * (pos + neg)
 
     # Amplifying with positive lambda increases margin.
@@ -602,14 +645,35 @@ def test_dace_eq6_causal_verification_prefill_plus_steps_and_module_validation()
     assert all(d > 1e-3 for d in step_diffs[:4])
     assert all(d == 0.0 for d in step_diffs[4:])
 
+    # include_prefill=False MUST skip call 0 (prefill) and apply strictly to decode calls 1..3!
+    with dace_activation_intervention(
+        m_edit, top_neuron, lam=-2.0, max_intervention_steps=3, include_prefill=False
+    ) as state_no_pf:
+        with torch.no_grad():
+            step_diffs_no_pf = []
+            for _ in range(7):
+                cur_logits = m_edit(sample_ids).logits
+                step_diffs_no_pf.append(float((cur_logits - baseline_logits).abs().max().item()))
+        assert state_no_pf.prefill_applied is False
+        assert state_no_pf.decode_steps_applied == 3
+        assert state_no_pf.steps_applied == 3
+        assert state_no_pf.steps_skipped == 4  # call 0 (prefill) + calls 4, 5, 6
+
+    assert step_diffs_no_pf[0] == 0.0
+    assert all(d > 1e-3 for d in step_diffs_no_pf[1:4])
+    assert all(d == 0.0 for d in step_diffs_no_pf[4:])
+
     # After context exit, hooks are gone and forward matches baseline bit-for-bit.
     with torch.no_grad():
         after_logits = m_edit(sample_ids).logits
     assert torch.equal(after_logits, baseline_logits)
 
-    # Full-sequence forward with prompt_length=3, max_intervention_steps=2 shifts prefill (0..2) + 2 decode tokens (3..4).
+    # Full-sequence forward with prompt_length=3, max_intervention_steps=2:
+    # - include_prefill=True shifts prefill (0..2) + 2 decode tokens (3..4); 5..7 untouched.
+    # - include_prefill=False skips prefill (0..2), shifts ONLY decode tokens (3..4); 5..7 untouched.
     long_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
     captured_mod: list[torch.Tensor] = []
+    captured_mod_no_pf: list[torch.Tensor] = []
     captured_base: list[torch.Tensor] = []
     mod_down = m_edit.get_submodule("model.layers.2.mlp.down_proj")
     with torch.no_grad():
@@ -620,18 +684,37 @@ def test_dace_eq6_causal_verification_prefill_plus_steps_and_module_validation()
             h_base.remove()
 
     with dace_activation_intervention(
-        m_edit, top_neuron, lam=-2.0, max_intervention_steps=2, prompt_length=3
-    ):
+        m_edit, top_neuron, lam=-2.0, max_intervention_steps=2, prompt_length=3, include_prefill=True
+    ) as st_full:
         with torch.no_grad():
             h_mod = mod_down.register_forward_pre_hook(lambda _m, a: captured_mod.append(a[0].detach().clone()))
             try:
                 m_edit(long_ids)
             finally:
                 h_mod.remove()
+        assert st_full.prefill_applied is True
+        assert st_full.decode_steps_applied == 2
 
     delta_seq = (captured_mod[0] - captured_base[0])[0, :, top_neuron[0].neuron_index]
     assert torch.all(delta_seq[:5].abs() > 1e-3)
     assert torch.all(delta_seq[5:] == 0.0)
+
+    with dace_activation_intervention(
+        m_edit, top_neuron, lam=-2.0, max_intervention_steps=2, prompt_length=3, include_prefill=False
+    ) as st_full_no_pf:
+        with torch.no_grad():
+            h_mod2 = mod_down.register_forward_pre_hook(lambda _m, a: captured_mod_no_pf.append(a[0].detach().clone()))
+            try:
+                m_edit(long_ids)
+            finally:
+                h_mod2.remove()
+        assert st_full_no_pf.prefill_applied is False
+        assert st_full_no_pf.decode_steps_applied == 2
+
+    delta_seq_no_pf = (captured_mod_no_pf[0] - captured_base[0])[0, :, top_neuron[0].neuron_index]
+    assert torch.all(delta_seq_no_pf[:3] == 0.0)
+    assert torch.all(delta_seq_no_pf[3:5].abs() > 1e-3)
+    assert torch.all(delta_seq_no_pf[5:] == 0.0)
 
 
 def test_dace_gradient_matches_finite_differences_and_consistency_penalty():
@@ -1115,19 +1198,54 @@ def test_lightspeed_numerical_fail_closed_silent_downcast_and_fp16_canary(monkey
     assert canary_rec["fp16_canary_audit"]["passed"] is False  # caught by 2^16+ canary!
     assert canary_rec["accepted"] is False
 
+    # 5. Default expected_dtype=None MUST default to reference.dtype (rejecting FP32 -> FP16 downcast fail-closed!).
+    ref_f32 = normal_x.to(torch.float32)
+
+    def _ref_f32_fn():
+        clk["i"] += 1
+        clk["t"] += 10.0 + (0.05 if clk["i"] % 2 else -0.05)
+        return ref_f32
+
+    def _cand_fp16_downgrade():
+        clk["i"] += 1
+        clk["t"] += 5.0 + (0.04 if clk["i"] % 2 else -0.04)
+        return ref_f32.to(torch.float16)
+
+    default_dt_rec = backend_trial.run_lightspeed_comparison(
+        _ref_f32_fn,
+        _cand_fp16_downgrade,
+        n_pairs=6,
+        warmup=1,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=None,  # default!
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert default_dt_rec["verdict"] == "faster"
+    assert default_dt_rec["numerical_audit"]["expected_dtype"] == "torch.float32"
+    assert default_dt_rec["numerical_audit"]["expected_dtype_inferred_from_reference"] is True
+    assert default_dt_rec["numerical_audit"]["silent_downcast_detected"] is True
+    assert default_dt_rec["numerical_audit"]["passed"] is False
+    assert default_dt_rec["accepted"] is False
+
 
 def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutation(monkeypatch):
     orig_tf32 = torch.backends.cuda.matmul.allow_tf32
+    orig_fp32_generic = torch.backends.fp32_precision
     orig_fp32_prec = torch.backends.cuda.matmul.fp32_precision
     orig_fp16_red = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     orig_fp16_acc = torch.backends.cuda.matmul.allow_fp16_accumulation
     orig_flash_sdp = torch.backends.cuda.flash_sdp_enabled()
+    orig_math_red_sdp = torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()
     orig_cudnn_det = torch.backends.cudnn.deterministic
     orig_cudnn_bench = torch.backends.cudnn.benchmark
+    orig_mkldnn_en = torch.backends.mkldnn.enabled
+    orig_autocast_cpu = torch.is_autocast_enabled("cpu")
     orig_threads = torch.get_num_threads()
     orig_grad = torch.is_grad_enabled()
     orig_default_dtype = torch.get_default_dtype()
     orig_default_device = torch.get_default_device()
+    orig_mode_stack_len = len(torch.overrides._get_current_function_mode_stack())
 
     torch.manual_seed(314159)
     saved_state = torch.random.get_rng_state().clone()
@@ -1135,12 +1253,16 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     torch.random.set_rng_state(saved_state)
 
     with timing.DeviceStateIsolation(sync_cuda=False) as iso:
-        torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
+        torch.backends.fp32_precision = "tf32"
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = not orig_fp16_red
         torch.backends.cuda.matmul.allow_fp16_accumulation = not orig_fp16_acc
         torch.backends.cuda.enable_flash_sdp(not orig_flash_sdp)
+        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(not orig_math_red_sdp)
         torch.backends.cudnn.deterministic = not orig_cudnn_det
         torch.backends.cudnn.benchmark = not orig_cudnn_bench
+        torch.backends.mkldnn.enabled = not orig_mkldnn_en
+        torch.set_autocast_enabled("cpu", not orig_autocast_cpu)
+        torch.set_flush_denormal(True)
         torch.set_num_threads(1 if orig_threads != 1 else 2)
         torch.set_grad_enabled(not orig_grad)
         torch.set_default_dtype(torch.float64 if orig_default_dtype != torch.float64 else torch.float32)
@@ -1151,35 +1273,57 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
     assert iso.report["device_state_restored"] is True
     assert iso.report["restore_errors"] == []
     for field_name in (
-        "cuda.matmul.allow_tf32",
+        "backends.fp32_precision",
         "cuda.matmul.allow_fp16_reduced_precision_reduction",
         "cuda.matmul.allow_fp16_accumulation",
         "cuda.sdp.flash",
+        "cuda.sdp.fp16_bf16_reduction_math",
         "cudnn.deterministic",
         "cudnn.benchmark",
+        "mkldnn.enabled",
+        "autocast.cpu.enabled",
+        "flush_denormal",
         "num_threads",
         "grad_enabled",
         "default_dtype",
         "default_device",
+        "default_device_mode_active",
         "cpu_rng_state",
     ):
         assert field_name in iso.report["mutated_fields"]
 
-    # Every single flag (including PyTorch 2.15 fp32_precision='none'!) and RNG must be bit-exact restored.
+    # Every single flag (including new fp32_precision API AND zero DeviceContext mode stack!) must be restored.
+    assert torch.backends.fp32_precision == orig_fp32_generic
     assert torch.backends.cuda.matmul.allow_tf32 == orig_tf32
     assert torch.backends.cuda.matmul.fp32_precision == orig_fp32_prec
     assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction == orig_fp16_red
     assert torch.backends.cuda.matmul.allow_fp16_accumulation == orig_fp16_acc
     assert torch.backends.cuda.flash_sdp_enabled() == orig_flash_sdp
+    assert torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed() == orig_math_red_sdp
     assert torch.backends.cudnn.deterministic == orig_cudnn_det
     assert torch.backends.cudnn.benchmark == orig_cudnn_bench
+    assert torch.backends.mkldnn.enabled == orig_mkldnn_en
+    assert torch.is_autocast_enabled("cpu") == orig_autocast_cpu
+    assert float((torch.tensor(1e-40, dtype=torch.float32) * 1.0).item()) != 0.0
     assert torch.get_num_threads() == orig_threads
     assert torch.is_grad_enabled() == orig_grad
     assert torch.get_default_dtype() == orig_default_dtype
     assert torch.get_default_device() == orig_default_device
+    assert len(torch.overrides._get_current_function_mode_stack()) == orig_mode_stack_len
     assert torch.equal(torch.rand(5), expected_next)
 
-    # A faster candidate that mutates precision flags (allow_tf32) MUST be restored AND REJECTED (Lightspeed §3.4)!
+    # Also verify legacy torch.set_float32_matmul_precision("high") restores cleanly with ZERO RuntimeError!
+    with timing.DeviceStateIsolation(sync_cuda=False) as iso_leg:
+        torch.set_float32_matmul_precision("high")
+    assert iso_leg.report["device_state_restored"] is True
+    assert iso_leg.report["restore_errors"] == []
+    assert "float32_matmul_precision" in iso_leg.report["execution_mutated_fields"]
+    assert torch.get_float32_matmul_precision() == "highest"
+    assert torch.backends.cuda.matmul.allow_tf32 is False
+    assert torch.backends.mkldnn.matmul.fp32_precision in ("none", "ieee")
+
+    # A faster candidate mutating new-API torch.backends.fp32_precision="tf32" OR warmup-only cudnn.benchmark
+    # MUST be restored AND REJECTED (Lightspeed §3.4)!
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(timing, "_cuda_visible_uuids_from_torch", lambda: None)
     override_csv = _smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"
@@ -1191,34 +1335,62 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
         clk["t"] += 10.0 + (0.04 if clk["i"] % 2 else -0.04)
         return ref_t
 
-    def _mutating_cand_fn():
+    def _new_api_mutating_cand():
         clk["i"] += 1
         clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
-        torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
+        torch.backends.fp32_precision = "tf32"
         return ref_t.to(torch.bfloat16)
 
     manifest: dict[str, Any] = {}
     rej = backend_trial.run_lightspeed_comparison(
         _ref_fn,
-        _mutating_cand_fn,
+        _new_api_mutating_cand,
         n_pairs=6,
         warmup=1,
         sync_cuda=False,
         timer=lambda: clk["t"],
         expected_dtype=torch.bfloat16,
         clock_query_runner=_fake_smi_runner(override_csv),
-        enable_background_clock_sampling=False,
         manifest=manifest,
         trial_name="mutating_trial",
     )
     assert rej["verdict"] == "faster"
     assert rej["device_state"]["device_state_restored"] is True
-    assert "cuda.matmul.allow_tf32" in rej["device_state"]["execution_mutated_fields"]
-    assert torch.backends.cuda.matmul.allow_tf32 == orig_tf32
-    assert torch.backends.cuda.matmul.fp32_precision == orig_fp32_prec
+    assert "backends.fp32_precision" in rej["device_state"]["execution_mutated_fields"]
+    assert torch.backends.fp32_precision == orig_fp32_generic
     assert rej["accepted"] is False
     assert any("precision state" in r for r in rej["rejection_reasons"])
     assert "mutating_trial" in manifest["backend_trials"]
+    # Verify YAML dump contains NO shared anchors (&id / *id).
+    dumped = yaml.safe_dump(manifest)
+    assert "&id" not in dumped and "*id" not in dumped
+
+    # Warmup-only state mutation (mutates ONLY on call 0 during warmup, clean on all measured pairs) MUST be rejected!
+    warmup_calls = [0]
+
+    def _warmup_only_mutator():
+        clk["i"] += 1
+        clk["t"] += 6.0 + (0.03 if clk["i"] % 2 else -0.03)
+        if warmup_calls[0] == 0:
+            torch.backends.cudnn.benchmark = not orig_cudnn_bench
+        warmup_calls[0] += 1
+        return ref_t.to(torch.bfloat16)
+
+    rej_warmup = backend_trial.run_lightspeed_comparison(
+        _ref_fn,
+        _warmup_only_mutator,
+        n_pairs=6,
+        warmup=2,
+        sync_cuda=False,
+        timer=lambda: clk["t"],
+        expected_dtype=torch.bfloat16,
+        clock_query_runner=_fake_smi_runner(override_csv),
+    )
+    assert rej_warmup["verdict"] == "faster"
+    assert rej_warmup["device_state"]["device_state_restored"] is True
+    assert "cudnn.benchmark" in rej_warmup["device_state"]["execution_mutated_fields"]
+    assert rej_warmup["device_state"]["per_call_mutations"][0]["phase"] == "warmup"
+    assert rej_warmup["accepted"] is False
 
     # Clean faster candidate (no execution flag mutations) IS accepted!
     def _clean_cand_fn():
@@ -1235,7 +1407,6 @@ def test_lightspeed_device_state_isolation_comprehensive_and_rejects_flag_mutati
         timer=lambda: clk["t"],
         expected_dtype=torch.bfloat16,
         clock_query_runner=_fake_smi_runner(override_csv),
-        enable_background_clock_sampling=False,
     )
     assert acc["verdict"] == "faster"
     assert acc["numerical_audit"]["passed"] is True
@@ -1336,11 +1507,99 @@ def test_backend_trial_isolated_paired_comparison_and_single_engine_cli(tmp_path
         trial_name="vllm_seq16_vs_seq4",
     )
     assert isolated_rec["process_isolated_per_trial"] is True
+    assert isolated_rec["comparison_metric"] == "seconds_per_token"
     assert isolated_rec["execution_order"] == ["A", "B", "B", "A"] * 3
     assert [c["settings"]["max_num_seqs"] for c in seen_calls] == [4, 16, 16, 4] * 3
     assert isolated_rec["verdict"] == "faster"
+    assert isolated_rec["response_audit"]["pairs_audited"] == 6
     assert isolated_rec["response_audit"]["all_exact_match"] is True
     assert isolated_rec["gpu_clock_state"]["clock_locked"] is True
+    assert "in_trial_samples" not in isolated_rec["gpu_clock_state"]  # O(1) compact JSON
     assert isolated_rec["accepted"] is True
     assert "vllm_seq16_vs_seq4" in manifest["backend_trials"]
     json.dumps(isolated_rec, allow_nan=False)
+
+    # 3. require_exact_response_match=True with emit_responses=False MUST fail upfront!
+    with pytest.raises(ValueError, match="require_exact_response_match=True requires emit_responses=True"):
+        backend_trial.run_isolated_backend_comparison(
+            "dummy/model",
+            {"max_num_seqs": 4},
+            {"max_num_seqs": 16},
+            ["p1"],
+            32,
+            n_pairs=6,
+            emit_responses=False,
+            require_exact_response_match=True,
+            trial_runner=_fake_trial_child,
+        )
+
+    # 4. Candidate generating 20% fewer tokens at the SAME tokens/s throughput MUST NOT look faster!
+    t_idx = [0]
+
+    def _fewer_tokens_same_tps(model, settings, prompts, budget, **kwargs):
+        idx = t_idx[0]
+        t_idx[0] += 1
+        is_cand = settings.get("max_num_seqs") == 16
+        toks = 50 if is_cand else 64
+        jitter = 0.01 if idx % 2 == 0 else -0.01
+        tps = 64.0 + jitter  # identical throughput (~64 tok/s)!
+        sec = toks / tps     # candidate takes 0.78s vs 1.00s ONLY because it produced 22% fewer tokens!
+        return {
+            "status": "measured",
+            "tokens": toks,
+            "seconds": sec,
+            "tokens_per_s": tps,
+            "responses": ["short", "answer"] if is_cand else ["full long", "answer"],
+            "device_state": {"device_state_restored": True, "execution_mutated_fields": []},
+        }
+
+    shorter_rec = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4},
+        {"max_num_seqs": 16},
+        ["p1", "p2"],
+        32,
+        n_pairs=6,
+        trial_runner=_fewer_tokens_same_tps,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert shorter_rec["verdict"] == "indistinguishable_within_3sigma"
+    assert shorter_rec["token_count_mismatch_pairs"] == [0, 1, 2, 3, 4, 5]
+    assert shorter_rec["accepted"] is False
+
+    # 5. Per-pair response audit catches divergence on pair 0 even when pairs 1..5 match identically!
+    d_idx = [0]
+
+    def _early_diverge_child(model, settings, prompts, budget, **kwargs):
+        idx = d_idx[0]
+        d_idx[0] += 1
+        is_cand = settings.get("max_num_seqs") == 16
+        jitter = 0.015 if idx % 3 == 0 else (-0.01 if idx % 3 == 1 else 0.005)
+        sec = (0.70 if is_cand else 1.00) + jitter
+        # Pair 0 (first 2 calls, idx in (0, 1)) diverges; all later pairs match!
+        resp = ["WRONG_EARLY", "answer 2"] if (is_cand and idx < 2) else ["answer 1", "answer 2"]
+        return {
+            "status": "measured",
+            "tokens": 64,
+            "seconds": sec,
+            "tokens_per_s": 64.0 / sec,
+            "responses": resp,
+            "device_state": {"device_state_restored": True, "execution_mutated_fields": []},
+        }
+
+    early_div = backend_trial.run_isolated_backend_comparison(
+        "dummy/model",
+        {"max_num_seqs": 4},
+        {"max_num_seqs": 16},
+        ["p1", "p2"],
+        32,
+        n_pairs=6,
+        emit_responses=True,
+        require_exact_response_match=True,
+        trial_runner=_early_diverge_child,
+        clock_query_runner=_fake_smi_runner(_smi_row(app_gfx="1410", def_app_gfx="1590") + "\n"),
+    )
+    assert early_div["verdict"] == "faster"
+    assert early_div["response_audit"]["divergent_pairs"] == [0]
+    assert early_div["response_audit"]["all_exact_match"] is False
+    assert early_div["accepted"] is False

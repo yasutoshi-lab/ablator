@@ -1020,6 +1020,8 @@ def summarize_clock_state_window(
     after: Mapping[str, Any],
     *,
     in_trial_samples: Sequence[Mapping[str, Any]] | None = None,
+    retain_samples: bool = False,
+    max_retained_samples: int = 64,
 ) -> dict[str, Any]:
     """Summarize pre-, mid-, and post-trial GPU clock snapshots, flagging any SM/memory clock drift."""
     mid = [dict(s) for s in (in_trial_samples or ())]
@@ -1073,12 +1075,11 @@ def summarize_clock_state_window(
         for reason in (s.get("throttling_reasons") or ())
     })
 
-    return {
+    out: dict[str, Any] = {
         "available": any(bool(s.get("available")) for s in all_snaps),
         "before": dict(before),
         "after": dict(after),
         "in_trial_sample_count": len(mid),
-        "in_trial_samples": mid,
         "clock_locked": clock_locked,
         "sm_clock_drift_mhz": sm_drift,
         "memory_clock_drift_mhz": mem_drift,
@@ -1091,10 +1092,19 @@ def summarize_clock_state_window(
         "throttling_reasons_observed": throttling_observed,
         "warnings": warnings,
     }
+    if retain_samples:
+        out["in_trial_samples"] = mid[: max(0, int(max_retained_samples))]
+    return out
 
 
 class GPUClockMonitor:
-    """Background GPU clock monitor sampling before, during, and after a timed benchmark window (issue #1419)."""
+    """GPU clock monitor sampling before, optionally during, and after a benchmark window (issue #1419).
+
+    Defaults ``enable_background_sampling=False`` so short microbenchmarks are never perturbed by
+    periodic ``nvidia-smi`` subprocess spawns; opt in with ``enable_background_sampling=True`` (or
+    explicit ``sample_now()`` calls) for long-running trials. Streaming min/max/throttling statistics
+    stay O(1) in memory and JSON payload size regardless of trial duration.
+    """
 
     def __init__(
         self,
@@ -1103,30 +1113,70 @@ class GPUClockMonitor:
         sample_interval_s: float = 0.25,
         query_runner: Callable[..., Any] | None = None,
         harness_locked_clocks: bool | None = None,
-        enable_background_sampling: bool = True,
+        enable_background_sampling: bool = False,
+        retain_samples: bool = False,
+        max_retained_samples: int = 64,
     ) -> None:
         self.device_index = int(device_index)
         self.sample_interval_s = max(0.01, float(sample_interval_s))
         self.query_runner = query_runner
         self.harness_locked_clocks = harness_locked_clocks
         self.enable_background_sampling = bool(enable_background_sampling)
+        self.retain_samples = bool(retain_samples)
+        self.max_retained_samples = max(0, int(max_retained_samples))
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self.before: dict[str, Any] = {}
         self.after: dict[str, Any] = {}
         self.in_trial_samples: list[dict[str, Any]] = []
+        self._mid_count: int = 0
+        self._mid_sm_min: float | None = None
+        self._mid_sm_max: float | None = None
+        self._mid_mem_min: float | None = None
+        self._mid_mem_max: float | None = None
+        self._mid_available: bool = False
+        self._mid_any_locked_true: bool = False
+        self._mid_any_locked_false: bool = False
+        self._mid_any_locked_none: bool = False
+        self._mid_throttling: set[str] = set()
+        self._mid_warnings: list[str] = []
         self.summary: dict[str, Any] = {}
 
     def sample_now(self) -> dict[str, Any]:
-        """Take one synchronous mid-trial sample (thread-safe)."""
+        """Take one synchronous mid-trial sample (thread-safe, O(1) bounded memory)."""
         snap = capture_gpu_clock_state(
             self.device_index,
             query_runner=self.query_runner,
             harness_locked_clocks=self.harness_locked_clocks,
         )
         with self._lock:
-            self.in_trial_samples.append(snap)
+            self._mid_count += 1
+            if snap.get("available"):
+                self._mid_available = True
+                lk = snap.get("clock_locked")
+                if lk is True:
+                    self._mid_any_locked_true = True
+                elif lk is False:
+                    self._mid_any_locked_false = True
+                else:
+                    self._mid_any_locked_none = True
+            sm = _finite_float(snap.get("sm_clock_mhz"))
+            if sm is not None:
+                self._mid_sm_min = sm if self._mid_sm_min is None else min(self._mid_sm_min, sm)
+                self._mid_sm_max = sm if self._mid_sm_max is None else max(self._mid_sm_max, sm)
+            mem = _finite_float(snap.get("memory_clock_mhz"))
+            if mem is not None:
+                self._mid_mem_min = mem if self._mid_mem_min is None else min(self._mid_mem_min, mem)
+                self._mid_mem_max = mem if self._mid_mem_max is None else max(self._mid_mem_max, mem)
+            for reason in snap.get("throttling_reasons") or ():
+                self._mid_throttling.add(str(reason))
+            for w in snap.get("warnings") or ():
+                ws = str(w)
+                if ws not in self._mid_warnings:
+                    self._mid_warnings.append(ws)
+            if self.retain_samples and len(self.in_trial_samples) < self.max_retained_samples:
+                self.in_trial_samples.append(snap)
         return snap
 
     def _poll_loop(self) -> None:
@@ -1156,12 +1206,75 @@ class GPUClockMonitor:
             harness_locked_clocks=self.harness_locked_clocks,
         )
         with self._lock:
-            samples_copy = list(self.in_trial_samples)
-        self.summary = summarize_clock_state_window(
-            self.before,
-            self.after,
-            in_trial_samples=samples_copy,
-        )
+            base = summarize_clock_state_window(self.before, self.after)
+            sm_vals = [v for v in (base["sm_clock_min_mhz"], base["sm_clock_max_mhz"], self._mid_sm_min, self._mid_sm_max) if v is not None]
+            mem_vals = [v for v in (base["memory_clock_min_mhz"], base["memory_clock_max_mhz"], self._mid_mem_min, self._mid_mem_max) if v is not None]
+            sm_min = min(sm_vals) if sm_vals else None
+            sm_max = max(sm_vals) if sm_vals else None
+            sm_range = (sm_max - sm_min) if (sm_min is not None and sm_max is not None) else None
+            mem_min = min(mem_vals) if mem_vals else None
+            mem_max = max(mem_vals) if mem_vals else None
+            mem_range = (mem_max - mem_min) if (mem_min is not None and mem_max is not None) else None
+
+            warnings = list(base["warnings"])
+            for w in self._mid_warnings:
+                if w not in warnings:
+                    warnings.append(w)
+            if sm_range is not None and sm_range > 1.0:
+                msg = (
+                    f"GPU SM clock varied during trial window (min={sm_min:.1f} MHz, max={sm_max:.1f} MHz, "
+                    f"range={sm_range:.1f} MHz; boost/thermal drift detected)."
+                )
+                if not any("GPU SM clock varied during trial window" in w for w in warnings):
+                    warnings.append(msg)
+                else:
+                    warnings = [msg if "GPU SM clock varied during trial window" in w else w for w in warnings]
+            if mem_range is not None and mem_range > 1.0:
+                msg = (
+                    f"GPU memory clock varied during trial window (min={mem_min:.1f} MHz, max={mem_max:.1f} MHz, "
+                    f"range={mem_range:.1f} MHz)."
+                )
+                if not any("GPU memory clock varied during trial window" in w for w in warnings):
+                    warnings.append(msg)
+                else:
+                    warnings = [msg if "GPU memory clock varied during trial window" in w else w for w in warnings]
+
+            any_true = self._mid_any_locked_true
+            any_false = self._mid_any_locked_false
+            any_none = self._mid_any_locked_none
+            for snap in (self.before, self.after):
+                if snap.get("available"):
+                    lk = snap.get("clock_locked")
+                    if lk is True:
+                        any_true = True
+                    elif lk is False:
+                        any_false = True
+                    else:
+                        any_none = True
+            if any_false:
+                clock_locked: bool | None = False
+            elif any_true and not any_none:
+                clock_locked = True
+            else:
+                clock_locked = None
+
+            throttling = sorted(set(base["throttling_reasons_observed"]) | self._mid_throttling)
+            base.update({
+                "available": bool(base["available"] or self._mid_available),
+                "in_trial_sample_count": self._mid_count,
+                "clock_locked": clock_locked,
+                "sm_clock_min_mhz": sm_min,
+                "sm_clock_max_mhz": sm_max,
+                "sm_clock_range_mhz": sm_range,
+                "memory_clock_min_mhz": mem_min,
+                "memory_clock_max_mhz": mem_max,
+                "memory_clock_range_mhz": mem_range,
+                "throttling_reasons_observed": throttling,
+                "warnings": warnings,
+            })
+            if self.retain_samples:
+                base["in_trial_samples"] = list(self.in_trial_samples)
+            self.summary = base
         return False
 
 
@@ -1234,11 +1347,63 @@ def _set_persisting_l2_cache_size(size_bytes: int) -> str | None:
     return None
 
 
-def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str, str]]:
-    """Read PyTorch/CUDA/cuDNN/SDP/CPU execution flags; report any unreadable fields honestly."""
+def _has_default_device_mode(torch_mod: Any) -> bool:
+    """Return True if a PyTorch ``DeviceContext`` function mode is currently installed."""
+    overrides = getattr(torch_mod, "overrides", None)
+    getter = getattr(overrides, "_get_current_function_mode_stack", None)
+    if not callable(getter):
+        return False
+    try:
+        stack = getter()
+        return any(type(m).__name__ == "DeviceContext" for m in stack)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _probe_flush_denormal(torch_mod: Any) -> tuple[bool | None, str | None]:
+    """Probe CPU subnormal flush-to-zero (FTZ/DAZ) state cleanly without mutating global flags."""
+    try:
+        with torch_mod.no_grad():
+            tiny = torch_mod.tensor(1e-40, dtype=torch_mod.float32, device="cpu")
+            flushed = float((tiny * 1.0).item()) == 0.0
+        return flushed, None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"probe failed ({type(exc).__name__})"
+
+
+def _fp32_precision_targets(torch_mod: Any) -> list[tuple[str, Any]]:
+    backends = getattr(torch_mod, "backends", None)
+    cuda_mod = getattr(backends, "cuda", None)
+    cudnn_mod = getattr(backends, "cudnn", None)
+    mkldnn_mod = getattr(backends, "mkldnn", None)
+    return [
+        ("backends.fp32_precision", backends),
+        ("cuda.matmul.fp32_precision", getattr(cuda_mod, "matmul", None)),
+        ("cudnn.fp32_precision", cudnn_mod),
+        ("cudnn.conv.fp32_precision", getattr(cudnn_mod, "conv", None)),
+        ("cudnn.rnn.fp32_precision", getattr(cudnn_mod, "rnn", None)),
+        ("mkldnn.fp32_precision", mkldnn_mod),
+        ("mkldnn.matmul.fp32_precision", getattr(mkldnn_mod, "matmul", None)),
+    ]
+
+
+def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Read PyTorch/CUDA/cuDNN/mkldnn/SDP/autocast/CPU execution flags; report unreadable fields honestly."""
     flags: dict[str, Any] = {}
     not_captured: dict[str, str] = {}
+    raw_objects: dict[str, Any] = {}
 
+    # 1. New PyTorch 2.x fp32_precision hierarchy (generic + cuda/cudnn/mkldnn).
+    for key, obj in _fp32_precision_targets(torch_mod):
+        if obj is None:
+            not_captured[key] = "backend object unavailable"
+            continue
+        try:
+            flags[key] = str(getattr(obj, "fp32_precision"))
+        except Exception as exc:  # noqa: BLE001
+            not_captured[key] = f"unavailable ({type(exc).__name__})"
+
+    # 2. CUDA matmul, SDP, BLAS, and linalg settings.
     cuda_backends = getattr(getattr(torch_mod, "backends", None), "cuda", None)
     cuda_matmul = getattr(cuda_backends, "matmul", None)
     if cuda_matmul is not None:
@@ -1257,11 +1422,6 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
                     not_captured[key] = f"unsupported value type {type(val).__name__}"
             except Exception as exc:  # noqa: BLE001
                 not_captured[key] = f"unavailable ({type(exc).__name__})"
-        try:
-            fp32_prec = getattr(cuda_matmul, "fp32_precision")
-            flags["cuda.matmul.fp32_precision"] = str(fp32_prec)
-        except Exception as exc:  # noqa: BLE001
-            not_captured["cuda.matmul.fp32_precision"] = f"unavailable ({type(exc).__name__})"
     else:
         not_captured["cuda.matmul"] = "torch.backends.cuda.matmul unavailable"
 
@@ -1280,6 +1440,7 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
             ("mem_efficient", "mem_efficient_sdp_enabled"),
             ("math", "math_sdp_enabled"),
             ("cudnn", "cudnn_sdp_enabled"),
+            ("fp16_bf16_reduction_math", "fp16_bf16_reduction_math_sdp_allowed"),
         ):
             fkey = f"cuda.sdp.{key_suffix}"
             getter = getattr(cuda_backends, getter_name, None)
@@ -1291,6 +1452,22 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
             else:
                 not_captured[fkey] = f"{getter_name} unavailable"
 
+        for lib_key, fn_name in (
+            ("cuda.preferred_blas_library", "preferred_blas_library"),
+            ("cuda.preferred_linalg_library", "preferred_linalg_library"),
+        ):
+            fn = getattr(cuda_backends, fn_name, None)
+            if callable(fn):
+                try:
+                    val = fn()
+                    flags[lib_key] = str(val)
+                    raw_objects[lib_key] = val
+                except Exception as exc:  # noqa: BLE001
+                    not_captured[lib_key] = f"unavailable ({type(exc).__name__})"
+            else:
+                not_captured[lib_key] = f"{fn_name} unavailable"
+
+    # 3. cuDNN and mkldnn flags.
     cudnn = getattr(getattr(torch_mod, "backends", None), "cudnn", None)
     if cudnn is not None:
         for attr in ("allow_tf32", "deterministic", "benchmark", "enabled"):
@@ -1306,6 +1483,35 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
     else:
         not_captured["cudnn"] = "torch.backends.cudnn unavailable"
 
+    mkldnn = getattr(getattr(torch_mod, "backends", None), "mkldnn", None)
+    if mkldnn is not None:
+        try:
+            flags["mkldnn.enabled"] = bool(mkldnn.enabled)
+        except Exception as exc:  # noqa: BLE001
+            not_captured["mkldnn.enabled"] = f"unavailable ({type(exc).__name__})"
+    else:
+        not_captured["mkldnn.enabled"] = "torch.backends.mkldnn unavailable"
+
+    # 4. Autocast state (CPU + CUDA enable flags, dtypes, and cache).
+    for dev_type in ("cpu", "cuda"):
+        en_key = f"autocast.{dev_type}.enabled"
+        dt_key = f"autocast.{dev_type}.dtype"
+        try:
+            flags[en_key] = bool(torch_mod.is_autocast_enabled(dev_type))
+        except Exception as exc:  # noqa: BLE001
+            not_captured[en_key] = f"unavailable ({type(exc).__name__})"
+        try:
+            dt_obj = torch_mod.get_autocast_dtype(dev_type)
+            flags[dt_key] = str(dt_obj)
+            raw_objects[dt_key] = dt_obj
+        except Exception as exc:  # noqa: BLE001
+            not_captured[dt_key] = f"unavailable ({type(exc).__name__})"
+    try:
+        flags["autocast.cache_enabled"] = bool(torch_mod.is_autocast_cache_enabled())
+    except Exception as exc:  # noqa: BLE001
+        not_captured["autocast.cache_enabled"] = f"unavailable ({type(exc).__name__})"
+
+    # 5. Determinism, default dtype/device, thread count, grad mode, CPU flush_denormal, and CUDA L2 limit.
     det_enabled = getattr(torch_mod, "are_deterministic_algorithms_enabled", None)
     if callable(det_enabled):
         try:
@@ -1320,14 +1526,19 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
             not_captured["deterministic_algorithms_warn_only"] = f"unavailable ({type(exc).__name__})"
 
     try:
-        flags["default_dtype"] = str(torch_mod.get_default_dtype())
+        dt_def = torch_mod.get_default_dtype()
+        flags["default_dtype"] = str(dt_def)
+        raw_objects["default_dtype"] = dt_def
     except Exception as exc:  # noqa: BLE001
         not_captured["default_dtype"] = f"unavailable ({type(exc).__name__})"
 
+    flags["default_device_mode_active"] = _has_default_device_mode(torch_mod)
     get_def_dev = getattr(torch_mod, "get_default_device", None)
     if callable(get_def_dev):
         try:
-            flags["default_device"] = str(get_def_dev())
+            dev_def = get_def_dev()
+            flags["default_device"] = str(dev_def)
+            raw_objects["default_device"] = dev_def
         except Exception as exc:  # noqa: BLE001
             not_captured["default_device"] = f"unavailable ({type(exc).__name__})"
     else:
@@ -1343,23 +1554,29 @@ def _read_torch_backend_flags(torch_mod: Any) -> tuple[dict[str, Any], dict[str,
     except Exception as exc:  # noqa: BLE001
         not_captured["grad_enabled"] = f"unavailable ({type(exc).__name__})"
 
+    flushed, flush_err = _probe_flush_denormal(torch_mod)
+    if flushed is not None:
+        flags["flush_denormal"] = flushed
+    else:
+        not_captured["flush_denormal"] = flush_err or "unavailable"
+
     l2_size, l2_err = _get_persisting_l2_cache_size()
     if l2_size is not None:
         flags["cuda_persisting_l2_cache_size"] = int(l2_size)
     else:
         not_captured["cuda_persisting_l2_cache_size"] = l2_err or "unavailable"
 
-    return flags, not_captured
+    return flags, not_captured, raw_objects
 
 
 def snapshot_device_state(
     *,
     include_cuda_rng: bool | None = None,
 ) -> dict[str, Any]:
-    """Capture CPU/CUDA RNG states, persisting L2 limit, and PyTorch/CUDA/cuDNN/SDP flags (issue #1419)."""
+    """Capture CPU/CUDA RNG states, persisting L2 limit, and PyTorch/CUDA/cuDNN/mkldnn/SDP/autocast flags."""
     import torch
 
-    flags, not_captured = _read_torch_backend_flags(torch)
+    flags, not_captured, raw_objects = _read_torch_backend_flags(torch)
     cpu_rng = torch.random.get_rng_state().clone()
     cuda_rng: list[Any] | None = None
     cuda_digests: list[str] | None = None
@@ -1380,7 +1597,6 @@ def snapshot_device_state(
         not_captured["cuda_rng_state"] = f"CUDA RNG read failed ({type(exc).__name__})"
 
     captured_fields = sorted([*flags.keys(), "cpu_rng_state", *(["cuda_rng_state"] if cuda_active else [])])
-    default_dev_obj = torch.get_default_device() if hasattr(torch, "get_default_device") else None
 
     return {
         "cpu_rng_state": cpu_rng,
@@ -1389,10 +1605,9 @@ def snapshot_device_state(
         "cuda_rng_digests": cuda_digests,
         "cuda_rng_captured": cuda_active,
         "flags": flags,
+        "raw_objects": raw_objects,
         "captured_fields": captured_fields,
         "not_captured_fields": not_captured,
-        "default_dtype_obj": torch.get_default_dtype(),
-        "default_device_obj": default_dev_obj,
     }
 
 
@@ -1405,17 +1620,22 @@ def restore_device_state(
     """Diff current PyTorch/CUDA state against ``snapshot``, restore all captured state, and verify."""
     import torch
 
-    current_flags, _ = _read_torch_backend_flags(torch)
+    current_flags, current_not_captured, _ = _read_torch_backend_flags(torch)
     saved_flags = dict(snapshot.get("flags") or {})
+    raw_objects = dict(snapshot.get("raw_objects") or {})
     mutated_fields: list[str] = []
     mutations: dict[str, dict[str, Any]] = {}
     restore_errors: list[str] = []
 
+    # Fail closed: any field captured before the trial that changed OR became unreadable is a mutation!
     for key, before_val in saved_flags.items():
-        after_val = current_flags.get(key)
-        if after_val != before_val:
+        if key not in current_flags:
+            reason = current_not_captured.get(key, "unreadable")
             mutated_fields.append(key)
-            mutations[key] = {"before": before_val, "after": after_val}
+            mutations[key] = {"before": before_val, "after": f"<unreadable: {reason}>"}
+        elif current_flags[key] != before_val:
+            mutated_fields.append(key)
+            mutations[key] = {"before": before_val, "after": current_flags[key]}
 
     cur_cpu_rng = torch.random.get_rng_state()
     saved_cpu_rng = snapshot.get("cpu_rng_state")
@@ -1442,13 +1662,73 @@ def restore_device_state(
         except (RuntimeError, AssertionError, OSError, AttributeError) as exc:
             restore_errors.append(f"read_cuda_rng: {type(exc).__name__}: {exc}")
 
-    # Restore backend flags cleanly (only touch allow_tf32 / fp32_precision when needed so
-    # PyTorch 2.15's fp32_precision='none' is never accidentally turned into 'ieee').
+    # Restore TF32 / fp32_precision cleanly without mixing legacy and new PyTorch 2.x APIs!
+    # If the trial mutated via the new fp32_precision API (or broke legacy TF32 getters with RuntimeError),
+    # restore strictly via the new fp32_precision API; otherwise restore strictly via the legacy API.
+    _new_api_only_keys = (
+        "backends.fp32_precision",
+        "cudnn.fp32_precision",
+        "cudnn.conv.fp32_precision",
+        "cudnn.rnn.fp32_precision",
+        "mkldnn.fp32_precision",
+    )
+    _legacy_tf32_keys = ("float32_matmul_precision", "cuda.matmul.allow_tf32", "cudnn.allow_tf32")
+    legacy_broken = any(k in saved_flags and k not in current_flags for k in _legacy_tf32_keys)
+    new_only_mutated = any(k in saved_flags and current_flags.get(k) != saved_flags[k] for k in _new_api_only_keys)
+    any_tf32_mutated = (
+        legacy_broken
+        or new_only_mutated
+        or any(
+            k in saved_flags and current_flags.get(k) != saved_flags[k]
+            for k in (
+                "cuda.matmul.fp32_precision",
+                "mkldnn.matmul.fp32_precision",
+                *_legacy_tf32_keys,
+            )
+        )
+    )
+    pure_legacy_mutation = (
+        not legacy_broken
+        and not new_only_mutated
+        and any(k in saved_flags and current_flags.get(k) != saved_flags[k] for k in _legacy_tf32_keys)
+    )
+    restored_tf32_via_legacy = False
+    if any_tf32_mutated:
+        if not pure_legacy_mutation:
+            for key, obj in _fp32_precision_targets(torch):
+                if obj is not None and key in saved_flags:
+                    try:
+                        if str(getattr(obj, "fp32_precision")) != str(saved_flags[key]):
+                            setattr(obj, "fp32_precision", str(saved_flags[key]))
+                    except Exception as exc:  # noqa: BLE001
+                        restore_errors.append(f"restore_{key}: {type(exc).__name__}: {exc}")
+        else:
+            restored_tf32_via_legacy = True
+            if "float32_matmul_precision" in saved_flags and current_flags.get("float32_matmul_precision") != saved_flags["float32_matmul_precision"]:
+                try:
+                    torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
+            cuda_mm_tmp = getattr(getattr(getattr(torch, "backends", None), "cuda", None), "matmul", None)
+            if cuda_mm_tmp is not None and "cuda.matmul.allow_tf32" in saved_flags:
+                try:
+                    if bool(cuda_mm_tmp.allow_tf32) != bool(saved_flags["cuda.matmul.allow_tf32"]):
+                        cuda_mm_tmp.allow_tf32 = bool(saved_flags["cuda.matmul.allow_tf32"])
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_cuda.matmul.allow_tf32: {type(exc).__name__}: {exc}")
+            cudnn_tmp = getattr(getattr(torch, "backends", None), "cudnn", None)
+            if cudnn_tmp is not None and "cudnn.allow_tf32" in saved_flags:
+                try:
+                    if bool(cudnn_tmp.allow_tf32) != bool(saved_flags["cudnn.allow_tf32"]):
+                        cudnn_tmp.allow_tf32 = bool(saved_flags["cudnn.allow_tf32"])
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_cudnn.allow_tf32: {type(exc).__name__}: {exc}")
+
+    # Restore non-TF32 CUDA matmul, SDP, BLAS, linalg, cuDNN, and mkldnn flags.
     cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
     cuda_matmul = getattr(cuda_backends, "matmul", None)
     if cuda_matmul is not None:
         for attr in (
-            "allow_tf32",
             "allow_fp16_reduced_precision_reduction",
             "allow_bf16_reduced_precision_reduction",
             "allow_fp16_accumulation",
@@ -1460,27 +1740,13 @@ def restore_device_state(
                 except Exception as exc:  # noqa: BLE001
                     restore_errors.append(f"restore_{fkey}: {type(exc).__name__}: {exc}")
 
-    if "float32_matmul_precision" in saved_flags and hasattr(torch, "set_float32_matmul_precision"):
-        try:
-            if str(torch.get_float32_matmul_precision()) != str(saved_flags["float32_matmul_precision"]):
-                torch.set_float32_matmul_precision(str(saved_flags["float32_matmul_precision"]))
-        except Exception as exc:  # noqa: BLE001
-            restore_errors.append(f"restore_float32_matmul_precision: {type(exc).__name__}: {exc}")
-
-    if cuda_matmul is not None and "cuda.matmul.fp32_precision" in saved_flags:
-        try:
-            cur_fp32 = str(getattr(cuda_matmul, "fp32_precision"))
-            if cur_fp32 != str(saved_flags["cuda.matmul.fp32_precision"]):
-                setattr(cuda_matmul, "fp32_precision", str(saved_flags["cuda.matmul.fp32_precision"]))
-        except Exception as exc:  # noqa: BLE001
-            restore_errors.append(f"restore_cuda.matmul.fp32_precision: {type(exc).__name__}: {exc}")
-
     if cuda_backends is not None:
         for key_suffix, setter_name in (
             ("flash", "enable_flash_sdp"),
             ("mem_efficient", "enable_mem_efficient_sdp"),
             ("math", "enable_math_sdp"),
             ("cudnn", "enable_cudnn_sdp"),
+            ("fp16_bf16_reduction_math", "allow_fp16_bf16_reduction_math_sdp"),
         ):
             fkey = f"cuda.sdp.{key_suffix}"
             setter = getattr(cuda_backends, setter_name, None)
@@ -1490,15 +1756,53 @@ def restore_device_state(
                 except Exception as exc:  # noqa: BLE001
                     restore_errors.append(f"restore_{fkey}: {type(exc).__name__}: {exc}")
 
+        for lib_key, fn_name in (
+            ("cuda.preferred_blas_library", "preferred_blas_library"),
+            ("cuda.preferred_linalg_library", "preferred_linalg_library"),
+        ):
+            fn = getattr(cuda_backends, fn_name, None)
+            if lib_key in raw_objects and callable(fn) and current_flags.get(lib_key) != saved_flags.get(lib_key):
+                try:
+                    fn(raw_objects[lib_key])
+                except Exception as exc:  # noqa: BLE001
+                    restore_errors.append(f"restore_{lib_key}: {type(exc).__name__}: {exc}")
+
     cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
     if cudnn is not None:
-        for attr in ("allow_tf32", "deterministic", "benchmark", "enabled"):
+        for attr in ("deterministic", "benchmark", "enabled"):
             fkey = f"cudnn.{attr}"
             if fkey in saved_flags and current_flags.get(fkey) != saved_flags[fkey]:
                 try:
                     setattr(cudnn, attr, bool(saved_flags[fkey]))
                 except Exception as exc:  # noqa: BLE001
                     restore_errors.append(f"restore_{fkey}: {type(exc).__name__}: {exc}")
+
+    mkldnn = getattr(getattr(torch, "backends", None), "mkldnn", None)
+    if mkldnn is not None and "mkldnn.enabled" in saved_flags and current_flags.get("mkldnn.enabled") != saved_flags["mkldnn.enabled"]:
+        try:
+            mkldnn.enabled = bool(saved_flags["mkldnn.enabled"])
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_mkldnn.enabled: {type(exc).__name__}: {exc}")
+
+    # Restore autocast states.
+    for dev_type in ("cpu", "cuda"):
+        en_key = f"autocast.{dev_type}.enabled"
+        dt_key = f"autocast.{dev_type}.dtype"
+        if en_key in saved_flags and current_flags.get(en_key) != saved_flags[en_key]:
+            try:
+                torch.set_autocast_enabled(dev_type, bool(saved_flags[en_key]))
+            except Exception as exc:  # noqa: BLE001
+                restore_errors.append(f"restore_{en_key}: {type(exc).__name__}: {exc}")
+        if dt_key in raw_objects and current_flags.get(dt_key) != saved_flags.get(dt_key):
+            try:
+                torch.set_autocast_dtype(dev_type, raw_objects[dt_key])
+            except Exception as exc:  # noqa: BLE001
+                restore_errors.append(f"restore_{dt_key}: {type(exc).__name__}: {exc}")
+    if "autocast.cache_enabled" in saved_flags and current_flags.get("autocast.cache_enabled") != saved_flags["autocast.cache_enabled"]:
+        try:
+            torch.set_autocast_cache_enabled(bool(saved_flags["autocast.cache_enabled"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_autocast.cache_enabled: {type(exc).__name__}: {exc}")
 
     if "deterministic_algorithms" in saved_flags and hasattr(torch, "use_deterministic_algorithms"):
         if (
@@ -1514,21 +1818,22 @@ def restore_device_state(
             except Exception as exc:  # noqa: BLE001
                 restore_errors.append(f"restore_deterministic_algorithms: {type(exc).__name__}: {exc}")
 
-    default_dtype_obj = snapshot.get("default_dtype_obj")
-    if default_dtype_obj is not None and current_flags.get("default_dtype") != saved_flags.get("default_dtype"):
+    if "default_dtype" in raw_objects and current_flags.get("default_dtype") != saved_flags.get("default_dtype"):
         try:
-            torch.set_default_dtype(default_dtype_obj)
+            torch.set_default_dtype(raw_objects["default_dtype"])
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_default_dtype: {type(exc).__name__}: {exc}")
 
-    default_dev_obj = snapshot.get("default_device_obj")
-    if (
-        default_dev_obj is not None
-        and hasattr(torch, "set_default_device")
-        and current_flags.get("default_device") != saved_flags.get("default_device")
+    # Restore default_device WITHOUT leaving a DeviceContext overhead mode behind when none existed!
+    if hasattr(torch, "set_default_device") and (
+        current_flags.get("default_device") != saved_flags.get("default_device")
+        or current_flags.get("default_device_mode_active") != saved_flags.get("default_device_mode_active")
     ):
         try:
-            torch.set_default_device(default_dev_obj)
+            if not saved_flags.get("default_device_mode_active", False):
+                torch.set_default_device(None)
+            elif "default_device" in raw_objects:
+                torch.set_default_device(raw_objects["default_device"])
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_default_device: {type(exc).__name__}: {exc}")
 
@@ -1543,6 +1848,12 @@ def restore_device_state(
             torch.set_grad_enabled(bool(saved_flags["grad_enabled"]))
         except Exception as exc:  # noqa: BLE001
             restore_errors.append(f"restore_grad_enabled: {type(exc).__name__}: {exc}")
+
+    if "flush_denormal" in saved_flags and current_flags.get("flush_denormal") != saved_flags["flush_denormal"]:
+        try:
+            torch.set_flush_denormal(bool(saved_flags["flush_denormal"]))
+        except Exception as exc:  # noqa: BLE001
+            restore_errors.append(f"restore_flush_denormal: {type(exc).__name__}: {exc}")
 
     if (
         "cuda_persisting_l2_cache_size" in saved_flags
@@ -1565,10 +1876,23 @@ def restore_device_state(
             restore_errors.append(f"restore_cuda_rng_state: {type(exc).__name__}: {exc}")
 
     # Post-restore verification of all captured scalar flags.
-    post_flags, _ = _read_torch_backend_flags(torch)
+    post_flags, _, _ = _read_torch_backend_flags(torch)
     for key, before_val in saved_flags.items():
-        if post_flags.get(key) != before_val:
-            restore_errors.append(f"verify_{key}: expected {before_val!r}, got {post_flags.get(key)!r}")
+        after_val = post_flags.get(key)
+        if after_val == before_val:
+            continue
+        # Under pure-legacy TF32 restore, PyTorch 2.15 transitions matmul.fp32_precision from
+        # default "none" to equivalent "ieee" while preserving allow_tf32=False and highest precision.
+        if (
+            restored_tf32_via_legacy
+            and key in ("cuda.matmul.fp32_precision", "mkldnn.matmul.fp32_precision")
+            and before_val == "none"
+            and after_val == "ieee"
+            and post_flags.get("cuda.matmul.allow_tf32") is False
+            and post_flags.get("float32_matmul_precision") == "highest"
+        ):
+            continue
+        restore_errors.append(f"verify_{key}: expected {before_val!r}, got {after_val!r}")
 
     # Synchronize CUDA; only empty allocator cache when explicitly requested (outside timed loops!).
     cuda_synced = False
@@ -2006,11 +2330,6 @@ def interleaved_paired_benchmark(
         saved_out = _clone_tensor_payload(out) if capture_copy else None
         return max(0.0, t1 - t0), saved_out, iso_report
 
-    # Interleaved warmup pairs (never included in measured timings).
-    for _ in range(warmup_i):
-        _run_once(reference_fn, capture_copy=False)
-        _run_once(candidate_fn, capture_copy=False)
-
     schedule = _build_pair_schedule(n_pairs_i, order_mode, seed)
     execution_order: list[str] = []
     ref_times: list[float] = []
@@ -2027,6 +2346,38 @@ def interleaved_paired_benchmark(
     last_cand_out: Any = None
     want_outputs = outputs_out is not None
 
+    def _record_iso(iso_rep: dict[str, Any] | None, *, phase: str, idx: int, arm: str) -> None:
+        nonlocal all_restored
+        if iso_rep is None:
+            return
+        captured_fields_union.update(str(f) for f in (iso_rep.get("captured_fields") or ()))
+        for k, v in (iso_rep.get("not_captured_fields") or {}).items():
+            not_captured_union.setdefault(str(k), str(v))
+        if not iso_rep.get("device_state_restored", False):
+            all_restored = False
+        errs = iso_rep.get("restore_errors") or []
+        all_restore_errors.extend(str(e) for e in errs)
+        muts = iso_rep.get("mutated_fields") or []
+        if muts:
+            all_mutated_fields.update(str(m) for m in muts)
+            all_exec_mutated_fields.update(str(m) for m in (iso_rep.get("execution_mutated_fields") or ()))
+            all_rng_mutated_fields.update(str(m) for m in (iso_rep.get("rng_mutated_fields") or ()))
+            per_call_mutations.append({
+                "phase": phase,
+                "pair_index": idx,
+                "arm": arm,
+                "mutated_fields": list(muts),
+                "execution_mutated_fields": list(iso_rep.get("execution_mutated_fields") or ()),
+                "mutations": dict(iso_rep.get("mutations") or {}),
+            })
+
+    # Interleaved warmup pairs (excluded from measured timings, INCLUDED in device-state isolation audit!).
+    for w_idx in range(warmup_i):
+        _, _, iso_a = _run_once(reference_fn, capture_copy=False)
+        _record_iso(iso_a, phase="warmup", idx=w_idx, arm="A")
+        _, _, iso_b = _run_once(candidate_fn, capture_copy=False)
+        _record_iso(iso_b, phase="warmup", idx=w_idx, arm="B")
+
     for pair_idx, (first_arm, second_arm) in enumerate(schedule):
         pair_t: dict[str, float] = {}
         is_last_pair = pair_idx == n_pairs_i - 1
@@ -2040,26 +2391,7 @@ def interleaved_paired_benchmark(
                     last_ref_out = out_copy
                 else:
                     last_cand_out = out_copy
-            if iso_rep is not None:
-                captured_fields_union.update(str(f) for f in (iso_rep.get("captured_fields") or ()))
-                for k, v in (iso_rep.get("not_captured_fields") or {}).items():
-                    not_captured_union.setdefault(str(k), str(v))
-                if not iso_rep.get("device_state_restored", False):
-                    all_restored = False
-                errs = iso_rep.get("restore_errors") or []
-                all_restore_errors.extend(str(e) for e in errs)
-                muts = iso_rep.get("mutated_fields") or []
-                if muts:
-                    all_mutated_fields.update(str(m) for m in muts)
-                    all_exec_mutated_fields.update(str(m) for m in (iso_rep.get("execution_mutated_fields") or ()))
-                    all_rng_mutated_fields.update(str(m) for m in (iso_rep.get("rng_mutated_fields") or ()))
-                    per_call_mutations.append({
-                        "pair_index": pair_idx,
-                        "arm": arm,
-                        "mutated_fields": list(muts),
-                        "execution_mutated_fields": list(iso_rep.get("execution_mutated_fields") or ()),
-                        "mutations": dict(iso_rep.get("mutations") or {}),
-                    })
+            _record_iso(iso_rep, phase="measured", idx=pair_idx, arm=arm)
         ref_times.append(pair_t["A"])
         cand_times.append(pair_t["B"])
 
@@ -2332,8 +2664,11 @@ def _audit_single_tensor(
     if not isinstance(candidate, torch.Tensor) or not isinstance(reference, torch.Tensor):
         raise TypeError("candidate and reference must be torch.Tensor (or matching sequence/mapping of tensors)")
 
-    eff_dtype = expected_dtype if expected_dtype is not None else candidate.dtype
-    def_atol, def_rtol = _default_tolerances_for_dtype(eff_dtype)
+    # Default expected_dtype to reference.dtype so tolerances and silent-downcast guards
+    # fail closed when a candidate silently downgrades below the reference precision (e.g. FP32 -> FP16).
+    inferred_expected = expected_dtype is None
+    eff_expected_dtype = reference.dtype if expected_dtype is None else expected_dtype
+    def_atol, def_rtol = _default_tolerances_for_dtype(eff_expected_dtype)
     eff_atol = float(def_atol if atol is None else atol)
     eff_rtol = float(def_rtol if rtol is None else rtol)
     if not math.isfinite(eff_atol) or eff_atol < 0.0:
@@ -2362,7 +2697,7 @@ def _audit_single_tensor(
     silent_downcast = False
     downcast_reason: str | None = None
     if check_silent_downcast:
-        silent_downcast, downcast_reason = _detect_silent_downcast(candidate, reference, expected_dtype)
+        silent_downcast, downcast_reason = _detect_silent_downcast(candidate, reference, eff_expected_dtype)
         if silent_downcast:
             failures.append(downcast_reason or "silent precision downcast detected")
 
@@ -2418,8 +2753,9 @@ def _audit_single_tensor(
         "passed": passed,
         "candidate_dtype": str(candidate.dtype),
         "reference_dtype": str(reference.dtype),
-        "expected_dtype": str(expected_dtype) if expected_dtype is not None else None,
-        "dtype_matches_expected": (candidate.dtype == expected_dtype) if expected_dtype is not None else None,
+        "expected_dtype": str(eff_expected_dtype),
+        "expected_dtype_inferred_from_reference": inferred_expected,
+        "dtype_matches_expected": candidate.dtype == eff_expected_dtype,
         "shape_match": shape_match,
         "numel": numel,
         "max_abs_err": max_abs_err,

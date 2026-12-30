@@ -30,6 +30,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -84,7 +85,7 @@ def record_lightspeed_trial_to_manifest(
 ) -> dict[str, Any]:
     """Persist a Lightspeed backend/kernel trial record into ``manifest['backend_trials']`` (issue #1419)."""
     name = str(trial_name)
-    entry = dict(trial_record)
+    entry = copy.deepcopy(dict(trial_record))
     trials = manifest.get("backend_trials")
     if not isinstance(trials, dict):
         trials = {}
@@ -95,7 +96,7 @@ def record_lightspeed_trial_to_manifest(
     if not isinstance(history, list):
         history = []
         manifest["backend_trials_history"] = history
-    history.append({"trial_name": name, **entry})
+    history.append({"trial_name": name, **copy.deepcopy(entry)})
     return entry
 
 
@@ -127,7 +128,7 @@ def run_lightspeed_comparison(
     fp16_canary_reference_fn: Callable[[Any], Any] | None = None,
     clock_query_runner: Callable[..., Any] | None = None,
     clock_sample_interval_s: float = 0.25,
-    enable_background_clock_sampling: bool = True,
+    enable_background_clock_sampling: bool = False,
     harness_locked_clocks: bool | None = None,
     label_reference: str = "reference",
     label_candidate: str = "candidate",
@@ -307,7 +308,7 @@ def run_isolated_backend_comparison(
     prompts: Sequence[str],
     budget: int,
     *,
-    n_pairs: int = 5,
+    n_pairs: int = 6,
     warmup: int = 1,
     order_mode: str = timing.DEFAULT_ORDER_MODE,
     seed: int | None = 0,
@@ -317,11 +318,12 @@ def run_isolated_backend_comparison(
     logical_card: int | None = None,
     emit_responses: bool = True,
     require_exact_response_match: bool = False,
+    require_matching_token_counts: bool = False,
     revision: str | None = None,
     trial_runner: Callable[..., dict[str, Any]] | None = None,
     clock_query_runner: Callable[..., Any] | None = None,
     clock_sample_interval_s: float = 0.25,
-    enable_background_clock_sampling: bool = True,
+    enable_background_clock_sampling: bool = False,
     harness_locked_clocks: bool | None = None,
     label_reference: str = "reference_settings",
     label_candidate: str = "candidate_settings",
@@ -334,25 +336,38 @@ def run_isolated_backend_comparison(
     runs in its own isolated child process via ``backend.run_trial_child`` so two vLLM engines are
     never resident on the GPU at the same time and each trial's VRAM ``held_bytes`` / ``put_back_bytes``
     and KV-cache allocation remain completely uncontaminated.
+
+    Evaluates paired Student-t 3-sigma significance on **seconds per generated token**
+    (``seconds / tokens``, equivalent to ``tokens_per_s`` throughput) rather than raw wall seconds,
+    so a candidate generating fewer tokens at equal throughput cannot falsely appear faster.
+    When ``emit_responses=True``, audits generated responses on EVERY measured pair.
     """
     if isinstance(n_pairs, bool) or int(n_pairs) < timing.MIN_PAIRED_SAMPLES:
         raise ValueError(f"n_pairs must be >= {timing.MIN_PAIRED_SAMPLES}, got {n_pairs!r}")
     if order_mode not in timing.LIGHTSPEED_ORDER_MODES:
         raise ValueError(f"order_mode must be one of {timing.LIGHTSPEED_ORDER_MODES}, got {order_mode!r}")
+    if require_exact_response_match and not emit_responses:
+        raise ValueError("require_exact_response_match=True requires emit_responses=True (cannot skip response audit)")
 
     runner = trial_runner if trial_runner is not None else backend.run_trial_child
     n_pairs_i = int(n_pairs)
     schedule = timing._build_pair_schedule(n_pairs_i, order_mode, seed)
     device_index = 0 if logical_card is None else int(logical_card)
 
-    ref_times: list[float] = []
-    cand_times: list[float] = []
+    ref_seconds: list[float] = []
+    cand_seconds: list[float] = []
+    ref_tokens: list[int] = []
+    cand_tokens: list[int] = []
+    ref_spt: list[float] = []
+    cand_spt: list[float] = []
+    ref_tps: list[float] = []
+    cand_tps: list[float] = []
     execution_order: list[str] = []
     child_records: list[dict[str, Any]] = []
     rejection_reasons: list[str] = []
     warnings: list[str] = []
-    last_ref_responses: list[str] | None = None
-    last_cand_responses: list[str] | None = None
+    per_pair_response_audits: list[dict[str, Any]] = []
+    token_mismatch_pairs: list[int] = []
     all_children_measured = True
     any_exec_state_mutated = False
     all_device_states_restored = True
@@ -367,6 +382,10 @@ def run_isolated_backend_comparison(
     with monitor:
         for pair_idx, (first_arm, second_arm) in enumerate(schedule):
             pair_sec: dict[str, float] = {}
+            pair_tok: dict[str, int] = {}
+            pair_spt: dict[str, float] = {}
+            pair_tps: dict[str, float] = {}
+            pair_resp: dict[str, list[str] | None] = {"A": None, "B": None}
             for arm in (first_arm, second_arm):
                 arm_settings = dict(reference_settings if arm == "A" else candidate_settings)
                 child = runner(
@@ -393,21 +412,38 @@ def run_isolated_backend_comparison(
                     "put_back_bytes": child.get("put_back_bytes"),
                     "device_state": child.get("device_state"),
                 })
-                if child.get("status") != "measured" or child.get("seconds") is None:
+                raw_sec = child.get("seconds")
+                raw_tok = child.get("tokens")
+                sec_parsed = timing._finite_float(raw_sec)
+                tok_parsed = timing._nonneg_int(raw_tok)
+                if (
+                    child.get("status") != "measured"
+                    or sec_parsed is None
+                    or tok_parsed is None
+                    or sec_parsed <= 0.0
+                    or tok_parsed <= 0
+                ):
                     all_children_measured = False
                     rejection_reasons.append(
-                        f"pair {pair_idx} arm {arm} failed: {child.get('reason') or child.get('status')}"
+                        f"pair {pair_idx} arm {arm} invalid or failed: "
+                        f"status={child.get('status')}, seconds={raw_sec}, tokens={raw_tok}, "
+                        f"reason={child.get('reason')}"
                     )
                     pair_sec[arm] = 0.0
+                    pair_tok[arm] = 0
+                    pair_spt[arm] = 0.0
+                    pair_tps[arm] = 0.0
                 else:
-                    pair_sec[arm] = float(child["seconds"])
+                    sec_val = sec_parsed
+                    tok_val = tok_parsed
+                    pair_sec[arm] = sec_val
+                    pair_tok[arm] = tok_val
+                    pair_spt[arm] = sec_val / float(tok_val)
+                    pair_tps[arm] = float(tok_val) / sec_val
                     if emit_responses:
                         texts = child.get("responses") if child.get("responses") is not None else child.get("outputs")
                         if isinstance(texts, list):
-                            if arm == "A":
-                                last_ref_responses = [str(t) for t in texts]
-                            else:
-                                last_cand_responses = [str(t) for t in texts]
+                            pair_resp[arm] = [str(t) for t in texts]
                 ds = child.get("device_state")
                 if isinstance(ds, Mapping):
                     if ds.get("execution_mutated_fields"):
@@ -418,16 +454,64 @@ def run_isolated_backend_comparison(
                     if ds.get("device_state_restored") is False:
                         all_device_states_restored = False
                         rejection_reasons.append(f"pair {pair_idx} arm {arm} failed to restore device state")
-            ref_times.append(pair_sec["A"])
-            cand_times.append(pair_sec["B"])
+
+            ref_seconds.append(pair_sec["A"])
+            cand_seconds.append(pair_sec["B"])
+            ref_tokens.append(pair_tok["A"])
+            cand_tokens.append(pair_tok["B"])
+            ref_spt.append(pair_spt["A"])
+            cand_spt.append(pair_spt["B"])
+            ref_tps.append(pair_tps["A"])
+            cand_tps.append(pair_tps["B"])
+
+            if pair_tok["A"] > 0 and pair_tok["B"] > 0 and pair_tok["A"] != pair_tok["B"]:
+                token_mismatch_pairs.append(pair_idx)
+
+            if emit_responses:
+                resp_a = pair_resp["A"]
+                resp_b = pair_resp["B"]
+                if resp_a is not None and resp_b is not None:
+                    same_len = len(resp_a) == len(resp_b)
+                    n_match = sum(1 for a, b in zip(resp_a, resp_b) if a == b) if same_len else 0
+                    total = max(len(resp_a), len(resp_b))
+                    exact_rate = (float(n_match) / float(total)) if total > 0 else 1.0
+                    per_pair_response_audits.append({
+                        "pair_index": pair_idx,
+                        "outputs_present": True,
+                        "compared_prompts": total,
+                        "same_length": same_len,
+                        "exact_match_count": n_match,
+                        "exact_match_rate": exact_rate,
+                        "all_exact_match": same_len and n_match == total,
+                    })
+                else:
+                    per_pair_response_audits.append({
+                        "pair_index": pair_idx,
+                        "outputs_present": False,
+                        "compared_prompts": 0,
+                        "same_length": False,
+                        "exact_match_count": 0,
+                        "exact_match_rate": 0.0,
+                        "all_exact_match": False,
+                    })
 
     clock_window = monitor.summary
     warnings.extend(str(w) for w in (clock_window.get("warnings") or ()))
 
+    if token_mismatch_pairs:
+        msg = (
+            f"generated token counts differed between reference and candidate on pair(s) {token_mismatch_pairs} "
+            "(throughput comparison uses seconds/token rather than raw seconds)"
+        )
+        warnings.append(msg)
+        if require_matching_token_counts:
+            rejection_reasons.append(msg)
+
     if all_children_measured:
+        # Compare seconds/token (= 1 / tokens_per_s) so positive log-ratio strictly means higher tokens/s.
         paired = timing.evaluate_paired_significance(
-            ref_times,
-            cand_times,
+            ref_spt,
+            cand_spt,
             sigma_threshold=sigma_threshold,
             min_speedup_margin=min_speedup_margin,
             min_pairs=timing.MIN_PAIRED_SAMPLES,
@@ -440,39 +524,43 @@ def run_isolated_backend_comparison(
             "n_pairs": n_pairs_i,
             "significant": False,
             "verdict": "indistinguishable_within_3sigma",
-            "warning": "one or more isolated child trials failed; paired statistical test skipped",
+            "warning": "one or more isolated child trials failed or produced 0 tokens; paired test skipped",
         }
         verdict = "indistinguishable_within_3sigma"
 
     response_audit: dict[str, Any] | None = None
     if emit_responses:
-        if last_ref_responses is not None and last_cand_responses is not None:
-            same_len = len(last_ref_responses) == len(last_cand_responses)
-            n_match = (
-                sum(1 for a, b in zip(last_ref_responses, last_cand_responses) if a == b)
-                if same_len
-                else 0
-            )
-            total = max(len(last_ref_responses), len(last_cand_responses))
-            exact_rate = (float(n_match) / float(total)) if total > 0 else 1.0
-            response_audit = {
-                "compared_prompts": total,
-                "same_length": same_len,
-                "exact_match_count": n_match,
-                "exact_match_rate": exact_rate,
-                "all_exact_match": same_len and n_match == total,
-            }
-            if require_exact_response_match and not response_audit["all_exact_match"]:
+        total_prompts = sum(int(p["compared_prompts"]) for p in per_pair_response_audits)
+        total_matches = sum(int(p["exact_match_count"]) for p in per_pair_response_audits)
+        all_present = bool(per_pair_response_audits) and all(p["outputs_present"] for p in per_pair_response_audits)
+        all_exact = all_present and all(p["all_exact_match"] for p in per_pair_response_audits)
+        overall_rate = (float(total_matches) / float(total_prompts)) if total_prompts > 0 else (1.0 if all_present else 0.0)
+        divergent_pairs = [p["pair_index"] for p in per_pair_response_audits if not p["all_exact_match"]]
+        response_audit = {
+            "pairs_audited": len(per_pair_response_audits),
+            "all_outputs_present": all_present,
+            "compared_prompts": total_prompts,
+            "exact_match_count": total_matches,
+            "exact_match_rate": overall_rate,
+            "all_exact_match": all_exact,
+            "divergent_pairs": divergent_pairs,
+            "per_pair": per_pair_response_audits,
+        }
+        if require_exact_response_match and not all_exact:
+            if not all_present:
                 rejection_reasons.append(
-                    f"candidate responses diverged from reference (exact_match_rate={exact_rate:.3f})"
+                    f"require_exact_response_match=True but outputs were missing on pair(s) {divergent_pairs}"
                 )
-        elif require_exact_response_match:
-            rejection_reasons.append("emit_responses=True requested exact response audit, but outputs were missing")
+            else:
+                rejection_reasons.append(
+                    f"candidate responses diverged from reference on pair(s) {divergent_pairs} "
+                    f"(exact_match_rate={overall_rate:.3f})"
+                )
 
     if verdict != "faster":
         rejection_reasons.append(
-            f"candidate backend is not significantly faster than reference (verdict={verdict}, "
-            f"sigma_threshold={sigma_threshold}, min_speedup_margin={min_speedup_margin})"
+            f"candidate backend throughput (tokens/s) is not significantly faster than reference "
+            f"(verdict={verdict}, sigma_threshold={sigma_threshold}, min_speedup_margin={min_speedup_margin})"
         )
 
     accepted = len(rejection_reasons) == 0 and all_children_measured and not any_exec_state_mutated and all_device_states_restored
@@ -481,6 +569,7 @@ def run_isolated_backend_comparison(
         "schema": "lightspeed_isolated_backend_trial_v1",
         "protocol": timing.LIGHTSPEED_PROTOCOL,
         "process_isolated_per_trial": True,
+        "comparison_metric": "seconds_per_token",
         "model": str(model),
         "revision": revision,
         "label_reference": str(label_reference),
@@ -492,8 +581,15 @@ def run_isolated_backend_comparison(
         "n_pairs": n_pairs_i,
         "warmup": int(max(warmup, 0)),
         "execution_order": execution_order,
-        "reference_times": ref_times,
-        "candidate_times": cand_times,
+        "reference_seconds": ref_seconds,
+        "candidate_seconds": cand_seconds,
+        "reference_tokens": ref_tokens,
+        "candidate_tokens": cand_tokens,
+        "reference_seconds_per_token": ref_spt,
+        "candidate_seconds_per_token": cand_spt,
+        "reference_tokens_per_s": ref_tps,
+        "candidate_tokens_per_s": cand_tps,
+        "token_count_mismatch_pairs": token_mismatch_pairs,
         "paired_comparison": paired,
         "verdict": verdict,
         "response_audit": response_audit,
@@ -578,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
         "free_before_bytes": backend.card_free(args.device_index),
     }
 
-    clock_monitor = timing.GPUClockMonitor(args.device_index, enable_background_sampling=True)
+    clock_monitor = timing.GPUClockMonitor(args.device_index, enable_background_sampling=False)
     iso = timing.DeviceStateIsolation(empty_cuda_cache=False)
     try:
         with clock_monitor, iso:

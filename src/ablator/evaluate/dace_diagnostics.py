@@ -66,17 +66,18 @@ RECOMMENDED_MAX_PAIRS = 40
 
 def build_dace_design_boundary(*, max_intervention_steps: int = DEFAULT_MAX_INTERVENTION_STEPS) -> dict[str, Any]:
     """Return structured design-boundary provenance matching the active intervention window."""
+    steps = int(max_intervention_steps)
     return {
         "method": "DACE (Li et al., 2026, arXiv:2612.31979)",
         "inference_time_diagnostic_only": True,
         "permanent_weight_edit": False,
-        "eq6_max_intervention_steps": int(max_intervention_steps),
+        "eq6_max_intervention_steps": steps,
         "eq6_paper_default_max_intervention_steps": DEFAULT_MAX_INTERVENTION_STEPS,
         "coherence_degradation_warning": (
-            "DACE Eq. 6 applies an inference-time activation shift restricted to prefill and the "
-            "first 32 decoding steps and is NOT a permanent weight edit. Strong inversion degrades "
-            "coherence (reported 64.8% -> 60.8% in Li et al., 2026); use strictly for side-effect "
-            "diagnosis and causal verification."
+            f"DACE Eq. 6 applies an inference-time activation shift restricted to prefill and the "
+            f"first {steps} decoding steps (paper default: {DEFAULT_MAX_INTERVENTION_STEPS}) and is "
+            "NOT a permanent weight edit. Strong inversion degrades coherence (reported 64.8% -> 60.8% "
+            "in Li et al., 2026); use strictly for side-effect diagnosis and causal verification."
         ),
         "contrast_pair_requirement_warning": (
             "DACE requires explicit labeled (+/-) contrast continuation pairs and cannot "
@@ -1041,8 +1042,10 @@ def _continuation_mean_log_prob(
         )
     if pred_logits.dtype not in (torch.float32, torch.float64):
         pred_logits = pred_logits.float()
-    if not bool(torch.isfinite(pred_logits).all().item()):
-        raise ValueError("non-finite logits (NaN or Inf) encountered while scoring DACE continuation")
+    # Reject NaN or +inf anywhere in logits; allow -inf on masked non-target vocab entries
+    # while still failing closed if any scored continuation token has a non-finite log-probability.
+    if bool(torch.isnan(pred_logits).any().item()) or bool(torch.isposinf(pred_logits).any().item()):
+        raise ValueError("non-finite logits (NaN or +Inf) encountered while scoring DACE continuation")
 
     log_probs = F.log_softmax(pred_logits, dim=-1)
     idx = torch.arange(n_cont, device=log_probs.device)
@@ -1057,6 +1060,8 @@ def _continuation_mean_log_prob(
             raise ValueError("all continuation tokens were excluded as EOS; cannot compute Eq. 2 mean log-probability")
         token_lps = token_lps[keep_mask]
 
+    if not bool(torch.isfinite(token_lps).all().item()):
+        raise ValueError("non-finite continuation token log-probability (NaN or -Inf) in DACE Eq. 2")
     mean_lp = token_lps.mean()
     if not bool(torch.isfinite(mean_lp).item()):
         raise ValueError("non-finite mean continuation log-probability in DACE Eq. 2")
@@ -1559,6 +1564,8 @@ class DACEInterventionState:
     calls_by_layer: dict[int, int] = field(default_factory=dict)
     applied_by_layer: dict[int, int] = field(default_factory=dict)
     skipped_by_layer: dict[int, int] = field(default_factory=dict)
+    prefill_applied_by_layer: dict[int, bool] = field(default_factory=dict)
+    decode_steps_applied_by_layer: dict[int, int] = field(default_factory=dict)
     total_applied_by_layer: dict[int, int] = field(default_factory=dict)
     total_skipped_by_layer: dict[int, int] = field(default_factory=dict)
     design_boundary: dict[str, Any] = field(default_factory=build_dace_design_boundary)
@@ -1569,6 +1576,8 @@ class DACEInterventionState:
             self.calls_by_layer[layer] = 0
             self.applied_by_layer[layer] = 0
             self.skipped_by_layer[layer] = 0
+            self.prefill_applied_by_layer[layer] = False
+            self.decode_steps_applied_by_layer[layer] = 0
 
     @property
     def steps_applied(self) -> int:
@@ -1580,13 +1589,11 @@ class DACEInterventionState:
 
     @property
     def prefill_applied(self) -> bool:
-        return bool(self.include_prefill and self.steps_applied >= 1)
+        return any(self.prefill_applied_by_layer.values())
 
     @property
     def decode_steps_applied(self) -> int:
-        if not self.include_prefill:
-            return self.steps_applied
-        return max(0, self.steps_applied - 1)
+        return max(self.decode_steps_applied_by_layer.values(), default=0)
 
     @property
     def total_applied_calls(self) -> int:
@@ -1708,7 +1715,6 @@ def dace_activation_intervention(
     lam_f = float(lam)
     max_steps = int(max_intervention_steps)
     inc_prefill = bool(include_prefill)
-    max_calls = max_steps + (1 if inc_prefill else 0)
     p_len = int(prompt_length) if prompt_length is not None else None
     grouped = _normalize_neuron_entries(model, neurons, allow_hybrid_attention=allow_hybrid_attention)
 
@@ -1723,6 +1729,8 @@ def dace_activation_intervention(
         calls_by_layer={layer: 0 for layer in layers},
         applied_by_layer={layer: 0 for layer in layers},
         skipped_by_layer={layer: 0 for layer in layers},
+        prefill_applied_by_layer={layer: False for layer in layers},
+        decode_steps_applied_by_layer={layer: 0 for layer in layers},
         total_applied_by_layer={layer: 0 for layer in layers},
         total_skipped_by_layer={layer: 0 for layer in layers},
         design_boundary=build_dace_design_boundary(max_intervention_steps=max_steps),
@@ -1740,7 +1748,46 @@ def dace_activation_intervention(
                         return args
                     step = state.calls_by_layer[layer_idx]
                     state.calls_by_layer[layer_idx] = step + 1
-                    if step >= max_calls:
+                    eff_prompt_len = state.prompt_length
+
+                    # Full-sequence forward with explicit prompt_length: slice exact [start:end] token window.
+                    if eff_prompt_len is not None:
+                        if step > 0:
+                            state.skipped_by_layer[layer_idx] += 1
+                            state.total_skipped_by_layer[layer_idx] += 1
+                            return args
+                        x = args[0]
+                        seq_len = int(x.shape[1]) if x.dim() == 3 else (int(x.shape[0]) if x.dim() == 2 else 0)
+                        start = 0 if inc_prefill else eff_prompt_len
+                        end = min(seq_len, eff_prompt_len + max_steps)
+                        if start >= end:
+                            state.skipped_by_layer[layer_idx] += 1
+                            state.total_skipped_by_layer[layer_idx] += 1
+                            return args
+                        x_out = x.clone()
+                        idx_dev = idx_ref.to(device=x_out.device)
+                        shift_dev = shift_ref.to(device=x_out.device, dtype=x_out.dtype)
+                        if x_out.dim() == 3:
+                            x_out[:, start:end, idx_dev] = x_out[:, start:end, idx_dev] + shift_dev
+                        elif x_out.dim() == 2:
+                            x_out[start:end, idx_dev] = x_out[start:end, idx_dev] + shift_dev
+                        else:
+                            x_out[..., idx_dev] = x_out[..., idx_dev] + shift_dev
+                        if inc_prefill and eff_prompt_len > 0 and start < min(seq_len, eff_prompt_len):
+                            state.prefill_applied_by_layer[layer_idx] = True
+                        decode_count = max(0, end - eff_prompt_len)
+                        state.decode_steps_applied_by_layer[layer_idx] += decode_count
+                        state.applied_by_layer[layer_idx] += 1
+                        state.total_applied_by_layer[layer_idx] += 1
+                        return (x_out, *args[1:])
+
+                    # Sequential autoregressive calls: call 0 is prefill; calls 1..max_steps are decode steps.
+                    if step == 0:
+                        if not inc_prefill:
+                            state.skipped_by_layer[layer_idx] += 1
+                            state.total_skipped_by_layer[layer_idx] += 1
+                            return args
+                    elif step > max_steps:
                         state.skipped_by_layer[layer_idx] += 1
                         state.total_skipped_by_layer[layer_idx] += 1
                         return args
@@ -1749,20 +1796,12 @@ def dace_activation_intervention(
                     x_out = x.clone()
                     idx_dev = idx_ref.to(device=x_out.device)
                     shift_dev = shift_ref.to(device=x_out.device, dtype=x_out.dtype)
+                    x_out[..., idx_dev] = x_out[..., idx_dev] + shift_dev
 
-                    eff_prompt_len = state.prompt_length
-                    if eff_prompt_len is not None:
-                        # Prefill (0..P-1) + first max_steps decoding tokens (P..P+max_steps-1).
-                        limit = eff_prompt_len + max_steps
-                        if x_out.dim() == 3 and x_out.shape[1] > limit:
-                            x_out[:, :limit, idx_dev] = x_out[:, :limit, idx_dev] + shift_dev
-                        elif x_out.dim() == 2 and x_out.shape[0] > limit:
-                            x_out[:limit, idx_dev] = x_out[:limit, idx_dev] + shift_dev
-                        else:
-                            x_out[..., idx_dev] = x_out[..., idx_dev] + shift_dev
+                    if step == 0:
+                        state.prefill_applied_by_layer[layer_idx] = True
                     else:
-                        x_out[..., idx_dev] = x_out[..., idx_dev] + shift_dev
-
+                        state.decode_steps_applied_by_layer[layer_idx] += 1
                     state.applied_by_layer[layer_idx] += 1
                     state.total_applied_by_layer[layer_idx] += 1
                     return (x_out, *args[1:])
