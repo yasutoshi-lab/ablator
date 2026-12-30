@@ -1401,11 +1401,73 @@ print_multimode_summary() {
   echo "  token budgets: ${MM_BUDGETS_LABEL}"
 }
 
+# Compute unified per-mode budgets for one multi-mode phase when --<phase>-args names a budget flag
+# alongside top-level budget flags or manifest.multi_mode recorded budgets (Claude R4 #1, issues #611, #1454).
+compute_phase_merged_budgets() {
+  local phase="$1"
+  PHASE_MERGED_BUDGETS=""
+  [ -n "$MM_PY" ] || return 1
+  local p_mnt="" p_by_eff="" p_ton=""
+  extra_flag_value "$phase" --max-new-tokens && p_mnt="$EXTRA_FLAG_VAL"
+  extra_flag_value "$phase" --max-new-tokens-by-effort && p_by_eff="$EXTRA_FLAG_VAL"
+  extra_flag_value "$phase" --thinking-on-max-new-tokens && p_ton="$EXTRA_FLAG_VAL"
+  local top_by_eff="" top_ton=""
+  [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] && top_by_eff="$MAX_NEW_TOKENS_BY_EFFORT"
+  [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] && top_ton="$THINKING_ON_MAX_NEW_TOKENS"
+  local out="" rc=0
+  out="$(cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$MM_PY" -c '
+import sys
+from ablator.multimode_detect import resolve_phase_budget_spec
+kind, modes_csv, family, run_dir, top_be, top_ton, p_mnt, p_be, p_ton = sys.argv[1:10]
+try:
+    spec = resolve_phase_budget_spec(
+        kind=kind,
+        modes=[m for m in modes_csv.split(",") if m],
+        family=family or None,
+        run_dir=run_dir or None,
+        top_by_effort=top_be or None,
+        top_thinking_on=top_ton or None,
+        phase_max_new_tokens=p_mnt or None,
+        phase_by_effort=p_be or None,
+        phase_thinking_on=p_ton or None,
+    )
+except ValueError as exc:
+    print(f"ERROR: {exc}", file=sys.stderr)
+    sys.exit(2)
+print(spec)
+' "$MM_MODE_KIND" "$MM_MODES" "$MM_FAMILY" "$RUN_DIR" "$top_by_eff" "$top_ton" "$p_mnt" "$p_by_eff" "$p_ton")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    return "$rc"
+  fi
+  PHASE_MERGED_BUDGETS="$out"
+  return 0
+}
+validate_phase_extra_budget_conflicts() {
+  if [ "$MM_MODE_KIND" != thinking_modes ] && [ "$MM_MODE_KIND" != reasoning_efforts ]; then
+    return 0
+  fi
+  local p rc
+  for p in extract edit eval; do
+    phase_is_selected "$p" || continue
+    if [ "$MM_IS_AUTO" = 1 ] && extra_sets_mode_override "$p"; then
+      continue
+    fi
+    if extra_names_flag "$p" --max-new-tokens-by-effort || extra_names_flag "$p" --thinking-on-max-new-tokens; then
+      rc=0
+      compute_phase_merged_budgets "$p" || rc=$?
+      if [ "$rc" != 0 ]; then
+        exit "$rc"
+      fi
+    fi
+  done
+}
+
 if [ -n "$MODEL" ] && [ "$SETUP_ONLY" != 1 ] && selected_needs_multimode; then
   locate_mm_python
   [ -n "$MM_PY" ] || die "cannot resolve multi-mode plan: no Python interpreter found"
   validate_phase_extra_multimode_conflicts
   resolve_multimode strict
+  validate_phase_extra_budget_conflicts
   print_multimode_summary "multi-mode"
 fi
 
@@ -1546,7 +1608,7 @@ build_command() {
         fi
         ;;
     esac
-    local _replaced_extra_ct=""
+    local _replaced_extra_ct="" _strip_extra_budgets=0
     case "$phase" in
       provenance)
         [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
@@ -1594,10 +1656,17 @@ print(format_chat_template_kwargs(merged) or "")
               fi
             fi
           fi
-          # When --<phase>-args names --max-new-tokens, pass the user's explicit CLI budget flags (not
-          # the manifest-merged spec) so per-mode > thinking-on > --max-new-tokens > manifest holds
-          # consistently with #611 / #1451 (Claude R3 #1).
-          if extra_names_flag "$phase" --max-new-tokens; then
+          # Budget flag resolution honoring per-mode > thinking-on > --max-new-tokens > manifest > default
+          # (Claude R3 #1 & R4 #1, issues #611, #1451, #1454).
+          if { [ "$MM_MODE_KIND" = thinking_modes ] || [ "$MM_MODE_KIND" = reasoning_efforts ]; } \
+              && { extra_names_flag "$phase" --max-new-tokens-by-effort || extra_names_flag "$phase" --thinking-on-max-new-tokens; } \
+              && { [ "$MM_PASS_BUDGETS_FLAG" = 1 ] || [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] \
+                   || [ "$THINKING_ON_MAX_NEW_TOKENS_GIVEN" = 1 ] || [ "$MM_SOURCE" = manifest ]; }; then
+            if compute_phase_merged_budgets "$phase" && [ -n "$PHASE_MERGED_BUDGETS" ]; then
+              cmd+=(--max-new-tokens-by-effort "$PHASE_MERGED_BUDGETS")
+              _strip_extra_budgets=1
+            fi
+          elif extra_names_flag "$phase" --max-new-tokens; then
             if [ "$MAX_NEW_TOKENS_BY_EFFORT_GIVEN" = 1 ] && ! extra_names_flag "$phase" --max-new-tokens-by-effort; then
               cmd+=(--max-new-tokens-by-effort "$MAX_NEW_TOKENS_BY_EFFORT")
             fi
@@ -1638,7 +1707,7 @@ print(format_chat_template_kwargs(merged) or "")
     # A quoted group with spaces inside stays one argument, and nothing in it is evaluated.
     local -a words
     mapfile -td '' words < <(split_args "$extra")
-    if [ -n "${_replaced_extra_ct:-}" ]; then
+    if [ -n "${_replaced_extra_ct:-}" ] || [ "${_strip_extra_budgets:-0}" = 1 ]; then
       local -a merged_words=()
       local _wi=0 _wn="${#words[@]}" _ww _after_sep=0
       while [ "$_wi" -lt "$_wn" ]; do
@@ -1646,11 +1715,18 @@ print(format_chat_template_kwargs(merged) or "")
         if [ "$_after_sep" = 0 ] && [ "$_ww" = "--" ]; then
           _after_sep=1
           merged_words+=("$_ww")
-        elif [ "$_after_sep" = 0 ] && [ "$_ww" = "--chat-template-kwargs" ] && [ $((_wi + 1)) -lt "$_wn" ]; then
+        elif [ "$_after_sep" = 0 ] && [ -n "${_replaced_extra_ct:-}" ] && [ "$_ww" = "--chat-template-kwargs" ] && [ $((_wi + 1)) -lt "$_wn" ]; then
           merged_words+=(--chat-template-kwargs "$_replaced_extra_ct")
           _wi=$((_wi + 1))
-        elif [ "$_after_sep" = 0 ] && [[ "$_ww" == --chat-template-kwargs=* ]]; then
+        elif [ "$_after_sep" = 0 ] && [ -n "${_replaced_extra_ct:-}" ] && [[ "$_ww" == --chat-template-kwargs=* ]]; then
           merged_words+=(--chat-template-kwargs "$_replaced_extra_ct")
+        elif [ "$_after_sep" = 0 ] && [ "${_strip_extra_budgets:-0}" = 1 ] \
+            && { [ "$_ww" = "--max-new-tokens-by-effort" ] || [ "$_ww" = "--thinking-on-max-new-tokens" ]; } \
+            && [ $((_wi + 1)) -lt "$_wn" ]; then
+          _wi=$((_wi + 1))
+        elif [ "$_after_sep" = 0 ] && [ "${_strip_extra_budgets:-0}" = 1 ] \
+            && { [[ "$_ww" == --max-new-tokens-by-effort=* ]] || [[ "$_ww" == --thinking-on-max-new-tokens=* ]]; }; then
+          :
         else
           merged_words+=("$_ww")
         fi
@@ -1786,12 +1862,14 @@ def load_mode_map(latest_details: dict | None = None, *, prefer_sweep: bool = Fa
             return cand
     return None
 
-def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
+def evaluate_multimode(mode_map: dict | None, *, allow_top_level_fallback: bool = True) -> tuple[list[str], bool]:
     mm_lines, mm_failed = [], False
     if mode_map:
         run_root = run.resolve()
         for mode_name, entry in mode_map.items():
             if not isinstance(entry, dict):
+                mm_lines.append(f"[{mode_name}] not decided: invalid mode entry")
+                mm_failed = True
                 continue
             sub_rel = entry.get("run_dir") or entry.get("dir")
             if isinstance(sub_rel, str) and sub_rel.strip():
@@ -1807,6 +1885,22 @@ def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
                     mm_lines.extend(sub_lines)
                     mm_failed = mm_failed or sub_failed
                     continue
+                # Missing sub-run directory: fall back to inline decision if recorded, else fail closed (#694).
+                dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
+                if dec is not None and "passed" in dec:
+                    passed = dec.get("passed")
+                    mm_lines.append(f"[{mode_name}] pass={passed}")
+                    if passed is not True:
+                        mm_failed = True
+                elif "pass_decided" in entry:
+                    passed = entry.get("pass_decided")
+                    mm_lines.append(f"[{mode_name}] pass={passed}")
+                    if passed is not True:
+                        mm_failed = True
+                else:
+                    mm_lines.append(f"[{mode_name}] not decided: missing sub-run dir ({sub_rel})")
+                    mm_failed = True
+                continue
             dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
             if dec is not None and "passed" in dec:
                 passed = dec.get("passed")
@@ -1818,6 +1912,9 @@ def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
                 mm_lines.append(f"[{mode_name}] pass={passed}")
                 if passed is not True:
                     mm_failed = True
+            else:
+                mm_lines.append(f"[{mode_name}] not decided: no sub-run or decision recorded")
+                mm_failed = True
     if not mm_lines:
         gate = eval_sec.get("gate") if isinstance(eval_sec.get("gate"), dict) else None
         if gate is not None and "passed" in gate:
@@ -1825,8 +1922,11 @@ def evaluate_multimode(mode_map: dict | None) -> tuple[list[str], bool]:
             mm_lines.append(f"multi_mode gate pass={passed}")
             if passed is not True:
                 mm_failed = True
-        else:
+        elif allow_top_level_fallback:
             return evaluate_dir(run, crit)
+        else:
+            mm_lines.append("multi-mode eval not decided: no per-mode records or reasoning_effort_sweep.json found")
+            mm_failed = True
     return mm_lines, mm_failed
 
 # Choose single-mode vs multi-mode/sweep layout based on the latest completed eval/eval_efforts event so
@@ -1854,7 +1954,8 @@ if latest_eval_ev is not None:
     )
     if latest_is_mm:
         lines, failed = evaluate_multimode(
-            load_mode_map(latest_details, prefer_sweep=(latest_eval_ev.get("event") == "eval_efforts"))
+            load_mode_map(latest_details, prefer_sweep=(latest_eval_ev.get("event") == "eval_efforts")),
+            allow_top_level_fallback=False,
         )
     else:
         lines, failed = evaluate_dir(run, crit)

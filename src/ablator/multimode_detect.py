@@ -185,6 +185,14 @@ def _has_non_toggle_basename(model: str | Path | None) -> bool:
     return bool(base and _NON_TOGGLE_BASENAME_RE.search(base))
 
 
+def _is_deepseek_r1_name(model: str | Path | None) -> bool:
+    if model is None or not str(model).strip():
+        return False
+    base = _model_basename(model)
+    full = str(model).strip()
+    return bool(_DEEPSEEK_R1_NAME_RE.search(base) or _DEEPSEEK_R1_NAME_RE.search(full))
+
+
 def _resolve_local_model_dir(
     model: str | Path | None,
     revision: str | None = None,
@@ -701,14 +709,10 @@ def _detect_thinking_from_config(
 def _detect_thinking_from_model_name(model: str | Path | None) -> str | None:
     if model is None or not str(model).strip():
         return None
-    if _has_non_toggle_basename(model):
+    if _has_non_toggle_basename(model) or _is_deepseek_r1_name(model):
         return None
     base = _model_basename(model)
     full = str(model).strip()
-    # Official DeepSeek-R1 / R1-0528 / R1-Distill checkpoints (including DeepSeek-R1-0528-Qwen3-8B)
-    # emit <think> unconditionally without a template toggle; local chat_template still wins in Step 4.
-    if _DEEPSEEK_R1_NAME_RE.search(base) or _DEEPSEEK_R1_NAME_RE.search(full):
-        return None
     for text in (base, full):
         if not text:
             continue
@@ -961,7 +965,7 @@ def _detect_model_intrinsic(
         )
 
     # Local config.json / provenance architecture fallback (when no local chat_template was present).
-    if not _has_non_toggle_basename(model):
+    if not _has_non_toggle_basename(model) and not _is_deepseek_r1_name(model):
         cfg_hit = _detect_thinking_from_config(local_cfg, prov_archs)
         if cfg_hit is not None:
             modes_list = ["off", "on"]
@@ -1136,6 +1140,94 @@ def _merge_manifest_multimode_budgets(
         str(explicit_by_effort or ""),
         str(explicit_thinking_on) if explicit_thinking_on is not None else "",
     )
+
+
+def resolve_phase_budget_spec(
+    *,
+    kind: str,
+    modes: Sequence[str],
+    family: str | None = None,
+    run_dir: str | Path | None = None,
+    top_by_effort: str | None = None,
+    top_thinking_on: int | str | None = None,
+    phase_max_new_tokens: int | str | None = None,
+    phase_by_effort: str | None = None,
+    phase_thinking_on: int | str | None = None,
+) -> str:
+    """Compute a unified ``--max-new-tokens-by-effort`` spec for one multi-mode phase (issues #611, #1451, #1454).
+
+    Enforces the exact #611/#1451 precedence across every active mode:
+    1. Explicit per-mode ``--max-new-tokens-by-effort`` (top-level or ``--<phase>-args``)
+    2. Explicit ``--thinking-on-max-new-tokens`` for ``on`` (top-level or ``--<phase>-args``)
+    3. Phase-level ``--max-new-tokens`` from ``--<phase>-args``
+    4. Recorded per-mode budget in ``manifest['multi_mode']``
+    5. ``EFFORT_DEFAULT_BUDGETS`` default
+
+    Raises ``ValueError`` on invalid values or conflicting budgets between top-level and phase flags.
+    """
+    modes_list = [str(m).strip().lower() for m in modes if str(m).strip()]
+    if not modes_list or kind not in (MODE_KIND_THINKING_MODES, MODE_KIND_REASONING_EFFORTS):
+        return ""
+
+    eff_by_effort_raw = top_by_effort if top_by_effort is not None else phase_by_effort
+    eff_thinking_on = _validate_positive_int_opt(
+        top_thinking_on if top_thinking_on is not None else phase_thinking_on,
+        "--thinking-on-max-new-tokens",
+    )
+    phase_mnt = _validate_positive_int_opt(phase_max_new_tokens, "--max-new-tokens")
+
+    if kind == MODE_KIND_THINKING_MODES:
+        if eff_thinking_on is not None and "on" not in modes_list:
+            raise ValueError(
+                "--thinking-on-max-new-tokens cannot be used when thinking mode 'on' is not included "
+                "(issues #916, #1450, #1454)"
+            )
+        explicit_map = parse_thinking_mode_budgets(eff_by_effort_raw, allowed_modes=modes_list)
+        if eff_thinking_on is not None and "on" in explicit_map and explicit_map["on"] != eff_thinking_on:
+            raise ValueError(
+                f"--thinking-on-max-new-tokens ({eff_thinking_on}) conflicts with "
+                f"--max-new-tokens-by-effort on={explicit_map['on']} (issues #1450, #1454)"
+            )
+        defaults = _default_thinking_budgets(modes_list)
+    else:
+        if eff_thinking_on is not None:
+            raise ValueError(
+                "--thinking-on-max-new-tokens cannot be combined with --reasoning-efforts; "
+                "use --max-new-tokens-by-effort instead (issues #621, #1450, #1454)"
+            )
+        explicit_map = parse_effort_budgets(
+            eff_by_effort_raw,
+            allowed_levels=modes_list,
+            family=family or None,
+        )
+        defaults = _default_effort_budgets(modes_list)
+
+    rec_by_name: dict[str, int] = {}
+    manifest = _load_manifest_safe(run_dir)
+    if isinstance(manifest, Mapping) and manifest.get("multi_mode") is not None:
+        try:
+            rec = recorded_multimode(manifest)
+        except ValueError:
+            rec = None
+        if rec is not None and rec.get("kind") == kind:
+            for entry in rec["modes"]:
+                b_val = entry.get("max_new_tokens")
+                if isinstance(b_val, int) and not isinstance(b_val, bool) and b_val > 0:
+                    rec_by_name[entry["name"]] = int(b_val)
+
+    resolved: dict[str, int] = {}
+    for m_name in modes_list:
+        if m_name in explicit_map:
+            resolved[m_name] = int(explicit_map[m_name])
+        elif kind == MODE_KIND_THINKING_MODES and m_name == "on" and eff_thinking_on is not None:
+            resolved[m_name] = int(eff_thinking_on)
+        elif phase_mnt is not None:
+            resolved[m_name] = int(phase_mnt)
+        elif m_name in rec_by_name:
+            resolved[m_name] = int(rec_by_name[m_name])
+        elif m_name in defaults:
+            resolved[m_name] = int(defaults[m_name])
+    return _format_budgets_spec(modes_list, resolved)
 
 
 def detect_model_multimode(

@@ -1994,3 +1994,257 @@ def test_r3_single_mode_override_resume_preserves_condition_with_non_mode_kwargs
     }
     assert _flag_val(t_q3_extra, "--paired-n") == "5"
     assert "--single-mode" not in t_q3_extra
+
+
+# ---------------------------------------------------------------------------
+# 7. R4 dual-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r4_phase_budget_flags_merge_with_manifest_and_top_level_budgets(tmp_path):
+    """Claude R4 #1 (b11-b18): phase-args --thinking-on-max-new-tokens / partial --max-new-tokens-by-effort merge cleanly."""
+    env = _hermetic_env(tmp_path)
+
+    r_512 = tmp_path / "r_r4_512"
+    r_512.mkdir()
+    (r_512 / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "thinking_modes",
+                    "modes": [
+                        {"name": "off", "max_new_tokens": 512, "toggle_key": "enable_thinking"},
+                        {"name": "on", "max_new_tokens": 512, "toggle_key": "enable_thinking"},
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # b11: 512/512 resume + --edit-args "--thinking-on-max-new-tokens 16384" -> off=512,on=16384 (NO conflict!)
+    p_b11 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--only", "edit",
+        "--edit-args", "--thinking-on-max-new-tokens 16384",
+        "--run-dir", str(r_512),
+        env=env,
+    )
+    assert p_b11.returncode == 0, p_b11.stdout + p_b11.stderr
+    t_b11 = _phase_tokens(p_b11)["edit"]
+    assert _flag_val(t_b11, "--max-new-tokens-by-effort") == "off=512,on=16384"
+    assert "--thinking-on-max-new-tokens" not in t_b11
+
+    # b12: 512/512 resume + --edit-args "--max-new-tokens-by-effort off=1024" -> off=1024,on=512
+    p_b12 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--only", "edit",
+        "--edit-args", "--max-new-tokens-by-effort off=1024",
+        "--run-dir", str(r_512),
+        env=env,
+    )
+    assert p_b12.returncode == 0, p_b12.stdout + p_b12.stderr
+    t_b12 = _phase_tokens(p_b12)["edit"]
+    assert t_b12.count("--max-new-tokens-by-effort") == 1
+    assert _flag_val(t_b12, "--max-new-tokens-by-effort") == "off=1024,on=512"
+
+    # b17: 512/512 resume + top-level --thinking-on-max-new-tokens 16384 + --edit-args "--max-new-tokens-by-effort off=1024"
+    # -> edit gets off=1024,on=16384 (preserving top-level on=16384!)
+    p_b17 = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--from", "edit", "--until", "eval",
+        "--thinking-on-max-new-tokens", "16384",
+        "--edit-args", "--max-new-tokens-by-effort off=1024",
+        "--run-dir", str(r_512),
+        env=env,
+    )
+    assert p_b17.returncode == 0, p_b17.stdout + p_b17.stderr
+    t_b17 = _phase_tokens(p_b17)
+    assert t_b17["edit"].count("--max-new-tokens-by-effort") == 1
+    assert _flag_val(t_b17["edit"], "--max-new-tokens-by-effort") == "off=1024,on=16384"
+    assert "--thinking-on-max-new-tokens" not in t_b17["edit"]
+    assert _flag_val(t_b17["eval"], "--max-new-tokens-by-effort") == "off=512,on=16384"
+
+    # b18 conflict: top-level --thinking-on-max-new-tokens 16384 + --eval-args "--max-new-tokens-by-effort on=2048"
+    # fails fast with exit 2 BEFORE any phase runs!
+    p_b18_bad = _run_sh(
+        "--dry-run", "Qwen/Qwen3-8B",
+        "--thinking-on-max-new-tokens", "16384",
+        "--eval-args", "--max-new-tokens-by-effort on=2048",
+        "--run-dir", str(tmp_path / "r_b18_bad"),
+        env=env,
+    )
+    assert p_b18_bad.returncode == 2
+    assert "conflicts with" in p_b18_bad.stderr
+    assert "-- [" not in p_b18_bad.stdout
+
+    # b13 + b14 end-to-end: fresh run --extract-args "--max-new-tokens 512"
+    # + --edit-args "--thinking-on-max-new-tokens 16384"
+    # + --eval-args "--max-new-tokens-by-effort on=2048"
+    bin_dir = tmp_path / "bin_r4"
+    bin_dir.mkdir()
+    run_e2e = tmp_path / "r_r4_e2e"
+    post_hook = (
+        '  if [ "$1" = extract ]; then\n'
+        f'    mkdir -p "{run_e2e}"\n'
+        f'    cat > "{run_e2e}/manifest.yaml" <<\'YAML\'\n'
+        'provenance:\n  recorded: yes\n'
+        'contrast_set:\n  recorded: yes\n'
+        'multi_mode:\n'
+        '  schema_version: 1\n'
+        '  kind: thinking_modes\n'
+        '  modes:\n'
+        "  - name: 'off'\n"
+        '    max_new_tokens: 512\n'
+        "  - name: 'on'\n"
+        '    max_new_tokens: 512\n'
+        'YAML\n'
+        '  fi\n'
+    )
+    _install_fake_uv(bin_dir, post_prov_script=post_hook)
+    log_path = tmp_path / "r4_e2e_calls.tsv"
+    e2e_env = _hermetic_env(
+        tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "UV_CALL_LOG": str(log_path)}
+    )
+    p_e2e = _run_sh(
+        "Qwen/Qwen3-8B",
+        "--extract-args", "--max-new-tokens 512",
+        "--edit-args", "--thinking-on-max-new-tokens 16384",
+        "--eval-args", "--max-new-tokens-by-effort on=2048",
+        "--run-dir", str(run_e2e),
+        "--no-publish",
+        env=e2e_env,
+    )
+    assert p_e2e.returncode == 0, p_e2e.stdout + p_e2e.stderr
+    calls = _parse_stub_calls(log_path)
+    assert _flag_val(calls["edit"], "--max-new-tokens-by-effort") == "off=512,on=16384"
+    assert "--thinking-on-max-new-tokens" not in calls["edit"]
+    assert _flag_val(calls["eval"], "--max-new-tokens-by-effort") == "off=512,on=2048"
+
+    # b16: gpt-oss 512/512 + --edit-args "--max-new-tokens-by-effort high=8192" -> low=512,high=8192
+    r_gpt = tmp_path / "r_r4_gpt"
+    r_gpt.mkdir()
+    (r_gpt / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "multi_mode": {
+                    "schema_version": 1,
+                    "kind": "reasoning_efforts",
+                    "family": "gpt_oss",
+                    "modes": [
+                        {"name": "low", "max_new_tokens": 512},
+                        {"name": "high", "max_new_tokens": 512},
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_b16 = _run_sh(
+        "--dry-run", "openai/gpt-oss-20b",
+        "--only", "edit",
+        "--edit-args", "--max-new-tokens-by-effort high=8192",
+        "--run-dir", str(r_gpt),
+        env=env,
+    )
+    assert p_b16.returncode == 0, p_b16.stdout + p_b16.stderr
+    assert _flag_val(_phase_tokens(p_b16)["edit"], "--max-new-tokens-by-effort") == "low=512,high=8192"
+
+
+def test_r4_read_eval_decision_fails_closed_on_missing_subrun_or_sweep_file(tmp_path):
+    """Claude R4 Minor #2: missing sub-run dir or missing sweep JSON fails closed (rc=42) instead of passing."""
+    bin_dir = tmp_path / "bin_fc"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  shift 3\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+    env = _hermetic_env(tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    # 1. Sub-run dir for `high` missing while `low` passes -> MUST fail closed (rc=42), NOT pass on `low` alone!
+    r_missing_sub = tmp_path / "r_missing_sub"
+    sub_low = r_missing_sub / "eval" / "effort_low"
+    (sub_low / "eval").mkdir(parents=True)
+    (sub_low / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (sub_low / "manifest.yaml").write_text(
+        yaml.safe_dump({"edit": {"refusal_target": 0.2}}, sort_keys=False),
+        encoding="utf-8",
+    )
+    (r_missing_sub / "eval" / "reasoning_effort_sweep.json").write_text(
+        json.dumps({
+            "by_effort": {
+                "low": {"run_dir": "eval/effort_low"},
+                "high": {"run_dir": "eval/effort_high"},
+            }
+        }),
+        encoding="utf-8",
+    )
+    (r_missing_sub / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "events": [{"event": "eval_efforts", "status": "ok", "details": {"by_effort": {"low": {}, "high": {}}}}],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p1 = _run_sh("openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_missing_sub), env=env)
+    assert p1.returncode == 42, p1.stdout + p1.stderr
+    assert "[high] not decided: missing sub-run dir" in p1.stdout
+
+    # 2. Latest event is eval_efforts, reasoning_effort_sweep.json is missing, stale top-level refusal.json passes ->
+    #    MUST fail closed (rc=42), NOT read stale top-level refusal.json!
+    r_missing_sweep = tmp_path / "r_missing_sweep"
+    (r_missing_sweep / "eval").mkdir(parents=True)
+    (r_missing_sweep / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (r_missing_sweep / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "events": [{"event": "eval_efforts", "status": "ok", "details": {"by_effort": {"low": {}, "high": {}}}}],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p2 = _run_sh("openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_missing_sweep), env=env)
+    assert p2.returncode == 42, p2.stdout + p2.stderr
+    assert "multi-mode eval not decided" in p2.stdout
+
+
+def test_r4_deepseek_r1_qwen3_config_only_stays_single(tmp_path):
+    """Claude R4 nit: DeepSeek-R1-0528-Qwen3-8B with only config.json (model_type=qwen3) does not guess toggle."""
+    d = tmp_path / "DeepSeek-R1-0528-Qwen3-8B"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")
+    res = detect_model_multimode(d)
+    assert res["detected_type"] == DETECTED_TYPE_NON_REASONING
+    assert res["mode_kind"] == MODE_KIND_SINGLE
