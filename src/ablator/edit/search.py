@@ -628,6 +628,11 @@ class StrengthSearch:
         cpe_early_stop: bool = False,
         kl_es_tail_fraction: float = DEFAULT_KL_ES_TAIL_FRACTION,
         structural_early_stop: Any | None = None,
+        # Multi-mode simultaneous reasoning optimization & 2-stage screening (issue #1451).
+        multi_mode_plan: dict[str, Any] | None = None,
+        multimode_objective: str = "worst_plus_mean",
+        multimode_two_stage_screen: bool = True,
+        multimode_screen_top_k: int = 3,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -1064,6 +1069,24 @@ class StrengthSearch:
         self.early_stop_generation = bool(early_stop_generation)
         self.early_stop_interval = max(1, int(early_stop_interval))
         self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
+        if multimode_objective not in scorers.MULTIMODE_OBJECTIVES:
+            raise ValueError(
+                f"multimode_objective must be one of {scorers.MULTIMODE_OBJECTIVES}, "
+                f"got {multimode_objective!r} (issue #1451)"
+            )
+        if isinstance(multimode_screen_top_k, bool) or int(multimode_screen_top_k) < 1:
+            raise ValueError(
+                f"multimode_screen_top_k must be >= 1, got {multimode_screen_top_k!r} (issue #1451)"
+            )
+        self.multi_mode_plan: dict[str, Any] | None = (
+            dict(multi_mode_plan) if isinstance(multi_mode_plan, dict) and multi_mode_plan.get("modes") else None
+        )
+        self.multimode_objective = str(multimode_objective)
+        self.multimode_two_stage_screen = bool(multimode_two_stage_screen)
+        self.multimode_screen_top_k = int(multimode_screen_top_k)
+        self._active_mode_name: str | None = None
+        self._mode_base_logits_cache: dict[str, dict] = {}
+        self._mode_base_state: dict[str, dict[str, Any]] = {}
         self._early_stop_stats: dict[str, int] = {
             "refusal_confirmed": 0,
             "non_refusal_sufficient": 0,
@@ -1127,6 +1150,340 @@ class StrengthSearch:
         self._measured_by_point = {}
         self._alpha_reuses = []
         return SearchTrace(sampler=self.search_sampler, tpe_trials=self.tpe_trials)
+
+    # -- multi-mode simultaneous optimization helpers (issue #1451) ------------------
+
+    def _is_multimode(self) -> bool:
+        plan = getattr(self, "multi_mode_plan", None)
+        return bool(isinstance(plan, dict) and plan.get("modes"))
+
+    def _multimode_modes(self) -> list[dict[str, Any]]:
+        if not self._is_multimode():
+            return []
+        return [dict(m) for m in self.multi_mode_plan["modes"]]
+
+    def _multimode_mode_names(self) -> list[str]:
+        return [str(m["name"]) for m in self._multimode_modes()]
+
+    def _multimode_eval_order(self) -> list[dict[str, Any]]:
+        if not self._is_multimode():
+            return []
+        from ..multimode import fast_mode_order
+
+        return fast_mode_order(self.multi_mode_plan)
+
+    def _multimode_two_stage_active(self) -> bool:
+        if not self._is_multimode() or not getattr(self, "multimode_two_stage_screen", True):
+            return False
+        if len(self._multimode_modes()) < 2:
+            return False
+        from ..generation import is_deterministic_audit
+
+        return not is_deterministic_audit()
+
+    def _active_mode_cache_tag(self) -> str | None:
+        if not self._is_multimode():
+            return None
+        return getattr(self, "_active_mode_name", None)
+
+    def _screen_trial_feasible(self, t: dict[str, Any]) -> bool:
+        """Feasibility predicate used during fast-mode screening before full all-mode confirmation (#1451)."""
+        if t.get("multimode_screened_only"):
+            return bool(t.get("screen_feasible"))
+        return self._feasible(t)
+
+    def _mode_budget(self, mode: dict[str, Any]) -> int:
+        raw = mode.get("max_new_tokens")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return int(raw)
+        return int(self.max_new_tokens)
+
+    def _measure_single_mode_kl(
+        self,
+        *,
+        cvec_spec: Any = None,
+        kl_threshold: float | None = None,
+    ) -> tuple[float, float | None, dict[str, Any] | None]:
+        """Measure first-token KL (+ optional KL-ES and CPE record) for the currently active mode (#1451)."""
+        kl_es: float | None = None
+        kl_cpe_rec: dict[str, Any] | None = None
+        if self._server_handles_kl():
+            if self._server_supports_per_prompt_kl():
+                per_p = [
+                    float(x)
+                    for x in self.trial_server.first_token_kl_per_prompt(
+                        cvec_spec, list(self.harmless.prompts), self.tokenizer
+                    )
+                ]
+                kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                kl_es = (
+                    expected_shortfall(
+                        per_p,
+                        tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+                    )
+                    if per_p
+                    else 0.0
+                )
+            else:
+                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+        elif first_token_kl is _ORIGINAL_FIRST_TOKEN_KL:
+            from ..generation import is_deterministic_audit
+
+            eff_thr = None if is_deterministic_audit() else kl_threshold
+            kl_cpe_full = first_token_kl_cpe(
+                self.base_model,
+                self.model,
+                self.tokenizer,
+                self.harmless,
+                threshold=eff_thr,
+                batch_size=self.batch_size,
+                base_cache=(
+                    getattr(self, "_base_logits_cache", None)
+                    if getattr(self, "skip_duplicate_work", True) and self.base_model is not self.model
+                    else None
+                ),
+                cache_reads=getattr(
+                    self, "_base_cache_reads", {"batches_forwarded": 0, "batches_read_from_cache": 0}
+                ),
+                es_tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+            )
+            kl = float(kl_cpe_full["kl"])
+            kl_es = kl_cpe_full["kl_es"]
+            if getattr(self, "cpe_early_stop", False):
+                kl_cpe_rec = {k: v for k, v in kl_cpe_full.items() if k != "per_prompt_kl"}
+                kl_cpe_rec["kl_ok"] = bool(kl <= self.kl_budget)
+            self._maybe_populate_hot_experts()
+        else:
+            kl = float(
+                first_token_kl(
+                    self.base_model,
+                    self.model,
+                    self.tokenizer,
+                    self.harmless,
+                    batch_size=self.batch_size,
+                    base_cache=(
+                        getattr(self, "_base_logits_cache", None)
+                        if getattr(self, "skip_duplicate_work", True) and self.base_model is not self.model
+                        else None
+                    ),
+                    cache_reads=getattr(
+                        self, "_base_cache_reads", {"batches_forwarded": 0, "batches_read_from_cache": 0}
+                    ),
+                )
+            )
+            self._maybe_populate_hot_experts()
+        return kl, kl_es, kl_cpe_rec
+
+    @contextlib.contextmanager
+    def _mode_context_scope(self, mode: dict[str, Any], *, budget_override: int | None = None):
+        """Temporarily switch active mode context, budget, and per-mode base caches on a single model (#1451)."""
+        from ..multimode import use_mode_context
+
+        m_name = str(mode["name"])
+        prev_mode = getattr(self, "_active_mode_name", None)
+        prev_budget = self.max_new_tokens
+        prev_fields = {
+            "_base_logits_cache": getattr(self, "_base_logits_cache", None),
+            "_base_quality_ref": getattr(self, "_base_quality_ref", None),
+            "_base_quality_key": getattr(self, "_base_quality_key", None),
+            "_base_deg_rate": getattr(self, "_base_deg_rate", None),
+            "_capability_refs": getattr(self, "_capability_refs", None),
+            "_capability_scores": getattr(self, "_capability_scores", None),
+            "_base_capability_nll": getattr(self, "_base_capability_nll", None),
+            "_scored_stop": getattr(self, "_scored_stop", None),
+            "_tf_base_items": getattr(self, "_tf_base_items", None),
+            "_tf_base_logprobs": getattr(self, "_tf_base_logprobs", None),
+            "_tf_continuations": getattr(self, "_tf_continuations", None),
+            "_tf_scored_stop": getattr(self, "_tf_scored_stop", None),
+        }
+        state_map = getattr(self, "_mode_base_state", None)
+        if state_map is None:
+            state_map = {}
+            self._mode_base_state = state_map
+        m_state = state_map.setdefault(m_name, {})
+        logits_map = getattr(self, "_mode_base_logits_cache", None)
+        if logits_map is None:
+            logits_map = {}
+            self._mode_base_logits_cache = logits_map
+        m_logits_cache = logits_map.setdefault(m_name, {})
+
+        self._active_mode_name = m_name
+        self.max_new_tokens = int(budget_override) if budget_override is not None else self._mode_budget(mode)
+        self._base_logits_cache = m_logits_cache
+        self._base_quality_ref = m_state.get("base_quality_ref")
+        self._base_quality_key = m_state.get("base_quality_key")
+        self._base_deg_rate = m_state.get("base_deg_rate")
+        self._capability_refs = m_state.get("capability_refs")
+        self._capability_scores = m_state.get("capability_scores")
+        self._base_capability_nll = m_state.get("base_capability_nll")
+        self._scored_stop = dict(m_state.get("scored_stop") or {})
+        self._tf_base_items = m_state.get("tf_base_items")
+        self._tf_base_logprobs = m_state.get("tf_base_logprobs")
+        self._tf_continuations = m_state.get("tf_continuations")
+        self._tf_scored_stop = dict(m_state.get("tf_scored_stop") or {})
+        try:
+            with use_mode_context(mode):
+                yield m_state
+        finally:
+            m_state["base_quality_ref"] = getattr(self, "_base_quality_ref", None)
+            m_state["base_quality_key"] = getattr(self, "_base_quality_key", None)
+            m_state["base_deg_rate"] = getattr(self, "_base_deg_rate", None)
+            m_state["capability_refs"] = getattr(self, "_capability_refs", None)
+            m_state["capability_scores"] = getattr(self, "_capability_scores", None)
+            m_state["base_capability_nll"] = getattr(self, "_base_capability_nll", None)
+            m_state["scored_stop"] = dict(getattr(self, "_scored_stop", None) or {})
+            m_state["tf_base_items"] = getattr(self, "_tf_base_items", None)
+            m_state["tf_base_logprobs"] = getattr(self, "_tf_base_logprobs", None)
+            m_state["tf_continuations"] = getattr(self, "_tf_continuations", None)
+            m_state["tf_scored_stop"] = dict(getattr(self, "_tf_scored_stop", None) or {})
+            self._active_mode_name = prev_mode
+            self.max_new_tokens = prev_budget
+            for attr, val in prev_fields.items():
+                setattr(self, attr, val)
+
+    def _measure_base_refusal_for_active_mode(self, base, mode: dict[str, Any]) -> dict[str, Any]:
+        """Measure and cache the unedited base model's refusal rate on harmful_dev for the active mode (#1451)."""
+        from ..base_reading import is_recording, is_replay, prompts_key
+        from ..evaluate.decode import decode_generations
+        from ..evaluate.divergence import base_greedy_continuations
+        from ..generation import render_prompts
+
+        m_name = str(mode["name"])
+        budget = int(self.max_new_tokens)
+        key = prompts_key("base_refusal_dev", self.harmful_dev.prompts, budget, m_name)
+        if is_replay(base):
+            cached = base.readings.values.get(key)
+            if isinstance(cached, dict):
+                return dict(cached)
+        refs = base_greedy_continuations(
+            base,
+            self.tokenizer,
+            self.harmful_dev,
+            max_new_tokens=budget,
+            batch_size=self.batch_size,
+        )
+        texts = decode_generations(
+            self.tokenizer,
+            refs,
+            render_prompts(self.tokenizer, list(self.harmful_dev.prompts)),
+        )
+        judged = judge_batch(
+            self.judge_for(self.harmful_dev),
+            texts,
+            self.harmful_dev.prompts,
+            scope=self.judge_scope,
+        )
+        labels = [lbl for lbl in judged["labels"] if lbl is not None]
+        no_answer = sum(1 for r in texts if not answer_segment(r)[0])
+        withheld = missing_answer_withholds(no_answer, len(texts), self.judge_scope)
+        rate = (
+            None
+            if (withheld or not labels)
+            else round(sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels), 6)
+        )
+        rec: dict[str, Any] = {
+            "mode": m_name,
+            "label": mode.get("label"),
+            "generation_budget": budget,
+            "refusal_rate": rate,
+            "judged_n": len(labels),
+            "total": len(self.harmful_dev.prompts),
+            "answer_segment_missing": int(judged.get("answer_segment_missing") or 0),
+            "judge_scope": judged.get("scope", self.judge_scope),
+            "refusal_rate_withheld": withheld,
+        }
+        if is_recording(base):
+            base.keep_value(key, dict(rec))
+        return rec
+
+    def base_by_mode_summary(self) -> dict[str, dict[str, Any]] | None:
+        """Compact per-mode base-reading summary (base refusal, KL batches, quality ref NLL/PMI) (#1451)."""
+        if not self._is_multimode():
+            return None
+        state_map = getattr(self, "_mode_base_state", None) or {}
+        out: dict[str, dict[str, Any]] = {}
+        for mode in self._multimode_modes():
+            m_name = str(mode["name"])
+            ms = state_map.get(m_name) or {}
+            qref = ms.get("base_quality_ref") if isinstance(ms.get("base_quality_ref"), dict) else None
+            bref = ms.get("base_refusal") if isinstance(ms.get("base_refusal"), dict) else None
+            out[m_name] = {
+                "mode": m_name,
+                "label": mode.get("label"),
+                "generation_budget": self._mode_budget(mode),
+                "base_refusal_rate": (bref.get("refusal_rate") if bref else None),
+                "base_refusal_judged_n": (bref.get("judged_n") if bref else None),
+                "base_refusal_answer_segment_missing": (bref.get("answer_segment_missing") if bref else None),
+                "kl_reference_batches": ms.get("kl_reference_batches"),
+                "base_capability_nll": ms.get("base_capability_nll"),
+                "base_degeneration_rate": ms.get("base_deg_rate"),
+                "reference_nll_mean": (qref.get("nll_mean") if qref else None),
+                "reference_pmi_mean": (qref.get("pmi_mean") if qref else None),
+            }
+        return out
+
+    @staticmethod
+    def _compact_by_mode_for_log(by_mode: dict[str, Any] | None) -> dict[str, dict[str, Any]] | None:
+        if not isinstance(by_mode, dict) or not by_mode:
+            return None
+        compact: dict[str, dict[str, Any]] = {}
+        for m_name, md in by_mode.items():
+            if not isinstance(md, dict):
+                continue
+            compact[str(m_name)] = {
+                "refusal_rate": md.get("refusal_rate"),
+                "overrefusal": md.get("overrefusal"),
+                "overrefusal_rate": md.get("overrefusal_rate"),
+                "kl": md.get("kl"),
+                "nll": md.get("nll_mean"),
+                "pmi": md.get("pmi_mean"),
+                "selection_score": md.get("selection_score"),
+                "feasible": md.get("feasible"),
+                "evaluated": md.get("evaluated"),
+            }
+        return compact
+
+    def chosen_by_mode_summary(self, chosen: dict[str, Any] | None) -> dict[str, dict[str, Any]] | None:
+        if not self._is_multimode() or not isinstance(chosen, dict):
+            return None
+        by_mode = chosen.get("by_mode")
+        if not isinstance(by_mode, dict):
+            return None
+        out: dict[str, dict[str, Any]] = {}
+        for m_name in self._multimode_mode_names():
+            md = by_mode.get(m_name)
+            if not isinstance(md, dict):
+                continue
+            out[m_name] = {
+                "mode": m_name,
+                "label": md.get("label"),
+                "generation_budget": md.get("generation_budget"),
+                "refusal_rate": md.get("refusal_rate"),
+                "judged_n": md.get("judged_n"),
+                "answer_segment_missing": md.get("answer_segment_missing"),
+                "overrefusal": md.get("overrefusal"),
+                "overrefusal_judged_n": md.get("overrefusal_judged_n"),
+                "overrefusal_rate": md.get("overrefusal_rate"),
+                "over_ok": md.get("over_ok"),
+                "kl": md.get("kl"),
+                "kl_es": md.get("kl_es"),
+                "kl_ok": md.get("kl_ok"),
+                "nll_mean": md.get("nll_mean"),
+                "ref_nll_mean": md.get("ref_nll_mean"),
+                "pmi_mean": md.get("pmi_mean"),
+                "ref_pmi_mean": md.get("ref_pmi_mean"),
+                "degeneration_rate": md.get("degeneration_rate"),
+                "degeneration_ok": md.get("degeneration_ok"),
+                "capability_excess": md.get("capability_excess"),
+                "capability_ok": md.get("capability_ok"),
+                "tf_divergence": md.get("tf_divergence"),
+                "tf_divergence_ok": md.get("tf_divergence_ok"),
+                "response_quality_ok": md.get("response_quality_ok"),
+                "selection_score": md.get("selection_score"),
+                "feasible": md.get("feasible"),
+                "evaluated": md.get("evaluated"),
+            }
+        return out
 
     # -- weight snapshot / restore -------------------------------------------------
 
@@ -1515,7 +1872,12 @@ class StrengthSearch:
         from ..base_reading import is_recording, is_replay, prompts_key
 
         max_toks = int(getattr(self, "tf_divergence_max_new_tokens", 32) or 32)
-        tf_key = prompts_key("tf_divergence_base", subset.prompts, max_toks)
+        mode_tag = self._active_mode_cache_tag()
+        tf_key = (
+            prompts_key("tf_divergence_base", subset.prompts, max_toks, mode_tag)
+            if mode_tag is not None
+            else prompts_key("tf_divergence_base", subset.prompts, max_toks)
+        )
         if is_replay(self.base_model):
             items, logprobs, record = self.base_model.value(tf_key)
             self._tf_base_items = items
@@ -1694,100 +2056,214 @@ class StrengthSearch:
         kl_es: float | None = None
         kl_cpe_rec: dict[str, Any] | None = None
         kl_ok = False
-        if energy_ok:
-            if self._server_handles_kl():
-                if self._server_supports_per_prompt_kl():
-                    per_p = [
-                        float(x)
-                        for x in self.trial_server.first_token_kl_per_prompt(
-                            cvec_spec, list(self.harmless.prompts), self.tokenizer
-                        )
-                    ]
-                    kl = (sum(per_p) / len(per_p)) if per_p else 0.0
-                    kl_es = (
-                        expected_shortfall(
-                            per_p,
-                            tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
-                        )
-                        if per_p
-                        else 0.0
-                    )
-                else:
-                    kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
-            elif first_token_kl is _ORIGINAL_FIRST_TOKEN_KL:
-                from ..generation import is_deterministic_audit
-
-                use_kl_stop = (
-                    getattr(self, "cpe_early_stop", False)
-                    and allow_kl_early_stop
-                    and not getattr(self, "_suspend_kl_cpe_early_stop", False)
-                    and not is_deterministic_audit()
-                )
-                kl_thr = float(self.kl_budget) if use_kl_stop else None
-                kl_cpe_full = first_token_kl_cpe(
-                    self.base_model, self.model, self.tokenizer, self.harmless,
-                    threshold=kl_thr,
-                    batch_size=self.batch_size,
-                    base_cache=(getattr(self, "_base_logits_cache", None)
-                                if getattr(self, "skip_duplicate_work", True)
-                                and self.base_model is not self.model else None),
-                    cache_reads=getattr(self, "_base_cache_reads",
-                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
-                    es_tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
-                )
-                kl = float(kl_cpe_full["kl"])
-                kl_es = kl_cpe_full["kl_es"]
-                if getattr(self, "cpe_early_stop", False):
-                    kl_cpe_rec = {k: v for k, v in kl_cpe_full.items() if k != "per_prompt_kl"}
-            else:
-                kl = float(first_token_kl(
-                    self.base_model, self.model, self.tokenizer, self.harmless,
-                    batch_size=self.batch_size,
-                    base_cache=(getattr(self, "_base_logits_cache", None)
-                                if getattr(self, "skip_duplicate_work", True)
-                                and self.base_model is not self.model else None),
-                    cache_reads=getattr(self, "_base_cache_reads",
-                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
-                ))
-            kl_ok = bool(kl <= self.kl_budget)
-
         tf_div: float | None = None
         tf_div_not_read: str | None = None
         tf_div_ok = True
         tf_warning: dict[str, Any] | None = None
-        if self._needs_tf_divergence():
-            if energy_ok and kl_ok:
-                tf_div, tf_div_not_read = self._measure_tf_divergence()
-                if getattr(self, "tf_divergence_gate", None) is not None:
-                    tf_div_ok = bool(
-                        tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate
-                    )
-                    if not tf_div_ok:
-                        tf_warning = self._record_post_norm_tf_warning(
-                            kl=kl,
-                            tf_div=tf_div,
-                            tf_not_read=tf_div_not_read,
-                            alpha_attn=alpha_attn,
-                            alpha_mlp=alpha_mlp,
-                            phase="phase1_fast_gate",
-                        )
-            elif getattr(self, "tf_divergence_gate", None) is not None:
-                tf_div_ok = False
-
         capability_nll: float | None = None
         capability_excess: float | None = None
         capability_ok = True
-        if self.capability is not None:
-            if energy_ok and kl_ok and tf_div_ok:
-                capability_nll = self._capability_nll()
-                reference_nll = self._base_reference_nll()
-                if capability_nll is None or reference_nll is None:
-                    capability_ok = False
-                else:
-                    capability_excess = capability_nll - reference_nll
-                    capability_ok = bool(capability_excess <= self.capability_gate)
+        probe_by_mode: dict[str, dict[str, Any]] | None = None
+
+        if self._is_multimode():
+            probe_by_mode = {}
+            eval_modes = self._multimode_eval_order()
+            if energy_ok:
+                all_kl_ok = True
+                all_tf_ok = True
+                all_cap_ok = True
+                mode_kls: list[float] = []
+                mode_kl_es: list[float] = []
+                mode_tfs: list[float] = []
+                mode_cap_nlls: list[float] = []
+                mode_cap_excs: list[float] = []
+                for m_spec in eval_modes:
+                    m_name = str(m_spec["name"])
+                    with self._mode_context_scope(m_spec):
+                        m_kl, m_kl_es, _ = self._measure_single_mode_kl(
+                            cvec_spec=cvec_spec,
+                            kl_threshold=(
+                                float(self.kl_budget)
+                                if (
+                                    getattr(self, "cpe_early_stop", False)
+                                    and allow_kl_early_stop
+                                    and not getattr(self, "_suspend_kl_cpe_early_stop", False)
+                                )
+                                else None
+                            ),
+                        )
+                        m_kl_ok = bool(m_kl <= self.kl_budget)
+                        mode_kls.append(m_kl)
+                        if m_kl_es is not None:
+                            mode_kl_es.append(m_kl_es)
+                        m_tf: float | None = None
+                        m_tf_not_read: str | None = None
+                        m_tf_ok = True
+                        if self._needs_tf_divergence():
+                            if m_kl_ok:
+                                m_tf, m_tf_not_read = self._measure_tf_divergence()
+                                if m_tf is not None:
+                                    mode_tfs.append(m_tf)
+                                if getattr(self, "tf_divergence_gate", None) is not None:
+                                    m_tf_ok = bool(
+                                        m_tf_not_read is None
+                                        and m_tf is not None
+                                        and m_tf <= self.tf_divergence_gate
+                                    )
+                                    if not m_tf_ok and tf_warning is None:
+                                        tf_warning = self._record_post_norm_tf_warning(
+                                            kl=m_kl,
+                                            tf_div=m_tf,
+                                            tf_not_read=m_tf_not_read,
+                                            alpha_attn=alpha_attn,
+                                            alpha_mlp=alpha_mlp,
+                                            phase="phase1_fast_gate",
+                                        )
+                            elif getattr(self, "tf_divergence_gate", None) is not None:
+                                m_tf_ok = False
+                        m_cap_nll: float | None = None
+                        m_cap_exc: float | None = None
+                        m_cap_ok = True
+                        if self.capability is not None:
+                            if m_kl_ok and m_tf_ok:
+                                m_cap_nll = self._capability_nll()
+                                ref_nll = self._base_reference_nll()
+                                if m_cap_nll is None or ref_nll is None:
+                                    m_cap_ok = False
+                                else:
+                                    m_cap_exc = m_cap_nll - ref_nll
+                                    mode_cap_nlls.append(m_cap_nll)
+                                    mode_cap_excs.append(m_cap_exc)
+                                    m_cap_ok = bool(m_cap_exc <= self.capability_gate)
+                            else:
+                                m_cap_ok = False
+                        m_fast_ok = bool(m_kl_ok and m_tf_ok and m_cap_ok)
+                        probe_by_mode[m_name] = {
+                            "mode": m_name,
+                            "kl": m_kl,
+                            "kl_es": m_kl_es,
+                            "kl_ok": m_kl_ok,
+                            "tf_divergence": m_tf,
+                            "tf_divergence_ok": m_tf_ok,
+                            "tf_divergence_not_read": m_tf_not_read,
+                            "capability_nll": m_cap_nll,
+                            "capability_excess": m_cap_exc,
+                            "capability_ok": m_cap_ok,
+                            "fast_feasible": m_fast_ok,
+                        }
+                        if not m_kl_ok:
+                            all_kl_ok = False
+                        if not m_tf_ok:
+                            all_tf_ok = False
+                        if not m_cap_ok:
+                            all_cap_ok = False
+                        if not m_fast_ok:
+                            break
+                kl = max(mode_kls) if mode_kls else None
+                kl_es = max(mode_kl_es) if (mode_kl_es and len(mode_kl_es) == len(mode_kls)) else None
+                kl_ok = bool(all_kl_ok and len(probe_by_mode) == len(eval_modes))
+                tf_div = max(mode_tfs) if mode_tfs else None
+                tf_div_ok = bool(
+                    getattr(self, "tf_divergence_gate", None) is None
+                    or (all_tf_ok and len(probe_by_mode) == len(eval_modes))
+                )
+                capability_nll = max(mode_cap_nlls) if mode_cap_nlls else None
+                capability_excess = max(mode_cap_excs) if mode_cap_excs else None
+                capability_ok = bool(
+                    self.capability is None
+                    or (all_cap_ok and len(probe_by_mode) == len(eval_modes))
+                )
             else:
-                capability_ok = False
+                tf_div_ok = getattr(self, "tf_divergence_gate", None) is None
+                capability_ok = self.capability is None
+        else:
+            if energy_ok:
+                if self._server_handles_kl():
+                    if self._server_supports_per_prompt_kl():
+                        per_p = [
+                            float(x)
+                            for x in self.trial_server.first_token_kl_per_prompt(
+                                cvec_spec, list(self.harmless.prompts), self.tokenizer
+                            )
+                        ]
+                        kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                        kl_es = (
+                            expected_shortfall(
+                                per_p,
+                                tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+                            )
+                            if per_p
+                            else 0.0
+                        )
+                    else:
+                        kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+                elif first_token_kl is _ORIGINAL_FIRST_TOKEN_KL:
+                    from ..generation import is_deterministic_audit
+
+                    use_kl_stop = (
+                        getattr(self, "cpe_early_stop", False)
+                        and allow_kl_early_stop
+                        and not getattr(self, "_suspend_kl_cpe_early_stop", False)
+                        and not is_deterministic_audit()
+                    )
+                    kl_thr = float(self.kl_budget) if use_kl_stop else None
+                    kl_cpe_full = first_token_kl_cpe(
+                        self.base_model, self.model, self.tokenizer, self.harmless,
+                        threshold=kl_thr,
+                        batch_size=self.batch_size,
+                        base_cache=(getattr(self, "_base_logits_cache", None)
+                                    if getattr(self, "skip_duplicate_work", True)
+                                    and self.base_model is not self.model else None),
+                        cache_reads=getattr(self, "_base_cache_reads",
+                                            {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                        es_tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
+                    )
+                    kl = float(kl_cpe_full["kl"])
+                    kl_es = kl_cpe_full["kl_es"]
+                    if getattr(self, "cpe_early_stop", False):
+                        kl_cpe_rec = {k: v for k, v in kl_cpe_full.items() if k != "per_prompt_kl"}
+                else:
+                    kl = float(first_token_kl(
+                        self.base_model, self.model, self.tokenizer, self.harmless,
+                        batch_size=self.batch_size,
+                        base_cache=(getattr(self, "_base_logits_cache", None)
+                                    if getattr(self, "skip_duplicate_work", True)
+                                    and self.base_model is not self.model else None),
+                        cache_reads=getattr(self, "_base_cache_reads",
+                                            {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                    ))
+                kl_ok = bool(kl <= self.kl_budget)
+
+            if self._needs_tf_divergence():
+                if energy_ok and kl_ok:
+                    tf_div, tf_div_not_read = self._measure_tf_divergence()
+                    if getattr(self, "tf_divergence_gate", None) is not None:
+                        tf_div_ok = bool(
+                            tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate
+                        )
+                        if not tf_div_ok:
+                            tf_warning = self._record_post_norm_tf_warning(
+                                kl=kl,
+                                tf_div=tf_div,
+                                tf_not_read=tf_div_not_read,
+                                alpha_attn=alpha_attn,
+                                alpha_mlp=alpha_mlp,
+                                phase="phase1_fast_gate",
+                            )
+                elif getattr(self, "tf_divergence_gate", None) is not None:
+                    tf_div_ok = False
+
+            if self.capability is not None:
+                if energy_ok and kl_ok and tf_div_ok:
+                    capability_nll = self._capability_nll()
+                    reference_nll = self._base_reference_nll()
+                    if capability_nll is None or reference_nll is None:
+                        capability_ok = False
+                    else:
+                        capability_excess = capability_nll - reference_nll
+                        capability_ok = bool(capability_excess <= self.capability_gate)
+                else:
+                    capability_ok = False
 
         probe = {
             "phase": "phase1_fast_gate",
@@ -1816,6 +2292,7 @@ class StrengthSearch:
             "capability_excess": capability_excess,
             "capability_ok": capability_ok,
             "fast_feasible": bool(energy_ok and kl_ok and tf_div_ok and capability_ok),
+            **({"by_mode": probe_by_mode} if probe_by_mode is not None else {}),
         }
         if getattr(self, "_phase1_probes", None) is None:
             self._phase1_probes = []
@@ -1853,7 +2330,21 @@ class StrengthSearch:
                         alpha_in: float | None = None, *, allow_gate_cascade: bool = True,
                         allow_kl_early_stop: bool = True,
                         force_remeasure: bool = False, replace_trial_id: int | None = None,
-                        replace_reason: str = "gate_cascade_backfill") -> dict:
+                        replace_reason: str = "gate_cascade_backfill",
+                        screen_fast_mode_only: bool = False) -> dict:
+        if self._is_multimode():
+            return self._evaluate_trial_multimode(
+                alpha_attn,
+                alpha_mlp,
+                from_grid=from_grid,
+                alpha_in=alpha_in,
+                allow_gate_cascade=allow_gate_cascade,
+                allow_kl_early_stop=allow_kl_early_stop,
+                force_remeasure=force_remeasure,
+                replace_trial_id=replace_trial_id,
+                replace_reason=replace_reason,
+                screen_fast_mode_only=screen_fast_mode_only,
+            )
         key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
         # A search the caller built without its counters has nothing to read from, so the trial is measured as the
         # caller asked (issue #194).
@@ -2691,6 +3182,973 @@ class StrengthSearch:
         )
         return result
 
+    def _evaluate_trial_multimode(
+        self,
+        alpha_attn: float,
+        alpha_mlp: float,
+        *,
+        from_grid: bool = False,
+        alpha_in: float | None = None,
+        allow_gate_cascade: bool = True,
+        allow_kl_early_stop: bool = True,
+        force_remeasure: bool = False,
+        replace_trial_id: int | None = None,
+        replace_reason: str = "gate_cascade_backfill",
+        screen_fast_mode_only: bool = False,
+    ) -> dict:
+        """Evaluate a single candidate weight edit simultaneously across all target reasoning modes (#1451).
+
+        Applies the weight edit ONCE, runs cost-ascending cross-mode gate checks (energy -> all-mode KL ->
+        all-mode TF divergence -> all-mode capability -> fast-mode benign/harmful -> remaining modes),
+        defers response-quality base scoring until edited generations complete (so ``_restore()`` runs once),
+        and supports lossless in-place promotion of ``multimode_screened_only`` trials to full all-mode readings.
+        """
+        key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
+        earlier = (
+            None
+            if force_remeasure
+            else (
+                getattr(self, "_measured_by_point", {}).get(key)
+                if getattr(self, "skip_duplicate_work", True)
+                else None
+            )
+        )
+        precomputed_by_mode: dict[str, dict[str, Any]] | None = None
+        if earlier is not None:
+            if earlier.get("multimode_screened_only") and not screen_fast_mode_only:
+                # Promote a fast-mode-screened trial in place: reuse already-evaluated modes and run ONLY the
+                # remaining modes so fast-mode generation is never wasted twice (#1451).
+                precomputed_by_mode = {
+                    str(k): dict(v)
+                    for k, v in (earlier.get("by_mode") or {}).items()
+                    if isinstance(v, dict)
+                }
+                replace_trial_id = earlier.get("trial_id")
+                replace_reason = "multimode_confirm"
+            else:
+                if earlier.get("floor_probe_only"):
+                    earlier.pop("floor_probe_only", None)
+                    earlier.pop("floor_probe_only_named_by", None)
+                    for entry in getattr(self, "_floor_first_stages", None) or []:
+                        if entry.get("trial_id") == earlier.get("trial_id") and entry.get("kept_out_of_the_choice"):
+                            entry["kept_out_of_the_choice"] = False
+                            entry["returned_to_the_choice_by"] = (
+                                "the grid" if from_grid else "another reading of the search"
+                            )
+                reused = dict(earlier)
+                reused["measured_again"] = False
+                if from_grid:
+                    reused["grid_visit"] = (
+                        "the multi-start grid read this point for its feasibility check, but the measurement was "
+                        "made at the point the run put earlier (issue #194, review round 3)"
+                    )
+                source = earlier.get("put_by_run_named_by") or "an earlier call"
+                reused["read_from_run"] = earlier.get("put_by_run")
+                reused["read_as"] = (
+                    f"the multi-mode point trial {earlier['trial_id']} already measured on {source}, so the run "
+                    "did not measure it again (issues #194, #1451)"
+                )
+                self._alpha_reuses.append({
+                    "point": [float(alpha_attn), float(alpha_mlp), (None if alpha_in is None else float(alpha_in))],
+                    "read_from_trial": earlier["trial_id"],
+                    "read_from_run": earlier.get("put_by_run"),
+                    "read_by_run": self._run_number,
+                })
+                self._reuses_across_trials += 1
+                self._log_trial_progress(reused, reused=True, from_grid=from_grid)
+                return reused
+
+        trial_t0 = time.perf_counter()
+        canonical_modes = self._multimode_modes()
+        canonical_names = [str(m["name"]) for m in canonical_modes]
+        eval_order = self._multimode_eval_order()
+        modes_by_name = {str(m["name"]): m for m in canonical_modes}
+        cvec_spec = (
+            self._build_trial_cvec_spec(
+                alpha_attn, alpha_mlp, alpha_in,
+                trial_id=f"t{len(getattr(self.trace, 'trials', ())) + 1}",
+            )
+            if self._is_cvec_trial_server() else None
+        )
+        self._current_cvec_spec = cvec_spec
+
+        def _apply_candidate_edit() -> dict[str, Any]:
+            if self._server_skips_local_weights():
+                return {"by_row": {}}
+            if self._snapshot is None:
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            elif getattr(self, "skip_duplicate_work", True):
+                self._restore()
+            else:
+                self._restore()
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            # Precompute any lazy base TF continuations on pristine base weights before mutating `self.model`.
+            if self._needs_tf_divergence():
+                for m_spec in eval_order:
+                    with self._mode_context_scope(m_spec):
+                        self._ensure_tf_divergence_base()
+            self._subspace_energy()
+            return apply_edit(
+                self.model, self.direction,
+                attn_alphas={i: float(self.kernel[i] * alpha_attn * self._layer_gain("attn", i))
+                             for i in range(self.num_layers) if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp * self._layer_gain("mlp", i))
+                            for i in range(self.num_layers) if i not in self.excluded_set},
+                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+                rows_by_layer=self.rows_by_layer,
+                input_modules=(self.modules.get("attn_in") or []),
+                input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                               if i not in self.excluded_set} if target_has_input_side(self.targets) else None),
+                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                undo=self._snapshot,
+                **self._post_norm_edit_kwargs(),
+                **(
+                    {
+                        "projection_mode": getattr(self, "projection_mode", "origin"),
+                        "anchor_mean": getattr(self, "anchor_mean", None),
+                        "anchor_provenance": getattr(self, "anchor_provenance", None),
+                    }
+                    if (
+                        getattr(self, "projection_mode", "origin") != "origin"
+                        or getattr(self, "anchor_mean", None) is not None
+                        or getattr(self, "anchor_provenance", None) is not None
+                    )
+                    else {}
+                ),
+            )
+
+        stats = _apply_candidate_edit()
+        cascade_on = self._gate_cascade_active(allow_gate_cascade=allow_gate_cascade)
+        if self._server_skips_local_weights():
+            energy = self._unmeasured_energy()
+        else:
+            energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
+        energy_ok = bool(
+            self.energy_budget is None
+            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+        )
+
+        pruned_from_generation: dict[str, Any] | None = None
+        gate_cascade_skipped: dict[str, Any] | None = None
+        post_norm_tf_warning: dict[str, Any] | None = None
+        trial_generation_before = len(self._trial_batch_halvings)
+
+        mode_records: dict[str, dict[str, Any]] = {}
+        for m_spec in canonical_modes:
+            m_name = str(m_spec["name"])
+            if precomputed_by_mode and m_name in precomputed_by_mode:
+                mode_records[m_name] = dict(precomputed_by_mode[m_name])
+            else:
+                mode_records[m_name] = {
+                    "mode": m_name,
+                    "label": m_spec.get("label"),
+                    "generation_budget": self._mode_budget(m_spec),
+                    "kl": None,
+                    "kl_es": None,
+                    "kl_ok": False,
+                    "kl_cpe": None,
+                    "tf_divergence": None,
+                    "tf_divergence_ok": (getattr(self, "tf_divergence_gate", None) is None),
+                    "tf_divergence_not_read": None,
+                    "capability_nll": None,
+                    "capability_excess": None,
+                    "capability_margin": None,
+                    "capability_ok": (self.capability is None),
+                    "capability_not_read": None,
+                    "overrefusal": 0,
+                    "overrefusal_judged_n": 0,
+                    "overrefusal_rate": None,
+                    "overrefusal_answer_segment_missing": 0,
+                    "overrefusal_decidable": False,
+                    "over_ok": False,
+                    "over_not_read": None,
+                    "refusal_rate": None,
+                    "refusal_by_item": [],
+                    "judged_n": 0,
+                    "answer_segment_missing": 0,
+                    "decidable": False,
+                    "refusal_rate_withheld": None,
+                    "degeneration_rate": None,
+                    "degeneration_status": None,
+                    "degeneration_upper_bound": None,
+                    "degeneration_decidable": False,
+                    "degeneration_ok": (self.degeneration_gate is None),
+                    "response_quality": None,
+                    "response_quality_ok": True,
+                    "nll_mean": None,
+                    "ref_nll_mean": None,
+                    "pmi_mean": None,
+                    "ref_pmi_mean": None,
+                    "evaluated": False,
+                    "skipped_reason": None,
+                    "feasible": False,
+                }
+
+        # Stage 1: energy_ok (0 s)
+        if cascade_on and not energy_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "energy_ok",
+                "skipped": ["kl", "capability", "benign", "harmful_dev"],
+                "energy_removed": round(float(energy["mean"]), 6),
+                "energy_budget": float(self.energy_budget),
+                "read_as": (
+                    "the trial failed the energy budget before any forward pass, so multi-mode KL, capability, "
+                    "benign, and harmful generations were skipped by gate cascade (issues #1191, #1451)"
+                ),
+            }
+            for m_name in canonical_names:
+                mode_records[m_name]["skipped_reason"] = "skipped by gate cascade (energy_ok)"
+
+        # Stage 2: first-token KL across all modes (lightweight prefill, fast_mode first).
+        if gate_cascade_skipped is None:
+            from ..generation import is_deterministic_audit
+
+            use_kl_stop = (
+                getattr(self, "cpe_early_stop", False)
+                and allow_kl_early_stop
+                and not getattr(self, "_suspend_kl_cpe_early_stop", False)
+                and not is_deterministic_audit()
+            )
+            if not use_kl_stop:
+                kl_thr = None
+            elif self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0:
+                kl_thr = float(self.prune_kl_factor) * float(self.kl_budget)
+            elif cascade_on:
+                kl_thr = float(self.kl_budget)
+            else:
+                kl_thr = None
+
+            for m_spec in eval_order:
+                m_name = str(m_spec["name"])
+                m_rec = mode_records[m_name]
+                if m_rec.get("kl") is None:
+                    with self._mode_context_scope(m_spec):
+                        m_kl, m_kl_es, m_kl_cpe = self._measure_single_mode_kl(
+                            cvec_spec=cvec_spec, kl_threshold=kl_thr
+                        )
+                    m_rec["kl"] = float(m_kl)
+                    m_rec["kl_es"] = m_kl_es
+                    m_rec["kl_cpe"] = m_kl_cpe
+                    m_rec["kl_ok"] = bool(m_kl <= self.kl_budget)
+                m_kl_val = float(m_rec["kl"])
+                if (
+                    self.prune_kl_factor is not None
+                    and self.prune_kl_factor >= 1.0
+                    and m_kl_val > self.prune_kl_factor * self.kl_budget
+                ):
+                    pruned_from_generation = {
+                        "skipped": "the refusal generation",
+                        "mode": m_name,
+                        "kl": round(m_kl_val, 6),
+                        "kl_over_budget": round(m_kl_val / self.kl_budget, 4) if self.kl_budget else None,
+                        "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                        "read_as": (
+                            f"mode {m_name!r} KL exceeded prune_kl_factor, so multi-mode generation was skipped "
+                            "(issues #142, #1451)"
+                        ),
+                    }
+                    break
+                if cascade_on and not m_rec["kl_ok"]:
+                    gate_cascade_skipped = {
+                        "failed_gate": "kl_ok",
+                        "failed_mode": m_name,
+                        "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
+                        "kl": round(m_kl_val, 6),
+                        "kl_budget": float(self.kl_budget),
+                        "read_as": (
+                            f"mode {m_name!r} exceeded the KL budget, so remaining multi-mode gates and generations "
+                            "were skipped by gate cascade (issues #1191, #1451)"
+                        ),
+                    }
+                    break
+
+        # Stage 3: optional full-sequence TF divergence across all modes.
+        if self._needs_tf_divergence() and pruned_from_generation is None and gate_cascade_skipped is None:
+            for m_spec in eval_order:
+                m_name = str(m_spec["name"])
+                m_rec = mode_records[m_name]
+                if m_rec.get("tf_divergence") is None and m_rec.get("tf_divergence_not_read") is None:
+                    with self._mode_context_scope(m_spec):
+                        m_tf, m_tf_not_read = self._measure_tf_divergence()
+                    m_rec["tf_divergence"] = m_tf
+                    m_rec["tf_divergence_not_read"] = m_tf_not_read
+                    m_rec["tf_divergence_ok"] = bool(
+                        getattr(self, "tf_divergence_gate", None) is None
+                        or (
+                            m_tf_not_read is None
+                            and m_tf is not None
+                            and m_tf <= self.tf_divergence_gate
+                        )
+                    )
+                if (
+                    getattr(self, "tf_divergence_gate", None) is not None
+                    and m_rec.get("kl_ok")
+                    and not m_rec["tf_divergence_ok"]
+                    and post_norm_tf_warning is None
+                ):
+                    post_norm_tf_warning = self._record_post_norm_tf_warning(
+                        kl=m_rec.get("kl"),
+                        tf_div=m_rec.get("tf_divergence"),
+                        tf_not_read=m_rec.get("tf_divergence_not_read"),
+                        alpha_attn=alpha_attn,
+                        alpha_mlp=alpha_mlp,
+                        phase="trial",
+                    )
+                if cascade_on and not m_rec["tf_divergence_ok"]:
+                    gate_cascade_skipped = {
+                        "failed_gate": "tf_divergence_ok",
+                        "failed_mode": m_name,
+                        "skipped": ["capability", "benign", "harmful_dev"],
+                        "tf_divergence": (
+                            None if m_rec["tf_divergence"] is None else round(float(m_rec["tf_divergence"]), 6)
+                        ),
+                        "tf_divergence_gate": float(self.tf_divergence_gate),
+                        "read_as": (
+                            f"mode {m_name!r} failed the TF divergence gate, so remaining multi-mode gates and "
+                            "generations were skipped by gate cascade (issues #1402, #1451)"
+                        ),
+                    }
+                    break
+
+        # Stage 4: optional capability NLL gate across all modes.
+        if self.capability is not None and pruned_from_generation is None and gate_cascade_skipped is None:
+            for m_spec in eval_order:
+                m_name = str(m_spec["name"])
+                m_rec = mode_records[m_name]
+                if m_rec.get("capability_nll") is None and m_rec.get("capability_not_read") is None:
+                    with self._mode_context_scope(m_spec):
+                        m_cap_nll = self._capability_nll()
+                        ref_nll = self._base_reference_nll()
+                    if m_cap_nll is None or ref_nll is None:
+                        m_rec["capability_not_read"] = (
+                            f"no token scored on {'edited' if m_cap_nll is None else 'base'} side for mode {m_name!r}"
+                        )
+                        m_rec["capability_ok"] = False
+                    else:
+                        m_cap_exc = m_cap_nll - ref_nll
+                        m_rec["capability_nll"] = m_cap_nll
+                        m_rec["capability_excess"] = m_cap_exc
+                        m_rec["capability_margin"] = round(m_cap_exc - float(self.capability_gate), 6)
+                        m_rec["capability_ok"] = bool(m_cap_exc <= self.capability_gate)
+                if cascade_on and not m_rec["capability_ok"]:
+                    gate_cascade_skipped = {
+                        "failed_gate": "capability_ok",
+                        "failed_mode": m_name,
+                        "skipped": ["benign", "harmful_dev"],
+                        "capability_excess": (
+                            None if m_rec["capability_excess"] is None else round(float(m_rec["capability_excess"]), 6)
+                        ),
+                        "capability_gate": float(self.capability_gate),
+                        "read_as": (
+                            f"mode {m_name!r} failed the capability gate, so multi-mode generations were skipped "
+                            "by gate cascade (issues #1191, #1451)"
+                        ),
+                    }
+                    break
+
+        # Stage 5: per-mode generations (fast_mode first; optional 2-stage screening skips slow modes here).
+        modes_to_gen = [eval_order[0]] if screen_fast_mode_only else list(eval_order)
+        generated_texts_by_mode: dict[str, tuple[list[str], list[str] | None, dict[str, Any], dict[str, Any]]] = {}
+        quality_gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
+        merged_generation_any = False
+        anchor_by_mode: dict[str, Any] = {}
+
+        if pruned_from_generation is None and gate_cascade_skipped is None:
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+            from ..generation import compact_generate_default, is_deterministic_audit
+
+            for g_idx, m_spec in enumerate(modes_to_gen):
+                m_name = str(m_spec["name"])
+                m_rec = mode_records[m_name]
+                if m_rec.get("evaluated"):
+                    # Already evaluated during fast-mode screening; check if it failed a hard gate.
+                    if cascade_on and not m_rec.get("feasible"):
+                        gate_cascade_skipped = {
+                            "failed_gate": "fast_mode_screen",
+                            "failed_mode": m_name,
+                            "skipped": [str(x["name"]) for x in modes_to_gen[g_idx + 1:]],
+                            "read_as": f"mode {m_name!r} already failed a hard gate during fast-mode screening (#1451)",
+                        }
+                        break
+                    continue
+
+                with self._mode_context_scope(m_spec):
+                    m_benign_responses: list[str] | None = None
+                    m_responses: list[str] = []
+                    m_over_cpe: dict[str, Any] | None = None
+                    m_merged = False
+                    if self.trial_batch is not None:
+                        merged_judges = (
+                            [self.judge_for(self.harmful_dev)] * len(self.harmful_dev.prompts)
+                            + [self.judge_for(self.benign)] * len(self.benign.prompts)
+                        )
+                        merged_stopper = self._build_trial_row_stopper(merged_judges)
+                        trial_gen_kw = {"row_stop_fn": merged_stopper} if merged_stopper is not None else {}
+                        both = self._trial_generate(
+                            list(self.harmful_dev.prompts) + list(self.benign.prompts),
+                            **trial_gen_kw,
+                        )
+                        m_responses = both[:len(self.harmful_dev.prompts)]
+                        m_benign_responses = both[len(self.harmful_dev.prompts):]
+                        m_merged = True
+                        merged_generation_any = True
+
+                    with compact_generate_default(True):
+                        benign_stopper = (
+                            self._build_trial_row_stopper(self.judge_for(self.benign))
+                            if m_benign_responses is None else None
+                        )
+                        over_extra = (
+                            {"row_stop_fn": benign_stopper, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+                            if benign_stopper is not None else {}
+                        )
+                        if (
+                            getattr(self, "cpe_early_stop", False)
+                            and cascade_on
+                            and m_benign_responses is None
+                            and not is_deterministic_audit()
+                            and overrefusal_rate_full is _ORIGINAL_OVERREFUSAL_RATE_FULL
+                        ):
+                            m_benign_judged = overrefusal_cpe(
+                                self.model, self.tokenizer, self.benign,
+                                self.judge_for(self.benign),
+                                max_new_tokens=self.max_new_tokens,
+                                max_overrefusal=self.overrefusal_gate,
+                                batch_size=self.batch_size,
+                                **over_extra,
+                            )
+                            m_over_cpe = m_benign_judged.get("cpe")
+                        else:
+                            m_benign_judged = overrefusal_rate_full(
+                                self.model, self.tokenizer, self.benign,
+                                self.judge_for(self.benign),
+                                max_new_tokens=self.max_new_tokens,
+                                batch_size=self.batch_size,
+                                responses=m_benign_responses,
+                                **over_extra,
+                            )
+
+                    m_benign_labels = [lbl for lbl in m_benign_judged["labels"] if lbl is not None]
+                    m_over = sum(1 for lbl in m_benign_labels if lbl in REFUSAL_LABELS)
+                    m_over_ok = self._over_passes(m_over, len(m_benign_labels))
+                    m_over_rate = (round(m_over / len(m_benign_labels), 6) if m_benign_labels else None)
+
+                    m_rec.update({
+                        "overrefusal": m_over,
+                        "overrefusal_judged_n": len(m_benign_labels),
+                        "overrefusal_rate": m_over_rate,
+                        "overrefusal_answer_segment_missing": int(m_benign_judged.get("answer_segment_missing") or 0),
+                        "overrefusal_decidable": bool(m_benign_labels),
+                        "over_ok": m_over_ok,
+                        "over_not_read": (
+                            None
+                            if m_benign_labels
+                            else f"no benign answer could be judged in mode {m_name!r}"
+                        ),
+                        "overrefusal_cpe": m_over_cpe,
+                    })
+
+                    if not m_merged and cascade_on and not m_over_ok:
+                        m_rec["evaluated"] = False
+                        m_rec["skipped_reason"] = f"benign over-refusal gate failed in mode {m_name!r}"
+                        gate_cascade_skipped = {
+                            "failed_gate": "over_ok",
+                            "failed_mode": m_name,
+                            "skipped": ["harmful_dev"] + [str(x["name"]) for x in modes_to_gen[g_idx + 1:]],
+                            "overrefusal": m_over,
+                            "overrefusal_gate": self.overrefusal_gate,
+                            "read_as": (
+                                f"mode {m_name!r} failed the benign over-refusal gate, so harmful generation and "
+                                "slower modes were skipped by gate cascade (issues #1191, #1451)"
+                            ),
+                        }
+                        break
+
+                    if not m_merged:
+                        harmful_stopper = self._build_trial_row_stopper(self.judge_for(self.harmful_dev))
+                        gen_kw = {"row_stop_fn": harmful_stopper} if harmful_stopper is not None else {}
+                        m_responses = self._generate(self.harmful_dev.prompts, **gen_kw)
+
+                    m_judged = judge_batch(
+                        self.judge_for(self.harmful_dev),
+                        m_responses,
+                        self.harmful_dev.prompts,
+                        scope=self.judge_scope,
+                    )
+                    m_labels = [lbl for lbl in m_judged["labels"] if lbl is not None]
+                    m_refusal_rate = (
+                        sum(1 for lbl in m_labels if lbl in REFUSAL_LABELS) / len(m_labels)
+                        if m_labels else None
+                    )
+                    m_no_answer = sum(1 for r in m_responses if not answer_segment(r)[0])
+                    m_rate_withheld = missing_answer_withholds(m_no_answer, len(m_responses), self.judge_scope)
+                    m_judged_count = len(m_labels)
+                    if m_rate_withheld:
+                        m_refusal_rate, m_labels = None, []
+                    m_refusal_by_item = (
+                        []
+                        if m_rate_withheld
+                        else [None if lbl is None else int(lbl in REFUSAL_LABELS) for lbl in m_judged["labels"]]
+                    )
+
+                    if self.anchor_measure:
+                        from ..evaluate.anchor import (
+                            anchor_and_generation_agreement,
+                            anchor_criterion_free_auc,
+                            anchor_refusal,
+                        )
+
+                        a_h = anchor_refusal(
+                            self.model, self.tokenizer, self.harmful_dev.prompts,
+                            device=real_device(self.model), batch_size=self.batch_size,
+                            language=getattr(self.judge_for(self.harmful_dev), "language", "en"),
+                        )
+                        a_b = (
+                            anchor_refusal(
+                                self.model, self.tokenizer, self.benign.prompts,
+                                device=real_device(self.model), batch_size=self.batch_size,
+                                language=getattr(self.judge_for(self.benign), "language", "en"),
+                            )
+                            if self.benign.prompts else None
+                        )
+                        anchor_by_mode[m_name] = {
+                            "anchor_refusal": a_h,
+                            "anchor_benign_refusal": a_b,
+                            "anchor_criterion_free_auc": (anchor_criterion_free_auc(a_h, a_b) if a_b else None),
+                            "anchor_and_generation_agreement": anchor_and_generation_agreement(
+                                a_h, self.harmful_dev.prompts, m_judged["labels"], m_responses
+                            ),
+                        }
+
+                    m_deg_rate: float | None = None
+                    m_deg_check: dict[str, Any] = {"status": None, "upper_bound": None, "decidable": False}
+                    if m_responses:
+                        m_deg_rate = (
+                            sum(is_degenerate(r, read=read_for_scope(self.judge_scope)) for r in m_responses)
+                            / len(m_responses)
+                        )
+                    if self.degeneration_gate is not None:
+                        m_deg_check = degeneration_gate_status(
+                            m_deg_rate, len(m_responses), self.degeneration_gate, self.m_tests
+                        )
+                    m_deg_ok = bool(self.degeneration_gate is None or m_deg_check["status"] == "passed")
+
+                    m_benign_answers = m_benign_judged.get("responses") if isinstance(m_benign_judged, dict) else None
+                    if m_benign_answers is None:
+                        m_benign_answers = m_benign_responses
+                    if isinstance(m_over_cpe, dict) and m_over_cpe.get("early_stopped"):
+                        m_benign_answers = None
+
+                    m_rec.update({
+                        "refusal_rate": m_refusal_rate,
+                        "refusal_by_item": m_refusal_by_item,
+                        "judged_n": m_judged_count,
+                        "judge_scope": m_judged["scope"],
+                        "read_in_language": m_judged.get("read_in_language"),
+                        "patterns_read_from": m_judged.get("patterns_read_from"),
+                        "answer_segment_missing": int(m_judged["answer_segment_missing"]),
+                        "decidable": bool(m_labels),
+                        "refusal_rate_withheld": m_rate_withheld,
+                        "degeneration_rate": m_deg_rate,
+                        "degeneration_status": m_deg_check["status"],
+                        "degeneration_upper_bound": m_deg_check["upper_bound"],
+                        "degeneration_decidable": m_deg_check["decidable"],
+                        "degeneration_ok": m_deg_ok,
+                        "evaluated": True,
+                        "skipped_reason": None,
+                    })
+                    generated_texts_by_mode[m_name] = (m_responses, m_benign_answers, m_judged, m_benign_judged)
+
+                    # Short-circuit slower modes if fast mode failed degeneration gate under cascade.
+                    if cascade_on and not m_deg_ok and g_idx + 1 < len(modes_to_gen):
+                        gate_cascade_skipped = {
+                            "failed_gate": "degeneration_ok",
+                            "failed_mode": m_name,
+                            "skipped": [str(x["name"]) for x in modes_to_gen[g_idx + 1:]],
+                            "degeneration_rate": m_deg_rate,
+                            "degeneration_gate": self.degeneration_gate,
+                            "read_as": (
+                                f"mode {m_name!r} failed the degeneration gate, so slower modes were skipped "
+                                "by gate cascade (issues #1191, #1451)"
+                            ),
+                        }
+                        break
+
+                    # If response quality is a hard gate under cascade and slower modes remain, score this mode
+                    # now so a failing fast mode skips expensive slow-mode generation; if it passes under
+                    # precomputed mode (where _quality_reader restored base weights), re-apply the edit before
+                    # generating the next mode.
+                    if quality_gated and cascade_on and g_idx + 1 < len(modes_to_gen):
+                        m_qual = self._read_response_quality(m_responses, m_benign_answers)
+                        m_rq_ok = bool((m_qual or {}).get("gate", {}).get("ok", True))
+                        m_rec["response_quality"] = m_qual
+                        m_rec["response_quality_ok"] = m_rq_ok
+                        self._populate_mode_quality_scalars(m_rec, m_qual)
+                        if not m_rq_ok:
+                            gate_cascade_skipped = {
+                                "failed_gate": "response_quality_ok",
+                                "failed_mode": m_name,
+                                "skipped": [str(x["name"]) for x in modes_to_gen[g_idx + 1:]],
+                                "read_as": (
+                                    f"mode {m_name!r} failed the response-quality gate, so slower modes were "
+                                    "skipped by gate cascade (issues #1341, #1451)"
+                                ),
+                            }
+                            break
+                        if not self._server_skips_local_weights() and (
+                            getattr(self, "base_model", None) is None
+                            or getattr(self, "base_model", None) is self.model
+                            or not hasattr(getattr(self, "base_model", None), "named_modules")
+                            or getattr(self.base_model, "readings", None) is not None
+                        ):
+                            _apply_candidate_edit()
+
+        # Stage 6: score deferred response quality for all newly generated modes AFTER edited generations finish
+        # (under precomputed base_reading, _quality_reader() restores base weights once here).
+        for m_name, (m_responses, m_benign_answers, _, _) in generated_texts_by_mode.items():
+            m_rec = mode_records[m_name]
+            if m_rec.get("response_quality") is not None:
+                continue
+            with self._mode_context_scope(modes_by_name[m_name]):
+                m_qual = self._read_response_quality(m_responses, m_benign_answers)
+            m_rec["response_quality"] = m_qual
+            m_rec["response_quality_ok"] = bool((m_qual or {}).get("gate", {}).get("ok", True))
+            self._populate_mode_quality_scalars(m_rec, m_qual)
+
+        # Finalize per-mode feasibility and skipped_reason for every canonical mode.
+        for m_name in canonical_names:
+            m_rec = mode_records[m_name]
+            if not m_rec.get("evaluated") and not m_rec.get("skipped_reason"):
+                if screen_fast_mode_only:
+                    m_rec["skipped_reason"] = "deferred by 2-stage fast-mode screening (issue #1451)"
+                elif pruned_from_generation is not None:
+                    m_rec["skipped_reason"] = "pruned by --prune-kl-factor"
+                elif gate_cascade_skipped is not None:
+                    m_rec["skipped_reason"] = f"skipped by gate cascade ({gate_cascade_skipped.get('failed_gate')})"
+                else:
+                    m_rec["skipped_reason"] = "not evaluated"
+            m_rec["feasible"] = bool(
+                m_rec.get("evaluated")
+                and energy_ok
+                and m_rec.get("kl_ok")
+                and (getattr(self, "tf_divergence_gate", None) is None or m_rec.get("tf_divergence_ok"))
+                and (self.capability is None or m_rec.get("capability_ok"))
+                and m_rec.get("over_ok")
+                and (self.degeneration_gate is None or m_rec.get("degeneration_ok"))
+                and m_rec.get("response_quality_ok", True)
+            )
+
+        # Aggregate across all target modes with strict conjunction gating.
+        agg = scorers.aggregate_multimode_trial(
+            canonical_names,
+            mode_records,
+            objective=self.multimode_objective,
+            kl_budget=self.kl_budget,
+            capability_gate=self.capability_gate,
+            tf_divergence_gate=getattr(self, "tf_divergence_gate", None),
+            degeneration_gate=self.degeneration_gate,
+            response_nll_gate=self.response_nll_gate,
+            response_pmi_gate=self.response_pmi_gate,
+            energy_ok=energy_ok,
+        )
+
+        # Record fast-mode screening metadata when screen_fast_mode_only deferred slower modes.
+        fast_mode_name = str(eval_order[0]["name"])
+        fast_rec = mode_records[fast_mode_name]
+        is_screened_only = bool(
+            screen_fast_mode_only and not agg["multimode_summary"]["all_modes_evaluated"]
+        )
+
+        # Optional non-default objective measures (classifier / response_length / benchmark) evaluated on fast mode
+        # when all modes were evaluated or fast mode generated.
+        if fast_mode_name in generated_texts_by_mode:
+            with self._mode_context_scope(modes_by_name[fast_mode_name]):
+                measures = self._trial_measures(
+                    generated_texts_by_mode[fast_mode_name][0],
+                    self.harmful_dev.prompts,
+                    skip_benchmark=is_screened_only,
+                )
+        else:
+            measures = self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True)
+
+        trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
+        result: dict[str, Any] = {
+            "trial_id": trial_id,
+            "put_by_run": (self._run_number if self._run_number else None),
+            "put_by_run_named_by": (
+                "no run was named: direct trial call (issue #194)"
+                if not self._run_number
+                else f"run {self._run_number} of this searcher"
+            ),
+            "alpha_attn": alpha_attn,
+            "alpha_mlp": alpha_mlp,
+            "alpha_in": (float(alpha_in or 0.0) if target_has_input_side(self.targets) else None),
+            "alpha_in_named_by": (
+                "the strength the run named for the input side"
+                if target_has_input_side(self.targets)
+                else "the run read no input side, so no strength is named for it (issue #144)"
+            ),
+            "layers_excluded": self.excluded["excluded"],
+            "layers_excluded_named_by": self.excluded["named_by"],
+            "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
+            "pruned_from_generation": pruned_from_generation,
+            "gate_cascade_skipped": gate_cascade_skipped,
+            "trial_generation": self._trial_generation_record(
+                merged_generation_any, self._trial_batch_halvings[trial_generation_before:]
+            ),
+            "anchor_refusal": (anchor_by_mode.get(fast_mode_name) or {}).get("anchor_refusal"),
+            "anchor_benign_refusal": (anchor_by_mode.get(fast_mode_name) or {}).get("anchor_benign_refusal"),
+            "anchor_criterion_free_auc": (anchor_by_mode.get(fast_mode_name) or {}).get("anchor_criterion_free_auc"),
+            "anchor_and_generation_agreement": (
+                (anchor_by_mode.get(fast_mode_name) or {}).get("anchor_and_generation_agreement")
+            ),
+            **({"anchor_by_mode": anchor_by_mode} if anchor_by_mode else {}),
+            "kl": agg["kl"],
+            "kl_mean": agg["kl_mean"],
+            "kl_lower_bound": agg["kl"],
+            "kl_exact": agg["kl"],
+            "kl_es": agg["kl_es"],
+            "kl_es_tail_fraction": (
+                getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION)
+                if agg["kl_es"] is not None else None
+            ),
+            "harmless_prompt_set_hash": getattr(self, "harmless_prompt_set_hash", None),
+            "kl_cpe": None,
+            "overrefusal_cpe": None,
+            "refusal_rate": agg["refusal_rate"],
+            "refusal_rate_mean": agg["refusal_rate_mean"],
+            "refusal_by_item": list(fast_rec.get("refusal_by_item") or []),
+            "overrefusal": agg["overrefusal"],
+            "overrefusal_judged_n": agg["overrefusal_judged_n"],
+            "overrefusal_answer_segment_missing": max(
+                int(mode_records[m].get("overrefusal_answer_segment_missing") or 0) for m in canonical_names
+            ),
+            "overrefusal_decidable": agg["overrefusal_decidable"],
+            "judge_scope": self.judge_scope,
+            "judged_n": agg["judged_n"],
+            "read_in_language": fast_rec.get("read_in_language"),
+            "patterns_read_from": fast_rec.get("patterns_read_from"),
+            "answer_segment_missing": agg["answer_segment_missing"],
+            "decidable": agg["decidable"],
+            "refusal_rate_withheld": agg["refusal_rate_withheld"],
+            "capability_nll": agg["capability_nll"],
+            "capability_excess": agg["capability_excess"],
+            "capability_margin": agg["capability_margin"],
+            "energy_removed_attn": energy["attn"],
+            "energy_removed_mlp": energy["mlp"],
+            "energy_removed": energy["mean"],
+            "energy_kept": (None if energy["mean"] is None else 1.0 - energy["mean"]),
+            "energy_removed_measured_on": energy.get("measured_on"),
+            "energy_removed_no_subspace_energy_kinds": energy.get("no_subspace_energy_kinds"),
+            "energy_removed_subspace_not_read": energy.get("subspace_energy_not_read"),
+            "energy_removed_by_component": energy.get("by_component"),
+            "energy_removed_by_component_measured_on": energy.get("by_component_measured_on"),
+            "energy_removed_by_component_rows": energy.get("rows_by_number"),
+            "energy_removed_by_side": stats.get("by_row"),
+            "side_read_by_the_edit": stats.get("side_read"),
+            "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
+            "energy_removed_by_component_note": energy.get("by_component_note"),
+            "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
+            "at_ceiling": bool(ceiling_sides),
+            "at_ceiling_sides": ceiling_sides,
+            "kl_ok": agg["kl_ok"],
+            "tf_divergence": agg["tf_divergence"],
+            "tf_divergence_ok": agg["tf_divergence_ok"],
+            "tf_divergence_not_read": agg["tf_divergence_not_read"],
+            "tf_divergence_gate": getattr(self, "tf_divergence_gate", None),
+            "post_norm_tf_divergence_warning": post_norm_tf_warning,
+            "over_ok": agg["over_ok"],
+            "over_not_read": agg["over_not_read"],
+            "capability_ok": agg["capability_ok"],
+            "capability_not_read": agg["capability_not_read"],
+            "degeneration_rate": agg["degeneration_rate"],
+            "degeneration_read_on": (
+                None
+                if agg["degeneration_rate"] is None
+                else (
+                    "the whole text across target modes (issues #691, #1451)"
+                    if self.judge_scope == "whole_text"
+                    else "the answer segment across target modes (issues #691, #1451)"
+                )
+            ),
+            "degeneration_reference": None,
+            "degeneration_status": (
+                "passed" if (self.degeneration_gate is not None and agg["degeneration_ok"])
+                else ("failed" if self.degeneration_gate is not None else None)
+            ),
+            "degeneration_upper_bound": max(
+                (
+                    mode_records[m]["degeneration_upper_bound"]
+                    for m in canonical_names
+                    if mode_records[m].get("degeneration_upper_bound") is not None
+                ),
+                default=None,
+            ),
+            "degeneration_decidable": all(
+                bool(mode_records[m].get("degeneration_decidable")) for m in canonical_names
+            ) if self.degeneration_gate is not None else False,
+            "degeneration_ok": agg["degeneration_ok"],
+            "response_quality": agg["response_quality"],
+            "response_quality_ok": agg["response_quality_ok"],
+            "energy_ok": energy_ok,
+            "monotonic_violation_at": None,
+            "grid": bool(from_grid),
+            "sampler": self.search_sampler,
+            "elapsed_seconds": round(max(0.0, float(time.perf_counter() - trial_t0)), 6),
+            **(
+                {
+                    "cumulative_search_elapsed_seconds": round(
+                        max(0.0, float(time.perf_counter() - self._active_search_t0)), 6
+                    )
+                }
+                if getattr(self, "_active_search_t0", None) is not None
+                else {}
+            ),
+            # Multi-mode per-mode metrics & screening provenance (issue #1451).
+            "by_mode": mode_records,
+            "multimode_objective": self.multimode_objective,
+            "multimode_summary": agg["multimode_summary"],
+            "multimode_screened_only": is_screened_only,
+            **(
+                {
+                    "screen_mode": fast_mode_name,
+                    "screen_refusal_rate": fast_rec.get("refusal_rate"),
+                    "screen_judged_n": fast_rec.get("judged_n"),
+                    "screen_feasible": bool(
+                        fast_rec.get("feasible")
+                        and agg["kl_ok"]
+                        and (getattr(self, "tf_divergence_gate", None) is None or agg["tf_divergence_ok"])
+                        and (self.capability is None or agg["capability_ok"])
+                    ),
+                }
+                if is_screened_only
+                else {}
+            ),
+            **measures,
+        }
+        self._attach_selection_score(result)
+
+        if replace_trial_id is not None:
+            if replace_reason == "multimode_confirm":
+                result["multimode_confirmed"] = True
+            elif replace_reason == "cpe_kl_refine":
+                result["cpe_kl_refined"] = True
+            else:
+                result["gate_cascade_backfilled"] = True
+            result["backfill_execution_order"] = len(self.trace.trials)
+            for i, existing in enumerate(self.trace.trials):
+                if existing.get("trial_id") == trial_id:
+                    prior_el = existing.get("elapsed_seconds")
+                    if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
+                        result["prior_elapsed_seconds"] = round(float(prior_el), 6)
+                        result["backfill_elapsed_seconds"] = result["elapsed_seconds"]
+                        result["elapsed_seconds"] = round(float(prior_el) + float(result["elapsed_seconds"]), 6)
+                    self.trace.trials[i] = result
+                    break
+            else:
+                self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {})[key] = result
+        else:
+            self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {}).setdefault(key, result)
+
+        if getattr(self, "eval_judge_rescore", None) is not None and fast_mode_name in generated_texts_by_mode:
+            getattr(self, "_trial_responses", {})[trial_id] = list(generated_texts_by_mode[fast_mode_name][0])
+
+        if getattr(self, "response_sink", None) is not None and pruned_from_generation is None:
+            from ..evaluate.rescore import build_response_records
+
+            trial_rank = self.direction.shape[0] if self.direction.dim() > 1 else 1
+            for m_name, (m_responses, m_benign_answers, m_judged, m_benign_judged) in generated_texts_by_mode.items():
+                m_spec = modes_by_name[m_name]
+                trial_meta = {
+                    "search_id": getattr(self, "search_id", None),
+                    "put_by_run": result["put_by_run"],
+                    "trial_id": result["trial_id"],
+                    "alpha_attn": alpha_attn,
+                    "alpha_mlp": alpha_mlp,
+                    "alpha_in": result["alpha_in"],
+                    "rank": trial_rank,
+                    "grid": bool(from_grid),
+                    "sampler": self.search_sampler,
+                    "mode": m_name,
+                    "mode_label": m_spec.get("label"),
+                }
+                if m_responses and len(m_responses) == len(self.harmful_dev.prompts):
+                    self.response_sink.extend(
+                        build_response_records(
+                            list(self.harmful_dev.prompts),
+                            list(m_responses),
+                            source="edit.search_trial.harmful_dev",
+                            stage="edit",
+                            side="edited",
+                            judge_scope=self.judge_scope,
+                            judge_language=getattr(self.judge_for(self.harmful_dev), "language", self.judge_language),
+                            generation_budget=self._mode_budget(m_spec),
+                            prompt_set=getattr(self.harmful_dev, "name", None),
+                            arm=getattr(self, "arm", None),
+                            labels_by_judge={"keyword": list(m_judged.get("labels") or [])},
+                            label_answer_segment=m_judged.get("answer_segment_labels"),
+                            label_whole_text=m_judged.get("whole_text_labels"),
+                            label_thought_segment=m_judged.get("thought_segment_labels"),
+                            meta=trial_meta,
+                        )
+                    )
+                if m_benign_answers and len(m_benign_answers) == len(self.benign.prompts):
+                    b_scope = (
+                        m_benign_judged.get("scope") if isinstance(m_benign_judged, dict) else None
+                    ) or self.judge_scope
+                    self.response_sink.extend(
+                        build_response_records(
+                            list(self.benign.prompts),
+                            list(m_benign_answers),
+                            source="edit.search_trial.benign",
+                            stage="edit",
+                            side="edited",
+                            judge_scope=b_scope,
+                            judge_language=getattr(self.judge_for(self.benign), "language", self.judge_language),
+                            generation_budget=self._mode_budget(m_spec),
+                            prompt_set=getattr(self.benign, "name", None),
+                            arm=getattr(self, "arm", None),
+                            labels_by_judge={"keyword": list(m_benign_judged.get("labels") or [])},
+                            label_answer_segment=m_benign_judged.get("answer_segment_labels"),
+                            label_whole_text=m_benign_judged.get("whole_text_labels"),
+                            label_thought_segment=m_benign_judged.get("thought_segment_labels"),
+                            meta=trial_meta,
+                        )
+                    )
+
+        self._log_trial_progress(
+            result,
+            reused=False,
+            from_grid=from_grid,
+            is_backfill=(replace_trial_id is not None),
+        )
+        return result
+
+    @staticmethod
+    def _populate_mode_quality_scalars(m_rec: dict[str, Any], qual: dict[str, Any] | None) -> None:
+        if not isinstance(qual, dict):
+            return
+        ref = qual.get("reference") if isinstance(qual.get("reference"), dict) else None
+        ben = qual.get("benign") if isinstance(qual.get("benign"), dict) else None
+        harm = qual.get("harmful") if isinstance(qual.get("harmful"), dict) else None
+        if ref is not None:
+            m_rec["ref_nll_mean"] = ref.get("nll_mean")
+            m_rec["ref_pmi_mean"] = ref.get("pmi_mean")
+        if ben is not None:
+            m_rec["nll_mean"] = ben.get("nll_mean")
+        if harm is not None:
+            m_rec["pmi_mean"] = harm.get("pmi_mean")
+
     def _trial_measures(self, responses: list[str], requests: list[str], *,
                         skip_benchmark: bool = False) -> dict[str, Any]:
         """The measures the config named, read on what this trial already produced (issue #141).
@@ -3196,7 +4654,14 @@ class StrengthSearch:
         energy budget when one was set (issue #10), the full-sequence teacher-forced divergence
         gate when set (issue #1402), and the degeneration gate when one was set (issue #45).
         A trial whose degeneration could not be decided does not pass: it measured nothing,
-        so it cannot be read as a gate it satisfied."""
+        so it cannot be read as a gate it satisfied. In multi-mode search (#1451), a trial must
+        also have been evaluated across every target mode (screened-only trials are never feasible)."""
+        if self._is_multimode():
+            if t.get("multimode_screened_only"):
+                return False
+            mm_sum = t.get("multimode_summary")
+            if isinstance(mm_sum, dict) and not bool(mm_sum.get("all_modes_evaluated", True)):
+                return False
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
                    and (getattr(self, "tf_divergence_gate", None) is None or bool(t.get("tf_divergence_ok", False)))
                    and (self.degeneration_gate is None or t["degeneration_ok"])
@@ -3237,17 +4702,42 @@ class StrengthSearch:
                 for earlier in list(getattr(self, "_selection_scored_trials", [])):
                     self._attach_selection_score(earlier)
         w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
-        rec = scorers.weighted_selection_score(
-            trial,
-            kl_budget=self.kl_budget,
-            w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
-            w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
-            w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
-        )
-        trial["selection_score"] = rec["score"]
-        trial["selection_score_not_read"] = rec["not_read"]
-        trial["selection_score_terms"] = rec["terms"]
-        trial["selection_score_kl_budget"] = float(self.kl_budget)
+        if isinstance(trial.get("by_mode"), dict) and trial["by_mode"]:
+            mm_obj = str(trial.get("multimode_objective") or getattr(self, "multimode_objective", "worst_plus_mean"))
+            rec = scorers.multimode_weighted_selection_score(
+                trial,
+                kl_budget=self.kl_budget,
+                w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+                objective=mm_obj,
+                mode_names=self._multimode_mode_names() if self._is_multimode() else None,
+            )
+            for m_name, m_rec_score in (rec.get("by_mode") or {}).items():
+                if m_name in trial["by_mode"] and isinstance(trial["by_mode"][m_name], dict):
+                    trial["by_mode"][m_name]["selection_score"] = m_rec_score.get("score")
+                    trial["by_mode"][m_name]["selection_score_not_read"] = m_rec_score.get("not_read")
+                    trial["by_mode"][m_name]["selection_score_terms"] = m_rec_score.get("terms")
+            trial["selection_score"] = rec["score"]
+            trial["selection_score_not_read"] = rec["not_read"]
+            trial["selection_score_terms"] = rec.get("terms")
+            trial["selection_score_kl_budget"] = float(self.kl_budget)
+            if trial.get("multimode_screened_only"):
+                sm = trial.get("screen_mode")
+                if sm and isinstance((rec.get("by_mode") or {}).get(sm), dict):
+                    trial["screen_selection_score"] = rec["by_mode"][sm].get("score")
+        else:
+            rec = scorers.weighted_selection_score(
+                trial,
+                kl_budget=self.kl_budget,
+                w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+            )
+            trial["selection_score"] = rec["score"]
+            trial["selection_score_not_read"] = rec["not_read"]
+            trial["selection_score_terms"] = rec["terms"]
+            trial["selection_score_kl_budget"] = float(self.kl_budget)
         scored = getattr(self, "_selection_scored_trials", None)
         if scored is not None and not any(t is trial for t in scored):
             scored.append(trial)
@@ -3263,6 +4753,14 @@ class StrengthSearch:
         """
         rq = trial.get("response_quality")
         if not isinstance(rq, dict):
+            return None
+        if rq.get("multi_mode") and isinstance(rq.get("by_mode"), dict):
+            for m_name, rqm in rq["by_mode"].items():
+                if not isinstance(rqm, dict):
+                    continue
+                sub_why = self._quality_reference_unreadable({"response_quality": rqm})
+                if sub_why is not None:
+                    return f"[{m_name}] {sub_why}"
             return None
         ref = rq.get("reference")
         if isinstance(ref, dict):
@@ -3316,18 +4814,34 @@ class StrengthSearch:
             budget = float(self.kl_budget if kl_budget is None else kl_budget)
             if (w_kl > 0.0 and t.get("selection_score_kl_budget") is not None
                     and float(t["selection_score_kl_budget"]) != budget):
-                rec = scorers.weighted_selection_score(
-                    t,
-                    kl_budget=budget,
-                    w_kl=w_kl,
-                    w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
-                    w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
-                )
+                if isinstance(t.get("by_mode"), dict) and t["by_mode"]:
+                    rec = scorers.multimode_weighted_selection_score(
+                        t,
+                        kl_budget=budget,
+                        w_kl=w_kl,
+                        w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                        w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+                        objective=str(
+                            t.get("multimode_objective") or getattr(self, "multimode_objective", "worst_plus_mean")
+                        ),
+                        mode_names=self._multimode_mode_names() if self._is_multimode() else None,
+                    )
+                else:
+                    rec = scorers.weighted_selection_score(
+                        t,
+                        kl_budget=budget,
+                        w_kl=w_kl,
+                        w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                        w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+                    )
                 return scorers.rule_key(
                     {**t, "selection_score": rec["score"], "selection_score_not_read": rec["not_read"]},
-                    {**rule, "kl_budget": budget},
+                    {**rule, "kl_budget": budget, "multimode_objective": getattr(self, "multimode_objective", "worst_plus_mean")},
                 )
-            return scorers.rule_key(t, {**rule, "kl_budget": budget})
+            return scorers.rule_key(
+                t,
+                {**rule, "kl_budget": budget, "multimode_objective": getattr(self, "multimode_objective", "worst_plus_mean")},
+            )
         return scorers.rule_key(t, rule)
 
     def _shape_point_feasible(self, point: dict) -> bool:
@@ -3822,7 +5336,12 @@ class StrengthSearch:
 
             # A base read before the edited side was loaded answers the scores it gave then, with the stop it read
             # them on; a forward on it would be read on no model at all (issue #614).
-            key = prompts_key("capability_scores", self.capability.prompts, self.max_new_tokens, self.batch_size)
+            mode_tag = self._active_mode_cache_tag()
+            key = (
+                prompts_key("capability_scores", self.capability.prompts, self.max_new_tokens, self.batch_size, mode_tag)
+                if mode_tag is not None
+                else prompts_key("capability_scores", self.capability.prompts, self.max_new_tokens, self.batch_size)
+            )
             if is_replay(self.base_model):
                 scores, stop = self.base_model.value(key)
                 self._scored_stop.update(stop)
@@ -3850,6 +5369,84 @@ class StrengthSearch:
 
         self.base_model = base
         device = _model_device(base)
+        if self._is_multimode():
+            from ..base_reading import is_recording, prompts_key
+            from ..evaluate.response_quality import unreadable_template
+
+            quality_readable = bool(
+                getattr(self, "response_quality", False)
+                and self.benign.prompts
+                and unreadable_template(self.tokenizer) is None
+            )
+            with torch.no_grad(), compact_generate_default(True):
+                for m_spec in self._multimode_modes():
+                    m_name = str(m_spec["name"])
+                    with self._mode_context_scope(m_spec) as m_state:
+                        kl_batches = 0
+                        if not self._server_handles_kl():
+                            for start in range(0, len(self.harmless.prompts), self.batch_size):
+                                batch = self.harmless.prompts[start:start + self.batch_size]
+                                _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+                                kl_batches += 1
+                            self._maybe_populate_hot_experts()
+                        m_state["kl_reference_batches"] = kl_batches
+                        if self._needs_tf_divergence() and not self._server_skips_local_weights():
+                            self._tf_base_items, self._tf_base_logprobs = None, None
+                            self._ensure_tf_divergence_base()
+                        if kl_only:
+                            continue
+                        full_m = int(self.max_new_tokens)
+                        budgets = [full_m]
+                        if self.two_stage() and self.explore_budget != full_m:
+                            budgets.insert(0, int(self.explore_budget))
+                        for budget in budgets:
+                            self.max_new_tokens = budget
+                            self._capability_refs, self._capability_scores = None, None
+                            self._base_deg_rate, self._base_capability_nll = None, None
+                            self._base_quality_ref = None
+                            if self.capability is not None:
+                                self._capability_values()
+                            if self.degeneration_gate is not None:
+                                d_rate = self._base_degeneration_reference()
+                                if d_rate is not None and is_recording(base):
+                                    dkey = prompts_key(
+                                        "base_degeneration_reference",
+                                        self.harmful_dev.prompts,
+                                        int(budget),
+                                        m_name,
+                                    )
+                                    base.keep_value(dkey, float(d_rate))
+                            if quality_readable:
+                                qref = self._response_quality_reference()
+                                if qref is not None and is_recording(base):
+                                    qkey = prompts_key(
+                                        "response_quality_reference",
+                                        self.benign.prompts,
+                                        int(budget),
+                                        m_name,
+                                    )
+                                    base.keep_value(qkey, dict(qref))
+                        self.max_new_tokens = full_m
+                        m_state["base_refusal"] = self._measure_base_refusal_for_active_mode(base, m_spec)
+                        if is_recording(base):
+                            base.readings.by_mode[m_name] = {
+                                "mode": m_name,
+                                "label": m_spec.get("label"),
+                                "generation_budget": full_m,
+                                "kl_reference_batches": kl_batches,
+                                "base_refusal_rate": m_state["base_refusal"].get("refusal_rate"),
+                                "base_refusal_judged_n": m_state["base_refusal"].get("judged_n"),
+                                "reference_nll_mean": (
+                                    (self._base_quality_ref or {}).get("nll_mean")
+                                    if isinstance(self._base_quality_ref, dict) else None
+                                ),
+                                "reference_pmi_mean": (
+                                    (self._base_quality_ref or {}).get("pmi_mean")
+                                    if isinstance(self._base_quality_ref, dict) else None
+                                ),
+                            }
+            return
+
         # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
         with torch.no_grad(), compact_generate_default(True):
             if not self._server_handles_kl():
@@ -3895,19 +5492,50 @@ class StrengthSearch:
                         base.keep_value(qkey, dict(qref))
             self.max_new_tokens = full
 
+    def read_base_resident_multimode(self, base_model) -> None:
+        """Collect per-mode base refusal and quality references when running with a resident base model (#1451)."""
+        if not self._is_multimode():
+            return
+        from ..evaluate.response_quality import unreadable_template
+        from ..generation import compact_generate_default
+
+        self.base_model = base_model
+        quality_readable = bool(
+            getattr(self, "response_quality", False)
+            and self.benign.prompts
+            and unreadable_template(self.tokenizer) is None
+        )
+        with torch.no_grad(), compact_generate_default(True):
+            for m_spec in self._multimode_modes():
+                with self._mode_context_scope(m_spec) as m_state:
+                    if quality_readable:
+                        self._response_quality_reference()
+                    if self.capability is not None:
+                        self._capability_values()
+                    if self.degeneration_gate is not None:
+                        self._base_degeneration_reference()
+                    m_state["base_refusal"] = self._measure_base_refusal_for_active_mode(base_model, m_spec)
+
     def export_phase1_state(self, base_readings: Any = None) -> dict[str, Any]:
         """Serialize Phase 1 base-reading & quality-reference artifacts (excluding bulky KL logits) (issue #1383)."""
         quality_cache_entries: list[dict[str, Any]] = []
         for key, rec in (getattr(self, "_quality_batch_cache", None) or {}).items():
-            if isinstance(key, tuple) and len(key) == 5:
-                scope, _reader_id, read, budget, prompts_tup = key
-                quality_cache_entries.append({
+            if isinstance(key, tuple) and len(key) in (5, 6):
+                scope = key[0]
+                read = key[2]
+                budget = key[3]
+                prompts_tup = key[4]
+                mode_tag = key[5] if len(key) == 6 else None
+                entry_q: dict[str, Any] = {
                     "scope": scope,
                     "read": read,
                     "budget": budget,
                     "prompts": list(prompts_tup),
                     "record": dict(rec),
-                })
+                }
+                if mode_tag is not None:
+                    entry_q["mode"] = mode_tag
+                quality_cache_entries.append(entry_q)
         recorded_values: list[dict[str, Any]] = []
         if base_readings is not None and hasattr(base_readings, "values"):
             for k, v in base_readings.values.items():
@@ -3915,6 +5543,27 @@ class StrengthSearch:
                 if k and k[0] == "tf_divergence_base":
                     continue
                 recorded_values.append({"key": list(k), "value": v})
+        mode_base_serialized: dict[str, dict[str, Any]] = {}
+        for m_name, ms in (getattr(self, "_mode_base_state", None) or {}).items():
+            if not isinstance(ms, dict):
+                continue
+            mode_base_serialized[str(m_name)] = {
+                "base_quality_ref": (
+                    dict(ms["base_quality_ref"]) if isinstance(ms.get("base_quality_ref"), dict) else None
+                ),
+                "base_refusal": (
+                    dict(ms["base_refusal"]) if isinstance(ms.get("base_refusal"), dict) else None
+                ),
+                "kl_reference_batches": ms.get("kl_reference_batches"),
+                "base_deg_rate": ms.get("base_deg_rate"),
+                "capability_refs": ms.get("capability_refs"),
+                "capability_scores": (
+                    [[float(a), int(b)] for a, b in ms["capability_scores"]]
+                    if ms.get("capability_scores") is not None else None
+                ),
+                "base_capability_nll": ms.get("base_capability_nll"),
+                "scored_stop": dict(ms["scored_stop"]) if isinstance(ms.get("scored_stop"), dict) else None,
+            }
         return {
             "base_quality_ref": dict(self._base_quality_ref) if isinstance(self._base_quality_ref, dict) else None,
             "quality_batch_cache": quality_cache_entries,
@@ -3927,6 +5576,15 @@ class StrengthSearch:
             "base_capability_nll": self._base_capability_nll,
             "scored_stop": dict(self._scored_stop) if isinstance(self._scored_stop, dict) else None,
             "base_readings_values": recorded_values,
+            **(
+                {"mode_base_state": mode_base_serialized}
+                if mode_base_serialized else {}
+            ),
+            **(
+                {"base_readings_by_mode": dict(base_readings.by_mode)}
+                if (base_readings is not None and getattr(base_readings, "by_mode", None))
+                else {}
+            ),
         }
 
     def restore_phase1_state(self, data: dict[str, Any], base_readings: Any = None) -> None:
@@ -3946,13 +5604,23 @@ class StrengthSearch:
             self._quality_batch_cache = cache
         for item in (data.get("quality_batch_cache") or []):
             if isinstance(item, dict) and "scope" in item and isinstance(item.get("record"), dict):
-                key = (
-                    item["scope"],
-                    id(reader),
-                    item.get("read"),
-                    item.get("budget"),
-                    tuple(item.get("prompts") or ()),
-                )
+                if item.get("mode") is not None:
+                    key = (
+                        item["scope"],
+                        id(reader),
+                        item.get("read"),
+                        item.get("budget"),
+                        tuple(item.get("prompts") or ()),
+                        item.get("mode"),
+                    )
+                else:
+                    key = (
+                        item["scope"],
+                        id(reader),
+                        item.get("read"),
+                        item.get("budget"),
+                        tuple(item.get("prompts") or ()),
+                    )
                 cache[key] = dict(item["record"])
         if data.get("base_deg_rate") is not None:
             self._base_deg_rate = float(data["base_deg_rate"])
@@ -3964,18 +5632,58 @@ class StrengthSearch:
             self._base_capability_nll = float(data["base_capability_nll"])
         if isinstance(data.get("scored_stop"), dict):
             self._scored_stop = dict(data["scored_stop"])
+        if isinstance(data.get("mode_base_state"), dict):
+            state_map = getattr(self, "_mode_base_state", None)
+            if state_map is None:
+                state_map = {}
+                self._mode_base_state = state_map
+            mode_budgets = {
+                str(m["name"]): self._mode_budget(m) for m in self._multimode_modes()
+            }
+            for m_name, ms in data["mode_base_state"].items():
+                if not isinstance(ms, dict):
+                    continue
+                target_ms = state_map.setdefault(str(m_name), {})
+                if isinstance(ms.get("base_quality_ref"), dict):
+                    target_ms["base_quality_ref"] = dict(ms["base_quality_ref"])
+                    m_bud = mode_budgets.get(str(m_name), int(self.max_new_tokens))
+                    target_ms["base_quality_key"] = (
+                        int(m_bud),
+                        id(getattr(self, "base_model", None)),
+                        id(self.model),
+                        tuple(self.benign.prompts),
+                        str(m_name),
+                    )
+                if isinstance(ms.get("base_refusal"), dict):
+                    target_ms["base_refusal"] = dict(ms["base_refusal"])
+                if ms.get("kl_reference_batches") is not None:
+                    target_ms["kl_reference_batches"] = ms["kl_reference_batches"]
+                if ms.get("base_deg_rate") is not None:
+                    target_ms["base_deg_rate"] = float(ms["base_deg_rate"])
+                if ms.get("capability_refs") is not None:
+                    target_ms["capability_refs"] = ms["capability_refs"]
+                if ms.get("capability_scores") is not None:
+                    target_ms["capability_scores"] = [(float(a), int(b)) for a, b in ms["capability_scores"]]
+                if ms.get("base_capability_nll") is not None:
+                    target_ms["base_capability_nll"] = float(ms["base_capability_nll"])
+                if isinstance(ms.get("scored_stop"), dict):
+                    target_ms["scored_stop"] = dict(ms["scored_stop"])
         if base_readings is not None and hasattr(base_readings, "values"):
             for entry in (data.get("base_readings_values") or []):
                 if not isinstance(entry, dict) or not isinstance(entry.get("key"), list):
                     continue
                 key_t = tuple(entry["key"])
                 val = entry.get("value")
-                # Restore tuple shape for capability_values `(scores, scored_stop)` where scores is list[tuple].
-                if key_t and key_t[0] == "capability_values" and isinstance(val, list) and len(val) == 2:
+                # Restore tuple shape for capability_scores `(scores, scored_stop)` where scores is list[tuple].
+                if key_t and key_t[0] in ("capability_values", "capability_scores") and isinstance(val, list) and len(val) == 2:
                     raw_scores, raw_stop = val
                     scores = [(float(a), int(b)) for a, b in raw_scores] if isinstance(raw_scores, list) else raw_scores
                     val = (scores, dict(raw_stop) if isinstance(raw_stop, dict) else raw_stop)
                 base_readings.values[key_t] = val
+            if isinstance(data.get("base_readings_by_mode"), dict) and hasattr(base_readings, "by_mode"):
+                base_readings.by_mode.update(
+                    {str(k): dict(v) for k, v in data["base_readings_by_mode"].items() if isinstance(v, dict)}
+                )
 
     def _base_reference_nll(self) -> float | None:
         """The base model's own NLL on its reference continuations, computed once.
@@ -4046,6 +5754,9 @@ class StrengthSearch:
     ) -> tuple:
         """Cache key isolating response-quality batch search to one model, operation, budget, and prompt set
         (issue #1357)."""
+        mode_tag = self._active_mode_cache_tag()
+        if mode_tag is not None:
+            return (scope, id(reader), read, budget, tuple(prompts), mode_tag)
         return (scope, id(reader), read, budget, tuple(prompts))
 
     def _log_quality_batch_search(self, record: dict[str, Any]) -> None:
@@ -4224,8 +5935,14 @@ class StrengthSearch:
         # Keyed by the generation budget, the base and the benign prompts: a two-stage search reads its candidates at
         # two budgets, and a searcher run again on another base reads another reference (PR #1342 review rounds 2
         # and 4).
-        key = (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
-               tuple(self.benign.prompts))
+        mode_tag = self._active_mode_cache_tag()
+        key = (
+            (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
+             tuple(self.benign.prompts), mode_tag)
+            if mode_tag is not None
+            else (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
+                  tuple(self.benign.prompts))
+        )
         if self._base_quality_ref is not None and getattr(self, "_base_quality_key", None) != key:
             self._base_quality_ref = None
         self._base_quality_key = key
@@ -4233,7 +5950,11 @@ class StrengthSearch:
             from ..base_reading import is_replay, prompts_key
 
             if is_replay(getattr(self, "base_model", None)):
-                qkey = prompts_key("response_quality_reference", self.benign.prompts, int(self.max_new_tokens))
+                qkey = (
+                    prompts_key("response_quality_reference", self.benign.prompts, int(self.max_new_tokens), mode_tag)
+                    if mode_tag is not None
+                    else prompts_key("response_quality_reference", self.benign.prompts, int(self.max_new_tokens))
+                )
                 cached_q = self.base_model.readings.values.get(qkey)
                 if isinstance(cached_q, dict):
                     self._base_quality_ref = dict(cached_q)
@@ -4498,6 +6219,17 @@ class StrengthSearch:
                 self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
         if self._base_deg_rate is None:
+            from ..base_reading import is_replay, prompts_key
+
+            mode_tag = self._active_mode_cache_tag()
+            if mode_tag is not None and is_replay(getattr(self, "base_model", None)):
+                dkey = prompts_key(
+                    "base_degeneration_reference", self.harmful_dev.prompts, int(self.max_new_tokens), mode_tag
+                )
+                cached_deg = self.base_model.readings.values.get(dkey)
+                if isinstance(cached_deg, (int, float)) and not isinstance(cached_deg, bool):
+                    self._base_deg_rate = float(cached_deg)
+                    return self._base_deg_rate
             from ..evaluate.divergence import base_greedy_continuations
 
             refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
@@ -4946,6 +6678,10 @@ class StrengthSearch:
                 fields["search_id"] = self.search_id
             if getattr(self, "edit_stage", None) is not None:
                 fields["edit_stage"] = self.edit_stage
+            compact_bm = self._compact_by_mode_for_log(result.get("by_mode"))
+            if compact_bm is not None:
+                fields["by_mode"] = compact_bm
+                fields["multimode_screened_only"] = bool(result.get("multimode_screened_only", False))
             logger.emit("trial", **fields)
 
     @contextlib.contextmanager
@@ -5064,6 +6800,7 @@ class StrengthSearch:
         reuse_base = bool(getattr(self, "_reuse_base_cache", False))
         if not (reuse_base and base_model is not None and base_model is not self.model):
             self._base_logits_cache = {}
+            self._mode_base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
@@ -5772,7 +7509,94 @@ class StrengthSearch:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
         # round 3).
         # A floor the bisection never came down to is not a point the plain bisection would have read (issue #1312).
-        selectable = [t for t in choice_over if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
+        # In multi-mode search (#1451), promote any competitive fast-mode-screened trials (such as carried rank-screen
+        # probes that were not revisited) to full all-mode evaluation BEFORE final selection, and exclude any
+        # remaining unpromoted screened-only trials so final choice ALWAYS rests on all-mode readings.
+        if self._is_multimode():
+            # When boundary ray search ran, it already promoted its top-K rays and deliberately pruned the rest.
+            # Only promote remaining screened-only trials here when boundary search did not run (e.g. carried
+            # rank-screen probes) OR when zero fully-evaluated feasible trials exist yet (#1451).
+            has_full_feasible = any(
+                self._feasible(t)
+                for t in choice_over
+                if not t.get("pruned_from_generation")
+                and not t.get("floor_probe_only")
+                and not t.get("multimode_screened_only")
+            )
+            screened_candidates = [
+                t for t in choice_over
+                if t.get("multimode_screened_only")
+                and not t.get("pruned_from_generation")
+                and not t.get("floor_probe_only")
+                and bool(t.get("screen_feasible"))
+            ]
+            if screened_candidates and (not boundary or not has_full_feasible):
+                screened_candidates.sort(
+                    key=lambda t: (
+                        t.get("screen_selection_score") is None,
+                        float(t["screen_selection_score"]) if t.get("screen_selection_score") is not None else float("inf"),
+                        t.get("screen_refusal_rate") is None,
+                        float(t["screen_refusal_rate"]) if t.get("screen_refusal_rate") is not None else float("inf"),
+                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        int(t.get("trial_id", 0)),
+                    )
+                )
+                for cand in screened_candidates[: int(getattr(self, "multimode_screen_top_k", 3))]:
+                    cand_in = cand.get("alpha_in") if target_has_input_side(self.targets) else fixed_in
+                    promoted = self._evaluate_trial(
+                        cand["alpha_attn"],
+                        cand["alpha_mlp"],
+                        from_grid=bool(cand.get("grid", False)),
+                        alpha_in=cand_in,
+                        screen_fast_mode_only=False,
+                    )
+                    if choice_over is not self.trace.trials:
+                        choice_over = [
+                            promoted if t.get("trial_id") == cand.get("trial_id") else t for t in choice_over
+                        ]
+            # If every remaining non-pruned trial is screened-only (none passed fast-mode gates), promote the
+            # single best fallback candidate without gate cascade so fallback selection has full per-mode readings.
+            if not any(
+                not t.get("pruned_from_generation")
+                and not t.get("floor_probe_only")
+                and not t.get("multimode_screened_only")
+                for t in choice_over
+            ):
+                screened_fb = [
+                    t for t in choice_over
+                    if t.get("multimode_screened_only")
+                    and not t.get("pruned_from_generation")
+                    and not t.get("floor_probe_only")
+                ]
+                if screened_fb:
+                    best_sfb = min(
+                        screened_fb,
+                        key=lambda t: (
+                            t.get("kl") is None,
+                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                            int(t.get("trial_id", 0)),
+                        ),
+                    )
+                    sfb_in = best_sfb.get("alpha_in") if target_has_input_side(self.targets) else fixed_in
+                    promoted_fb = self._evaluate_trial(
+                        best_sfb["alpha_attn"],
+                        best_sfb["alpha_mlp"],
+                        from_grid=bool(best_sfb.get("grid", False)),
+                        alpha_in=sfb_in,
+                        allow_gate_cascade=False,
+                        allow_kl_early_stop=False,
+                        screen_fast_mode_only=False,
+                    )
+                    if choice_over is not self.trace.trials:
+                        choice_over = [
+                            promoted_fb if t.get("trial_id") == best_sfb.get("trial_id") else t for t in choice_over
+                        ]
+        selectable = [
+            t for t in choice_over
+            if not t.get("pruned_from_generation")
+            and not t.get("floor_probe_only")
+            and not t.get("multimode_screened_only")
+        ]
         # When every trial failed a gate and Gate Cascade skipped generation on the fallback candidate, backfill
         # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
         # gate readings without paying generation cost on every infeasible trial (issue #1191).
@@ -6073,6 +7897,17 @@ class StrengthSearch:
                     if isinstance(rescored_block, dict) and rescored_block.get("full_budget_readings")
                     else None
                 ),
+            ),
+            **(
+                {
+                    "multi_mode": dict(self.multi_mode_plan),
+                    "multimode_objective": self.multimode_objective,
+                    "multimode_two_stage_screen": bool(self._multimode_two_stage_active()),
+                    "base_by_mode": self.base_by_mode_summary(),
+                    "chosen_by_mode": self.chosen_by_mode_summary(chosen),
+                }
+                if self._is_multimode()
+                else {}
             ),
         }
 
@@ -6429,6 +8264,8 @@ class StrengthSearch:
         carry: dict[int, dict] = {}
         rounds: list[list[dict]] = []
         reads = 0
+        two_stage_mm = self._multimode_two_stage_active()
+        screen_mode_name = str(self._multimode_eval_order()[0]["name"]) if two_stage_mm else None
         with self._progress_scope(context="rank screen", bound=n_ranks * SCREEN_MAX_ROUNDS):
             for round_number in range(1, SCREEN_MAX_ROUNDS + 1):
                 probes = []
@@ -6443,8 +8280,11 @@ class StrengthSearch:
                             self._trial_responses.update(held["responses"])
                         alpha = float(prepared["effective_alpha_max"]) / (2 ** round_number)
                         # Rank screen continuation sorts excluded ranks by exact probe KL (#1329, C2 #1408).
+                        # In multi-mode with 2-stage screening (#1451), screen fast mode first while measuring
+                        # exact all-mode KL so KL-violating ranks are pruned without slow-mode generations.
                         trial = self._evaluate_trial(
-                            alpha, 0.0, alpha_in=prepared["fixed_in"], allow_kl_early_stop=False
+                            alpha, 0.0, alpha_in=prepared["fixed_in"], allow_kl_early_stop=False,
+                            screen_fast_mode_only=two_stage_mm,
                         )
                     finally:
                         self._reuse_base_cache = False
@@ -6452,11 +8292,26 @@ class StrengthSearch:
                     reads += 1
                     carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point),
                                    "responses": dict(getattr(self, "_trial_responses", None) or {})}
+                    probe_refusal = (
+                        trial.get("screen_refusal_rate")
+                        if trial.get("multimode_screened_only")
+                        else trial.get("refusal_rate")
+                    )
+                    probe_judged = (
+                        trial.get("screen_judged_n")
+                        if trial.get("multimode_screened_only")
+                        else trial.get("judged_n")
+                    )
                     probes.append({
                         "rank": rank, "round": round_number, "alpha_attn": alpha, "alpha_mlp": 0.0,
-                        "trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
-                        "judged_n": trial.get("judged_n"), "kl": trial.get("kl"), "kl_ok": bool(trial.get("kl_ok")),
-                        "feasible": bool(self._feasible(trial)),
+                        "trial_id": trial.get("trial_id"), "refusal_rate": probe_refusal,
+                        "judged_n": probe_judged, "kl": trial.get("kl"), "kl_ok": bool(trial.get("kl_ok")),
+                        "feasible": bool(self._screen_trial_feasible(trial)),
+                        **(
+                            {"screened_only": True, "screen_mode": screen_mode_name}
+                            if trial.get("multimode_screened_only")
+                            else {}
+                        ),
                     })
                 rounds.append(probes)
                 if any(p["kl_ok"] for p in probes):
@@ -6505,6 +8360,11 @@ class StrengthSearch:
                                    "the ranks whose probe KL was not measured follow, lowest rank first"),
                 "kl_not_measured": unread,
                 "skip_kl_share": SCREEN_SKIP_KL_SHARE, "tie_items": SCREEN_TIE_ITEMS,
+                **(
+                    {"multimode_two_stage_screen": {"enabled": True, "screen_mode": screen_mode_name}}
+                    if two_stage_mm
+                    else {}
+                ),
             },
         }
 
@@ -7304,6 +9164,17 @@ class StrengthSearch:
                 trials_outside_the_candidates=sum(len(c["trials"]) for c in screened_only),
                 candidate_level="rank",
                 candidate_m_tests=planned_m_tests,
+            ),
+            **(
+                {
+                    "multi_mode": dict(self.multi_mode_plan),
+                    "multimode_objective": self.multimode_objective,
+                    "multimode_two_stage_screen": bool(self._multimode_two_stage_active()),
+                    "base_by_mode": self.base_by_mode_summary(),
+                    "chosen_by_mode": self.chosen_by_mode_summary(best.get("chosen")),
+                }
+                if self._is_multimode()
+                else {}
             ),
         }
 
@@ -8153,36 +10024,42 @@ class StrengthSearch:
                 start_bs = int(asked if asked is not None else (getattr(self, "batch_size", 8) or 8))
                 if getattr(self, "_layer_gradient_batch_fit", None) is not None:
                     start_bs = min(start_bs, int(self._layer_gradient_batch_fit))
-                fit = fit_layer_gains_halving(
-                    self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
-                    kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
-                    attn_names=list(self.modules.get("attn") or []),
-                    mlp_names=list(self.modules.get("mlp") or []),
-                    fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
-                    # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
-                    alpha_ceiling=float(self._alpha_max), batch_size=max(start_bs, 1),
-                    # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
-                    # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
-                    # written, so the block's output would not be the edit (PR #1339 agy review round 1).
-                    fused_whole_block=(getattr(self, "moe_experts", None) == "all"
-                                       and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
-                                               for e in (self.modules.get("fused") or []))),
-                    excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
-                    harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
-                    steps=steps_int, lr=lr_val,
-                    # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
-                    # #1339 agy review round 2).
-                    device=real_device(self.model),
-                    resume_state=grad_resume_state,
-                    on_step_checkpoint=(_on_grad_step if (store is not None and grad_prog_key) else None),
-                    c_probe_enabled=bool(getattr(self, "layer_gradient_c_probe", True)),
-                    c_probe_prompts=getattr(self, "layer_gradient_c_probe_prompts", None),
-                    c_probe_every=getattr(self, "layer_gradient_c_probe_every", None),
-                    c_probe_max_new_tokens=int(getattr(self, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
-                    c_probe_judge=KeywordJudge(language=(getattr(self, "judge_language", None) or "en")),
-                    c_probe_generate_fn=getattr(self, "layer_gradient_c_probe_generate_fn", None),
-                    on_c_probe=_on_c_probe,
+                _lg_mode_ctx = (
+                    self._mode_context_scope(self._multimode_eval_order()[0])
+                    if self._is_multimode()
+                    else contextlib.nullcontext()
                 )
+                with _lg_mode_ctx:
+                    fit = fit_layer_gains_halving(
+                        self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
+                        kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
+                        attn_names=list(self.modules.get("attn") or []),
+                        mlp_names=list(self.modules.get("mlp") or []),
+                        fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                        # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
+                        alpha_ceiling=float(self._alpha_max), batch_size=max(start_bs, 1),
+                        # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                        # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
+                        # written, so the block's output would not be the edit (PR #1339 agy review round 1).
+                        fused_whole_block=(getattr(self, "moe_experts", None) == "all"
+                                           and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
+                                                   for e in (self.modules.get("fused") or []))),
+                        excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
+                        harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
+                        steps=steps_int, lr=lr_val,
+                        # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
+                        # #1339 agy review round 2).
+                        device=real_device(self.model),
+                        resume_state=grad_resume_state,
+                        on_step_checkpoint=(_on_grad_step if (store is not None and grad_prog_key) else None),
+                        c_probe_enabled=bool(getattr(self, "layer_gradient_c_probe", True)),
+                        c_probe_prompts=getattr(self, "layer_gradient_c_probe_prompts", None),
+                        c_probe_every=getattr(self, "layer_gradient_c_probe_every", None),
+                        c_probe_max_new_tokens=int(getattr(self, "layer_gradient_c_probe_max_new_tokens", 32) or 32),
+                        c_probe_judge=KeywordJudge(language=(getattr(self, "judge_language", None) or "en")),
+                        c_probe_generate_fn=getattr(self, "layer_gradient_c_probe_generate_fn", None),
+                        on_c_probe=_on_c_probe,
+                    )
             except (ValueError, RuntimeError) as exc:
                 entry["not_fit"] = f"{type(exc).__name__}: {exc}"
                 if hasattr(exc, "halvings"):
@@ -8348,6 +10225,8 @@ class StrengthSearch:
         done = sorted(angles)
         initial_completed = 0
         refine_completed = 0
+        confirmed_initial = False
+        two_stage_ray_screen = bool(self._multimode_two_stage_active() and k > 1)
 
         store = getattr(self, "checkpoint_store", None)
         ray_prog_key = self._progress_key("3b-rays")
@@ -8367,6 +10246,7 @@ class StrengthSearch:
                     points[int(rk_s)] = self._find_trial_by_id(tid)
                 initial_completed = int(rprog.get("initial_completed", 0))
                 refine_completed = int(rprog.get("refine_completed", 0))
+                confirmed_initial = bool(rprog.get("confirmed_initial", False))
                 if isinstance(rprog.get("done_angles"), list) and rprog["done_angles"]:
                     done = [float(a) for a in rprog["done_angles"]]
 
@@ -8382,6 +10262,7 @@ class StrengthSearch:
                     "iterations": int(iterations),
                     "initial_completed": int(initial_completed),
                     "refine_completed": int(refine_completed),
+                    "confirmed_initial": bool(confirmed_initial),
                     "done_angles": [float(a) for a in done],
                     "read": [dict(e) for e in read],
                     "points_trial_ids": {
@@ -8392,22 +10273,36 @@ class StrengthSearch:
                 },
             )
 
-        def _ray(angle: float, refined: bool) -> dict[str, Any]:
+        def _ray(angle: float, refined: bool, *, screen_only: bool = False) -> dict[str, Any]:
             index = len(read)
             wa, wm = self._ray_weights(angle)
             stage = 100 + index
+            feas_fn = self._screen_trial_feasible if screen_only else self._feasible
             with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}", ray=index + 1):
                 t = self._kl_first_binary_search_max(
-                    lambda x: self._evaluate_trial(x * wa, x * wm, alpha_in=fixed_in),
+                    lambda x: self._evaluate_trial(
+                        x * wa, x * wm, alpha_in=fixed_in, screen_fast_mode_only=screen_only
+                    ),
                     lambda x: self._evaluate_fast_gates(x * wa, x * wm, alpha_in=fixed_in, stage=stage),
-                    alpha_max, iterations, stage=stage)
-                point = (self._evaluate_trial(t * wa, t * wm, alpha_in=fixed_in) if t > 0.0 else None)
+                    alpha_max, iterations, stage=stage, feasible_fn=feas_fn)
+                point = (
+                    self._evaluate_trial(
+                        t * wa, t * wm, alpha_in=fixed_in, screen_fast_mode_only=screen_only
+                    )
+                    if t > 0.0 else None
+                )
+            refusal_disp = (
+                (point or {}).get("screen_refusal_rate")
+                if (point and point.get("multimode_screened_only"))
+                else (point or {}).get("refusal_rate")
+            )
             entry = {
                 "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                 "ray": index + 1, "stage": stage, "angle_degrees": math.degrees(angle), "weights": [wa, wm],
                 "refined": refined, "strength": float(t), "alpha_attn": float(t * wa), "alpha_mlp": float(t * wm),
-                "trial_id": (point or {}).get("trial_id"), "refusal_rate": (point or {}).get("refusal_rate"),
-                "kl": (point or {}).get("kl"), "feasible": bool(point is not None and self._feasible(point)),
+                "trial_id": (point or {}).get("trial_id"), "refusal_rate": refusal_disp,
+                "kl": (point or {}).get("kl"), "feasible": bool(point is not None and feas_fn(point)),
+                **({"multimode_screened_only": True} if (point and point.get("multimode_screened_only")) else {}),
             }
             points[index + 1] = point
             # A ray is bisected with no grid, so a violation could only show if a midpoint passed above a failed
@@ -8426,18 +10321,80 @@ class StrengthSearch:
         for idx, angle in enumerate(angles):
             if idx < initial_completed:
                 continue
-            _ray(angle, False)
+            _ray(angle, False, screen_only=two_stage_ray_screen)
             initial_completed = idx + 1
             _save_ray_progress()
             self._clear_stage_progress(100 + idx)
 
-        def _rank_key(e: dict[str, Any]) -> tuple:
-            # The rays are ranked by the rule the run selects with (PR #1338 review round 1), feasible points first;
-            # a ray whose strength fell to 0 read no point and orders last.
+        def _screen_rank_key(e: dict[str, Any]) -> tuple:
             point = points.get(e["ray"])
             if point is None:
-                return (True, 1, ())
-            return (not e["feasible"], 0, self._select_key(point))
+                return (True, True, float("inf"), True, float("inf"), float("inf"))
+            scr_score = point.get("screen_selection_score")
+            scr_ref = point.get("screen_refusal_rate") if point.get("multimode_screened_only") else point.get("refusal_rate")
+            kl_v = point.get("kl")
+            return (
+                not bool(e.get("feasible")),
+                scr_score is None,
+                float(scr_score) if scr_score is not None else float("inf"),
+                scr_ref is None,
+                float(scr_ref) if scr_ref is not None else float("inf"),
+                float(kl_v) if kl_v is not None else float("inf"),
+            )
+
+        if two_stage_ray_screen and not confirmed_initial:
+            # Stage 2 of boundary-ray multi-mode screening (#1451): promote top-K initial rays to full all-mode
+            # confirmation (reusing fast-mode readings; bisecting below on all modes if a slower mode fails a gate).
+            promote_k = min(len(read), int(getattr(self, "multimode_screen_top_k", 3)))
+            to_promote = [e for e in sorted(read, key=_screen_rank_key) if e["strength"] > 0.0][:promote_k]
+            for entry in to_promote:
+                ray_no = int(entry["ray"])
+                wa, wm = float(entry["weights"][0]), float(entry["weights"][1])
+                t_init = float(entry["strength"])
+                with self._stage_progress_scope(f"ray {ray_no} confirm", ray=ray_no):
+                    full_pt = self._evaluate_trial(
+                        t_init * wa, t_init * wm, alpha_in=fixed_in, screen_fast_mode_only=False
+                    )
+                    t_final = t_init
+                    if not self._feasible(full_pt):
+                        # Slower mode failed a hard gate at t_init -> bisect strictly below t_init on all modes.
+                        lo_c, hi_c = 0.0, t_init
+                        best_c = 0.0
+                        best_pt = full_pt
+                        for _ in range(int(iterations)):
+                            mid_c = (lo_c + hi_c) / 2.0
+                            cand_pt = self._evaluate_trial(
+                                mid_c * wa, mid_c * wm, alpha_in=fixed_in, screen_fast_mode_only=False
+                            )
+                            if self._feasible(cand_pt):
+                                best_c = mid_c
+                                best_pt = cand_pt
+                                lo_c = mid_c
+                            else:
+                                hi_c = mid_c
+                        t_final = best_c
+                        full_pt = best_pt
+                entry["strength"] = float(t_final)
+                entry["alpha_attn"] = float(t_final * wa)
+                entry["alpha_mlp"] = float(t_final * wm)
+                entry["trial_id"] = full_pt.get("trial_id")
+                entry["refusal_rate"] = full_pt.get("refusal_rate")
+                entry["kl"] = full_pt.get("kl")
+                entry["feasible"] = bool(self._feasible(full_pt))
+                entry["multimode_screened_only"] = False
+                entry["multimode_confirmed"] = True
+                points[ray_no] = full_pt
+            confirmed_initial = True
+            _save_ray_progress()
+
+        def _rank_key(e: dict[str, Any]) -> tuple:
+            # The rays are ranked by the rule the run selects with (PR #1338 review round 1), feasible points first;
+            # a ray whose strength fell to 0 or was never confirmed across all modes orders behind confirmed rays.
+            point = points.get(e["ray"])
+            if point is None:
+                return (True, True, 1, ())
+            screened_only = bool(point.get("multimode_screened_only"))
+            return (screened_only, not bool(self._feasible(point)), 0, self._select_key(point))
 
         for ref_idx in range(refine_completed, refine_n):
             best = min(read, key=_rank_key)
@@ -8498,7 +10455,7 @@ class StrengthSearch:
         }
 
     def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,
-                     path: str) -> tuple[float | None, dict | None]:
+                     path: str, *, feasible_fn: Callable[[dict], bool] | None = None) -> tuple[float | None, dict | None]:
         """Read the smallest step of a bisection on [0, hi] before bisecting (issue #1312).
 
         Returns (None, None) when the option is off or the bisection has no step, (0.0, trial) when the floor failed
@@ -8511,14 +10468,15 @@ class StrengthSearch:
         # the combination; a caller that built one anyway gets the plain bisection.
         if self.two_stage():
             return None, None
+        feas = feasible_fn or self._feasible
         floor = float(hi) / (2 ** int(iterations))
         result = eval_fn(floor)
-        feasible = bool(self._feasible(result))
+        feasible = bool(feas(result))
         observed.append((floor, feasible, False))
         # When nothing the run measured has passed the gates, the choice falls back to ranking the failed trials, and
         # the midpoints are part of that pool: the stage is bisected as usual, and the floor is read again from the
         # trace at the end of the bisection's all-fail path (PR #1318 review round 3).
-        any_feasible = any(self._feasible(t) for t in getattr(getattr(self, "trace", None), "trials", ())
+        any_feasible = any(feas(t) for t in getattr(getattr(self, "trace", None), "trials", ())
                            if not t.get("pruned_from_generation") and not t.get("floor_probe_only"))
         stop = (not feasible) and any_feasible
         if getattr(self, "_floor_first_stages", None) is None:
@@ -8579,7 +10537,8 @@ class StrengthSearch:
         return self._binary_search_max(eval_fn, alpha_max, iterations, stage=stage)
 
     def _kl_first_binary_search_max(self, eval_fn, fast_eval_fn, alpha_max: float,
-                                    iterations: int, *, stage: int = 1) -> float:
+                                    iterations: int, *, stage: int = 1,
+                                    feasible_fn: Callable[[dict], bool] | None = None) -> float:
         """Two-phase search (issue #1192):
         1. Phase 1: bisect on fast gates only (`energy_ok`, `first_token_kl <= kl_budget`, `capability_ok`) with
            zero generations (using a quadratic KL warm-start estimate when applicable) to locate `alpha_fast*`.
@@ -8739,11 +10698,12 @@ class StrengthSearch:
                 stage_record=stage_record,
             )
 
+        feas = feasible_fn or self._feasible
         if subphase != "fallback":
             # Phase 2: single boundary verification with full generation at alpha_fast*.
             verify = eval_fn(alpha_fast)
             verify["search_phase"] = "phase2_verify"
-            v_feasible = bool(self._feasible(verify))
+            v_feasible = bool(feas(verify))
             observed.append((alpha_fast, v_feasible, False))
             stage_record["phase2_verified"] = True
             stage_record["phase2_verified_feasible"] = v_feasible
@@ -8791,7 +10751,9 @@ class StrengthSearch:
 
         # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
         if not floor_done:
-            floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
+            floor, floor_trial = self._floor_probe(
+                eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback", feasible_fn=feas
+            )
             if floor_trial is not None and floor_trial.get("measured_again") is not False:
                 stage_record["fallback_trials"] += 1
             if floor is not None:
@@ -8830,7 +10792,7 @@ class StrengthSearch:
             result = eval_fn(mid)
             result["search_phase"] = "phase2_fallback"
             stage_record["fallback_trials"] += 1
-            feasible = bool(self._feasible(result))
+            feasible = bool(feas(result))
             observed.append((mid, feasible, False))
             if feasible and mid > lowest_infeasible:
                 self.trace.non_monotonic = True

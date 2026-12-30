@@ -422,6 +422,10 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "cpe_early_stop": False,
     "kl_es_tail_fraction": 0.10,
     "structural_early_stop": "none",
+    "multi_mode": None,
+    "multimode_objective": "worst_plus_mean",
+    "multimode_two_stage_screen": True,
+    "multimode_screen_top_k": 3,
 }
 
 
