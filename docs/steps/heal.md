@@ -17,7 +17,7 @@
 | 入力 | `<run-dir>/artifacts/`・`<run-dir>/eval/paired/pairs.jsonl`（`--pairs` で変更可） | 編集済みモデル重みと、ベース・編集後の対生成ログ |
 | 入力（任意） | `--teacher-cache`・`--replay-pairs`・`--lnp-pairs`・`--audit-delta-nll`・`--deepspeed-config` | 教師 Top-K ロジットキャッシュ（`.pt`）、多様フォーマット replay JSONL、学習集合と非重複な LNP / ΔNLL 監査 JSONL、DeepSpeed 設定 JSON |
 | 出力 | `<run-dir>/heal/pairs.jsonl` | 抽出・フィルタ・replay 混合済みの学習ペア |
-| 出力 | `<run-dir>/heal/adapter/` | `--train` 実行時に保存する回復用 LoRA アダプタと学習プロンプト一覧 |
+| 出力 | `<run-dir>/heal/adapter/` | `--train` 実行時に保存する回復用 LoRA アダプタと実際の学習ペア記録（`training_pairs.jsonl`） |
 | 出力 | `<run-dir>/heal/lnp_audit.json`・`delta_nll_audit.json` | 学習前後の CoLES Eq.3 LNP 監査結果と項目別 ΔNLL 監査結果 |
 | 出力 | `<run-dir>/manifest.yaml` | `heal` イベント（トリガー判定、拒否混入率、適用ポリシー、replay・LNP・ΔNLL 監査要約、合否判定） |
 
@@ -47,7 +47,7 @@ uv run --no-sync ablator heal \
   --model Qwen/Qwen2.5-0.5B-Instruct \
   --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001 \
   --after-eval runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001-healed \
-  --trained-on runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001/heal/pairs.jsonl
+  --trained-on runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001/heal/adapter/training_pairs.jsonl
 ```
 
 ### 主な機構とオプション
