@@ -3284,6 +3284,7 @@ def probe_suika_codec_mode(
     measure_decode_fn: Any = None,
     include_forward_verify_overhead: bool = False,
     measure_verify_fn: Any = None,
+    forward_freshness_overhead_fn: Any = None,
     forced_mode: str | None = None,
 ) -> SuikaProbeResult:
     """Run the startup probe on the actual execution decode backend and select ``compact`` vs ``parallel`` via ``R_io``."""
@@ -3423,6 +3424,17 @@ def probe_suika_codec_mode(
             t_base_xfer = (enc_compact.compressed_bytes / bw_bps) if eff_dev.type == "cuda" else 0.0
             t_verify_delta = max(0.0, t_verified_total - t_c - t_base_xfer)
             extra_overhead_s = t_crc + t_verify_delta
+    elif forward_freshness_overhead_fn is not None:
+        raw_ov = forward_freshness_overhead_fn(weights_probe)
+        if isinstance(raw_ov, bool) or not isinstance(raw_ov, (int, float, np.number)):
+            raise TypeError(
+                f"forward_freshness_overhead_fn() must return a non-negative finite float, got {raw_ov!r}"
+            )
+        extra_overhead_s = float(raw_ov)
+        if not math.isfinite(extra_overhead_s) or extra_overhead_s < 0.0:
+            raise ValueError(
+                f"forward_freshness_overhead_fn() must be non-negative and finite, got {extra_overhead_s!r}"
+            )
 
     selection = select_suika_mode(
         cache_hit_rate_h0=cache_hit_rate_h0,

@@ -1433,8 +1433,9 @@ def pin_offloaded_experts(
     """
     from accelerate.hooks import remove_hook_from_module
 
-    # Validate MoE-Suika opt-in config, layout/mode, AND FULL Phase-4 boundary BEFORE mutating/pinning any modules
-    # so invalid kwargs/env vars or Phase-3 calls never leave partially pinned state or mutated policy (#1416).
+    # Validate MoE-Suika opt-in config, kwargs signature/numerics, candidate expert grad flags, AND FULL Phase-4
+    # boundary BEFORE mutating/pinning any modules so invalid calls never leave partially pinned state (#1416).
+    modules = _offloaded_experts(model)
     suika_cfg: dict[str, Any] | None = None
     want_suika = False
     extra_suika_kw: dict[str, Any] = dict(moe_suika_kwargs or {})
@@ -1463,6 +1464,10 @@ def pin_offloaded_experts(
     if want_suika:
         from . import moe_suika as _moe_suika_mod
 
+        # Validate every keyword argument name & numeric range BEFORE touching any module!
+        inspect.signature(enable_moe_suika_offload).bind(
+            model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
+        )
         eff_layout = str(
             extra_suika_kw.get("layout", suika_cfg["layout"] if suika_cfg is not None else "marlin_g128")
         ).strip().lower()
@@ -1477,6 +1482,26 @@ def pin_offloaded_experts(
             raise ValueError(
                 f"Unsupported mode {eff_mode!r}; expected 'auto' or one of {_moe_suika_mod.SUPPORTED_FORMATS}"
             )
+        for int_k in (
+            "total_vram_bytes",
+            "available_vram_bytes",
+            "trunk_bytes",
+            "kv_cache_bytes",
+            "headroom_bytes",
+            "available_host_ram_bytes",
+            "host_headroom_bytes",
+        ):
+            if extra_suika_kw.get(int_k) is not None:
+                _moe_suika_mod._validate_non_negative_int(extra_suika_kw[int_k], int_k)
+        if extra_suika_kw.get("cache_hit_rate_h0") is not None:
+            h0_v = float(extra_suika_kw["cache_hit_rate_h0"])
+            if isinstance(extra_suika_kw["cache_hit_rate_h0"], bool) or not math.isfinite(h0_v) or not (0.0 <= h0_v <= 1.0):
+                raise ValueError(f"cache_hit_rate_h0 must be in [0, 1], got {extra_suika_kw['cache_hit_rate_h0']!r}")
+        if extra_suika_kw.get("pcie_bandwidth_bps") is not None:
+            _moe_suika_mod._validate_positive_finite(extra_suika_kw["pcie_bandwidth_bps"], "pcie_bandwidth_bps")
+        if extra_suika_kw.get("r_io_threshold") is not None:
+            _moe_suika_mod._validate_positive_finite(extra_suika_kw["r_io_threshold"], "r_io_threshold")
+
         if eff_suika_phase is not None or eff_suika_stage is not None:
             _moe_suika_mod.require_phase4_boundary(
                 phase=eff_suika_phase,
@@ -1487,12 +1512,13 @@ def pin_offloaded_experts(
                 model=model,
             )
 
+    had_prior_policy = hasattr(model, "_ablator_offload_policy")
+    prior_policy = getattr(model, "_ablator_offload_policy", None)
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
     per_slot_cap = (budget_bytes // NUM_STAGING_SLOTS) & ~(STAGING_ALIGN_BYTES - 1)
     # Disable per-forward frequency scatter_add_ when hot-expert pool is explicitly disabled (HOT_MB=0, issue #1190).
     effective_track_freq = (not is_hot_pool_disabled()) if track_frequencies is None else bool(track_frequencies)
 
-    modules = _offloaded_experts(model)
     policy_rec = validate_offload_policy(oversubscribed=bool(modules))
     mode = "pinned" if pin else "pageable"
     pinned_bytes = 0
@@ -1613,7 +1639,7 @@ def pin_offloaded_experts(
                          "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189, #1415)")}
 
     # Connect ABULATOR_MOE_SUIKA=1 env opt-in (or explicit moe_suika=True) with fail-closed Phase-4 gating (#1416).
-    if want_suika and modules:
+    if want_suika and (modules or _iter_pinned_modules(model)):
         if eff_suika_phase is None and eff_suika_stage is None:
             req_src = "moe_suika=True" if moe_suika is True else f"{MOE_SUIKA_ENV}=1"
             print(
@@ -1631,9 +1657,19 @@ def pin_offloaded_experts(
             if suika_cfg is not None:
                 extra_suika_kw.setdefault("layout", suika_cfg["layout"])
                 extra_suika_kw.setdefault("mode", suika_cfg["mode"])
-            result["moe_suika"] = enable_moe_suika_offload(
-                model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
-            )
+            try:
+                result["moe_suika"] = enable_moe_suika_offload(
+                    model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
+                )
+            except BaseException:
+                # Roll back newly pinned modules & policy on activation error so model is never left half-modified.
+                if modules:
+                    unpin_offloaded_experts(model)
+                    if had_prior_policy:
+                        model._ablator_offload_policy = prior_policy
+                    elif hasattr(model, "_ablator_offload_policy"):
+                        delattr(model, "_ablator_offload_policy")
+                raise
     return result
 
 
@@ -4575,8 +4611,8 @@ def _next_power_of_two(n: int) -> int:
 
 _LIBCUDART_GET_LAST_ERROR_CACHE: tuple[bool, list[Any]] = (False, [])
 _CUDA_HOST_REGISTER_CAPABLE: bool | None = None
-_PAGEMAP_FD_CACHE: tuple[bool, int | None, int] = (False, None, 4096)
-_SOFT_DIRTY_CAPABLE: bool | None = None
+_PAGEMAP_FD_CACHE: tuple[int | None, int | None, int] = (None, None, 4096)
+_SOFT_DIRTY_CAPABLE: tuple[int | None, bool] = (None, False)
 _ACTIVE_SUIKA_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
@@ -4638,18 +4674,23 @@ def _clear_cuda_last_error() -> int | None:
 
 
 def _get_pagemap_fd_and_pagesize() -> tuple[int | None, int]:
-    """Open a cached read-only ``/proc/self/pagemap`` descriptor for thread-safe ``os.pread`` soft-dirty checks."""
+    """Open a PID-scoped cached read-only ``/proc/self/pagemap`` descriptor for thread-safe ``os.pread`` checks."""
     global _PAGEMAP_FD_CACHE
-    probed, fd, psize = _PAGEMAP_FD_CACHE
-    if probed:
+    cur_pid = os.getpid()
+    cached_pid, fd, psize = _PAGEMAP_FD_CACHE
+    if cached_pid == cur_pid:
         return fd, psize
+    # If forked from a parent process, close the inherited parent pagemap fd and open the child's own pagemap!
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
     page_size = 4096
     with contextlib.suppress(AttributeError, ValueError, OSError):
         page_size = int(os.sysconf("SC_PAGE_SIZE"))
     opened_fd: int | None = None
     with contextlib.suppress(OSError):
         opened_fd = os.open("/proc/self/pagemap", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    _PAGEMAP_FD_CACHE = (True, opened_fd, page_size)
+    _PAGEMAP_FD_CACHE = (cur_pid, opened_fd, page_size)
     return opened_fd, page_size
 
 
@@ -4672,13 +4713,20 @@ def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool:
 
 
 def _soft_dirty_tracking_available() -> bool:
-    """One-time cached probe verifying Linux ``/proc/self/clear_refs`` + ``/proc/self/pagemap`` soft-dirty works."""
+    """PID-scoped cached probe verifying Linux ``/proc/self/clear_refs`` + ``/proc/self/pagemap`` soft-dirty works.
+
+    Note: ``clear_refs`` resets soft-dirty bits process-wide (incurring a one-time ~50-95 ms cost at enable time
+    and incompatible with external soft-dirty consumers such as CRIU). DMA D2H writes directly into CUDA-pinned
+    host memory bypass the CPU MMU and are caught at verification boundaries via :func:`audit_moe_suika_freshness`.
+    """
     global _SOFT_DIRTY_CAPABLE
-    if _SOFT_DIRTY_CAPABLE is not None:
-        return _SOFT_DIRTY_CAPABLE
+    cur_pid = os.getpid()
+    cached_pid, capable = _SOFT_DIRTY_CAPABLE
+    if cached_pid == cur_pid:
+        return capable
     fd, page_size = _get_pagemap_fd_and_pagesize()
     if fd is None:
-        _SOFT_DIRTY_CAPABLE = False
+        _SOFT_DIRTY_CAPABLE = (cur_pid, False)
         return False
     probe = torch.empty(page_size * 2, dtype=torch.uint8, device="cpu")
     ptr = int(probe.data_ptr())
@@ -4690,10 +4738,12 @@ def _soft_dirty_tracking_available() -> bool:
         before = _pages_have_soft_dirty(aligned_page, 1)
         probe[offset_in_probe] = 1
         after = _pages_have_soft_dirty(aligned_page, 1)
-        _SOFT_DIRTY_CAPABLE = (not before) and after
+        ok = (not before) and after
+        _SOFT_DIRTY_CAPABLE = (cur_pid, ok)
     except OSError:
-        _SOFT_DIRTY_CAPABLE = False
-    return _SOFT_DIRTY_CAPABLE
+        _SOFT_DIRTY_CAPABLE = (cur_pid, False)
+        ok = False
+    return ok
 
 
 def _arm_soft_dirty_tracking(new_states: list[Any]) -> None:
@@ -4915,6 +4965,20 @@ class _Phase4MutationGuardTensor(torch.Tensor):
 
     @data.setter
     def data(self, new: Any) -> None:
+        # Allow no-op same-storage re-binding (e.g. `model.to(torch.bfloat16)` when already bfloat16 on same device).
+        if new is self:
+            return
+        if isinstance(new, torch.Tensor):
+            new_elem = getattr(new, "_elem", new)
+            if (
+                int(new_elem.data_ptr()) == int(self._elem.data_ptr())
+                and tuple(new_elem.shape) == tuple(self._elem.shape)
+                and tuple(new_elem.stride()) == tuple(self._elem.stride())
+                and new_elem.dtype == self._elem.dtype
+                and new_elem.device == self._elem.device
+                and int(new_elem.storage_offset()) == int(self._elem.storage_offset())
+            ):
+                return
         self._on_mutate("Tensor.data assignment (set_data)")
         from .moe_suika import MoESuikaPhaseBoundaryError
 
@@ -5139,6 +5203,10 @@ class _ModuleMoESuikaState:
         self.sha256_checks_passed = 0
         self.restore_seconds_total = 0.0
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> None:
+        """Detach MoE-Suika on ``copy.deepcopy(model)`` so copies run cleanly on standard offload without aliasing."""
+        memo[id(self)] = None
+
     @property
     def total_bytes(self) -> int:
         return int(self.w4_draft_bytes + self.payload_slab_bytes)
@@ -5276,7 +5344,9 @@ class _ModuleMoESuikaState:
             if int(param.data_ptr()) != self.param_ptrs[pname]:
                 return f"parameter {self.module_name}.{pname} storage data_ptr changed"
             crcs = self.expert_crc32s.get(pname)
-            if full_crc:
+            if full_crc or not self._soft_dirty_armed:
+                # Full CRC32 verification (explicit audit / verify_on_forward=True) OR safe content-check fallback
+                # when OS soft-dirty page tracking (/proc/self/pagemap) is unavailable (Codex R6 P1).
                 if crcs is not None:
                     for eid in routed_eids:
                         if _expert_u16_crc32(param.data[eid]) != crcs[eid]:
@@ -5284,9 +5354,10 @@ class _ModuleMoESuikaState:
                                 f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated in-place "
                                 "(detected via full-tensor CRC32)"
                             )
-            elif self._soft_dirty_armed and crcs is not None:
-                # Hardware MMU soft-dirty PTE scan (~23 us per 6 MiB expert, 0 weight DRAM touched): catches writes
-                # through pre-existing `.data` aliases/NumPy views, confirming with CRC32 ONLY on dirty pages!
+            elif crcs is not None:
+                # Hardware MMU soft-dirty PTE scan (proportional to routed expert page count; ~25 us per 6 MiB expert,
+                # 0 weight DRAM touched): catches CPU writes through pre-existing `.data` aliases/NumPy views,
+                # confirming with CRC32 ONLY on dirty pages. (DMA D2H writes to pinned RAM are caught at audit boundaries.)
                 ranges = self._expert_page_ranges.get(pname)
                 if ranges is not None:
                     for eid in routed_eids:
@@ -5353,8 +5424,9 @@ def audit_moe_suika_freshness(model: Any) -> dict[str, Any]:
     """Audit ALL active MoE-Suika modules against authoritative host BF16 weights using full-tensor CRC32 (#1416).
 
     Designed for verification boundaries (startup, benchmark end, periodic audit) so the hot Phase-4 forward path
-    only pays O(1) ``_version`` + ``data_ptr`` checks while single-element ``.data`` writes are still caught with
-    100% byte coverage. On any mismatch, immediately detaches MoE-Suika AND derived GPU caches before raising
+    only pays O(1) write-trap + pagemap page-count soft-dirty scans (proportional to routed expert pages, or CRC32
+    fallback when OS soft-dirty is unavailable) while even DMA D2H writes to pinned memory are caught with 100%
+    byte coverage. On any mismatch, immediately detaches MoE-Suika AND derived GPU caches before raising
     :class:`MoESuikaPhaseBoundaryError`.
     """
     from .moe_suika import MoESuikaPhaseBoundaryError
@@ -5402,8 +5474,8 @@ def _moe_suika_routed_forward(
     n_picked = int(picked_t.numel())
     picked_ids = picked_t.tolist() if n_picked > 0 else []
 
-    # Freshness check: O(1) version+data_ptr on normal Phase-4 forward; full CRC32 when verify_on_forward=True
-    # (or at boundaries via audit_moe_suika_freshness / sync_hot_experts).
+    # Freshness check: write-trap + orig._version + pagemap page-count soft-dirty scan (or CRC32 when
+    # verify_on_forward=True or soft-dirty tracking is unavailable).
     mutation_reason = suika_state.verify_weights_unmutated(
         module, picked_ids, full_crc=suika_state.verify_on_forward
     )
@@ -5411,6 +5483,8 @@ def _moe_suika_routed_forward(
         from .moe_suika import MoESuikaPhaseBoundaryError
 
         owner_model = suika_state.model_ref() if callable(suika_state.model_ref) else None
+        if owner_model is not None and not any(m is module for _, m in _iter_pinned_modules(owner_model)):
+            owner_model = None
         _invalidate_moe_suika_and_derived_caches(owner_model, module=module, reason=mutation_reason)
         raise MoESuikaPhaseBoundaryError(
             f"Authoritative BF16 weight mutation detected while Phase-4 MoE-Suika was active ({mutation_reason}). "
@@ -5553,6 +5627,7 @@ def disable_moe_suika_offload(
     for _, mod in _iter_pinned_modules(model):
         st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
         if st is not None:
+            st.latch_if_soft_dirty()
             if st.has_pending_mutation():
                 had_pending_mutation = True
             touched_devs.add(st.device)
@@ -6003,10 +6078,38 @@ def enable_moe_suika_offload(
 
     probe_dict: dict[str, Any] | None = None
     net_speedup_verified = False
+    soft_dirty_ok = _soft_dirty_tracking_available()
     if norm_mode == "auto" or eff_require_net_speedup:
         first_mod = eligible[0][1]
         first_pname = first_mod._ablator_pinned["names"][0]
         sample_w = first_mod._parameters[first_pname].data[0]
+        # Measure actual forward freshness check cost (pagemap soft-dirty scan or CRC32 fallback when soft-dirty is
+        # unavailable) scaled by 1/(1-h0) when hot/anchor hits also undergo routed freshness checks (Claude P3-2 / Codex P1).
+        def _measure_freshness_overhead(w_probe: Any) -> float:
+            if measure_verify_fn is not None:
+                return float(measure_verify_fn(w_probe))
+            miss_scale = 1.0 / max(1.0 - float(eff_h0), 1e-3)
+            if soft_dirty_ok:
+                _, psize = _get_pagemap_fd_and_pagesize()
+                base_w = getattr(w_probe, "_elem", w_probe)
+                n_b = int(base_w.numel() * base_w.element_size())
+                if n_b <= 0:
+                    return 0.0
+                ptr_w = int(base_w.data_ptr())
+                p0_w = ptr_w // psize
+                npages_w = ((ptr_w + n_b - 1) // psize) - p0_w + 1
+                tf0 = time.perf_counter()
+                for _ in range(3):
+                    _pages_have_soft_dirty(p0_w, npages_w)
+                per_scan = max((time.perf_counter() - tf0) / 3.0, 0.0)
+                return per_scan * miss_scale
+            # Soft-dirty unavailable -> verify_weights_unmutated falls back to CRC32 content check!
+            tf0 = time.perf_counter()
+            for _ in range(3):
+                _expert_u16_crc32(w_probe)
+            per_crc = max((time.perf_counter() - tf0) / 3.0, 0.0)
+            return per_crc * miss_scale
+
         probe_res = moe_suika.probe_suika_codec_mode(
             sample_weights=sample_w,
             layout=norm_layout,
@@ -6020,6 +6123,7 @@ def enable_moe_suika_offload(
             measure_decode_fn=measure_decode_fn,
             include_forward_verify_overhead=bool(verify_on_forward),
             measure_verify_fn=measure_verify_fn,
+            forward_freshness_overhead_fn=(None if verify_on_forward else _measure_freshness_overhead),
             forced_mode=(None if norm_mode == "auto" else norm_mode),
         )
         probe_dict = probe_res.to_dict()
