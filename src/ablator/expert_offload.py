@@ -4771,31 +4771,38 @@ def _get_pagemap_fd_and_pagesize() -> tuple[int | None, int]:
 
 
 def _latch_active_soft_dirty() -> None:
-    """Preserve any already-dirty pre-existing-alias mutation on active states before resetting process PTEs."""
+    """Preserve any already-dirty pre-existing-alias mutation on active states before resetting process PTEs.
+
+    Checks only dirty PTEs (O(pages), avoiding full-model CRC32 scans on repeated resets); stale-epoch experts
+    remain protected by ``_SOFT_DIRTY_EPOCH`` on their next forward or teardown.
+    """
     for st in list(_ACTIVE_SUIKA_STATES):
-        st.latch_if_soft_dirty()
+        st.latch_if_soft_dirty(check_stale_epoch=False)
 
 
 def _reset_soft_dirty_refs() -> int | None:
     """Latch active dirty PTEs, write ``4`` to ``/proc/self/clear_refs``, and advance ``_SOFT_DIRTY_EPOCH``.
 
-    The seqlock epoch (odd while resetting, even once quiescent) guarantees that any concurrent pre-existing-alias
-    write occurring between latching and ``clear_refs`` (or racing with a concurrent forward) cannot be lost:
-    every previously armed state sees ``_SOFT_DIRTY_EPOCH != _armed_epoch`` and performs a one-time post-reset
-    CRC32 check per routed expert before resuming O(1) pagemap scanning.
+    The seqlock epoch (odd while resetting, even once quiescent — restored in ``finally`` even on
+    ``KeyboardInterrupt``/``BaseException``) guarantees that any concurrent pre-existing-alias write occurring
+    between latching and ``clear_refs`` (or racing with a concurrent forward) cannot be lost: every previously
+    armed state sees ``_SOFT_DIRTY_EPOCH != _armed_epoch`` and performs a one-time post-reset CRC32 check per
+    routed expert before resuming O(1) pagemap scanning.
     """
     global _SOFT_DIRTY_EPOCH
     with _SOFT_DIRTY_RESET_LOCK:
         _latch_active_soft_dirty()
         _SOFT_DIRTY_EPOCH += 1  # Odd: reset in progress.
+        ok = False
         try:
             with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
                 f.write("4\n")
+            ok = True
         except OSError:
-            _SOFT_DIRTY_EPOCH += 1  # Restore even parity on failure.
-            return None
-        _SOFT_DIRTY_EPOCH += 1  # Next even epoch: reset complete.
-        return _SOFT_DIRTY_EPOCH
+            ok = False
+        finally:
+            _SOFT_DIRTY_EPOCH += 1  # Always restore even parity (even on OSError or BaseException).
+        return _SOFT_DIRTY_EPOCH if ok else None
 
 
 def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool | None:
@@ -5395,8 +5402,8 @@ class _ModuleMoESuikaState:
         self._verified_epochs.clear()
         _ACTIVE_SUIKA_STATES.discard(self)
 
-    def latch_if_soft_dirty(self, *, fallback_crc: bool = False) -> None:
-        """Check all tracked experts and latch any confirmed edit before soft-dirty reset or teardown."""
+    def latch_if_soft_dirty(self, *, fallback_crc: bool = False, check_stale_epoch: bool = False) -> None:
+        """Check tracked experts and latch any confirmed edit before soft-dirty reset or teardown."""
         if self._mutated_reason is not None:
             return
         if not self._soft_dirty_armed and not fallback_crc:
@@ -5420,11 +5427,11 @@ class _ModuleMoESuikaState:
                     if npages <= 0:
                         continue
                     key = (pname, eid)
-                    need_crc = (
-                        (cur_epoch & 1) != 0
-                        or self._verified_epochs.get(key, self._armed_epoch) != cur_epoch
-                        or _pages_have_soft_dirty(p0, npages) is not False
-                        or _SOFT_DIRTY_EPOCH != cur_epoch
+                    stale = check_stale_epoch and (
+                        (cur_epoch & 1) != 0 or self._verified_epochs.get(key, self._armed_epoch) != cur_epoch
+                    )
+                    need_crc = stale or _pages_have_soft_dirty(p0, npages) is not False or (
+                        check_stale_epoch and _SOFT_DIRTY_EPOCH != cur_epoch
                     )
                     if need_crc and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
                         self._mutated_reason = (
@@ -5795,7 +5802,7 @@ def disable_moe_suika_offload(
         st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
         if st is not None:
             if has_derived_caches and not had_pending_mutation:
-                st.latch_if_soft_dirty(fallback_crc=True)
+                st.latch_if_soft_dirty(fallback_crc=True, check_stale_epoch=True)
             if st.has_pending_mutation():
                 had_pending_mutation = True
             touched_devs.add(st.device)

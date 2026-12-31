@@ -247,12 +247,34 @@ def check_phase4_boundary(
         if bool(getattr(model, "training", False)):
             reasons.append("model.training=True (model must be in eval() mode)")
         if hasattr(model, "named_modules"):
+            from .expert_offload import _is_routed_expert_candidate, _read
+
             for mname, mod in model.named_modules():
                 if hasattr(mod, "_ablator_pinned"):
                     for pname, param in mod.named_parameters(recurse=False):
                         if bool(getattr(param, "requires_grad", False)):
                             reasons.append(
                                 f"pinned expert parameter {mname}.{pname} has requires_grad=True (mutable)"
+                            )
+                            break
+                elif getattr(mod, "_hf_hook", None) is not None and _is_routed_expert_candidate(mod):
+                    # Accelerate/transformers offload hooks leave `meta` placeholder params at PyTorch's default
+                    # requires_grad=True even in eval()-only inference loads (provenance.py); inspect the actual
+                    # backing weights_map tensors and any non-meta parameters so trainable offloaded experts are
+                    # rejected before pinning rather than silently frozen to requires_grad=False.
+                    wmap = getattr(mod._hf_hook, "weights_map", None)
+                    for pname, param in mod.named_parameters(recurse=False):
+                        non_meta_grad = param.device.type != "meta" and bool(getattr(param, "requires_grad", False))
+                        backing_grad = False
+                        if wmap is not None:
+                            try:
+                                backing_t, _, _ = _read(wmap, pname)
+                                backing_grad = bool(getattr(backing_t, "requires_grad", False))
+                            except (KeyError, TypeError, AttributeError):
+                                backing_grad = False
+                        if non_meta_grad or backing_grad:
+                            reasons.append(
+                                f"offloaded expert parameter {mname}.{pname} has requires_grad=True (mutable)"
                             )
                             break
 

@@ -2597,14 +2597,11 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
     class _StubVlmWrappedHybridModel(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            # Wrap layers under model.language_model.layers (VLM path) with sliding_window=4096 vs max_seq_len=16384:
-            # - layer 0 (cuda:0 via SequentialHook): sliding_attention -> weight 4096 (1/7 of KV)
-            # - layer 1 (cuda:0): linear_attention -> weight 0
-            # - layer 2 (cuda:1): full_attention -> weight 16384 (4/7 of KV)
-            # - layer 3 (unplaced -> split 50/50 across the 2 MoE devices): sliding_attention -> weight 4096 + 4096 -> wait:
-            #   Make layer 3 unplaced full_attention? Even cleaner: layer 0 sliding (4096 on cuda:0), layer 1 full
-            #   (16384 on cuda:1), layer 2 unplaced sliding (4096 split 50/50 across 2 expert modules: +2048 each).
-            #   Total weight = 4096 + 16384 + 4096 = 24576 -> cuda:0 gets 6144/24576 = 25%, cuda:1 gets 18432/24576 = 75%!
+            # Wrap 3 layers under model.language_model.layers (VLM path) with sliding_window=4096 vs max_seq_len=16384:
+            # - layer 0 (cuda:0 via SequentialHook): sliding_attention -> weight 4096
+            # - layer 1 (cuda:1): full_attention -> weight 16384
+            # - layer 2 (unplaced -> split 50/50 across the 2 MoE devices): sliding_attention -> +2048 each
+            # Total weight = 4096 + 16384 + 4096 = 24576 -> cuda:0 gets 6144/24576 = 25%, cuda:1 gets 18432/24576 = 75%!
             l0 = _StubDecoderLayer(torch.device("cuda:0"), torch.device("cuda:0"))
             l0.self_attn._hf_hook = _FakeSeqHook([_FakeOffloadHook(torch.device("cuda:0"))])
             l1 = _StubDecoderLayer(torch.device("cuda:1"), torch.device("cuda:1"))
@@ -2775,7 +2772,80 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
             second_fwd_crcs = crc_after_reset[0] - first_fwd_crcs
         assert first_fwd_crcs > 0
         assert second_fwd_crcs == 0
+
+        # 3d) Repeated _reset_soft_dirty_refs() MUST NOT run full-model CRC32 scans during _latch_active_soft_dirty(),
+        # while direct disable_moe_suika_offload() after a reset-window write (without forward) MUST still discard
+        # stale anchor/hot caches AND KeyboardInterrupt during clear_refs MUST keep _SOFT_DIRTY_EPOCH even!
+        crc_on_reset = [0]
+
+        def _count_reset_crc(t):
+            crc_on_reset[0] += 1
+            return real_crc_ep(t)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(expert_offload, "_expert_u16_crc32", _count_reset_crc)
+            mp.setattr(expert_offload, "_pages_have_soft_dirty", lambda p0, npages: False)
+            assert expert_offload._reset_soft_dirty_refs() is not None
+            assert expert_offload._reset_soft_dirty_refs() is not None
+        assert crc_on_reset[0] == 0
+
+        # KeyboardInterrupt during clear_refs open() MUST restore even parity on _SOFT_DIRTY_EPOCH!
+        import builtins as _builtins
+
+        real_open = _builtins.open
+
+        def _interrupt_clear_refs(file, *args, **kwargs):
+            if str(file) == "/proc/self/clear_refs":
+                raise KeyboardInterrupt("simulated interrupt")
+            return real_open(file, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_builtins, "open", _interrupt_clear_refs)
+            with pytest.raises(KeyboardInterrupt):
+                expert_offload._reset_soft_dirty_refs()
+        assert (expert_offload._SOFT_DIRTY_EPOCH & 1) == 0
         expert_offload.disable_moe_suika_offload(hooked)
+
+        # Direct disable() after a reset-window concurrent alias write (with NO intervening forward) MUST still
+        # detect the stale-epoch mutation and discard anchor cache so subsequent forwards see updated weights!
+        plain_dis_race = _tiny_bf16_moe(dtype=torch.bfloat16)
+        hooked_dis_race = _tiny_bf16_moe(dtype=torch.bfloat16)
+        cpu_offload(hooked_dis_race, execution_device=torch.device("cpu"))
+        expert_offload.pin_offloaded_experts(hooked_dis_race, pin=False)
+        dm0 = hooked_dis_race.model.layers[0].mlp.experts
+        dm1 = hooked_dis_race.model.layers[1].mlp.experts
+        pre_dis_race = dm0._parameters["down_proj"].data
+        expert_offload.populate_anchor_slots(hooked_dis_race, anchor_expert_ids={dm0: 0, dm1: 0})
+        expert_offload.enable_moe_suika_offload(
+            hooked_dis_race,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        wrote_dis_race = [False]
+
+        def _latch_then_dis_write():
+            real_latch()
+            if not wrote_dis_race[0]:
+                wrote_dis_race[0] = True
+                with torch.no_grad():
+                    for eid in range(pre_dis_race.shape[0]):
+                        pre_dis_race[eid, 0, 2] += 0.5
+                        plain_dis_race.model.layers[0].mlp.experts.down_proj.data[eid, 0, 2] += 0.5
+
+        with monkeypatch.context() as mp:
+            mp.setattr(expert_offload, "_latch_active_soft_dirty", _latch_then_dis_write)
+            assert expert_offload._reset_soft_dirty_refs() is not None
+        assert wrote_dis_race[0] is True
+        expert_offload.disable_moe_suika_offload(hooked_dis_race)
+        assert getattr(dm0, "_ablator_anchor", None) is None
+        assert torch.equal(_logits(hooked_dis_race, ids), _logits(plain_dis_race, ids))
+        expert_offload.unpin_offloaded_experts(hooked_dis_race)
 
     # 4) Pageable CPU buffer charges CRC32 cost INSIDE probe_suika_codec_mode (not just pagemap scan)!
     in_probe_pageable = [False]
@@ -3158,6 +3228,19 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     assert enc_bad_prom[0] == 0
     assert expert_offload._iter_pinned_modules(bad_prom) == []
     assert not hasattr(bad_prom, "_ablator_moe_suika_record")
+
+    # 6) Newly offloaded candidate expert with trainable backing tensor (requires_grad=True in weights_map)
+    # MUST be rejected by Phase-4 boundary check BEFORE pinning replaces it with requires_grad=False!
+    m_trainable = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_trainable, execution_device=torch.device("cpu"))
+    tr_ex = m_trainable.model.layers[0].mlp.experts
+    tr_wmap = tr_ex._hf_hook.weights_map
+    tr_t, tr_d, tr_k = expert_offload._read(tr_wmap, "down_proj")
+    tr_d[tr_k] = tr_t.detach().clone().requires_grad_(True)
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError, match="offloaded expert parameter.*requires_grad=True"):
+        expert_offload.pin_offloaded_experts(m_trainable, pin=False, moe_suika=True, phase="phase4")
+    assert expert_offload._iter_pinned_modules(m_trainable) == []
+    assert tr_d[tr_k].requires_grad is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
