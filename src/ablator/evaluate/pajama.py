@@ -183,10 +183,20 @@ class PairwiseProgramCommittee:
             from .efficient_jev import validate_efficient_jev_scope
 
             cfg = getattr(efficient_jev_judge, "config", None)
-            if cfg is not None:
+            if cfg is not None and hasattr(cfg, "task_mode"):
                 validate_efficient_jev_scope(cfg.task_mode)
             elif hasattr(efficient_jev_judge, "task_mode"):
                 validate_efficient_jev_scope(efficient_jev_judge.task_mode)
+            else:
+                raise ValueError(
+                    "efficient_jev_judge must expose a validated config.task_mode or task_mode "
+                    "(EfficientJev scope guard is fail-closed, #1417)"
+                )
+            if not callable(getattr(efficient_jev_judge, "evaluate_pair", None)):
+                raise ValueError(
+                    "efficient_jev_judge for PairwiseProgramCommittee must implement evaluate_pair(prompt, resp_a, resp_b) "
+                    "so both (A, B) and (B, A) orderings swap response positions without truncating response B (#1417)"
+                )
             choices = getattr(efficient_jev_judge, "choices", None)
             if choices is None or {str(c).strip().upper() for c in choices} != {"A", "B"} or len(choices) != 2:
                 raise ValueError(
@@ -209,11 +219,7 @@ class PairwiseProgramCommittee:
             if pred["route_to_fallback"]:
                 stage0_routed += 1
                 if efficient_jev_judge is not None:
-                    if hasattr(efficient_jev_judge, "evaluate_pair"):
-                        jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
-                    else:
-                        pair_text = f"Response A:\n{ra}\n\nResponse B:\n{rb}"
-                        jev_res = efficient_jev_judge.evaluate_one(pair_text, prompt, run_fallback=False)
+                    jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
                     agreement = float(jev_res["layout_agreement"])
                     agreements.append(agreement)
                     pred["efficient_jev"] = {
@@ -424,11 +430,12 @@ class PairwiseEfficientJevJudge:
             choices=self.choices,
             score_layout_fn=_score_layout,
             generative_fallback_fn=fb_fn,
+            prompt_builder=lambda _resp, req: req,
             config=self.config,
             name="pajama_efficient_jev_pairwise",
         )
         return judge.evaluate_one(
-            f"Response A:\n{a_str}\n\nResponse B:\n{b_str}",
+            "",
             p_str,
             agreement_threshold=agreement_threshold,
             run_fallback=run_fallback,
