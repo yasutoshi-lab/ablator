@@ -3295,6 +3295,14 @@ def probe_suika_codec_mode(
         raise ValueError(f"warmup_iters must be >= 0, got {warmup_iters!r}")
     if isinstance(probe_iters, bool) or int(probe_iters) < 1:
         raise ValueError(f"probe_iters must be >= 1, got {probe_iters!r}")
+    if isinstance(cache_hit_rate_h0, bool) or not isinstance(cache_hit_rate_h0, (int, float, np.number)):
+        raise TypeError(
+            f"cache_hit_rate_h0 must be a real number in [0, 1], got {type(cache_hit_rate_h0).__name__} "
+            f"({cache_hit_rate_h0!r})"
+        )
+    h0_val = float(cache_hit_rate_h0)
+    if not math.isfinite(h0_val) or not (0.0 <= h0_val <= 1.0):
+        raise ValueError(f"cache_hit_rate_h0 must be in [0.0, 1.0], got {cache_hit_rate_h0!r}")
 
     if sample_weights is None:
         gen = torch.Generator().manual_seed(1416)
@@ -3423,7 +3431,7 @@ def probe_suika_codec_mode(
             t_verified_total = max((time.perf_counter() - tr0) / int(probe_iters), 0.0)
             t_base_xfer = (enc_compact.compressed_bytes / bw_bps) if eff_dev.type == "cuda" else 0.0
             t_verify_delta = max(0.0, t_verified_total - t_c - t_base_xfer)
-            miss_scale = 1.0 / max(1.0 - float(cache_hit_rate_h0), 1e-3)
+            miss_scale = 1.0 / max(1.0 - h0_val, 1e-3)
             extra_overhead_s = t_crc * miss_scale + t_verify_delta
     elif forward_freshness_overhead_fn is not None:
         raw_ov = forward_freshness_overhead_fn(weights_probe)
@@ -3438,7 +3446,7 @@ def probe_suika_codec_mode(
             )
 
     selection = select_suika_mode(
-        cache_hit_rate_h0=cache_hit_rate_h0,
+        cache_hit_rate_h0=h0_val,
         compact_bytes_per_expert=enc_compact.compressed_bytes,
         pcie_bandwidth_bps=bw_bps,
         compact_decode_seconds=t_c,

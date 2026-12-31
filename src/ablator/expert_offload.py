@@ -1515,6 +1515,8 @@ def pin_offloaded_experts(
 
     had_prior_policy = hasattr(model, "_ablator_offload_policy")
     prior_policy = getattr(model, "_ablator_offload_policy", None)
+    had_prior_pools = hasattr(model, "_ablator_staging_pools")
+    prior_pools = getattr(model, "_ablator_staging_pools", None)
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
     per_slot_cap = (budget_bytes // NUM_STAGING_SLOTS) & ~(STAGING_ALIGN_BYTES - 1)
     # Disable per-forward frequency scatter_add_ when hot-expert pool is explicitly disabled (HOT_MB=0, issue #1190).
@@ -1528,6 +1530,7 @@ def pin_offloaded_experts(
     all_rows_4k = True
     device_modules: dict[torch.device, list[Any]] = {}
     device_max_aligned: dict[torch.device, int] = {}
+    orig_map_entries_by_mod: list[tuple[Any, list[tuple[dict[Any, Any], str, torch.Tensor]]]] = []
 
     for name, module in modules:
         hook = module._hf_hook
@@ -1537,6 +1540,7 @@ def pin_offloaded_experts(
         held = {}
         pinned_meta: dict[str, dict[str, Any]] = {}
         host_bindings: dict[str, tuple[dict | None, str, torch.Tensor]] = {}
+        mod_orig_map_entries: list[tuple[dict[Any, Any], str, torch.Tensor]] = []
         module_aligned_bytes = 0
         for pname, _ in list(module.named_parameters(recurse=False)):
             tensor, state, full = _read(weights_map, pname)
@@ -1545,6 +1549,7 @@ def pin_offloaded_experts(
             all_bases_4k = all_bases_4k and bool(row_meta["base_aligned"])
             all_rows_4k = all_rows_4k and bool(row_meta["every_row_aligned"])
             if state is not None:
+                mod_orig_map_entries.append((state, full, tensor))
                 # The map holds the stored tensor from now on: one storage for the map and the parameter.
                 state[full] = stored
             held[pname] = torch.nn.Parameter(stored, requires_grad=False)
@@ -1554,6 +1559,7 @@ def pin_offloaded_experts(
             pinned_bytes += nbytes
             max_expert_param_bytes = max(max_expert_param_bytes, nbytes)
             module_aligned_bytes += _align_up(nbytes)
+        orig_map_entries_by_mod.append((module, mod_orig_map_entries))
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
@@ -1663,9 +1669,54 @@ def pin_offloaded_experts(
                     model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
                 )
             except BaseException:
-                # Roll back newly pinned modules & policy on activation error so model is never left half-modified.
+                # Roll back ONLY the modules, pools, and policy created by this call so previously pinned modules
+                # (and their hot pools, anchors, graph runners, and staging pools) remain untouched (#1416).
                 if modules:
-                    unpin_offloaded_experts(model)
+                    from accelerate.hooks import add_hook_to_module
+
+                    for pool in pools.values():
+                        pool.release()
+                    if had_prior_pools:
+                        model._ablator_staging_pools = prior_pools
+                    elif hasattr(model, "_ablator_staging_pools"):
+                        delattr(model, "_ablator_staging_pools")
+                    for mod, orig_map_entries in orig_map_entries_by_mod:
+                        st_mod = getattr(mod, "_ablator_moe_suika", None)
+                        if st_mod is not None:
+                            st_mod.release()
+                        for attr in (
+                            "_ablator_staging",
+                            "_ablator_hot",
+                            "_ablator_anchor",
+                            "_ablator_pinned_meta",
+                            "_ablator_host_bindings",
+                            "_ablator_wave_enabled",
+                            "_ablator_wave_width",
+                            "_ablator_graph_runner",
+                            "_ablator_moe_suika",
+                            "_ablator_baseline_logical_bytes",
+                            "_ablator_baseline_cuda_h2d_bytes",
+                            "_ablator_freq_counts",
+                            "_ablator_freq_enabled",
+                            "_ablator_module_name",
+                            "_ablator_full_aligned_bytes",
+                            "_ablator_next_expert",
+                        ):
+                            if hasattr(mod, attr):
+                                delattr(mod, attr)
+                        orig_fwd = getattr(mod, "_ablator_forward", None)
+                        if orig_fwd is not None:
+                            mod.forward = orig_fwd
+                            delattr(mod, "_ablator_forward")
+                        orig_hook = getattr(mod, "_ablator_orig_hook", None)
+                        if hasattr(mod, "_ablator_orig_hook"):
+                            delattr(mod, "_ablator_orig_hook")
+                        if hasattr(mod, "_ablator_pinned"):
+                            delattr(mod, "_ablator_pinned")
+                        for state_d, full_k, orig_t in orig_map_entries:
+                            state_d[full_k] = orig_t
+                        if orig_hook is not None:
+                            add_hook_to_module(mod, orig_hook)
                     if had_prior_policy:
                         model._ablator_offload_policy = prior_policy
                     elif hasattr(model, "_ablator_offload_policy"):
@@ -4618,6 +4669,16 @@ _SOFT_DIRTY_CAPABLE: tuple[int | None, bool] = (None, False)
 _ACTIVE_SUIKA_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
+def _reset_pagemap_lock_in_child() -> None:
+    """Re-create ``_PAGEMAP_LOCK`` in forked child processes to prevent deadlocks if parent forked while holding it."""
+    global _PAGEMAP_LOCK
+    _PAGEMAP_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pagemap_lock_in_child)
+
+
 def _get_libcudart_get_last_error_fns() -> list[Any]:
     """Locate ``cudaGetLastError`` across all loaded ``libcudart.so*`` libraries (prioritizing PyTorch's CUDA major)."""
     global _LIBCUDART_GET_LAST_ERROR_CACHE
@@ -4706,19 +4767,21 @@ def _latch_active_soft_dirty() -> None:
         st.latch_if_soft_dirty()
 
 
-def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool:
-    """Return True if ANY PTE in ``[first_page, first_page + n_pages)`` has Linux MMU soft-dirty bit 55 set."""
+def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool | None:
+    """Return True if ANY PTE in ``[first_page, first_page + n_pages)`` has soft-dirty bit 55 set, False if all are
+    clean, or ``None`` if ``/proc/self/pagemap`` is unavailable or read returns short/error (fail-closed -> CRC32).
+    """
     if n_pages <= 0:
         return False
     fd, _ = _get_pagemap_fd_and_pagesize()
     if fd is None:
-        return False
+        return None
     try:
         raw = os.pread(fd, n_pages * 8, first_page * 8)
     except OSError:
-        return False
+        return None
     if len(raw) != n_pages * 8:
-        return False
+        return None
     # Soft-dirty bit is bit 55 -> bit 7 (0x80) of byte 6 of each 8-byte little-endian pagemap entry.
     # CPython's max() over bytes runs in C without per-byte Python bytecode overhead.
     return max(raw[6::8]) >= 0x80
@@ -4727,9 +4790,9 @@ def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool:
 def _soft_dirty_tracking_available() -> bool:
     """PID-scoped cached probe verifying Linux ``/proc/self/clear_refs`` + ``/proc/self/pagemap`` soft-dirty works.
 
-    Note: ``clear_refs`` resets soft-dirty bits process-wide (incurring a one-time ~50-95 ms cost at enable time
-    and incompatible with external soft-dirty consumers such as CRIU). DMA D2H writes directly into CUDA-pinned
-    host memory bypass the CPU MMU and are caught at verification boundaries via :func:`audit_moe_suika_freshness`.
+    Note: ``clear_refs`` resets soft-dirty bits process-wide (incurring ~50-95 ms per reset/arm and incompatible
+    with external soft-dirty consumers such as CRIU). DMA D2H writes directly into CUDA-pinned host memory bypass
+    the CPU MMU and are caught at verification boundaries via :func:`audit_moe_suika_freshness`.
     """
     global _SOFT_DIRTY_CAPABLE
     cur_pid = os.getpid()
@@ -4752,7 +4815,7 @@ def _soft_dirty_tracking_available() -> bool:
         before = _pages_have_soft_dirty(aligned_page, 1)
         probe[offset_in_probe] = 1
         after = _pages_have_soft_dirty(aligned_page, 1)
-        ok = (not before) and after
+        ok = (before is False) and (after is True)
         _SOFT_DIRTY_CAPABLE = (cur_pid, ok)
     except OSError:
         _SOFT_DIRTY_CAPABLE = (cur_pid, False)
@@ -4770,8 +4833,21 @@ def _arm_soft_dirty_tracking(new_states: list[Any]) -> None:
         with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
             f.write("4\n")
         for st in new_states:
-            st._soft_dirty_armed = True
-            _ACTIVE_SUIKA_STATES.add(st)
+            # Empirically confirm tracked expert pages actually cleared soft-dirty (e.g. catches allocators like
+            # PYTORCH_CUDA_ALLOC_CONF=pinned_use_cuda_host_register:True where kernel pte_is_pinned() skips
+            # clear_refs on long-term pinned COW pages, leaving PTEs permanently dirty).
+            clears_cleanly = True
+            for ranges in st._expert_page_ranges.values():
+                for p0, npages in ranges:
+                    if npages > 0:
+                        if _pages_have_soft_dirty(p0, npages) is not False:
+                            clears_cleanly = False
+                        break
+                if not clears_cleanly:
+                    break
+            if clears_cleanly:
+                st._soft_dirty_armed = True
+                _ACTIVE_SUIKA_STATES.add(st)
 
 
 def _cuda_host_register_available() -> bool:
@@ -5310,7 +5386,11 @@ class _ModuleMoESuikaState:
                 if ranges is None:
                     continue
                 for eid, (p0, npages) in enumerate(ranges):
-                    if npages > 0 and _pages_have_soft_dirty(p0, npages) and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
+                    if (
+                        npages > 0
+                        and _pages_have_soft_dirty(p0, npages) is not False
+                        and _expert_u16_crc32(orig.data[eid]) != crcs[eid]
+                    ):
                         self._mutated_reason = (
                             f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
                             "alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
@@ -5390,7 +5470,7 @@ class _ModuleMoESuikaState:
                         p0, npages = ranges[eid]
                         if (
                             npages > 0
-                            and _pages_have_soft_dirty(p0, npages)
+                            and _pages_have_soft_dirty(p0, npages) is not False
                             and _expert_u16_crc32(param.data[eid]) != crcs[eid]
                         ):
                             return (
@@ -5997,7 +6077,7 @@ def enable_moe_suika_offload(
         dev_workspace = int(perm_cache_bytes + decode_tmp_bytes + routed_out_bytes)
 
         # Distribute total KV-cache footprint proportionally across every execution device hosting expert layers
-        # so multi-GPU non-zero devices reserve their layer share of KV VRAM (Codex R7 P2).
+        # so multi-GPU non-zero devices reserve their layer share of KV VRAM (#1416).
         dev_kv = (
             total_kv_bytes
             if len(ordered_devs) == 1
@@ -6151,12 +6231,22 @@ def enable_moe_suika_offload(
                 ptr_w = int(base_w.data_ptr())
                 p0_w = ptr_w // psize
                 npages_w = ((ptr_w + n_b - 1) // psize) - p0_w + 1
-                tf0 = time.perf_counter()
-                for _ in range(3):
-                    _pages_have_soft_dirty(p0_w, npages_w)
-                per_scan = max((time.perf_counter() - tf0) / 3.0, 0.0)
-                return per_scan * miss_scale
-            # Soft-dirty unavailable OR pageable CPU buffer (Linux VMA VM_SOFTDIRTY triggers CRC32 on clean forwards):
+                # Empirically verify this pinned buffer's PTEs actually clear on clear_refs (catches allocators like
+                # pinned_use_cuda_host_register:True where kernel pte_is_pinned() keeps soft-dirty permanently set).
+                clears_cleanly = False
+                with contextlib.suppress(OSError):
+                    _latch_active_soft_dirty()
+                    with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
+                        f.write("4\n")
+                    clears_cleanly = _pages_have_soft_dirty(p0_w, npages_w) is False
+                if clears_cleanly:
+                    tf0 = time.perf_counter()
+                    for _ in range(3):
+                        _pages_have_soft_dirty(p0_w, npages_w)
+                    per_scan = max((time.perf_counter() - tf0) / 3.0, 0.0)
+                    return per_scan * miss_scale
+            # Soft-dirty unavailable, pageable buffer (VMA VM_SOFTDIRTY), or pinned allocator whose PTEs do not clear
+            # on clear_refs -> clean forwards run CRC32 content checks!
             tf0 = time.perf_counter()
             for _ in range(3):
                 _expert_u16_crc32(w_probe)
@@ -6280,6 +6370,7 @@ def enable_moe_suika_offload(
             expert_crc32s: dict[str, list[int]] = {}
             staged_entries: dict[str, list[tuple[Any, Any, int]]] = {}
             mod_payload_chunks: list[bytes] = []
+            mod_chunks_bytes = 0
             mod_verified = 0
             mod_reused = 0
             mod_built = 0
@@ -6315,7 +6406,7 @@ def enable_moe_suika_offload(
                     )
 
                     encoded = None
-                    dev_draft = None
+                    draft = None
                     reused = False
                     if (
                         reuse_sidecars
@@ -6337,15 +6428,14 @@ def enable_moe_suika_offload(
                                 and cand_enc.draft_sha256 == cand_dr.draft_sha256
                                 and (scale_dtype is None or cand_dr.scale_dtype == str(scale_dtype).lower())
                             ):
-                                cand_dev_draft = moe_suika.upload_w4_draft_to_device(cand_dr, dev)
                                 encoded = cand_enc
-                                dev_draft = cand_dev_draft
+                                draft = cand_dr
                                 reused = True
                         except moe_suika.MoESuikaIntegrityError:
                             encoded = None
-                            dev_draft = None
+                            draft = None
 
-                    if encoded is None or dev_draft is None:
+                    if encoded is None or draft is None:
                         encoded, draft = moe_suika.encode_bf16_residual(
                             expert_w,
                             fmt=selected_mode,
@@ -6353,20 +6443,41 @@ def enable_moe_suika_offload(
                             scale_dtype=scale_dtype,
                             tensor_name=tname,
                         )
+
+                    raw_pay = encoded.payload
+                    cand_chunks_bytes = mod_chunks_bytes + len(raw_pay)
+                    if enforce_host_ram_budget:
+                        # Enforce host RAM / cgroup budget incrementally per expert BEFORE accumulating an entire
+                        # incompressible module's payload chunks in memory (#1416).
+                        est_so_far_alloc = _est_slab_alloc_bytes(cand_chunks_bytes, dev)
+                        inc_host_check = moe_suika.check_moe_suika_host_ram_budget(
+                            host_sidecar_bytes=total_slab_bytes + est_so_far_alloc,
+                            host_draft_bytes=cpu_draft_est,
+                            host_perm_cache_bytes=est_perm_host_bytes,
+                            temp_build_bytes=max(max_single_expert_bf16_bytes * 4, cand_chunks_bytes),
+                            headroom_bytes=eff_host_headroom,
+                            available_host_ram_bytes=host_ram_check["budget_bytes"],
+                        )
+                        if not inc_host_check["fits"]:
+                            del raw_pay, encoded, draft
+                            per_e_staged.clear()
+                            return _rollback_host_ram_fallback(inc_host_check, staged_entries, mod_payload_chunks)
+
+                    if not reused:
                         mod_built += 1
                         built_sidecars += 1
                         if sc_path is not None and dr_path is not None:
                             moe_suika.save_sidecar(sc_path, encoded)
                             moe_suika.save_w4_draft(dr_path, draft)
                             saved_sidecars += 1
-                        dev_draft = moe_suika.upload_w4_draft_to_device(draft, dev)
                     else:
                         mod_reused += 1
                         reused_sidecars += 1
 
-                    raw_pay = encoded.payload
+                    dev_draft = moe_suika.upload_w4_draft_to_device(draft, dev)
                     meta_only = encoded.without_payload()
                     mod_payload_chunks.append(raw_pay)
+                    mod_chunks_bytes = cand_chunks_bytes
                     per_e_staged.append((dev_draft, meta_only, len(raw_pay)))
 
                     if sc_path is not None and dr_path is not None:
