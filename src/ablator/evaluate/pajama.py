@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable, Sequence
+import numbers
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -175,23 +176,152 @@ class PairwiseProgramCommittee:
         pairs: Sequence[dict[str, Any]],
         *,
         fallback_judge: Callable[[str, str, str], str] | None = None,
+        efficient_jev_judge: Any | None = None,
     ) -> dict[str, Any]:
-        """Run Stage-0 committee over a batch, routing uncertain items to ``fallback_judge`` (CascadeJudge stage 0)."""
+        """Run Stage-0 committee over a batch, routing uncertain items through optional Stage-1 EfficientJev
+        (Binary Balanced XOR + KVR OFF, #1417) and escalating only ``a < tau`` items to ``fallback_judge``."""
+        if efficient_jev_judge is not None:
+            import inspect
+
+            from .efficient_jev import validate_efficient_jev_scope
+
+            cfg = getattr(efficient_jev_judge, "config", None)
+            if cfg is not None and hasattr(cfg, "task_mode"):
+                validate_efficient_jev_scope(cfg.task_mode)
+            elif hasattr(efficient_jev_judge, "task_mode"):
+                validate_efficient_jev_scope(efficient_jev_judge.task_mode)
+            else:
+                raise ValueError(
+                    "efficient_jev_judge must expose a validated config.task_mode or task_mode "
+                    "(EfficientJev scope guard is fail-closed, #1417)"
+                )
+            eval_pair_fn = getattr(efficient_jev_judge, "evaluate_pair", None)
+            if not callable(eval_pair_fn):
+                raise ValueError(
+                    "efficient_jev_judge for PairwiseProgramCommittee must implement evaluate_pair(prompt, resp_a, resp_b) "
+                    "so both (A, B) and (B, A) orderings swap response positions without truncating response B (#1417)"
+                )
+            try:
+                inspect.signature(eval_pair_fn).bind("p", "a", "b", run_fallback=False)
+            except TypeError as exc:
+                raise ValueError(
+                    "efficient_jev_judge.evaluate_pair must accept (prompt, resp_a, resp_b, *, run_fallback=False)"
+                ) from exc
+            except ValueError:
+                pass
+            choices = getattr(efficient_jev_judge, "choices", None)
+            if choices is None or {str(c).strip().upper() for c in choices} != {"A", "B"} or len(choices) != 2:
+                raise ValueError(
+                    "efficient_jev_judge for PairwiseProgramCommittee must evaluate binary pairwise choices ('A', 'B'), "
+                    f"got {choices!r}"
+                )
+            # Resolve and validate agreement_threshold once before the loop so per-item gating
+            # and summary/manifest reporting always use the exact same threshold (fail-fast).
+            raw_tau = getattr(efficient_jev_judge, "agreement_threshold", None)
+            if raw_tau is None:
+                jev_tau = 1.0
+            elif (
+                isinstance(raw_tau, bool)
+                or not isinstance(raw_tau, numbers.Real)
+                or not math.isfinite(float(raw_tau))
+                or not (0.0 <= float(raw_tau) <= 1.0)
+            ):
+                raise ValueError(
+                    "efficient_jev_judge.agreement_threshold must be a finite number in [0.0, 1.0] or None, "
+                    f"got {raw_tau!r}"
+                )
+            else:
+                jev_tau = float(raw_tau)
+        else:
+            jev_tau = 1.0
+
         results: list[dict[str, Any]] = []
-        routed = 0
+        stage0_routed = 0
+        stage1_accepted = 0
+        stage1_escalated = 0
+        fallback_routed = 0
+        agreements: list[float] = []
+
         for idx, row in enumerate(pairs):
             prompt = str(row["prompt"])
             ra = str(row["response_a"])
             rb = str(row["response_b"])
             pred = self.predict_one(prompt, ra, rb)
             if pred["route_to_fallback"]:
-                routed += 1
-                if fallback_judge is not None:
-                    fb = str(fallback_judge(prompt, ra, rb)).strip().upper()
-                    pred["verdict"] = fb
-                    pred["decided_by"] = "fallback_judge"
+                stage0_routed += 1
+                if efficient_jev_judge is not None:
+                    jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
+                    is_map = isinstance(jev_res, Mapping)
+                    raw_agr = jev_res.get("layout_agreement") if is_map else None
+                    agreement: float | None = None
+                    if isinstance(raw_agr, numbers.Real) and not isinstance(raw_agr, bool):
+                        f_agr = float(raw_agr)
+                        if math.isfinite(f_agr) and 0.0 <= f_agr <= 1.0:
+                            agreement = f_agr
+                    if agreement is not None:
+                        agreements.append(agreement)
+                    # Always enforce the single resolved judge threshold `jev_tau` (never allow
+                    # a per-item mapping payload to override or lower tau).
+                    tau = jev_tau
+                    raw_verdict = jev_res.get("verdict") if is_map else None
+                    norm_verdict = str(raw_verdict).strip().upper() if raw_verdict is not None else None
+                    has_tie = bool(jev_res.get("aggregated_tie", False)) if is_map else True
+                    routed_flag = bool(jev_res.get("route_to_fallback", False)) if is_map else True
+                    accept_stage1 = (
+                        not routed_flag
+                        and not has_tie
+                        and agreement is not None
+                        and agreement >= tau
+                        and norm_verdict in ("A", "B")
+                    )
+                    pred["efficient_jev"] = {
+                        "k": int(
+                            jev_res.get("k", getattr(efficient_jev_judge, "k", 2))
+                            if is_map
+                            else getattr(efficient_jev_judge, "k", 2)
+                        ),
+                        "m": int(
+                            jev_res.get("m", getattr(efficient_jev_judge, "m", 2))
+                            if is_map
+                            else getattr(efficient_jev_judge, "m", 2)
+                        ),
+                        "kvr_enabled": bool(
+                            jev_res.get("kvr_enabled", getattr(efficient_jev_judge, "kvr_enabled", False))
+                            if is_map
+                            else getattr(efficient_jev_judge, "kvr_enabled", False)
+                        ),
+                        "layout_agreement": agreement,
+                        "layout_winners": (
+                            list(jev_res.get("layout_winners", [])) if is_map else []
+                        ),
+                        "agreement_threshold": tau,
+                        "route_to_fallback": not accept_stage1,
+                    }
+                    if accept_stage1:
+                        stage1_accepted += 1
+                        pred["verdict"] = norm_verdict
+                        pred["decided_by"] = "efficient_jev_stage1"
+                        pred["stage0_routed"] = True
+                        pred["route_to_fallback"] = False
+                    else:
+                        stage1_escalated += 1
+                        fallback_routed += 1
+                        pred["stage0_routed"] = True
+                        pred["escalated_from"] = "efficient_jev_stage1"
+                        if fallback_judge is not None:
+                            fb = str(fallback_judge(prompt, ra, rb)).strip().upper()
+                            pred["verdict"] = fb
+                            pred["decided_by"] = "fallback_judge"
+                        else:
+                            pred["decided_by"] = "abstained_no_fallback"
                 else:
-                    pred["decided_by"] = "abstained_no_fallback"
+                    fallback_routed += 1
+                    if fallback_judge is not None:
+                        fb = str(fallback_judge(prompt, ra, rb)).strip().upper()
+                        pred["verdict"] = fb
+                        pred["decided_by"] = "fallback_judge"
+                    else:
+                        pred["decided_by"] = "abstained_no_fallback"
             else:
                 pred["decided_by"] = "pajama_stage0"
             pred["index"] = idx
@@ -200,13 +330,49 @@ class PairwiseProgramCommittee:
             results.append(pred)
 
         n = len(pairs)
-        fallback_rate = (routed / n) if n else 0.0
+        fallback_rate = (fallback_routed / n) if n else 0.0
+        if efficient_jev_judge is None:
+            return {
+                "n": n,
+                "fallback_count": fallback_routed,
+                "fallback_rate": fallback_rate,
+                "results": results,
+                "manifest": self.to_manifest(fallback_rate=fallback_rate),
+            }
+
+        jev_cfg = getattr(efficient_jev_judge, "config", None)
+        jev_task_mode = (
+            jev_cfg.task_mode
+            if (jev_cfg is not None and hasattr(jev_cfg, "task_mode"))
+            else getattr(efficient_jev_judge, "task_mode", "pairwise_choice_judge")
+        )
+        jev_summary = {
+            "stage": "cascade_stage1_efficient_jev",
+            "reference": "arXiv:2612.17597",
+            "task_mode": str(jev_task_mode),
+            "k": int(getattr(efficient_jev_judge, "k", 2)),
+            "m": int(getattr(efficient_jev_judge, "m", 2)),
+            "kvr_enabled": bool(getattr(efficient_jev_judge, "kvr_enabled", False)),
+            "exact_mode": not bool(getattr(efficient_jev_judge, "kvr_enabled", False)),
+            "agreement_threshold": jev_tau,
+            "stage0_routed_count": stage0_routed,
+            "stage0_routed_rate": (stage0_routed / n) if n else 0.0,
+            "stage1_accepted_count": stage1_accepted,
+            "stage1_escalated_count": stage1_escalated,
+            "stage1_escalation_rate": (stage1_escalated / stage0_routed) if stage0_routed else None,
+            "mean_layout_agreement": (sum(agreements) / len(agreements)) if agreements else None,
+        }
         return {
             "n": n,
-            "fallback_count": routed,
+            "stage0_routed_count": stage0_routed,
+            "stage0_routed_rate": (stage0_routed / n) if n else 0.0,
+            "stage1_efficient_jev_accepted": stage1_accepted,
+            "stage1_efficient_jev_escalated": stage1_escalated,
+            "fallback_count": fallback_routed,
             "fallback_rate": fallback_rate,
+            "efficient_jev": jev_summary,
             "results": results,
-            "manifest": self.to_manifest(fallback_rate=fallback_rate),
+            "manifest": self.to_manifest(fallback_rate=fallback_rate, efficient_jev=jev_summary),
         }
 
     def audit_categories(self, pairs: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -234,9 +400,14 @@ class PairwiseProgramCommittee:
             }
         return {"categories": report, "manifest": self.to_manifest()}
 
-    def to_manifest(self, *, fallback_rate: float | None = None) -> dict[str, Any]:
+    def to_manifest(
+        self,
+        *,
+        fallback_rate: float | None = None,
+        efficient_jev: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Full reproducibility manifest: rubric SHA-256 hashes, calibrated ``tau_j``, weights, thresholds."""
-        return {
+        payload: dict[str, Any] = {
             "stage": "cascade_stage0_pajama",
             "mode": "pairwise_only",
             "calibrated": self.calibrated,
@@ -249,3 +420,94 @@ class PairwiseProgramCommittee:
             },
             "fallback_rate": fallback_rate,
         }
+        if efficient_jev is not None:
+            payload["efficient_jev"] = dict(efficient_jev)
+        return payload
+
+
+class PairwiseEfficientJevJudge:
+    """Pairwise (A vs B) Binary Balanced XOR adapter (K=2, M=2, KVR OFF) for PAJAMA Stage-1 routing (#1417).
+
+    Evaluates every pair in both balanced orderings ``(response_a, response_b)`` and
+    ``(response_b, response_a)`` using ``score_ordered_pair_fn(prompt, first_resp, second_resp)``
+    which returns ``(score_first, score_second)``. Escalates to a generative fallback judge iff
+    layout agreement ``a < agreement_threshold`` (or scores tie).
+    """
+
+    def __init__(
+        self,
+        score_ordered_pair_fn: Callable[[str, str, str], tuple[float, float]],
+        *,
+        agreement_threshold: float = 1.0,
+        kvr_enabled: bool = False,
+        allow_approximate_kvr: bool = False,
+        aggregation: str = "mean_score",
+        fallback_judge: Callable[[str, str, str], str] | None = None,
+    ):
+        from .efficient_jev import (
+            EfficientJevConfig,
+            generate_binary_balanced_xor_design,
+        )
+
+        self._score_ordered_pair_fn = score_ordered_pair_fn
+        self._fallback_judge = fallback_judge
+        self.config = EfficientJevConfig(
+            task_mode="pairwise_choice_judge",
+            agreement_threshold=agreement_threshold,
+            kvr_enabled=kvr_enabled,
+            allow_approximate_kvr=allow_approximate_kvr,
+            aggregation=aggregation,
+        )
+        self.choices: tuple[str, ...] = ("A", "B")
+        self.design = generate_binary_balanced_xor_design(2)
+        self.k: int = self.design["k"]
+        self.m: int = self.design["m"]
+
+    @property
+    def kvr_enabled(self) -> bool:
+        return self.config.kvr_enabled
+
+    @property
+    def agreement_threshold(self) -> float:
+        return self.config.agreement_threshold
+
+    def evaluate_pair(
+        self,
+        prompt: str,
+        resp_a: str,
+        resp_b: str,
+        *,
+        agreement_threshold: float | None = None,
+        run_fallback: bool = True,
+    ) -> dict[str, Any]:
+        """Run Binary Balanced XOR (M=2: (A, B) and (B, A)) on one pair and escalate iff ``a < tau``."""
+        from .efficient_jev import EfficientJevChoiceJudge
+
+        p_str, a_str, b_str = str(prompt), str(resp_a), str(resp_b)
+
+        def _score_layout(_prefix: str, ordered_choices: Sequence[str]) -> tuple[float, float]:
+            if tuple(ordered_choices) == ("A", "B"):
+                return self._score_ordered_pair_fn(p_str, a_str, b_str)
+            if tuple(ordered_choices) == ("B", "A"):
+                return self._score_ordered_pair_fn(p_str, b_str, a_str)
+            raise ValueError(f"Unexpected pairwise layout order: {ordered_choices!r}")
+
+        fb_fn = (
+            (lambda _resp, _req: str(self._fallback_judge(p_str, a_str, b_str)).strip().upper())
+            if self._fallback_judge is not None
+            else None
+        )
+        judge = EfficientJevChoiceJudge(
+            choices=self.choices,
+            score_layout_fn=_score_layout,
+            generative_fallback_fn=fb_fn,
+            prompt_builder=lambda _resp, req: req,
+            config=self.config,
+            name="pajama_efficient_jev_pairwise",
+        )
+        return judge.evaluate_one(
+            "",
+            p_str,
+            agreement_threshold=agreement_threshold,
+            run_fallback=run_fallback,
+        )
