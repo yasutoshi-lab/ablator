@@ -20,6 +20,7 @@ import importlib.metadata
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -625,6 +626,11 @@ def _split_flag(token: str) -> tuple[str, str | None, bool]:
         if short in ("-m", "-q"):
             rest = token[2:].removeprefix("=")
             return short, rest, True
+        # vLLM 0.35+ short speculative config alias `-sc=...` and dotted `-sc.<field>=...`.
+        if "=" in token:
+            head, value = token.split("=", 1)
+            if head == "-sc" or head.startswith("-sc."):
+                return head, value, True
     return token, None, False
 
 
@@ -1155,52 +1161,199 @@ def _replace_flag_value(args: list[str], name: str, new_value: str) -> list[str]
     return out
 
 
-def _extract_speculative_cli_request(args: list[str]) -> tuple[str | None, int | None, bool]:
-    """Extract ``(method, num_speculative_tokens, has_any_speculative_flag)`` from vLLM CLI args (#1418)."""
-    method: str | None = None
-    num_tokens: int | None = None
-    has_any = False
+_SPEC_CONFIG_FLAGS = frozenset({"--speculative-config", "-sc"})
+_SPEC_METHOD_FLAGS = frozenset({"--spec-method"})
+_SPEC_MODEL_FLAGS = frozenset({"--spec-model", "--speculative-model"})
+_SPEC_TOKEN_FLAGS = frozenset({"--spec-tokens", "--num-speculative-tokens"})
+_SPEC_DOTTED_PREFIXES = ("--speculative-config.", "-sc.")
 
-    spec_cfg_vals = _collect_flag_values(args, ("--speculative-config",))
-    for raw in spec_cfg_vals:
-        has_any = True
-        try:
-            parsed = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"vLLM args has invalid JSON for --speculative-config: {exc}") from None
-        if not isinstance(parsed, dict):
-            raise ValueError("vLLM args --speculative-config must be a JSON object")  # noqa: TRY004
-        if parsed.get("method") not in (None, ""):
-            method = str(parsed["method"]).strip()
-        if parsed.get("num_speculative_tokens") is not None:
-            raw_n = parsed["num_speculative_tokens"]
-            if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n < 0:
-                raise ValueError(f"--speculative-config num_speculative_tokens must be a non-negative int, got {raw_n!r}")
-            num_tokens = raw_n if raw_n > 0 else None
 
-    dotted_methods = _collect_flag_values(args, ("--speculative-config.method",))
-    for dm in dotted_methods:
-        has_any = True
-        if dm.strip():
-            method = dm.strip()
-
-    dotted_tokens = _collect_flag_values(
-        args, ("--speculative-config.num-speculative-tokens", "--num-speculative-tokens")
+def _is_speculative_flag_name(norm_name: str) -> bool:
+    return (
+        norm_name in _SPEC_CONFIG_FLAGS
+        or norm_name in _SPEC_METHOD_FLAGS
+        or norm_name in _SPEC_MODEL_FLAGS
+        or norm_name in _SPEC_TOKEN_FLAGS
+        or any(norm_name.startswith(prefix) for prefix in _SPEC_DOTTED_PREFIXES)
     )
-    for dt in dotted_tokens:
-        has_any = True
-        try:
-            dt_int = int(dt)
-        except ValueError:
-            raise ValueError(f"num_speculative_tokens must be an integer, got {dt!r}") from None
-        if dt_int < 0:
-            raise ValueError(f"num_speculative_tokens must be >= 0, got {dt_int}")
-        num_tokens = dt_int if dt_int > 0 else None
 
-    if _collect_flag_values(args, ("--speculative-model",)):
-        has_any = True
 
-    return method, num_tokens, has_any
+def _parse_dotted_spec_value(raw: str) -> Any:
+    """Parse a dotted CLI value the way vLLM ``FlexibleArgumentParser`` does (JSON with string fallback)."""
+    if raw == "" or raw == "None":
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw.strip()
+
+
+def _is_spec_config_entry_active(key: str, val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if key == "num_speculative_tokens":
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
+    if isinstance(val, str):
+        s = val.strip()
+        return bool(s) and s.lower() not in ("none", "null", "false", "0")
+    if isinstance(val, dict):
+        return any(_is_spec_config_entry_active(str(k), v) for k, v in val.items())
+    return True
+
+
+def _extract_speculative_cli_request(args: list[str]) -> tuple[str | None, int | None, bool, list[str]]:
+    """Extract ``(method, num_speculative_tokens, active, seen_flags)`` from vLLM CLI args (#1418).
+
+    Supports both legacy flags (``--speculative-config``, ``--speculative-config.*``, ``--speculative-model``,
+    ``--num-speculative-tokens``) and vLLM 0.35+ short/alias flags (``-sc``, ``-sc.*``, ``--spec-method``,
+    ``--spec-model``, ``--spec-tokens``, plus underscore variants), mirroring ``FlexibleArgumentParser`` and
+    ``EngineArgs.create_speculative_config`` (last-wins JSON config, dotted-dict append override, optional
+    disable values ``""`` / ``"None"`` / ``null``, and standalone-vs-config mutual exclusion).
+    """
+    json_config: dict[str, Any] | None = None
+    dotted_by_prefix: dict[str, dict[str, Any]] = {}
+    standalone_method: str | None = None
+    standalone_method_flag: str | None = None
+    standalone_model: str | None = None
+    standalone_model_flag: str | None = None
+    standalone_tokens: int | None = None
+    standalone_tokens_flag: str | None = None
+    seen_flags: list[str] = []
+
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        name, attached, has_attached = _split_flag(tok)
+        norm_name = name.replace("_", "-")
+        if not _is_speculative_flag_name(norm_name):
+            idx += 1
+            continue
+
+        if has_attached:
+            raw = attached or ""
+            idx += 1
+        elif idx + 1 < len(args):
+            raw = args[idx + 1]
+            idx += 2
+        else:
+            raise ValueError(f"server_args has {name} with no value")
+
+        seen_flags.append(name)
+
+        if norm_name in _SPEC_CONFIG_FLAGS:
+            # vLLM parses --speculative-config / -sc via optional_type(json.loads): "", "None", and JSON null disable.
+            if raw == "" or raw == "None":
+                json_config = None
+                continue
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"vLLM args has invalid JSON for {name}: {exc}") from None
+            if parsed is None:
+                json_config = None
+                continue
+            if not isinstance(parsed, dict):
+                raise ValueError(f"vLLM args {name} must be a JSON object")
+            # Argparse last-wins semantics for repeated --speculative-config / -sc flags.
+            json_config = {str(k).replace("-", "_"): v for k, v in parsed.items()}
+            continue
+
+        matched_prefix = next((p for p in _SPEC_DOTTED_PREFIXES if norm_name.startswith(p)), None)
+        if matched_prefix is not None:
+            prefix_key = matched_prefix[:-1]
+            rest = norm_name[len(matched_prefix):]
+            if not rest:
+                raise ValueError(f"server_args has malformed dotted flag {name!r}")
+            bucket = dotted_by_prefix.setdefault(prefix_key, {})
+            if "." in rest:
+                top_key, sub_path = rest.split(".", 1)
+                top_key = top_key.rstrip("+").replace("-", "_")
+                nested = bucket.get(top_key)
+                if not isinstance(nested, dict):
+                    nested = {}
+                    bucket[top_key] = nested
+                nested[sub_path.rstrip("+").replace("-", "_")] = _parse_dotted_spec_value(raw)
+            else:
+                top_key = rest.rstrip("+").replace("-", "_")
+                bucket[top_key] = _parse_dotted_spec_value(raw)
+            continue
+
+        if norm_name in _SPEC_METHOD_FLAGS:
+            stripped = raw.strip()
+            if not stripped or stripped.lower() in ("none", "null"):
+                standalone_method = None
+                standalone_method_flag = None
+            else:
+                standalone_method = stripped
+                standalone_method_flag = name
+            continue
+
+        if norm_name in _SPEC_MODEL_FLAGS:
+            stripped = raw.strip()
+            if not stripped or stripped.lower() in ("none", "null"):
+                standalone_model = None
+                standalone_model_flag = None
+            else:
+                standalone_model = stripped
+                standalone_model_flag = name
+            continue
+
+        if norm_name in _SPEC_TOKEN_FLAGS:
+            stripped = raw.strip()
+            if not stripped or stripped.lower() in ("none", "null"):
+                standalone_tokens = None
+                standalone_tokens_flag = None
+            else:
+                try:
+                    dt_int = int(stripped)
+                except ValueError:
+                    raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+                if dt_int < 0:
+                    raise ValueError(f"{name} must be >= 0, got {dt_int}")
+                standalone_tokens = dt_int
+                standalone_tokens_flag = name
+            continue
+
+    # FlexibleArgumentParser appends dotted dict_args after regular flags (last dotted prefix wins in argparse).
+    if dotted_by_prefix:
+        effective_cfg: dict[str, Any] = dict(list(dotted_by_prefix.values())[-1])
+    elif json_config is not None:
+        effective_cfg = dict(json_config)
+    else:
+        effective_cfg = {}
+
+    # Mirror EngineArgs.create_speculative_config mutual exclusion between standalone flags and config keys.
+    for flag_label, key, sval in (
+        (standalone_method_flag, "method", standalone_method),
+        (standalone_model_flag, "model", standalone_model),
+        (standalone_tokens_flag, "num_speculative_tokens", standalone_tokens),
+    ):
+        if sval is None:
+            continue
+        if key in effective_cfg and effective_cfg[key] is not None:
+            raise ValueError(
+                f"{flag_label} and --speculative-config['{key}'] are mutually exclusive (issue #1418)"
+            )
+        effective_cfg[key] = sval
+
+    raw_method = effective_cfg.get("method")
+    method: str | None = None
+    if raw_method is not None and raw_method is not False:
+        m_str = str(raw_method).strip()
+        if m_str and m_str.lower() not in ("none", "null"):
+            method = m_str
+
+    num_tokens: int | None = None
+    if effective_cfg.get("num_speculative_tokens") is not None:
+        raw_n = effective_cfg["num_speculative_tokens"]
+        if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n < 0:
+            raise ValueError(
+                f"--speculative-config num_speculative_tokens must be a non-negative int, got {raw_n!r}"
+            )
+        num_tokens = raw_n if raw_n > 0 else None
+
+    active = any(_is_spec_config_entry_active(k, v) for k, v in effective_cfg.items())
+    return method, num_tokens, active, seen_flags
 
 
 def record_speculative_decode_audit(
@@ -1394,21 +1547,24 @@ def build_plan(
                 "target vLLM does not expose --enable-prompt-tokens-details required by --deterministic-audit; "
                 "upgrade vLLM (issue #1403)"
             )
-        for spec_flag in (
-            "--speculative-config",
-            "--speculative-config.method",
-            "--speculative-model",
-            "--num-speculative-tokens",
-        ):
-            if _collect_flag_values(sanitized_extra, (spec_flag,)):
+        for tok in sanitized_extra:
+            raw_flag, _, _ = _split_flag(tok)
+            if _is_speculative_flag_name(raw_flag.replace("_", "-")):
                 raise ValueError(
-                    f"--deterministic-audit disables speculative decoding and refuses {spec_flag} (issue #1163)"
+                    f"--deterministic-audit disables speculative decoding and refuses {raw_flag} "
+                    "(issues #1163, #1418)"
                 )
-        if speculative_method is not None:
-            raise ValueError(
-                f"--deterministic-audit disables speculative decoding and refuses speculative_method={speculative_method!r} "
-                "(issues #1163, #1418)"
-            )
+        for param_name, param_val in (
+            ("speculative_method", speculative_method),
+            ("speculative_num_tokens", speculative_num_tokens),
+            ("speculative_batch_size", speculative_batch_size),
+            ("speculative_temperature", speculative_temperature),
+        ):
+            if param_val is not None:
+                raise ValueError(
+                    f"--deterministic-audit disables speculative decoding and refuses {param_name}={param_val!r} "
+                    "(issues #1163, #1418)"
+                )
         kv_vals = _collect_flag_values(sanitized_extra, ("--kv-cache-dtype",))
         if kv_vals:
             for kv in kv_vals:
@@ -1580,9 +1736,23 @@ def build_plan(
         if not audit_preset_rec["allowed"]:
             raise ValueError(str(audit_preset_rec["error"]))
 
-    cli_spec_method, cli_spec_tokens, has_cli_spec_flag = _extract_speculative_cli_request(server_args)
-    det_spec_enabled = bool((final_det.get("speculative_decoding") or {}).get("enabled"))
-    has_cli_spec_flag = has_cli_spec_flag or det_spec_enabled
+    if speculative_num_tokens is not None:
+        if isinstance(speculative_num_tokens, bool) or not isinstance(speculative_num_tokens, int) or speculative_num_tokens < 1:
+            raise ValueError(f"speculative_num_tokens must be a positive int, got {speculative_num_tokens!r}")
+    if speculative_temperature is not None:
+        if (
+            isinstance(speculative_temperature, bool)
+            or not isinstance(speculative_temperature, (int, float))
+            or not math.isfinite(float(speculative_temperature))
+            or float(speculative_temperature) < 0.0
+        ):
+            raise ValueError(
+                f"speculative_temperature must be a finite float >= 0.0, got {speculative_temperature!r}"
+            )
+
+    cli_spec_method, cli_spec_tokens, cli_spec_active, raw_cli_spec_flags = _extract_speculative_cli_request(
+        server_args
+    )
     if (
         speculative_method is not None
         and cli_spec_method is not None
@@ -1590,40 +1760,57 @@ def build_plan(
     ):
         raise ValueError(
             f"conflicting speculative decoding methods: speculative_method={speculative_method!r} vs "
-            f"CLI --speculative-config method={cli_spec_method!r} (issue #1418)"
+            f"CLI speculative method={cli_spec_method!r} (issue #1418)"
         )
-    if speculative_method is not None and cli_spec_method is None and has_cli_spec_flag:
+    if speculative_method is not None and cli_spec_method is None and raw_cli_spec_flags:
+        if cli_spec_active:
+            raise ValueError(
+                "conflicting speculative decoding flags: CLI already passes speculative decoding flags "
+                f"({', '.join(raw_cli_spec_flags)}) without a method; specify the method on the CLI instead "
+                "of combining with speculative_method (issue #1418)"
+            )
         raise ValueError(
-            "conflicting speculative decoding flags: CLI already passes speculative decoding flags "
-            "(--speculative-config/--speculative-config.*/--speculative-model) without a method; "
-            "include 'method' in --speculative-config instead of combining with speculative_method (issue #1418)"
+            "conflicting speculative decoding flags: CLI explicitly disables speculative decoding via "
+            f"{', '.join(raw_cli_spec_flags)} while speculative_method={speculative_method!r} requests "
+            "enabling it (issue #1418)"
         )
-    if speculative_num_tokens is not None and cli_spec_method is not None:
+    if speculative_num_tokens is not None and cli_spec_active:
         if cli_spec_tokens is not None and cli_spec_tokens != speculative_num_tokens:
             raise ValueError(
                 f"conflicting speculative token count: speculative_num_tokens={speculative_num_tokens!r} vs "
-                f"CLI --speculative-config num_speculative_tokens={cli_spec_tokens!r} (issue #1418)"
+                f"CLI speculative num_speculative_tokens={cli_spec_tokens!r} (issue #1418)"
             )
         if cli_spec_tokens is None:
             raise ValueError(
-                f"speculative_num_tokens={speculative_num_tokens!r} cannot be combined with a CLI "
-                "--speculative-config that omits num_speculative_tokens; specify num_speculative_tokens "
+                f"speculative_num_tokens={speculative_num_tokens!r} cannot be combined with CLI speculative "
+                "flags that omit num_speculative_tokens; pass --spec-tokens or set num_speculative_tokens "
                 "inside --speculative-config instead (issue #1418)"
             )
     eff_spec_method = speculative_method if speculative_method is not None else cli_spec_method
     eff_spec_tokens = speculative_num_tokens if speculative_num_tokens is not None else cli_spec_tokens
     speculative_policy_rec: dict[str, Any] | None = None
 
-    if eff_spec_method is None and not det_spec_enabled:
+    if eff_spec_method is None and not cli_spec_active:
         if speculative_batch_size is not None:
             raise ValueError(
-                "speculative_batch_size requires speculative_method or a CLI speculative decoding flag "
-                "(--speculative-config/--speculative-model; issue #1418)"
+                "speculative_batch_size requires speculative_method or an active CLI speculative decoding flag "
+                "(--speculative-config/-sc/--spec-method/--spec-model/--spec-tokens; issue #1418)"
             )
-    elif eff_spec_method is None and det_spec_enabled:
-        # Methodless vLLM speculative configuration (e.g. --speculative-model or --speculative-config.model
-        # where vLLM infers method from the draft checkpoint). Still enforce bf16_parity_verified=False and
-        # record an unevaluated speculative policy entry so parity refusals can never be bypassed.
+        if speculative_num_tokens is not None:
+            raise ValueError(
+                "speculative_num_tokens requires speculative_method or an active CLI speculative decoding flag "
+                "(--speculative-config/-sc/--spec-method/--spec-model/--spec-tokens; issue #1418)"
+            )
+        if speculative_temperature is not None:
+            raise ValueError(
+                "speculative_temperature requires speculative_method or an active CLI speculative decoding flag "
+                "(--speculative-config/-sc/--spec-method/--spec-model/--spec-tokens; issue #1418)"
+            )
+    elif eff_spec_method is None and cli_spec_active:
+        # Methodless vLLM speculative configuration (e.g. --spec-model, --speculative-model, -sc.model,
+        # or --speculative-config without method where vLLM infers method from the draft checkpoint). Still
+        # enforce bf16_parity_verified=False and record an unevaluated speculative policy entry so parity
+        # refusals can never be bypassed.
         if bf16_parity_verified is False:
             raise ValueError(
                 "speculative decoding (method inferred by vLLM from CLI draft/speculative flags) blocked "
@@ -1674,6 +1861,8 @@ def build_plan(
             "model_name": policy_model_name,
             "batch_size": cli_max_seqs,
             "concurrency": cli_max_seqs,
+            "temperature": float(speculative_temperature) if speculative_temperature is not None else None,
+            "num_speculative_tokens": eff_spec_tokens,
             "bf16_parity_verified": bf16_parity_verified,
             "guard_codes": ["unevaluated_methodless_vllm_speculative"],
             "blocking_reasons": [],
@@ -1752,6 +1941,9 @@ def build_plan(
                 "model_name": policy_model_name,
                 "batch_size": eff_spec_batch,
                 "concurrency": eff_spec_batch,
+                "temperature": float(speculative_temperature) if speculative_temperature is not None else None,
+                "num_speculative_tokens": eff_spec_tokens,
+                "bf16_parity_verified": bf16_parity_verified,
                 "guard_codes": ["unevaluated_vllm_method"],
                 "blocking_reasons": [],
                 "warnings": [

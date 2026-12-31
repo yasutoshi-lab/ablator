@@ -1258,3 +1258,169 @@ def test_manifest_speculative_audit_and_reference_selftest_separation(tmp_path):
     assert len(audit_events) == 5
     latest_status_by_method = {e["details"]["method"]: e["status"] for e in audit_events}
     assert latest_status_by_method == {"ocyroe": "ok", "quota_accept": "ok", "caltree": "ok", "overtone": "blocked"}
+
+
+def test_serve_vllm_035_speculative_aliases_and_edge_cases(tmp_path):
+    """vLLM 0.35 short/alias speculative flags (-sc, -sc.*, --spec-method/model/tokens) never bypass guards (#1418)."""
+    q36_run = _make_serve_run_dir(tmp_path / "q36_035", model="Qwen/Qwen3.6-35B-A3B")
+    dense_run = _make_serve_run_dir(
+        tmp_path / "dense_035",
+        model="Qwen/Qwen3-8B",
+        config={"model_type": "qwen3", "torch_dtype": "bfloat16"},
+    )
+
+    # 1. bf16_parity_verified=False refuses ALL vLLM 0.35 short/alias/underscore speculative flags
+    for alias_args in (
+        ["-sc", '{"method": "mtp"}'],
+        ['-sc={"method":"mtp"}'],
+        ["-sc.method", "mtp"],
+        ["-sc.method=mtp"],
+        ["-sc.model=org/draft"],
+        ["--spec-method", "mtp"],
+        ["--spec-method=mtp"],
+        ["--spec_method", "mtp"],
+        ["--spec_method=mtp"],
+        ["--spec-model", "org/draft", "--spec-tokens", "5"],
+        ["--spec_model=org/draft", "--spec_tokens=5"],
+        ["--spec-tokens", "5"],
+    ):
+        with pytest.raises(ValueError, match="bf16_parity_verified=False"):
+            serve.build_plan(
+                dense_run,
+                "edited",
+                extra_args=alias_args,
+                bf16_parity_verified=False,
+                require_vllm=False,
+            )
+
+    # 2. Counterexample & batch-size guards enforce through -sc, -sc.*, and --spec-method / --spec_method
+    for ov_args in (
+        ["-sc", '{"method": "overtone"}'],
+        ['-sc={"method":"overtone"}'],
+        ["-sc.method=overtone"],
+        ["--spec-method", "overtone"],
+        ["--spec_method=overtone"],
+    ):
+        with pytest.raises(ValueError, match="0.48-0.67x AR"):
+            serve.build_plan(q36_run, "edited", extra_args=ov_args, require_vllm=False)
+
+    for ct_args in (
+        ["--max-num-seqs", "64", "--spec-method=caltree"],
+        ["--max-num-seqs", "64", "--spec_method", "caltree"],
+        ["--max-num-seqs", "64", "-sc", '{"method": "caltree"}'],
+        ["--max-num-seqs", "64", "-sc.method=caltree"],
+    ):
+        with pytest.raises(ValueError, match="B >= 16"):
+            serve.build_plan(dense_run, "edited", extra_args=ct_args, require_vllm=False)
+
+    # 3. API speculative_method conflicts with methodless CLI aliases (--spec-model, -sc.model, --spec-tokens)
+    for cli_args in (
+        ["--spec-model", "org/draft"],
+        ["--spec_model=org/draft", "--spec_tokens=5"],
+        ["-sc.model=org/draft"],
+        ["-sc", '{"model": "org/draft"}'],
+        ["--spec-tokens", "5"],
+    ):
+        with pytest.raises(ValueError, match="conflicting speculative decoding flags"):
+            serve.build_plan(
+                dense_run,
+                "edited",
+                extra_args=cli_args,
+                speculative_method="mtp",
+                require_vllm=False,
+            )
+
+    # 4. --deterministic-audit refuses ALL vLLM 0.35 short/alias/underscore speculative flags
+    for audit_args in (
+        ["-sc", '{"method": "mtp"}'],
+        ['-sc={"method":"mtp"}'],
+        ["-sc.method=mtp"],
+        ["--spec-method", "ngram"],
+        ["--spec_method=ngram"],
+        ["--spec-model", "org/draft"],
+        ["--spec-tokens", "4"],
+        ["--speculative_config.model=org/draft"],
+    ):
+        with pytest.raises(ValueError, match="--deterministic-audit disables speculative decoding"):
+            serve.build_plan(
+                dense_run,
+                "edited",
+                extra_args=audit_args,
+                deterministic_audit=True,
+                require_vllm=False,
+            )
+
+    # 5. Methodless --spec-model + --spec-tokens succeeds when parity is not False and records policy fields
+    spec_model_plan = serve.build_plan(
+        dense_run,
+        "edited",
+        extra_args=["--spec-model", "org/draft", "--spec-tokens", "5"],
+        speculative_num_tokens=5,
+        speculative_temperature=0.6,
+        require_vllm=False,
+    )
+    assert spec_model_plan.speculative_policy_guard is not None
+    assert spec_model_plan.speculative_policy_guard["status"] == "unevaluated"
+    assert spec_model_plan.speculative_policy_guard["method"] == "inferred_by_vllm"
+    assert spec_model_plan.speculative_policy_guard["num_speculative_tokens"] == 5
+    assert spec_model_plan.speculative_policy_guard["temperature"] == pytest.approx(0.6)
+
+    # 6. vLLM optional_type(json.loads) disable sentinels (null, None, "", {}) do not crash normal launches
+    for disable_args in (
+        ["--speculative-config", "null"],
+        ["--speculative-config", "None"],
+        ["--speculative-config", ""],
+        ["--speculative-config", "{}"],
+        ["-sc", "null"],
+        ["--spec-tokens", "0"],
+    ):
+        off_plan = serve.build_plan(dense_run, "edited", extra_args=disable_args, require_vllm=False)
+        assert off_plan.speculative_policy_guard is None
+
+    # 7. Repeated --speculative-config follows argparse last-wins semantics (does not misattribute superseded method)
+    override_plan = serve.build_plan(
+        dense_run,
+        "edited",
+        extra_args=[
+            "--speculative-config", '{"method": "caltree"}',
+            "--speculative-config", '{"model": "org/draft"}',
+        ],
+        require_vllm=False,
+    )
+    assert override_plan.speculative_policy_guard is not None
+    assert override_plan.speculative_policy_guard["method"] == "inferred_by_vllm"
+    assert override_plan.speculative_policy_guard["status"] == "unevaluated"
+    with pytest.raises(ValueError, match="bf16_parity_verified=False"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=[
+                "--speculative-config", '{"method": "caltree"}',
+                "--speculative-config", '{"model": "org/draft"}',
+            ],
+            bf16_parity_verified=False,
+            require_vllm=False,
+        )
+
+    # 8. Standalone --spec-* mutually exclusive with same key inside --speculative-config (matching vLLM 0.35)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["-sc", '{"method": "mtp"}', "--spec-method", "ngram"],
+            require_vllm=False,
+        )
+
+    # 9. Orphan speculative_num_tokens / speculative_temperature without active speculative config are rejected
+    with pytest.raises(ValueError, match="speculative_num_tokens requires"):
+        serve.build_plan(dense_run, "edited", speculative_num_tokens=3, require_vllm=False)
+    with pytest.raises(ValueError, match="speculative_temperature requires"):
+        serve.build_plan(dense_run, "edited", speculative_temperature=0.7, require_vllm=False)
+    with pytest.raises(ValueError, match="cannot be combined with CLI speculative flags that omit"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--spec-model", "org/draft"],
+            speculative_num_tokens=3,
+            require_vllm=False,
+        )
