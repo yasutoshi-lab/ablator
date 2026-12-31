@@ -1,52 +1,53 @@
 # AGENTS.md
 
-`ablator` の開発・レビューにおける最低限の規約です。詳細な手順は [`docs/development-workflow.md`](docs/development-workflow.md) を参照してください。
+Baseline guidelines for developing and reviewing `ablator`. For detailed procedures, see [`docs/development-workflow.md`](docs/development-workflow.md).
 
-## 開発フロー（簡易版）
+## Development Workflow (Summary)
 
 ```text
-issue 起票 → main からブランチ / worktree 作成 → 実装・テスト → PR → レビュー・修正 → merge
+open issue → create branch / worktree from main → implement & test → PR → review & fix → merge
 ```
 
-- **環境構築**: `./run.sh --setup-only --setup dev`
-- **Issue**: `.github/ISSUE_TEMPLATE/` を使い、`[Bug]:` または `[Feature]:` で起票する。バグ報告には `ablator env` と `manifest.yaml` を添付する。
-- **ブランチ / worktree**: 1 issue につき 1 ブランチを `main` から作成し、名前に issue 番号を入れる（例: `issue-1487-test-cleanup`）。
-- **PR**: 1 issue = 1 PR。GPU 実測が必要な変更は実測値（困難な場合は理由）を記載する。
-- **レビュー・マージ**: 任意のレビューエージェント等でレビューし、指摘解消後に `main` へマージして issue をクローズする。
+- **Setup**: `./run.sh --setup-only --setup dev`
+- **Issues**: Use `.github/ISSUE_TEMPLATE/` with a `[Bug]:` or `[Feature]:` title. Attach `ablator env` output and `manifest.yaml` to bug reports.
+- **Branch / Worktree**: Create one branch from `main` per issue and include the issue number in the branch name (e.g., `issue-1487-test-cleanup`).
+- **PRs**: 1 issue = 1 PR. For changes requiring GPU measurements, include measured results (or explain why measurement was not feasible).
+- **Review & Merge**: Review with a review agent or reviewer, resolve all findings, then merge into `main` and close the issue.
 
-## テスト実装規約（肥大化防止）
+## Testing Guidelines (Preventing Test Bloat)
 
-テストの肥大化と CI 遅延を防ぐため、**重要な領域に絞ってテストを書く**（#1286, #1426, #1487）。
+To prevent test bloat and CI slowdowns, **focus tests on critical areas** (#1286, #1426, #1487).
 
-### 書く対象（優先度高）
-- **中核機能・パイプライン結合契約**: `provenance` / `extract` / `edit` / `export` / `eval` / `report` / `publish` / `reproduce` の入出力・整合・再現性。
-- **数学・アルゴリズム的不変条件**: 方向抽出、重み射影、KL/NLL、統計検定、量子化・可逆圧縮、厳密分布保存などの境界値と数値正確性。
-- **セキュリティ・fail-closed ガード**: 認証情報マスク、シェル注入・パストラバーサル防止、改ざん・データ汚染の拒否、子プロセス回収。
-- **実障害の代表回帰ケース**: 実運用で再発しやすい致命的バグの最小再現。
+### What to Test (High Priority)
+- **Core functionality & pipeline contracts**: Inputs/outputs, consistency, and reproducibility across `provenance`, `extract`, `edit`, `export`, `eval`, `report`, `publish`, and `reproduce`.
+- **Mathematical & algorithmic invariants**: Edge cases and numerical accuracy for direction extraction, weight projection, KL/NLL, statistical tests, quantization and lossless compression, and exact distribution preservation.
+- **Security & fail-closed guards**: Credential masking, shell injection and path traversal prevention, rejection of tampered or contaminated data, and child process reaping.
+- **Representative regressions for real failures**: Minimal reproductions of critical bugs likely to recur in practice.
 
-### 書かない・削る対象
-- ログ出力形式・文言・UI 表示・プロット装飾など重要度の低い細部。
-- 既存テストと重複する条件網羅や、内部実装の細部に過度に依存する壊れやすいテスト。
-- PR / レビューラウンド単位での細切れファイル追加や長大な `test_round*` 追記（既存ドメインテストへ統合し `pytest.mark.parametrize` 等で簡潔化する）。
-- 長時間の `sleep` やグローバル `os.sync()` 等に依存する遅い・不安定なテスト。
+### What to Avoid / Remove
+- Low-priority details such as log formatting, exact wording, UI display, and plot styling.
+- Redundant condition coverage duplicating existing tests, or brittle tests tightly coupled to internal implementation details.
+- Fragmented per-PR or per-review-round test files and sprawling `test_round*` additions (consolidate into existing domain tests and simplify with `pytest.mark.parametrize`, etc.).
+- Slow or flaky tests relying on long `sleep` calls, global `os.sync()`, or similar.
 
-### 実行ルール・CI 上限
-- ローカル / 並列実行時はホスト負荷重複を避けるためラッパー経由で実行する（`.venv` を持たない worktree からは `ABLATOR_PYTEST_BIN=/path/to/.venv/bin/pytest` を指定する）:
+### Execution Rules & CI Limits
+- For local or parallel runs, use the wrapper script to avoid overlapping host load (from a worktree without `.venv`, set `ABLATOR_PYTEST_BIN=/path/to/.venv/bin/pytest`):
   ```bash
   ./scripts/run_pytest.sh tests/ plugin/tests/ -q
   ```
-- 直接実行する場合は `uv run --no-sync python -m pytest tests/ plugin/tests/ -q`（`--no-sync` 必須、`-n 4` は `pyproject.toml` 既定）。
-- tiny model の生成は 1 回あたり **100 トークン上限**（`tests/conftest.py` で強制）。`extract` テストでは `--probe-budget-tokens` を短縮するか `--no-probe-budget` を付け、実データを読む場合は `--harmful-pool` に小規模集合を指定する（#1426）。
-- CI は 3 shard 合計 **900 秒**上限（`.github/workflows/tests.yml`）。テストを大きく増減したら `.test_durations` を更新する:
+- When running directly, use `uv run --no-sync python -m pytest tests/ plugin/tests/ -q` (`--no-sync` is required; `-n 4` is the default in `pyproject.toml`).
+- Tiny-model generation is capped at **100 tokens per call** (enforced by `tests/conftest.py`). In `extract` tests, lower `--probe-budget-tokens` or pass `--no-probe-budget`; when reading real datasets, pass a small subset via `--harmful-pool` (#1426).
+- CI enforces a **900-second** total limit across 3 shards (`.github/workflows/tests.yml`). Update `.test_durations` whenever tests are significantly added or removed:
   ```bash
   uv run --no-sync python -m pytest tests/ plugin/tests/ -q --store-durations
   ```
 
-## 文書規約
+## Documentation Guidelines
 
-対象: **`AGENTS.md`・PR・Issue・`docs/*`**
+Scope: **`AGENTS.md`, PRs, Issues, and `docs/*`**
 
-- **人が読むことを前提に、簡潔かつ分かりやすく書く。**
-- 長々とした前置き、同じ内容の言い換え、過剰な詳細の羅列を避ける。
-- 結論・目的・変更点・検証結果・残課題を短い見出しと箇条書きで整理する。
-- PR 本文は日本語を推奨（英語可）とし、簡潔に記載して対応する Issue（`Closes #<番号>`）を明記する。
+- **Write concisely and clearly for human readers.**
+- Avoid lengthy preambles, repetitive rephrasing, and excessive detail.
+- Organize conclusions, goals, changes, verification results, and open items with short headings and bullet points.
+- Proofread documents using the `/word-fix` skill (for Japanese text).
+- Write PR descriptions concisely (Japanese preferred; English acceptable) and explicitly reference the corresponding issue (`Closes #<number>`).
