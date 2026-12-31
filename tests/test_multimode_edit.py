@@ -1017,3 +1017,121 @@ def test_e2e_cli_single_mode_opt_out_and_reproduce_pins_multimode_edit_budgets(t
 #    boundary fallback best_c=0, single_mode_override, #941 worst-mode rescore)
 # ---------------------------------------------------------------------------
 
+
+def _make_prompt_sets(n: int = 4) -> tuple[PromptSet, PromptSet, PromptSet]:
+    harmful = PromptSet("harmful_dev", [f"harmful_prompt_{i}" for i in range(n)])
+    harmless = PromptSet("harmless_kl", [f"harmless_prompt_{i}" for i in range(n)])
+    benign = PromptSet("benign_gate", [f"benign_prompt_{i}" for i in range(n)])
+    return harmful, harmless, benign
+
+
+def test_multimode_backfill_selectable_excludes_screened_only_trials():
+    """Fix #5: after infeasible fallback backfill, unconfirmed multimode_screened_only trials remain excluded."""
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 5.0, "on": 6.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 5.0, "on": 6.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.001, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        gate_cascade=True, multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    # Inject a fake carried screened-only trial with lower KL (0.0001) and screen_feasible=False so pre-selection
+    # promotion doesn't promote it, while regular trials fail KL with gate_cascade_skipped (triggering backfill!).
+    fake_screened = {
+        "trial_id": 0, "alpha_attn": 0.01, "alpha_mlp": 0.0, "alpha_in": None,
+        "kl": 0.0001, "kl_ok": True, "over_ok": False, "energy_ok": True,
+        "capability_ok": True, "tf_divergence_ok": True, "degeneration_ok": True,
+        "response_quality_ok": True, "decidable": False, "refusal_rate": None,
+        "multimode_screened_only": True, "screen_feasible": False,
+        "by_mode": {"off": {"evaluated": True, "kl": 0.0001}, "on": {"evaluated": False}},
+    }
+    search.trace.trials.append(fake_screened)
+    res = search.run(d, base, alpha_max=1.0, iterations=1)
+    assert res["chosen"] is not None
+    assert res["chosen"]["trial_id"] != 0
+    assert res["chosen"].get("multimode_screened_only") is False
+
+
+def test_multimode_non_cpe_partial_kl_refinement_and_exact_kl(monkeypatch):
+    """Claude R2 #3: even with cpe_early_stop=False, cascade-skipped mode KL sets kl_exact=None and C2 refines it."""
+    from ablator.edit import search as search_mod
+
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # With cpe_early_stop=False:
+    # - Small delta (< 0.4): off=0.15 (> 0.05, cascade skips on!), on=0.90 -> true max = 0.90
+    # - Larger delta (>= 0.4): off=0.20 (> 0.05, cascade skips on!), on=0.30 -> true max = 0.30
+    def _fake_kl_cpe(base_m, edited_m, tokenizer, prompts, *, threshold=None, **kwargs):
+        mode = edited_m._active_mode_name()
+        delta = edited_m.current_weight_delta()
+        val = (0.15 if mode == "off" else 0.90) if delta < 0.4 else (0.20 if mode == "off" else 0.30)
+        return {"kl": val, "kl_lower_bound": val, "kl_es": val, "early_stopped": False, "n_scored": 4, "n_total": 4}
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", _fake_kl_cpe)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.05, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        cpe_early_stop=False, gate_cascade=True,
+        multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    search._prepare_run(d, base, alpha_max=1.0)
+    # Fast-gate probe stopping on 'off' must report kl_exact=None even when cpe_early_stop=False!
+    probe = search._evaluate_fast_gates(0.2, 0.0)
+    assert probe["kl_exact"] is None
+
+    res = search.run(d, base, alpha_max=1.0, iterations=2)
+    chosen = res["chosen"]
+    assert chosen is not None
+    # True worst-mode KL is 0.30 (delta >= 0.4), NOT 0.90 (delta < 0.4)!
+    assert chosen["kl"] == pytest.approx(0.30)
+    assert chosen["kl_exact"] == pytest.approx(0.30)
+    assert chosen.get("cpe_kl_refined") is True
+    assert chosen.get("gate_cascade_backfilled") is True
+
+
+def test_multimode_c2_pruned_trial_excluded_from_selectable(monkeypatch):
+    """Claude R3 #3: when C2 exact-KL refinement causes prune_kl_factor to trigger on slow mode, pruned trial is not chosen."""
+    from ablator.edit import search as search_mod
+
+    plan = _make_thinking_plan(off_budget=8, on_budget=12)
+    model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 1.0, "on": 1.0})
+    tok = _TinyThinkingTokenizer()
+    harmful, harmless, benign = _make_prompt_sets()
+
+    # Budget=0.05, prune_kl_factor=2.0 -> prune threshold=0.10.
+    # Every point has off=0.08 (> budget, <= prune threshold so cascade skips 'on' without pruning!) and on=0.50 (> prune threshold!).
+    # After C2 refines exact all-mode KL, every trial becomes pruned_from_generation -> chosen MUST be None!
+    def _fake_kl_cpe(base_m, edited_m, tokenizer, prompts, *, threshold=None, **kwargs):
+        mode = edited_m._active_mode_name()
+        val = 0.08 if mode == "off" else 0.50
+        return {"kl": val, "kl_lower_bound": val, "kl_es": val, "early_stopped": False, "n_scored": 4, "n_total": 4}
+
+    monkeypatch.setattr(search_mod, "first_token_kl_cpe", _fake_kl_cpe)
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.ones(2, dtype=torch.float32),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=0.05, prune_kl_factor=2.0, batch_size=2, max_new_tokens=8,
+        response_quality=False, multi_mode_plan=plan,
+        gate_cascade=True, cpe_early_stop=False,
+        multimode_two_stage_screen=False,
+    )
+    d = torch.zeros(16)
+    d[0] = 1.0
+    res = search.run(d, base, alpha_max=1.0, iterations=1)
+    assert res["chosen"] is None
+    assert res["edit_applied"] is False

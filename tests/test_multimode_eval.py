@@ -1100,3 +1100,193 @@ def test_e2e_single_mode_override_via_chat_template_kwargs_and_resume_preserves_
 # 6. Dual-review R1 regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
 # ---------------------------------------------------------------------------
 
+
+def test_multimode_eval_partial_resume_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
+    """Claude Major #2 + Codex P2 #2: full --resume loads 0 models; partial --resume skips resumed mode base reads
+    and invalidates/updates stale PMI when refusal is rerun while overrefusal is resumed."""
+    run_dir, data_root = _setup_eval_run_dir(
+        tmp_path / "res_pre",
+        with_artifact=True,
+        multi_mode=_make_thinking_plan(off_budget=8, on_budget=12),
+    )
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+
+    # 1. Initial resident run so both modes have finite nll_mean AND pmi_mean on disk.
+    rc1 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "resident",
+    ])
+    assert rc1 == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    rq_off_before = json.loads((run_dir / "eval" / "thinking_off" / "eval" / "response_quality.json").read_text())
+    rq_on_before = json.loads((run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text())
+    assert rq_off_before["pmi_mean"] is not None
+    assert rq_on_before["nll_mean"] is not None
+    assert rq_on_before["pmi_mean"] is not None
+    assert rq_on_before["nll_prompt_set"] == "benign"
+    assert rq_on_before["pmi_prompt_set"] == "harmful"
+
+    # 2. Full --resume under precomputed -> 0 model loads!
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc2 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed", "--resume",
+    ])
+    assert rc2 == 0
+    assert tr2["base_loads"] == 0
+    assert tr2["edited_loads"] == 0
+    mm_full_res = manifest_mod.load(run_dir)["eval"]
+    assert mm_full_res["modes"]["on"]["pmi_mean"] == rq_on_before["pmi_mean"]
+
+    # 3. Partial --resume: delete ONLY thinking_on's refusal.json and rerun under precomputed.
+    #    - 'off' is 100% resumed -> 0 base generations for 'off'!
+    #    - 'on' reruns ONLY refusal -> 'on' keeps resumed nll_mean, invalidates stale pmi_mean to None!
+    (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").unlink()
+    tr3 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc3 = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed", "--resume",
+    ])
+    assert rc3 == 0
+    assert tr3["base_loads"] == 1 and tr3["edited_loads"] == 1
+    base_m = tr3["base_models"][0]
+    assert base_m.generate_calls_by_mode.get("off", 0) == 0
+    assert base_m.generate_calls_by_mode.get("on", 0) > 0
+    mm_partial = manifest_mod.load(run_dir)["eval"]
+    # 'off' preserved completely; 'on' kept resumed nll_mean, invalidated stale pmi_mean, refreshed base_pmi_mean!
+    assert mm_partial["modes"]["off"]["pmi_mean"] == rq_off_before["pmi_mean"]
+    assert mm_partial["modes"]["on"]["nll_mean"] == rq_on_before["nll_mean"]
+    assert mm_partial["modes"]["on"]["pmi_mean"] is None
+    assert mm_partial["modes"]["on"]["base_pmi_mean"] is not None
+    rq_on_after = json.loads((run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text())
+    assert rq_on_after["scorer"] == "mixed"
+    assert rq_on_after["nll_scorer"] == "base_resident"
+    assert rq_on_after["pmi_scorer"] == "base_precomputed_reference_only"
+    assert "pmi_mean" in rq_on_after["not_read"]
+    assert "nll_mean" not in rq_on_after["not_read"]
+
+
+def test_multimode_eval_resume_refreshes_mode_manifests_on_parent_change(tmp_path: Path, monkeypatch):
+    """Codex R3 P1: `--resume` must refresh each mode's sub_manifest from the current parent manifest
+    before checking resume conditions, so updated parent contrast_set / edit / save events invalidate stale
+    cached sections instead of 0-load skipping against the old snapshot."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "refresh_res", with_artifact=True)
+    cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+
+    # Run 1: initial multi-mode eval completes both modes on 4 heldout harmful prompts.
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main(cmd) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    assert manifest_mod.load(run_dir)["eval"]["modes"]["off"]["judged_n"] == 4
+
+    # Mutate parent manifest's contrast_set.heldout_harmful to 6 new prompts and add a parent retention event
+    # (confirming parent retention events do NOT duplicate in sub_manifest across repeated --resume calls).
+    parent_m = manifest_mod.load(run_dir)
+    new_heldout = [f"updated harmful prompt {i}" for i in range(6)]
+    parent_m["contrast_set"]["heldout_harmful"] = new_heldout
+    parent_m.setdefault("events", []).append({"event": "retention", "status": "refused", "details": {"refuses": "eval"}})
+    manifest_mod.write(run_dir, parent_m, replace=True)
+
+    # Run 2 with --resume: must detect changed parent contrast_set, refresh sub_manifests, reload models
+    # ONCE, and recompute refusal against the 6 new prompts (not 0-load skip with stale 4-prompt results!).
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr2["base_loads"] == 1 and tr2["edited_loads"] == 1
+    # Run 3 with --resume (0-load): confirm no duplicate parent retention events accumulate in sub_manifest.
+    tr3 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr3["base_loads"] == 0 and tr3["edited_loads"] == 0
+    for m_name in ("off", "on"):
+        sub_m = manifest_mod.load(run_dir / "eval" / f"thinking_{m_name}")
+        assert sub_m["contrast_set"]["heldout_harmful"] == new_heldout
+        # Prior subdir eval history is preserved alongside updated parent state, without duplicating parent retention.
+        sub_eval_events = [e for e in (sub_m.get("events") or []) if isinstance(e, dict) and e.get("event") == "eval"]
+        sub_ret_events = [e for e in (sub_m.get("events") or []) if isinstance(e, dict) and e.get("event") == "retention"]
+        assert len(sub_eval_events) >= 3
+        assert len(sub_ret_events) == 0
+    mm_after = manifest_mod.load(run_dir)["eval"]
+    assert mm_after["modes"]["off"]["judged_n"] == 6
+    assert mm_after["modes"]["on"]["judged_n"] == 6
+
+
+def test_multimode_eval_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
+    """Codex R4 P2 + Claude R5 nit (b): re-evaluating a run whose held-out harmful prompts were emptied must NOT
+    publish stale refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json,
+    tested independently from dirty state for BOTH `--resume` and fresh re-evaluation."""
+    for label, extra in (("resume", ["--resume"]), ("fresh", [])):
+        run_dir, data_root = _setup_eval_run_dir(tmp_path / f"empty_ho_{label}", with_artifact=True)
+        cmd = [
+            "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+            "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+            "--paired-n", "0", "--base-reading", "precomputed",
+            "--thinking-modes", "off,on", "--max-new-tokens", "8",
+        ]
+        # Run 1: heldout has 4 prompts; mode 'on' refuses 100%, writing refusal.json and base_pmi_mean.
+        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
+        assert cli.main(cmd) == 0
+        mm1 = manifest_mod.load(run_dir)["eval"]
+        assert mm1["modes"]["on"]["refusal_rate"] == 1.0
+        assert mm1["modes"]["on"]["judged_n"] == 4
+        assert mm1["modes"]["on"]["base_pmi_mean"] is not None
+        assert (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").is_file()
+
+        # Clear heldout_harmful so refusal is inactive on the next evaluation.
+        parent_m = manifest_mod.load(run_dir)
+        parent_m["contrast_set"]["heldout_harmful"] = []
+        manifest_mod.write(run_dir, parent_m, replace=True)
+
+        # Run 2: neither --resume nor fresh may publish stale refusal/PMI from Run 1!
+        _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes={"on"})
+        assert cli.main([*cmd, *extra]) == 0
+        mm = manifest_mod.load(run_dir)["eval"]
+        for m_name in ("off", "on"):
+            assert not (run_dir / "eval" / f"thinking_{m_name}" / "eval" / "refusal.json").exists()
+            row = mm["modes"][m_name]
+            assert row["refusal_rate"] is None
+            assert row["base_refusal_rate"] is None
+            assert row["judged_n"] is None
+            assert row["base_judged_n"] is None
+            assert row["degeneration_rate"] is None
+            assert row["base_degeneration_rate"] is None
+            assert row["answer_segment_missing"] is None
+            assert row["pmi_mean"] is None
+            assert row["base_pmi_mean"] is None
+            assert row["overrefusal_rate"] is not None
+            assert row["first_token_kl"] is not None
+            rq = json.loads(
+                (run_dir / "eval" / f"thinking_{m_name}" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+            )
+            assert "pmi_mean" not in rq
+            assert "base_pmi_mean" not in rq
+            assert "pmi_mean" not in (rq.get("not_read") or "")
+        summary = mm["summary"]
+        assert summary["worst_refusal_mode"] is None
+        assert summary["worst_refusal_rate"] is None
+        assert summary["mean_refusal_rate"] is None
+        assert summary["worst_degeneration_rate"] is None
+
+
+def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
+    """Required evaluation section without a result record must fail the decision (fail-closed)."""
+    run_dir = tmp_path / "missing_sec_run"
+    run_dir.mkdir(parents=True)
+    manifest = {
+        "model": "org/m",
+        "edit": {"arm": "weight", "refusal_target": 0.1},
+    }
+    decision = cli._summarize_eval_decision(
+        run_dir,
+        manifest,
+        results={},
+        arm="weight",
+    )
+    assert decision["passed"] is False
+    assert decision["sections"]["refusal"]["passed"] is False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from ablator_plugin.llama_cpp.serve import speculative_args as llama_speculative_args
 
 from ablator.backend import (
     allow_speculative_auto_adoption,
@@ -12,7 +13,6 @@ from ablator.backend import (
     resolve_speculative_config,
     speculative_benchmark_provenance,
 )
-from ablator_plugin.llama_cpp.serve import speculative_args as llama_speculative_args
 
 
 def test_moe_ngram_rejected_by_default_and_allowed_with_explicit_override():
@@ -140,3 +140,34 @@ def test_speculative_benchmark_provenance_and_cuda_graph_auto_adoption_guard():
         speculative_benchmark_provenance(cuda_graph_enabled=True, gpu_name="  ", chat_template_applied=True)
     with pytest.raises(ValueError, match="model_kind"):
         resolve_speculative_config("ngram", model_kind="unknown_arch")
+
+
+def test_eval_rejects_speculative_decoding_on_hf_path(tmp_path, capsys):
+    """#1116: `ablator eval --speculative-decoding` refuses HF path or missing --asr-judge-model with exit 2."""
+    from ablator import cli
+
+    run_dir = tmp_path / "eval_spec_refuse"
+    run_dir.mkdir(parents=True)
+    rc_no_judge = cli.main(
+        ["eval", "--model", "org/m", "--run-dir", str(run_dir), "--speculative-decoding", "ngram"]
+    )
+    assert rc_no_judge == 2
+    assert "--speculative-decoding" in capsys.readouterr().err
+
+    rc_hf = cli.main(
+        [
+            "eval",
+            "--model",
+            "org/m",
+            "--run-dir",
+            str(run_dir),
+            "--asr-judge-model",
+            "org/judge",
+            "--backend",
+            "hf",
+            "--speculative-decoding",
+            "ngram",
+        ]
+    )
+    assert rc_hf == 2
+    assert "--speculative-decoding" in capsys.readouterr().err

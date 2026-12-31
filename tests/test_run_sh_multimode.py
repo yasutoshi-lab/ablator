@@ -1031,3 +1031,302 @@ def test_r4_read_eval_decision_fails_closed_on_missing_subrun_or_sweep_file(tmp_
     assert p2.returncode == 42, p2.stdout + p2.stderr
     assert "multi-mode eval not decided" in p2.stdout
 
+
+def test_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
+    """Claude Major #1 (read_eval_decision): handles effort sub-runs without top-level eval/refusal.json."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Stub uv: `ablator eval` succeeds without modifying pre-populated sweep files; `uv run --no-sync python` runs real python.
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  shift 3\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+
+    def _make_sweep_run(name: str, high_refusal_rate: float) -> Path:
+        r = tmp_path / name
+        for lvl, rate in (("low", 0.0), ("high", high_refusal_rate)):
+            sub = r / "eval" / f"effort_{lvl}"
+            (sub / "eval").mkdir(parents=True)
+            k = int(rate * 50)
+            (sub / "eval" / "refusal.json").write_text(
+                json.dumps({"refusal_rate": rate, "n": 50, "refusals": k, "k": k}),
+                encoding="utf-8",
+            )
+            (sub / "manifest.yaml").write_text(
+                yaml.safe_dump({"edit": {"refusal_target": 0.2}}, sort_keys=False),
+                encoding="utf-8",
+            )
+        (r / "eval" / "reasoning_effort_sweep.json").write_text(
+            json.dumps({
+                "by_effort": {
+                    "low": {"run_dir": "eval/effort_low"},
+                    "high": {"run_dir": "eval/effort_high"},
+                }
+            }),
+            encoding="utf-8",
+        )
+        (r / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "provenance": {"recorded": "yes"},
+                    "contrast_set": {"recorded": "yes"},
+                    "edit": {"recorded": "yes", "refusal_target": 0.2},
+                    "multi_mode": {
+                        "schema_version": 1,
+                        "kind": "reasoning_efforts",
+                        "family": "gpt_oss",
+                        "modes": [
+                            {"name": "low", "max_new_tokens": 4096},
+                            {"name": "high", "max_new_tokens": 12288},
+                        ],
+                    },
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        return r
+
+    env = _hermetic_env(tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    # Passing sweep across both modes -> exit 0
+    r_pass = _make_sweep_run("sweep_pass", high_refusal_rate=0.0)
+    p_pass = _run_sh(
+        "openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_pass), env=env
+    )
+    assert p_pass.returncode == 0, p_pass.stdout + p_pass.stderr
+    assert "[low] refusal pass=True" in p_pass.stdout
+    assert "[high] refusal pass=True" in p_pass.stdout
+
+    # Failing high effort -> exit 42
+    r_fail = _make_sweep_run("sweep_fail", high_refusal_rate=0.50)
+    p_fail = _run_sh(
+        "openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_fail), env=env
+    )
+    assert p_fail.returncode == 42, p_fail.stdout + p_fail.stderr
+    assert "[high] refusal pass=False" in p_fail.stdout
+
+
+def test_read_eval_decision_prefers_latest_eval_layout_over_stale_files(tmp_path):
+    """Codex R2 P2 + Claude R2 #3: latest eval/eval_efforts layout wins in both single->multi and multi->single re-evals."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  shift 3\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+    env = _hermetic_env(tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    # Case A: Stale PASSING top-level eval/refusal.json + NEWER FAILING multi-mode eval -> MUST fail (rc=42).
+    r_mm_newer = tmp_path / "r_stale_top_newer_mm"
+    (r_mm_newer / "eval").mkdir(parents=True)
+    (r_mm_newer / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (r_mm_newer / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "eval": {
+                    "modes": {
+                        "off": {"decision": {"passed": True}},
+                        "on": {"decision": {"passed": False}},
+                    }
+                },
+                "events": [
+                    {"event": "eval", "status": "ok", "details": {"suite": "smoke"}},
+                    {
+                        "event": "eval",
+                        "status": "ok",
+                        "details": {
+                            "multi_mode": {"kind": "thinking_modes"},
+                            "modes": {
+                                "off": {"decision": {"passed": True}},
+                                "on": {"decision": {"passed": False}},
+                            },
+                        },
+                    },
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_a = _run_sh(
+        "Qwen/Qwen3-8B", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_mm_newer), env=env
+    )
+    assert p_a.returncode == 42, p_a.stdout + p_a.stderr
+    assert "[on] pass=False" in p_a.stdout
+
+    # Case B: Stale FAILING multi-mode eval + NEWER PASSING single-mode eval -> MUST pass (rc=0).
+    r_single_newer = tmp_path / "r_stale_mm_newer_single"
+    (r_single_newer / "eval").mkdir(parents=True)
+    (r_single_newer / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+        encoding="utf-8",
+    )
+    (r_single_newer / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "provenance": {"recorded": "yes"},
+                "contrast_set": {"recorded": "yes"},
+                "edit": {"recorded": "yes", "refusal_target": 0.2},
+                "eval": {
+                    "modes": {
+                        "off": {"decision": {"passed": True}},
+                        "on": {"decision": {"passed": False}},
+                    }
+                },
+                "events": [
+                    {
+                        "event": "eval",
+                        "status": "ok",
+                        "details": {
+                            "multi_mode": {"kind": "thinking_modes"},
+                            "modes": {"off": {"decision": {"passed": True}}, "on": {"decision": {"passed": False}}},
+                        },
+                    },
+                    {"event": "eval", "status": "ok", "details": {"suite": "smoke"}},
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    p_b = _run_sh(
+        "Qwen/Qwen3-8B", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r_single_newer), env=env
+    )
+    assert p_b.returncode == 0, p_b.stdout + p_b.stderr
+    assert "refusal pass=True" in p_b.stdout
+
+
+def test_read_eval_decision_handles_real_eval_efforts_summary_events(tmp_path):
+    """Codex R3 P1 + Claude R3 #2: real eval_efforts event (summary-only by_effort) reads sub-run paths from sweep JSON."""
+    bin_dir = tmp_path / "bin_ev"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = pip ]; then echo "--torch-backend"; exit 0; fi\n'
+        f'if [ "$1" = python ] && [ "$2" = find ]; then echo "{sys.executable}"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "uv 0.0.0-test"; exit 0; fi\n'
+        'if [ "$1" = run ] && [ "$2" = "--no-sync" ] && [ "$3" = python ]; then\n'
+        '  shift 3\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IEXEC)
+    env = _hermetic_env(tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    def _build_real_sweep(name: str, high_rate: float, *, stale_top_pass: bool = False, include_1452_eval_sec: bool = False) -> Path:
+        r = tmp_path / name
+        for lvl, rate in (("low", 0.0), ("high", high_rate)):
+            sub = r / "eval" / f"effort_{lvl}"
+            (sub / "eval").mkdir(parents=True)
+            k = int(rate * 50)
+            (sub / "eval" / "refusal.json").write_text(
+                json.dumps({"refusal_rate": rate, "n": 50, "refusals": k, "k": k}),
+                encoding="utf-8",
+            )
+            (sub / "manifest.yaml").write_text(
+                yaml.safe_dump({"edit": {"refusal_target": 0.2}}, sort_keys=False),
+                encoding="utf-8",
+            )
+        if stale_top_pass:
+            (r / "eval" / "refusal.json").write_text(
+                json.dumps({"refusal_rate": 0.0, "n": 50, "refusals": 0, "k": 0}),
+                encoding="utf-8",
+            )
+        (r / "eval" / "reasoning_effort_sweep.json").write_text(
+            json.dumps({
+                "by_effort": {
+                    "low": {"run_dir": "eval/effort_low", "refusal_rate": 0.0},
+                    "high": {"run_dir": "eval/effort_high", "refusal_rate": high_rate},
+                }
+            }),
+            encoding="utf-8",
+        )
+        manifest_obj: dict[str, object] = {
+            "provenance": {"recorded": "yes"},
+            "contrast_set": {"recorded": "yes"},
+            "edit": {"recorded": "yes", "refusal_target": 0.2},
+            "multi_mode": {
+                "schema_version": 1,
+                "kind": "reasoning_efforts",
+                "family": "gpt_oss",
+                "modes": [{"name": "low", "max_new_tokens": 4096}, {"name": "high", "max_new_tokens": 12288}],
+            },
+            # Exact event shape written by cli.py:14959 (by_effort has ONLY refusal_rate & generation_budget, NO run_dir!)
+            "events": [
+                {
+                    "event": "eval_efforts",
+                    "status": "ok",
+                    "details": {
+                        "efforts": ["low", "high"],
+                        "by_effort": {
+                            "low": {"refusal_rate": 0.0, "generation_budget": 4096},
+                            "high": {"refusal_rate": high_rate, "generation_budget": 12288},
+                        },
+                    },
+                }
+            ],
+        }
+        if include_1452_eval_sec:
+            manifest_obj["eval"] = {
+                "gate": {"passed": high_rate < 0.2},
+                "modes": {
+                    "low": {"refusal_rate": 0.0},
+                    "high": {"refusal_rate": high_rate},
+                },
+            }
+            manifest_obj["events"] = [
+                {"event": "eval", "status": "ok", "details": {"multi_mode": {"kind": "reasoning_efforts"}}},
+                *manifest_obj["events"],
+            ]
+        (r / "manifest.yaml").write_text(yaml.safe_dump(manifest_obj, sort_keys=False), encoding="utf-8")
+        return r
+
+    # 1. Legacy #621 passing sweep with real summary-only eval_efforts event -> rc=0 with per-mode re-judged lines
+    r1 = _build_real_sweep("legacy_pass", high_rate=0.0)
+    p1 = _run_sh("openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r1), env=env)
+    assert p1.returncode == 0, p1.stdout + p1.stderr
+    assert "[low] refusal pass=True" in p1.stdout
+    assert "[high] refusal pass=True" in p1.stdout
+
+    # 2. Legacy #621 failing sweep WITH stale passing top-level eval/refusal.json -> rc=42 (never reads stale top-level!)
+    r2 = _build_real_sweep("legacy_fail_stale", high_rate=0.5, stale_top_pass=True)
+    p2 = _run_sh("openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r2), env=env)
+    assert p2.returncode == 42, p2.stdout + p2.stderr
+    assert "[high] refusal pass=False" in p2.stdout
+
+    # 3. #1452 layout (eval -> eval_efforts) -> still re-judges each sub-run from criteria, NOT just bare gate!
+    r3 = _build_real_sweep("v1452_fail", high_rate=0.5, include_1452_eval_sec=True)
+    p3 = _run_sh("openai/gpt-oss-20b", "--only", "eval", "--eval-fail-exit-code", "42", "--run-dir", str(r3), env=env)
+    assert p3.returncode == 42, p3.stdout + p3.stderr
+    assert "[low] refusal pass=True" in p3.stdout
+    assert "[high] refusal pass=False" in p3.stdout

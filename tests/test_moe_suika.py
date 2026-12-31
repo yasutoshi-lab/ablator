@@ -2439,6 +2439,114 @@ def test_benchmark_synchronizes_all_model_cuda_devices_and_skips_sync_on_cpu(mon
     ]
     expert_offload.unpin_offloaded_experts(hooked)
 
+
+def test_moe_suika_offloaded_requires_grad_pagemap_fail_closed_and_disable_crc_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Fail-closed Phase-4 guards: reject trainable offloaded experts, fail-closed pagemap reads, and CRC fallback on disable."""
+    import os
+
+    from accelerate import cpu_offload
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    gib = 1024**3
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(43))
+
+    # 1) Offloaded expert with requires_grad=True in weights_map MUST be rejected before pinning.
+    m_trainable = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_trainable, execution_device=torch.device("cpu"))
+    tr_wmap = m_trainable.model.layers[0].mlp.experts._hf_hook.weights_map
+    tr_t, tr_d, tr_k = expert_offload._read(tr_wmap, "down_proj")
+    tr_d[tr_k] = tr_t.detach().clone().requires_grad_(True)
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError, match="offloaded expert parameter.*requires_grad=True"):
+        expert_offload.pin_offloaded_experts(m_trainable, pin=False, moe_suika=True, phase="phase4")
+    assert expert_offload._iter_pinned_modules(m_trainable) == []
+
+    # 1b) Partial offload (resident layer 0 with default requires_grad=True, offloaded layer 1) MUST succeed.
+    partial_ref = _tiny_bf16_moe(dtype=torch.bfloat16)
+    partial_m = _tiny_bf16_moe(dtype=torch.bfloat16)
+    add_hook_to_module(partial_m.model.layers[0].mlp.experts, AlignDevicesHook(execution_device="cpu", offload=False))
+    cpu_offload(partial_m.model.layers[1], execution_device=torch.device("cpu"))
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=partial_m)["allowed"] is True
+    pin_partial = expert_offload.pin_offloaded_experts(
+        partial_m,
+        pin=False,
+        moe_suika=True,
+        phase="phase4",
+        moe_suika_kwargs={
+            "mode": "compact",
+            "total_vram_bytes": 2 * gib,
+            "headroom_bytes": 64 * 1024**2,
+            "kv_cache_bytes": 0,
+            "available_host_ram_bytes": 4 * gib,
+            "host_headroom_bytes": 64 * 1024**2,
+        },
+    )
+    assert pin_partial["moe_suika"]["enabled"] is True
+    assert torch.equal(_logits(partial_m, ids), _logits(partial_ref, ids))
+    expert_offload.unpin_offloaded_experts(partial_m)
+
+    # 2) Fail-closed pagemap reads: OSError or short pread MUST return None (never clean) and trigger CRC32 catch.
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+    mod0 = hooked.model.layers[0].mlp.experts
+    if expert_offload._soft_dirty_tracking_available():
+        for fail_kind in ("oserror", "short_read"):
+            pre_data = mod0._parameters["down_proj"].data
+            expert_offload.enable_moe_suika_offload(
+                hooked,
+                phase="phase4",
+                mode="compact",
+                verify_on_forward=False,
+                total_vram_bytes=2 * gib,
+                headroom_bytes=64 * 1024**2,
+                kv_cache_bytes=0,
+                available_host_ram_bytes=4 * gib,
+                host_headroom_bytes=64 * 1024**2,
+            )
+            with torch.no_grad():
+                for eid in range(pre_data.shape[0]):
+                    pre_data[eid, 0, 1] += 0.5
+            with monkeypatch.context() as mp:
+                if fail_kind == "oserror":
+                    mp.setattr(os, "pread", lambda fd, n, off: (_ for _ in ()).throw(OSError("EIO")))
+                else:
+                    mp.setattr(os, "pread", lambda fd, n, off: b"\x00")
+                assert expert_offload._pages_have_soft_dirty(1, 1) is None
+                with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+                    _logits(hooked, ids)
+
+    # 3) disable_moe_suika_offload() clears stale anchor cache after pre-alias write even without soft-dirty.
+    plain_ref = _tiny_bf16_moe(dtype=torch.bfloat16)
+    m_dis = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_dis, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(m_dis, pin=False)
+    mod_dis = m_dis.model.layers[0].mlp.experts
+    pre_alias = mod_dis._parameters["down_proj"].data
+    with monkeypatch.context() as mp:
+        mp.setattr(expert_offload, "_soft_dirty_tracking_available", lambda: False)
+        expert_offload.enable_moe_suika_offload(
+            m_dis,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * gib,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * gib,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        assert mod_dis._ablator_moe_suika._soft_dirty_armed is False
+        _ = _logits(m_dis, ids)
+        with torch.no_grad():
+            for eid in range(pre_alias.shape[0]):
+                pre_alias[eid, 0, 1] += 1.0
+                plain_ref.model.layers[0].mlp.experts.down_proj.data[eid, 0, 1] += 1.0
+        expert_offload.disable_moe_suika_offload(m_dis)
+    assert torch.equal(_logits(m_dis, ids), _logits(plain_ref, ids))
+    expert_offload.unpin_offloaded_experts(m_dis)
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
 def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():
     """Real CUDA GPU verification: compressed-payload-only H2D, GPU-resident W4 draft, and bit-exact BF16 logits."""
