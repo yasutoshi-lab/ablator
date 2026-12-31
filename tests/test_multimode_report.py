@@ -1513,7 +1513,7 @@ def test_hub_card_nested_capability_flattening_and_dedup(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 5. Integration tests matching exact #1452 output layout & Codex/Claude R2 fixes
+# 5. Integration tests matching #1452 output layout and gate attribution
 # ---------------------------------------------------------------------------
 
 
@@ -1879,9 +1879,9 @@ def test_1452_layout_reasoning_efforts_trailing_eval_efforts_and_arm_parity(tmp_
     assert "## Multi-mode evaluation breakdown" not in md_other
 
 
-def test_multimode_gate_requires_recorded_criteria_codex_p1(tmp_path: Path):
+def test_multimode_gate_requires_recorded_criteria(tmp_path: Path):
     """Multi-mode publish gate and REPORT.md never approve a run solely from recorded gate.passed=True when
-    no refusal/overrefusal/KL criteria are recorded (Codex R2 P1)."""
+    no refusal/overrefusal/KL criteria are recorded."""
     run_dir = tmp_path / "run_no_crit"
     m = _make_1452_multimode_run(run_dir, refusal_target=None, kl_budget=None)
 
@@ -2052,13 +2052,13 @@ def test_multimode_edit_followed_by_single_mode_eval_override_consistent(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 6. Regression tests for Codex R3 P1s & Claude R3 Major / Minor / Nits
+# 6. Stale sub-run exclusion and gate-input tampering regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r3_stale_per_mode_harmfulness_excluded_from_report_and_staged_upload(tmp_path: Path):
+def test_stale_per_mode_harmfulness_excluded_from_report_and_staged_upload(tmp_path: Path):
     """After a newer edit + re-eval WITHOUT harmfulness, old eval/thinking_<m>/eval/harmfulness.json
-    must NOT appear in REPORT.md or staged upload reports/REPORT.md (Claude R3 Major)."""
+    must NOT appear in REPORT.md or staged upload reports/REPORT.md."""
     run_dir = tmp_path / "stale_subrun_harm"
     m = _make_1452_multimode_run(run_dir, with_harmfulness=True)
 
@@ -2150,9 +2150,9 @@ def test_r3_stale_per_mode_harmfulness_excluded_from_report_and_staged_upload(tm
     assert "10500" not in staged_report
 
 
-def test_r3_stale_resume_subrun_rejected_in_both_publish_and_report(tmp_path: Path):
+def test_stale_resume_subrun_rejected_in_both_publish_and_report(tmp_path: Path):
     """When `--resume` after a newer edit reuses an old sub-run manifest (old edit time), BOTH publish
-    AND REPORT.md reject it as stale (Claude R3 Minor 1)."""
+    AND REPORT.md reject it as stale."""
     run_dir = tmp_path / "stale_resume"
     m = _make_1452_multimode_run(run_dir)
     # Newer edit + save, then a new parent eval event WITHOUT updating sub_dir/manifest.yaml
@@ -2198,9 +2198,9 @@ def test_r3_stale_resume_subrun_rejected_in_both_publish_and_report(tmp_path: Pa
     assert "Unattributed multi-mode evaluation records were omitted." in readme_note
 
 
-def test_r3_leftover_multimode_subdirs_do_not_break_later_single_mode_eval_gate_or_report(tmp_path: Path):
+def test_leftover_multimode_subdirs_do_not_break_later_single_mode_eval_gate_or_report(tmp_path: Path):
     """After a multi-mode eval wrote eval/thinking_<m>/eval/*.json, running `eval --single-mode`
-    still passes single-mode eval_decision and omits leftover subdir rows from REPORT.md (Claude R3 Minor 2)."""
+    still passes single-mode eval_decision and omits leftover subdir rows from REPORT.md."""
     run_dir = tmp_path / "mm_then_single"
     m = _make_1452_multimode_run(run_dir)
     # Now simulate `eval --single-mode` deleting multimode_eval.json & manifest['eval'], writing top-level
@@ -2250,9 +2250,9 @@ def test_r3_leftover_multimode_subdirs_do_not_break_later_single_mode_eval_gate_
     assert "a later single-mode eval superseded the earlier multi-mode evaluation" in md
 
 
-def test_r3_codex_p1_all_gate_inputs_verified_and_judged_n_required(tmp_path: Path):
-    """Codex R3 P1 #1: tampering overrefusal_rate / refusal_ci95 / kl in multimode_eval.json fails attribution.
-    Codex R3 P1 #2: missing positive judged_n is marked unreadable even if refusal_ci95 is supplied."""
+def test_all_gate_inputs_verified_and_judged_n_required(tmp_path: Path):
+    """Tampering overrefusal_rate / refusal_ci95 / kl in multimode_eval.json fails attribution,
+    and missing positive judged_n is marked unreadable even if refusal_ci95 is supplied."""
     # P1 #1: tamper overrefusal_rate in on-disk multimode_eval.json while leaving refusal_rate/kl untouched
     run_dir = tmp_path / "tamper_gate_inputs"
     m = _make_1452_multimode_run(run_dir)
@@ -2282,16 +2282,15 @@ def test_r3_codex_p1_all_gate_inputs_verified_and_judged_n_required(tmp_path: Pa
     assert dec_no_n["unreadable_modes"] == ["on"]
 
 
-def test_r3_nits_clean_fail_gate_notes_and_no_duplicate_621_section_on_1452_efforts(tmp_path: Path):
-    """Nit 1: FAIL gate notes do not mix contradictory 'no criterion' text with criterion failure reasons.
-    Nit 2: #1452 reasoning_efforts run does not duplicate the legacy #621 table alongside Multi-mode evaluation breakdown."""
+def test_fail_gate_notes_clean_and_no_duplicate_621_section_on_1452_efforts(tmp_path: Path):
+    """FAIL gate notes omit contradictory 'no criterion' text alongside criterion violations,
+    and #1452 reasoning_efforts runs do not duplicate the legacy #621 table."""
     run_dir = tmp_path / "efforts_no_dup"
     _make_1452_multimode_run(run_dir, plan=_effort_plan(), arm="gate")
     md = report.render_model_card(run_dir, arm="gate")
     assert "## Multi-mode evaluation breakdown" in md
     assert "## Reasoning effort comparison (issue #621)" not in md
 
-    # Nit 1: FAIL mode with both recorded 'no criterion' reason AND KL violation shows KL reason without 'no criterion'
     mm_fail = _make_thinking_eval(on_passed=False, on_refusal=0.05, on_kl=0.40)
     mm_fail["modes"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
     mm_fail["gate"]["by_mode"]["on"]["reasons"] = ["refusal pass=False decided by no criterion recorded"]
@@ -2305,14 +2304,14 @@ def test_r3_nits_clean_fail_gate_notes_and_no_duplicate_621_section_on_1452_effo
 
 
 # ---------------------------------------------------------------------------
-# 7. Regression tests for Codex R4 P1 & Claude R4 Major 1 / Minor 2-4 / Nit 5-6
+# 7. Sub-manifest event ordering, freshness evidence, and layout-switch regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r4_resume_after_new_edit_rebuilt_submanifest_rejects_stale_harmfulness_t1b(tmp_path: Path):
+def test_resume_after_new_edit_rebuilt_submanifest_rejects_stale_harmfulness(tmp_path: Path):
     """Exact #1452 T1b scenario: judge-enabled large eval -> new edit2 + save2 -> eval --resume without judge.
     #1452 rebuilds sub_manifest as `parent_non_eval_events + prior_sub_events`, placing old_eval(harmfulness)
-    AFTER edit2/save2! Strict large_audit AND REPORT.md must BOTH reject the old harmfulness (Claude R4 Major 1)."""
+    AFTER edit2/save2! Strict large_audit AND REPORT.md must BOTH reject the old harmfulness."""
     run_dir = tmp_path / "t1b_resume_stale_harm"
     m = _make_1452_multimode_run(run_dir, with_harmfulness=True)
 
@@ -2415,9 +2414,9 @@ def test_r4_resume_after_new_edit_rebuilt_submanifest_rejects_stale_harmfulness_
     assert "**thinking_off.eval.harmfulness**: not shown, not a result of the current weights" in md
 
 
-def test_r4_default_paired_metrics_without_measured_by_not_falsely_flagged_stale(tmp_path: Path):
+def test_default_paired_metrics_without_measured_by_not_falsely_flagged_stale(tmp_path: Path):
     """Sections like `paired_metrics.json` that never write `measured_by` must NOT be falsely listed as
-    stale in REPORT.md or summarize()['not_current_sections'] on a fresh multi-mode run (Claude R4 Minor 2)."""
+    stale in REPORT.md or summarize()['not_current_sections'] on a fresh multi-mode run."""
     run_dir = tmp_path / "paired_fresh"
     _make_1452_multimode_run(run_dir)
     for m_name in ("off", "on"):
@@ -2438,8 +2437,8 @@ def test_r4_default_paired_metrics_without_measured_by_not_falsely_flagged_stale
     assert "thinking_on.eval.paired_metrics" not in (summ.get("not_current_sections") or {})
 
 
-def test_r4_efforts_then_single_mode_eval_and_plain_eval_supersede_sweep_and_subdirs(tmp_path: Path):
-    """Claude R4 Minor 3 (T6), Minor 4 (T8), and Nit 6 (T3b):
+def test_efforts_then_single_mode_eval_and_plain_eval_supersede_sweep_and_subdirs(tmp_path: Path):
+    """Layout-switch and sweep superseding invariants:
     - Efforts multi-mode eval -> `eval --single-mode` leaves reasoning_effort_sweep.json on disk, which must NOT
       render a stale Multi-mode evaluation breakdown or #621 section in REPORT.md.
     - Newer edit after reasoning_effort_sweep must NOT render both left_out and #621 stale values.
@@ -2520,8 +2519,8 @@ def test_r4_efforts_then_single_mode_eval_and_plain_eval_supersede_sweep_and_sub
     assert "**thinking_off.eval.refusal**: not shown" in md_t3b
 
 
-def test_r4_codex_p1_multimode_eval_decision_requires_freshness_evidence(tmp_path: Path):
-    """Codex R4 P1: multi-mode eval_decision rejects an aggregate record that lacks both top-level
+def test_multimode_eval_decision_requires_freshness_evidence(tmp_path: Path):
+    """Multi-mode eval_decision rejects an aggregate record that lacks both top-level
     `measured_by.events_before` AND per-mode sub-run records when producer only references the file."""
     run_dir = tmp_path / "no_freshness_gate"
     m = _make_full_multimode_run(run_dir)
@@ -2538,12 +2537,12 @@ def test_r4_codex_p1_multimode_eval_decision_requires_freshness_evidence(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 8. Regression tests for Codex R5 P2 & Claude R5 #1 / #2
+# 8. Optional unmeasured sections, unsaved-edit resume, and explicit effort-sweep regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r5_codex_p2_unmeasured_optional_overrefusal_does_not_block_valid_gate(tmp_path: Path):
-    """Codex R5 P2: an explicitly `status: unmeasured` optional overrefusal.json (without `measured_by`)
+def test_unmeasured_optional_overrefusal_does_not_block_valid_gate(tmp_path: Path):
+    """An explicitly `status: unmeasured` optional overrefusal.json (without `measured_by`)
     must not cause a fresh refusal/KL multi-mode publish gate to fail when no overrefusal criterion applies."""
     run_dir = tmp_path / "unmeasured_overrefusal"
     m = _make_1452_multimode_run(run_dir)
@@ -2585,7 +2584,7 @@ def test_r5_codex_p2_unmeasured_optional_overrefusal_does_not_block_valid_gate(t
     assert "omits measured `overrefusal`" in str(dec_omitted), dec_omitted
 
 
-def test_r5_unmeasured_divergence_and_negative_events_before(tmp_path: Path):
+def test_unmeasured_divergence_and_negative_events_before(tmp_path: Path):
     """Explicitly unmeasured divergence.json without KL criterion must neither block gate nor set base_dropped,
     while negative measured_by.events_before in a sub-run must be rejected."""
     run_dir = tmp_path / "unmeasured_div"
@@ -2632,8 +2631,8 @@ def test_r5_unmeasured_divergence_and_negative_events_before(tmp_path: Path):
     assert "invalid measured_by.events_before" in str(dec_neg), dec_neg
 
 
-def test_r5_unsaved_edit_followed_by_resume_keeps_valid_artifact_measurements_p1(tmp_path: Path):
-    """Claude R5 #2 (probe P1): an applied edit WITHOUT `--save` followed by `eval --resume` still measures
+def test_unsaved_edit_followed_by_resume_keeps_valid_artifact_measurements(tmp_path: Path):
+    """An applied edit WITHOUT `--save` followed by `eval --resume` still measures
     the unchanged saved artifact, so publish.eval_decision, REPORT.md, and README must remain passing."""
     run_dir = tmp_path / "unsaved_edit_resume"
     m = _make_1452_multimode_run(run_dir)
@@ -2675,8 +2674,8 @@ def test_r5_unsaved_edit_followed_by_resume_keeps_valid_artifact_measurements_p1
     assert "**Unified gate**: `PASS`" in md
 
 
-def test_r5_explicit_effort_sweep_without_pipeline_multimode_preserves_621_card(tmp_path: Path):
-    """Claude R5 #1: an explicit `--reasoning-efforts` sweep (no manifest['multi_mode']/extract/edit,
+def test_explicit_effort_sweep_without_pipeline_multimode_preserves_621_card(tmp_path: Path):
+    """An explicit `--reasoning-efforts` sweep (no manifest['multi_mode']/extract/edit,
     stub sub-run refusal without measured_by) preserves the #621 Reasoning effort comparison table in REPORT.md."""
     run_dir = tmp_path / "explicit_621_efforts"
     (run_dir / "artifacts").mkdir(parents=True)
@@ -2738,8 +2737,8 @@ def test_r5_explicit_effort_sweep_without_pipeline_multimode_preserves_621_card(
 
 
 # ---------------------------------------------------------------------------
-# 9. Regression tests for Claude R6 Major (sub-run events_before index shift
-#    when parent non-eval events are inserted before prior sub-run evals)
+# 9. Sub-run events_before index shift regressions (parent non-eval events
+#    inserted before prior sub-run evals on resume)
 # ---------------------------------------------------------------------------
 
 
@@ -2751,7 +2750,7 @@ def _apply_reedit_resume_parent_event_resume(
     parent_event_name: str = "capability",
     mode_refusal_overrides: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Simulate P7/P9/P10:
+    """Simulate multi-cycle resume with interleaved parent non-eval event:
     eval1(t3) -> edit2(t4)+save2(t5) -> eval2 --resume(t6, recomputes all sections at events_before=6)
     -> parent non-eval event (e.g. capability/report at t7) -> eval3 --resume(t8, rebuilds sub_events
     placing capability/report(t7) BEFORE eval1(t3) and eval2(t6)).
@@ -2844,8 +2843,8 @@ def _apply_reedit_resume_parent_event_resume(
     return m
 
 
-def test_r6_recomputed_resume_survives_later_parent_non_eval_event_p7_p9(tmp_path: Path):
-    """Claude R6 Major (P7/P9): recomputed sub-run records (from a 2nd eval after edit2+save2) must stay
+def test_recomputed_resume_survives_later_parent_non_eval_event(tmp_path: Path):
+    """Recomputed sub-run records (from a 2nd eval after edit2+save2) must stay
     valid after a parent `capability`/`report` event is inserted before prior sub-run evals on `--resume`,
     while an inserted `save` or forged earlier `events_before` is still rejected."""
     run_dir = tmp_path / "p7_run"
@@ -2919,8 +2918,8 @@ def test_r6_recomputed_resume_survives_later_parent_non_eval_event_p7_p9(tmp_pat
     assert ok_edit is False, reason_edit
 
 
-def test_r6_sibling_seed_retained_in_pool_after_resume_and_parent_report_p10(tmp_path: Path):
-    """Claude R6 Major (P10): a sibling seed that underwent edit2+save2+resume+report+resume must stay in
+def test_sibling_seed_retained_in_pool_after_resume_and_parent_report(tmp_path: Path):
+    """A sibling seed that underwent edit2+save2+resume+report+resume must stay in
     `multimode_seed_pool` so a high-refusal sibling still fails seed-spread (no fail-open)."""
     seed0 = tmp_path / "run-seed0"
     seed1 = tmp_path / "run-seed1"

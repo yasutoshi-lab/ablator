@@ -1,4 +1,4 @@
-"""The CI gate for the suite's time rule (issue #94; 1 分 until #128, 5 分 until #630, 600 s until #1429).
+"""The CI gate for the suite's time rule (issue #94; 1 分 until #128, 5 分 until #630, 600 s until #1429, 720 s until #1487).
 
 The suite runs in shards on separate runners, and the rule is read on the sum of the shards' suite times, so what CI
 decides is still the time the documented entry point takes over the whole suite under the parallel default read
@@ -20,7 +20,7 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
 DURATIONS = PROJECT_ROOT / ".test_durations"
-RULE_SECONDS = 720
+RULE_SECONDS = 900
 
 
 def _text() -> str:

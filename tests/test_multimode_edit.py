@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
 from ablator import base_reading as br_mod
 from ablator import chat_template as ct_mod
@@ -22,7 +22,6 @@ from ablator.edit import checkpoints as cp_mod
 from ablator.edit import scorers
 from ablator.edit.search import StrengthSearch
 from ablator.reasoning_effort import active_reasoning_effort
-
 
 # ---------------------------------------------------------------------------
 # Lightweight mode-aware fake model & tokenizer fixtures
@@ -1013,7 +1012,7 @@ def test_e2e_cli_single_mode_opt_out_and_reproduce_pins_multimode_edit_budgets(t
 
 
 # ---------------------------------------------------------------------------
-# 6. Dual-review R1 regression tests (TF divergence, benchmark_score, CPE KL,
+# 6. Regression tests (TF divergence, benchmark_score, CPE KL,
 #    reuse-trials / sweep, backfill selectable, router-recheck-gates,
 #    boundary fallback best_c=0, single_mode_override, #941 worst-mode rescore)
 # ---------------------------------------------------------------------------
@@ -1026,7 +1025,7 @@ def _make_prompt_sets(n: int = 4) -> tuple[PromptSet, PromptSet, PromptSet]:
     return harmful, harmless, benign
 
 
-def test_r1_multimode_tf_divergence_precomputed_and_resident_with_fast_gates_and_rays():
+def test_multimode_tf_divergence_precomputed_and_resident_with_fast_gates_and_rays():
     """Fix #1: _evaluate_fast_gates and read_base_resident_multimode prepare per-mode TF base cleanly."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     d = torch.zeros(16)
@@ -1078,7 +1077,7 @@ def test_r1_multimode_tf_divergence_precomputed_and_resident_with_fast_gates_and
     assert res_res["chosen"]["by_mode"]["on"]["tf_divergence"] is not None
 
 
-def test_r1_multimode_benchmark_score_runs_before_response_quality_restore():
+def test_multimode_benchmark_score_runs_before_response_quality_restore():
     """Fix #2: benchmark_score_fn MUST see edited weights (weight_delta > 0) under precomputed + response_quality."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.4})
@@ -1129,7 +1128,7 @@ def test_r1_multimode_benchmark_score_runs_before_response_quality_restore():
     assert promoted["by_mode"]["on"].get("benchmark_score") is not None
 
 
-def test_r1_multimode_cpe_kl_early_stop_and_c2_fallback_refinement(monkeypatch):
+def test_multimode_cpe_kl_early_stop_and_c2_fallback_refinement(monkeypatch):
     """Fix #3: CPE KL early-stop sets kl_exact=None & kl_cpe.early_stopped=True, and C2 refines exact all-mode KL."""
     from ablator.edit import search as search_mod
 
@@ -1196,7 +1195,7 @@ def test_r1_multimode_cpe_kl_early_stop_and_c2_fallback_refinement(monkeypatch):
     assert chosen["kl"] == pytest.approx(0.30)
 
 
-def test_r1_reuse_trials_and_kl_sweep_refused_across_multimode_and_single_mode(tmp_path, monkeypatch):
+def test_reuse_trials_and_kl_sweep_refused_across_multimode_and_single_mode(tmp_path, monkeypatch):
     """Fix #4: multi-mode refuses --reuse-trials-from / --kl-budget-sweep, and single-mode refuses reusing multi-mode trials."""
     run_mm, data_root = _setup_multimode_run_dir(tmp_path / "mm", rank=2)
     run_sm, data_root_sm = _setup_multimode_run_dir(tmp_path / "sm", rank=2)
@@ -1231,7 +1230,7 @@ def test_r1_reuse_trials_and_kl_sweep_refused_across_multimode_and_single_mode(t
     assert rc_cross == 2
 
 
-def test_r1_backfill_selectable_excludes_multimode_screened_only_trials():
+def test_backfill_selectable_excludes_multimode_screened_only_trials():
     """Fix #5: after infeasible fallback backfill, unconfirmed multimode_screened_only trials remain excluded."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 5.0, "on": 6.0})
@@ -1264,7 +1263,7 @@ def test_r1_backfill_selectable_excludes_multimode_screened_only_trials():
     assert res["chosen"].get("multimode_screened_only") is False
 
 
-def test_r1_router_recheck_gates_measures_per_mode_kl_under_precomputed(tmp_path, monkeypatch):
+def test_router_recheck_gates_measures_per_mode_kl_under_precomputed(tmp_path, monkeypatch):
     """Fix #6: --router-recheck-gates under multi-mode + precomputed measures KL per mode inside mode context."""
     from ablator.edit import router as router_mod
 
@@ -1299,7 +1298,7 @@ def test_r1_router_recheck_gates_measures_per_mode_kl_under_precomputed(tmp_path
     assert recheck["kl_after_the_arm"] == pytest.approx(max(recheck["kl_after_by_mode"].values()))
 
 
-def test_r1_boundary_ray_confirmation_all_fail_clears_entry_trial_id(monkeypatch):
+def test_boundary_ray_confirmation_all_fail_clears_entry_trial_id(monkeypatch):
     """Fix #7: when all-mode fallback bisection finds best_c == 0.0, entry/points do NOT keep infeasible t_init trial."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
@@ -1339,7 +1338,7 @@ def test_r1_boundary_ray_confirmation_all_fail_clears_entry_trial_id(monkeypatch
         assert r["feasible"] is False
 
 
-def test_r1_single_mode_override_via_chat_template_kwargs_on_multimode_extract(tmp_path, monkeypatch):
+def test_single_mode_override_via_chat_template_kwargs_on_multimode_extract(tmp_path, monkeypatch):
     """Fix #8: passing --chat-template-kwargs on a multi-mode extract run dir overrides cleanly without ValueError."""
     run_dir, data_root = _setup_multimode_run_dir(tmp_path, rank=1)
     # Record a prior extract event in manifest (just like real `ablator extract --thinking-modes off,on` does!).
@@ -1365,7 +1364,7 @@ def test_r1_single_mode_override_via_chat_template_kwargs_on_multimode_extract(t
     assert man_after["edit"].get("multi_mode_override") == "single_mode_override"
 
 
-def test_r1_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(monkeypatch):
+def test_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(monkeypatch):
     """Fix #9 + polish: _trial_responses and refusal_by_item align to worst_refusal_mode; degeneration_status keeps 'not decidable'."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
@@ -1421,15 +1420,15 @@ def test_r1_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(m
 
 
 # ---------------------------------------------------------------------------
-# 7. Dual-review R2 regression tests (fresh vs resume base_by_mode, all-mode
+# 7. Regression tests (fresh vs resume base_by_mode, all-mode
 #    custom objectives, checkpoint _trial_responses_by_mode, non-CPE partial KL,
 #    boundary-ray resume sync, replacement flag/timing preservation, nits)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("base_reading_mode", ["precomputed", "resident"])
-def test_r2_fresh_and_resumed_runs_populate_identical_base_by_mode(tmp_path, monkeypatch, base_reading_mode):
-    """Claude R2 #1: fresh runs (both precomputed and resident) MUST populate edit.base_by_mode identically to --resume."""
+def test_fresh_and_resumed_runs_populate_identical_base_by_mode(tmp_path, monkeypatch, base_reading_mode):
+    """Fresh runs (both precomputed and resident) MUST populate edit.base_by_mode identically to --resume."""
     run_dir, data_root = _setup_multimode_run_dir(tmp_path / base_reading_mode, rank=1)
     cap_path = data_root / "capability" / "mini_en.jsonl"
     cap_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1472,8 +1471,8 @@ def test_r2_fresh_and_resumed_runs_populate_identical_base_by_mode(tmp_path, mon
     assert resumed_base_by_mode == fresh_base_by_mode
 
 
-def test_r2_custom_objectives_evaluated_and_aggregated_across_all_modes(monkeypatch):
-    """Codex R2 P2: classifier_refusal_rate, mean_response_length, and benchmark_score evaluate EVERY mode."""
+def test_custom_objectives_evaluated_and_aggregated_across_all_modes(monkeypatch):
+    """classifier_refusal_rate, mean_response_length, and benchmark_score evaluate EVERY mode."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
     base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.2})
@@ -1549,8 +1548,8 @@ def test_r2_custom_objectives_evaluated_and_aggregated_across_all_modes(monkeypa
     assert chosen["trial_id"] == t_uniform["trial_id"]
 
 
-def test_r2_checkpoint_resume_preserves_trial_responses_by_mode_for_promotion():
-    """Claude R2 #2: intra-phase snapshot and carry serialization preserve _trial_responses_by_mode across resume."""
+def test_checkpoint_resume_preserves_trial_responses_by_mode_for_promotion():
+    """Intra-phase snapshot and carry serialization preserve _trial_responses_by_mode across resume."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.3})
     base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.3})
@@ -1604,8 +1603,8 @@ def test_r2_checkpoint_resume_preserves_trial_responses_by_mode_for_promotion():
     assert carry_out[1]["responses_by_mode"][scr["trial_id"]]["off"] == s1._trial_responses_by_mode[scr["trial_id"]]["off"]
 
 
-def test_r2_non_cpe_partial_kl_cascade_refinement_and_fast_gate_kl_exact(monkeypatch):
-    """Claude R2 #3: even with cpe_early_stop=False, cascade-skipped mode KL sets kl_exact=None and C2 refines it."""
+def test_non_cpe_partial_kl_cascade_refinement_and_fast_gate_kl_exact(monkeypatch):
+    """Even with cpe_early_stop=False, cascade-skipped mode KL sets kl_exact=None and C2 refines it."""
     from ablator.edit import search as search_mod
 
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
@@ -1649,8 +1648,8 @@ def test_r2_non_cpe_partial_kl_cascade_refinement_and_fast_gate_kl_exact(monkeyp
     assert chosen.get("gate_cascade_backfilled") is True
 
 
-def test_r2_boundary_ray_resume_syncs_boundary_search_record_and_preserves_flags(tmp_path):
-    """Claude R2 #4, #5 & nit: boundary-ray resume syncs _boundary_rays_read, and replacement preserves flags/rq not decidable."""
+def test_boundary_ray_resume_syncs_boundary_search_record_and_preserves_flags(tmp_path):
+    """Boundary-ray resume syncs _boundary_rays_read, and replacement preserves flags and undecidable rq gate."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.4})
     base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.3, "on": 0.4})
@@ -1716,7 +1715,7 @@ def test_r2_boundary_ray_resume_syncs_boundary_search_record_and_preserves_flags
 
     # Verify replacement preserves prior multimode_confirmed flag + prior_cumulative_search_elapsed_seconds.
     s_res._active_search_t0 = 0.0
-    t_first = s_res._evaluate_trial(0.4, 0.0, screen_fast_mode_only=True)
+    s_res._evaluate_trial(0.4, 0.0, screen_fast_mode_only=True)
     t_conf = s_res._evaluate_trial(0.4, 0.0, screen_fast_mode_only=False)
     assert t_conf.get("multimode_confirmed") is True
     t_ref = s_res._evaluate_trial(
@@ -1746,14 +1745,14 @@ def test_r2_boundary_ray_resume_syncs_boundary_search_record_and_preserves_flags
 
 
 # ---------------------------------------------------------------------------
-# 8. Dual-review R3 regression tests (single-mode --max-new-tokens-by-effort,
+# 8. Regression tests (single-mode --max-new-tokens-by-effort,
 #    exact all-mode KL under allow_kl_early_stop=False / _suspend_kl_cpe_early_stop,
 #    C2 refinement -> pruned_from_generation filtering)
 # ---------------------------------------------------------------------------
 
 
-def test_r3_single_mode_edit_applies_max_new_tokens_by_effort_override(tmp_path, monkeypatch):
-    """Codex R3 P2: single-mode edit with --reasoning-effort + --max-new-tokens-by-effort applies the effort budget."""
+def test_single_mode_edit_applies_max_new_tokens_by_effort_override(tmp_path, monkeypatch):
+    """Single-mode edit with --reasoning-effort + --max-new-tokens-by-effort applies the effort budget."""
     run_dir, data_root = _setup_multimode_run_dir(tmp_path, rank=1)
     # Remove multi_mode from manifest and switch to a reasoning-effort model name (gpt-oss family).
     man = manifest_mod.load(run_dir)
@@ -1787,8 +1786,8 @@ def test_r3_single_mode_edit_applies_max_new_tokens_by_effort_override(tmp_path,
     assert man_after["edit"]["overrefusal_gate_generation_budget"] == 18
 
 
-def test_r3_exact_all_mode_kl_on_rank_screen_and_warm_start_fast_gate(monkeypatch):
-    """Claude R3 #2: allow_kl_early_stop=False and _suspend_kl_cpe_early_stop measure KL for ALL modes."""
+def test_exact_all_mode_kl_on_rank_screen_and_warm_start_fast_gate(monkeypatch):
+    """allow_kl_early_stop=False and _suspend_kl_cpe_early_stop measure KL for ALL modes."""
     from ablator.edit import search as search_mod
 
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
@@ -1832,8 +1831,8 @@ def test_r3_exact_all_mode_kl_on_rank_screen_and_warm_start_fast_gate(monkeypatc
     assert probe["kl_exact"] == pytest.approx(0.90)
 
 
-def test_r3_c2_refinement_pruned_trial_excluded_from_selectable(monkeypatch):
-    """Claude R3 #3: when C2 exact-KL refinement causes prune_kl_factor to trigger on slow mode, pruned trial is not chosen."""
+def test_c2_refinement_pruned_trial_excluded_from_selectable(monkeypatch):
+    """When C2 exact-KL refinement causes prune_kl_factor to trigger on slow mode, pruned trial is not chosen."""
     from ablator.edit import search as search_mod
 
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
@@ -1867,17 +1866,17 @@ def test_r3_c2_refinement_pruned_trial_excluded_from_selectable(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 9. Dual-review R4 regression tests (_gate_record per-mode degeneration &
+# 9. Regression tests (_gate_record per-mode degeneration &
 #    capability under precomputed & resident, shape search multi_mode fields,
 #    fast-gate top-level tf_divergence_not_read)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("base_reading_mode", ["precomputed", "resident"])
-def test_r4_e2e_multimode_degeneration_and_capability_gates_do_not_raise_base_not_read(
+def test_e2e_multimode_degeneration_and_capability_gates_do_not_raise_base_not_read(
     tmp_path, monkeypatch, base_reading_mode
 ):
-    """Claude R4 blocker: _gate_record must read degeneration & capability references inside _mode_context_scope."""
+    """_gate_record must read degeneration & capability references inside _mode_context_scope."""
     run_dir, data_root = _setup_multimode_run_dir(tmp_path / base_reading_mode, rank=1)
     cap_path = data_root / "capability" / "mini_en.jsonl"
     cap_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1913,8 +1912,8 @@ def test_r4_e2e_multimode_degeneration_and_capability_gates_do_not_raise_base_no
     assert edit["chosen_by_mode"]["on"].get("capability_ok") is True
 
 
-def test_r4_shape_search_multimode_fields_and_fast_gate_tf_not_read(monkeypatch):
-    """Claude R4 minors: shape search carries multi_mode/base_by_mode/chosen_by_mode; fast gate populates tf_divergence_not_read."""
+def test_shape_search_multimode_fields_and_fast_gate_tf_not_read(monkeypatch):
+    """Shape search carries multi_mode/base_by_mode/chosen_by_mode; fast gate populates tf_divergence_not_read."""
     plan = _make_thinking_plan(off_budget=8, on_budget=12)
     model = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.3})
     base = _TinyModeAwareEditModel(hidden=16, num_layers=2, mode_kl_scale={"off": 0.2, "on": 0.3})

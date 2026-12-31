@@ -55,3 +55,13 @@ def test_deterministic_audit_mode_rejects_unwired_moe_gemm_pad():
     with deterministic_audit_mode(True):
         assert is_deterministic_audit() is True
     assert is_deterministic_audit() is False
+
+
+def test_extract_rejects_negative_spectrum_permutations(tmp_path: Path):
+    run_dir = tmp_path / "run_neg_perm"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="spectrum-permutations"):
+        cli.main([
+            "extract", "--model", "org/m", "--run-dir", str(run_dir),
+            "--device", "cpu", "--spectrum-permutations", "-1",
+        ])

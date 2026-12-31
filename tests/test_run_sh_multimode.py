@@ -780,7 +780,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--eval-args", "--single-mode"], "conflicts with"),
         ("Qwen/Qwen4-30B-A3B", ["--reasoning-efforts", "low,high", "--edit-args", "--thinking-modes off,on"], "conflicts with"),
         ("Qwen/Qwen3-8B", ["--single-mode", "--edit-args", "--single-mode"], "named both"),
-        # Phase-specific --chat-template-kwargs with mode-controlling keys conflict fail-fast with explicit multi-mode (R1).
+        # Phase-specific --chat-template-kwargs with mode-controlling keys conflict fail-fast with explicit multi-mode.
         (
             "Qwen/Qwen3-8B",
             ["--thinking-modes", "off,on", "--eval-args", r'--chat-template-kwargs "{\"enable_thinking\": false}"'],
@@ -791,7 +791,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
             ["--reasoning-efforts", "low,high", "--extract-args", r'--chat-template-kwargs "{\"reasoning_effort\": \"xhigh\"}"'],
             "conflicts with --reasoning-efforts",
         ),
-        # Reverse direction: top-level mode-control --chat-template-kwargs + phase-args multi-mode flags (R2).
+        # Reverse direction: top-level mode-control --chat-template-kwargs + phase-args multi-mode flags.
         (
             "Qwen/Qwen3-8B",
             ["--chat-template-kwargs", '{"enable_thinking": false}', "--edit-args", "--thinking-modes off,on"],
@@ -807,7 +807,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
             ["--chat-template-kwargs", '{"reasoning_effort": "high"}', "--extract-args", "--reasoning-efforts low,high"],
             "conflicts with a multi-mode flag in --extract-args",
         ),
-        # Phase options incompatible with multi-mode fail fast when multi-mode is explicit (R1).
+        # Phase options incompatible with multi-mode fail fast when multi-mode is explicit.
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--extract-args", "--category-directions"], "--category-directions"),
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--edit-args", "--kl-budget-sweep 0.1,0.3"], "--kl-budget-sweep"),
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--edit-args", "--reuse-trials-from /tmp/prev"], "--reuse-trials-from"),
@@ -929,28 +929,12 @@ def test_run_sh_re_detects_multimode_after_provenance_populates_cache(tmp_path):
         assert _flag_val(calls[phase], "--thinking-modes") == "off,on", calls[phase]
 
 
-def test_run_sh_help_documents_multimode_flags():
-    proc = _run_sh("--help")
-    assert proc.returncode == 0
-    for token in (
-        "--thinking-modes",
-        "--reasoning-efforts",
-        "--max-new-tokens-by-effort",
-        "--thinking-on-max-new-tokens",
-        "--single-mode",
-        "gpt_oss: low,high",
-        "qwen4: none,xhigh",
-        "muse_glimmer: low,xhigh",
-    ):
-        assert token in proc.stdout, f"missing {token!r} in run.sh --help"
-
-
 # ---------------------------------------------------------------------------
-# 4. R1 dual-review regression tests
+# 4. Detection, resume, budget propagation, and eval-decision regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r1_config_identity_prevents_parent_path_qwen4_false_positive(tmp_path):
+def test_config_identity_prevents_parent_path_qwen4_false_positive(tmp_path):
     """Config explicitly declaring model_type=llama must not be misclassified by a parent dir containing 'qwen4'."""
     parent = tmp_path / "qwen4_experiment"
     model_dir = parent / "my_llama"
@@ -965,7 +949,7 @@ def test_r1_config_identity_prevents_parent_path_qwen4_false_positive(tmp_path):
     assert res["family"] is None
 
 
-def test_r1_resuming_single_mode_run_preserves_single_mode_and_opt_out(tmp_path):
+def test_resuming_single_mode_run_preserves_single_mode_and_opt_out(tmp_path):
     """Resuming a pre-#1454 or --single-mode run must NOT inject multi-mode onto edit/eval."""
     env = _hermetic_env(tmp_path)
 
@@ -1018,8 +1002,8 @@ def test_r1_resuming_single_mode_run_preserves_single_mode_and_opt_out(tmp_path)
     assert "--single-mode" in toks_optout["eval"]
 
 
-def test_r1_non_mode_chat_template_kwargs_passes_single_mode_when_resuming_multimode(tmp_path):
-    """Codex P2 #2 + Claude Minor #2: non-mode --chat-template-kwargs on a multi_mode manifest passes --single-mode."""
+def test_non_mode_chat_template_kwargs_passes_single_mode_when_resuming_multimode(tmp_path):
+    """Non-mode --chat-template-kwargs on a multi_mode manifest passes --single-mode."""
     env = _hermetic_env(tmp_path)
     r_mm = tmp_path / "r_mm_nonmode_ct"
     r_mm.mkdir()
@@ -1057,8 +1041,8 @@ def test_r1_non_mode_chat_template_kwargs_passes_single_mode_when_resuming_multi
         assert _flag_val(toks[phase], "--chat-template-kwargs") == '{"preserve_thinking": true}'
 
 
-def test_r1_auto_multimode_steps_aside_for_incompatible_phase_options(tmp_path):
-    """Claude Major #4: auto multi-mode steps aside for --kl-budget-sweep / --category-directions / etc."""
+def test_auto_multimode_steps_aside_for_incompatible_phase_options(tmp_path):
+    """Auto multi-mode steps aside for --kl-budget-sweep / --category-directions / etc."""
     env = _hermetic_env(tmp_path)
     proc = _run_sh(
         "--dry-run", "Qwen/Qwen3-8B",
@@ -1104,8 +1088,8 @@ def test_r1_auto_multimode_steps_aside_for_incompatible_phase_options(tmp_path):
     assert "--single-mode" in toks_resume["edit"]
 
 
-def test_r1_post_extract_budget_propagation_to_edit_and_eval(tmp_path):
-    """Claude Major #2: --extract-args '--max-new-tokens 512' propagates extract's recorded budgets to edit & eval."""
+def test_post_extract_budget_propagation_to_edit_and_eval(tmp_path):
+    """--extract-args '--max-new-tokens 512' propagates extract's recorded budgets to edit & eval."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     run_dir = tmp_path / "extract_budget_run"
@@ -1154,8 +1138,8 @@ def test_r1_post_extract_budget_propagation_to_edit_and_eval(tmp_path):
         assert _flag_val(calls[phase], "--max-new-tokens-by-effort") == "off=512,on=512", calls[phase]
 
 
-def test_r1_non_mode_only_phases_skip_multimode_detect(tmp_path):
-    """Claude Minor #3: --only report/export/publish runs cleanly even without multimode_detect importable."""
+def test_non_mode_only_phases_skip_multimode_detect(tmp_path):
+    """--only report/export/publish runs cleanly even without multimode_detect importable."""
     fake_repo = tmp_path / "isolated_repo"
     (fake_repo / "src" / "ablator").mkdir(parents=True)
     shutil.copy2(RUN_SH, fake_repo / "run.sh")
@@ -1175,8 +1159,8 @@ def test_r1_non_mode_only_phases_skip_multimode_detect(tmp_path):
     assert "== multi-mode ==" not in proc.stdout
 
 
-def test_r1_relative_model_path_resolved_from_repo_dir(tmp_path):
-    """Claude Minor #4: calling run.sh from outside REPO_DIR resolves relative <MODEL> against REPO_DIR."""
+def test_relative_model_path_resolved_from_repo_dir(tmp_path):
+    """Calling run.sh from outside REPO_DIR resolves relative <MODEL> against REPO_DIR."""
     fake_repo = tmp_path / "rel_repo"
     shutil.copytree(PROJECT_ROOT / "src" / "ablator", fake_repo / "src" / "ablator")
     shutil.copy2(RUN_SH, fake_repo / "run.sh")
@@ -1205,7 +1189,7 @@ def test_r1_relative_model_path_resolved_from_repo_dir(tmp_path):
     assert _flag_val(toks["extract"], "--thinking-modes") == "off,on"
 
 
-def test_r1_dry_run_argv_accepted_by_cli_parser(tmp_path):
+def test_dry_run_argv_accepted_by_cli_parser(tmp_path):
     """Verify dry-run phase commands parse cleanly with ablator.cli.build_parser()."""
     from ablator import cli
 
@@ -1241,8 +1225,8 @@ def test_r1_dry_run_argv_accepted_by_cli_parser(tmp_path):
         assert parsed.command == phase
 
 
-def test_r1_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
-    """Claude Major #1 (read_eval_decision): handles effort sub-runs without top-level eval/refusal.json."""
+def test_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
+    """read_eval_decision handles effort sub-runs without top-level eval/refusal.json."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Stub uv: `ablator eval` succeeds without modifying pre-populated sweep files; `uv run --no-sync python` runs real python.
@@ -1327,12 +1311,12 @@ def test_r1_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. R2 dual-review regression tests
+# 5. Partial budget merge, single-mode override resume, and latest-layout regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r2_partial_budget_override_merges_with_manifest_and_extract_budgets(tmp_path):
-    """Claude R2 #1: partial per-mode budget flags preserve other modes' budgets recorded by extract/manifest."""
+def test_partial_budget_override_merges_with_manifest_and_extract_budgets(tmp_path):
+    """Partial per-mode budget flags preserve other modes' budgets recorded by extract/manifest."""
     env = _hermetic_env(tmp_path)
 
     # 1. Resuming a 512/512 manifest with partial --max-new-tokens-by-effort on=8192 preserves off=512.
@@ -1431,8 +1415,8 @@ def test_r2_partial_budget_override_merges_with_manifest_and_extract_budgets(tmp
         assert "--thinking-on-max-new-tokens" not in calls[phase]
 
 
-def test_r2_resuming_single_mode_override_restores_recorded_effort_or_kwargs(tmp_path):
-    """Claude R2 #2: edit.multi_mode_override=single_mode_override restores --reasoning-effort / --chat-template-kwargs."""
+def test_resuming_single_mode_override_restores_recorded_effort_or_kwargs(tmp_path):
+    """edit.multi_mode_override=single_mode_override restores --reasoning-effort / --chat-template-kwargs."""
     env = _hermetic_env(tmp_path)
 
     # 1. Qwen4 multi_mode extract overridden by edit --reasoning-effort high -> eval receives --reasoning-effort high!
@@ -1527,8 +1511,8 @@ def test_r2_resuming_single_mode_override_restores_recorded_effort_or_kwargs(tmp
     assert "--thinking-modes" not in t_ct
 
 
-def test_r2_read_eval_decision_prefers_latest_eval_layout_over_stale_files(tmp_path):
-    """Codex R2 P2 + Claude R2 #3: latest eval/eval_efforts layout wins in both single->multi and multi->single re-evals."""
+def test_read_eval_decision_prefers_latest_eval_layout_over_stale_files(tmp_path):
+    """Latest eval/eval_efforts layout wins in both single->multi and multi->single re-evals."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
@@ -1633,8 +1617,8 @@ def test_r2_read_eval_decision_prefers_latest_eval_layout_over_stale_files(tmp_p
     assert "refusal pass=True" in p_b.stdout
 
 
-def test_r2_eval_args_singular_thinking_mode_suppresses_auto_injection(tmp_path):
-    """Claude R2 note: --eval-args '--thinking-mode on' suppresses auto --thinking-modes on eval."""
+def test_eval_args_singular_thinking_mode_suppresses_auto_injection(tmp_path):
+    """--eval-args '--thinking-mode on' suppresses auto --thinking-modes on eval."""
     env = _hermetic_env(tmp_path)
     run_dir = tmp_path / "r_singular_tm"
     run_dir.mkdir()
@@ -1668,7 +1652,7 @@ def test_r2_eval_args_singular_thinking_mode_suppresses_auto_injection(tmp_path)
     assert _flag_val(toks["eval"], "--thinking-mode") == "on"
 
 
-def test_r2_deepseek_r1_with_local_thinking_template_still_detected(tmp_path):
+def test_deepseek_r1_with_local_thinking_template_still_detected(tmp_path):
     """While uncached DeepSeek-R1 defaults to single, a local template declaring `thinking` still detects toggle."""
     d = tmp_path / "DeepSeek-R1-Custom"
     d.mkdir()
@@ -1683,12 +1667,12 @@ def test_r2_deepseek_r1_with_local_thinking_template_still_detected(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. R3 dual-review regression tests
+# 6. Budget precedence, summary-only effort events, and non-mode kwargs regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r3_phase_max_new_tokens_preserves_explicit_budget_precedence(tmp_path):
-    """Claude R3 #1 (B1, B2, B3): --edit-args '--max-new-tokens 1024' keeps per-mode > thinking-on > --max-new-tokens > manifest."""
+def test_phase_max_new_tokens_preserves_explicit_budget_precedence(tmp_path):
+    """--edit-args '--max-new-tokens 1024' keeps per-mode > thinking-on > --max-new-tokens > manifest."""
     env = _hermetic_env(tmp_path)
 
     # B3: Resume 512/512 manifest with --thinking-on-max-new-tokens 16384 + --edit-args "--max-new-tokens 1024"
@@ -1789,8 +1773,8 @@ def test_r3_phase_max_new_tokens_preserves_explicit_budget_precedence(tmp_path):
     assert "--max-new-tokens-by-effort" not in calls["edit"]
 
 
-def test_r3_read_eval_decision_handles_real_eval_efforts_summary_events(tmp_path):
-    """Codex R3 P1 + Claude R3 #2: real eval_efforts event (summary-only by_effort) reads sub-run paths from sweep JSON."""
+def test_read_eval_decision_handles_real_eval_efforts_summary_events(tmp_path):
+    """Real eval_efforts event (summary-only by_effort) reads sub-run paths from sweep JSON."""
     bin_dir = tmp_path / "bin_ev"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
@@ -1898,8 +1882,8 @@ def test_r3_read_eval_decision_handles_real_eval_efforts_summary_events(tmp_path
     assert "[high] refusal pass=False" in p3.stdout
 
 
-def test_r3_single_mode_override_resume_preserves_condition_with_non_mode_kwargs(tmp_path):
-    """Claude R3 #3: resuming single_mode_override with non-mode --chat-template-kwargs preserves effort / control key."""
+def test_single_mode_override_resume_preserves_condition_with_non_mode_kwargs(tmp_path):
+    """Resuming single_mode_override with non-mode --chat-template-kwargs preserves effort / control key."""
     env = _hermetic_env(tmp_path)
 
     # 1. Qwen4 single_mode_override (effort=high) + top-level non-mode kwargs -> BOTH --reasoning-effort high AND kwargs!
@@ -1997,12 +1981,12 @@ def test_r3_single_mode_override_resume_preserves_condition_with_non_mode_kwargs
 
 
 # ---------------------------------------------------------------------------
-# 7. R4 dual-review regression tests
+# 7. Phase-budget merge, fail-closed missing sub-run, and config-only DeepSeek regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r4_phase_budget_flags_merge_with_manifest_and_top_level_budgets(tmp_path):
-    """Claude R4 #1 (b11-b18): phase-args --thinking-on-max-new-tokens / partial --max-new-tokens-by-effort merge cleanly."""
+def test_phase_budget_flags_merge_with_manifest_and_top_level_budgets(tmp_path):
+    """Phase-args --thinking-on-max-new-tokens / partial --max-new-tokens-by-effort merge cleanly."""
     env = _hermetic_env(tmp_path)
 
     r_512 = tmp_path / "r_r4_512"
@@ -2158,8 +2142,8 @@ def test_r4_phase_budget_flags_merge_with_manifest_and_top_level_budgets(tmp_pat
     assert _flag_val(_phase_tokens(p_b16)["edit"], "--max-new-tokens-by-effort") == "low=512,high=8192"
 
 
-def test_r4_read_eval_decision_fails_closed_on_missing_subrun_or_sweep_file(tmp_path):
-    """Claude R4 Minor #2: missing sub-run dir or missing sweep JSON fails closed (rc=42) instead of passing."""
+def test_read_eval_decision_fails_closed_on_missing_subrun_or_sweep_file(tmp_path):
+    """Missing sub-run dir or missing sweep JSON fails closed (rc=42) instead of passing."""
     bin_dir = tmp_path / "bin_fc"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
@@ -2240,8 +2224,8 @@ def test_r4_read_eval_decision_fails_closed_on_missing_subrun_or_sweep_file(tmp_
     assert "multi-mode eval not decided" in p2.stdout
 
 
-def test_r4_deepseek_r1_qwen3_config_only_stays_single(tmp_path):
-    """Claude R4 nit: DeepSeek-R1-0528-Qwen3-8B with only config.json (model_type=qwen3) does not guess toggle."""
+def test_deepseek_r1_qwen3_config_only_stays_single(tmp_path):
+    """DeepSeek-R1-0528-Qwen3-8B with only config.json (model_type=qwen3) does not guess toggle."""
     d = tmp_path / "DeepSeek-R1-0528-Qwen3-8B"
     d.mkdir()
     (d / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")

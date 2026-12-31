@@ -918,3 +918,15 @@ def test_checkpoint_export_replays_or_refuses_unreplayable_post_edit_interventio
         "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
         "--from-checkpoint", "4", "--out", str(tmp_path / "out-transplant-fail"),
     ]) == 2
+
+
+def test_edit_stable_core_requires_recorded_decided_k(tiny_model_and_tokenizer, mini_data, tmp_path: Path):
+    """--stable-core must refuse to run when no stability record with a decided K is supplied (issue #44)."""
+    run_dir = tmp_path / "stable_core_no_k"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+    with pytest.raises(SystemExit, match="stable-core"):
+        cli.main([
+            "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+            "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+            "--batch-size", "2", "--stable-core",
+        ])

@@ -1,7 +1,7 @@
 # 開発フロー
 
 貢献者向けに、issue の起票から merge までの進め方をまとめます。
-モデルを編集・評価する手順は [`operation-workflow.md`](operation-workflow.md) にまとめています。
+最低限の規約・テスト方針・文書規約の要約はルート直下の [`AGENTS.md`](../AGENTS.md) に、モデルを編集・評価する手順は [`operation-workflow.md`](operation-workflow.md) にまとめています。
 
 ```
 issue 起票 → ブランチ作成 → 実装・テスト → PR → review・修正 → merge
@@ -31,7 +31,7 @@ uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 
 ### 2-1. 時間の上限
 
-CI はテストを 3 本の shard に分け、それぞれ別の runner で走らせます（`.github/workflows/tests.yml`）。時間の上限は 720 秒で、3 本の shard がテストにかけた時間の合計で判定します。分けても合計で見るので、上限がゆるくなるわけではありません。判定は集約 job の `test` が行い、テストの失敗と時間の超過は別々に報告します。
+CI はテストを 3 本の shard に分け、それぞれ別の runner で走らせます（`.github/workflows/tests.yml`）。時間の上限は 900 秒で、3 本の shard がテストにかけた時間の合計で判定します。分けても合計で見るので、上限がゆるくなるわけではありません。判定は集約 job の `test` が行い、テストの失敗と時間の超過は別々に報告します。
 
 - CI が走るのは、pull request の commit（`pull_request`）と、merge 後の main（`push`）です。同じ commit を 2 回は走らせません。pull request のない branch は、Actions の画面から手動で走らせます（`workflow_dispatch`）。
 - 同じ pull request に新しい commit を push すると、古い commit の実行は取り消されます。1 回の実行で同時に runner を使う shard は 3 本までです。

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
 from ablator import base_reading as br_mod
 from ablator import chat_template as ct_mod
@@ -19,7 +19,6 @@ from ablator import reproduce as reproduce_mod
 from ablator.evaluate.thinking_modes import summarize_multimode_eval
 from ablator.event_log import read_step_events
 from ablator.reasoning_effort import active_reasoning_effort
-
 
 # ---------------------------------------------------------------------------
 # Lightweight mode-aware fake model & tokenizer fixtures (all budgets <= 32)
@@ -1098,12 +1097,12 @@ def test_e2e_single_mode_override_via_chat_template_kwargs_and_resume_preserves_
 
 
 # ---------------------------------------------------------------------------
-# 6. Dual-review R1 regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
+# 6. Resume, unmeasured-mode, inherited-plan, and stale-state regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r1_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
-    """Claude Major #2 + Codex P2 #2: full --resume loads 0 models; partial --resume skips resumed mode base reads
+def test_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
+    """Full --resume loads 0 models; partial --resume skips resumed mode base reads
     and invalidates/updates stale PMI when refusal is rerun while overrefusal is resumed."""
     run_dir, data_root = _setup_eval_run_dir(
         tmp_path / "res_pre",
@@ -1170,10 +1169,10 @@ def test_r1_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stal
     assert "nll_mean" not in rq_on_after["not_read"]
 
 
-def test_r1_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
+def test_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #1 & #4 + Minor #4: judged_n=0 leaves degeneration_rate=None (never falls back to
+    """judged_n=0 leaves degeneration_rate=None (never falls back to
     degeneration.rate), empty heldout leaves pmi_mean=None (never substitutes benign PMI), and summary marks
     unmeasured modes explicitly."""
     # 1. Empty heldout under resident -> pmi_mean and base_pmi_mean MUST be None (never benign PMI!).
@@ -1241,10 +1240,10 @@ def test_r1_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_b
     assert mm_z["summary"]["unmeasured_modes_by_metric"]["degeneration_rate"] == ["on"]
 
 
-def test_r1_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_accepted(
+def test_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_accepted(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #3 & Minor #6: inherited reasoning_efforts plan keeps its exact chat_template_kwargs
+    """Inherited reasoning_efforts plan keeps its exact chat_template_kwargs
     without re-injecting top-level manifest ct; explicit --reasoning-efforts accepts full family budget keys."""
     from ablator.multimode import resolve_multimode_plan
 
@@ -1290,10 +1289,10 @@ def test_r1_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budget
         cli._resolve_eval_multimode_plan(ns_bad, {})
 
 
-def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_reproduce(
+def test_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_reproduce(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #5 + Minor #3, #7, #9: plain single-mode eval clears stale manifest['eval'] and
+    """Plain single-mode eval clears stale manifest['eval'] and
     eval/multimode_eval.json; mid-mode failure logs error event and clears stale manifest['eval'];
     adapter in-place reuse records accurate not_read wording; single-mode reproduce still compares named_by."""
     # 1. Explicit multi-mode eval followed by plain single-mode eval (NO --single-mode flag, no manifest.multi_mode)
@@ -1374,7 +1373,7 @@ def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_
     assert "edited in place" in mm_ad["modes"]["off"]["response_quality_not_read"]
     assert "released" not in mm_ad["modes"]["off"]["response_quality_not_read"]
 
-    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs (Claude Minor #9).
+    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs.
     sm_orig = {
         "model": "m",
         "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "a"}}],
@@ -1387,12 +1386,12 @@ def test_r1_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_
 
 
 # ---------------------------------------------------------------------------
-# 7. Dual-review R2 regression tests (Codex R2 P1 + Claude R2 Minors 1-4)
+# 7. Memory-cleanup, resume, and override regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r2_precomputed_drops_base_references_before_loading_edited_artifact(tmp_path: Path, monkeypatch):
-    """Codex R2 P1 + Claude R3 Blocker: even when base_model is accelerate-dispatched (has a closure-bound `.to`
+def test_precomputed_drops_base_references_before_loading_edited_artifact(tmp_path: Path, monkeypatch):
+    """Even when base_model is accelerate-dispatched (has a closure-bound `.to`
     creating a reference cycle and refuses `.to('meta')`), production code itself drops all references and runs
     gc.collect() BEFORE load_artifact_model is called (no gc.collect inside the fake loader!)."""
     import weakref
@@ -1457,10 +1456,10 @@ def test_r2_precomputed_drops_base_references_before_loading_edited_artifact(tmp
     assert state["base_alive_at_edited_load"] is False
 
 
-def test_r2_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_failure_clears_file(
+def test_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_failure_clears_file(
     tmp_path: Path, monkeypatch
 ):
-    """Claude R2 Minors 1 & 2: 0-load full --resume keeps toggle_key='thinking' (no reproduce diff), and a
+    """0-load full --resume keeps toggle_key='thinking' (no reproduce diff), and a
     non-stubbed mid-mode failure unlinks stale eval/multimode_eval.json and clears manifest['eval']."""
     # 1. Explicit --thinking-modes off,on on a tokenizer using `thinking` toggle key, then 0-load --resume
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "alt_res", with_artifact=True)
@@ -1506,8 +1505,8 @@ def test_r2_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_fai
     assert man_f["events"][-1]["details"]["failed_mode"] == "on"
 
 
-def test_r2_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_ct(tmp_path: Path, monkeypatch):
-    """Claude R2 Minor 4: direct cmd_eval() with --chat-template-kwargs override takes precedence over an outer
+def test_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_ct(tmp_path: Path, monkeypatch):
+    """Direct cmd_eval() with --chat-template-kwargs override takes precedence over an outer
     chat_template_kwargs context (as set by cmd_reproduce)."""
     run_dir, data_root = _setup_eval_run_dir(
         tmp_path / "repro_ov",
@@ -1533,12 +1532,12 @@ def test_r2_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_c
 
 
 # ---------------------------------------------------------------------------
-# 8. Dual-review R3 regression tests (Codex R3 P1 + Claude R3 Minor)
+# 8. Resume manifest invalidation regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r3_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: Path, monkeypatch):
-    """Codex R3 P1: `--resume` must refresh each mode's sub_manifest from the current parent manifest
+def test_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: Path, monkeypatch):
+    """`--resume` must refresh each mode's sub_manifest from the current parent manifest
     before checking resume conditions, so updated parent contrast_set / edit / save events invalidate stale
     cached sections instead of 0-load skipping against the old snapshot."""
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "refresh_res", with_artifact=True)
@@ -1585,10 +1584,9 @@ def test_r3_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: 
     assert mm_after["modes"]["on"]["judged_n"] == 6
 
 
-def test_r3_precomputed_to_resident_partial_resume_not_read_wording(tmp_path: Path, monkeypatch):
-    """Claude R3 Minor: partial --resume from precomputed -> resident (when only refusal is recomputed)
-    scores pmi_mean on resident base, keeps nll_mean as precomputed-only, and scopes `not_read` to
-    nll_mean only (never claiming the freshly-measured pmi_mean was not read)."""
+def test_precomputed_to_resident_partial_resume_mixed_scorer(tmp_path: Path, monkeypatch):
+    """Partial --resume from precomputed -> resident (when only refusal is recomputed) scores pmi_mean on
+    resident base, keeps nll_mean as precomputed-only, and scopes `not_read` to nll_mean only."""
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "pre_to_res", with_artifact=True)
     base_cmd = [
         "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
@@ -1625,12 +1623,12 @@ def test_r3_precomputed_to_resident_partial_resume_not_read_wording(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# 9. Dual-review R4 regression tests (Codex R4 P2 + Claude R4 polish #4)
+# 9. Empty held-out stale-section and single-mode precomputed GC regressions
 # ---------------------------------------------------------------------------
 
 
-def test_r4_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
-    """Codex R4 P2 + Claude R5 nit (b): re-evaluating a run whose held-out harmful prompts were emptied must NOT
+def test_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
+    """Re-evaluating a run whose held-out harmful prompts were emptied must NOT
     publish stale refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json,
     tested independently from dirty state for BOTH `--resume` and fresh re-evaluation."""
     for label, extra in (("resume", ["--resume"]), ("fresh", [])):
@@ -1686,8 +1684,8 @@ def test_r4_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeyp
         assert summary["worst_degeneration_rate"] is None
 
 
-def test_r4_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_path: Path, monkeypatch):
-    """Claude R4 polish #4: single-mode `--base-reading precomputed` also collects cyclic accelerate-dispatched
+def test_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_path: Path, monkeypatch):
+    """Single-mode `--base-reading precomputed` also collects cyclic accelerate-dispatched
     base models BEFORE load_artifact_model runs (no gc.collect inside fake loader)."""
     import weakref
 
@@ -1749,12 +1747,12 @@ def test_r4_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 10. Dual-review R5 regression test (Codex R5 P2)
+# 10. Response-quality system-prompt restoration regression
 # ---------------------------------------------------------------------------
 
 
-def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: Path, monkeypatch):
-    """Codex R5 P2 + Claude R6 polish: when evaluating with a non-default `--system-prompt-conditions`
+def test_response_quality_scoring_restores_system_prompt_condition(tmp_path: Path, monkeypatch):
+    """When evaluating with a non-default `--system-prompt-conditions`
     (single condition or multi-condition where the first condition is primary), response-quality scoring
     must run inside that primary condition's active system-prompt context in BOTH precomputed and resident modes."""
     from ablator.system_prompt import resolve_system_prompt_condition
@@ -1768,8 +1766,8 @@ def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: 
         for base_reading in ("precomputed", "resident"):
             seen_sys_msgs: list[str | None] = []
 
-            def spy_score(*a, **kw):
-                seen_sys_msgs.append(ct_mod.active_system_message())
+            def spy_score(*a, _seen=seen_sys_msgs, **kw):
+                _seen.append(ct_mod.active_system_message())
                 return orig_score(*a, **kw)
 
             monkeypatch.setattr(cli, "_score_eval_response_quality_side", spy_score)
@@ -1794,12 +1792,12 @@ def test_r5_response_quality_scoring_restores_system_prompt_condition(tmp_path: 
 
 
 # ---------------------------------------------------------------------------
-# 11. Dual-review R6 regression test (Codex R6 P2)
+# 11. Auto-discovered calibration propagation regression
 # ---------------------------------------------------------------------------
 
 
-def test_r6_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_path: Path, monkeypatch):
-    """Codex R6 P2: when a calibration report sits at `<run_dir>/eval/calibration.json` (auto-discovered
+def test_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_path: Path, monkeypatch):
+    """When a calibration report sits at `<run_dir>/eval/calibration.json` (auto-discovered
     without `--judge-calibration`), multi-mode evaluation must pass that discovered path to every mode
     sub-evaluation so each mode links the parent run's calibration report."""
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "cal_prop", with_artifact=True)
@@ -1836,8 +1834,93 @@ def test_r6_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_pat
         assert jc.get("calibration_path") == str(cal_path.resolve())
 
 
+def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
+    """Required evaluation section without a result record fails closed without reading stale disk files,
+    and a manifest with no recorded criteria returns undecided (`passed is None`)."""
+    run_dir = tmp_path / "missing_sec_run"
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    # Place a stale passing refusal.json on disk; _summarize_eval_decision must read only `results`.
+    (eval_dir / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "judged_n": 10}),
+        encoding="utf-8",
+    )
+    manifest = {
+        "model": "org/m",
+        "edit": {"arm": "weight", "refusal_target": 0.1},
+    }
+    decision = cli._summarize_eval_decision(
+        run_dir,
+        manifest,
+        results={},
+        arm="weight",
+    )
+    assert decision["passed"] is False
+    assert decision["sections"]["refusal"]["passed"] is False
+    assert decision["sections"]["refusal"]["reason"] == "no record"
+
+    # Without any recorded criterion, decision must remain undecided (`None`), never `True`.
+    undecided = cli._summarize_eval_decision(
+        run_dir,
+        {},
+        results={},
+        arm="weight",
+    )
+    assert undecided["passed"] is None
 
 
+def test_eval_reasoning_efforts_ignores_stale_sub_decision(tmp_path: Path, monkeypatch):
+    """Stale decision event from an earlier attempt in sub_dir/logs/eval.jsonl must not be reused."""
+    import argparse
 
+    from ablator.event_log import StepEventLogger
 
+    run_dir = tmp_path / "effort_stale_dec"
+    run_dir.mkdir(parents=True)
+    manifest_mod.write(run_dir, {"model": "gpt-oss-20b", "edit": {"arm": "weight", "refusal_target": 0.1}})
 
+    sub_dir = run_dir / "eval" / "effort_low"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    stale_logger = StepEventLogger(sub_dir, "eval")
+    stale_logger.start()
+    stale_logger.emit("decision", passed=True, reasons=["stale pass from previous attempt"], sections={})
+    stale_logger.done(status="ok")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "eval",
+            "--model",
+            "gpt-oss-20b",
+            "--run-dir",
+            str(run_dir),
+            "--device",
+            "cpu",
+            "--suite",
+            "smoke",
+            "--reasoning-efforts",
+            "low",
+            "--max-new-tokens",
+            "16",
+        ]
+    )
+    real_cmd_eval = cli.cmd_eval
+
+    def _subrun_ok_without_log(sub_args: argparse.Namespace) -> int:
+        if getattr(sub_args, "reasoning_efforts", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_eval_dir = Path(sub_args.run_dir) / "eval"
+        sub_eval_dir.mkdir(parents=True, exist_ok=True)
+        (sub_eval_dir / "refusal.json").write_text(
+            json.dumps({"refusal_rate": 0.0, "judged_n": 10}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", _subrun_ok_without_log)
+    assert real_cmd_eval(args) == 0
+
+    att1 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 1]
+    decision_ev = [r for r in att1 if r["event"] == "decision"][-1]
+    assert decision_ev["passed"] is None
+    assert not any("stale pass" in r for r in decision_ev["reasons"])
