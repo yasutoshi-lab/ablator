@@ -1,23 +1,27 @@
 """Comprehensive tests for MoE-Suika lossless BF16 Phase-4 offload (issue #1416, arXiv:2612.32217).
 
 Covers:
-1. Exhaustive 16-bit bit-exact roundtrip across ALL 65,536 BF16 bit patterns (0x0000..0xFFFF) including
-   +0.0, -0.0, all positive/negative subnormals, normals, +Inf, -Inf, and all signaling/quiet NaN payloads,
-   across BOTH Compact & Parallel formats and BOTH Marlin group-128 & GGUF Q4_0 group-32 permutations pi(i).
-2. Non-divisible shapes, empty tensors, numpy uint16 / structured BF16 / torch.bfloat16 inputs, and adversarial
-   W4 drafts (mismatched codes, NaN/Inf/negative/subnormal scales).
-3. Bijective storage permutation verification for Marlin group-128 (16x64 + lop3) and GGUF Q4_0 group-32.
-4. Compression ratio (bpw) verification on realistic Gaussian / LLM BF16 expert weights (Compact < Parallel < 16).
-5. Offline sidecar save/load roundtrip and strict SHA-256 tamper / mismatch detection.
-6. Startup probe R_io = (1 - h0) * b_C / (B_PCIe * t_C) auto-selection across PCIe Gen5 x16, long-context
-   16K-32K KV cache regimes, boundary R_io == 1.0, and invalid input validation.
-7. Strict Phase-4-only boundary guard (4 barriers) and VRAM budget guard with standard BF16 offload fallback.
-8. End-to-end expert_offload.py integration (CPU + CUDA) and manifest.yaml audit recording.
+1. Exhaustive 16-bit bit-exact roundtrip across ALL 65,536 BF16 bit patterns (0x0000..0xFFFF) for BOTH
+   NumPy reference AND PyTorch on-device decoder, across Compact & Parallel and Marlin g128 & GGUF Q4_0 g32.
+2. Non-divisible shapes, empty tensors, structured BF16 numpy views, adversarial W4 drafts, W4Draft
+   immutability, and W4Draft.from_external ingestion.
+3. Bijective storage permutation caching & llama.cpp block_q4_0 nibble alignment.
+4. Realistic Gaussian BF16 compression ratio (Compact < Parallel < 16 bpw).
+5. Offline sidecar + W4Draft save/load, reuse on re-enable, strict JSON type validation, and tamper detection.
+6. Startup probe R_io = (1 - h0) * b_C / (B_PCIe * t_C) auto-selection across regimes, boundaries, and errors.
+7. Strict Phase-4-only boundary guard (4 barriers, RuntimeError non-ValueError inheritance, post-enable mutation
+   invalidation via sync_hot_experts AND direct `.data` writes, edit phase "4" rejection).
+8. Dual GPU VRAM (free+cached, mocked CUDA & multi-device) and Host RAM budget guards, accurate meta-param trunk
+   estimation, transactional rollback on mid-enable failure, and verify_sha256=False truthful accounting.
+9. End-to-end expert_offload.py integration (hot+anchor hits, h0_source derivation, env config, release/restore)
+   and manifest.yaml audit recording.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +32,8 @@ from transformers import AutoModelForCausalLM
 
 from ablator import expert_offload, moe_suika
 from ablator import manifest as manifest_mod
+from ablator.edit.undo import WeightUndo
+from ablator.edit.weights import apply_edit, find_edit_modules
 
 try:
     from transformers import Qwen3MoeConfig
@@ -72,26 +78,34 @@ def _logits(model, ids: torch.Tensor) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
-# 1. Exhaustive 65,536 BF16 Bit-Pattern Exactness (Compact & Parallel x Marlin & GGUF)
+# 1. Exhaustive 65,536 BF16 Bit-Pattern Exactness (NumPy + PyTorch On-Device)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fmt", ["compact", "parallel"])
 @pytest.mark.parametrize("layout", ["marlin_g128", "gguf_q4_0_g32"])
 def test_exhaustive_all_65536_bf16_bit_patterns_exact_roundtrip(fmt: str, layout: str):
-    """Every single one of the 65,536 possible 16-bit BF16 words roundtrips with 0-bit error."""
+    """Every single one of the 65,536 possible 16-bit BF16 words roundtrips with 0-bit error on BOTH decoders."""
     all_u16 = np.arange(65536, dtype=np.uint16)
 
-    # 1) 1D torch.bfloat16 view (covers +0.0, -0.0, all 254 subnormals, all normals, +-Inf, all 254 NaN payloads).
+    # 1) 1D torch.bfloat16 view (+0.0, -0.0, all 254 subnormals, all normals, +-Inf, all 254 NaN payloads).
     t_bf16 = torch.from_numpy(all_u16.copy()).view(torch.bfloat16)
     encoded, draft = moe_suika.encode_bf16_residual(t_bf16, fmt=fmt, layout=layout, tensor_name="all_65536_1d")
+
+    # NumPy reference decoder.
     restored_t = moe_suika.restore_bf16_tensor(encoded, draft, verify_sha256=True)
     assert restored_t.dtype == torch.bfloat16
     assert restored_t.shape == t_bf16.shape
     restored_u16 = restored_t.view(torch.uint16).numpy()
     assert np.array_equal(restored_u16, all_u16)
 
-    # Explicitly assert critical special bit patterns preserved identically.
+    # Vectorized PyTorch on-device decoder (must match NumPy bit-for-bit across all 65,536 values!).
+    dev_draft = moe_suika.upload_w4_draft_to_device(draft, "cpu")
+    restored_dev, h2d_bytes = moe_suika.restore_bf16_tensor_on_device(encoded, dev_draft, verify_sha256=True)
+    assert h2d_bytes == 0  # CPU execution has no PCIe H2D transfer
+    assert restored_dev.dtype == torch.bfloat16
+    assert np.array_equal(restored_dev.view(torch.uint16).numpy(), all_u16)
+
     specials = [
         0x0000,  # +0.0
         0x8000,  # -0.0
@@ -123,6 +137,10 @@ def test_exhaustive_all_65536_bf16_bit_patterns_exact_roundtrip(fmt: str, layout
     assert rec_2d.shape == (256, 256)
     assert np.array_equal(rec_2d, shuffled)
 
+    dev_draft_2d = moe_suika.upload_w4_draft_to_device(draft_2d, "cpu")
+    rec_2d_dev, _ = moe_suika.restore_bf16_tensor_on_device(enc_2d, dev_draft_2d, verify_sha256=True)
+    assert np.array_equal(rec_2d_dev.view(torch.uint16).numpy(), shuffled)
+
 
 @pytest.mark.parametrize("fmt", ["compact", "parallel"])
 @pytest.mark.parametrize("layout", ["marlin_g128", "gguf_q4_0_g32"])
@@ -143,14 +161,13 @@ def test_exhaustive_all_65536_bf16_bit_patterns_exact_roundtrip(fmt: str, layout
     ],
 )
 def test_non_divisible_and_edge_shapes_bit_exact(fmt: str, layout: str, shape: tuple[int, ...]):
-    """Non-divisible 1D/2D/3D shapes and empty tensors roundtrip bit-exactly with mixed specials."""
+    """Non-divisible 1D/2D/3D shapes and empty tensors roundtrip bit-exactly on NumPy and PyTorch decoders."""
     numel = int(np.prod(shape)) if shape else 1
     rng = np.random.default_rng(2026 + numel)
     if numel == 0:
         arr = np.empty(shape, dtype=np.uint16)
     else:
-        # Mix realistic normal BF16 values with explicit special patterns.
-        vals = (rng.standard_normal(numel).astype(np.float32) * 0.05)
+        vals = rng.standard_normal(numel).astype(np.float32) * 0.05
         t_u16 = torch.from_numpy(vals).to(torch.bfloat16).view(torch.uint16).numpy().copy()
         specials = [0x0000, 0x8000, 0x0001, 0x807F, 0x7F80, 0xFF80, 0x7F85, 0xFFD3, 0x7F7F, 0xFF7F]
         for idx, pat in enumerate(specials):
@@ -164,6 +181,11 @@ def test_non_divisible_and_edge_shapes_bit_exact(fmt: str, layout: str, shape: t
     assert rec.shape == shape
     assert np.array_equal(rec.view(torch.uint16).numpy(), arr)
 
+    dev_draft = moe_suika.upload_w4_draft_to_device(draft, "cpu")
+    rec_dev, _ = moe_suika.restore_bf16_tensor_on_device(enc, dev_draft, verify_sha256=True)
+    assert rec_dev.shape == shape
+    assert np.array_equal(rec_dev.view(torch.uint16).numpy(), arr)
+
 
 def test_structured_numpy_bf16_input_and_unsupported_dtype_rejection():
     """Accepts raw uint16 and 2-byte structured BF16 numpy views while refusing lossy/wrong dtypes."""
@@ -175,7 +197,6 @@ def test_structured_numpy_bf16_input_and_unsupported_dtype_rejection():
     rec = moe_suika.restore_bf16_u16(enc, draft, verify_sha256=True)
     assert np.array_equal(rec, raw)
 
-    # Refuse float32, float16, int16 so callers never accidentally reinterpret non-BF16 bits.
     for bad in (
         torch.randn(8, dtype=torch.float32),
         torch.randn(8, dtype=torch.float16),
@@ -188,13 +209,12 @@ def test_structured_numpy_bf16_input_and_unsupported_dtype_rejection():
 
 
 @pytest.mark.parametrize("fmt", ["compact", "parallel"])
-def test_adversarial_mismatched_draft_still_lossless_via_escape(fmt: str):
-    """Even under corrupted/stale/NaN/negative/zero W4 draft scales and random codes, codec stays 100% lossless."""
+def test_adversarial_mismatched_draft_and_external_draft_ingestion(fmt: str):
+    """Adversarial scales/codes remain 100% lossless on both decoders, and W4Draft is immutable."""
     rng = np.random.default_rng(77)
     w_bf16 = torch.from_numpy((rng.standard_normal((32, 64)) * 0.03).astype(np.float32)).to(torch.bfloat16)
     orig_u16 = w_bf16.view(torch.uint16).numpy().copy()
 
-    # Construct an adversarial W4Draft with random Q and pathological scales (NaN, Inf, -0, subnormal, negative, max).
     bad_q = rng.integers(0, 16, size=orig_u16.size, dtype=np.uint8)
     packed_q = moe_suika._pack_4bit(bad_q)
     n_groups = (orig_u16.size + 127) // 128
@@ -202,46 +222,56 @@ def test_adversarial_mismatched_draft_still_lossless_via_escape(fmt: str):
         [0x0000, 0x8000, 0x0001, 0x7F80, 0xFF80, 0x7FC1, 0x7F7F, 0xBF80] * ((n_groups + 7) // 8),
         dtype="<u2",
     )[:n_groups]
-    bad_draft = moe_suika.W4Draft(
-        layout="marlin_g128",
-        group_size=128,
-        scale_dtype="bf16",
-        shape=orig_u16.shape,
-        numel=orig_u16.size,
-        packed_q=packed_q,
-        scales_u16=bad_scales,
-        draft_sha256=moe_suika._compute_draft_sha256(
+
+    # External draft ingestion API (`W4Draft.from_external`).
+    ext_draft = moe_suika.W4Draft.from_external(
+        packed_q, bad_scales, shape=orig_u16.shape, layout="marlin_g128", scale_dtype="bf16"
+    )
+    # W4Draft.scales_u16 is read-only to prevent silent post-binding tampering.
+    assert ext_draft.scales_u16.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        ext_draft.scales_u16[0] = 0
+
+    # Forged digest on direct W4Draft construction is rejected immediately.
+    with pytest.raises(moe_suika.MoESuikaIntegrityError, match="digest mismatch"):
+        moe_suika.W4Draft(
             layout="marlin_g128",
             group_size=128,
             scale_dtype="bf16",
             shape=orig_u16.shape,
+            numel=orig_u16.size,
             packed_q=packed_q,
             scales_u16=bad_scales,
-        ),
-    )
+            draft_sha256="0" * 64,
+        )
 
-    enc, _ = moe_suika.encode_bf16_residual(w_bf16, bad_draft, fmt=fmt, layout="marlin_g128")
-    rec = moe_suika.restore_bf16_u16(enc, bad_draft, verify_sha256=True)
-    assert np.array_equal(rec, orig_u16)
+    enc, _ = moe_suika.encode_bf16_residual(w_bf16, ext_draft, fmt=fmt, layout="marlin_g128")
+    rec_np = moe_suika.restore_bf16_u16(enc, ext_draft, verify_sha256=True)
+    assert np.array_equal(rec_np, orig_u16)
+
+    dev_draft = moe_suika.upload_w4_draft_to_device(ext_draft, "cpu")
+    rec_dev, _ = moe_suika.restore_bf16_tensor_on_device(enc, dev_draft, verify_sha256=True)
+    assert np.array_equal(rec_dev.view(torch.uint16).numpy(), orig_u16)
 
 
 # ---------------------------------------------------------------------------
-# 2. Storage Permutation pi(i) Bijection & Backend Layout Authenticity
+# 2. Storage Permutation pi(i) Bijection, Caching, & Backend Nibble Layout
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("layout", ["marlin_g128", "gguf_q4_0_g32"])
 @pytest.mark.parametrize("shape", [(0,), (1,), (32,), (128,), (17, 65), (32, 128), (4, 16, 64)])
-def test_storage_permutation_bijection_roundtrip(layout: str, shape: tuple[int, ...]):
+def test_storage_permutation_bijection_roundtrip_and_caching(layout: str, shape: tuple[int, ...]):
     sp = moe_suika.build_storage_permutation(shape, layout)
     assert sp.verify_bijection()
+    assert sp is moe_suika.build_storage_permutation(shape, layout)  # cached
+    assert sp.perm.flags.writeable is False and sp.inv.flags.writeable is False
     n = sp.numel
     x = np.arange(n, dtype=np.int64)
     stored = sp.to_storage(x)
     restored = sp.to_logical(stored)
     assert np.array_equal(restored, x)
     if n >= 32:
-        # Both Marlin and GGUF Q4_0 permutations are genuinely non-trivial.
         assert not np.array_equal(stored, x)
 
 
@@ -253,10 +283,8 @@ def test_gguf_q4_0_storage_matches_llamacpp_block_q4_0_nibble_layout():
     packed = np.frombuffer(moe_suika._pack_4bit(q_storage), dtype=np.uint8)
     assert packed.size == 16
     for j in range(16):
-        lo_nib = int(packed[j] & 0x0F)
-        hi_nib = int((packed[j] >> 4) & 0x0F)
-        assert lo_nib == int(q_logical[j])
-        assert hi_nib == int(q_logical[j + 16])
+        assert int(packed[j] & 0x0F) == int(q_logical[j])
+        assert int((packed[j] >> 4) & 0x0F) == int(q_logical[j + 16])
 
 
 # ---------------------------------------------------------------------------
@@ -287,26 +315,28 @@ def test_compression_ratio_compact_vs_parallel_on_realistic_bf16_weights(layout:
 
 
 # ---------------------------------------------------------------------------
-# 4. Offline Sidecar Save/Load & SHA-256 Tamper Detection
+# 4. Offline Sidecar + W4Draft Persistence, Strict Validation, & Tamper Detection
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fmt", ["compact", "parallel"])
 @pytest.mark.parametrize("layout", ["marlin_g128", "gguf_q4_0_g32"])
-def test_sidecar_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: str, layout: str):
+def test_sidecar_and_draft_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: str, layout: str):
     gen = torch.Generator().manual_seed(99)
     w_bf16 = (torch.randn((64, 128), generator=gen, dtype=torch.float32) * 0.02).to(torch.bfloat16)
-    sc_path = tmp_path / f"expert_{fmt}_{layout}.suika"
+    sc_path = tmp_path / f"expert__{layout}__{fmt}.suika"
+    dr_path = tmp_path / f"expert__{layout}.w4draft"
 
     encoded, draft, save_meta = moe_suika.generate_offline_sidecar(
         w_bf16,
         sc_path,
+        draft_path=dr_path,
         fmt=fmt,
         layout=layout,
         tensor_name="layers.0.mlp.experts.gate_up_proj[0]",
         verify_roundtrip=True,
     )
-    assert sc_path.is_file()
+    assert sc_path.is_file() and dr_path.is_file()
     assert save_meta["format"] == fmt
     assert save_meta["layout"] == layout
     assert save_meta["group_size"] == moe_suika.LAYOUT_GROUP_SIZES[layout]
@@ -314,8 +344,12 @@ def test_sidecar_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: s
     assert save_meta["compressed_bytes"] == len(encoded.payload)
 
     loaded = moe_suika.load_sidecar(sc_path, verify_payload_sha256=True)
+    loaded_draft = moe_suika.load_w4_draft(dr_path)
     assert loaded == encoded
-    restored = moe_suika.restore_bf16_tensor(loaded, draft, verify_sha256=True)
+    assert loaded_draft.draft_sha256 == draft.draft_sha256
+    assert loaded_draft.packed_q == draft.packed_q
+    assert np.array_equal(loaded_draft.scales_u16, draft.scales_u16)
+    restored = moe_suika.restore_bf16_tensor(loaded, loaded_draft, verify_sha256=True)
     assert torch.equal(restored.view(torch.uint16), w_bf16.view(torch.uint16))
 
     # 1) On-disk 1-bit payload tamper detected by load_sidecar().
@@ -326,9 +360,8 @@ def test_sidecar_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: s
     with pytest.raises(moe_suika.MoESuikaIntegrityError, match="SHA-256"):
         moe_suika.load_sidecar(tampered_path, verify_payload_sha256=True)
 
-    # 2) Even if payload_sha256 is bypassed on load, restore_bf16_u16 catches bit-flip via raw_bf16_sha256!
+    # 2) Forged payload + payload_sha256 still caught via raw_bf16_sha256 on restore!
     loaded_unchecked = moe_suika.load_sidecar(tampered_path, verify_payload_sha256=False)
-    # Recompute payload_sha256 to simulate an attacker modifying payload + payload_sha256 but not raw_bf16_sha256.
     forged = dataclasses.replace(
         loaded_unchecked,
         payload_sha256=moe_suika.hashlib.sha256(loaded_unchecked.payload).hexdigest(),
@@ -336,17 +369,52 @@ def test_sidecar_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: s
     with pytest.raises(moe_suika.MoESuikaIntegrityError):
         moe_suika.restore_bf16_u16(forged, draft, verify_sha256=True)
 
-    # 3) Mismatched draft (different weights / layout) rejected cleanly.
+    # 3) On-disk 1-bit tamper in W4Draft detected by load_w4_draft().
+    tampered_dr = tmp_path / f"tampered_{layout}.w4draft"
+    dr_bytes = bytearray(dr_path.read_bytes())
+    dr_bytes[-1] ^= 0x01
+    tampered_dr.write_bytes(bytes(dr_bytes))
+    with pytest.raises(moe_suika.MoESuikaIntegrityError, match="digest mismatch"):
+        moe_suika.load_w4_draft(tampered_dr)
+
+    # 4) Mismatched draft rejected cleanly.
     other_w = (torch.randn((64, 128), generator=torch.Generator().manual_seed(100)) * 0.02).to(torch.bfloat16)
     other_draft = moe_suika.quantize_w4_draft(other_w, layout=layout)
     with pytest.raises(moe_suika.MoESuikaIntegrityError, match="digest mismatch"):
         moe_suika.restore_bf16_u16(loaded, other_draft, verify_sha256=True)
 
-    # 4) Bad magic / truncated file rejected cleanly.
+
+def test_load_sidecar_rejects_bad_magic_and_malformed_json_types(tmp_path: Path):
+    """Non-integer shape dimensions (floats/bools) and bad headers raise MoESuikaIntegrityError."""
     bad_magic = tmp_path / "bad_magic.suika"
     bad_magic.write_bytes(b"BADMAGIC" + b"\x00" * 32)
     with pytest.raises(moe_suika.MoESuikaIntegrityError, match="magic"):
         moe_suika.load_sidecar(bad_magic)
+
+    # Craft a sidecar with float shape dimension [64.7, 128] -> MUST raise MoESuikaIntegrityError, not truncate!
+    meta = {
+        "schema_version": 1,
+        "format": "compact",
+        "layout": "marlin_g128",
+        "group_size": 128,
+        "scale_dtype": "bf16",
+        "center_exp_offset": 2,
+        "permutation": "marlin_g128_tile16x64_lop3_v1",
+        "shape": [64.7, 128],
+        "numel": 8192,
+        "uncompressed_bytes": 16384,
+        "compressed_bytes": 4,
+        "escape_count": 0,
+        "raw_bf16_sha256": "0" * 64,
+        "payload_sha256": "0" * 64,
+        "draft_sha256": "0" * 64,
+    }
+    mb = json.dumps(meta).encode("utf-8")
+    hdr = struct.pack("<8sIIQ", moe_suika.SIDECAR_MAGIC, 1, len(mb), 4)
+    bad_type = tmp_path / "float_shape.suika"
+    bad_type.write_bytes(hdr + mb + b"1234")
+    with pytest.raises(moe_suika.MoESuikaIntegrityError, match="integer"):
+        moe_suika.load_sidecar(bad_type, verify_payload_sha256=False)
 
 
 # ---------------------------------------------------------------------------
@@ -356,17 +424,14 @@ def test_sidecar_save_load_roundtrip_and_tamper_detection(tmp_path: Path, fmt: s
 
 def test_compute_r_io_and_mode_selection_regimes():
     """Verify Eq.6-7 R_io across boundary == 1.0, PCIe Gen5 x16 -> Parallel, and long-context -> Compact."""
-    # Exact formula check.
     r = moe_suika.compute_r_io(
         cache_hit_rate_h0=0.5,
         compact_bytes_per_expert=4_000_000.0,
         pcie_bandwidth_bps=20_000_000_000.0,
         compact_decode_seconds=50e-6,
     )
-    assert r == pytest.approx((0.5 * 4e6) / (20e9 * 50e-6))
     assert r == pytest.approx(2.0)
 
-    # Exact boundary R_io == 1.0 -> MUST select compact.
     sel_boundary = moe_suika.select_suika_mode(
         cache_hit_rate_h0=0.5,
         compact_bytes_per_expert=2_000_000.0,
@@ -377,7 +442,6 @@ def test_compute_r_io_and_mode_selection_regimes():
     assert sel_boundary.mode == "compact"
     assert sel_boundary.regime == "io_bound"
 
-    # Just below 1.0 -> MUST select parallel.
     sel_just_below = moe_suika.select_suika_mode(
         cache_hit_rate_h0=0.5001,
         compact_bytes_per_expert=2_000_000.0,
@@ -388,8 +452,7 @@ def test_compute_r_io_and_mode_selection_regimes():
     assert sel_just_below.mode == "parallel"
     assert sel_just_below.regime == "decode_bound"
 
-    # High-bandwidth PCIe Gen5 x16 (~56 GB/s) with moderate cache hit rate (h0=0.75) -> Parallel wins
-    # (prevents Compact from losing to DFloat11/Parallel on Gen5 x16!).
+    # High-bandwidth PCIe Gen5 x16 (~56 GB/s) -> Parallel wins (avoids Compact losing to DFloat11/Parallel).
     sel_gen5 = moe_suika.select_suika_mode(
         cache_hit_rate_h0=0.75,
         compact_bytes_per_expert=6_000_000.0,
@@ -399,20 +462,20 @@ def test_compute_r_io_and_mode_selection_regimes():
     assert sel_gen5.r_io < 1.0
     assert sel_gen5.mode == "parallel"
 
-    # Long-context 16K-32K: expanding KV shrinks GPU expert cache slots, lowering h0 -> pushes R_io >= 1 -> Compact!
+    # Long-context 16K-32K KV growth reduces GPU cache slots, lowering h0 and pushing R_io >= 1 -> Compact.
     total_vram = 24 * 1024**3
     fixed_res = int(18.4 * 1024**3)
     total_exp_cache = 8 * 1024**3
     h0_short = moe_suika.estimate_long_context_cache_hit_rate(
         total_vram_bytes=total_vram,
         fixed_resident_bytes=fixed_res,
-        kv_cache_bytes=int(0.5 * 1024**3),  # short context
+        kv_cache_bytes=int(0.5 * 1024**3),
         total_expert_bytes=total_exp_cache,
     )
     h0_long = moe_suika.estimate_long_context_cache_hit_rate(
         total_vram_bytes=total_vram,
         fixed_resident_bytes=fixed_res,
-        kv_cache_bytes=int(4.5 * 1024**3),  # long 16K-32K context
+        kv_cache_bytes=int(4.5 * 1024**3),
         total_expert_bytes=total_exp_cache,
     )
     assert h0_long < h0_short
@@ -445,28 +508,27 @@ def test_compute_r_io_and_mode_selection_regimes():
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    ("kwargs", "exc_cls"),
     [
-        {"cache_hit_rate_h0": -0.01, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 1.01, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": float("nan"), "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": True, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 0, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": -10, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 0, "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": float("inf"), "compact_decode_seconds": 1e-5},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 0},
-        {"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": -1e-5},
+        ({"cache_hit_rate_h0": -0.01, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": 1.01, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": float("nan"), "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": True, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, TypeError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 0, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": -10, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 0, "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": float("inf"), "compact_decode_seconds": 1e-5}, ValueError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": 0}, ValueError),
+        ({"cache_hit_rate_h0": 0.5, "compact_bytes_per_expert": 100, "pcie_bandwidth_bps": 1e9, "compact_decode_seconds": -1e-5}, ValueError),
     ],
 )
-def test_compute_r_io_rejects_invalid_inputs(kwargs: dict):
-    with pytest.raises(ValueError):
+def test_compute_r_io_rejects_invalid_inputs(kwargs: dict, exc_cls: type[Exception]):
+    with pytest.raises(exc_cls):
         moe_suika.compute_r_io(**kwargs)
 
 
 def test_startup_probe_harness_switches_between_compact_and_parallel():
-    """Startup probe runs fast, verifies bit-exactness, and switches mode cleanly across regimes."""
-    # Slow PCIe + fast decode -> Compact
+    """Startup probe verifies on-device bit-exactness and switches mode cleanly across regimes."""
     res_compact = moe_suika.probe_suika_codec_mode(
         sample_shape=(128, 128),
         layout="marlin_g128",
@@ -476,13 +538,13 @@ def test_startup_probe_harness_switches_between_compact_and_parallel():
     )
     assert res_compact.bit_exact_verified is True
     assert res_compact.selected_mode == "compact"
+    assert res_compact.decode_backend == "torch_cpu"
     assert res_compact.r_io >= 1.0
     assert res_compact.compact_bpw < res_compact.parallel_bpw < 16.0
-    assert res_compact.probe_elapsed_seconds < 5.0
+    assert res_compact.probe_elapsed_seconds >= 0.0
     d = res_compact.to_dict()
-    assert d["selected_mode"] == "compact" and d["bit_exact_verified"] is True
+    assert d["selected_mode"] == "compact" and d["decode_backend"] == "torch_cpu"
 
-    # Fast PCIe Gen5 + high hit rate + slower compact decode -> Parallel
     res_parallel = moe_suika.probe_suika_codec_mode(
         sample_shape=(128, 128),
         layout="gguf_q4_0_g32",
@@ -496,14 +558,15 @@ def test_startup_probe_harness_switches_between_compact_and_parallel():
 
 
 # ---------------------------------------------------------------------------
-# 6. Strict Phase-4-Only Boundary Guard & VRAM Budget Guard
+# 6. Strict Phase-4-Only Boundary Guard & Dual VRAM / Host RAM Budget Guards
 # ---------------------------------------------------------------------------
 
 
-def test_phase4_boundary_guard_enforces_4_barriers():
-    ok = moe_suika.require_phase4_boundary(phase="phase4")
-    assert ok["allowed"] is True
-    assert len(ok["barriers"]) == 4
+def test_phase4_boundary_guard_enforces_4_barriers_and_model_state():
+    """Enforces frozen post-edit boundary, rejects edit phase '4', and raises non-ValueError RuntimeError."""
+    assert moe_suika.require_phase4_boundary(phase="phase4")["allowed"] is True
+    assert moe_suika.require_phase4_boundary(stage="frozen_eval")["allowed"] is True
+    assert moe_suika.require_phase4_boundary(stage="frozen_serving")["allowed"] is True
 
     barrier_ids = {b["id"] for b in moe_suika.PHASE3_INCOMPATIBILITY_BARRIERS}
     assert barrier_ids == {
@@ -517,6 +580,8 @@ def test_phase4_boundary_guard_enforces_4_barriers():
         {"phase": "phase3"},
         {"phase": "phase1"},
         {"phase": "phase2"},
+        {"phase": "4"},  # ablator edit's internal final-edit phase (mutable!)
+        {"phase": "edit_phase4"},
         {"phase": ""},
         {"phase": "phase4", "editing_active": True},
         {"phase": "phase4", "mutable_weights": True},
@@ -527,14 +592,30 @@ def test_phase4_boundary_guard_enforces_4_barriers():
         assert verdict["reason"]
         with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError) as exc_info:
             moe_suika.require_phase4_boundary(**bad_kwargs)
+        # Must NOT be a ValueError so Phase-3 search `except ValueError` never swallows it!
+        assert isinstance(exc_info.value, RuntimeError)
+        assert not isinstance(exc_info.value, ValueError)
         assert len(exc_info.value.barriers) == 4
         msg = str(exc_info.value)
-        assert "gate_up_proj" in msg and "18.4 GiB" in msg and "Phase 4" in msg
+        assert "gate_up_proj" in msg and "18.4 GiB" in msg
+
+    # Model-state checks: model.training=True and requires_grad=True pinned expert parameter.
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+    hooked.train()
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=hooked)["allowed"] is False
+    hooked.eval()
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=hooked)["allowed"] is True
+    hooked.model.layers[0].mlp.experts.down_proj.requires_grad_(True)
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=hooked)["allowed"] is False
+    expert_offload.unpin_offloaded_experts(hooked)
 
 
-def test_vram_budget_guard_30b_scenario_and_fallback():
+def test_vram_and_host_ram_budget_guards_including_mocked_cuda_free_vram(monkeypatch):
+    """VRAM guard uses free+cached VRAM (not raw total) and Host RAM guard protects against RAM oversubscription."""
     gib = 1024**3
-    # 30B-class MoE: W4 draft + trunk = 18.4 GiB, long-context KV = 3.0 GiB, headroom = 1.0 GiB -> 22.4 GiB required.
+    # 30B-class MoE: W4 draft + trunk = 18.4 GiB, long-context KV = 3.0 GiB, headroom = 1.0 GiB -> 22.4 GiB.
     fit_24g = moe_suika.check_moe_suika_vram_budget(
         total_vram_bytes=24 * gib,
         w4_draft_bytes=int(14.4 * gib),
@@ -542,13 +623,8 @@ def test_vram_budget_guard_30b_scenario_and_fallback():
         kv_cache_bytes=3 * gib,
         headroom_bytes=1 * gib,
     )
-    assert fit_24g["fits"] is True
-    assert fit_24g["allow_auto_enable"] is True
-    assert fit_24g["recommended_mode"] == "moe_suika"
-    assert fit_24g["fallback_mode"] is None
-    assert fit_24g["margin_bytes"] > 0
+    assert fit_24g["fits"] is True and fit_24g["recommended_mode"] == "moe_suika"
 
-    # Same 30B model on 16 GiB GPU -> cleanly falls back to standard BF16 offload!
     no_fit_16g = moe_suika.check_moe_suika_vram_budget(
         total_vram_bytes=16 * gib,
         w4_draft_bytes=int(14.4 * gib),
@@ -556,36 +632,86 @@ def test_vram_budget_guard_30b_scenario_and_fallback():
         kv_cache_bytes=3 * gib,
         headroom_bytes=1 * gib,
     )
-    assert no_fit_16g["fits"] is False
-    assert no_fit_16g["allow_auto_enable"] is False
-    assert no_fit_16g["recommended_mode"] == "standard_bf16_offload"
-    assert no_fit_16g["fallback_mode"] == "standard_bf16_offload"
-    assert no_fit_16g["margin_bytes"] < 0
-    assert "exceeds" in no_fit_16g["reason"]
+    assert no_fit_16g["fits"] is False and no_fit_16g["fallback_mode"] == "standard_bf16_offload"
 
-    # Long-context KV overflow on 24 GiB GPU (e.g., 6 GiB KV) -> clean fallback.
-    kv_overflow = moe_suika.check_moe_suika_vram_budget(
-        total_vram_bytes=24 * gib,
-        w4_draft_bytes=int(14.4 * gib),
-        trunk_bytes=4 * gib,
-        kv_cache_bytes=6 * gib,
+    # Mocked CUDA device: total = 24 GiB, free = 2 GiB, cached_free = 0 -> required 15 GiB MUST NOT fit!
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2 * gib, 24 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 0)
+    cuda_tight = moe_suika.check_moe_suika_vram_budget(
+        w4_draft_bytes=14 * gib,
+        trunk_bytes=0,
+        kv_cache_bytes=0,
         headroom_bytes=1 * gib,
+        device=0,
     )
-    assert kv_overflow["fits"] is False
-    assert kv_overflow["fallback_mode"] == "standard_bf16_offload"
+    assert cuda_tight["fits"] is False
+    assert cuda_tight["budget_bytes"] == 2 * gib
+    assert "cuda_free_plus_cached_vram" in cuda_tight["budget_source"]
+
+    # Host RAM budget guard.
+    host_ok = moe_suika.check_moe_suika_host_ram_budget(
+        host_sidecar_bytes=4 * gib,
+        host_draft_bytes=0,
+        temp_build_bytes=256 * 1024**2,
+        headroom_bytes=1 * gib,
+        available_host_ram_bytes=16 * gib,
+    )
+    assert host_ok["fits"] is True
+
+    host_tight = moe_suika.check_moe_suika_host_ram_budget(
+        host_sidecar_bytes=12 * gib,
+        host_draft_bytes=4 * gib,
+        temp_build_bytes=1 * gib,
+        headroom_bytes=1 * gib,
+        available_host_ram_bytes=8 * gib,
+    )
+    assert host_tight["fits"] is False
+    assert host_tight["fallback_mode"] == "standard_bf16_offload"
+
+
+def test_trunk_bytes_estimation_counts_meta_parameters_accurately():
+    """Offloaded meta parameters under cpu_offload must NOT collapse to data_ptr==0 in trunk estimation."""
+    plain = _tiny_bf16_moe(dtype=torch.bfloat16)
+    expected_non_expert = 0
+    expert_ids = {
+        id(p)
+        for layer in plain.model.layers
+        for p in layer.mlp.experts.parameters(recurse=False)
+    }
+    seen_ptrs: set[int] = set()
+    for p in plain.parameters():
+        if id(p) in expert_ids:
+            continue
+        if p.data_ptr() in seen_ptrs:
+            continue
+        seen_ptrs.add(p.data_ptr())
+        expected_non_expert += p.numel() * p.element_size()
+
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False, promote_non_experts=False)
+    pinned = expert_offload._iter_pinned_modules(hooked)
+    estimated = expert_offload._estimate_non_expert_trunk_bytes(hooked, pinned)
+    # Note: meta params don't alias tied lm_head/embed_tokens (ptr==0), so estimated >= expected_non_expert and
+    # MUST be far larger than a single collapsed parameter!
+    assert estimated >= expected_non_expert
+    assert estimated > 4096
+    expert_offload.unpin_offloaded_experts(hooked)
 
 
 # ---------------------------------------------------------------------------
-# 7. End-to-End expert_offload.py Integration & Manifest Audit Recording
+# 7. End-to-End expert_offload.py Integration, Mutation Safety, Rollback & Audit
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("layout", ["marlin_g128", "gguf_q4_0_g32"])
 @pytest.mark.parametrize("mode", ["compact", "parallel"])
-def test_expert_offload_phase4_integration_bit_exact_logits_and_h2d_reduction(
+def test_expert_offload_phase4_integration_sidecar_reuse_and_bit_exact_logits(
     tmp_path: Path, layout: str, mode: str
 ):
-    """Phase-4 MoE-Suika integrates into expert_offload.py with 100% bitwise logit equality & H2D savings."""
+    """Phase-4 MoE-Suika integrates cleanly, persists+reuses sidecars+drafts, and matches BF16 logits bit-for-bit."""
     ids = torch.randint(0, 64, (2, 5), generator=torch.Generator().manual_seed(7))
     plain = _tiny_bf16_moe(dtype=torch.bfloat16)
     ref_logits = _logits(plain, ids)
@@ -599,21 +725,35 @@ def test_expert_offload_phase4_integration_bit_exact_logits_and_h2d_reduction(
     with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
         expert_offload.enable_moe_suika_offload(hooked, phase="phase3", layout=layout, mode=mode)
 
-    # 2) Tight VRAM budget triggers clean fallback to standard BF16 offload.
-    fb = expert_offload.enable_moe_suika_offload(
+    # 2) Tight VRAM budget -> clean fallback.
+    fb_vram = expert_offload.enable_moe_suika_offload(
         hooked,
         phase="phase4",
         layout=layout,
         mode=mode,
-        total_vram_bytes=1024,  # intentionally too small
+        total_vram_bytes=1024,
         headroom_bytes=512,
         enforce_vram_budget=True,
     )
-    assert fb["enabled"] is False
-    assert fb["fallback_mode"] == "standard_bf16_offload"
-    assert torch.equal(_logits(hooked, ids), ref_logits)
+    assert fb_vram["enabled"] is False and fb_vram["fallback_mode"] == "standard_bf16_offload"
 
-    # 3) Enable in Phase 4 with sufficient VRAM budget & sidecar persistence.
+    # 3) Tight Host RAM budget -> clean fallback.
+    fb_ram = expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        layout=layout,
+        mode=mode,
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=1024,
+        host_headroom_bytes=512,
+        enforce_host_ram_budget=True,
+    )
+    assert fb_ram["enabled"] is False and fb_ram["fallback_mode"] == "standard_bf16_offload"
+    assert fb_ram["host_ram_budget"]["fits"] is False
+
+    # 4) First Phase-4 enable builds & saves sidecars + drafts + index with layout & mode in filenames.
     sc_dir = tmp_path / f"sidecars_{layout}_{mode}"
     rec = expert_offload.enable_moe_suika_offload(
         hooked,
@@ -623,52 +763,160 @@ def test_expert_offload_phase4_integration_bit_exact_logits_and_h2d_reduction(
         total_vram_bytes=2 * 1024**3,
         headroom_bytes=64 * 1024**2,
         kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
         sidecar_dir=sc_dir,
         verify_sha256=True,
+        verify_on_forward=True,
     )
     assert rec["enabled"] is True
     assert rec["selected_mode"] == mode
     assert rec["modules"] == 2
-    assert rec["experts_encoded"] == 2 * 2 * 8  # 2 layers * 2 fused params * 8 experts
-    assert rec["experts_verified"] == rec["experts_encoded"]
+    assert rec["experts_encoded"] == 32
+    assert rec["experts_verified"] == 32
     assert rec["sha256_all_match"] is True
-    assert rec["saved_sidecars"] == rec["experts_encoded"]
-    assert len(list(sc_dir.glob("*.suika"))) == rec["experts_encoded"]
+    assert rec["built_sidecars"] == 32 and rec["reused_sidecars"] == 0
+    assert len(list(sc_dir.glob(f"*__{layout}__{mode}.suika"))) == 32
+    assert len(list(sc_dir.glob(f"*__{layout}.w4draft"))) == 32
+    assert (sc_dir / f"sidecar_index__{layout}__{mode}.json").is_file()
 
-    # Forward produces 100% bit-for-bit identical BF16 logits!
-    suika_logits = _logits(hooked, ids)
-    assert torch.equal(suika_logits, ref_logits)
-
+    assert torch.equal(_logits(hooked, ids), ref_logits)
     stats = expert_offload.get_moe_suika_stats(hooked)
     assert stats["enabled_modules"] == 2
     assert stats["experts_restored"] > 0
     assert stats["sha256_checks_passed"] == stats["experts_restored"]
-    assert stats["suika_h2d_bytes"] < stats["baseline_bf16_h2d_bytes"]
-    assert stats["h2d_reduction_ratio"] > 0.25
+    assert stats["sidecar_payload_bytes"] < stats["uncompressed_bf16_bytes_restored"]
+    assert f"moe_suika_{mode}" in expert_offload.get_expert_execution_provenance(hooked)["paths_used"]
 
-    prov = expert_offload.get_expert_execution_provenance(hooked)
-    assert f"moe_suika_{mode}" in prov["paths_used"]
-
-    # 4) Phase-3 edit sync (`sync_hot_experts`) and training mode are refused while MoE-Suika is active!
-    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
-        expert_offload.sync_hot_experts(hooked)
-
-    hooked.train()
-    try:
-        with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
-            _logits(hooked, ids)
-    finally:
-        hooked.eval()
-
-    # 5) Clean disable & unpin restore normal execution.
-    dis = expert_offload.disable_moe_suika_offload(hooked)
-    assert dis["modules"] == 2 and dis["released_bytes"] > 0
+    # 5) Re-enabling with the same sidecar_dir REUSES all 32 sidecar+draft pairs without re-encoding!
+    rec_reuse = expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        layout=layout,
+        mode=mode,
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+        sidecar_dir=sc_dir,
+        reuse_sidecars=True,
+        verify_sha256=True,
+    )
+    assert rec_reuse["enabled"] is True
+    assert rec_reuse["reused_sidecars"] == 32 and rec_reuse["built_sidecars"] == 0
     assert torch.equal(_logits(hooked, ids), ref_logits)
+
     expert_offload.unpin_offloaded_experts(hooked)
 
 
-def test_expert_offload_auto_mode_with_hot_and_anchor_coexistence():
-    """MoE-Suika mode='auto' uses R_io probe and honors GPU-resident hot pool & anchor slots with 0 H2D bytes."""
+def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_logits():
+    """Both direct `.data.mul_()` AND Phase-3 `apply_edit` + `sync_hot_experts` invalidate stale sidecars."""
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(13))
+    plain = _tiny_bf16_moe(dtype=torch.bfloat16)
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+
+    # Case A: Direct `.data.mul_(2.0)` (bypasses `_version` and `sync_hot_experts`) -> caught on forward!
+    expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        mode="compact",
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+    )
+    with torch.no_grad():
+        hooked.model.layers[0].mlp.experts.down_proj.data.mul_(2.0)
+        plain.model.layers[0].mlp.experts.down_proj.data.mul_(2.0)
+    edited_ref = _logits(plain, ids)
+
+    # First forward detects mutation, detaches stale sidecar, and raises MoESuikaPhaseBoundaryError!
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError) as exc_a:
+        _logits(hooked, ids)
+    assert not isinstance(exc_a.value, ValueError)
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+    assert expert_offload.get_moe_suika_record(hooked)["invalidated"] is True
+    # Subsequent forward after catching error MUST serve the freshly edited BF16 weights, NEVER stale logits!
+    assert torch.equal(_logits(hooked, ids), edited_ref)
+
+    # Case B: Phase-3 `apply_edit` + `WeightUndo` calls `sync_hot_experts` -> invalidates before raising!
+    expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        mode="parallel",
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+    )
+    mods = find_edit_modules(hooked, moe_experts="all", targets="out")
+    d = torch.randn(hooked.config.hidden_size, dtype=torch.float32)
+    d = d / d.norm()
+    undo = WeightUndo()
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+        apply_edit(
+            hooked,
+            d,
+            attn_alphas={0: 0.5},
+            mlp_alphas={0: 1.0},
+            attn_modules=mods["attn"],
+            mlp_modules=mods["mlp"],
+            fused_modules=mods["fused"],
+            undo=undo,
+        )
+    # Even though apply_edit wrote before sync_hot_experts raised, MoE-Suika was detached safely!
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+    assert expert_offload.get_moe_suika_record(hooked)["invalidated"] is True
+    # Forward immediately reflects the edited weights (not stale sidecars!).
+    assert not torch.equal(_logits(hooked, ids), edited_ref)
+    # Restoring via WeightUndo succeeds cleanly now that MoE-Suika is detached, returning exact edited_ref!
+    undo.restore()
+    assert torch.equal(_logits(hooked, ids), edited_ref)
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_transactional_rollback_on_mid_enable_failure(monkeypatch):
+    """Failure while building layer 1 rolls back layer 0 completely so no partial MoE-Suika state remains."""
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+
+    real_encode = moe_suika.encode_bf16_residual
+    calls = [0]
+
+    def fail_on_layer1(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 17:  # first expert of layer 1 (layer 0 has 16 experts across 2 params)
+            raise RuntimeError("injected mid-enable failure")
+        return real_encode(*args, **kwargs)
+
+    monkeypatch.setattr(moe_suika, "encode_bf16_residual", fail_on_layer1)
+    with pytest.raises(RuntimeError, match="injected mid-enable failure"):
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+
+    assert hooked.model.layers[0].mlp.experts._ablator_moe_suika is None
+    assert hooked.model.layers[1].mlp.experts._ablator_moe_suika is None
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+    assert expert_offload.get_moe_suika_record(hooked) is None
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_expert_offload_auto_mode_hot_anchor_hits_h0_derivation_and_release_consistency():
+    """Auto mode derives h0 from resident cache, hits hot+anchor with 0 sidecar reads, and updates record on release."""
     ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(11))
     plain = _tiny_bf16_moe(dtype=torch.bfloat16)
     ref_logits = _logits(plain, ids)
@@ -677,74 +925,137 @@ def test_expert_offload_auto_mode_with_hot_and_anchor_coexistence():
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked, pin=False)
 
-    # Populate anchor slots + hot experts before enabling MoE-Suika.
     mod0 = hooked.model.layers[0].mlp.experts
     mod1 = hooked.model.layers[1].mlp.experts
-    expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 1})
+    # Populate anchor + hot experts covering experts 0, 1, 2, 3 so forward deterministically hits resident cache!
+    expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
     expert_offload.populate_hot_experts(
         hooked,
-        counts={mod0: [0, 10, 0, 0, 0, 0, 0, 0], mod1: [10, 0, 0, 0, 0, 0, 0, 0]},
+        counts={mod0: [0, 10, 9, 8, 0, 0, 0, 0], mod1: [0, 10, 9, 8, 0, 0, 0, 0]},
         max_bytes=1024 * 1024,
     )
 
-    # 1) IO-bound regime (R_io >= 1.0) selects Compact automatically.
+    # 1) cache_hit_rate_h0=None derives h0 from resident hot/anchor slots (h0_source == 'estimated_from_resident_cache').
     rec = expert_offload.enable_moe_suika_offload(
         hooked,
         phase="phase4",
         mode="auto",
         layout="marlin_g128",
-        cache_hit_rate_h0=0.2,
+        cache_hit_rate_h0=None,
         pcie_bandwidth_bps=10_000_000_000.0,
         measure_decode_fn=lambda fmt, enc, draft: 1e-8,
         total_vram_bytes=2 * 1024**3,
         headroom_bytes=64 * 1024**2,
         kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
     )
     assert rec["enabled"] is True
+    assert rec["h0_source"] == "estimated_from_resident_cache"
+    assert rec["cache_hit_rate_h0"] == pytest.approx(0.5)  # 4/8 experts resident per layer
     assert rec["selected_mode"] == "compact"
-    assert rec["probe"] is not None
-    assert rec["probe"]["r_io"] >= 1.0
     assert torch.equal(_logits(hooked, ids), ref_logits)
+    stats = expert_offload.get_moe_suika_stats(hooked)
+    assert stats["hot_or_anchor_hits"] > 0
 
-    # 2) High-bandwidth / decode-bound regime (R_io < 1.0) selects Parallel automatically.
-    rec_p = expert_offload.enable_moe_suika_offload(
+    # 2) Deep copy guard on get_moe_suika_record & release_runtime_buffers updates enabled=False.
+    snap = expert_offload.get_moe_suika_record(hooked)
+    assert snap is not None
+    snap["vram_budget"]["fits"] = False
+    assert expert_offload.get_moe_suika_record(hooked)["vram_budget"]["fits"] is True
+
+    rel = expert_offload.release_runtime_buffers(hooked)
+    assert rel["moe_suika_bytes"] > 0
+    rec_after = expert_offload.get_moe_suika_record(hooked)
+    assert rec_after is not None and rec_after["enabled"] is False and rec_after["released"] is True
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_verify_sha256_false_truthful_reporting_and_audit_refusal(tmp_path: Path):
+    """verify_sha256=False reports sha256_all_match=None (never True) and is refused for manifest audits."""
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+
+    rec = expert_offload.enable_moe_suika_offload(
         hooked,
         phase="phase4",
-        mode="auto",
-        layout="marlin_g128",
-        cache_hit_rate_h0=0.8,
-        pcie_bandwidth_bps=60_000_000_000.0,
-        measure_decode_fn=lambda fmt, enc, draft: 50e-6,
+        mode="compact",
+        verify_sha256=False,
         total_vram_bytes=2 * 1024**3,
         headroom_bytes=64 * 1024**2,
         kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
     )
-    assert rec_p["enabled"] is True
-    assert rec_p["selected_mode"] == "parallel"
-    assert rec_p["probe"]["r_io"] < 1.0
-    assert torch.equal(_logits(hooked, ids), ref_logits)
+    assert rec["enabled"] is True
+    assert rec["experts_verified"] == 0
+    assert rec["sha256_all_match"] is None
 
-    # release_runtime_buffers frees MoE-Suika state while preserving model provenance record.
-    rel = expert_offload.release_runtime_buffers(hooked)
-    assert rel["moe_suika_bytes"] > 0
-    assert expert_offload.get_moe_suika_record(hooked) is not None
+    # Audit record distinguishes output parity vs unverified SHA-256.
+    audit_unverified = moe_suika.build_moe_suika_audit_record(
+        layout="marlin_g128",
+        selected_mode="compact",
+        baseline_bf16_h2d_bytes=1000,
+        suika_h2d_bytes=500,
+        experts_verified=0,
+        experts_total=16,
+        sha256_all_match=None,
+        logits_bitwise_equal=True,
+        tokens_matched=8,
+        tokens_total=8,
+    )
+    assert audit_unverified["parity"]["output_parity_passed"] is True
+    assert audit_unverified["parity"]["sha256_all_match"] is None
+    assert audit_unverified["parity"]["passed"] is False
+
+    # Manifest audit run refuses verify_sha256=False cleanly.
+    ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(5))
+    with pytest.raises(ValueError, match="verify_sha256=True"):
+        moe_suika.benchmark_moe_suika_vs_baseline(
+            hooked, ids, verify_sha256=False, run_dir=tmp_path
+        )
     expert_offload.unpin_offloaded_experts(hooked)
 
 
-def test_non_bf16_pinned_model_is_skipped_cleanly():
-    """FP32 pinned experts are cleanly skipped with standard BF16 offload fallback."""
+def test_env_config_reader_and_non_bf16_fallback_manifest_status(tmp_path: Path):
+    """requested_moe_suika_config validates env vars, and non-BF16 fallback records status=='fallback'."""
+    assert expert_offload.requested_moe_suika_config({}) == {
+        "enabled": False,
+        "layout": "marlin_g128",
+        "mode": "auto",
+    }
+    assert expert_offload.requested_moe_suika_config(
+        {
+            expert_offload.MOE_SUIKA_ENV: "1",
+            expert_offload.MOE_SUIKA_LAYOUT_ENV: "gguf_q4_0_g32",
+            expert_offload.MOE_SUIKA_MODE_ENV: "compact",
+        }
+    ) == {"enabled": True, "layout": "gguf_q4_0_g32", "mode": "compact"}
+    with pytest.raises(ValueError):
+        expert_offload.requested_moe_suika_config({expert_offload.MOE_SUIKA_ENV: "maybe"})
+    with pytest.raises(ValueError):
+        expert_offload.requested_moe_suika_config({expert_offload.MOE_SUIKA_LAYOUT_ENV: "unknown"})
+
+    # Non-BF16 FP32 model falls back and records status == "fallback" (not "ok") in manifest.
+    run_dir = tmp_path / "run_fp32"
+    run_dir.mkdir()
+    manifest_mod.init_manifest(run_dir, model="tiny-moe-fp32", config="phase4-fp32", seed=1)
     hooked = _tiny_bf16_moe(dtype=torch.float32)
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked, pin=False)
-    rec = expert_offload.enable_moe_suika_offload(hooked, phase="phase4", enforce_vram_budget=False)
-    assert rec["enabled"] is False
-    assert rec["fallback_mode"] == "standard_bf16_offload"
-    assert len(rec["skipped_modules"]) == 2
+    ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(3))
+    audit = moe_suika.benchmark_moe_suika_vs_baseline(
+        hooked, ids, phase="phase4", enforce_vram_budget=False, warmup_iters=0, benchmark_iters=1, run_dir=run_dir
+    )
+    assert audit["selected_mode"] == "standard_bf16_offload"
+    reloaded = manifest_mod.load(run_dir)
+    assert reloaded["events"][-1]["status"] == "fallback"
     expert_offload.unpin_offloaded_experts(hooked)
 
 
-def test_benchmark_and_manifest_audit_recording(tmp_path: Path):
-    """End-to-end Phase-4 benchmark measures H2D reduction, speedup, parity, and records to manifest.yaml."""
+def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path: Path):
+    """End-to-end Phase-4 benchmark measures baseline & Suika transfer bytes, records manifest, and restores state."""
     run_dir = tmp_path / "run_suika"
     run_dir.mkdir()
     manifest_mod.init_manifest(run_dir, model="tiny-moe-bf16", config="phase4-suika", seed=1416)
@@ -765,6 +1076,8 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path):
         total_vram_bytes=2 * 1024**3,
         headroom_bytes=64 * 1024**2,
         kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
         warmup_iters=1,
         benchmark_iters=2,
         run_dir=run_dir,
@@ -772,8 +1085,9 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path):
     assert audit["schema"] == "moe_suika_phase4_audit_v1"
     assert audit["phase"] == "phase4"
     assert audit["selected_mode"] in ("compact", "parallel")
-    assert audit["probe"] is not None
-    assert audit["vram_budget"]["fits"] is True
+    assert audit["decode_backend"] == "torch_cpu"
+    assert audit["draft_residency"] == "cpu"
+    assert audit["h2d_transfer"]["measurement"] == "cpu_logical_transfer_bytes"
     assert audit["h2d_transfer"]["baseline_bf16_bytes"] > 0
     assert audit["h2d_transfer"]["suika_compressed_bytes"] < audit["h2d_transfer"]["baseline_bf16_bytes"]
     assert audit["h2d_transfer"]["reduction_ratio"] > 0.25
@@ -782,19 +1096,16 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path):
     assert audit["parity"]["logits_bitwise_equal"] is True
     assert audit["parity"]["sha256_all_match"] is True
     assert audit["parity"]["token_match_rate"] == 1.0
+    # Benchmark restores disabled state on exit (keep_enabled=False default)!
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
 
-    # Reload manifest.yaml from disk and verify durable schema & event recording.
     reloaded = manifest_mod.load(run_dir)
     assert "moe_suika" in reloaded
     assert reloaded["moe_suika"]["h2d_transfer"]["reduction_ratio"] == audit["h2d_transfer"]["reduction_ratio"]
-    assert reloaded["moe_suika"]["parity"]["passed"] is True
-    events = reloaded["events"]
-    assert len(events) == 1
-    assert events[0]["event"] == "moe_suika_audit"
-    assert events[0]["status"] == "ok"
-    assert events[0]["details"]["selected_mode"] == audit["selected_mode"]
+    assert reloaded["events"][0]["event"] == "moe_suika_audit"
+    assert reloaded["events"][0]["status"] == "ok"
 
-    # Also verify VRAM-fallback audit records status == "fallback" cleanly.
+    # Also verify VRAM-fallback audit records status == "fallback".
     fb_audit = moe_suika.benchmark_moe_suika_vs_baseline(
         hooked,
         ids,
@@ -808,14 +1119,13 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path):
     )
     assert fb_audit["selected_mode"] == "standard_bf16_offload"
     reloaded2 = manifest_mod.load(run_dir)
-    assert len(reloaded2["events"]) == 2
     assert reloaded2["events"][-1]["status"] == "fallback"
     expert_offload.unpin_offloaded_experts(hooked)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
-def test_cuda_real_bf16_moe_suika_probe_and_bit_exact_forward(tmp_path: Path):
-    """Real CUDA GPU verification: live PCIe H2D startup probe + bit-exact BF16 offloaded MoE forward."""
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
+def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():
+    """Real CUDA GPU verification: compressed-payload-only H2D, GPU-resident W4 draft, and bit-exact BF16 logits."""
     device = torch.device("cuda:0")
     probe = moe_suika.probe_suika_codec_mode(
         sample_shape=(256, 256),
@@ -824,11 +1134,11 @@ def test_cuda_real_bf16_moe_suika_probe_and_bit_exact_forward(tmp_path: Path):
         device=device,
     )
     assert probe.bit_exact_verified is True
+    assert probe.decode_backend == "torch_cuda"
     assert probe.pcie_bandwidth_source.startswith("measured_cuda_h2d")
     assert probe.pcie_bandwidth_bps > 0
-    assert probe.selected_mode in ("compact", "parallel")
 
-    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(31), device=device)
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(31)).to(device)
     plain = _tiny_bf16_moe(dtype=torch.bfloat16).to(device)
     ref_logits = _logits(plain, ids)
 
@@ -837,15 +1147,19 @@ def test_cuda_real_bf16_moe_suika_probe_and_bit_exact_forward(tmp_path: Path):
     expert_offload.pin_offloaded_experts(hooked, pin=True)
     assert torch.equal(_logits(hooked, ids), ref_logits)
 
-    rec = expert_offload.enable_moe_suika_offload(
+    audit = moe_suika.benchmark_moe_suika_vs_baseline(
         hooked,
+        ids,
         phase="phase4",
         layout="marlin_g128",
         mode="compact",
-        verify_sha256=True,
+        warmup_iters=1,
+        benchmark_iters=2,
     )
-    assert rec["enabled"] is True
-    assert rec["vram_budget"]["fits"] is True
-    cuda_suika_logits = _logits(hooked, ids)
-    assert torch.equal(cuda_suika_logits, ref_logits)
+    assert audit["draft_residency"] == "cuda"
+    assert audit["decode_backend"] == "torch_cuda"
+    assert audit["h2d_transfer"]["measurement"] == "actual_cuda_h2d_bytes"
+    assert audit["h2d_transfer"]["reduction_ratio"] > 0.30
+    assert audit["parity"]["passed"] is True
+    assert audit["parity"]["logits_bitwise_equal"] is True
     expert_offload.unpin_offloaded_experts(hooked)

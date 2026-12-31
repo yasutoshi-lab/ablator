@@ -23,7 +23,9 @@ and a write through the parameter land in the same storage, and the weights are 
 
 from __future__ import annotations
 
+import copy
 import inspect
+import json
 import math
 import os
 import sys
@@ -1482,6 +1484,8 @@ def pin_offloaded_experts(
         module._ablator_wave_width = None
         module._ablator_graph_runner = None
         module._ablator_moe_suika = None
+        module._ablator_baseline_logical_bytes = 0
+        module._ablator_baseline_cuda_h2d_bytes = 0
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
         device_modules.setdefault(device, []).append(module)
@@ -1822,11 +1826,19 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
         if getattr(mod, "_ablator_moe_suika", None) is not None:
             from .moe_suika import MoESuikaPhaseBoundaryError
 
+            mod_label = getattr(mod, "_ablator_module_name", type(mod).__name__)
+            # Fail safe BEFORE raising: immediately detach stale sidecars across the model so even if a caller
+            # catches this error, subsequent forwards read the newly edited authoritative BF16 weights!
+            disable_moe_suika_offload(
+                model,
+                clear_record=False,
+                invalidated=True,
+                invalidation_reason="weight_edit_sync_while_moe_suika_active",
+            )
             raise MoESuikaPhaseBoundaryError(
-                "sync_hot_experts() was invoked while Phase-4 MoE-Suika lossless BF16 offload is active on "
-                f"{getattr(mod, '_ablator_module_name', type(mod).__name__)}. MoE-Suika requires frozen Phase 4 "
-                "weights and is incompatible with Phase 3 weight edits/undo; call disable_moe_suika_offload(model) "
-                "before modifying weights (issue #1416).",
+                "sync_hot_experts() was invoked while Phase-4 MoE-Suika lossless BF16 offload was active on "
+                f"{mod_label}. MoE-Suika has been invalidated and detached; it requires frozen Phase 4 "
+                "weights and is incompatible with Phase 3 weight edits/undo (issue #1416).",
                 phase="phase3",
                 reason="weight_edit_sync_while_moe_suika_active",
             )
@@ -2118,7 +2130,7 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
             delattr(module, "_ablator_staging")
         for attr in ("_ablator_hot", "_ablator_anchor", "_ablator_pinned_meta", "_ablator_host_bindings",
                      "_ablator_wave_enabled", "_ablator_wave_width", "_ablator_graph_runner",
-                     "_ablator_moe_suika",
+                     "_ablator_moe_suika", "_ablator_baseline_logical_bytes", "_ablator_baseline_cuda_h2d_bytes",
                      "_ablator_freq_counts", "_ablator_freq_enabled",
                      "_ablator_module_name", "_ablator_full_aligned_bytes", "_ablator_next_expert"):
             if hasattr(module, attr):
@@ -2398,6 +2410,33 @@ def _resolve_wave_width() -> int | None:
     return val
 
 
+def _record_offload_copy_bytes(module: Any, nbytes: int, device: torch.device) -> None:
+    if nbytes <= 0:
+        return
+    module._ablator_baseline_logical_bytes = int(getattr(module, "_ablator_baseline_logical_bytes", 0)) + int(nbytes)
+    if device.type == "cuda":
+        module._ablator_baseline_cuda_h2d_bytes = int(getattr(module, "_ablator_baseline_cuda_h2d_bytes", 0)) + int(
+            nbytes
+        )
+
+
+def reset_offload_transfer_stats(model: Any) -> None:
+    """Reset measured baseline host->device expert copy byte counters on all pinned modules (issue #1416)."""
+    for _, mod in _iter_pinned_modules(model):
+        mod._ablator_baseline_logical_bytes = 0
+        mod._ablator_baseline_cuda_h2d_bytes = 0
+
+
+def get_offload_transfer_stats(model: Any) -> dict[str, int]:
+    """Return measured baseline host->device expert copy bytes across all pinned modules (issue #1416)."""
+    logical = 0
+    cuda_h2d = 0
+    for _, mod in _iter_pinned_modules(model):
+        logical += int(getattr(mod, "_ablator_baseline_logical_bytes", 0))
+        cuda_h2d += int(getattr(mod, "_ablator_baseline_cuda_h2d_bytes", 0))
+    return {"logical_copy_bytes": logical, "cuda_h2d_bytes": cuda_h2d}
+
+
 def _copy_param_subset(
     buffer: torch.Tensor,
     source: torch.Tensor,
@@ -2408,10 +2447,12 @@ def _copy_param_subset(
     *,
     anchor_slot: _LayerAnchorSlot | None = None,
     use_bulk: bool = False,
-) -> None:
+) -> int:
     if use_bulk:
         buffer.copy_(source.data, non_blocking=True)
-        return
+        return int(source.numel() * source.element_size())
+    copied_cold_bytes = 0
+    row_bytes = int(source[0].numel() * source.element_size()) if source.shape[0] > 0 else 0
     anchor_eid = (
         anchor_slot.anchor_expert_id
         if (anchor_slot is not None and anchor_slot.buffers and pname in anchor_slot.buffers)
@@ -2441,6 +2482,7 @@ def _copy_param_subset(
             for dst_start, lo, hi in c_runs:
                 width = hi - lo
                 buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
+                copied_cold_bytes += width * row_bytes
         # Merge contiguous hot D2D runs.
         if rem_hot and hot_pool is not None:
             res = hot_pool.resident[pname]
@@ -2464,7 +2506,9 @@ def _copy_param_subset(
         for lo, hi in _contiguous_runs(ids):
             width = hi - lo
             buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
+            copied_cold_bytes += width * row_bytes
             dst += width
+    return copied_cold_bytes
 
 
 def _try_enqueue_next_layer_prefetch(
@@ -2530,6 +2574,7 @@ def _try_enqueue_next_layer_prefetch(
             )
             used_slot = used_slot or hit
             buf.copy_(src.data, non_blocking=True)
+            _record_offload_copy_bytes(next_mod, int(src.numel() * src.element_size()), pool.device)
             nxt_bufs[pname] = buf
         if used_slot and pool.slots[nxt_slot].is_cuda:
             pool.slots[nxt_slot].record_stream(copy_stream)
@@ -2711,6 +2756,7 @@ def _swiglu_wave_prefill(
             cur_slot, cur_gu, cur_dn, cur_used = nxt_slot, nxt_gu, nxt_dn, nxt_used
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    _record_offload_copy_bytes(module, int(cold_transfers * per_expert_bytes), device)
     if pool is not None:
         ws = pool.wave_stats
         ws["wave_prefill_forwards"] = int(ws["wave_prefill_forwards"]) + 1
@@ -3611,16 +3657,17 @@ def _swiglu_chunked_ping_pong(
                 pool, slot_idx, offset, gu_shape, gu_src.dtype, gu_src.element_size(), device,
                 can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
             )
-            _copy_param_subset(
+            gu_copied = _copy_param_subset(
                 gu_buf, gu_src, hot_pool, "gate_up_proj", chunk_ids, hot_slot_map, anchor_slot=anchor_slot,
             )
             dn_buf, offset, hit2 = _alloc_param_buffer(
                 pool, slot_idx, offset, dn_shape, dn_src.dtype, dn_src.element_size(), device,
                 can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
             )
-            _copy_param_subset(
+            dn_copied = _copy_param_subset(
                 dn_buf, dn_src, hot_pool, "down_proj", chunk_ids, hot_slot_map, anchor_slot=anchor_slot,
             )
+            _record_offload_copy_bytes(module, gu_copied + dn_copied, device)
             return gu_buf, dn_buf, (hit1 or hit2)
 
         if use_cuda_stream and pool is not None:
@@ -3723,7 +3770,7 @@ def _swiglu_two_stage_forward(
                     pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
                     device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
                 )
-                _copy_param_subset(
+                gu_copied = _copy_param_subset(
                     gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map,
                     anchor_slot=anchor_slot, use_bulk=use_bulk,
                 )
@@ -3733,10 +3780,11 @@ def _swiglu_two_stage_forward(
                     pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
                     device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
                 )
-                _copy_param_subset(
+                dn_copied = _copy_param_subset(
                     dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map,
                     anchor_slot=anchor_slot, use_bulk=use_bulk,
                 )
+                _record_offload_copy_bytes(module, gu_copied + dn_copied, device)
                 used_slot = hit1 or hit2
                 if used_slot and pool.slots[slot_idx].is_cuda:
                     pool.slots[slot_idx].record_stream(copy_stream)
@@ -3779,7 +3827,7 @@ def _swiglu_two_stage_forward(
                 pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
                 device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
             )
-            _copy_param_subset(
+            gu_copied = _copy_param_subset(
                 gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map,
                 anchor_slot=anchor_slot, use_bulk=use_bulk,
             )
@@ -3787,10 +3835,11 @@ def _swiglu_two_stage_forward(
                 pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
                 device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
             )
-            _copy_param_subset(
+            dn_copied = _copy_param_subset(
                 dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map,
                 anchor_slot=anchor_slot, use_bulk=use_bulk,
             )
+            _record_offload_copy_bytes(module, gu_copied + dn_copied, device)
 
             final_hidden_states = torch.zeros_like(dev_hidden)
             with torch.no_grad():
@@ -4294,9 +4343,10 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             used_slot = used_slot or hit
             if use_bulk:
                 buffer.copy_(source.data, non_blocking=True)
+                _record_offload_copy_bytes(self, int(source.numel() * source.element_size()), device)
             elif use_compact:
                 if (hot_slot_map is not None and hot_pool is not None) or has_anchor:
-                    _copy_param_subset(
+                    copied_b = _copy_param_subset(
                         buffer,
                         source,
                         hot_pool,
@@ -4305,12 +4355,17 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                         hot_slot_map,
                         anchor_slot=anchor_slot,
                     )
+                    _record_offload_copy_bytes(self, copied_b, device)
                 else:
                     dst = 0
+                    row_b = int(source[0].numel() * source.element_size()) if source.shape[0] > 0 else 0
+                    copied_b = 0
                     for lo, hi in runs:
                         width = hi - lo
                         buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
+                        copied_b += width * row_b
                         dst += width
+                    _record_offload_copy_bytes(self, copied_b, device)
             self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
         return used_slot
 
@@ -4370,40 +4425,102 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             self._parameters[pname] = source
 
 
+def requested_moe_suika_config(environ: Any = None) -> dict[str, Any]:
+    """Read and validate opt-in MoE-Suika environment variables (``ABULATOR_MOE_SUIKA*``, issue #1416)."""
+    from . import moe_suika
+
+    env = os.environ if environ is None else environ
+    raw_en = (env.get(MOE_SUIKA_ENV) or "").strip().lower()
+    if raw_en in ("", "0", "false", "no", "off"):
+        enabled = False
+    elif raw_en in ("1", "true", "yes", "on"):
+        enabled = True
+    else:
+        raise ValueError(f"{MOE_SUIKA_ENV}={raw_en!r}: expected boolean flag (0/1/true/false/on/off)")
+
+    layout = (env.get(MOE_SUIKA_LAYOUT_ENV) or "marlin_g128").strip().lower()
+    if layout not in moe_suika.SUPPORTED_LAYOUTS:
+        raise ValueError(
+            f"{MOE_SUIKA_LAYOUT_ENV}={layout!r}: expected one of {moe_suika.SUPPORTED_LAYOUTS}"
+        )
+    mode = (env.get(MOE_SUIKA_MODE_ENV) or "auto").strip().lower()
+    if mode not in ("auto", *moe_suika.SUPPORTED_FORMATS):
+        raise ValueError(
+            f"{MOE_SUIKA_MODE_ENV}={mode!r}: expected 'auto' or one of {moe_suika.SUPPORTED_FORMATS}"
+        )
+    return {"enabled": enabled, "layout": layout, "mode": mode}
+
+
+def _expert_u16_probe(expert_tensor: torch.Tensor, max_samples: int = 64) -> tuple[int, ...]:
+    """Fast O(1) strided uint16 probe of one BF16 expert tensor to catch direct ``.data`` in-place mutations."""
+    flat = expert_tensor.detach().contiguous().view(torch.uint16).reshape(-1)
+    n = int(flat.numel())
+    if n == 0:
+        return ()
+    if n <= max_samples:
+        return tuple(int(v) for v in flat.tolist())
+    step = max(1, (n - 1) // (max_samples - 1))
+    idxs = list(range(0, n, step))[: max_samples - 1]
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    idx_t = torch.tensor(idxs, dtype=torch.long)
+    return tuple(int(v) for v in flat.index_select(0, idx_t).tolist())
+
+
 class _ModuleMoESuikaState:
-    """Per-module Phase-4 MoE-Suika W4 draft + compressed BF16 residual sidecars & live telemetry (issue #1416)."""
+    """Per-module Phase-4 MoE-Suika device-resident W4 draft + pinned compressed sidecars & telemetry (issue #1416)."""
 
     def __init__(
         self,
         *,
+        model_ref: Any,
         module_name: str,
+        device: torch.device,
         layout: str,
         mode: str,
-        verify_sha256: bool,
-        entries: dict[str, list[tuple[Any, Any]]],
+        verify_on_forward: bool,
+        entries: dict[str, list[tuple[Any, Any, torch.Tensor]]],
+        dev_perms: dict[str, Any],
+        param_versions: dict[str, int],
+        param_ptrs: dict[str, int],
+        expert_probes: dict[str, list[tuple[int, ...]]],
+        reused_sidecars: int = 0,
+        built_sidecars: int = 0,
     ) -> None:
+        self.model_ref = model_ref
         self.module_name = module_name
+        self.device = device
         self.layout = layout
         self.mode = mode
-        self.verify_sha256 = bool(verify_sha256)
-        # entries[param_name][expert_id] = (W4Draft, SuikaEncodedTensor)
+        self.verify_on_forward = bool(verify_on_forward)
+        # entries[param_name][expert_id] = (DeviceW4Draft, SuikaEncodedTensor, payload_host_u8)
         self.entries = entries
+        self.dev_perms = dev_perms
+        self.param_versions = dict(param_versions)
+        self.param_ptrs = dict(param_ptrs)
+        self.expert_probes = expert_probes
+        self.reused_sidecars = int(reused_sidecars)
+        self.built_sidecars = int(built_sidecars)
+
+        self.draft_residency = "cuda" if device.type == "cuda" else "cpu"
+        self.decode_backend = "torch_cuda" if device.type == "cuda" else "torch_cpu"
         self.w4_draft_bytes = sum(
-            draft.total_bytes for per_e in entries.values() for draft, _ in per_e
+            dev_draft.total_bytes for per_e in entries.values() for dev_draft, _, _ in per_e
         )
         self.compressed_sidecar_bytes = sum(
-            enc.compressed_bytes for per_e in entries.values() for _, enc in per_e
+            enc.compressed_bytes for per_e in entries.values() for _, enc, _ in per_e
         )
         self.uncompressed_bf16_bytes = sum(
-            enc.uncompressed_bytes for per_e in entries.values() for _, enc in per_e
+            enc.uncompressed_bytes for per_e in entries.values() for _, enc, _ in per_e
         )
         self.experts_encoded = sum(len(per_e) for per_e in entries.values())
         self.experts_verified = 0
-        self.sha256_all_match = True
+        self.sha256_all_match: bool | None = None
 
         # Live runtime transfer & restore counters.
-        self.baseline_bf16_h2d_bytes = 0
-        self.suika_h2d_bytes = 0
+        self.actual_cuda_h2d_bytes = 0
+        self.sidecar_payload_bytes = 0
+        self.uncompressed_bf16_bytes_restored = 0
         self.experts_restored = 0
         self.hot_or_anchor_hits = 0
         self.sha256_checks_passed = 0
@@ -4414,30 +4531,66 @@ class _ModuleMoESuikaState:
         return int(self.w4_draft_bytes + self.compressed_sidecar_bytes)
 
     def reset_stats(self) -> None:
-        self.baseline_bf16_h2d_bytes = 0
-        self.suika_h2d_bytes = 0
+        self.actual_cuda_h2d_bytes = 0
+        self.sidecar_payload_bytes = 0
+        self.uncompressed_bf16_bytes_restored = 0
         self.experts_restored = 0
         self.hot_or_anchor_hits = 0
         self.sha256_checks_passed = 0
         self.restore_seconds_total = 0.0
 
-    def restore_expert_tensor(self, pname: str, expert_id: int, device: torch.device) -> torch.Tensor:
-        from .moe_suika import restore_bf16_tensor
+    def verify_weights_unmutated(self, module: Any, routed_eids: list[int]) -> str | None:
+        """Detect authoritative BF16 mutations (including direct ``.data`` in-place writes) before serving sidecars."""
+        for pname, expected_ver in self.param_versions.items():
+            param = module._parameters.get(pname)
+            if param is None:
+                return f"parameter {self.module_name}.{pname} missing"
+            if int(param._version) != expected_ver:
+                return (
+                    f"parameter {self.module_name}.{pname} version changed "
+                    f"({expected_ver} -> {int(param._version)})"
+                )
+            if int(param.data_ptr()) != self.param_ptrs[pname]:
+                return f"parameter {self.module_name}.{pname} storage data_ptr changed"
+            probes = self.expert_probes.get(pname)
+            if probes is not None:
+                for eid in routed_eids:
+                    if _expert_u16_probe(param.data[eid]) != probes[eid]:
+                        return (
+                            f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated in-place "
+                            "(detected via raw uint16 probe)"
+                        )
+        return None
 
-        draft, encoded = self.entries[pname][expert_id]
+    def restore_expert_tensor(self, pname: str, expert_id: int, device: torch.device) -> torch.Tensor:
+        from .moe_suika import restore_bf16_tensor_on_device
+
+        dev_draft, encoded, payload_host = self.entries[pname][expert_id]
+        dev_perm = self.dev_perms[pname]
         t0 = time.perf_counter()
-        restored = restore_bf16_tensor(encoded, draft, device=device, verify_sha256=self.verify_sha256)
+        restored, actual_h2d = restore_bf16_tensor_on_device(
+            encoded,
+            dev_draft,
+            payload_host=payload_host,
+            dev_perm=dev_perm,
+            verify_sha256=self.verify_on_forward,
+        )
         self.restore_seconds_total += time.perf_counter() - t0
-        self.baseline_bf16_h2d_bytes += int(encoded.uncompressed_bytes)
-        self.suika_h2d_bytes += int(encoded.compressed_bytes)
+        self.actual_cuda_h2d_bytes += int(actual_h2d)
+        self.sidecar_payload_bytes += int(encoded.compressed_bytes)
+        self.uncompressed_bf16_bytes_restored += int(encoded.uncompressed_bytes)
         self.experts_restored += 1
-        if self.verify_sha256:
+        if self.verify_on_forward:
             self.sha256_checks_passed += 1
         return restored
 
     def release(self) -> int:
         released = self.total_bytes
         self.entries.clear()
+        self.dev_perms.clear()
+        self.param_versions.clear()
+        self.param_ptrs.clear()
+        self.expert_probes.clear()
         self.w4_draft_bytes = 0
         self.compressed_sidecar_bytes = 0
         self.uncompressed_bf16_bytes = 0
@@ -4458,10 +4611,35 @@ def _moe_suika_routed_forward(
     hot_pool: _ModuleHotExperts | None,
     anchor_slot: _LayerAnchorSlot | None,
 ) -> Any:
-    """Phase-4 MoE-Suika routed forward restoring cold routed BF16 experts bit-exactly from compressed sidecars."""
+    """Phase-4 MoE-Suika routed forward transferring ONLY compressed sidecars and decoding BF16 on ``device``."""
     picked_t = torch.unique(top_k_index)
     picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
     n_picked = int(picked_t.numel())
+    picked_ids = picked_t.tolist() if n_picked > 0 else []
+
+    # Freshness check: catch any direct weight mutation (including `.data.mul_()`) BEFORE serving stale sidecars!
+    mutation_reason = suika_state.verify_weights_unmutated(module, picked_ids)
+    if mutation_reason is not None:
+        from .moe_suika import MoESuikaPhaseBoundaryError
+
+        owner_model = suika_state.model_ref() if callable(suika_state.model_ref) else None
+        if owner_model is not None:
+            disable_moe_suika_offload(
+                owner_model,
+                clear_record=False,
+                invalidated=True,
+                invalidation_reason=mutation_reason,
+            )
+        else:
+            suika_state.release()
+            module._ablator_moe_suika = None
+        raise MoESuikaPhaseBoundaryError(
+            f"Authoritative BF16 weight mutation detected while Phase-4 MoE-Suika was active ({mutation_reason}). "
+            "MoE-Suika has been invalidated and detached so subsequent forwards read authoritative BF16 weights "
+            "(issue #1416).",
+            phase="phase3",
+            reason=mutation_reason,
+        )
 
     hot_slot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else None
     has_anchor = anchor_slot is not None and bool(anchor_slot.buffers)
@@ -4483,7 +4661,6 @@ def _moe_suika_routed_forward(
             _record_execution_path(module, f"moe_suika_{suika_state.mode}")
             return module._ablator_forward(dev_hidden, top_k_index, *dev_args, **kwargs)
 
-        picked_ids = picked_t.tolist()
         for p_idx, pname in enumerate(state["names"]):
             source = module._parameters[pname]
             held[pname] = source
@@ -4526,26 +4703,49 @@ def _moe_suika_routed_forward(
 
 
 def _estimate_non_expert_trunk_bytes(model: Any, pinned_modules: list[tuple[str, Any]]) -> int:
-    """Estimate total non-expert parameter bytes on ``model`` (excluding pinned routed expert modules)."""
-    if not hasattr(model, "modules"):
+    """Estimate total non-expert parameter bytes on ``model`` (excluding pinned routed expert modules).
+
+    Uses ``id(p)`` (and non-zero ``data_ptr()`` for non-meta tied weights) so offloaded ``meta`` parameters
+    whose ``data_ptr() == 0`` are never collapsed together.
+    """
+    if not hasattr(model, "named_parameters"):
         return 0
+    expert_param_ids: set[int] = set()
     expert_param_ptrs: set[int] = set()
     for _, mod in pinned_modules:
         for p in mod.parameters(recurse=False):
-            expert_param_ptrs.add(int(p.data_ptr()))
-    seen_ptrs: set[int] = set()
+            expert_param_ids.add(id(p))
+            if p.device.type != "meta":
+                ptr = int(p.data_ptr())
+                if ptr != 0:
+                    expert_param_ptrs.add(ptr)
+
+    seen_ids: set[int] = set()
+    seen_real_ptrs: set[int] = set()
     total = 0
-    for p in model.parameters():
-        ptr = int(p.data_ptr())
-        if ptr in expert_param_ptrs or ptr in seen_ptrs:
+    for _, p in model.named_parameters():
+        pid = id(p)
+        if pid in expert_param_ids or pid in seen_ids:
             continue
-        seen_ptrs.add(ptr)
+        seen_ids.add(pid)
+        if p.device.type != "meta":
+            ptr = int(p.data_ptr())
+            if ptr != 0:
+                if ptr in expert_param_ptrs or ptr in seen_real_ptrs:
+                    continue
+                seen_real_ptrs.add(ptr)
         total += int(p.numel() * p.element_size())
     return total
 
 
-def disable_moe_suika_offload(model: Any, *, clear_record: bool = True) -> dict[str, int]:
-    """Detach and release Phase-4 MoE-Suika drafts & sidecars across all pinned modules on ``model`` (issue #1416)."""
+def disable_moe_suika_offload(
+    model: Any,
+    *,
+    clear_record: bool = True,
+    invalidated: bool = False,
+    invalidation_reason: str | None = None,
+) -> dict[str, int]:
+    """Detach and release Phase-4 MoE-Suika device drafts & host sidecars across all pinned modules (issue #1416)."""
     disabled = 0
     released_bytes = 0
     for _, mod in _iter_pinned_modules(model):
@@ -4554,8 +4754,16 @@ def disable_moe_suika_offload(model: Any, *, clear_record: bool = True) -> dict[
             released_bytes += st.release()
             mod._ablator_moe_suika = None
             disabled += 1
-    if clear_record and hasattr(model, "_ablator_moe_suika_record"):
-        delattr(model, "_ablator_moe_suika_record")
+    if clear_record:
+        if hasattr(model, "_ablator_moe_suika_record"):
+            delattr(model, "_ablator_moe_suika_record")
+    elif hasattr(model, "_ablator_moe_suika_record") and isinstance(model._ablator_moe_suika_record, dict):
+        model._ablator_moe_suika_record["enabled"] = False
+        if invalidated:
+            model._ablator_moe_suika_record["invalidated"] = True
+            model._ablator_moe_suika_record["invalidation_reason"] = invalidation_reason
+        elif disabled > 0:
+            model._ablator_moe_suika_record["released"] = True
     return {"modules": disabled, "released_bytes": int(released_bytes)}
 
 
@@ -4568,10 +4776,11 @@ def reset_moe_suika_stats(model: Any) -> None:
 
 
 def get_moe_suika_stats(model: Any) -> dict[str, Any]:
-    """Aggregate live MoE-Suika H2D bytes, compression savings, restore counts, and SHA-256 checks (issue #1416)."""
+    """Aggregate live MoE-Suika actual H2D bytes, sidecar payload bytes, restore counts, and SHA-256 checks."""
     enabled_modules = 0
-    baseline_h2d = 0
-    suika_h2d = 0
+    actual_cuda_h2d = 0
+    sidecar_payload_bytes = 0
+    uncompressed_restored = 0
     experts_restored = 0
     hot_or_anchor_hits = 0
     sha256_passed = 0
@@ -4581,14 +4790,17 @@ def get_moe_suika_stats(model: Any) -> dict[str, Any]:
     uncompressed_bytes = 0
     modes: set[str] = set()
     layouts: set[str] = set()
+    residencies: set[str] = set()
+    backends: set[str] = set()
 
     for _, mod in _iter_pinned_modules(model):
         st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
         if st is None:
             continue
         enabled_modules += 1
-        baseline_h2d += int(st.baseline_bf16_h2d_bytes)
-        suika_h2d += int(st.suika_h2d_bytes)
+        actual_cuda_h2d += int(st.actual_cuda_h2d_bytes)
+        sidecar_payload_bytes += int(st.sidecar_payload_bytes)
+        uncompressed_restored += int(st.uncompressed_bf16_bytes_restored)
         experts_restored += int(st.experts_restored)
         hot_or_anchor_hits += int(st.hot_or_anchor_hits)
         sha256_passed += int(st.sha256_checks_passed)
@@ -4598,18 +4810,28 @@ def get_moe_suika_stats(model: Any) -> dict[str, Any]:
         uncompressed_bytes += int(st.uncompressed_bf16_bytes)
         modes.add(st.mode)
         layouts.add(st.layout)
+        residencies.add(st.draft_residency)
+        backends.add(st.decode_backend)
 
-    bytes_saved = baseline_h2d - suika_h2d
-    reduction_ratio = (bytes_saved / float(baseline_h2d)) if baseline_h2d > 0 else 0.0
+    # On CUDA, actual_cuda_h2d_bytes IS the real PCIe H2D transfer; on CPU, sidecar_payload_bytes tracks logical payload.
+    is_cuda = residencies == {"cuda"}
+    effective_transfer = actual_cuda_h2d if is_cuda else sidecar_payload_bytes
+    bytes_saved = uncompressed_restored - effective_transfer
+    reduction_ratio = (bytes_saved / float(uncompressed_restored)) if uncompressed_restored > 0 else 0.0
     return {
         "enabled_modules": enabled_modules,
         "modes": sorted(modes),
         "layouts": sorted(layouts),
+        "draft_residencies": sorted(residencies),
+        "decode_backends": sorted(backends),
         "w4_draft_bytes": w4_draft_bytes,
         "compressed_sidecar_bytes": sidecar_bytes,
         "uncompressed_bf16_bytes": uncompressed_bytes,
-        "baseline_bf16_h2d_bytes": baseline_h2d,
-        "suika_h2d_bytes": suika_h2d,
+        "actual_cuda_h2d_bytes": actual_cuda_h2d,
+        "sidecar_payload_bytes": sidecar_payload_bytes,
+        "uncompressed_bf16_bytes_restored": uncompressed_restored,
+        "baseline_bf16_h2d_bytes": uncompressed_restored,
+        "suika_h2d_bytes": effective_transfer,
         "h2d_bytes_saved": bytes_saved,
         "h2d_reduction_ratio": round(reduction_ratio, 6),
         "experts_restored": experts_restored,
@@ -4620,26 +4842,66 @@ def get_moe_suika_stats(model: Any) -> dict[str, Any]:
 
 
 def get_moe_suika_record(model: Any) -> dict[str, Any] | None:
-    """Return the recorded Phase-4 MoE-Suika configuration, probe, and VRAM guard provenance on ``model``."""
+    """Return a deep copy of the recorded Phase-4 MoE-Suika configuration, probe, and guard provenance."""
     rec = getattr(model, "_ablator_moe_suika_record", None)
     if rec is None:
         return None
-    out = dict(rec)
+    out = copy.deepcopy(rec)
     out["stats"] = get_moe_suika_stats(model)
     return out
+
+
+def _estimate_h0_for_model(
+    eligible: list[tuple[str, Any]],
+    *,
+    vram_budget_bytes: int,
+    required_fixed_bytes: int,
+    kv_cache_bytes: int,
+    total_expert_bf16_bytes: int,
+) -> tuple[float, str]:
+    """Derive ``cache_hit_rate_h0`` from resident hot/anchor experts or VRAM headroom rather than hardcoding 0.5."""
+    from . import moe_suika
+
+    total_experts = 0
+    resident_experts = 0
+    for _, mod in eligible:
+        state = mod._ablator_pinned
+        num_e = int(mod._parameters[state["names"][0]].shape[0])
+        total_experts += num_e
+        res_ids: set[int] = set()
+        hot = getattr(mod, "_ablator_hot", None)
+        if hot is not None and hot.n_hot > 0:
+            res_ids.update(hot.hot_ids)
+        anchor = getattr(mod, "_ablator_anchor", None)
+        if anchor is not None and anchor.buffers:
+            res_ids.add(int(anchor.anchor_expert_id))
+        resident_experts += len(res_ids)
+
+    if total_experts > 0 and resident_experts > 0:
+        return min(0.95, resident_experts / float(total_experts)), "estimated_from_resident_cache"
+    if vram_budget_bytes > 0 and total_expert_bf16_bytes > 0:
+        h0 = moe_suika.estimate_long_context_cache_hit_rate(
+            total_vram_bytes=vram_budget_bytes,
+            fixed_resident_bytes=required_fixed_bytes,
+            kv_cache_bytes=kv_cache_bytes,
+            total_expert_bytes=total_expert_bf16_bytes,
+        )
+        return h0, "estimated_from_vram_budget"
+    return 0.5, "default_fallback_0.5"
 
 
 def enable_moe_suika_offload(
     model: Any,
     *,
-    phase: str = "phase4",
+    phase: str | None = "phase4",
+    stage: str | None = None,
     editing_active: bool = False,
     mutable_weights: bool = False,
     weights_frozen: bool = True,
     layout: str = "marlin_g128",
     scale_dtype: str | None = None,
     mode: str = "auto",
-    cache_hit_rate_h0: float = 0.5,
+    cache_hit_rate_h0: float | None = None,
     pcie_bandwidth_bps: float | None = None,
     r_io_threshold: float = 1.0,
     total_vram_bytes: int | None = None,
@@ -4648,25 +4910,32 @@ def enable_moe_suika_offload(
     kv_cache_bytes: int | None = None,
     headroom_bytes: int | None = None,
     trunk_already_resident: bool = False,
+    available_host_ram_bytes: int | None = None,
+    host_headroom_bytes: int | None = None,
     batch_size: int = 1,
     max_seq_len: int = 16384,
     enforce_vram_budget: bool = True,
+    enforce_host_ram_budget: bool = True,
     verify_sha256: bool = True,
+    verify_on_forward: bool = False,
     sidecar_dir: str | os.PathLike[str] | None = None,
+    reuse_sidecars: bool = True,
+    free_vram_fn: Any = None,
+    host_ram_fn: Any = None,
     measure_pcie_bw_fn: Any = None,
     measure_decode_fn: Any = None,
 ) -> dict[str, Any]:
     """Opt-in Phase-4-only MoE-Suika lossless BF16 compressed expert offload on pinned MoE modules (issue #1416).
 
-    1. Enforces the strict Phase-4-only boundary (refuses Phase 3 / editing / mutable weights with
-       ``MoESuikaPhaseBoundaryError`` documenting all 4 structural barriers).
-    2. Computes the exact W4 draft VRAM footprint across eligible BF16 pinned expert modules and runs
-       ``check_moe_suika_vram_budget``; when ``enforce_vram_budget=True`` and VRAM is insufficient, cleanly falls
-       back to standard BF16 offload without enabling MoE-Suika.
-    3. When ``mode="auto"``, runs the startup ``R_io`` probe to select ``compact`` vs ``parallel``.
-    4. Builds per-expert W4 drafts and lossless BF16 residual sidecars (optionally persisting them to
-       ``sidecar_dir``), verifies 16-bit SHA-256 bit-exactness, and wires ``_routed_forward`` to restore cold
-       routed experts from compressed sidecars.
+    1. Enforces the strict frozen post-edit Phase-4 boundary (refuses Phase 3 / editing / mutable weights with
+       ``MoESuikaPhaseBoundaryError``).
+    2. Checks BOTH per-device GPU VRAM budget (using free+cached VRAM on CUDA) AND host RAM budget (using
+       ``min(MemAvailable, cgroup remaining)``); falls back cleanly to ``standard_bf16_offload`` if either fails.
+    3. Uploads compact W4 drafts ``(Q, S)`` directly to each module's execution device (CUDA VRAM on GPU hosts)
+       and keeps only pinned compressed residual payloads on the host so CUDA H2D transfers ONLY compressed bytes.
+    4. Optionally saves and reuses paired ``(sidecar, w4draft)`` artifacts in ``sidecar_dir`` with layout+format
+       in filenames and SHA-256 verification.
+    5. Builds transactionally: any mid-build error rolls back every partial device draft cleanly.
     """
     from pathlib import Path
 
@@ -4675,6 +4944,7 @@ def enable_moe_suika_offload(
     # 1. Strict Phase-4-only boundary check (ALWAYS runs first, hard refusal on violations).
     boundary = moe_suika.require_phase4_boundary(
         phase=phase,
+        stage=stage,
         editing_active=editing_active,
         mutable_weights=mutable_weights,
         weights_frozen=weights_frozen,
@@ -4688,13 +4958,15 @@ def enable_moe_suika_offload(
     if norm_mode not in ("auto", *moe_suika.SUPPORTED_FORMATS):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'auto' or one of {moe_suika.SUPPORTED_FORMATS}")
 
-    # Cleanly detach any prior MoE-Suika state before reconfiguring.
     disable_moe_suika_offload(model, clear_record=True)
 
     pinned = _iter_pinned_modules(model)
     eligible: list[tuple[str, Any]] = []
     skipped_modules: dict[str, str] = {}
-    estimated_draft_bytes = 0
+    by_device: dict[torch.device, list[tuple[str, Any]]] = {}
+    draft_bytes_by_dev: dict[torch.device, int] = {}
+    total_bf16_bytes = 0
+    max_single_expert_bf16_bytes = 0
 
     for name, mod in pinned:
         state = mod._ablator_pinned
@@ -4703,11 +4975,18 @@ def enable_moe_suika_offload(
             skipped_modules[name] = f"non_bf16_dtype({sorted(str(d) for d in dtypes)})"
             continue
         eligible.append((name, mod))
+        dev = state["device"]
+        by_device.setdefault(dev, []).append((name, mod))
+        dev_draft_b = draft_bytes_by_dev.get(dev, 0)
         for pname in state["names"]:
             p = mod._parameters[pname]
             num_e = int(p.shape[0])
             per_e_numel = int(p[0].numel()) if num_e > 0 else 0
-            estimated_draft_bytes += num_e * moe_suika.estimate_w4_draft_bytes(per_e_numel, layout=norm_layout)
+            per_e_bytes = per_e_numel * 2
+            max_single_expert_bf16_bytes = max(max_single_expert_bf16_bytes, per_e_bytes)
+            total_bf16_bytes += num_e * per_e_bytes
+            dev_draft_b += num_e * moe_suika.estimate_w4_draft_bytes(per_e_numel, layout=norm_layout)
+        draft_bytes_by_dev[dev] = dev_draft_b
 
     if not eligible:
         rec = {
@@ -4722,38 +5001,54 @@ def enable_moe_suika_offload(
             "modules": 0,
             "skipped_modules": skipped_modules,
             "vram_budget": None,
+            "host_ram_budget": None,
             "probe": None,
             "experts_encoded": 0,
             "experts_verified": 0,
-            "sha256_all_match": True,
+            "sha256_all_match": None,
         }
         model._ablator_moe_suika_record = rec
         return rec
 
-    # 2. Host VRAM budget guard (W4 draft + trunk + long-context KV + staging + headroom).
+    # 2a. Per-device GPU VRAM budget guard.
     eff_trunk = _estimate_non_expert_trunk_bytes(model, pinned) if trunk_bytes is None else int(trunk_bytes)
     eff_headroom = (
         moe_suika.DEFAULT_VRAM_HEADROOM_BYTES if headroom_bytes is None else int(headroom_bytes)
     )
-    staging_total = sum(
-        p.total_bytes for p in (getattr(model, "_ablator_staging_pools", None) or {}).values()
-    )
-    first_dev = eligible[0][1]._ablator_pinned["device"]
-    vram_check = moe_suika.check_moe_suika_vram_budget(
-        w4_draft_bytes=estimated_draft_bytes,
-        total_vram_bytes=total_vram_bytes,
-        available_vram_bytes=available_vram_bytes,
-        trunk_bytes=eff_trunk,
-        kv_cache_bytes=kv_cache_bytes,
-        staging_bytes=staging_total,
-        headroom_bytes=eff_headroom,
-        trunk_already_resident=trunk_already_resident,
-        model=model,
-        batch_size=batch_size,
-        max_seq_len=max_seq_len,
-        device=first_dev,
-    )
-    if enforce_vram_budget and not vram_check["fits"]:
+    pools_map = getattr(model, "_ablator_staging_pools", None) or {}
+    ordered_devs = sorted(by_device.keys(), key=str)
+    per_device_vram: dict[str, dict[str, Any]] = {}
+    failing_vram: dict[str, Any] | None = None
+    first_dev = ordered_devs[0]
+
+    for dev_idx, dev in enumerate(ordered_devs):
+        pool_d = pools_map.get(dev)
+        dev_staging = int(pool_d.total_bytes) if pool_d is not None else 0
+        # Attribute trunk & KV conservatively to device 0 (or split evenly across devices when multi-GPU).
+        dev_trunk = eff_trunk if (len(ordered_devs) == 1 or dev_idx == 0) else 0
+        dev_kv = kv_cache_bytes if (len(ordered_devs) == 1 or dev_idx == 0) else 0
+        vc = moe_suika.check_moe_suika_vram_budget(
+            w4_draft_bytes=draft_bytes_by_dev[dev],
+            total_vram_bytes=total_vram_bytes,
+            available_vram_bytes=available_vram_bytes,
+            trunk_bytes=dev_trunk,
+            kv_cache_bytes=dev_kv,
+            staging_bytes=dev_staging,
+            headroom_bytes=eff_headroom,
+            trunk_already_resident=trunk_already_resident,
+            model=model if (dev_kv is None) else None,
+            batch_size=batch_size,
+            max_seq_len=max_seq_len,
+            device=dev,
+            free_vram_fn=free_vram_fn,
+        )
+        per_device_vram[str(dev)] = vc
+        if not vc["fits"] and failing_vram is None:
+            failing_vram = vc
+
+    primary_vram = dict(failing_vram if failing_vram is not None else per_device_vram[str(first_dev)])
+    primary_vram["per_device"] = per_device_vram
+    if enforce_vram_budget and failing_vram is not None:
         rec = {
             "rule": "moe_suika_phase4_offload_v1",
             "reference": "arXiv:2612.32217",
@@ -4762,19 +5057,76 @@ def enable_moe_suika_offload(
             "layout": norm_layout,
             "selected_mode": "standard_bf16_offload",
             "fallback_mode": "standard_bf16_offload",
-            "reason": str(vram_check["reason"]),
+            "reason": str(failing_vram["reason"]),
             "modules": 0,
             "skipped_modules": skipped_modules,
-            "vram_budget": vram_check,
+            "vram_budget": primary_vram,
+            "host_ram_budget": None,
             "probe": None,
             "experts_encoded": 0,
             "experts_verified": 0,
-            "sha256_all_match": True,
+            "sha256_all_match": None,
         }
         model._ablator_moe_suika_record = rec
         return rec
 
-    # 3. Startup probe R_io mode selection (when mode == "auto").
+    # 2b. Host RAM budget guard (compressed sidecars + any CPU-resident drafts + peak build temp + headroom).
+    # Upper-bound sidecar estimate: ~10 bpw (0.625x BF16) + per-expert framing headers.
+    total_draft_est = sum(draft_bytes_by_dev.values())
+    cuda_draft_est = sum(b for d, b in draft_bytes_by_dev.items() if d.type == "cuda")
+    cpu_draft_est = total_draft_est - cuda_draft_est
+    est_sidecar_bytes = math.ceil(total_bf16_bytes * 0.65) + len(eligible) * 4096
+    # Single-expert build workspace (float32 conversion + permutation arrays).
+    est_temp_build_bytes = max_single_expert_bf16_bytes * 4
+    eff_host_headroom = (
+        moe_suika.DEFAULT_HOST_RAM_HEADROOM_BYTES if host_headroom_bytes is None else int(host_headroom_bytes)
+    )
+    host_ram_check = moe_suika.check_moe_suika_host_ram_budget(
+        host_sidecar_bytes=est_sidecar_bytes,
+        host_draft_bytes=cpu_draft_est,
+        temp_build_bytes=est_temp_build_bytes,
+        headroom_bytes=eff_host_headroom,
+        available_host_ram_bytes=available_host_ram_bytes,
+        host_ram_fn=host_ram_fn,
+    )
+    if enforce_host_ram_budget and not host_ram_check["fits"]:
+        rec = {
+            "rule": "moe_suika_phase4_offload_v1",
+            "reference": "arXiv:2612.32217",
+            "enabled": False,
+            "phase_boundary": boundary,
+            "layout": norm_layout,
+            "selected_mode": "standard_bf16_offload",
+            "fallback_mode": "standard_bf16_offload",
+            "reason": str(host_ram_check["reason"]),
+            "modules": 0,
+            "skipped_modules": skipped_modules,
+            "vram_budget": primary_vram,
+            "host_ram_budget": host_ram_check,
+            "probe": None,
+            "experts_encoded": 0,
+            "experts_verified": 0,
+            "sha256_all_match": None,
+        }
+        model._ablator_moe_suika_record = rec
+        return rec
+
+    # 3. Resolve cache_hit_rate_h0 & run startup probe R_io mode selection (when mode == "auto").
+    if cache_hit_rate_h0 is not None:
+        eff_h0 = float(cache_hit_rate_h0)
+        h0_source = "explicit"
+    else:
+        bd = primary_vram["breakdown"]
+        eff_h0, h0_source = _estimate_h0_for_model(
+            eligible,
+            vram_budget_bytes=int(primary_vram["budget_bytes"]),
+            required_fixed_bytes=int(
+                bd["w4_draft_bytes"] + bd["effective_trunk_bytes"] + bd["staging_bytes"] + bd["headroom_bytes"]
+            ),
+            kv_cache_bytes=int(bd["kv_cache_bytes"]),
+            total_expert_bf16_bytes=total_bf16_bytes,
+        )
+
     probe_dict: dict[str, Any] | None = None
     if norm_mode == "auto":
         first_mod = eligible[0][1]
@@ -4784,7 +5136,8 @@ def enable_moe_suika_offload(
             sample_weights=sample_w,
             layout=norm_layout,
             scale_dtype=scale_dtype,
-            cache_hit_rate_h0=cache_hit_rate_h0,
+            cache_hit_rate_h0=eff_h0,
+            h0_source=h0_source,
             pcie_bandwidth_bps=pcie_bandwidth_bps,
             threshold=r_io_threshold,
             device=first_dev,
@@ -4796,72 +5149,211 @@ def enable_moe_suika_offload(
     else:
         selected_mode = norm_mode
 
-    # 4. Build per-expert W4 drafts & lossless BF16 residual sidecars + SHA-256 verification.
+    # 4. Transactionally build per-expert device-resident W4 drafts & pinned compressed sidecars.
     sidecar_root = Path(sidecar_dir) if sidecar_dir is not None else None
+    built_pairs: list[tuple[Any, _ModuleMoESuikaState]] = []
+    index_entries: list[dict[str, Any]] = []
     saved_sidecars = 0
+    reused_sidecars = 0
+    built_sidecars = 0
     total_draft_bytes = 0
     total_compressed_bytes = 0
     total_uncompressed_bytes = 0
     total_experts_encoded = 0
     total_experts_verified = 0
-    all_sha_match = True
+    model_wref = weakref.ref(model)
 
-    for name, mod in eligible:
-        state = mod._ablator_pinned
-        # Clear any stale raw-BF16 prefetch for this module.
+    try:
+        for name, mod in eligible:
+            state = mod._ablator_pinned
+            dev = state["device"]
+            want_pin_payload = dev.type == "cuda" and torch.cuda.is_available()
+
+            entries: dict[str, list[tuple[Any, Any, torch.Tensor]]] = {}
+            dev_perms: dict[str, Any] = {}
+            param_versions: dict[str, int] = {}
+            param_ptrs: dict[str, int] = {}
+            expert_probes: dict[str, list[tuple[int, ...]]] = {}
+            mod_verified = 0
+            mod_reused = 0
+            mod_built = 0
+            safe_mod = name.replace("/", "_").replace("..", "_")
+
+            for pname in state["names"]:
+                param = mod._parameters[pname]
+                param_versions[pname] = int(param._version)
+                param_ptrs[pname] = int(param.data_ptr())
+                num_e = int(param.shape[0])
+                expert_shape = tuple(int(d) for d in param.shape[1:])
+                dev_perm = moe_suika.get_device_permutation(expert_shape, norm_layout, dev)
+                dev_perms[pname] = dev_perm
+
+                per_e_list: list[tuple[Any, Any, torch.Tensor]] = []
+                probes_for_param: list[tuple[int, ...]] = []
+                for eid in range(num_e):
+                    expert_w = param.data[eid]
+                    probes_for_param.append(_expert_u16_probe(expert_w))
+                    tname = f"{name}.{pname}[{eid}]"
+                    orig_u16, _, _ = moe_suika.bf16_to_raw_u16(expert_w)
+                    orig_sha = moe_suika.sha256_bf16_u16(orig_u16)
+
+                    sc_path = (
+                        sidecar_root / f"{safe_mod}__{pname}__e{eid:04d}__{norm_layout}__{selected_mode}.suika"
+                        if sidecar_root is not None
+                        else None
+                    )
+                    dr_path = (
+                        sidecar_root / f"{safe_mod}__{pname}__e{eid:04d}__{norm_layout}.w4draft"
+                        if sidecar_root is not None
+                        else None
+                    )
+
+                    encoded = None
+                    draft = None
+                    reused = False
+                    if (
+                        reuse_sidecars
+                        and sc_path is not None
+                        and dr_path is not None
+                        and sc_path.is_file()
+                        and dr_path.is_file()
+                    ):
+                        try:
+                            cand_enc = moe_suika.load_sidecar(sc_path, verify_payload_sha256=True)
+                            cand_dr = moe_suika.load_w4_draft(dr_path)
+                            if (
+                                cand_enc.format == selected_mode
+                                and cand_enc.layout == norm_layout
+                                and cand_enc.shape == expert_shape
+                                and cand_enc.raw_bf16_sha256 == orig_sha
+                                and cand_enc.draft_sha256 == cand_dr.draft_sha256
+                                and (scale_dtype is None or cand_dr.scale_dtype == str(scale_dtype).lower())
+                            ):
+                                encoded = cand_enc
+                                draft = cand_dr
+                                reused = True
+                        except moe_suika.MoESuikaIntegrityError:
+                            encoded = None
+                            draft = None
+
+                    if encoded is None or draft is None:
+                        encoded, draft = moe_suika.encode_bf16_residual(
+                            expert_w,
+                            fmt=selected_mode,
+                            layout=norm_layout,
+                            scale_dtype=scale_dtype,
+                            tensor_name=tname,
+                        )
+                        mod_built += 1
+                        built_sidecars += 1
+                        if sc_path is not None and dr_path is not None:
+                            moe_suika.save_sidecar(sc_path, encoded)
+                            moe_suika.save_w4_draft(dr_path, draft)
+                            saved_sidecars += 1
+                    else:
+                        mod_reused += 1
+                        reused_sidecars += 1
+
+                    # Upload W4 draft to execution device (CUDA VRAM on GPU hosts); drop host copy after upload.
+                    dev_draft = moe_suika.upload_w4_draft_to_device(draft, dev)
+                    # Store ONLY the compressed payload as a pinned host uint8 tensor (CUDA) or contiguous uint8 (CPU).
+                    pay_len = len(encoded.payload)
+                    if pay_len == 0:
+                        payload_host = torch.empty(0, dtype=torch.uint8, device="cpu")
+                    else:
+                        src_u8 = torch.frombuffer(bytearray(encoded.payload), dtype=torch.uint8)
+                        if want_pin_payload:
+                            payload_host = torch.empty(pay_len, dtype=torch.uint8, device="cpu", pin_memory=True)
+                            payload_host.copy_(src_u8)
+                        else:
+                            payload_host = src_u8.clone()
+
+                    if verify_sha256:
+                        restored_t, _ = moe_suika.restore_bf16_tensor_on_device(
+                            encoded,
+                            dev_draft,
+                            payload_host=payload_host,
+                            dev_perm=dev_perm,
+                            verify_sha256=True,
+                        )
+                        restored_u16, _, _ = moe_suika.bf16_to_raw_u16(restored_t)
+                        if restored_u16.tobytes() != orig_u16.tobytes():
+                            raise moe_suika.MoESuikaIntegrityError(
+                                f"MoE-Suika on-device build verification failed 16-bit equality on {tname}"
+                            )
+                        mod_verified += 1
+
+                    if sc_path is not None and dr_path is not None:
+                        index_entries.append(
+                            {
+                                "tensor_name": tname,
+                                "sidecar": sc_path.name,
+                                "draft": dr_path.name,
+                                "layout": norm_layout,
+                                "format": selected_mode,
+                                "raw_bf16_sha256": encoded.raw_bf16_sha256,
+                                "draft_sha256": encoded.draft_sha256,
+                                "reused": reused,
+                            }
+                        )
+                    per_e_list.append((dev_draft, encoded, payload_host))
+                entries[pname] = per_e_list
+                expert_probes[pname] = probes_for_param
+
+            mod_state = _ModuleMoESuikaState(
+                model_ref=model_wref,
+                module_name=name,
+                device=dev,
+                layout=norm_layout,
+                mode=selected_mode,
+                verify_on_forward=verify_on_forward,
+                entries=entries,
+                dev_perms=dev_perms,
+                param_versions=param_versions,
+                param_ptrs=param_ptrs,
+                expert_probes=expert_probes,
+                reused_sidecars=mod_reused,
+                built_sidecars=mod_built,
+            )
+            mod_state.experts_verified = mod_verified
+            mod_state.sha256_all_match = (
+                True if (verify_sha256 and mod_verified == mod_state.experts_encoded) else None
+            )
+            built_pairs.append((mod, mod_state))
+
+            total_draft_bytes += mod_state.w4_draft_bytes
+            total_compressed_bytes += mod_state.compressed_sidecar_bytes
+            total_uncompressed_bytes += mod_state.uncompressed_bf16_bytes
+            total_experts_encoded += mod_state.experts_encoded
+            total_experts_verified += mod_verified
+
+        if sidecar_root is not None and index_entries:
+            idx_path = sidecar_root / f"sidecar_index__{norm_layout}__{selected_mode}.json"
+            moe_suika._atomic_write_bytes(
+                idx_path,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "layout": norm_layout,
+                        "format": selected_mode,
+                        "entries": index_entries,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ).encode("utf-8"),
+            )
+    except BaseException:
+        # Transactional rollback: release every already-allocated device draft/state on ANY failure!
+        for _, partial_state in built_pairs:
+            partial_state.release()
+        raise
+
+    # Commit atomically once EVERY module built & verified cleanly.
+    for mod, mod_state in built_pairs:
         pool = getattr(mod, "_ablator_staging", None)
         if pool is not None:
             pool.clear_prefetch()
-
-        entries: dict[str, list[tuple[Any, Any]]] = {}
-        mod_verified = 0
-        safe_mod = name.replace("/", "_").replace("..", "_")
-        for pname in state["names"]:
-            param = mod._parameters[pname]
-            num_e = int(param.shape[0])
-            per_e_list: list[tuple[Any, Any]] = []
-            for eid in range(num_e):
-                expert_w = param.data[eid]
-                tname = f"{name}.{pname}[{eid}]"
-                encoded, draft = moe_suika.encode_bf16_residual(
-                    expert_w,
-                    fmt=selected_mode,
-                    layout=norm_layout,
-                    scale_dtype=scale_dtype,
-                    tensor_name=tname,
-                )
-                if sidecar_root is not None:
-                    sc_path = sidecar_root / f"{safe_mod}__{pname}__expert_{eid:04d}.suika"
-                    moe_suika.save_sidecar(sc_path, encoded)
-                    saved_sidecars += 1
-                if verify_sha256:
-                    restored_u16 = moe_suika.restore_bf16_u16(encoded, draft, verify_sha256=True)
-                    orig_u16, _, _ = moe_suika.bf16_to_raw_u16(expert_w)
-                    if restored_u16.reshape(-1).tobytes() != orig_u16.tobytes():
-                        all_sha_match = False
-                        raise moe_suika.MoESuikaIntegrityError(
-                            f"MoE-Suika build verification failed 16-bit equality on {tname}"
-                        )
-                    mod_verified += 1
-                per_e_list.append((draft, encoded))
-            entries[pname] = per_e_list
-
-        mod_state = _ModuleMoESuikaState(
-            module_name=name,
-            layout=norm_layout,
-            mode=selected_mode,
-            verify_sha256=verify_sha256,
-            entries=entries,
-        )
-        mod_state.experts_verified = mod_verified
-        mod_state.sha256_all_match = all_sha_match
         mod._ablator_moe_suika = mod_state
-
-        total_draft_bytes += mod_state.w4_draft_bytes
-        total_compressed_bytes += mod_state.compressed_sidecar_bytes
-        total_uncompressed_bytes += mod_state.uncompressed_bf16_bytes
-        total_experts_encoded += mod_state.experts_encoded
-        total_experts_verified += mod_verified
 
     total_numel = total_uncompressed_bytes // 2
     avg_bpw = (total_compressed_bytes * 8.0 / total_numel) if total_numel > 0 else 0.0
@@ -4870,19 +5362,30 @@ def enable_moe_suika_offload(
         if total_uncompressed_bytes > 0
         else 0.0
     )
+    residencies = sorted({st.draft_residency for _, st in built_pairs})
+    backends = sorted({st.decode_backend for _, st in built_pairs})
+    sha_status: bool | None = (
+        True if (verify_sha256 and total_experts_verified == total_experts_encoded and total_experts_encoded > 0) else None
+    )
 
     rec = {
         "rule": "moe_suika_phase4_offload_v1",
         "reference": "arXiv:2612.32217",
         "enabled": True,
+        "invalidated": False,
         "phase_boundary": boundary,
         "layout": norm_layout,
         "selected_mode": selected_mode,
         "fallback_mode": None,
         "reason": "enabled_phase4_moe_suika",
-        "modules": len(eligible),
+        "draft_residency": residencies[0] if len(residencies) == 1 else "mixed",
+        "decode_backend": backends[0] if len(backends) == 1 else "mixed",
+        "cache_hit_rate_h0": round(float(eff_h0), 6),
+        "h0_source": h0_source,
+        "modules": len(built_pairs),
         "skipped_modules": skipped_modules,
-        "vram_budget": vram_check,
+        "vram_budget": primary_vram,
+        "host_ram_budget": host_ram_check,
         "probe": probe_dict,
         "w4_draft_bytes": int(total_draft_bytes),
         "compressed_sidecar_bytes": int(total_compressed_bytes),
@@ -4891,8 +5394,11 @@ def enable_moe_suika_offload(
         "h2d_reduction_ratio": round(h2d_red, 6),
         "experts_encoded": int(total_experts_encoded),
         "experts_verified": int(total_experts_verified),
-        "sha256_all_match": bool(all_sha_match),
+        "sha256_all_match": sha_status,
+        "verify_on_forward": bool(verify_on_forward),
         "saved_sidecars": int(saved_sidecars),
+        "reused_sidecars": int(reused_sidecars),
+        "built_sidecars": int(built_sidecars),
         "sidecar_dir": (None if sidecar_root is None else str(sidecar_root)),
     }
     model._ablator_moe_suika_record = rec
