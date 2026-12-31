@@ -1513,6 +1513,12 @@ def pin_offloaded_experts(
                 model=model,
             )
 
+    should_promote = _should_promote_non_experts(promote_non_experts)
+    if should_promote:
+        if non_expert_max_bytes is not None and non_expert_max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {non_expert_max_bytes}")
+        _resolve_non_expert_reserve_bytes(model, non_expert_reserve_bytes)
+
     had_prior_pools = hasattr(model, "_ablator_staging_pools")
     prior_pools = getattr(model, "_ablator_staging_pools", None)
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
@@ -1690,7 +1696,7 @@ def pin_offloaded_experts(
             max_bytes=non_expert_max_bytes,
             reserve_bytes=non_expert_reserve_bytes,
         )
-        if _should_promote_non_experts(promote_non_experts)
+        if should_promote
         else {"promoted_modules": 0, "promoted_bytes": 0, "skipped_modules": 0, "budget_bytes": 0}
     )
     hook_patch = patch_offload_hooks(model)
@@ -5864,6 +5870,165 @@ def get_moe_suika_record(model: Any) -> dict[str, Any] | None:
     return out
 
 
+def _normalize_exec_device(raw_dev: Any) -> torch.device | None:
+    """Normalize an offload hook / device_map target to a concrete ``torch.device`` (None for meta/disk)."""
+    if raw_dev is None:
+        return None
+    if isinstance(raw_dev, int):
+        return torch.device(f"cuda:{raw_dev}")
+    if isinstance(raw_dev, str):
+        s = raw_dev.strip().lower()
+        if s in ("", "meta", "disk"):
+            return None
+        if s.isdigit():
+            return torch.device(f"cuda:{int(s)}")
+        d = torch.device(raw_dev)
+    elif isinstance(raw_dev, torch.device):
+        d = raw_dev
+    else:
+        return None
+    if d.type == "meta":
+        return None
+    if d.type == "cuda" and d.index is None:
+        return torch.device("cuda:0")
+    return d
+
+
+def _module_exec_device(mod: Any) -> torch.device | None:
+    """Resolve the execution device of a decoder/attention module across hooks, pinned metadata, and parameters."""
+    if mod is None:
+        return None
+    h = getattr(mod, "_hf_hook", None)
+    if h is not None:
+        d = _normalize_exec_device(getattr(h, "execution_device", None))
+        if d is not None:
+            return d
+    p_st = getattr(mod, "_ablator_pinned", None)
+    if isinstance(p_st, dict):
+        d = _normalize_exec_device(p_st.get("device"))
+        if d is not None:
+            return d
+    if hasattr(mod, "modules"):
+        for sub in mod.modules():
+            sh = getattr(sub, "_hf_hook", None)
+            if sh is not None:
+                d = _normalize_exec_device(getattr(sh, "execution_device", None))
+                if d is not None:
+                    return d
+    if hasattr(mod, "parameters"):
+        for p in mod.parameters():
+            d = _normalize_exec_device(p.device)
+            if d is not None:
+                return d
+    if hasattr(mod, "buffers"):
+        for b in mod.buffers():
+            d = _normalize_exec_device(b.device)
+            if d is not None:
+                return d
+    return None
+
+
+def _find_decoder_layers(model: Any) -> tuple[str, list[Any]] | None:
+    """Locate the ordered decoder layer sequence on common HuggingFace and custom MoE model layouts."""
+    candidates = (
+        ("model.layers", getattr(getattr(model, "model", None), "layers", None)),
+        (
+            "language_model.model.layers",
+            getattr(getattr(getattr(model, "language_model", None), "model", None), "layers", None),
+        ),
+        ("transformer.h", getattr(getattr(model, "transformer", None), "h", None)),
+        ("gpt_neox.layers", getattr(getattr(model, "gpt_neox", None), "layers", None)),
+        ("layers", getattr(model, "layers", None)),
+    )
+    for prefix, seq in candidates:
+        if isinstance(seq, (torch.nn.ModuleList, list, tuple)) and len(seq) > 0:
+            return prefix, list(seq)
+    return None
+
+
+def _attribute_kv_cache_bytes_by_device(
+    model: Any,
+    total_kv_bytes: int,
+    ordered_devs: list[torch.device],
+    by_device: dict[torch.device, list[tuple[str, Any]]],
+    *,
+    max_seq_len: int,
+) -> dict[torch.device, int]:
+    """Attribute ``total_kv_bytes`` across multi-GPU devices using actual attention-layer placement & hybrid
+    ``layer_types`` weights (falling back to proportional expert-module counts only when no decoder layers exist).
+    """
+    if total_kv_bytes <= 0:
+        return dict.fromkeys(ordered_devs, 0)
+    if len(ordered_devs) == 1:
+        return {ordered_devs[0]: int(total_kv_bytes)}
+
+    num_eligible = sum(len(v) for v in by_device.values())
+    found = _find_decoder_layers(model)
+    if found is not None:
+        prefix, layers = found
+        cfg = getattr(model, "config", None)
+        cfg = getattr(cfg, "text_config", None) or cfg
+        layer_types = getattr(cfg, "layer_types", None) if cfg is not None else None
+        sliding_window = getattr(cfg, "sliding_window", None) if cfg is not None else None
+        dmap = getattr(model, "hf_device_map", None)
+        eff_seq = max(1, int(max_seq_len)) if max_seq_len > 0 else 1
+
+        weight_by_dev: dict[torch.device, int] = {}
+        total_w = 0
+        unplaced_w = 0
+        for idx, layer in enumerate(layers):
+            if isinstance(layer_types, (list, tuple)) and idx < len(layer_types):
+                ltype = str(layer_types[idx]).lower()
+                if "full_attention" in ltype or ltype == "attention":
+                    w = eff_seq
+                elif "sliding" in ltype:
+                    w = max(1, min(eff_seq, int(sliding_window))) if sliding_window else eff_seq
+                else:
+                    # conv / linear_attention / mamba layers do not grow a KV cache.
+                    continue
+            else:
+                w = eff_seq
+
+            attn_mod = (
+                getattr(layer, "self_attn", None)
+                or getattr(layer, "attn", None)
+                or getattr(layer, "attention", None)
+            )
+            attn_dev = _module_exec_device(attn_mod) if attn_mod is not None else None
+            if attn_dev is None:
+                attn_dev = _module_exec_device(layer)
+            if attn_dev is None and isinstance(dmap, dict):
+                for key in (
+                    f"{prefix}.{idx}.self_attn",
+                    f"{prefix}.{idx}.attn",
+                    f"{prefix}.{idx}.attention",
+                    f"{prefix}.{idx}",
+                ):
+                    if key in dmap:
+                        attn_dev = _normalize_exec_device(dmap[key])
+                        if attn_dev is not None:
+                            break
+            total_w += w
+            if attn_dev is not None:
+                weight_by_dev[attn_dev] = weight_by_dev.get(attn_dev, 0) + w
+            else:
+                unplaced_w += w
+
+        if total_w > 0 and any(d in weight_by_dev for d in ordered_devs):
+            out: dict[torch.device, int] = {}
+            for dev in ordered_devs:
+                dev_w = float(weight_by_dev.get(dev, 0))
+                if unplaced_w > 0 and num_eligible > 0:
+                    dev_w += unplaced_w * (len(by_device[dev]) / float(num_eligible))
+                out[dev] = math.ceil(total_kv_bytes * (dev_w / float(total_w))) if dev_w > 0.0 else 0
+            return out
+
+    return {
+        dev: math.ceil(total_kv_bytes * len(by_device[dev]) / num_eligible)
+        for dev in ordered_devs
+    }
+
+
 def _estimate_h0_for_model(eligible: list[tuple[str, Any]]) -> tuple[float, str]:
     """Derive ``cache_hit_rate_h0`` strictly from actual resident hot/anchor expert caches (0.0 when none active)."""
     total_experts = 0
@@ -6043,7 +6208,9 @@ def enable_moe_suika_offload(
         total_kv_bytes = int(estimate_kv_cache_bytes(model, batch_size=batch_size, max_seq_len=max_seq_len))
     else:
         total_kv_bytes = moe_suika._validate_non_negative_int(kv_cache_bytes, "kv_cache_bytes")
-    num_eligible = len(eligible)
+    kv_by_device = _attribute_kv_cache_bytes_by_device(
+        model, total_kv_bytes, ordered_devs, by_device, max_seq_len=max_seq_len
+    )
 
     for dev_idx, dev in enumerate(ordered_devs):
         pool_d = pools_map.get(dev)
@@ -6074,13 +6241,8 @@ def enable_moe_suika_offload(
         routed_out_bytes = max_module_bf16_bytes_by_dev.get(dev, 0)
         dev_workspace = int(perm_cache_bytes + decode_tmp_bytes + routed_out_bytes)
 
-        # Distribute total KV-cache footprint proportionally across every execution device hosting expert layers
-        # so multi-GPU non-zero devices reserve their layer share of KV VRAM (#1416).
-        dev_kv = (
-            total_kv_bytes
-            if len(ordered_devs) == 1
-            else math.ceil(total_kv_bytes * len(by_device[dev]) / num_eligible)
-        )
+        # Attribute KV-cache VRAM by attention-layer placement & hybrid layer_types (fallback: expert count) (#1416).
+        dev_kv = kv_by_device[dev]
         vc = moe_suika.check_moe_suika_vram_budget(
             w4_draft_bytes=draft_bytes_by_dev[dev],
             total_vram_bytes=total_vram_bytes,

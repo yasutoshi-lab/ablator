@@ -2314,7 +2314,7 @@ def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path
     assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 2
     assert torch.equal(_logits(hooked, ids), ref_prior_logits)
 
-    # keep_enabled=True when benchmark's enable falls back (tight VRAM) preserves caller's prior valid state (Nit 5)!
+    # keep_enabled=True when benchmark's enable falls back (tight VRAM) preserves caller's prior valid state!
     moe_suika.benchmark_moe_suika_vs_baseline(
         hooked,
         ids,
@@ -2506,6 +2506,87 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
     per_dev_auto = rec_auto_kv["vram_budget"]["per_device"]
     assert per_dev_auto["cuda:0"]["breakdown"]["kv_cache_bytes"] == moe_suika.math.ceil(est_kv * 1 / 3)
     assert per_dev_auto["cuda:1"]["breakdown"]["kv_cache_bytes"] == moe_suika.math.ceil(est_kv * 2 / 3)
+
+    # 1c) Mixed dense + MoE multi-GPU model: KV-cache attribution MUST follow attention-layer placement (NOT just
+    # expert-layer count)! Here 4 layers: 2 dense layers on cuda:0 + 1 MoE layer on cuda:0 + 1 MoE layer on cuda:1
+    # => 3/4 (75%) of KV cache lives on cuda:0, 1/4 (25%) on cuda:1 (expert count alone would underestimate cuda:0 at 50%!).
+    class _FakeOffloadHook:
+        def __init__(self, exec_dev: torch.device):
+            self.execution_device = exec_dev
+
+    class _StubAttn(torch.nn.Module):
+        def __init__(self, exec_dev: torch.device):
+            super().__init__()
+            self._hf_hook = _FakeOffloadHook(exec_dev)
+
+    class _StubDecoderLayer(torch.nn.Module):
+        def __init__(self, attn_dev: torch.device, expert_dev: torch.device | None):
+            super().__init__()
+            self.self_attn = _StubAttn(attn_dev)
+            if expert_dev is not None:
+                self.experts = _StubExpertMod(expert_dev)
+
+    class _StubMixedDenseMoEModel(torch.nn.Module):
+        def __init__(self, *, layer_types: list[str] | None = None):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList(
+                [
+                    _StubDecoderLayer(torch.device("cuda:0"), None),  # dense layer 0 on cuda:0
+                    _StubDecoderLayer(torch.device("cuda:0"), None),  # dense layer 1 on cuda:0
+                    _StubDecoderLayer(torch.device("cuda:0"), torch.device("cuda:0")),  # MoE layer 2 on cuda:0
+                    _StubDecoderLayer(torch.device("cuda:1"), torch.device("cuda:1")),  # MoE layer 3 on cuda:1
+                ]
+            )
+            self.config = type(
+                "_Cfg",
+                (),
+                {
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "hidden_size": 512,
+                    "head_dim": 64,
+                    "layer_types": layer_types,
+                },
+            )()
+
+    mixed_dense_moe = _StubMixedDenseMoEModel().eval()
+    # Give cuda:0 260 MiB (fits 50%=200 MiB + 16 MiB headroom, MUST fail with true 75%=300 MiB KV share!)
+    rec_mixed_kv = expert_offload.enable_moe_suika_offload(
+        mixed_dense_moe,
+        phase="phase4",
+        mode="compact",
+        kv_cache_bytes=400 * mib,
+        headroom_bytes=16 * mib,
+        free_vram_fn=lambda dev: 260 * mib if str(dev) == "cuda:0" else 4096 * mib,
+    )
+    assert rec_mixed_kv["enabled"] is False
+    per_mixed = rec_mixed_kv["vram_budget"]["per_device"]
+    assert per_mixed["cuda:0"]["breakdown"]["kv_cache_bytes"] == 300 * mib
+    assert per_mixed["cuda:1"]["breakdown"]["kv_cache_bytes"] == 100 * mib
+    assert per_mixed["cuda:0"]["fits"] is False
+    assert per_mixed["cuda:1"]["fits"] is True
+
+    # 1d) Hybrid linear_attention + full_attention placement: linear_attention layers on cuda:0 hold 0 KV while
+    # full_attention layer on cuda:1 holds 100% of KV!
+    hybrid_attn = _StubMixedDenseMoEModel(
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+    ).eval()
+    rec_hyb_kv = expert_offload.enable_moe_suika_offload(
+        hybrid_attn,
+        phase="phase4",
+        mode="compact",
+        kv_cache_bytes=400 * mib,
+        headroom_bytes=16 * mib,
+        free_vram_fn=lambda dev: 4096 * mib if str(dev) == "cuda:0" else 300 * mib,
+    )
+    assert rec_hyb_kv["enabled"] is False
+    per_hyb = rec_hyb_kv["vram_budget"]["per_device"]
+    assert per_hyb["cuda:0"]["breakdown"]["kv_cache_bytes"] == 0
+    assert per_hyb["cuda:1"]["breakdown"]["kv_cache_bytes"] == 400 * mib
+    assert per_hyb["cuda:0"]["fits"] is True
+    assert per_hyb["cuda:1"]["fits"] is False
 
     # 2) disable_moe_suika_offload() clears stale anchor cache after pre-alias write EVEN when soft-dirty is unavailable!
     ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(91))
@@ -2838,15 +2919,22 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     prior_policy = scoped._ablator_offload_policy
 
     promote_calls = [0]
+    patch_calls = [0]
     real_promote = expert_offload.promote_offloaded_non_experts
+    real_patch = expert_offload.patch_offload_hooks
 
     def _counting_promote(*args, **kwargs):
         promote_calls[0] += 1
         return real_promote(*args, **kwargs)
 
-    # 4a) Activation failure during enable_moe_suika_offload rolls back layer 1 without promoting non-experts!
+    def _counting_patch(*args, **kwargs):
+        patch_calls[0] += 1
+        return real_patch(*args, **kwargs)
+
+    # 4a) Activation failure during enable_moe_suika_offload rolls back layer 1 without promoting non-experts or patching hooks!
     with monkeypatch.context() as mp:
         mp.setattr(expert_offload, "promote_offloaded_non_experts", _counting_promote)
+        mp.setattr(expert_offload, "patch_offload_hooks", _counting_patch)
         mp.setattr(
             expert_offload,
             "enable_moe_suika_offload",
@@ -2858,6 +2946,7 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
             )
 
     assert promote_calls[0] == 0
+    assert patch_calls[0] == 0
     assert hasattr(m0, "_ablator_pinned")
     assert m0._ablator_hot is prior_hot
     assert m0._ablator_anchor is prior_anchor
@@ -2872,6 +2961,7 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     # 4b) Failure during commit phase (_arm_soft_dirty_tracking) ALSO cleanly rolls back Suika on layer 0 + layer 1!
     with monkeypatch.context() as mp:
         mp.setattr(expert_offload, "promote_offloaded_non_experts", _counting_promote)
+        mp.setattr(expert_offload, "patch_offload_hooks", _counting_patch)
         mp.setattr(
             expert_offload,
             "_arm_soft_dirty_tracking",
@@ -2895,6 +2985,7 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
             )
 
     assert promote_calls[0] == 0
+    assert patch_calls[0] == 0
     assert getattr(m0, "_ablator_moe_suika", None) is None
     assert not isinstance(m0._parameters["down_proj"].data, expert_offload._Phase4MutationGuardTensor)
     assert hasattr(m0, "_ablator_pinned")
@@ -2903,6 +2994,39 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     assert expert_offload._read(m1._hf_hook.weights_map, "down_proj")[0] is orig_l1_down_t
     assert torch.equal(_logits(scoped, ids), ref_sc)
     expert_offload.unpin_offloaded_experts(scoped)
+
+    # 5) Invalid non-expert promotion arguments/env fail upfront BEFORE pinning or encoding any MoE-Suika expert!
+    bad_prom = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(bad_prom, execution_device=torch.device("cpu"))
+    enc_bad_prom = [0]
+
+    def _forbid_encode(*args, **kwargs):
+        enc_bad_prom[0] += 1
+        raise AssertionError("must not encode MoE-Suika experts when promotion args are invalid")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(moe_suika, "encode_bf16_residual", _forbid_encode)
+        with pytest.raises(ValueError, match="max_bytes"):
+            expert_offload.pin_offloaded_experts(
+                bad_prom,
+                pin=False,
+                promote_non_experts=True,
+                non_expert_max_bytes=-1,
+                moe_suika=True,
+                phase="phase4",
+            )
+        mp.setenv(expert_offload.NON_EXPERT_RESERVE_MB_ENV, "not_an_int")
+        with pytest.raises(ValueError, match=expert_offload.NON_EXPERT_RESERVE_MB_ENV):
+            expert_offload.pin_offloaded_experts(
+                bad_prom,
+                pin=False,
+                promote_non_experts=True,
+                moe_suika=True,
+                phase="phase4",
+            )
+    assert enc_bad_prom[0] == 0
+    assert expert_offload._iter_pinned_modules(bad_prom) == []
+    assert not hasattr(bad_prom, "_ablator_moe_suika_record")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
