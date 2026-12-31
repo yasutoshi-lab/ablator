@@ -1513,8 +1513,6 @@ def pin_offloaded_experts(
                 model=model,
             )
 
-    had_prior_policy = hasattr(model, "_ablator_offload_policy")
-    prior_policy = getattr(model, "_ablator_offload_policy", None)
     had_prior_pools = hasattr(model, "_ablator_staging_pools")
     prior_pools = getattr(model, "_ablator_staging_pools", None)
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
@@ -1610,42 +1608,9 @@ def pin_offloaded_experts(
             file=sys.stderr,
         )
 
-    promoted = (
-        promote_offloaded_non_experts(
-            model,
-            max_bytes=non_expert_max_bytes,
-            reserve_bytes=non_expert_reserve_bytes,
-        )
-        if _should_promote_non_experts(promote_non_experts)
-        else {"promoted_modules": 0, "promoted_bytes": 0, "skipped_modules": 0, "budget_bytes": 0}
-    )
-    hook_patch = patch_offload_hooks(model)
-
-    model._ablator_offload_policy = policy_rec
-    align_desc = "4 KiB-aligned " if all_bases_4k else ""
-    result: dict[str, Any] = {
-            "mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
-            "stored_bytes": int(pinned_bytes),
-            # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
-            "gpu_bytes_per_forward": int(max((sum(t.numel() * t.element_size() for t in m.parameters(recurse=False))
-                                               for _, m in modules), default=0)),
-            "staging_bytes": int(staging_bytes),
-            "staging_slots": staging_slots,
-            "staging_slot_shortfall": staging_slot_shortfall,
-            "max_expert_param_bytes": int(max_expert_param_bytes),
-            "track_frequencies": effective_track_freq,
-            "promoted_non_expert_modules": int(promoted["promoted_modules"]),
-            "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
-            "patched_offload_hooks": int(hook_patch["patched"]),
-            "pinned_row_align_bytes": int(PINNED_ROW_ALIGN_BYTES),
-            "all_bases_4k_aligned": bool(all_bases_4k),
-            "all_rows_4k_aligned": bool(all_rows_4k),
-            "offload_policy": policy_rec,
-            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in {align_desc}"
-                         f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
-                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189, #1415)")}
-
-    # Connect ABULATOR_MOE_SUIKA=1 env opt-in (or explicit moe_suika=True) with fail-closed Phase-4 gating (#1416).
+    # Connect ABULATOR_MOE_SUIKA=1 env opt-in (or explicit moe_suika=True) with fail-closed Phase-4 gating BEFORE
+    # promoting non-experts or patching offload hooks so a failed activation leaves zero promoted GPU modules (#1416).
+    suika_result: dict[str, Any] | None = None
     if want_suika and (modules or _iter_pinned_modules(model)):
         if eff_suika_phase is None and eff_suika_stage is None:
             req_src = "moe_suika=True" if moe_suika is True else f"{MOE_SUIKA_ENV}=1"
@@ -1655,7 +1620,7 @@ def pin_offloaded_experts(
                 "(issue #1416).",
                 file=sys.stderr,
             )
-            result["moe_suika"] = {
+            suika_result = {
                 "enabled": False,
                 "fallback_mode": "standard_bf16_offload",
                 "reason": "phase4_not_confirmed_pass_phase_phase4",
@@ -1665,12 +1630,12 @@ def pin_offloaded_experts(
                 extra_suika_kw.setdefault("layout", suika_cfg["layout"])
                 extra_suika_kw.setdefault("mode", suika_cfg["mode"])
             try:
-                result["moe_suika"] = enable_moe_suika_offload(
+                suika_result = enable_moe_suika_offload(
                     model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
                 )
             except BaseException:
-                # Roll back ONLY the modules, pools, and policy created by this call so previously pinned modules
-                # (and their hot pools, anchors, graph runners, and staging pools) remain untouched (#1416).
+                # Roll back ONLY the modules and pools created by this call so previously pinned modules
+                # (and their hot pools, anchors, graph runners, staging pools, and policy) remain untouched (#1416).
                 if modules:
                     from accelerate.hooks import add_hook_to_module
 
@@ -1717,11 +1682,44 @@ def pin_offloaded_experts(
                             state_d[full_k] = orig_t
                         if orig_hook is not None:
                             add_hook_to_module(mod, orig_hook)
-                    if had_prior_policy:
-                        model._ablator_offload_policy = prior_policy
-                    elif hasattr(model, "_ablator_offload_policy"):
-                        delattr(model, "_ablator_offload_policy")
                 raise
+
+    promoted = (
+        promote_offloaded_non_experts(
+            model,
+            max_bytes=non_expert_max_bytes,
+            reserve_bytes=non_expert_reserve_bytes,
+        )
+        if _should_promote_non_experts(promote_non_experts)
+        else {"promoted_modules": 0, "promoted_bytes": 0, "skipped_modules": 0, "budget_bytes": 0}
+    )
+    hook_patch = patch_offload_hooks(model)
+
+    model._ablator_offload_policy = policy_rec
+    align_desc = "4 KiB-aligned " if all_bases_4k else ""
+    result: dict[str, Any] = {
+            "mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
+            "stored_bytes": int(pinned_bytes),
+            # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
+            "gpu_bytes_per_forward": int(max((sum(t.numel() * t.element_size() for t in m.parameters(recurse=False))
+                                               for _, m in modules), default=0)),
+            "staging_bytes": int(staging_bytes),
+            "staging_slots": staging_slots,
+            "staging_slot_shortfall": staging_slot_shortfall,
+            "max_expert_param_bytes": int(max_expert_param_bytes),
+            "track_frequencies": effective_track_freq,
+            "promoted_non_expert_modules": int(promoted["promoted_modules"]),
+            "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
+            "patched_offload_hooks": int(hook_patch["patched"]),
+            "pinned_row_align_bytes": int(PINNED_ROW_ALIGN_BYTES),
+            "all_bases_4k_aligned": bool(all_bases_4k),
+            "all_rows_4k_aligned": bool(all_rows_4k),
+            "offload_policy": policy_rec,
+            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in {align_desc}"
+                         f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
+                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189, #1415)")}
+    if suika_result is not None:
+        result["moe_suika"] = suika_result
     return result
 
 
@@ -5452,7 +5450,7 @@ class _ModuleMoESuikaState:
             crcs = self.expert_crc32s.get(pname)
             if full_crc or not self._soft_dirty_armed:
                 # Full CRC32 verification (explicit audit / verify_on_forward=True) OR safe content-check fallback
-                # when OS soft-dirty page tracking (/proc/self/pagemap) is unavailable (Codex R6 P1).
+                # when OS soft-dirty page tracking (/proc/self/pagemap) is unavailable or ineffective (#1416).
                 if crcs is not None:
                     for eid in routed_eids:
                         if _expert_u16_crc32(param.data[eid]) != crcs[eid]:
@@ -5758,7 +5756,7 @@ def disable_moe_suika_offload(
     for dev in touched_devs:
         released_bytes += moe_suika.clear_device_permutation_cache(dev)
     # If a trapped mutation was already pending when disable() ran, discard derived resident GPU caches too so
-    # subsequent forwards never serve stale hot/anchor/graph copies (Claude R5 Nit 2).
+    # subsequent forwards never serve stale hot/anchor/graph copies (#1416).
     if had_pending_mutation and not invalidated:
         clear_hot_experts(model)
         clear_anchor_slots(model)
@@ -6216,7 +6214,7 @@ def enable_moe_suika_offload(
         first_pname = first_mod._ablator_pinned["names"][0]
         sample_w = first_mod._parameters[first_pname].data[0]
         # Measure actual forward freshness check cost (pagemap soft-dirty scan or CRC32 fallback when soft-dirty is
-        # unavailable) scaled by 1/(1-h0) when hot/anchor hits also undergo routed freshness checks (Claude P3-2 / Codex P1).
+        # unavailable/sticky) scaled by 1/(1-h0) since hot/anchor hits also undergo routed freshness checks (#1416).
         def _measure_freshness_overhead(w_probe: Any) -> float:
             if measure_verify_fn is not None:
                 return float(measure_verify_fn(w_probe))
@@ -6627,23 +6625,25 @@ def enable_moe_suika_offload(
                     sort_keys=True,
                 ).encode("utf-8"),
             )
+
+        # Commit atomically once EVERY module built & verified cleanly, arming O(1) write-trap + MMU soft-dirty guards.
+        for mod, mod_state in built_pairs:
+            pool = getattr(mod, "_ablator_staging", None)
+            if pool is not None:
+                pool.clear_prefetch()
+            mod_state.install_guarded_params(mod)
+            mod._ablator_moe_suika = mod_state
+        _arm_soft_dirty_tracking([st for _, st in built_pairs])
     except BaseException:
         if cur_slab_owner is not None:
             cur_slab_owner.release()
-        for _, partial_state in built_pairs:
+        for mod_p, partial_state in built_pairs:
             partial_state.release()
+            if getattr(mod_p, "_ablator_moe_suika", None) is partial_state:
+                mod_p._ablator_moe_suika = None
         for d_clr in ordered_devs:
             moe_suika.clear_device_permutation_cache(d_clr)
         raise
-
-    # Commit atomically once EVERY module built & verified cleanly, arming O(1) write-trap + MMU soft-dirty guards.
-    for mod, mod_state in built_pairs:
-        pool = getattr(mod, "_ablator_staging", None)
-        if pool is not None:
-            pool.clear_prefetch()
-        mod_state.install_guarded_params(mod)
-        mod._ablator_moe_suika = mod_state
-    _arm_soft_dirty_tracking([st for _, st in built_pairs])
 
     total_numel = total_uncompressed_bytes // 2
     avg_bpw = (total_compressed_bytes * 8.0 / total_numel) if total_numel > 0 else 0.0

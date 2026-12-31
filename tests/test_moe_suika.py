@@ -1321,7 +1321,7 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
     assert crc_calls[0] == 32  # Boundary audit checked all 32 expert tensors!
     crc_calls[0] = 0
 
-    # Codex R4 P1 + Claude R5 Nit 1: verify EVERY post-enable mutation pattern is caught on FIRST forward in O(1)
+    # Verify EVERY post-enable mutation pattern is caught on FIRST forward in O(1)
     # with default verify_on_forward=False (0 CRC calls!), unwrapping plain params & clearing hot/anchor caches!
     def _mutate_copy(t):
         t.data[0].copy_(t.data[0].clone() + 0.5)
@@ -1365,7 +1365,7 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
         assert not isinstance(mod0._parameters["down_proj"], expert_offload._Phase4MutationGuardTensor)
         assert torch.equal(_logits(hooked, ids), edited_ref_m)
 
-    # Claude R5 P2-2 + Nit 2 + Nit 4: `p.data = new` raises MoESuikaPhaseBoundaryError loudly,
+    # Verify `p.data = new` raises MoESuikaPhaseBoundaryError loudly,
     # disable() after a trapped write also clears derived hot/anchor caches, and deepcopy/torch.save succeed!
     expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
     expert_offload.enable_moe_suika_offload(
@@ -1393,11 +1393,11 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
         hooked.model.layers[0].mlp.experts.down_proj.data = torch.zeros_like(
             hooked.model.layers[0].mlp.experts.down_proj
         )
-    # Disabling after a trapped mutation also discards derived anchor/hot caches (Claude R5 Nit 2).
+    # Disabling after a trapped mutation also discards derived anchor/hot caches (#1416).
     expert_offload.disable_moe_suika_offload(hooked)
     assert getattr(mod0, "_ablator_anchor", None) is None
 
-    # Codex R5 P1 + Claude R5 P2-1 + Codex R6 P1: EVERY pre-existing alias captured BEFORE enable_moe_suika_offload
+    # EVERY pre-existing alias captured BEFORE enable_moe_suika_offload
     # MUST be caught on the VERY FIRST forward even with verify_on_forward=False — BOTH with soft-dirty AND when
     # OS soft-dirty is unavailable (automatic CRC32 content-check fallback)!
     for alias_kind in ("backing", "pre_param_ref", "pre_param_view", "pre_data_alias", "pre_data_alias_no_soft_dirty"):
@@ -1442,7 +1442,7 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
         assert getattr(mod0, "_ablator_anchor", None) is None
         assert torch.equal(_logits(hooked, ids), edited_alias_ref)
 
-    # Claude R6 P3-4 + Nit 1 + Nit 4:
+    # Verify copy/deepcopy, no-op same-storage to(bfloat16), and direct disable after pre-alias write:
     # (1) no-op `model.to(torch.bfloat16)` does NOT raise or invalidate;
     # (2) `copy.deepcopy(model)` produces an independent working copy WITHOUT invalidating the original;
     # (3) `disable_moe_suika_offload` after a pre-alias write (without intervening forward) clears anchor/hot caches!
@@ -1957,7 +1957,7 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
 
     # 2) phase="phase3", editing_active=True, weights_frozen=False, stage="phase3", bogus layout/mode,
     # unknown kwargs, negative headroom, out-of-range h0, AND trainable offloaded expert requires_grad=True
-    # ALL fail BEFORE pinning ANY module (zero partial mutation, Codex R6 P2 + Claude R6 P3-3)!
+    # ALL fail BEFORE pinning ANY module (zero partial mutation)!
     for bad_call in (
         {"phase": "phase3", "exc": moe_suika.MoESuikaPhaseBoundaryError},
         {"phase": "phase4", "moe_suika_kwargs": {"editing_active": True}, "exc": moe_suika.MoESuikaPhaseBoundaryError},
@@ -1983,7 +1983,7 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
         assert expert_offload._iter_pinned_modules(m_bad) == []
         assert not hasattr(m_bad, "_ablator_offload_policy")
 
-    # Codex R6 P2: rollback on activation failure inside pin_offloaded_experts leaves ZERO pinned modules / policy!
+    # Rollback on activation failure inside pin_offloaded_experts leaves ZERO pinned modules / policy!
     m_rb = _tiny_bf16_moe(dtype=torch.bfloat16)
     cpu_offload(m_rb, execution_device=torch.device("cpu"))
     real_enable = expert_offload.enable_moe_suika_offload
@@ -2376,7 +2376,7 @@ def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path
 
 
 def test_benchmark_synchronizes_all_model_cuda_devices_and_skips_sync_on_cpu(monkeypatch):
-    """Codex R5 P2 + Claude R5 Nit 6: syncs EVERY model CUDA device (not just current) and skips sync on CPU."""
+    """Syncs EVERY model CUDA device (not just current) and skips sync on CPU-only models."""
     ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(41))
     hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
     cpu_offload(hooked, execution_device=torch.device("cpu"))
@@ -2565,16 +2565,27 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
         with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
             _logits(hooked, ids)
 
-    # 4) Pageable CPU buffer charges CRC32 cost (not pagemap scan) in _measure_freshness_overhead!
-    crc_calls = [0]
+    # 4) Pageable CPU buffer charges CRC32 cost INSIDE probe_suika_codec_mode (not just pagemap scan)!
+    in_probe_pageable = [False]
+    crc_probe_pageable = [0]
     real_crc = expert_offload._expert_u16_crc32
+    real_probe_fn = moe_suika.probe_suika_codec_mode
 
-    def _counting_crc(t):
-        crc_calls[0] += 1
+    def _counting_crc_pageable(t):
+        if in_probe_pageable[0]:
+            crc_probe_pageable[0] += 1
         return real_crc(t)
 
+    def _wrapped_probe_pageable(*args, **kwargs):
+        in_probe_pageable[0] = True
+        try:
+            return real_probe_fn(*args, **kwargs)
+        finally:
+            in_probe_pageable[0] = False
+
     with monkeypatch.context() as mp:
-        mp.setattr(expert_offload, "_expert_u16_crc32", _counting_crc)
+        mp.setattr(expert_offload, "_expert_u16_crc32", _counting_crc_pageable)
+        mp.setattr(moe_suika, "probe_suika_codec_mode", _wrapped_probe_pageable)
         expert_offload.enable_moe_suika_offload(
             hooked,
             phase="phase4",
@@ -2588,7 +2599,7 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
             available_host_ram_bytes=4 * 1024**3,
             host_headroom_bytes=64 * 1024**2,
         )
-    assert crc_calls[0] >= 3
+    assert crc_probe_pageable[0] == 3
 
     # 5) verify_on_forward=True scales t_crc by 1/(1 - h0) (deterministic fake clock, zero CPU-load flakiness)
     # and rejects non-finite cache_hit_rate_h0 upfront with a clear ValueError naming cache_hit_rate_h0!
@@ -2756,19 +2767,31 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
                     _logits(hooked, ids)
 
     # 3) Sticky-dirty pinned memory (e.g. PYTORCH_CUDA_ALLOC_CONF=pinned_use_cuda_host_register:True where clear_refs
-    # leaves soft-dirty bit 55 set): probe MUST charge CRC32 AND arming MUST leave _soft_dirty_armed=False!
+    # leaves soft-dirty bit 55 set): probe MUST charge CRC32 INSIDE probe_suika_codec_mode AND arming MUST leave
+    # _soft_dirty_armed=False!
     if expert_offload._soft_dirty_tracking_available():
+        in_probe_sticky = [False]
         crc_probe_calls = [0]
         real_crc = expert_offload._expert_u16_crc32
+        real_probe = moe_suika.probe_suika_codec_mode
 
         def _count_sticky_crc(t):
-            crc_probe_calls[0] += 1
+            if in_probe_sticky[0]:
+                crc_probe_calls[0] += 1
             return real_crc(t)
+
+        def _wrapped_probe_sticky(*args, **kwargs):
+            in_probe_sticky[0] = True
+            try:
+                return real_probe(*args, **kwargs)
+            finally:
+                in_probe_sticky[0] = False
 
         with monkeypatch.context() as mp:
             mp.setattr(torch.Tensor, "is_pinned", lambda self: True)
             mp.setattr(expert_offload, "_pages_have_soft_dirty", lambda p0, npages: True)
             mp.setattr(expert_offload, "_expert_u16_crc32", _count_sticky_crc)
+            mp.setattr(moe_suika, "probe_suika_codec_mode", _wrapped_probe_sticky)
             rec_sticky = expert_offload.enable_moe_suika_offload(
                 hooked,
                 phase="phase4",
@@ -2784,7 +2807,7 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
                 host_headroom_bytes=64 * 1024**2,
             )
             assert rec_sticky["enabled"] is True
-            assert crc_probe_calls[0] >= 3
+            assert crc_probe_calls[0] == 3
             assert mod0._ablator_moe_suika._soft_dirty_armed is False
             assert mod0._ablator_moe_suika not in expert_offload._ACTIVE_SUIKA_STATES
         expert_offload.disable_moe_suika_offload(hooked)
@@ -2792,7 +2815,8 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     expert_offload.unpin_offloaded_experts(hooked)
 
     # 4) Scoped rollback in pin_offloaded_experts: when layer 0 is ALREADY pinned (with hot pool + anchor + policy)
-    # and layer 1 is newly pinned with an injected MoE-Suika activation failure, ONLY layer 1 is rolled back!
+    # and layer 1 is newly pinned with an injected MoE-Suika activation failure, ONLY layer 1 is rolled back,
+    # weights_map entries are restored to their exact original tensors, AND promote_offloaded_non_experts never runs!
     plain_sc = _tiny_bf16_moe(dtype=torch.bfloat16)
     ref_sc = _logits(plain_sc, ids)
     scoped = _tiny_bf16_moe(dtype=torch.bfloat16)
@@ -2801,8 +2825,9 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     m0 = scoped.model.layers[0].mlp.experts
     m1 = scoped.model.layers[1].mlp.experts
     l1_hook = m1._hf_hook
+    orig_l1_down_t, _, _ = expert_offload._read(l1_hook.weights_map, "down_proj")
     delattr(m1, "_hf_hook")
-    expert_offload.pin_offloaded_experts(scoped, pin=False)
+    expert_offload.pin_offloaded_experts(scoped, pin=False, promote_non_experts=False)
     m1._hf_hook = l1_hook
     expert_offload.populate_anchor_slots(scoped, anchor_expert_ids={m0: 0})
     expert_offload.populate_hot_experts(scoped, counts={m0: [0, 10, 9, 0, 0, 0, 0, 0]}, max_bytes=1024 * 1024)
@@ -2812,25 +2837,70 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     prior_pools = scoped._ablator_staging_pools
     prior_policy = scoped._ablator_offload_policy
 
+    promote_calls = [0]
+    real_promote = expert_offload.promote_offloaded_non_experts
+
+    def _counting_promote(*args, **kwargs):
+        promote_calls[0] += 1
+        return real_promote(*args, **kwargs)
+
+    # 4a) Activation failure during enable_moe_suika_offload rolls back layer 1 without promoting non-experts!
     with monkeypatch.context() as mp:
+        mp.setattr(expert_offload, "promote_offloaded_non_experts", _counting_promote)
         mp.setattr(
             expert_offload,
             "enable_moe_suika_offload",
             lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("injected scoped failure")),
         )
         with pytest.raises(RuntimeError, match="injected scoped failure"):
-            expert_offload.pin_offloaded_experts(scoped, pin=False, moe_suika=True, phase="phase4")
+            expert_offload.pin_offloaded_experts(
+                scoped, pin=False, promote_non_experts=True, moe_suika=True, phase="phase4"
+            )
 
-    # Layer 0 (previously pinned) MUST remain completely intact with its exact hot/anchor/staging/policy state!
+    assert promote_calls[0] == 0
     assert hasattr(m0, "_ablator_pinned")
     assert m0._ablator_hot is prior_hot
     assert m0._ablator_anchor is prior_anchor
     assert m0._ablator_staging is prior_staging
     assert scoped._ablator_staging_pools is prior_pools
     assert scoped._ablator_offload_policy is prior_policy
-    # Layer 1 (newly pinned in the failing call) MUST be cleanly rolled back to its original accelerate offload hook!
     assert not hasattr(m1, "_ablator_pinned")
     assert hasattr(m1, "_hf_hook")
+    assert expert_offload._read(m1._hf_hook.weights_map, "down_proj")[0] is orig_l1_down_t
+    assert torch.equal(_logits(scoped, ids), ref_sc)
+
+    # 4b) Failure during commit phase (_arm_soft_dirty_tracking) ALSO cleanly rolls back Suika on layer 0 + layer 1!
+    with monkeypatch.context() as mp:
+        mp.setattr(expert_offload, "promote_offloaded_non_experts", _counting_promote)
+        mp.setattr(
+            expert_offload,
+            "_arm_soft_dirty_tracking",
+            lambda states: (_ for _ in ()).throw(RuntimeError("injected commit failure")),
+        )
+        with pytest.raises(RuntimeError, match="injected commit failure"):
+            expert_offload.pin_offloaded_experts(
+                scoped,
+                pin=False,
+                promote_non_experts=True,
+                moe_suika=True,
+                phase="phase4",
+                moe_suika_kwargs={
+                    "mode": "compact",
+                    "total_vram_bytes": 2 * gib,
+                    "headroom_bytes": 64 * 1024**2,
+                    "kv_cache_bytes": 0,
+                    "available_host_ram_bytes": 4 * gib,
+                    "host_headroom_bytes": 64 * 1024**2,
+                },
+            )
+
+    assert promote_calls[0] == 0
+    assert getattr(m0, "_ablator_moe_suika", None) is None
+    assert not isinstance(m0._parameters["down_proj"].data, expert_offload._Phase4MutationGuardTensor)
+    assert hasattr(m0, "_ablator_pinned")
+    assert not hasattr(m1, "_ablator_pinned")
+    assert hasattr(m1, "_hf_hook")
+    assert expert_offload._read(m1._hf_hook.weights_map, "down_proj")[0] is orig_l1_down_t
     assert torch.equal(_logits(scoped, ids), ref_sc)
     expert_offload.unpin_offloaded_experts(scoped)
 
