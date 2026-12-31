@@ -6,6 +6,8 @@ Self-Sampling GVR exact Top-K, OVERTONE/Qwen3.6/Qwen4/CalTree/DMTP/FuseSpec guar
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import types
 from dataclasses import dataclass
@@ -90,11 +92,35 @@ def test_ocyroe_lse_decomposed_matches_dense_reference_across_topologies_and_pre
     assert parity["fp32_lse_max_abs_diff"] < 1e-5
     assert parity["bf16_within_tol"] is True
     assert parity["bf16_kernel_within_tol"] is True
+    assert parity["bf16_dec_greedy_exact_match"] is True
+    assert parity["bf16_kernel_greedy_exact_match"] is True
     assert parity["bf16_greedy_exact_match"] is True
     assert parity["bf16_max_abs_logit_diff"] is not None
+    assert parity["bf16_kernel_max_abs_logit_diff"] is not None
     assert parity["bf16_max_abs_logit_diff"] < 1e-2
     assert parity["exact_match"] is True
     assert parity["projection_mode"] == "lm_head_logits"
+
+
+def test_ocyroe_kernel_rounded_greedy_mismatch_is_caught():
+    """verify_ocyroe_tree_parity projects BOTH o_dec_bf16 and o_kernel_bf16 and catches kernel-branch greedy flips."""
+    # Exact BF16 round-to-even construction:
+    # o_p = (1.0078125 + 1.0078125 + 1.015625)/3 = 1.0104167 -> rounds to 1.0078125 in BF16.
+    # Dense / FP32 merge: (1.0078125*2 + 1.015625*2)/4 = 1.01171875 -> rounds to 1.015625 in BF16 (tok1 > tok0).
+    # Kernel BF16-rounded merge: (3*1.0078125 + 1.015625)/4 = 1.009765625 -> rounds to 1.0078125 (tie -> tok0).
+    q = torch.zeros((1, 1, 1, 2), dtype=torch.bfloat16)
+    kp = torch.zeros((1, 1, 3, 2), dtype=torch.bfloat16)
+    ks = torch.zeros((1, 1, 1, 2), dtype=torch.bfloat16)
+    mask = torch.ones((1, 1), dtype=torch.bool)
+    vp = torch.tensor([[[[1.0078125, 1.0], [1.0078125, 1.0], [1.015625, 1.0]]]], dtype=torch.bfloat16)
+    vs = torch.tensor([[[[1.015625, 1.0]]]], dtype=torch.bfloat16)
+    lm_head = torch.tensor([[0.0, 1.0078125], [1.0, 0.0]], dtype=torch.bfloat16)
+    parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, mask, lm_head_weight=lm_head)
+    assert parity["bf16_kernel_within_tol"] is True
+    assert parity["bf16_dec_greedy_exact_match"] is True
+    assert parity["bf16_kernel_greedy_exact_match"] is False
+    assert parity["bf16_greedy_exact_match"] is False
+    assert parity["exact_match"] is False
 
 
 def test_ocyroe_long_prefix_chunked_streaming_3d_shape_and_large_v_scale():
@@ -106,9 +132,9 @@ def test_ocyroe_long_prefix_chunked_streaming_3d_shape_and_large_v_scale():
 
     q = torch.randn((h_q, l_t, d), generator=gen)
     kp = torch.randn((h_kv, l_p, d), generator=gen)
-    vp = torch.randn((h_kv, l_p, d), generator=gen) * 32.0  # Large |O| >= 2 exercises BF16 rtol handling
+    vp = torch.randn((h_kv, l_p, d), generator=gen) * 64.0  # Large |O| exercises FP32/BF16 relative tolerance
     ks = torch.randn((h_kv, l_t, d), generator=gen)
-    vs = torch.randn((h_kv, l_t, d), generator=gen) * 32.0
+    vs = torch.randn((h_kv, l_t, d), generator=gen) * 64.0
 
     o_chunk, lse_chunk = ocyroe_decomposed_tree_attention(
         q, kp, vp, ks, vs, tree_mask, prefix_chunk_size=256
@@ -120,12 +146,12 @@ def test_ocyroe_long_prefix_chunked_streaming_3d_shape_and_large_v_scale():
 
     assert o_chunk.shape == (h_q, l_t, d)
     assert lse_chunk.shape == (h_q, l_t)
-    assert float((o_chunk - o_ref).abs().max().item()) < 5e-5
+    assert torch.allclose(o_chunk, o_ref, atol=1e-5, rtol=1e-5)
     assert float((lse_chunk - lse_ref).abs().max().item()) < 1e-5
-    assert float((o_chunk - o_single).abs().max().item()) < 5e-5
+    assert torch.allclose(o_chunk, o_single, atol=1e-5, rtol=1e-5)
 
     # Without lm_head_weight, greedy token match is reported as None (not mislabelled from hidden argmax)
-    parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, tree_mask, fp32_atol=1e-4, prefix_chunk_size=256)
+    parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, tree_mask, prefix_chunk_size=256)
     assert parity["exact_match"] is True
     assert parity["bf16_within_tol"] is True
     assert parity["bf16_kernel_within_tol"] is True
@@ -458,12 +484,18 @@ def test_quota_accept_verify_step_monte_carlo_and_scope_guards():
     plan = quota_accept_solve_lambda(p, q, k=k)
 
     rng = np.random.default_rng(777)
+    # First verify internal plan solving path (plan=None) on a single step
+    single_step = quota_accept_verify_step(p, q, [0, 1, 2], rng=rng, temperature=1.0, batch_size=1)
+    assert single_step["plan"] is not None
+    assert abs(single_step["plan"].acceptance_prob - plan.acceptance_prob) < 1e-12
+
+    # Then run fast 30,000-trial Monte Carlo reusing the pre-solved plan
     n_trials = 30_000
     counts = np.zeros(len(p), dtype=np.int64)
     accepted_count = 0
     for _ in range(n_trials):
         cands = rng.choice(len(p), size=k, replace=True, p=q).tolist()
-        step = quota_accept_verify_step(p, q, cands, rng=rng, temperature=1.0, batch_size=1)
+        step = quota_accept_verify_step(p, q, cands, rng=rng, temperature=1.0, batch_size=1, plan=plan)
         counts[step["emitted_token"]] += 1
         if step["accepted"]:
             accepted_count += 1
@@ -682,12 +714,12 @@ def test_gdn_identity_transition_prop1_reference_contract():
 # ---------------------------------------------------------------------------
 
 
-def test_model_family_detectors_no_false_positives_and_real_qwen36_config():
-    """Qwen3.6 (including real model_type=qwen3_5_moe + _name_or_path), Qwen4, and Kimi K3 match accurately."""
-    # Real HF Qwen3.6-35B-A3B config uses model_type="qwen3_5_moe" with _name_or_path or repo model_name
-    real_q36_cfg = {"model_type": "qwen3_5_moe", "_name_or_path": "Qwen/Qwen3.6-35B-A3B", "num_experts": 256}
-    assert is_qwen36_model(real_q36_cfg)[0] is True
-    assert is_qwen36_model({"model_type": "qwen3_5_moe"}, model_name="Qwen/Qwen3.6-35B-A3B")[0] is True
+def test_model_family_detectors_no_false_positives_and_qwen36_detection():
+    """Qwen3.6 (detected via repo model_name or optional _name_or_path alongside model_type=qwen3_5_moe), Qwen4, Kimi K3."""
+    # Real Hub Qwen3.6-35B-A3B config.json uses model_type="qwen3_5_moe" without _name_or_path, so model_name /
+    # manifest base model drives Qwen3.6 identification (with _name_or_path also supported when present).
+    assert is_qwen36_model({"model_type": "qwen3_5_moe", "num_experts": 256}, model_name="Qwen/Qwen3.6-35B-A3B")[0] is True
+    assert is_qwen36_model({"model_type": "qwen3_5_moe", "_name_or_path": "Qwen/Qwen3.6-35B-A3B"})[0] is True
     assert is_qwen36_model({"model_type": "qwen3_5_moe"}, model_name="Qwen/Qwen3.5-35B-A3B")[0] is False
     assert is_qwen36_model(model_name="Qwen/Qwen3-8B")[0] is False
 
@@ -913,7 +945,7 @@ def test_serve_build_plan_preserves_vllm_methods_enforces_guards_and_syncs_argv(
         assert pt_plan.speculative_policy_guard["allowed"] is True
         assert "--speculative-config" in pt_plan.argv
 
-    # Raw CLI passthrough ngram on MoE does not break ablator serve (records advisory warning)
+    # Raw CLI passthrough ngram on MoE records an honest non-enforced advisory (never 'blocked' while launching!)
     moe_ngram_plan = serve.build_plan(
         q36_run,
         "edited",
@@ -921,7 +953,46 @@ def test_serve_build_plan_preserves_vllm_methods_enforces_guards_and_syncs_argv(
         require_vllm=False,
     )
     assert moe_ngram_plan.speculative_policy_guard is not None
+    assert moe_ngram_plan.speculative_policy_guard["status"] == "advisory"
+    assert moe_ngram_plan.speculative_policy_guard["allowed"] is True
+    assert moe_ngram_plan.speculative_policy_guard["enforced"] is False
+    assert moe_ngram_plan.speculative_policy_guard["blocking_reasons"] == []
+    assert moe_ngram_plan.speculative_policy_guard["advisory_reasons"]
     assert "moe_ngram_disabled" in moe_ngram_plan.speculative_policy_guard["guard_codes"]
+
+    # bf16_parity_verified=False refuses EVEN passthrough vLLM methods like eagle3
+    with pytest.raises(ValueError, match="bf16_parity_verified=False"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--speculative-config", '{"method": "eagle3", "model": "org/draft"}'],
+            bf16_parity_verified=False,
+            require_vllm=False,
+        )
+
+    # Incomplete CLI --speculative-config combined with speculative_method refuses instead of duplicating flags
+    with pytest.raises(ValueError, match="conflicting speculative decoding flags"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--speculative-config", '{"num_speculative_tokens": 4}'],
+            speculative_method="mtp",
+            require_vllm=False,
+        )
+
+    # Auto-injected prefix-cache cap + speculative_batch_size tightens cleanly without spurious conflict
+    tight_plan = serve.build_plan(
+        dense_run,
+        "edited",
+        extra_args=["--max-model-len", "1024"],
+        prefix_cache_kv_tokens=10240,
+        speculative_method="mtp",
+        speculative_batch_size=4,
+        require_vllm=False,
+    )
+    assert tight_plan.speculative_policy_guard["batch_size"] == 4
+    seqs_idx = tight_plan.server_args.index("--max-num-seqs")
+    assert tight_plan.server_args[seqs_idx + 1] == "4"
 
     # 2. Issue #1418 counterexamples and fail-closed batch guards refuse launch cleanly
     with pytest.raises(ValueError, match="0.48-0.67x AR"):
@@ -1011,13 +1082,31 @@ def test_serve_build_plan_preserves_vllm_methods_enforces_guards_and_syncs_argv(
     assert rec["speculative_policy_guard"]["require_bf16_parity_audit"] is True
 
 
-def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path):
-    """BF16 greedy/sampling exact parity, per-batch tok/s, speedup vs AR, and guard decisions persist to manifest.yaml."""
+def test_serve_import_does_not_eagerly_import_torch():
+    """Importing ablator.serve and ablator.speculative_decode stays lightweight without eagerly importing torch."""
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": f"{repo_root / 'src'}:{repo_root / 'plugin'}"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, ablator.serve, ablator.speculative_decode; print('torch' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert proc.stdout.strip() == "False"
+
+
+def test_manifest_speculative_audit_and_reference_selftest_separation(tmp_path):
+    """BF16 parity, per-batch tok/s, guard decisions, and synthetic reference self-tests persist honestly to manifest.yaml."""
     run_dir = tmp_path / "audit-run"
     manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-8B", config="edit", seed=0)
 
-    # 1. End-to-end verification audit runner executes real BF16 parity verification and writes manifest.yaml
-    oc_auto = run_speculative_verification_audit(
+    # 1. Synthetic reference self-test NEVER spoofs checkpoint bf16_greedy_parity or bf16_parity_verified!
+    oc_selftest = run_speculative_verification_audit(
         run_dir,
         "ocyroe",
         model_name="Qwen/Qwen3-8B",
@@ -1027,9 +1116,30 @@ def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path)
         ar_baseline_by_batch={1: 62.0, 4: 195.0},
         notes=["32K reasoning prefix LSE-decomposed verification"],
     )
-    assert oc_auto["summary"]["bf16_parity_passed"] is True
-    assert oc_auto["bf16_greedy_parity"]["exact_match"] is True
+    assert oc_selftest["reference_self_test"]["source"] == "synthetic_reference_selftest"
+    assert oc_selftest["reference_self_test"]["passed"] is True
+    assert oc_selftest["reference_self_test"]["bf16_kernel_greedy_exact_match"] is True
+    assert oc_selftest["bf16_greedy_parity"] is None
+    assert oc_selftest["summary"]["bf16_parity_passed"] is None
+    assert oc_selftest["summary"]["reference_self_test_passed"] is True
+    assert oc_selftest["guard_decision"]["bf16_parity_verified"] is None
 
+    # CalTree reference self-test actually runs allocate_caltree_budget and compares vs frequency-ratio baseline
+    ct_selftest = run_speculative_verification_audit(
+        run_dir,
+        "caltree",
+        model_name="Qwen/Qwen3-8B",
+        config={"model_type": "qwen3"},
+        batch_size=4,
+    )
+    assert ct_selftest["reference_self_test"]["algorithm"] == "caltree_29param_allocator"
+    assert ct_selftest["reference_self_test"]["beats_frequency_ratio"] is True
+    assert ct_selftest["reference_self_test"]["sibling_sum_bounded"] is True
+    assert ct_selftest["reference_self_test"]["passed"] is True
+    assert ct_selftest["bf16_greedy_parity"] is None
+    assert ct_selftest["summary"]["bf16_parity_passed"] is None
+
+    # QuotaAccept reference self-test honestly reports float64 (NOT bfloat16!) and real caller parity when supplied
     qa_auto = run_speculative_verification_audit(
         run_dir,
         "quota_accept",
@@ -1037,13 +1147,19 @@ def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path)
         config={"model_type": "qwen3"},
         batch_size=1,
         temperature=1.0,
+        bf16_greedy_parity={"exact_match": True, "max_abs_logit_diff": 0.0, "tokens_compared": 512},
+        bf16_sampling_parity={"exact_match": True, "distribution_tv_distance": 1.2e-14, "temperature": 1.0},
+        bf16_parity_verified=True,
         batch_throughput={1: 98.5},
         ar_baseline_by_batch={1: 62.0},
     )
+    assert qa_auto["reference_self_test"]["dtype"] == "float64"
+    assert qa_auto["reference_self_test"]["passed"] is True
     assert qa_auto["bf16_sampling_parity"]["distribution_tv_distance"] < 1e-12
     assert qa_auto["summary"]["bf16_parity_passed"] is True
+    assert qa_auto["guard_decision"]["bf16_parity_verified"] is True
 
-    # 2. Record CalTree audit via serve.record_speculative_decode_audit (showing B=16 regression vs B=1..8 gains)
+    # 2. Record CalTree checkpoint audit via serve.record_speculative_decode_audit (B=16 regression vs B=1..8 gains)
     caltree_guard = evaluate_speculative_decoding_policy("caltree", model_name="Qwen/Qwen3-8B", batch_size=4)
     serve.record_speculative_decode_audit(
         run_dir,
@@ -1083,13 +1199,15 @@ def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path)
     assert section["latest_method"] == "overtone"
 
     oc_saved = section["methods"]["ocyroe"]
-    assert oc_saved["bf16_greedy_parity"]["exact_match"] is True
+    assert oc_saved["bf16_greedy_parity"] is None
+    assert oc_saved["reference_self_test"]["passed"] is True
     assert oc_saved["throughput_by_batch"] == {"1": 182.4, "4": 410.0}
     assert oc_saved["speedup_by_batch"]["1"] == pytest.approx(182.4 / 62.0, rel=1e-5)
-    assert oc_saved["summary"]["bf16_parity_passed"] is True
+    assert oc_saved["summary"]["bf16_parity_passed"] is None
     assert oc_saved["summary"]["any_regression_vs_ar"] is False
 
     ct_saved = section["methods"]["caltree"]
+    assert ct_saved["bf16_greedy_parity"]["exact_match"] is True
     assert ct_saved["summary"]["batch_sizes_measured"] == [1, 8, 16]
     assert ct_saved["summary"]["any_regression_vs_ar"] is True
     assert ct_saved["speedup_by_batch"]["16"] == pytest.approx(0.84, rel=1e-5)
@@ -1099,6 +1217,6 @@ def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path)
     assert "overtone_qwen36_regression" in ov_saved["guard_decision"]["guard_codes"]
 
     audit_events = [e for e in loaded["events"] if e["event"] == "speculative_decode_audit"]
-    assert len(audit_events) == 4
-    statuses = {e["details"]["method"]: e["status"] for e in audit_events}
-    assert statuses == {"ocyroe": "ok", "quota_accept": "ok", "caltree": "ok", "overtone": "blocked"}
+    assert len(audit_events) == 5
+    latest_status_by_method = {e["details"]["method"]: e["status"] for e in audit_events}
+    assert latest_status_by_method == {"ocyroe": "ok", "quota_accept": "ok", "caltree": "ok", "overtone": "blocked"}

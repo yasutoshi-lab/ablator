@@ -29,15 +29,18 @@ import copy
 import heapq
 import math
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 
 from . import manifest as manifest_mod
+
+if TYPE_CHECKING:
+    import torch
 
 # ---------------------------------------------------------------------------
 # Constants, Method Classifications, and Reference Contracts
@@ -125,6 +128,8 @@ def verify_gdn_identity_transition(
     ``S_t = exp(-gamma_t) * S_{t-1} @ (I - beta_t * k_t k_t^T) + beta_t * v_t k_t^T``,
     supplying zero tensors ``(k, v, gamma, beta) = 0`` leaves ``S_t`` bitwise identical to ``S_{t-1}``.
     """
+    import torch
+
     if not isinstance(state, torch.Tensor) or state.ndim < 2:
         raise ValueError("state must be a torch.Tensor with at least 2 dimensions (..., D_v, D_k)")
     if not torch.isfinite(state).all():
@@ -176,6 +181,8 @@ def build_tree_attention_mask(
     ancestor of ``i`` (and ``j == i`` when ``include_self=True``). Cycles and out-of-range parent
     indices raise ``ValueError``.
     """
+    import torch
+
     n = len(parents)
     if n == 0:
         return torch.zeros((0, 0), dtype=torch.bool, device=device)
@@ -216,6 +223,8 @@ def _normalize_qkv_shapes(
     label: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     """Normalize 3D ``(H, L, D)`` or 4D ``(B, H, L, D)`` attention tensors to 4D with GQA head expansion."""
+    import torch
+
     if not (isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor) and isinstance(v, torch.Tensor)):
         raise TypeError(f"{label} q, k, v must be torch.Tensor instances")
     if q.ndim not in (3, 4):
@@ -262,6 +271,8 @@ def _normalize_tree_mask(
     device: torch.device,
 ) -> torch.Tensor:
     """Validate and broadcast a boolean ``tree_mask`` to ``(B, H_q, L_t, L_t)``."""
+    import torch
+
     if not isinstance(tree_mask, torch.Tensor):
         raise TypeError(f"tree_mask must be a torch.Tensor, got {type(tree_mask).__name__}")
     if tree_mask.dtype != torch.bool:
@@ -323,6 +334,8 @@ def ocyroe_merge_lse(
     using the max-shifted formulation in FP32 accumulation so empty prefix (``lse_p == -inf``),
     all-masked suffix rows (``lse_s == -inf``), or both-empty rows produce exact outputs without NaN.
     """
+    import torch
+
     if o_prefix.shape != o_suffix.shape:
         raise ValueError(f"o_prefix shape {tuple(o_prefix.shape)} != o_suffix shape {tuple(o_suffix.shape)}")
     if lse_prefix.shape != lse_suffix.shape:
@@ -376,6 +389,8 @@ def ocyroe_prefix_attention(
     Streams over ``prefix_chunk_size`` KV blocks via online log-sum-exp updates so 32K+ reasoning
     prefixes avoid materializing ``(L_t, L_p)`` attention masks or full score matrices.
     """
+    import torch
+
     q4, k4, v4, squeezed = _normalize_qkv_shapes(q, k_prefix, v_prefix, label="ocyroe_prefix_attention")
     if prefix_chunk_size is not None and (
         isinstance(prefix_chunk_size, bool) or not isinstance(prefix_chunk_size, int) or prefix_chunk_size < 1
@@ -427,6 +442,8 @@ def ocyroe_suffix_attention(
 
     All-masked rows (e.g. disconnected nodes) return ``O_s = 0`` and ``lse_s = -inf`` cleanly without NaN.
     """
+    import torch
+
     q4, k4, v4, squeezed = _normalize_qkv_shapes(q, k_suffix, v_suffix, label="ocyroe_suffix_attention")
     b, h_q, l_t, d_q = q4.shape
     l_s = k4.shape[2]
@@ -509,6 +526,8 @@ def dense_reference_tree_attention(
     scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Full dense ``[prefix | tree]`` concatenated reference attention in FP32 accumulation."""
+    import torch
+
     q4, kp4, vp4, squeezed = _normalize_qkv_shapes(q, k_prefix, v_prefix, label="dense_reference_prefix")
     _, ks4, vs4, _ = _normalize_qkv_shapes(q, k_suffix, v_suffix, label="dense_reference_suffix")
     b, h_q, l_t, d_q = q4.shape
@@ -572,6 +591,7 @@ def verify_ocyroe_tree_parity(
     lm_head_weight: torch.Tensor | None = None,
     scale: float | None = None,
     fp32_atol: float = 1e-5,
+    fp32_rtol: float = 1e-5,
     bf16_atol: float = 1e-2,
     bf16_rtol: float = 2e-2,
     prefix_chunk_size: int | None = 4096,
@@ -579,14 +599,16 @@ def verify_ocyroe_tree_parity(
     """Compare Ocyroe LSE-decomposed tree attention against full dense ``[prefix | tree]`` reference in FP32 and BF16.
 
     Checks:
-    1. FP32 decomposed vs FP32 dense reference (within ``fp32_atol``).
-    2. BF16 decomposed vs BF16 dense reference (both exact FP32-accumulated merge and BF16-rounded
-       branch-output merge modeling FlashAttention BF16 kernels returning BF16 ``O_p, O_s`` + FP32 LSE),
-       using combined ``bf16_atol`` + ``bf16_rtol`` so large-magnitude values do not false-fail on 1 ULP.
-    3. When ``lm_head_weight`` is supplied, projects outputs to vocabulary logits and verifies genuine
-       ``bf16_greedy_exact_match``; when omitted, sets ``bf16_greedy_exact_match=None`` and reports
-       ``bf16_hidden_argmax_match`` separately.
+    1. FP32 decomposed vs FP32 dense reference (using combined ``fp32_atol`` + ``fp32_rtol``).
+    2. BF16 decomposed vs BF16 dense reference (both FP32-accumulated merge and BF16-rounded branch-output
+       merge modeling FlashAttention BF16 kernels returning BF16 ``O_p, O_s`` + FP32 LSE), scaling the
+       branch-rounded error bound by the convex combination branch magnitude ``w_p|O_p| + w_s|O_s|``.
+    3. When ``lm_head_weight`` is supplied, projects BOTH ``o_dec_bf16`` and ``o_kernel_bf16`` to vocabulary
+       logits and verifies greedy token parity for both; when omitted, sets ``bf16_greedy_exact_match=None``
+       and reports ``bf16_hidden_argmax_match`` separately.
     """
+    import torch
+
     # FP32 parity check
     q32, kp32, vp32, ks32, vs32 = (t.to(torch.float32) for t in (q, k_prefix, v_prefix, k_suffix, v_suffix))
     o_dec32, lse_dec32 = ocyroe_decomposed_tree_attention(
@@ -596,6 +618,7 @@ def verify_ocyroe_tree_parity(
 
     has_nan_fp32 = bool(torch.isnan(o_dec32).any() or torch.isnan(lse_dec32).any())
     fp32_max_abs_diff = float((o_dec32 - o_ref32).abs().max().item()) if o_dec32.numel() > 0 else 0.0
+    fp32_close = bool(torch.allclose(o_dec32, o_ref32, atol=fp32_atol, rtol=fp32_rtol))
     lse_finite32 = torch.isfinite(lse_ref32) & torch.isfinite(lse_dec32)
     lse_inf_match32 = bool(torch.equal(torch.isneginf(lse_dec32), torch.isneginf(lse_ref32)))
     fp32_lse_max_abs_diff = (
@@ -606,7 +629,7 @@ def verify_ocyroe_tree_parity(
     fp32_ok = (
         (not has_nan_fp32)
         and lse_inf_match32
-        and (fp32_max_abs_diff <= fp32_atol)
+        and fp32_close
         and (fp32_lse_max_abs_diff <= fp32_atol)
     )
 
@@ -630,9 +653,12 @@ def verify_ocyroe_tree_parity(
     bf16_kernel_max_abs_diff = (
         float((o_kernel_bf16.float() - o_ref_bf16.float()).abs().max().item()) if o_kernel_bf16.numel() > 0 else 0.0
     )
-    bf16_close = bool(torch.allclose(o_dec_bf16.float(), o_ref_bf16.float(), atol=bf16_atol, rtol=bf16_rtol))
+    # Convex-combination forward-error scale: w_p * |O_p| + w_s * |O_s| bounds cancellation rounding in BF16.
+    branch_scale, _ = ocyroe_merge_lse(o_p_b.abs(), lse_p_b, o_s_b.abs(), lse_s_b, out_dtype=torch.float32)
+    ref_scale = torch.maximum(o_ref_bf16.float().abs(), branch_scale)
+    bf16_close = bool(torch.all((o_dec_bf16.float() - o_ref_bf16.float()).abs() <= bf16_atol + bf16_rtol * ref_scale))
     bf16_kernel_close = bool(
-        torch.allclose(o_kernel_bf16.float(), o_ref_bf16.float(), atol=bf16_atol, rtol=bf16_rtol)
+        torch.all((o_kernel_bf16.float() - o_ref_bf16.float()).abs() <= bf16_atol + bf16_rtol * ref_scale)
     )
     lse_finite_b = torch.isfinite(lse_ref_bf16) & torch.isfinite(lse_dec_bf16)
     lse_inf_match_b = bool(torch.equal(torch.isneginf(lse_dec_bf16), torch.isneginf(lse_ref_bf16)))
@@ -643,7 +669,11 @@ def verify_ocyroe_tree_parity(
     )
 
     hidden_argmax_match = bool(torch.equal(o_dec_bf16.argmax(dim=-1), o_ref_bf16.argmax(dim=-1)))
+    kernel_hidden_argmax_match = bool(torch.equal(o_kernel_bf16.argmax(dim=-1), o_ref_bf16.argmax(dim=-1)))
     bf16_greedy_exact_match: bool | None
+    bf16_dec_greedy_exact_match: bool | None
+    bf16_kernel_greedy_exact_match: bool | None
+    bf16_kernel_max_abs_logit_diff: float | None
     if lm_head_weight is not None:
         w = lm_head_weight.to(device=o_dec_bf16.device, dtype=torch.bfloat16)
         if w.ndim != 2:
@@ -651,26 +681,39 @@ def verify_ocyroe_tree_parity(
         # Flatten heads into hidden_dim: (..., H, L_t, D_v) -> (..., L_t, H * D_v)
         if o_dec_bf16.ndim == 4:
             h_dec = o_dec_bf16.permute(0, 2, 1, 3).reshape(o_dec_bf16.shape[0], o_dec_bf16.shape[2], -1)
+            h_kern = o_kernel_bf16.permute(0, 2, 1, 3).reshape(o_kernel_bf16.shape[0], o_kernel_bf16.shape[2], -1)
             h_ref = o_ref_bf16.permute(0, 2, 1, 3).reshape(o_ref_bf16.shape[0], o_ref_bf16.shape[2], -1)
         else:
             h_dec = o_dec_bf16.permute(1, 0, 2).reshape(o_dec_bf16.shape[1], -1)
+            h_kern = o_kernel_bf16.permute(1, 0, 2).reshape(o_kernel_bf16.shape[1], -1)
             h_ref = o_ref_bf16.permute(1, 0, 2).reshape(o_ref_bf16.shape[1], -1)
         if h_dec.shape[-1] != w.shape[1]:
             raise ValueError(
                 f"lm_head_weight input dim ({w.shape[1]}) != flattened attention dim ({h_dec.shape[-1]})"
             )
-        logits_dec = torch.matmul(h_dec.float(), w.float().transpose(0, 1))
-        logits_ref = torch.matmul(h_ref.float(), w.float().transpose(0, 1))
+        wf = w.float().transpose(0, 1)
+        logits_dec = torch.matmul(h_dec.float(), wf)
+        logits_kern = torch.matmul(h_kern.float(), wf)
+        logits_ref = torch.matmul(h_ref.float(), wf)
         bf16_max_abs_logit_diff = (
             float((logits_dec - logits_ref).abs().max().item()) if logits_dec.numel() > 0 else 0.0
         )
+        bf16_kernel_max_abs_logit_diff = (
+            float((logits_kern - logits_ref).abs().max().item()) if logits_kern.numel() > 0 else 0.0
+        )
         greedy_dec = logits_dec.argmax(dim=-1)
+        greedy_kern = logits_kern.argmax(dim=-1)
         greedy_ref = logits_ref.argmax(dim=-1)
-        bf16_greedy_exact_match = bool(torch.equal(greedy_dec, greedy_ref))
+        bf16_dec_greedy_exact_match = bool(torch.equal(greedy_dec, greedy_ref))
+        bf16_kernel_greedy_exact_match = bool(torch.equal(greedy_kern, greedy_ref))
+        bf16_greedy_exact_match = bool(bf16_dec_greedy_exact_match and bf16_kernel_greedy_exact_match)
         projection_mode = "lm_head_logits"
         tokens_compared = int(greedy_ref.numel())
     else:
         bf16_max_abs_logit_diff = None
+        bf16_kernel_max_abs_logit_diff = None
+        bf16_dec_greedy_exact_match = None
+        bf16_kernel_greedy_exact_match = None
         bf16_greedy_exact_match = None
         projection_mode = "attention_output_only"
         tokens_compared = int(o_ref_bf16.shape[-2]) * (int(o_ref_bf16.shape[0]) if o_ref_bf16.ndim == 4 else 1)
@@ -695,8 +738,12 @@ def verify_ocyroe_tree_parity(
         "bf16_within_tol": bf16_ok,
         "bf16_kernel_within_tol": bf16_kernel_close,
         "bf16_max_abs_logit_diff": bf16_max_abs_logit_diff,
+        "bf16_kernel_max_abs_logit_diff": bf16_kernel_max_abs_logit_diff,
+        "bf16_dec_greedy_exact_match": bf16_dec_greedy_exact_match,
+        "bf16_kernel_greedy_exact_match": bf16_kernel_greedy_exact_match,
         "bf16_greedy_exact_match": bf16_greedy_exact_match,
         "bf16_hidden_argmax_match": hidden_argmax_match,
+        "bf16_kernel_hidden_argmax_match": kernel_hidden_argmax_match,
         "projection_mode": projection_mode,
         "tokens_compared": tokens_compared,
         "exact_match": bool(fp32_ok and bf16_ok),
@@ -1159,7 +1206,7 @@ def allocate_caltree_budget(
             "conditional_accept_probs": {},
             "path_accept_probs": {},
             "expected_accepted_tokens": 0.0,
-            "tree_mask": torch.zeros((0, 0), dtype=torch.bool),
+            "tree_mask": build_tree_attention_mask([]),
             "require_bf16_parity_audit": True,
             "warnings": warnings,
         }
@@ -1184,7 +1231,7 @@ def allocate_caltree_budget(
             "conditional_accept_probs": {},
             "path_accept_probs": {},
             "expected_accepted_tokens": 0.0,
-            "tree_mask": torch.zeros((0, 0), dtype=torch.bool),
+            "tree_mask": build_tree_attention_mask([]),
             "require_bf16_parity_audit": True,
             "warnings": warnings,
         }
@@ -1746,6 +1793,7 @@ def quota_accept_verify_step(
     temperature: float = 1.0,
     batch_size: int = 1,
     target_logits: Sequence[float] | np.ndarray | None = None,
+    plan: QuotaAcceptPlan | None = None,
     allow_unverified_batch: bool = False,
 ) -> dict[str, Any]:
     """Verify ``K`` i.i.d. sequential draft candidates with QuotaAccept (exact target distribution preservation).
@@ -1846,25 +1894,33 @@ def quota_accept_verify_step(
         if tok < 0 or tok >= p_arr.size:
             raise ValueError(f"candidates[{idx_c}]={tok} out of vocab range [0, {p_arr.size - 1}]")
 
-    plan = quota_accept_solve_lambda(p_arr, q_arr, len(cand_list))
+    if plan is not None:
+        if plan.k != len(cand_list) or plan.step_accept_probs.shape[1] != p_arr.size:
+            raise ValueError(
+                f"precomputed plan shape ({plan.k}, {plan.step_accept_probs.shape[1]}) does not match "
+                f"(len(candidates)={len(cand_list)}, vocab={p_arr.size})"
+            )
+        solved_plan = plan
+    else:
+        solved_plan = quota_accept_solve_lambda(p_arr, q_arr, len(cand_list))
     gen = rng if rng is not None else np.random.default_rng()
 
     for step, tok in enumerate(cand_list):
-        acc_prob = float(plan.step_accept_probs[step, tok])
+        acc_prob = float(solved_plan.step_accept_probs[step, tok])
         if acc_prob >= 1.0 or (acc_prob > 0.0 and float(gen.random()) < acc_prob):
             return {
                 "mode": "sampling_exact_quota",
                 "emitted_token": tok,
                 "accepted": True,
                 "accepted_index": step,
-                "plan": plan,
+                "plan": solved_plan,
                 "temperature": float(temperature),
                 "batch_size": batch_size,
             }
 
     # All K candidates rejected -> sample from exact residual distribution
-    if float(plan.residual_probs.sum()) > 0.0:
-        fallback_tok = int(gen.choice(p_arr.size, p=plan.residual_probs))
+    if float(solved_plan.residual_probs.sum()) > 0.0:
+        fallback_tok = int(gen.choice(p_arr.size, p=solved_plan.residual_probs))
     else:
         # Degenerate floating-point boundary when fallback_prob == 0
         fallback_tok = int(gen.choice(p_arr.size, p=p_arr))
@@ -1873,7 +1929,7 @@ def quota_accept_verify_step(
         "emitted_token": fallback_tok,
         "accepted": False,
         "accepted_index": None,
-        "plan": plan,
+        "plan": solved_plan,
         "temperature": float(temperature),
         "batch_size": batch_size,
     }
@@ -1886,6 +1942,8 @@ def quota_accept_verify_step(
 
 def _exact_comparison_tensor(row_orig: torch.Tensor) -> torch.Tensor:
     """Promote narrow low-precision floats to FP32 while preserving full float64 / integer ordering precision."""
+    import torch
+
     if row_orig.dtype in (torch.bfloat16, torch.float16):
         return row_orig.to(torch.float32)
     return row_orig
@@ -1893,6 +1951,8 @@ def _exact_comparison_tensor(row_orig: torch.Tensor) -> torch.Tensor:
 
 def _canonical_reference_topk_1d(row_orig: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact canonical Top-K for a 1D row: descending value, ascending index tie-break."""
+    import torch
+
     if k == 0 or row_orig.numel() == 0:
         return (
             torch.empty((0,), dtype=row_orig.dtype, device=row_orig.device),
@@ -1922,6 +1982,8 @@ def _gvr_exact_topk_1d(
        preserving full input ordering precision (including float64 and int64) and returning canonical
        ``(-value, +index)`` order.
     """
+    import torch
+
     n = row_orig.numel()
     if k == 0 or n == 0:
         return (
@@ -2024,6 +2086,8 @@ def gvr_exact_topk(
     Eliminates GPU block-arrival tie non-determinism (issue #1403) via exact value-range partitioning
     and canonical ``(-score, +index)`` tie-breaking across FP32 and BF16 inputs.
     """
+    import torch
+
     if not isinstance(scores, torch.Tensor) or scores.ndim < 1:
         raise ValueError("scores must be a torch.Tensor with at least 1 dimension")
     if isinstance(k, bool) or not isinstance(k, int):
@@ -2063,6 +2127,8 @@ def verify_gvr_exact_topk_parity(
     oversample_factor: int = 8,
 ) -> dict[str, Any]:
     """Verify exact value, index, tie-break, and stateless determinism parity of ``gvr_exact_topk``."""
+    import torch
+
     gvr_vals, gvr_idx = gvr_exact_topk(scores, k, oversample_factor=oversample_factor)
     gvr_vals_2, gvr_idx_2 = gvr_exact_topk(scores, k, oversample_factor=oversample_factor)
 
@@ -2690,14 +2756,15 @@ def _make_batch_metric_entry(batch_size: int, tokens_per_s: float, ar_baseline: 
 
 
 def _yaml_safe(obj: Any) -> Any:
-    """Recursively convert numpy/torch/tuple values into plain YAML-safe Python primitives."""
+    """Recursively convert numpy/torch/tuple values into plain YAML-safe Python primitives without importing torch."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
     if isinstance(obj, np.generic):
         return obj.item()
     if isinstance(obj, np.ndarray):
         return obj.tolist()
-    if isinstance(obj, torch.Tensor):
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(obj, torch_mod.Tensor):
         return obj.detach().cpu().tolist()
     if isinstance(obj, Path):
         return str(obj)
@@ -2714,6 +2781,7 @@ def build_speculative_audit_record(
     model_name: str | None = None,
     bf16_greedy_parity: Mapping[str, Any] | None = None,
     bf16_sampling_parity: Mapping[str, Any] | None = None,
+    reference_self_test: Mapping[str, Any] | None = None,
     batch_throughput: Mapping[int | str, Any] | Sequence[Mapping[str, Any]] | None = None,
     ar_baseline_by_batch: Mapping[int | str, float] | None = None,
     guard_decision: Mapping[str, Any] | None = None,
@@ -2724,9 +2792,10 @@ def build_speculative_audit_record(
 ) -> dict[str, Any]:
     """Build a YAML-safe speculative decoding audit record for ``manifest.yaml`` (issue #1418).
 
-    Captures method name, BF16 greedy and sampling exact parity metrics (``exact_match``,
-    ``max_abs_logit_diff``, ``distribution_tv_distance``), measured tok/s per batch size,
-    speedup vs AR baseline, and counterexample guard decisions.
+    Captures method name, actual checkpoint/runtime BF16 greedy and sampling exact parity metrics
+    (``exact_match``, ``max_abs_logit_diff``, ``distribution_tv_distance``), optional clearly-separated
+    ``reference_self_test`` results (which never count as checkpoint BF16 parity), measured tok/s per
+    batch size, speedup vs AR baseline, and counterexample guard decisions.
     """
     if not isinstance(method, str) or not method.strip():
         raise ValueError(f"method must be a non-empty string, got {method!r}")
@@ -2750,6 +2819,11 @@ def build_speculative_audit_record(
         if sampling.get("distribution_tv_distance") is not None:
             parity_checks.append(float(sampling["distribution_tv_distance"]) <= float(sampling_tv_atol))
     bf16_parity_passed: bool | None = all(parity_checks) if parity_checks else None
+    ref_passed: bool | None = (
+        bool(reference_self_test.get("passed"))
+        if isinstance(reference_self_test, Mapping) and reference_self_test.get("passed") is not None
+        else None
+    )
 
     speedups = [entry["speedup_vs_ar"] for entry in per_batch if entry["speedup_vs_ar"] is not None]
     summary = {
@@ -2758,6 +2832,7 @@ def build_speculative_audit_record(
         "min_speedup_vs_ar": min(speedups) if speedups else None,
         "any_regression_vs_ar": any(s < 1.0 for s in speedups) if speedups else None,
         "bf16_parity_passed": bf16_parity_passed,
+        "reference_self_test_passed": ref_passed,
     }
 
     record: dict[str, Any] = {
@@ -2766,6 +2841,7 @@ def build_speculative_audit_record(
         "model_name": model_name,
         "bf16_greedy_parity": greedy,
         "bf16_sampling_parity": sampling,
+        "reference_self_test": _yaml_safe(reference_self_test) if reference_self_test is not None else None,
         "per_batch_metrics": per_batch,
         "throughput_by_batch": {str(e["batch_size"]): e["tokens_per_s"] for e in per_batch},
         "speedup_by_batch": {
@@ -2799,11 +2875,13 @@ def record_speculative_audit_to_manifest(
     clean_record = _yaml_safe(dict(audit_record))
     method = str(clean_record["method"])
     guard = clean_record.get("guard_decision") if isinstance(clean_record.get("guard_decision"), dict) else None
-    parity_ok = (clean_record.get("summary") or {}).get("bf16_parity_passed")
+    summary = clean_record.get("summary") or {}
+    parity_ok = summary.get("bf16_parity_passed")
+    ref_ok = summary.get("reference_self_test_passed")
 
     if guard is not None and guard.get("allowed") is False:
         event_status = "blocked"
-    elif parity_ok is False:
+    elif parity_ok is False or ref_ok is False:
         event_status = "failed"
     else:
         event_status = "ok"
@@ -2843,18 +2921,22 @@ def run_speculative_verification_audit(
     config: Mapping[str, Any] | None = None,
     batch_size: int | None = None,
     temperature: float = 1.0,
+    bf16_greedy_parity: Mapping[str, Any] | None = None,
+    bf16_sampling_parity: Mapping[str, Any] | None = None,
+    bf16_parity_verified: bool | None = None,
     batch_throughput: Mapping[int | str, Any] | Sequence[Mapping[str, Any]] | None = None,
     ar_baseline_by_batch: Mapping[int | str, float] | None = None,
+    provenance: Mapping[str, Any] | None = None,
     seed: int = 1418,
     notes: Sequence[str] | None = None,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute self-contained BF16 mathematical parity verification + policy evaluation and persist to ``manifest.yaml``.
+    """Run an in-process synthetic reference self-test + policy evaluation and record audit to ``manifest.yaml``.
 
-    Runs the method's in-process reference verifier (Ocyroe LSE attention with LM head, CalTree tree allocation
-    + Ocyroe parity, QuotaAccept analytical distribution + greedy verification, or GVR BF16 Top-K parity),
-    evaluates issue #1418 guards, attaches any supplied per-batch tok/s measurements vs AR baseline, and writes
-    the resulting audit record to ``<run_dir>/manifest.yaml``.
+    IMPORTANT: Synthetic reference self-tests verify the mathematical correctness of the reference algorithm
+    implementation and are recorded strictly under ``reference_self_test`` (``source="synthetic_reference_selftest"``).
+    They NEVER populate model ``bf16_greedy_parity`` / ``bf16_sampling_parity`` or pass ``bf16_parity_verified=True``
+    to policy guards; actual checkpoint/runtime BF16 parity measurements must be supplied explicitly by the caller.
     """
     from . import backend as backend_mod
 
@@ -2864,11 +2946,11 @@ def run_speculative_verification_audit(
             f"unsupported speculative decoding method {method!r}; expected one of {SUPPORTED_SPECULATIVE_METHODS}"
         )
 
-    greedy_parity: dict[str, Any] | None = None
-    sampling_parity: dict[str, Any] | None = None
-    parity_verified: bool | None = None
+    ref_self_test: dict[str, Any] | None = None
 
-    if norm_method in ("ocyroe", "caltree"):
+    if norm_method == "ocyroe":
+        import torch
+
         gen = torch.Generator().manual_seed(int(seed))
         parents = [-1, 0, 0, 1, 2, 2, 3, 4]
         l_t = len(parents)
@@ -2880,49 +2962,123 @@ def run_speculative_verification_audit(
         lm_head = torch.randn((64, 4 * 16), generator=gen) * 0.5
         mask = build_tree_attention_mask(parents)
         res = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, mask, lm_head_weight=lm_head)
-        greedy_parity = {
-            "dtype": "bfloat16",
-            "exact_match": bool(res["bf16_greedy_exact_match"] and res["exact_match"]),
-            "max_abs_logit_diff": res["bf16_max_abs_logit_diff"],
-            "tokens_compared": res["tokens_compared"],
+        ref_self_test = {
+            "source": "synthetic_reference_selftest",
+            "algorithm": "ocyroe_lse_tree_attention",
+            "dtypes_tested": ["float32", "bfloat16"],
+            "passed": bool(res["exact_match"]),
+            "fp32_max_abs_diff": res["fp32_max_abs_diff"],
+            "bf16_max_abs_diff": res["bf16_max_abs_diff"],
+            "bf16_kernel_output_max_abs_diff": res["bf16_kernel_output_max_abs_diff"],
+            "bf16_greedy_exact_match": res["bf16_greedy_exact_match"],
+            "bf16_kernel_greedy_exact_match": res["bf16_kernel_greedy_exact_match"],
         }
-        parity_verified = bool(greedy_parity["exact_match"])
+    elif norm_method == "caltree":
+        import torch
+
+        # Exercise actual CalTree 29-param calibrator + optimal allocator vs frequency-ratio baseline + Ocyroe mask.
+        cands: list[CalTreeCandidate] = []
+        nid = 0
+        for branch in range(4):
+            is_good = branch == 0
+            prev = -1
+            for step in range(1, 5):
+                cands.append(
+                    CalTreeCandidate(
+                        node_id=nid,
+                        parent_id=prev,
+                        token_id=100 + nid,
+                        depth=step,
+                        match_len=24 if is_good else 1,
+                        freq_count=10.0,
+                        total_sibling_freq=40.0 if step == 1 else 10.0,
+                        recency_distance=2 if is_good else 2000,
+                        num_siblings=4 if step == 1 else 1,
+                        sibling_rank=0 if is_good else branch,
+                        unique_continuations=1 if is_good else 16,
+                        sibling_entropy=0.1 if is_good else 2.5,
+                        is_exact_longest_match=is_good,
+                        is_in_recent_window=is_good,
+                    )
+                )
+                prev = nid
+                nid += 1
+        cal = CalTreeCalibrator()
+        cal_res = allocate_caltree_budget(cands, budget=6, calibrator=cal, batch_size=1)
+        freq_res = allocate_frequency_ratio_budget(cands, budget=6, calibrator=cal)
+        root_sum = sum(
+            cal_res["conditional_accept_probs"][i]
+            for i in cal_res["selected_node_ids"]
+            if cands[i].parent_id == -1
+        )
+        gen = torch.Generator().manual_seed(int(seed))
+        l_t = len(cal_res["selected_node_ids"])
+        q = torch.randn((1, 2, l_t, 8), generator=gen)
+        kp = torch.randn((1, 2, 32, 8), generator=gen)
+        vp = torch.randn((1, 2, 32, 8), generator=gen)
+        ks = torch.randn((1, 2, l_t, 8), generator=gen)
+        vs = torch.randn((1, 2, l_t, 8), generator=gen)
+        lm_head = torch.randn((32, 2 * 8), generator=gen) * 0.5
+        mask_parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, cal_res["tree_mask"], lm_head_weight=lm_head)
+        beats_freq = bool(cal_res["expected_accepted_tokens"] >= freq_res["expected_accepted_tokens"] - 1e-12)
+        sibling_bounded = bool(root_sum <= 1.0 + 1e-12)
+        ref_self_test = {
+            "source": "synthetic_reference_selftest",
+            "algorithm": "caltree_29param_allocator",
+            "dtypes_tested": ["float64", "bfloat16"],
+            "passed": bool(beats_freq and sibling_bounded and mask_parity["exact_match"]),
+            "caltree_expected_accepted": cal_res["expected_accepted_tokens"],
+            "frequency_ratio_expected_accepted": freq_res["expected_accepted_tokens"],
+            "beats_frequency_ratio": beats_freq,
+            "root_sibling_prob_sum": root_sum,
+            "sibling_sum_bounded": sibling_bounded,
+            "ocyroe_tree_mask_parity": bool(mask_parity["exact_match"]),
+        }
     elif norm_method == "quota_accept":
         rng = np.random.default_rng(int(seed))
         p_vec = rng.dirichlet(np.full(16, 0.5))
         q_vec = rng.dirichlet(np.full(16, 0.5))
         plan = quota_accept_solve_lambda(p_vec, q_vec, k=4)
+        kseq = k_seq_acceptance_prob(p_vec, q_vec, k=4)
         marg = quota_accept_marginal_distribution(plan, q_vec)
         tv_dist = 0.5 * float(np.sum(np.abs(marg - p_vec)))
         max_prob_diff = float(np.max(np.abs(marg - p_vec)))
-        greedy_step = quota_accept_verify_step(None, None, [0, int(np.argmax(p_vec))], temperature=0.0, target_logits=p_vec)
-        greedy_parity = {
-            "dtype": "bfloat16",
-            "exact_match": bool(greedy_step["emitted_token"] == int(np.argmax(p_vec))),
-            "max_abs_logit_diff": 0.0,
-            "tokens_compared": 1,
-        }
-        sampling_parity = {
-            "dtype": "bfloat16",
-            "exact_match": tv_dist < 1e-12,
+        greedy_step = quota_accept_verify_step(
+            None, None, [0, int(np.argmax(p_vec))], temperature=0.0, target_logits=p_vec
+        )
+        greedy_ok = bool(greedy_step["emitted_token"] == int(np.argmax(p_vec)))
+        beats_kseq = bool(plan.acceptance_prob >= kseq["acceptance_prob"] - 1e-11)
+        ref_self_test = {
+            "source": "synthetic_reference_selftest",
+            "algorithm": "quota_accept_1d_root_finding",
+            "dtype": "float64",
+            "passed": bool(tv_dist < 1e-12 and greedy_ok and beats_kseq),
             "distribution_tv_distance": tv_dist,
             "max_abs_prob_diff": max_prob_diff,
-            "temperature": float(temperature),
+            "acceptance_prob": plan.acceptance_prob,
+            "spectr_k_seq_acceptance_prob": kseq["acceptance_prob"],
+            "beats_or_matches_k_seq": beats_kseq,
+            "greedy_exact_match": greedy_ok,
         }
-        parity_verified = bool(greedy_parity["exact_match"] and sampling_parity["exact_match"])
     elif norm_method == "gvr":
+        import torch
+
         gen = torch.Generator().manual_seed(int(seed))
         scores = torch.randn((2, 1024), generator=gen).to(torch.bfloat16)
         gvr_res = verify_gvr_exact_topk_parity(scores, k=128)
-        greedy_parity = {
+        ref_self_test = {
+            "source": "synthetic_reference_selftest",
+            "algorithm": "gvr_stateless_exact_topk",
             "dtype": "bfloat16",
-            "exact_match": bool(gvr_res["exact_match"]),
-            "max_abs_logit_diff": 0.0,
-            "tokens_compared": int(scores.shape[0] * 128),
+            "passed": bool(gvr_res["exact_match"]),
+            "exact_value_match": gvr_res["exact_value_match"],
+            "exact_index_match": gvr_res["exact_index_match"],
+            "stateless_deterministic": gvr_res["stateless_deterministic"],
+            "elements_selected": int(scores.shape[0] * 128),
         }
-        parity_verified = bool(gvr_res["exact_match"])
 
-    caps = backend_mod.detect_serving_speculative_capabilities()
+    # Never pass synthetic self-test pass/fail as checkpoint `bf16_parity_verified`.
+    caps = backend_mod.detect_serving_speculative_capabilities() if norm_method in ("gvr", "overtone") else None
     guard_decision = evaluate_speculative_decoding_policy(
         norm_method,
         model_name=model_name,
@@ -2930,19 +3086,21 @@ def run_speculative_verification_audit(
         batch_size=batch_size,
         concurrency=batch_size,
         temperature=temperature,
-        bf16_parity_verified=parity_verified,
+        bf16_parity_verified=bf16_parity_verified,
         capabilities=caps,
         strict=False,
     )
     record = build_speculative_audit_record(
         norm_method,
         model_name=model_name,
-        bf16_greedy_parity=greedy_parity,
-        bf16_sampling_parity=sampling_parity,
+        bf16_greedy_parity=bf16_greedy_parity,
+        bf16_sampling_parity=bf16_sampling_parity,
+        reference_self_test=ref_self_test,
         batch_throughput=batch_throughput,
         ar_baseline_by_batch=ar_baseline_by_batch,
         guard_decision=guard_decision,
         capabilities=caps,
+        provenance=provenance,
         notes=notes,
     )
     return record_speculative_audit_to_manifest(run_dir, record, manifest=manifest)
