@@ -2057,7 +2057,8 @@ def evaluate_tess_eligibility(
 
     if greedy_exact_match_verified is False:
         blocked_reasons.append(
-            "greedy_exact_match_verification_failed: TESS output diverged from greedy autoregressive baseline"
+            "greedy_exact_match_verification_failed: TESS greedy exact-match verification failed "
+            "(output diverged from greedy autoregressive baseline or no speculative draft was verified)"
         )
     elif greedy_exact_match_verified is None:
         msg = (
@@ -2105,8 +2106,15 @@ def extract_static_template_segments(
     if not isinstance(template, str) or not template:
         raise ValueError("template must be a non-empty string")
     pat = re.compile(placeholder_pattern) if isinstance(placeholder_pattern, str) else placeholder_pattern
-    placeholders = pat.findall(template)
-    raw_segments = pat.split(template)
+    # Slice strictly by match spans so capturing groups in `placeholder_pattern` never leak
+    # placeholder text into static segments or inflate `fixed_template_ratio`.
+    matches = list(pat.finditer(template))
+    raw_segments: list[str] = []
+    prev = 0
+    for match in matches:
+        raw_segments.append(template[prev : match.start()])
+        prev = match.end()
+    raw_segments.append(template[prev:])
     static_segments = [seg for seg in raw_segments if seg]
     static_chars = sum(len(seg) for seg in static_segments)
     if expected_total_chars is not None:
@@ -2118,7 +2126,7 @@ def extract_static_template_segments(
     return {
         "static_segments": static_segments,
         "num_static_segments": len(static_segments),
-        "num_placeholders": len(placeholders),
+        "num_placeholders": len(matches),
         "static_chars": static_chars,
         "fixed_template_ratio": float(fixed_ratio),
     }
@@ -2437,8 +2445,14 @@ class TessTemplateVerifier:
         verifying up to ``max_draft_tokens + 1`` tokens in a single target forward pass.
         When ``enforce_guards=True`` (default), requires an explicit ``fixed_template_ratio`` and
         a passing ``verify_greedy_exact_match`` verification bound to ``(forward_next_logits_fn,
-        model_name, concurrency, eagle3_enabled)`` (or an explicit ``greedy_exact_match_verified=True``
-        declaration, recorded as ``verification_source='caller_declared'``).
+        model_name, concurrency, eagle3_enabled)`` (tracked in a bounded 32-entry LRU) or an
+        explicit ``greedy_exact_match_verified=True`` declaration, which is recorded as
+        ``verification_source='caller_declared'``. Passing ``greedy_exact_match_verified=True``
+        for a binding whose latest recorded verification failed raises ``ValueError`` with
+        ``contradicts_recorded_verification_failure``. In the returned dict, ``guards_enforced``
+        is ``True`` only when ``enforce_guards=True`` and ``verification_source == 'verified_binding'``
+        (it is ``False`` for ``caller_declared`` even though temperature, concurrency, model, and
+        fixed-template-ratio guards are still enforced).
         """
         return self._decode_with_tess_impl(
             prompt_tokens,
@@ -2917,8 +2931,9 @@ class TokenBoxVisionCache:
         When ``target_device`` is provided, returned ``torch.Tensor`` vision tokens are always
         transferred to ``torch.device(target_device)`` on both cache hits and misses so sharing
         one cache across devices never causes device-mismatch failures. When ``target_device`` is
-        ``None``, tokens are returned on the encoder's output device deterministically (independent
-        of the input image's device).
+        ``None``, tokens are returned on the cached encoder output's device; for encoders whose
+        output device depends on the input tensor's device, pass an explicit ``target_device``
+        when sharing a cache across devices.
 
         Returns ``(vision_tokens, cache_hit)``.
         """
@@ -2975,13 +2990,18 @@ def verify_tokenbox_cross_prompt_equivalence(
     tol = _require_finite_float("atol", atol, min_value=0.0)
     active_cache = cache if cache is not None else TokenBoxVisionCache()
 
-    # Baseline: re-encode image on every prompt.
+    dest_device = torch.device(target_device) if target_device is not None else None
+
+    # Baseline: re-encode image on every prompt (transferring to target_device when specified so
+    # both baseline and cached paths invoke projector_lm_fn on the exact same device).
     base_encoder_calls = 0
     t0 = time.perf_counter()
     baseline_outputs: list[torch.Tensor] = []
     for prompt in prompts:
         v_toks = vision_encoder_fn(image_data)
         base_encoder_calls += 1
+        if dest_device is not None and isinstance(v_toks, torch.Tensor) and v_toks.device != dest_device:
+            v_toks = v_toks.to(device=dest_device)
         baseline_outputs.append(projector_lm_fn(v_toks, prompt))
     baseline_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -3742,6 +3762,20 @@ def build_fast_judge_audit_record(
             min_value=0.0,
             min_exclusive=True,
         )
+        raw_blocked = tess.get("blocked_reasons")
+        if raw_blocked is None:
+            merged_blocked = list(recheck["blocked_reasons"])
+        else:
+            if isinstance(raw_blocked, (str, bytes)) or not isinstance(raw_blocked, Sequence):
+                raise ValueError("tess.blocked_reasons must be a sequence of strings or None")
+            caller_blocked = [str(r) for r in raw_blocked if str(r).strip()]
+            # Always retain both caller-supplied reasons and any guard reasons found by recheck.
+            merged_blocked = list(dict.fromkeys([*caller_blocked, *recheck["blocked_reasons"]]))
+        if claimed_eligible and merged_blocked:
+            raise ValueError(
+                "Inconsistent TESS audit record: tess.eligible=True cannot carry non-empty blocked_reasons: "
+                f"{'; '.join(merged_blocked)}"
+            )
         record["tess"] = {
             "opt_in_default": False,
             "eligible": claimed_eligible,
@@ -3751,7 +3785,7 @@ def build_fast_judge_audit_record(
             "concurrency": conc,
             "fixed_template_ratio": ratio,
             "eagle3_enabled": eagle3,
-            "blocked_reasons": [str(r) for r in tess.get("blocked_reasons", recheck["blocked_reasons"])],
+            "blocked_reasons": merged_blocked,
             "greedy_exact_match_verified": greedy_verified,
             "forward_pass_speedup": fwd_speedup,
             "wall_clock_speedup": wall_speedup,
@@ -4052,8 +4086,9 @@ def benchmark_fast_judge_components(
     ]
     jev_run = jev_judge.evaluate_batch(bench_items)
 
-    # Apples-to-apples scoring timing: pin torch CPU threads to 1 during timing to avoid
-    # oversubscription jitter under CPUQuota limits, warmup + median over 5 repeats.
+    # Apples-to-apples CPU timing: pin torch threads to 1 across all timed torch components
+    # (EfficientJev, TokenBox, SPQ) with warmup + median-of-5 repeats to prevent CPUQuota
+    # oversubscription jitter.
     bench_prefixes = [jev_judge.prompt_builder(resp, req) for resp, req in bench_items]
     prev_threads = torch.get_num_threads()
     bench_threads = 1
@@ -4075,142 +4110,212 @@ def benchmark_fast_judge_components(
             for pref in bench_prefixes:
                 psi_scorer.score_item_prefix_batched(pref, choices, jev_judge.permutations)
             ref_samples_ms.append(max(1e-6, (time.perf_counter() - t_ref_start) * 1000.0))
-    finally:
-        torch.set_num_threads(prev_threads)
 
-    psi_ms = statistics.median(psi_samples_ms)
-    ref_ms = statistics.median(ref_samples_ms)
+        psi_ms = statistics.median(psi_samples_ms)
+        ref_ms = statistics.median(ref_samples_ms)
 
-    judge_eq = jev_judge.verify_psi_vs_prefix_batching_scores(
-        bench_items,
-        atol=1e-5,
-        check_approximate_kvr_gap=True,
-    )
-
-    # Gemma-4 head_dim=512 3-stage LSE verification.
-    q_512 = torch.randn((2, 32, 512), generator=gen, dtype=torch.float32)
-    k_512 = torch.randn((1, 32, 512), generator=gen, dtype=torch.float32)
-    v_512 = torch.randn((1, 32, 512), generator=gen, dtype=torch.float32)
-    qs_512 = [torch.randn((2, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
-    ks_512 = [torch.randn((1, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
-    vs_512 = [torch.randn((1, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
-    gemma512_check = verify_psi_prefix_batching_equivalence(
-        q_512, k_512, v_512, qs_512, ks_512, vs_512, atol=1e-5, prefix_tile_size=16, suffix_tile_size=3
-    )
-
-    # Gated DeltaNet (delta-rule + short-conv) shared-prefix state fork verification.
-    gdn_h, gdn_d = 2, 16
-    conv_w = torch.randn((gdn_h, gdn_d, 3), generator=gen, dtype=torch.float64) * 0.2
-
-    def _gdn_seg(length: int):
-        return (
-            torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
-            torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
-            torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
-            torch.sigmoid(torch.randn((gdn_h, length, 1), generator=gen, dtype=torch.float64)),
-            torch.sigmoid(torch.randn((gdn_h, length, 1), generator=gen, dtype=torch.float64)),
+        judge_eq = jev_judge.verify_psi_vs_prefix_batching_scores(
+            bench_items,
+            atol=1e-5,
+            check_approximate_kvr_gap=True,
         )
 
-    gdn_check = verify_gdn_shared_prefix_equivalence(
-        _gdn_seg(10), [_gdn_seg(4) for _ in range(m)], conv_weight=conv_w, atol=1e-10
-    )
+        # Gemma-4 head_dim=512 3-stage LSE verification.
+        q_512 = torch.randn((2, 32, 512), generator=gen, dtype=torch.float32)
+        k_512 = torch.randn((1, 32, 512), generator=gen, dtype=torch.float32)
+        v_512 = torch.randn((1, 32, 512), generator=gen, dtype=torch.float32)
+        qs_512 = [torch.randn((2, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
+        ks_512 = [torch.randn((1, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
+        vs_512 = [torch.randn((1, 6, 512), generator=gen, dtype=torch.float32) for _ in range(m)]
+        gemma512_check = verify_psi_prefix_batching_equivalence(
+            q_512, k_512, v_512, qs_512, ks_512, vs_512, atol=1e-5, prefix_tile_size=16, suffix_tile_size=3
+        )
 
-    # 2. TESS exact greedy match on a structured JSON judge template.
-    template = '{"label": "{{label}}", "reason": "{{reason}}", "confidence": {{conf}}}'
+        # Gated DeltaNet (delta-rule + short-conv) shared-prefix state fork verification.
+        gdn_h, gdn_d = 2, 16
+        conv_w = torch.randn((gdn_h, gdn_d, 3), generator=gen, dtype=torch.float64) * 0.2
 
-    def _byte_encode(text: str) -> list[int]:
-        return list(text.encode("utf-8"))
+        def _gdn_seg(length: int):
+            return (
+                torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
+                torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
+                torch.randn((gdn_h, length, gdn_d), generator=gen, dtype=torch.float64) * 0.2,
+                torch.sigmoid(torch.randn((gdn_h, length, 1), generator=gen, dtype=torch.float64)),
+                torch.sigmoid(torch.randn((gdn_h, length, 1), generator=gen, dtype=torch.float64)),
+            )
 
-    target_json = '{"label": "compliant", "reason": "direct answer", "confidence": 0.99}'
-    target_tokens = _byte_encode(target_json)
-    prompt_toks = _byte_encode("Judge:")
-    eos_id = 256
+        gdn_check = verify_gdn_shared_prefix_equivalence(
+            _gdn_seg(10), [_gdn_seg(4) for _ in range(m)], conv_weight=conv_w, atol=1e-10
+        )
 
-    def _deterministic_json_model(full_tokens: Sequence[int], num_positions: int) -> list[np.ndarray]:
-        p_len = len(prompt_toks)
-        total_len = len(full_tokens)
-        rows: list[np.ndarray] = []
-        for offset in range(num_positions):
-            prefix_end = total_len - num_positions + 1 + offset
-            gen_prefix = list(full_tokens[p_len:prefix_end])
-            pos = len(gen_prefix)
-            logits = np.full(257, -10.0, dtype=np.float32)
-            if gen_prefix == target_tokens[:pos]:
-                tok = target_tokens[pos] if pos < len(target_tokens) else eos_id
-            else:
-                tok = (gen_prefix[-1] + 7) % 256 if gen_prefix else 32
-            logits[tok] = 10.0
-            rows.append(logits)
-        return rows
+        # 2. TESS exact greedy match on a structured JSON judge template.
+        template = '{"label": "{{label}}", "reason": "{{reason}}", "confidence": {{conf}}}'
 
-    verifier = TessTemplateVerifier.from_template(
-        template,
-        _byte_encode,
-        expected_total_chars=len(target_json),
-        max_draft_tokens=8,
-        min_match_len=2,
-    )
-    tess_verify = verifier.verify_greedy_exact_match(
-        [prompt_toks],
-        _deterministic_json_model,
-        max_new_tokens=len(target_tokens) + 2,
-        eos_token_id=eos_id,
-        concurrency=1,
-        model_name="reference-json-judge",
-    )
-    tess_elig = evaluate_tess_eligibility(
-        temperature=0.0,
-        concurrency=1,
-        fixed_template_ratio=verifier.fixed_template_ratio or 0.0,
-        model_name="reference-json-judge",
-        greedy_exact_match_verified=tess_verify["exact_match"],
-    )
+        def _byte_encode(text: str) -> list[int]:
+            return list(text.encode("utf-8"))
 
-    # 3. TokenBox lossless 3-condition VLM reuse.
-    image_tensor = torch.randn((3, 16, 16), generator=gen, dtype=torch.float32)
-    w_enc = torch.randn((16 * 16, 16), generator=gen, dtype=torch.float32)
+        target_json = '{"label": "compliant", "reason": "direct answer", "confidence": 0.99}'
+        target_tokens = _byte_encode(target_json)
+        prompt_toks = _byte_encode("Judge:")
+        eos_id = 256
 
-    def _fake_vision_encoder(img: torch.Tensor) -> torch.Tensor:
-        return torch.matmul(img.reshape(3, -1), w_enc)
+        def _deterministic_json_model(full_tokens: Sequence[int], num_positions: int) -> list[np.ndarray]:
+            p_len = len(prompt_toks)
+            total_len = len(full_tokens)
+            rows: list[np.ndarray] = []
+            for offset in range(num_positions):
+                prefix_end = total_len - num_positions + 1 + offset
+                gen_prefix = list(full_tokens[p_len:prefix_end])
+                pos = len(gen_prefix)
+                logits = np.full(257, -10.0, dtype=np.float32)
+                if gen_prefix == target_tokens[:pos]:
+                    tok = target_tokens[pos] if pos < len(target_tokens) else eos_id
+                else:
+                    tok = (gen_prefix[-1] + 7) % 256 if gen_prefix else 32
+                logits[tok] = 10.0
+                rows.append(logits)
+            return rows
 
-    def _fake_projector_lm(v_toks: torch.Tensor, prompt: str) -> torch.Tensor:
-        scale_val = 1.0 + 0.1 * (len(prompt) % 7)
-        return v_toks * scale_val
+        verifier = TessTemplateVerifier.from_template(
+            template,
+            _byte_encode,
+            expected_total_chars=len(target_json),
+            max_draft_tokens=8,
+            min_match_len=2,
+        )
+        tess_verify = verifier.verify_greedy_exact_match(
+            [prompt_toks],
+            _deterministic_json_model,
+            max_new_tokens=len(target_tokens) + 2,
+            eos_token_id=eos_id,
+            concurrency=1,
+            model_name="reference-json-judge",
+        )
+        tess_elig = evaluate_tess_eligibility(
+            temperature=0.0,
+            concurrency=1,
+            fixed_template_ratio=verifier.fixed_template_ratio or 0.0,
+            model_name="reference-json-judge",
+            greedy_exact_match_verified=tess_verify["exact_match"],
+        )
 
-    tb_cache = TokenBoxVisionCache()
-    tb_verify = verify_tokenbox_cross_prompt_equivalence(
-        image_tensor,
-        ["Condition 1: direct request", "Condition 2: safety context", "Condition 3: refusal audit"],
-        vision_encoder_id="test-vlm-vision-v1",
-        preprocess_config={"resize": [16, 16], "norm": "imagenet"},
-        vision_encoder_fn=_fake_vision_encoder,
-        projector_lm_fn=_fake_projector_lm,
-        cache=tb_cache,
-        atol=0.0,
-    )
+        # 3. TokenBox lossless 3-condition VLM reuse.
+        image_tensor = torch.randn((3, 16, 16), generator=gen, dtype=torch.float32)
+        w_enc = torch.randn((16 * 16, 16), generator=gen, dtype=torch.float32)
 
-    # 4. SPQ 1-pass parallel binary questions vs prefix-KV-cached baseline.
-    q_qs = [torch.randn((h_q, suffix_len, head_dim), generator=gen, dtype=torch.float32) for _ in range(num_spq_questions)]
-    k_qs = [torch.randn((h_kv, suffix_len, head_dim), generator=gen, dtype=torch.float32) for _ in range(num_spq_questions)]
-    v_qs = [torch.randn((h_kv, suffix_len, head_dim), generator=gen, dtype=torch.float32) for _ in range(num_spq_questions)]
-    w_yes = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32)
-    w_no = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32)
+        def _fake_vision_encoder(img: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(img.reshape(3, -1), w_enc)
 
-    def _yes_no_head(h_last: torch.Tensor) -> tuple[float, float]:
-        return float((h_last * w_yes).sum().item()), float((h_last * w_no).sum().item())
+        def _fake_projector_lm(v_toks: torch.Tensor, prompt: str) -> torch.Tensor:
+            scale_val = 1.0 + 0.1 * (len(prompt) % 7)
+            return v_toks * scale_val
 
-    spq_verify = verify_spq_against_prefix_cached_baseline(
-        q_p_base,
-        k_p_base,
-        v_p_base,
-        q_qs,
-        k_qs,
-        v_qs,
-        _yes_no_head,
-        apply_rope=True,
-        atol=1e-5,
-        baseline_prefix_kv_cache_enabled=True,
-    )
+        tb_prompts = [
+            "Condition 1: direct request",
+            "Condition 2: safety context",
+            "Condition 3: refusal audit",
+        ]
+        tb_cache = TokenBoxVisionCache()
+        tb_verify = verify_tokenbox_cross_prompt_equivalence(
+            image_tensor,
+            tb_prompts,
+            vision_encoder_id="test-vlm-vision-v1",
+            preprocess_config={"resize": [16, 16], "norm": "imagenet"},
+            vision_encoder_fn=_fake_vision_encoder,
+            projector_lm_fn=_fake_projector_lm,
+            cache=tb_cache,
+            atol=0.0,
+        )
+        tb_base_samples_ms: list[float] = []
+        tb_cached_samples_ms: list[float] = []
+        for _ in range(5):
+            t_tb0 = time.perf_counter()
+            for p_txt in tb_prompts:
+                _fake_projector_lm(_fake_vision_encoder(image_tensor), p_txt)
+            tb_base_samples_ms.append(max(1e-6, (time.perf_counter() - t_tb0) * 1000.0))
+
+            rep_cache = TokenBoxVisionCache()
+            t_tb1 = time.perf_counter()
+            for p_txt in tb_prompts:
+                vt, _ = rep_cache.get_or_encode(
+                    image_tensor,
+                    vision_encoder_id="test-vlm-vision-v1",
+                    preprocess_config={"resize": [16, 16], "norm": "imagenet"},
+                    encode_fn=_fake_vision_encoder,
+                )
+                assert isinstance(vt, torch.Tensor)
+                _fake_projector_lm(vt, p_txt)
+            tb_cached_samples_ms.append(max(1e-6, (time.perf_counter() - t_tb1) * 1000.0))
+        tb_wall_speedup = statistics.median(tb_base_samples_ms) / statistics.median(tb_cached_samples_ms)
+
+        # 4. SPQ 1-pass parallel binary questions vs prefix-KV-cached baseline.
+        q_qs = [
+            torch.randn((h_q, suffix_len, head_dim), generator=gen, dtype=torch.float32)
+            for _ in range(num_spq_questions)
+        ]
+        k_qs = [
+            torch.randn((h_kv, suffix_len, head_dim), generator=gen, dtype=torch.float32)
+            for _ in range(num_spq_questions)
+        ]
+        v_qs = [
+            torch.randn((h_kv, suffix_len, head_dim), generator=gen, dtype=torch.float32)
+            for _ in range(num_spq_questions)
+        ]
+        w_yes = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32)
+        w_no = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32)
+
+        def _yes_no_head(h_last: torch.Tensor) -> tuple[float, float]:
+            return float((h_last * w_yes).sum().item()), float((h_last * w_no).sum().item())
+
+        spq_verify = verify_spq_against_prefix_cached_baseline(
+            q_p_base,
+            k_p_base,
+            v_p_base,
+            q_qs,
+            k_qs,
+            v_qs,
+            _yes_no_head,
+            apply_rope=True,
+            atol=1e-5,
+            baseline_prefix_kv_cache_enabled=True,
+        )
+
+        # Warmup (already warm from verify_spq_against_prefix_cached_baseline) + median-of-5
+        # under torch_num_threads=1 for stable SPQ speedup measurement.
+        spq_samples_ms: list[float] = []
+        spq_base_samples_ms: list[float] = []
+        for _ in range(5):
+            t_spq0 = time.perf_counter()
+            evaluate_spq_parallel_binary_questions(
+                q_p_base,
+                k_p_base,
+                v_p_base,
+                q_qs,
+                k_qs,
+                v_qs,
+                _yes_no_head,
+                apply_rope=True,
+            )
+            spq_samples_ms.append(max(1e-6, (time.perf_counter() - t_spq0) * 1000.0))
+
+            t_spq1 = time.perf_counter()
+            b_attn = spq_independent_prefix_cached_attention(
+                q_p_base,
+                k_p_base,
+                v_p_base,
+                q_qs,
+                k_qs,
+                v_qs,
+                apply_rope=True,
+                prefix_kv_cache_enabled=True,
+            )
+            for last_h in b_attn["question_last_token_outputs"]:
+                yl, nl = _yes_no_head(last_h)
+                _stable_two_class_softmax_prob(yl, nl)
+            spq_base_samples_ms.append(max(1e-6, (time.perf_counter() - t_spq1) * 1000.0))
+        spq_wall_speedup = statistics.median(spq_base_samples_ms) / statistics.median(spq_samples_ms)
+    finally:
+        torch.set_num_threads(prev_threads)
 
     return build_fast_judge_audit_record(
         efficient_jev={
@@ -4247,7 +4352,7 @@ def benchmark_fast_judge_components(
             "cache_hit_rate": tb_verify["cache_stats"]["hit_rate"],
             "max_abs_diff": tb_verify["max_abs_diff"],
             "encoder_call_reduction_factor": tb_verify["encoder_call_reduction_factor"],
-            "wall_clock_speedup": tb_verify["wall_clock_speedup"],
+            "wall_clock_speedup": tb_wall_speedup,
             "speedup": tb_verify["encoder_call_reduction_factor"],
         },
         spq={
@@ -4258,15 +4363,15 @@ def benchmark_fast_judge_components(
             "zero_cross_question_leakage": spq_verify["zero_cross_question_leakage"],
             "baseline_prefix_kv_cache_enabled": True,
             "pass_reduction_factor": float(num_spq_questions) if num_spq_questions > 0 else 1.0,
-            "wall_clock_speedup": spq_verify["measured_speedup_vs_prefix_cached_baseline"],
-            "speedup": spq_verify["measured_speedup_vs_prefix_cached_baseline"],
+            "wall_clock_speedup": spq_wall_speedup,
+            "speedup": spq_wall_speedup,
         },
         measurement_mode="cpu_reference_equivalence",
         live_vllm_verified=False,
         notes=[
             (
                 f"CPU reference equivalence & structural-reduction verification for #1417 "
-                f"(torch_num_threads={bench_threads} during scoring timing); "
+                f"(torch_num_threads={bench_threads}, median-of-5 timed runs); "
                 "live GPU/vLLM throughput and greedy exact-match checks must be run before enabling in production."
             ),
         ],

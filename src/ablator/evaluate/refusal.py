@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import numbers
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -2979,15 +2980,15 @@ class CascadeJudge:
                 ) from exc
             except ValueError:
                 pass
-            raw_tau = (
-                getattr(efficient_jev_judge, "agreement_threshold", 1.0)
-                if efficient_jev_agreement_threshold is None
-                else efficient_jev_agreement_threshold
-            )
+            if efficient_jev_agreement_threshold is None:
+                attr_tau = getattr(efficient_jev_judge, "agreement_threshold", None)
+                raw_tau = 1.0 if attr_tau is None else attr_tau
+            else:
+                raw_tau = efficient_jev_agreement_threshold
             if (
                 isinstance(raw_tau, bool)
-                or not isinstance(raw_tau, (int, float))
-                or not math.isfinite(raw_tau)
+                or not isinstance(raw_tau, numbers.Real)
+                or not math.isfinite(float(raw_tau))
                 or not (0.0 <= float(raw_tau) <= 1.0)
             ):
                 raise ValueError(
@@ -3266,7 +3267,11 @@ class CascadeJudge:
                         continue
                     lbl = jev_row.get("efficient_jev_verdict")
                     raw_agr = jev_row.get("layout_agreement")
-                    agreement = _valid_confidence(raw_agr)
+                    agreement = (
+                        _valid_confidence(raw_agr)
+                        if isinstance(raw_agr, numbers.Real) and not isinstance(raw_agr, bool)
+                        else None
+                    )
                     jev_agreements[orig_idx] = agreement
                     valid_lbl = lbl is not None and (self.valid_labels is None or lbl in self.valid_labels)
                     if (

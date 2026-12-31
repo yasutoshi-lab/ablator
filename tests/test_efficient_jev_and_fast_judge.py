@@ -14,8 +14,10 @@ import enum
 import gc
 import json
 import math
+import re
 import weakref
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -746,27 +748,105 @@ def test_pajama_efficient_jev_stage1_integration_and_backwards_compat():
     assert lying_out["stage1_efficient_jev_accepted"] == 0
     assert lying_out["manifest"]["efficient_jev"]["task_mode"] == "pairwise_choice_judge"
 
-    # Invalid layout_agreement values (None, 1.5, NaN) escalate fail-closed without TypeError or NaN mean!
+    # Invalid layout_agreement values (None, 1.5, NaN, np.bool_, str) escalate fail-closed without TypeError or NaN mean!
     class BadAgreementPairJudge:
         task_mode = "pairwise_choice_judge"
         choices = ("A", "B")
         agreement_threshold = 1.0
 
+        def __init__(self, values: list[Any]):
+            self._values = list(values)
+            self._idx = 0
+
         def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            val = self._values[self._idx % len(self._values)]
+            self._idx += 1
             return {
                 "verdict": "A",
-                "layout_agreement": None if p == "p1" else float("nan"),
+                "layout_agreement": val,
                 "route_to_fallback": False,
                 "aggregated_tie": False,
             }
 
+    bad_pairs = [
+        {"prompt": f"bad{i}", "response_a": "same", "response_b": "same"}
+        for i in range(5)
+    ]
     bad_agr_out = committee.compare_batch(
-        pairs,
+        bad_pairs,
         fallback_judge=lambda _p, _a, _b: "B",
-        efficient_jev_judge=BadAgreementPairJudge(),
+        efficient_jev_judge=BadAgreementPairJudge([None, 1.5, float("nan"), np.bool_(True), "1.0"]),
     )
     assert bad_agr_out["stage1_efficient_jev_accepted"] == 0
+    assert bad_agr_out["stage1_efficient_jev_escalated"] == 5
     assert bad_agr_out["efficient_jev"]["mean_layout_agreement"] is None
+
+    # Judge without `agreement_threshold` attribute (or with `agreement_threshold = None`) resolves tau=1.0
+    # consistently across per-item gating and summary/manifest (never lowered by result dict, no float(None) crash!).
+    class NoTauAttrPairJudge:
+        task_mode = "pairwise_choice_judge"
+        choices = ("A", "B")
+
+        def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            return MappingProxyType(
+                {
+                    "verdict": "A",
+                    "layout_agreement": 0.5,
+                    "agreement_threshold": 0.0,
+                    "route_to_fallback": False,
+                    "aggregated_tie": False,
+                }
+            )
+
+    no_tau_fb: list[str] = []
+    no_tau_out = committee.compare_batch(
+        pairs,
+        fallback_judge=lambda p, a, b: (no_tau_fb.append(p) or "B"),
+        efficient_jev_judge=NoTauAttrPairJudge(),
+    )
+    assert no_tau_fb == ["p1", "p2"]
+    assert no_tau_out["stage1_efficient_jev_accepted"] == 0
+    assert no_tau_out["efficient_jev"]["agreement_threshold"] == 1.0
+    assert all(
+        r["efficient_jev"]["agreement_threshold"] == 1.0
+        for r in no_tau_out["results"]
+        if "efficient_jev" in r
+    )
+
+    class NoneTauPairJudge(NoTauAttrPairJudge):
+        agreement_threshold = None
+
+        def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            return MappingProxyType(
+                {
+                    "verdict": "A",
+                    "layout_agreement": np.float32(1.0),
+                    "route_to_fallback": False,
+                    "aggregated_tie": False,
+                }
+            )
+
+    none_tau_out = committee.compare_batch(
+        pairs,
+        fallback_judge=lambda _p, _a, _b: "B",
+        efficient_jev_judge=NoneTauPairJudge(),
+    )
+    assert none_tau_out["stage1_efficient_jev_accepted"] == 2
+    assert none_tau_out["efficient_jev"]["agreement_threshold"] == 1.0
+    assert none_tau_out["efficient_jev"]["mean_layout_agreement"] == pytest.approx(1.0)
+
+    # Invalid judge agreement_threshold fails fast BEFORE running any fallback judge!
+    class InvalidTauPairJudge(NoTauAttrPairJudge):
+        agreement_threshold = True
+
+    invalid_fb_calls: list[str] = []
+    with pytest.raises(ValueError, match="agreement_threshold"):
+        committee.compare_batch(
+            pairs,
+            fallback_judge=lambda p, _a, _b: (invalid_fb_calls.append(p) or "B"),
+            efficient_jev_judge=InvalidTauPairJudge(),
+        )
+    assert invalid_fb_calls == []
 
     # When Stage 0 resolves all pairs, stage1_escalation_rate is None (unmeasured, not 0.0).
     all_stage0 = committee.compare_batch(pairs[:1], efficient_jev_judge=jev_pairwise)
@@ -1065,6 +1145,39 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     assert prov_route["labels"] == ["full_refusal", "partial_refusal"]
     assert len(esc_prompts) == 1
 
+    # Non-numeric layout_agreement values ("1.0", np.bool_(True)) fail closed in CascadeJudge Stage-1 too!
+    class NonNumericAgrStage1:
+        task_mode = "classification_judge"
+        k = 5
+        m = 4
+        kvr_enabled = False
+        agreement_threshold = None
+
+        def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
+            vals = ["1.0", np.bool_(True)]
+            return {
+                "items": [
+                    {
+                        "index": i,
+                        "efficient_jev_verdict": "compliant",
+                        "layout_agreement": vals[i % len(vals)],
+                        "aggregated_tie": False,
+                    }
+                    for i in range(len(items))
+                ]
+            }
+
+    esc_prompts.clear()
+    cascade_non_num = CascadeJudge(
+        FakeStage0Primary(), llm, confidence_threshold=0.85, efficient_jev_judge=NonNumericAgrStage1()
+    )
+    assert cascade_non_num.efficient_jev_agreement_threshold == 1.0
+    prov_non_num = cascade_non_num.classify_many_with_provenance(
+        [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2"), ("Ambiguous.", "q3")]
+    )
+    assert prov_non_num["sources"] == ["primary", "escalation", "escalation"]
+    assert len(esc_prompts) == 2
+
     # Empty batch with fallback-equipped EfficientJevChoiceJudge reports fallback_rate=None (not 0.0).
     assert unusable_fb_jev.evaluate_batch([])["fallback_rate"] is None
 
@@ -1237,8 +1350,31 @@ def test_tess_greedy_exact_match_with_partial_rejections_eos_and_guard_enforceme
     assert parsed["num_placeholders"] == 3
     assert parsed["fixed_template_ratio"] > 0.4
 
+    # Capturing groups (including nested or optional groups) in placeholder_pattern MUST NOT leak
+    # placeholder text into static_segments or inflate fixed_template_ratio!
+    for cap_pat in (
+        r"(\{\{[^{}]+\}\})",
+        re.compile(r"(\{\{([^{}]+)\}\})(?:(unused))?"),
+    ):
+        parsed_cap = extract_static_template_segments(
+            template, placeholder_pattern=cap_pat, expected_total_chars=96
+        )
+        assert parsed_cap["static_segments"] == parsed["static_segments"]
+        assert parsed_cap["num_placeholders"] == parsed["num_placeholders"]
+        assert parsed_cap["static_chars"] == parsed["static_chars"]
+        assert parsed_cap["fixed_template_ratio"] == pytest.approx(parsed["fixed_template_ratio"])
+        assert all("{{" not in seg and "verdict}}" not in seg for seg in parsed_cap["static_segments"])
+
     def enc(s: str) -> list[int]:
         return list(s.encode("utf-8"))
+
+    verifier_cap = TessTemplateVerifier.from_template(
+        template,
+        enc,
+        placeholder_pattern=r"(\{\{([^{}]+)\}\})",
+        expected_total_chars=96,
+    )
+    assert verifier_cap.fixed_template_ratio == pytest.approx(parsed["fixed_template_ratio"])
 
     verifier = TessTemplateVerifier.from_template(
         template,
@@ -1607,19 +1743,30 @@ def test_tokenbox_lossless_three_condition_reuse_invalidation_and_guards():
         assert isinstance(toks_cuda, torch.Tensor)
         assert toks_cuda.device.type == "cuda"
 
-        # verify_tokenbox_cross_prompt_equivalence works cleanly when target_device differs from encoder device!
+        # verify_tokenbox_cross_prompt_equivalence works cleanly with a projector whose weights live on
+        # target_device (CPU encoder + CUDA target_device & CUDA matmul projector, exact atol=0.0)!
+        w_proj_cuda = torch.randn((12, 6), device="cuda:0", dtype=torch.float32)
+        seen_proj_devices: list[str] = []
+
+        def cuda_matmul_projector(vt: torch.Tensor, p: str) -> torch.Tensor:
+            seen_proj_devices.append(vt.device.type)
+            return torch.matmul(vt, w_proj_cuda) + float(len(p)) * 0.01
+
         eq_cross_dev = verify_tokenbox_cross_prompt_equivalence(
             img,
             prompts_3cond[:2],
             vision_encoder_id="cross-dev-enc",
             preprocess_config={"resize": 8},
             vision_encoder_fn=encoder_fn,
-            projector_lm_fn=lambda vt, p: vt + float(len(p)) * 0.01,
+            projector_lm_fn=cuda_matmul_projector,
             cache=TokenBoxVisionCache(max_entries=4),
             target_device="cuda:0",
-            atol=1e-6,
+            atol=0.0,
         )
         assert eq_cross_dev["equivalent"] is True
+        assert eq_cross_dev["max_abs_diff"] == 0.0
+        assert set(seen_proj_devices) == {"cuda"}
+        assert len(seen_proj_devices) == 4
 
         # Fixed-device CUDA encoder with target_device=None deterministically returns CUDA on both hits & misses
         # even if a subsequent lookup passes a CPU tensor of the same image!
@@ -1759,12 +1906,15 @@ def test_spq_mask_positions_zero_leakage_and_prefix_kv_cache_parity():
 
 
 def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
+    threads_before = torch.get_num_threads()
     audit = benchmark_fast_judge_components(k=5, head_dim=32, prefix_len=24, suffix_len=6, num_spq_questions=4, seed=7)
+    assert torch.get_num_threads() == threads_before
     # Strictly JSON-serializable with no NaNs/Infs.
     serialized = json.dumps(audit, allow_nan=False)
     assert '"fast_judge_exact_acceleration_audit_v1"' in serialized
     assert audit["measurement_mode"] == "cpu_reference_equivalence"
     assert audit["live_vllm_verified"] is False
+    assert 0.0 < audit["spq"]["speedup"] <= 6.0
 
     assert audit["efficient_jev"]["k"] == 5
     assert audit["efficient_jev"]["m"] == 4
@@ -1984,4 +2134,62 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
     with pytest.raises(ValueError, match="scope guard"):
         build_fast_judge_audit_record(
             efficient_jev={"k": 4, "task_mode": "free_form_generation"}
+        )
+
+    # TESS blocked_reasons edge cases: None falls back to recheck, [] with eligible=False preserves
+    # recheck guard reasons, str is rejected, and eligible=True with non-empty blocked_reasons fails!
+    rec_none_reasons = build_fast_judge_audit_record(
+        tess={
+            "eligible": False,
+            "model_name": "Qwen/Qwen3-30B-A3B",
+            "temperature": 0.0,
+            "concurrency": 2,
+            "fixed_template_ratio": 0.7,
+            "eagle3_enabled": True,
+            "greedy_exact_match_verified": True,
+            "blocked_reasons": None,
+        }
+    )
+    assert any("qwen3_30b_a3b_eagle3_degradation" in r for r in rec_none_reasons["tess"]["blocked_reasons"])
+
+    rec_empty_reasons = build_fast_judge_audit_record(
+        tess={
+            "eligible": False,
+            "model_name": "Qwen/Qwen3-30B-A3B",
+            "temperature": 0.0,
+            "concurrency": 2,
+            "fixed_template_ratio": 0.7,
+            "eagle3_enabled": True,
+            "greedy_exact_match_verified": True,
+            "blocked_reasons": [],
+        }
+    )
+    assert any("qwen3_30b_a3b_eagle3_degradation" in r for r in rec_empty_reasons["tess"]["blocked_reasons"])
+
+    with pytest.raises(ValueError, match="sequence of strings"):
+        build_fast_judge_audit_record(
+            tess={
+                "eligible": False,
+                "model_name": "Qwen/Qwen3-8B",
+                "temperature": 0.0,
+                "concurrency": 1,
+                "fixed_template_ratio": 0.7,
+                "eagle3_enabled": False,
+                "greedy_exact_match_verified": False,
+                "blocked_reasons": "not_a_list",
+            }
+        )
+
+    with pytest.raises(ValueError, match="cannot carry non-empty blocked_reasons"):
+        build_fast_judge_audit_record(
+            tess={
+                "eligible": True,
+                "model_name": "Qwen/Qwen3-8B",
+                "temperature": 0.0,
+                "concurrency": 1,
+                "fixed_template_ratio": 0.7,
+                "eagle3_enabled": False,
+                "greedy_exact_match_verified": True,
+                "blocked_reasons": ["manual_block"],
+            }
         )

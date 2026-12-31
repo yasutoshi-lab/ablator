@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable, Sequence
+import numbers
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -214,6 +215,25 @@ class PairwiseProgramCommittee:
                     "efficient_jev_judge for PairwiseProgramCommittee must evaluate binary pairwise choices ('A', 'B'), "
                     f"got {choices!r}"
                 )
+            # Resolve and validate agreement_threshold once before the loop so per-item gating
+            # and summary/manifest reporting always use the exact same threshold (fail-fast).
+            raw_tau = getattr(efficient_jev_judge, "agreement_threshold", None)
+            if raw_tau is None:
+                jev_tau = 1.0
+            elif (
+                isinstance(raw_tau, bool)
+                or not isinstance(raw_tau, numbers.Real)
+                or not math.isfinite(float(raw_tau))
+                or not (0.0 <= float(raw_tau) <= 1.0)
+            ):
+                raise ValueError(
+                    "efficient_jev_judge.agreement_threshold must be a finite number in [0.0, 1.0] or None, "
+                    f"got {raw_tau!r}"
+                )
+            else:
+                jev_tau = float(raw_tau)
+        else:
+            jev_tau = 1.0
 
         results: list[dict[str, Any]] = []
         stage0_routed = 0
@@ -231,29 +251,22 @@ class PairwiseProgramCommittee:
                 stage0_routed += 1
                 if efficient_jev_judge is not None:
                     jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
-                    raw_agr = jev_res.get("layout_agreement") if isinstance(jev_res, dict) else None
+                    is_map = isinstance(jev_res, Mapping)
+                    raw_agr = jev_res.get("layout_agreement") if is_map else None
                     agreement: float | None = None
-                    if not isinstance(raw_agr, bool) and raw_agr is not None:
-                        try:
-                            f_agr = float(raw_agr)
-                        except (TypeError, ValueError):
-                            f_agr = float("nan")
+                    if isinstance(raw_agr, numbers.Real) and not isinstance(raw_agr, bool):
+                        f_agr = float(raw_agr)
                         if math.isfinite(f_agr) and 0.0 <= f_agr <= 1.0:
                             agreement = f_agr
                     if agreement is not None:
                         agreements.append(agreement)
-                    # Always enforce the judge's configured agreement_threshold (never allow a
-                    # per-item dict payload to lower tau below the configured judge threshold).
-                    cfg_tau = getattr(efficient_jev_judge, "agreement_threshold", None)
-                    tau = float(
-                        cfg_tau
-                        if cfg_tau is not None
-                        else (jev_res.get("agreement_threshold", 1.0) if isinstance(jev_res, dict) else 1.0)
-                    )
-                    raw_verdict = jev_res.get("verdict") if isinstance(jev_res, dict) else None
+                    # Always enforce the single resolved judge threshold `jev_tau` (never allow
+                    # a per-item mapping payload to override or lower tau).
+                    tau = jev_tau
+                    raw_verdict = jev_res.get("verdict") if is_map else None
                     norm_verdict = str(raw_verdict).strip().upper() if raw_verdict is not None else None
-                    has_tie = bool(jev_res.get("aggregated_tie", False)) if isinstance(jev_res, dict) else True
-                    routed_flag = bool(jev_res.get("route_to_fallback", False)) if isinstance(jev_res, dict) else True
+                    has_tie = bool(jev_res.get("aggregated_tie", False)) if is_map else True
+                    routed_flag = bool(jev_res.get("route_to_fallback", False)) if is_map else True
                     accept_stage1 = (
                         not routed_flag
                         and not has_tie
@@ -264,22 +277,22 @@ class PairwiseProgramCommittee:
                     pred["efficient_jev"] = {
                         "k": int(
                             jev_res.get("k", getattr(efficient_jev_judge, "k", 2))
-                            if isinstance(jev_res, dict)
+                            if is_map
                             else getattr(efficient_jev_judge, "k", 2)
                         ),
                         "m": int(
                             jev_res.get("m", getattr(efficient_jev_judge, "m", 2))
-                            if isinstance(jev_res, dict)
+                            if is_map
                             else getattr(efficient_jev_judge, "m", 2)
                         ),
                         "kvr_enabled": bool(
                             jev_res.get("kvr_enabled", getattr(efficient_jev_judge, "kvr_enabled", False))
-                            if isinstance(jev_res, dict)
+                            if is_map
                             else getattr(efficient_jev_judge, "kvr_enabled", False)
                         ),
                         "layout_agreement": agreement,
                         "layout_winners": (
-                            list(jev_res.get("layout_winners", [])) if isinstance(jev_res, dict) else []
+                            list(jev_res.get("layout_winners", [])) if is_map else []
                         ),
                         "agreement_threshold": tau,
                         "route_to_fallback": not accept_stage1,
@@ -341,7 +354,7 @@ class PairwiseProgramCommittee:
             "m": int(getattr(efficient_jev_judge, "m", 2)),
             "kvr_enabled": bool(getattr(efficient_jev_judge, "kvr_enabled", False)),
             "exact_mode": not bool(getattr(efficient_jev_judge, "kvr_enabled", False)),
-            "agreement_threshold": float(getattr(efficient_jev_judge, "agreement_threshold", 1.0)),
+            "agreement_threshold": jev_tau,
             "stage0_routed_count": stage0_routed,
             "stage0_routed_rate": (stage0_routed / n) if n else 0.0,
             "stage1_accepted_count": stage1_accepted,
