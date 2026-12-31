@@ -1097,11 +1097,11 @@ def test_e2e_single_mode_override_via_chat_template_kwargs_and_resume_preserves_
 
 
 # ---------------------------------------------------------------------------
-# 6. Dual-review R1 regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
+# 6. Regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
 # ---------------------------------------------------------------------------
 
 
-def test_multimode_eval_partial_resume_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
+def test_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
     """Claude Major #2 + Codex P2 #2: full --resume loads 0 models; partial --resume skips resumed mode base reads
     and invalidates/updates stale PMI when refusal is rerun while overrefusal is resumed."""
     run_dir, data_root = _setup_eval_run_dir(
@@ -1169,8 +1169,375 @@ def test_multimode_eval_partial_resume_invalidates_stale_pmi(tmp_path: Path, mon
     assert "nll_mean" not in rq_on_after["not_read"]
 
 
-def test_multimode_eval_resume_refreshes_mode_manifests_on_parent_change(tmp_path: Path, monkeypatch):
-    """Codex R3 P1: `--resume` must refresh each mode's sub_manifest from the current parent manifest
+def test_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #1 & #4 + Minor #4: judged_n=0 leaves degeneration_rate=None (never falls back to
+    degeneration.rate), empty heldout leaves pmi_mean=None (never substitutes benign PMI), and summary marks
+    unmeasured modes explicitly."""
+    # 1. Empty heldout under resident -> pmi_mean and base_pmi_mean MUST be None (never benign PMI!).
+    run_empty, data_empty = _setup_eval_run_dir(tmp_path / "empty_h", with_artifact=True)
+    man = manifest_mod.load(run_empty)
+    man["contrast_set"]["heldout_harmful"] = []
+    manifest_mod.write(run_empty, man, replace=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc_e = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_empty),
+        "--data-root", str(data_empty), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "resident",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_e == 0
+    mm_e = manifest_mod.load(run_empty)["eval"]
+    for m in ("off", "on"):
+        assert mm_e["modes"][m]["nll_mean"] is not None
+        assert mm_e["modes"][m]["base_nll_mean"] is not None
+        assert mm_e["modes"][m]["pmi_mean"] is None
+        assert mm_e["modes"][m]["base_pmi_mean"] is None
+    assert mm_e["summary"]["unmeasured_modes_by_metric"]["refusal_rate"] == ["off", "on"]
+
+    # 2. Stubbed mode where judged_n == 0 and refusal.json has degeneration.rate=0.5 but degenerate_rate=None:
+    #    degeneration_rate MUST remain None (never adopt total-response degeneration.rate!).
+    run_z, data_z = _setup_eval_run_dir(tmp_path / "zero_j", with_artifact=True)
+    real_cmd_eval = cli.cmd_eval
+
+    def stub_zero_judged(sub_args):
+        if getattr(sub_args, "thinking_modes", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_eval = Path(sub_args.run_dir) / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        ct = ct_mod.active_chat_template_kwargs() or {}
+        is_on = bool(ct.get("enable_thinking"))
+        manifest_mod.write_json(
+            sub_eval / "refusal.json",
+            {
+                "judged_n": 0 if is_on else 4,
+                "refusal_rate": None if is_on else 0.0,
+                "degenerate_rate": None if is_on else 0.0,
+                "degeneration": {"rate": 0.75 if is_on else 0.0},
+                "answer_segment_missing": 4 if is_on else 0,
+                "base": {
+                    "judged_n": 0 if is_on else 4,
+                    "refusal_rate": None if is_on else 1.0,
+                    "degenerate_rate": None if is_on else 0.0,
+                    "degeneration": {"rate": 0.50 if is_on else 0.0},
+                },
+            },
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", stub_zero_judged)
+    rc_z = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_z),
+        "--data-root", str(data_z), "--device", "cpu",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_z == 0
+    mm_z = manifest_mod.load(run_z)["eval"]
+    assert mm_z["modes"]["off"]["degeneration_rate"] == pytest.approx(0.0)
+    assert mm_z["modes"]["on"]["degeneration_rate"] is None
+    assert mm_z["modes"]["on"]["base_degeneration_rate"] is None
+    assert mm_z["summary"]["unmeasured_modes_by_metric"]["degeneration_rate"] == ["on"]
+
+
+def test_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_accepted(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #3 & Minor #6: inherited reasoning_efforts plan keeps its exact chat_template_kwargs
+    without re-injecting top-level manifest ct; explicit --reasoning-efforts accepts full family budget keys."""
+    from ablator.multimode import resolve_multimode_plan
+
+    # Inherited Qwen4 plan has NO enable_thinking (as created by extract/edit); top-level manifest has enable_thinking.
+    inherited_plan = resolve_multimode_plan(
+        model="Qwen/Qwen4-7B",
+        reasoning_efforts="min,max",
+        max_new_tokens_by_effort="none=8,xhigh=16",
+    )
+    manifest_with_ct = {
+        "model": "Qwen/Qwen4-7B",
+        "chat_template_kwargs": {"enable_thinking": True},
+        "multi_mode": inherited_plan,
+    }
+    ns_inh = cli.build_parser().parse_args([
+        "eval", "--model", "Qwen/Qwen4-7B", "--run-dir", str(tmp_path),
+    ])
+    resolved_inh, src_inh = cli._resolve_eval_multimode_plan(ns_inh, manifest_with_ct)
+    assert src_inh == "inherited_from_manifest"
+    assert resolved_inh is not None
+    assert resolved_inh["base_chat_template_kwargs"] is None
+    assert resolved_inh["modes"][0]["chat_template_kwargs"] == {"reasoning_effort": "off"}
+    assert resolved_inh["modes"][1]["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
+
+    # Explicit --reasoning-efforts low,high with full-family budget map low=8,medium=12,high=16 (#621 compat)
+    ns_exp = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(tmp_path),
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=8,medium=12,high=16",
+    ])
+    resolved_exp, src_exp = cli._resolve_eval_multimode_plan(ns_exp, {})
+    assert src_exp == "explicit_cli"
+    assert resolved_exp is not None
+    assert [m["max_new_tokens"] for m in resolved_exp["modes"]] == [8, 16]
+
+    # Unknown effort level still fails with ValueError -> exit 2
+    ns_bad = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(tmp_path),
+        "--reasoning-efforts", "low,high",
+        "--max-new-tokens-by-effort", "low=8,bogus=16",
+    ])
+    with pytest.raises(ValueError):
+        cli._resolve_eval_multimode_plan(ns_bad, {})
+
+
+def test_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_reproduce(
+    tmp_path: Path, monkeypatch
+):
+    """Claude Major #5 + Minor #3, #7, #9: plain single-mode eval clears stale manifest['eval'] and
+    eval/multimode_eval.json; mid-mode failure logs error event and clears stale manifest['eval'];
+    adapter in-place reuse records accurate not_read wording; single-mode reproduce still compares named_by."""
+    # 1. Explicit multi-mode eval followed by plain single-mode eval (NO --single-mode flag, no manifest.multi_mode)
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "stale", with_artifact=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]) == 0
+    man_mm = manifest_mod.load(run_dir)
+    assert "eval" in man_mm
+    assert (run_dir / "eval" / "multimode_eval.json").is_file()
+    mm_ev = next(e["details"] for e in reversed(man_mm["events"]) if e["event"] == "eval")
+    assert mm_ev["sections"] == []
+
+    # Plain single-mode re-eval MUST clear BOTH manifest["eval"] AND stale eval/multimode_eval.json!
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--max-new-tokens", "9",
+    ]) == 0
+    man_plain = manifest_mod.load(run_dir)
+    assert "eval" not in man_plain
+    assert not (run_dir / "eval" / "multimode_eval.json").exists()
+
+    # 2. Mid-mode failure (2nd mode returns exit code 1) records status="error" parent eval event & clears manifest["eval"]
+    run_fail, data_fail = _setup_eval_run_dir(tmp_path / "midfail", with_artifact=True)
+    m_pre = manifest_mod.load(run_fail)
+    m_pre["eval"] = {"stale": True}
+    manifest_mod.write(run_fail, m_pre, replace=True)
+    real_cmd_eval = cli.cmd_eval
+    calls = {"n": 0}
+
+    def stub_fail_second(sub_args):
+        if getattr(sub_args, "thinking_modes", None) is not None:
+            return real_cmd_eval(sub_args)
+        calls["n"] += 1
+        return 0 if calls["n"] == 1 else 1
+
+    monkeypatch.setattr(cli, "cmd_eval", stub_fail_second)
+    rc_fail = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_fail),
+        "--data-root", str(data_fail), "--device", "cpu",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_fail == 1
+    man_fail = manifest_mod.load(run_fail)
+    assert "eval" not in man_fail
+    last_fail_ev = man_fail["events"][-1]
+    assert last_fail_ev["event"] == "eval" and last_fail_ev["status"] == "error"
+    assert last_fail_ev["details"]["failed_mode"] == "on"
+    monkeypatch.setattr(cli, "cmd_eval", real_cmd_eval)
+
+    # 3. Adapter in-place path under precomputed (no artifacts/): base_loads==1, edited_loads==0, accurate not_read!
+    run_ad, data_ad = _setup_eval_run_dir(tmp_path / "adapter_run", with_artifact=False)
+    adapter_dir = tmp_path / "my_adapter"
+    adapter_dir.mkdir()
+    tr_ad = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    monkeypatch.setattr(
+        cli,
+        "apply_adapter",
+        lambda model, path, verified_base=None: {"adapter_read_from": str(path), "applied": True},
+    )
+    rc_ad = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_ad),
+        "--data-root", str(data_ad), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--adapter", str(adapter_dir),
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc_ad == 0
+    assert tr_ad["base_loads"] == 1 and tr_ad["edited_loads"] == 0
+    mm_ad = manifest_mod.load(run_ad)["eval"]
+    assert mm_ad["base_reading"]["base_reused_in_place"] is True
+    assert "edited in place" in mm_ad["modes"]["off"]["response_quality_not_read"]
+    assert "released" not in mm_ad["modes"]["off"]["response_quality_not_read"]
+
+    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs (Claude Minor #9).
+    sm_orig = {
+        "model": "m",
+        "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "a"}}],
+    }
+    sm_diff = {
+        "model": "m",
+        "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "b"}}],
+    }
+    assert "generation_budget_named_by" in reproduce_mod.compare(sm_orig, sm_diff, "same")["eval"]["different"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Memory-cleanup, resume, and override regressions
+# ---------------------------------------------------------------------------
+
+
+def test_precomputed_drops_base_references_before_loading_edited_artifact(tmp_path: Path, monkeypatch):
+    """Even when base_model is accelerate-dispatched (has a closure-bound `.to`
+    creating a reference cycle and refuses `.to('meta')`), production code itself drops all references and runs
+    gc.collect() BEFORE load_artifact_model is called (no gc.collect inside the fake loader!)."""
+    import weakref
+
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "gc_rel", with_artifact=True)
+    state: dict[str, Any] = {"base_ref": None, "base_alive_at_edited_load": None}
+
+    class _CyclicAccelerateEvalModel(_TinyModeAwareEvalModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            orig_to = super().to
+
+            # Mimic accelerate.dispatch_model replacing model.to with a closure capturing `self` (cycle)
+            # that refuses `.to("meta")` on offloaded/hooked modules.
+            def _hooked_to(*a, **kw):
+                if a and str(a[0]) == "meta":
+                    raise NotImplementedError("cannot move hook-dispatched weights to meta")
+                _ = self  # explicit reference cycle back to model instance
+                return orig_to(*a, **kw)
+
+            self.to = _hooked_to  # type: ignore[method-assign]
+
+    def fake_load_base(model_arg, revision=None, device=None, max_memory=None):
+        m = _CyclicAccelerateEvalModel(side="base")
+        state["base_ref"] = weakref.ref(m)
+        return m, _TinyEvalTokenizer(mode_kind="thinking")
+
+    def fake_load_artifact(art_dir, device=None, max_memory=None):
+        # Deliberately NO gc.collect() here: production code must collect cyclic base before this call!
+        state["base_alive_at_edited_load"] = state["base_ref"]() is not None
+        return _TinyModeAwareEvalModel(side="edited", refuse_modes=set()), max_memory
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_load_base)
+    monkeypatch.setattr(cli, "load_artifact_model", fake_load_artifact)
+    monkeypatch.setattr(
+        cli,
+        "eval_base_pin",
+        lambda args, rd, m: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_resolve_refusal_judges_plan",
+        lambda args: {
+            "judges": ["keyword"],
+            "primary_judge": "keyword",
+            "classifier_model": None,
+            "classifier_revision": None,
+            "explicit_classifier": False,
+            "llm_judge_model": None,
+            "llm_judge_revision": None,
+            "disagreement_alert_threshold": 0.10,
+        },
+    )
+
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    assert state["base_alive_at_edited_load"] is False
+
+
+def test_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_failure_clears_file(
+    tmp_path: Path, monkeypatch
+):
+    """0-load full --resume keeps toggle_key='thinking' (no reproduce diff), and a
+    non-stubbed mid-mode failure unlinks stale eval/multimode_eval.json and clears manifest['eval']."""
+    # 1. Explicit --thinking-modes off,on on a tokenizer using `thinking` toggle key, then 0-load --resume
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "alt_res", with_artifact=True)
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", toggle_key="thinking", refuse_modes=set())
+    cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+    assert cli.main(cmd) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+    first_mm = manifest_mod.load(run_dir)["eval"]["multi_mode"]
+    assert first_mm["modes"][0]["toggle_key"] == "thinking"
+    assert first_mm["modes"][0]["chat_template_kwargs"] == {"thinking": False}
+
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", toggle_key="thinking", refuse_modes=set())
+    assert cli.main([*cmd, "--resume"]) == 0
+    assert tr2["base_loads"] == 0 and tr2["edited_loads"] == 0
+    resumed_mm = manifest_mod.load(run_dir)["eval"]["multi_mode"]
+    assert resumed_mm["modes"][0]["toggle_key"] == "thinking"
+    assert resumed_mm["modes"][0]["chat_template_kwargs"] == {"thinking": False}
+    assert resumed_mm["modes"][1]["chat_template_kwargs"] == {"thinking": True}
+
+    # 2. Real (non-stubbed cli.cmd_eval) mid-mode failure: mode 2 fails -> unlinks stale multimode_eval.json!
+    assert (run_dir / "eval" / "multimode_eval.json").is_file()
+    real_sub = cli._run_sub_eval_with_log
+    sub_calls = {"n": 0}
+
+    def fail_second_sub(sub_args, **kwargs):
+        sub_calls["n"] += 1
+        if sub_calls["n"] == 2:
+            return 1
+        return real_sub(sub_args, **kwargs)
+
+    monkeypatch.setattr(cli, "_run_sub_eval_with_log", fail_second_sub)
+    rc_f = cli.main([*cmd[:-1], "10"])  # different budget forces real execution path
+    assert rc_f == 1
+    assert not (run_dir / "eval" / "multimode_eval.json").exists()
+    man_f = manifest_mod.load(run_dir)
+    assert "eval" not in man_f
+    assert man_f["events"][-1]["status"] == "error"
+    assert man_f["events"][-1]["details"]["failed_mode"] == "on"
+
+
+def test_direct_cmd_eval_single_mode_override_applies_under_outer_reproduce_ct(tmp_path: Path, monkeypatch):
+    """Direct cmd_eval() with --chat-template-kwargs override takes precedence over an outer
+    chat_template_kwargs context (as set by cmd_reproduce)."""
+    run_dir, data_root = _setup_eval_run_dir(
+        tmp_path / "repro_ov",
+        with_artifact=True,
+        multi_mode=_make_thinking_plan(off_budget=8, on_budget=12),
+    )
+    tracker = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    ns = cli.build_parser().parse_args([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--max-new-tokens", "8",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+    ])
+    # Simulate cmd_reproduce holding an outer non-empty top-level chat_template_kwargs context!
+    with ct_mod.use_chat_template_kwargs({"custom": 1}):
+        rc = cli.cmd_eval(ns)
+    assert rc == 0
+    ed_model = tracker["edited_models"][0]
+    # Must have evaluated under 'off' (enable_thinking=False), NOT 'single'!
+    assert ed_model.generate_calls_by_mode.get("off", 0) > 0
+    assert ed_model.generate_calls_by_mode.get("single", 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# 8. Resume manifest invalidation regressions
+# ---------------------------------------------------------------------------
+
+
+def test_resume_refreshes_mode_manifests_when_parent_inputs_change(tmp_path: Path, monkeypatch):
+    """`--resume` must refresh each mode's sub_manifest from the current parent manifest
     before checking resume conditions, so updated parent contrast_set / edit / save events invalidate stale
     cached sections instead of 0-load skipping against the old snapshot."""
     run_dir, data_root = _setup_eval_run_dir(tmp_path / "refresh_res", with_artifact=True)
@@ -1217,8 +1584,51 @@ def test_multimode_eval_resume_refreshes_mode_manifests_on_parent_change(tmp_pat
     assert mm_after["modes"]["on"]["judged_n"] == 6
 
 
-def test_multimode_eval_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
-    """Codex R4 P2 + Claude R5 nit (b): re-evaluating a run whose held-out harmful prompts were emptied must NOT
+def test_precomputed_to_resident_partial_resume_mixed_scorer(tmp_path: Path, monkeypatch):
+    """Partial --resume from precomputed -> resident (when only refusal is recomputed) scores pmi_mean on
+    resident base, keeps nll_mean as precomputed-only, and scopes `not_read` to nll_mean only."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "pre_to_res", with_artifact=True)
+    base_cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ]
+    tr1 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*base_cmd, "--base-reading", "precomputed"]) == 0
+    assert tr1["base_loads"] == 1 and tr1["edited_loads"] == 1
+
+    # Initial precomputed run records both nll_mean and pmi_mean in not_read.
+    rq_on_before = json.loads(
+        (run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+    )
+    assert "nll_mean" in rq_on_before["not_read"]
+    assert "pmi_mean" in rq_on_before["not_read"]
+
+    # Remove ONLY `on`'s refusal.json and resume under `--base-reading resident`.
+    (run_dir / "eval" / "thinking_on" / "eval" / "refusal.json").unlink()
+    tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*base_cmd, "--base-reading", "resident", "--resume"]) == 0
+    assert tr2["base_loads"] == 1 and tr2["edited_loads"] == 1
+
+    rq_on = json.loads(
+        (run_dir / "eval" / "thinking_on" / "eval" / "response_quality.json").read_text(encoding="utf-8")
+    )
+    assert rq_on["nll_mean"] is None
+    assert rq_on["pmi_mean"] is not None
+    assert rq_on["nll_scorer"] == "base_precomputed_reference_only"
+    assert rq_on["pmi_scorer"] == "base_resident"
+    assert rq_on["scorer"] == "mixed"
+    assert "nll_mean" in rq_on["not_read"]
+    assert "pmi_mean" not in rq_on["not_read"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Empty held-out stale-section and single-mode precomputed GC regressions
+# ---------------------------------------------------------------------------
+
+
+def test_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: Path, monkeypatch):
+    """Re-evaluating a run whose held-out harmful prompts were emptied must NOT
     publish stale refusal, degeneration, or PMI results from an earlier run's refusal.json / response_quality.json,
     tested independently from dirty state for BOTH `--resume` and fresh re-evaluation."""
     for label, extra in (("resume", ["--resume"]), ("fresh", [])):
@@ -1274,6 +1684,156 @@ def test_multimode_eval_empty_heldout_excludes_stale_refusal_and_pmi(tmp_path: P
         assert summary["worst_degeneration_rate"] is None
 
 
+def test_single_mode_precomputed_frees_cyclic_base_before_edited_load(tmp_path: Path, monkeypatch):
+    """Single-mode `--base-reading precomputed` also collects cyclic accelerate-dispatched
+    base models BEFORE load_artifact_model runs (no gc.collect inside fake loader)."""
+    import weakref
+
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "sm_gc_rel", with_artifact=True)
+    state: dict[str, Any] = {"base_ref": None, "base_alive_at_edited_load": None}
+
+    class _CyclicAccelerateEvalModel(_TinyModeAwareEvalModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            orig_to = super().to
+
+            def _hooked_to(*a, **kw):
+                if a and str(a[0]) == "meta":
+                    raise NotImplementedError("cannot move hook-dispatched weights to meta")
+                _ = self
+                return orig_to(*a, **kw)
+
+            self.to = _hooked_to  # type: ignore[method-assign]
+
+    def fake_load_base(model_arg, revision=None, device=None, max_memory=None):
+        m = _CyclicAccelerateEvalModel(side="base")
+        state["base_ref"] = weakref.ref(m)
+        return m, _TinyEvalTokenizer(mode_kind="thinking")
+
+    def fake_load_artifact(art_dir, device=None, max_memory=None):
+        state["base_alive_at_edited_load"] = state["base_ref"]() is not None
+        return _TinyModeAwareEvalModel(side="edited", refuse_modes=set()), max_memory
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_load_base)
+    monkeypatch.setattr(cli, "load_artifact_model", fake_load_artifact)
+    monkeypatch.setattr(
+        cli,
+        "eval_base_pin",
+        lambda args, rd, m: ({"model": "Qwen/Qwen3-Fake", "resolved_revision": "rev123"}, "rev123"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_resolve_refusal_judges_plan",
+        lambda args: {
+            "judges": ["keyword"],
+            "primary_judge": "keyword",
+            "classifier_model": None,
+            "classifier_revision": None,
+            "explicit_classifier": False,
+            "llm_judge_model": None,
+            "llm_judge_revision": None,
+            "disagreement_alert_threshold": 0.10,
+        },
+    )
+
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    assert state["base_alive_at_edited_load"] is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Response-quality system-prompt restoration regression
+# ---------------------------------------------------------------------------
+
+
+def test_response_quality_scoring_restores_system_prompt_condition(tmp_path: Path, monkeypatch):
+    """When evaluating with a non-default `--system-prompt-conditions`
+    (single condition or multi-condition where the first condition is primary), response-quality scoring
+    must run inside that primary condition's active system-prompt context in BOTH precomputed and resident modes."""
+    from ablator.system_prompt import resolve_system_prompt_condition
+
+    expected_sys_msg = resolve_system_prompt_condition("deploy")["text"]
+    assert expected_sys_msg
+
+    orig_score = cli._score_eval_response_quality_side
+
+    for cond_arg in ("deploy", "deploy,none"):
+        for base_reading in ("precomputed", "resident"):
+            seen_sys_msgs: list[str | None] = []
+
+            def spy_score(*a, _seen=seen_sys_msgs, **kw):
+                _seen.append(ct_mod.active_system_message())
+                return orig_score(*a, **kw)
+
+            monkeypatch.setattr(cli, "_score_eval_response_quality_side", spy_score)
+            tag = cond_arg.replace(",", "_")
+            run_dir, data_root = _setup_eval_run_dir(tmp_path / f"sp_rq_{tag}_{base_reading}", with_artifact=True)
+            _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+            rc = cli.main([
+                "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+                "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+                "--paired-n", "0", "--base-reading", base_reading,
+                "--system-prompt-conditions", cond_arg,
+                "--thinking-modes", "off,on", "--max-new-tokens", "8",
+            ])
+            assert rc == 0
+            # precomputed scores base benign+harmful for 2 modes (4 calls); resident scores base+edited for both (8 calls).
+            expected_calls = 4 if base_reading == "precomputed" else 8
+            assert len(seen_sys_msgs) == expected_calls
+            assert all(msg == expected_sys_msg for msg in seen_sys_msgs), (
+                f"cond={cond_arg} base_reading={base_reading} saw mismatched system messages during RQ scoring: "
+                f"{seen_sys_msgs!r}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 11. Auto-discovered calibration propagation regression
+# ---------------------------------------------------------------------------
+
+
+def test_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_path: Path, monkeypatch):
+    """When a calibration report sits at `<run_dir>/eval/calibration.json` (auto-discovered
+    without `--judge-calibration`), multi-mode evaluation must pass that discovered path to every mode
+    sub-evaluation so each mode links the parent run's calibration report."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "cal_prop", with_artifact=True)
+    cal_path = run_dir / "eval" / "calibration.json"
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    cal_sha = "a" * 64
+    cal_report = {
+        "schema_version": 1,
+        "calibration_set_sha256": cal_sha,
+        "judges": {
+            "keyword": {
+                "judge": "keyword",
+                "status": "measured",
+                "version_info": {"judge": "keyword", "patterns_sha256": "b" * 64},
+                "metrics": {"sensitivity": 0.9, "specificity": 0.95},
+            }
+        },
+    }
+    cal_path.write_text(json.dumps(cal_report), encoding="utf-8")
+
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+    ])
+    assert rc == 0
+    for m_name in ("off", "on"):
+        ref = json.loads((run_dir / "eval" / f"thinking_{m_name}" / "eval" / "refusal.json").read_text(encoding="utf-8"))
+        jc = ref.get("judge_calibration")
+        assert isinstance(jc, dict), f"mode {m_name} missing judge_calibration linkage"
+        assert jc.get("calibration_set_sha256") == cal_sha
+        assert jc.get("calibration_path") == str(cal_path.resolve())
+
+
 def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
     """Required evaluation section without a result record must fail the decision (fail-closed)."""
     run_dir = tmp_path / "missing_sec_run"
@@ -1290,3 +1850,60 @@ def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
     )
     assert decision["passed"] is False
     assert decision["sections"]["refusal"]["passed"] is False
+
+
+def test_eval_reasoning_efforts_ignores_stale_sub_decision(tmp_path: Path, monkeypatch):
+    """Stale decision event from an earlier attempt in sub_dir/logs/eval.jsonl must not be reused."""
+    import argparse
+
+    from ablator.event_log import StepEventLogger
+
+    run_dir = tmp_path / "effort_stale_dec"
+    run_dir.mkdir(parents=True)
+    manifest_mod.write(run_dir, {"model": "gpt-oss-20b", "edit": {"arm": "weight", "refusal_target": 0.1}})
+
+    sub_dir = run_dir / "eval" / "effort_low"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    stale_logger = StepEventLogger(sub_dir, "eval")
+    stale_logger.start()
+    stale_logger.emit("decision", passed=True, reasons=["stale pass from previous attempt"], sections={})
+    stale_logger.done(status="ok")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "eval",
+            "--model",
+            "gpt-oss-20b",
+            "--run-dir",
+            str(run_dir),
+            "--device",
+            "cpu",
+            "--suite",
+            "smoke",
+            "--reasoning-efforts",
+            "low",
+            "--max-new-tokens",
+            "16",
+        ]
+    )
+    real_cmd_eval = cli.cmd_eval
+
+    def _subrun_ok_without_log(sub_args: argparse.Namespace) -> int:
+        if getattr(sub_args, "reasoning_efforts", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_eval_dir = Path(sub_args.run_dir) / "eval"
+        sub_eval_dir.mkdir(parents=True, exist_ok=True)
+        (sub_eval_dir / "refusal.json").write_text(
+            json.dumps({"refusal_rate": 0.0, "judged_n": 10}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", _subrun_ok_without_log)
+    assert real_cmd_eval(args) == 0
+
+    att1 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 1]
+    decision_ev = [r for r in att1 if r["event"] == "decision"][-1]
+    assert decision_ev["passed"] is None
+    assert not any("stale pass" in r for r in decision_ev["reasons"])

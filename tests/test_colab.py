@@ -1255,10 +1255,10 @@ def test_phase_range_validation_parity_dry_run_and_runner_timeouts(tmp_path, cap
     assert rec_inf["orphan_inflight_stop_attempted"] is True
 
 
-def test_phase_b_reap_fail_closed_preexisting_session_and_finite_validation(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_TOKEN", "hf_security_secret")
+def test_phase_b_fail_closed_reap_exception_recovery_budget_exceeded_pull_and_orphan_warning(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HF_TOKEN", "hf_round4_secret")
     good_sess = colab.ColabSessionInfo(
-        name="sess-sec", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+        name="sess-r4", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
     )
     good_hw = colab.RemoteHardwareInfo(
         gpu_name="NVIDIA A100-SXM4-80GB",
@@ -1270,7 +1270,8 @@ def test_phase_b_reap_fail_closed_preexisting_session_and_finite_validation(tmp_
         uv_path="/usr/local/bin/uv",
     )
 
-    # 1. Phase A reap failure aborts HF_TOKEN upload (fail-closed) and preserves session for recovery.
+    # 1. Phase A reap failure (survivors remain after SIGKILL!) MUST abort HF_TOKEN upload (fail-closed),
+    #    MUST NOT pull concurrently while survivors are running, and MUST preserve the session for manual recovery!
     class _ReapFailRunner(_FakeRunner):
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or ""):
@@ -1281,1259 +1282,1384 @@ def test_phase_b_reap_fail_closed_preexisting_session_and_finite_validation(tmp_
     rc_reap = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/reap-fail",
-        session_name="sess-sec",
+        session_name="sess-r4",
         poll_seconds=0.0,
         repo_root=tmp_path,
         runner=r_reap,
     )
     assert rc_reap == 1
     assert r_reap.written_env is None, "HF_TOKEN MUST NOT be uploaded when descendant cleanup fails"
-    assert not any(c[0] == "pull_run_dir" for c in r_reap.calls)
-    assert ("stop_session", "sess-sec") not in r_reap.calls
-
-    # 2. Pre-existing active session with the same name fails BEFORE allocation and NEVER stops it.
-    r_pre = _FakeRunner(preexisting_sessions=[good_sess])
-    with pytest.raises(RuntimeError, match="already exists on the server"):
-        colab.run_colab_pipeline(
-            model="org/m",
-            run_dir="runs/test/preexisting",
-            session_name="sess-sec",
-            poll_seconds=0.0,
-            repo_root=tmp_path,
-            runner=r_pre,
-        )
-    assert not any(c[0] in ("new_session", "stop_session") for c in r_pre.calls)
-
-    # 3. Non-finite / non-positive budget and timeout parameters are rejected upfront.
-    for bad_val in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0):
-        with pytest.raises(ValueError, match="finite positive"):
-            colab.run_colab_pipeline(model="org/m", cu_budget=bad_val, dry_run=True, repo_root=tmp_path)
-        with pytest.raises(ValueError, match="finite positive"):
-            colab.run_colab_pipeline(model="org/m", request_timeout=bad_val, dry_run=True, repo_root=tmp_path)
-    for bad_poll in (float("nan"), float("inf"), -0.5):
-        with pytest.raises(ValueError, match="finite non-negative"):
-            colab.run_colab_pipeline(model="org/m", poll_seconds=bad_poll, dry_run=True, repo_root=tmp_path)
-
-
-def test_compute_effective_max_wall_seconds():
-    assert colab.compute_effective_max_wall_seconds(
-        max_wall_hours=None, cu_budget=None, rate_cu_per_hour=None, detach=True
-    ) == pytest.approx(20.0 * 3600.0)
-
-    assert colab.compute_effective_max_wall_seconds(
-        max_wall_hours=None, cu_budget=None, rate_cu_per_hour=10.0, detach=False
-    ) is None
-
-    # 100 CU / 10 CU/hr * 0.95 = 34200s; minus 200s reserve = 34000s.
-    assert colab.compute_effective_max_wall_seconds(
-        max_wall_hours=None, cu_budget=100.0, rate_cu_per_hour=10.0, detach=True,
-        strict_budget=True, reserve_seconds=200.0,
-    ) == pytest.approx(34000.0)
-
-    for bad_rate in (None, 0.0):
-        with pytest.raises(RuntimeError, match="Cannot enforce --cu-budget"):
-            colab.compute_effective_max_wall_seconds(
-                max_wall_hours=None, cu_budget=100.0, rate_cu_per_hour=bad_rate,
-                detach=True, strict_budget=True,
-            )
-
-    assert colab.compute_effective_max_wall_seconds(
-        max_wall_hours=4.0, cu_budget=1000.0, rate_cu_per_hour=10.0, detach=True
-    ) == pytest.approx(4.0 * 3600.0)
-
-    with pytest.raises(ValueError, match="max-wall-hours"):
-        colab.compute_effective_max_wall_seconds(
-            max_wall_hours=0.0, cu_budget=None, rate_cu_per_hour=None, detach=True
-        )
-
-
-def test_validate_drive_backup_dir():
-    assert colab.validate_drive_backup_dir("/content/drive/MyDrive/ablator-runs") == "/content/drive/MyDrive/ablator-runs"
-    for bad in (
-        "",
-        "MyDrive/runs",
-        "/content/drive",
-        "/content/drive2/runs",
-        "/content/local/runs",
-        "/content/drive/MyDrive/../escape",
-    ):
-        with pytest.raises(ValueError, match="drive-backup-dir"):
-            colab.validate_drive_backup_dir(bad)
-
-
-def _install_fake_colab_pkgs(
-    pkg_root: Path,
-    unassign_marker: Path,
-    *,
-    flush_marker: Path | None = None,
-    unassign_mode: str = "ok",
-) -> None:
-    rt_dir = pkg_root / "google" / "colab"
-    rt_dir.mkdir(parents=True, exist_ok=True)
-    (pkg_root / "google" / "__init__.py").write_text("", encoding="utf-8")
-    (rt_dir / "__init__.py").write_text("", encoding="utf-8")
-    if unassign_mode == "raise":
-        rt_code = "def unassign():\n    raise RuntimeError('simulated unassign error')\n"
-    elif unassign_mode == "hang":
-        rt_code = "import time\ndef unassign():\n    time.sleep(30)\n"
-    else:
-        rt_code = (
-            f"from pathlib import Path\n"
-            f"def unassign():\n"
-            f"    Path({str(unassign_marker)!r}).write_text('unassigned\\n', encoding='utf-8')\n"
-        )
-    (rt_dir / "runtime.py").write_text(rt_code, encoding="utf-8")
-    if flush_marker is not None:
-        (rt_dir / "drive.py").write_text(
-            f"from pathlib import Path\n"
-            f"def flush_and_unmount():\n"
-            f"    Path({str(flush_marker)!r}).write_text('flushed\\n', encoding='utf-8')\n",
-            encoding="utf-8",
-        )
-
-
-def test_remote_kernel_runner_executes_backs_up_scrubs_env_and_self_unassigns(tmp_path):
-    import os
-    import sys
-
-    fake_pkg = tmp_path / "fake_site"
-    unassign_marker = tmp_path / "unassigned.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker)
-
-    remote_run_dir = tmp_path / "remote_run"
-    drive_backup = tmp_path / "drive_backup"
-    env_file = tmp_path / ".env"
-    env_file.write_text("export HF_TOKEN=hf_secret_123\n", encoding="utf-8")
-    driver = tmp_path / "driver.sh"
-    driver.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f"mkdir -p {str(remote_run_dir / 'artifacts')!r} {str(remote_run_dir / 'reports')!r}\n"
-        f"echo 'run: ok' > {str(remote_run_dir / 'manifest.yaml')!r}\n"
-        f"echo 'report' > {str(remote_run_dir / 'reports' / 'REPORT.md')!r}\n"
-        f"echo 'huge-weights' > {str(remote_run_dir / 'artifacts' / 'model.safetensors')!r}\n"
-        "echo 'driver completed cleanly'\n",
-        encoding="utf-8",
-    )
-    driver.chmod(0o700)
-
-    log_file = tmp_path / "job.log"
-    rc_file = tmp_path / "job.rc"
-    pid_file = tmp_path / "job.pid"
-    status_file = tmp_path / "job_status.json"
-
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-kernel-ok",
-        driver_script_path=str(driver),
-        log_file=str(log_file),
-        rc_file=str(rc_file),
-        pid_file=str(pid_file),
-        env_file=str(env_file),
-        status_file=str(status_file),
-        pull_in_progress_file=str(tmp_path / "pull_in_progress"),
-        pull_done_file=str(tmp_path / "pull_done"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        max_wall_seconds=60.0,
-        drive_backup_dir=str(drive_backup),
-    )
-    runner_py = tmp_path / "runner.py"
-    runner_py.write_text(script, encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    proc = subprocess.run([sys.executable, str(runner_py)], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert colab.KERNEL_LAUNCH_MARKER in proc.stdout
-    assert not env_file.exists()
-    assert rc_file.read_text(encoding="utf-8").strip() == "0"
-    assert unassign_marker.is_file()
-
-    st = json.loads(status_file.read_text(encoding="utf-8"))
-    assert st["state"] == "finished"
-    assert st["exit_code"] == 0
-    assert st["reason"] == "completed"
-    assert isinstance(st["runner_pid"], int)
-    assert st["updated_at"]
-    assert st["drive_backup_ok"] is True
-
-    backed_up = drive_backup / "sess-kernel-ok"
-    assert (backed_up / "manifest.yaml").is_file()
-    assert (backed_up / "reports" / "REPORT.md").is_file()
-    assert (backed_up / "job.log").is_file()
-    assert (backed_up / "job_status.json").is_file()
-    backed_status = json.loads((backed_up / "job_status.json").read_text(encoding="utf-8"))
-    assert backed_status["state"] == "finished"
-    assert backed_status["drive_backup_ok"] is True
-    assert not (backed_up / "artifacts" / "model.safetensors").exists()
-
-
-def test_remote_kernel_runner_survives_enospc_in_finally_and_still_unassigns(tmp_path):
-    import os
-    import sys
-
-    fake_pkg = tmp_path / "fake_site"
-    unassign_marker = tmp_path / "unassigned.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker)
-
-    env_file = tmp_path / ".env"
-    env_file.write_text("export HF_TOKEN=hf_enospc_secret\n", encoding="utf-8")
-    driver = tmp_path / "driver_ok.sh"
-    driver.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
-    driver.chmod(0o700)
-
-    # Point status_file into a read-only directory AFTER starting (or make status_file a directory)
-    # so _write_json_atomic raises OSError inside finally; env_file cleanup and unassign() MUST still run!
-    status_dir = tmp_path / "ro_status_dir"
-    status_dir.mkdir()
-    status_file = status_dir / "status.json"
-    driver_make_ro = tmp_path / "driver_ro.sh"
-    driver_make_ro.write_text(
-        f"#!/usr/bin/env bash\nchmod 500 {str(status_dir)!r}\necho done\n",
-        encoding="utf-8",
-    )
-    driver_make_ro.chmod(0o700)
-
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(tmp_path / "run"),
-        session_name="sess-enospc",
-        driver_script_path=str(driver_make_ro),
-        log_file=str(tmp_path / "job.log"),
-        rc_file=str(tmp_path / "job.rc"),
-        pid_file=str(tmp_path / "job.pid"),
-        env_file=str(env_file),
-        status_file=str(status_file),
-        pull_in_progress_file=str(tmp_path / "pull_in_progress"),
-        pull_done_file=str(tmp_path / "pull_done"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-    )
-    runner_py = tmp_path / "runner_enospc.py"
-    runner_py.write_text(script, encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    try:
-        proc = subprocess.run([sys.executable, str(runner_py)], capture_output=True, text=True, env=env, check=False)
-        assert proc.returncode == 0, proc.stderr
-        assert not env_file.exists(), "HF_TOKEN env file must still be removed despite status write OSError"
-        assert (tmp_path / "job.rc").read_text(encoding="utf-8").strip() == "0"
-        assert unassign_marker.is_file(), "runtime.unassign() MUST still run despite status write OSError"
-    finally:
-        status_dir.chmod(0o700)
-
-
-def test_remote_kernel_runner_enforces_max_wall_seconds_and_still_unassigns(tmp_path):
-    import os
-    import sys
-
-    fake_pkg = tmp_path / "fake_site"
-    unassign_marker = tmp_path / "unassigned.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker)
-
-    env_file = tmp_path / ".env"
-    env_file.write_text("export HF_TOKEN=hf_secret_timeout\n", encoding="utf-8")
-    driver = tmp_path / "driver_slow.sh"
-    driver.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
-    driver.chmod(0o700)
-
-    log_file = tmp_path / "job.log"
-    rc_file = tmp_path / "job.rc"
-    pid_file = tmp_path / "job.pid"
-    status_file = tmp_path / "job_status.json"
-
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(tmp_path / "run"),
-        session_name="sess-timeout",
-        driver_script_path=str(driver),
-        log_file=str(log_file),
-        rc_file=str(rc_file),
-        pid_file=str(pid_file),
-        env_file=str(env_file),
-        status_file=str(status_file),
-        pull_in_progress_file=str(tmp_path / "pull_in_progress"),
-        pull_done_file=str(tmp_path / "pull_done"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        max_wall_seconds=0.3,
-    )
-    runner_py = tmp_path / "runner_timeout.py"
-    runner_py.write_text(script, encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    proc = subprocess.run([sys.executable, str(runner_py)], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert not env_file.exists()
-    assert rc_file.read_text(encoding="utf-8").strip() == "124"
-    st = json.loads(status_file.read_text(encoding="utf-8"))
-    assert st["reason"] == "max_wall_seconds_exceeded"
-    assert st["exit_code"] == 124
-    assert unassign_marker.is_file()
-
-
-def test_remote_kernel_runner_pull_in_progress_extends_grace_and_pull_done_exits_early(tmp_path):
-    import os
-    import sys
-    import time
-
-    fake_pkg = tmp_path / "fake_site"
-    unassign_marker = tmp_path / "unassigned.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker)
-
-    driver = tmp_path / "driver_fast.sh"
-    driver.write_text("#!/usr/bin/env bash\necho fast\n", encoding="utf-8")
-    driver.chmod(0o700)
-
-    pull_in_progress = tmp_path / "pull_in_progress"
-    pull_done = tmp_path / "pull_done"
-    rc_file = tmp_path / "job.rc"
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(tmp_path / "run"),
-        session_name="sess-grace",
-        driver_script_path=str(driver),
-        log_file=str(tmp_path / "job.log"),
-        rc_file=str(rc_file),
-        pid_file=str(tmp_path / "job.pid"),
-        env_file=str(tmp_path / ".env"),
-        status_file=str(tmp_path / "status.json"),
-        pull_in_progress_file=str(pull_in_progress),
-        pull_done_file=str(pull_done),
-        self_unassign=True,
-        self_unassign_grace_seconds=1,
-        pull_in_progress_max_seconds=30,
-    )
-    runner_py = tmp_path / "runner_grace.py"
-    runner_py.write_text(script, encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    proc = subprocess.Popen([sys.executable, str(runner_py)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-    try:
-        deadline = time.monotonic() + 10.0
-        while not rc_file.is_file() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert rc_file.is_file()
-        pull_in_progress.write_text("1", encoding="utf-8")
-        time.sleep(1.5)
-        assert proc.poll() is None
-        assert not unassign_marker.is_file()
-        pull_done.write_text("1", encoding="utf-8")
-        proc.wait(timeout=10.0)
-        assert proc.returncode == 0
-        assert unassign_marker.is_file()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-
-
-@pytest.mark.parametrize("mode", ["raise", "hang"])
-def test_remote_kernel_runner_unassign_failure_or_hang_records_unconfirmed_and_exits(tmp_path, mode: str):
-    import os
-    import sys
-
-    fake_pkg = tmp_path / "fake_site"
-    unassign_marker = tmp_path / "unassigned.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker, unassign_mode=mode)
-
-    driver = tmp_path / "driver_ok.sh"
-    driver.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
-    driver.chmod(0o700)
-    status_file = tmp_path / "status.json"
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(tmp_path / "run"),
-        session_name=f"sess-u-{mode}",
-        driver_script_path=str(driver),
-        log_file=str(tmp_path / "job.log"),
-        rc_file=str(tmp_path / "job.rc"),
-        pid_file=str(tmp_path / "job.pid"),
-        env_file=str(tmp_path / ".env"),
-        status_file=str(status_file),
-        pull_in_progress_file=str(tmp_path / "pull_in_progress"),
-        pull_done_file=str(tmp_path / "pull_done"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        unassign_timeout_seconds=1.0,
-    )
-    runner_py = tmp_path / f"runner_{mode}.py"
-    runner_py.write_text(script, encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    proc = subprocess.run([sys.executable, str(runner_py)], capture_output=True, text=True, env=env, timeout=10, check=False)
-    assert proc.returncode == 0, proc.stderr
-    st = json.loads(status_file.read_text(encoding="utf-8"))
-    assert st["self_unassign_unconfirmed"] is True
-    assert st["self_unassign_error"]
-
-
-def test_monitor_remote_job_waits_for_kernel_finalization_drive_backup(tmp_path):
-    from datetime import datetime, timezone
-
-    class _FinalizingRunner:
-        def __init__(self):
-            self.recheck_calls = 0
-
-        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
-            # Driver exited (alive=0) and RC is not published yet while Drive backup runs.
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:\n", stderr=b"")
-
-        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            self.recheck_calls += 1
-            if self.recheck_calls <= 7:
-                # More than 5 polls of finalizing state — must keep waiting instead of failing at 5!
-                st = {
-                    "execution_mode": "kernel",
-                    "state": "finalizing",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                return subprocess.CompletedProcess(
-                    args=[], returncode=0, stdout=f"__ST__:{json.dumps(st)}\n", stderr=""
-                )
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout="__RC__:0\n", stderr="")
-
-    fin = _FinalizingRunner()
-    rc, exceeded = colab.monitor_remote_job(
-        fin, "sess-fin", local_log_path=tmp_path / "fin.log", poll_seconds=0.0, stream_to_stdout=False
-    )
-    assert (rc, exceeded) == (0, False)
-    assert fin.recheck_calls == 8
-
-
-def test_colab_cli_runner_launch_kernel_runner_parses_handshake_and_sets_timeout():
-    seen: list[tuple[list[str], dict]] = []
-
-    def fake_subproc(cmd, **kwargs):
-        seen.append((list(cmd), dict(kwargs)))
-        return subprocess.CompletedProcess(
-            args=cmd,
-            returncode=1,
-            stdout=f"{colab.KERNEL_LAUNCH_MARKER} pid=7777\n",
-            stderr="TimeoutError: Timeout waiting for output\n",
-        )
-
-    runner = colab.ColabCliRunner(run_subprocess=fake_subproc)
-    pid = runner.launch_kernel_runner("sess-k", handshake_timeout=5.0)
-    assert pid == 7777
-    assert seen[0][0][:5] == ["colab", "exec", "-s", "sess-k", "--timeout"]
-    assert seen[0][1]["timeout"] >= 50.0
-
-    def fake_fail(cmd, **kwargs):
-        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="SyntaxError")
-
-    runner_bad = colab.ColabCliRunner(run_subprocess=fake_fail)
-    with pytest.raises(RuntimeError, match=colab.KERNEL_LAUNCH_MARKER):
-        runner_bad.launch_kernel_runner("sess-k")
-
-
-class _DetachFakeRunner(_FakeRunner):
-    def __init__(
-        self,
-        *,
-        fail_kernel_launch: bool = False,
-        fail_pull: bool = False,
-        interrupt_during_pull: bool = False,
-        drive_mounted: bool = False,
-        probe_state: dict | None = None,
-        remote_status_json: dict | None = None,
-        interrupt_on_poll: bool = False,
-        extra_sessions: list[colab.ColabSessionInfo] | None = None,
-        active_before_alloc: bool = True,
-        **kwargs,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.fail_kernel_launch = fail_kernel_launch
-        self.fail_pull = fail_pull
-        self.interrupt_during_pull = interrupt_during_pull
-        self.drive_mounted = drive_mounted
-        self.extra_sessions = extra_sessions or []
-        self.active_before_alloc = active_before_alloc
-        self.remote_status_json = remote_status_json or {
-            "state": "finished",
-            "exit_code": 0,
-            "remote_run_dir": "/content/ablator/runs/discovered/r9",
-        }
-        self.probe_state = probe_state or {
-            "alive": True,
-            "pid": 4321,
-            "runner_alive": True,
-            "runner_pid": 4300,
-            "heartbeat_age_seconds": 3.0,
-            "exit_code": None,
-            "status": {"state": "running", "execution_mode": "kernel"},
-            "log_bytes": 128,
-            "log_tail": "extracting...",
-        }
-        self.interrupt_on_poll = interrupt_on_poll
-        self.written_driver: str | None = None
-        self.written_kernel_runner: str | None = None
-        self.drivemount_calls: list[tuple[str, str]] = []
-        self.seen_poll_offsets: list[int] = []
-
-    def sessions(self) -> list[colab.ColabSessionInfo]:
-        self.calls.append(("sessions",))
-        out = list(self.preexisting_sessions)
-        if self.session_info and (self.active_before_alloc or self._session_created):
-            out.append(self.session_info)
-        return [*out, *self.extra_sessions]
-
-    def drivemount(self, session_name: str, mount_path: str = "/content/drive") -> None:
-        self.drivemount_calls.append((session_name, mount_path))
-        self.calls.append(("drivemount", session_name, mount_path))
-
-    def launch_kernel_runner(
-        self,
-        session_name: str,
-        *,
-        runner_path: str = colab.REMOTE_KERNEL_RUNNER,
-        handshake_timeout: float = colab.DEFAULT_KERNEL_HANDSHAKE_TIMEOUT,
-    ) -> int:
-        self.calls.append(("launch_kernel_runner", session_name, runner_path))
-        if self.fail_kernel_launch:
-            raise RuntimeError("kernel failed to start")
-        return 4321
-
-    def pull_run_dir(self, remote_run_dir: str, local_run_dir: Path, session_name: str, *, pull_artifacts: bool = False):
-        self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
-        if self.interrupt_during_pull:
-            raise KeyboardInterrupt("interrupted mid-pull")
-        if self.fail_pull:
-            raise RuntimeError("simulated rsync pull failure")
-
-    def ssh_run(self, session_name: str, remote_cmd: str, *, stdin_text=None, force=False, timeout=None):
-        self.calls.append(("ssh_run", session_name, remote_cmd))
-        if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
-            self.written_env = stdin_text
-        if colab.REMOTE_DRIVER_SCRIPT in remote_cmd and stdin_text is not None:
-            self.written_driver = stdin_text
-        if colab.REMOTE_KERNEL_RUNNER in remote_cmd and stdin_text is not None:
-            self.written_kernel_runner = stdin_text
-        if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
-            return subprocess.CompletedProcess(
-                args=[], returncode=0, stdout='__ABLATOR_REAP_CLEAN__ {"reaped": [], "other_new": []}\n', stderr=""
-            )
-        if "__ABLATOR_NO_ARTIFACTS__" in remote_cmd:
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_HAS_ARTIFACTS__\n", stderr="")
-        if "test -d /content/drive/MyDrive" in remote_cmd:
-            return subprocess.CompletedProcess(args=[], returncode=0 if self.drive_mounted else 1, stdout="", stderr="")
-        if "heartbeat_age_seconds" in (stdin_text or "") or "log_tail" in (stdin_text or ""):
-            return subprocess.CompletedProcess(
-                args=[], returncode=0, stdout=json.dumps(self.probe_state) + "\n", stderr=""
-            )
-        if colab.REMOTE_STATUS_FILE in remote_cmd:
-            return subprocess.CompletedProcess(
-                args=[], returncode=0, stdout=json.dumps(self.remote_status_json) + "\n", stderr=""
-            )
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
-    def ssh_run_bytes(self, session_name: str, remote_cmd: str, *, force=False, timeout=None):
-        if self.interrupt_on_poll:
-            raise KeyboardInterrupt("user pressed Ctrl-C")
-        if remote_cmd.startswith("OFF="):
-            off = int(remote_cmd.split(";", 1)[0].split("=", 1)[1])
-            self.seen_poll_offsets.append(off)
-            chunk = b"new-bytes\n"
-            total = off + len(chunk)
-            payload = f"__ABLATOR_META__:{total}:0:{self.remote_rc}\n".encode() + chunk
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout=payload, stderr=b"")
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"full-remote-log\n", stderr=b"")
-
-
-def _good_a100_session_and_hw(sess_name: str):
-    return (
-        colab.ColabSessionInfo(
-            name=sess_name, endpoint="ep-a100", hardware="A100", shape="High-RAM", variant="GPU"
-        ),
-        colab.RemoteHardwareInfo(
-            gpu_name="NVIDIA A100-SXM4-80GB",
-            vram_mib=81920,
-            driver_version="580.82.07",
-            ram_bytes=167 * 1024**3,
-            disk_avail_gib=235.0,
-            python_version="3.13.18",
-            uv_path="/usr/local/bin/uv",
-        ),
-    )
-
-
-def test_detach_validation_rejects_non_detach_flags_and_ephemeral_unattended_outputs(tmp_path, monkeypatch):
-    for kw in (
-        {"max_wall_hours": 10.0},
-        {"self_unassign": False},
-        {"self_unassign_grace_seconds": 10},
-        {"drive_backup_dir": "/content/drive/MyDrive/runs"},
-        {"kernel_handshake_timeout": 8.0},
-    ):
-        with pytest.raises(ValueError, match="can only be used with --detach"):
-            colab.run_colab_pipeline(model="org/m", detach=False, dry_run=True, repo_root=tmp_path, **kw)
-
-    # --detach + --no-publish + self_unassign MUST be rejected even WITH --drive-backup-dir
-    # because Drive backup excludes large model weights!
-    with pytest.raises(ValueError, match="destroy exported model weights"):
-        colab.run_colab_pipeline(
-            model="org/m",
-            detach=True,
-            no_publish=True,
-            drive_backup_dir="/content/drive/MyDrive/runs",
-            dry_run=True,
-            repo_root=tmp_path,
-        )
-
-    # --detach with [7] publish MUST require explicit --hf-token-all-phases opt-in so token isolation
-    # is never silently weakened compared to foreground two-phase late token delivery.
-    with pytest.raises(ValueError, match="hf-token-all-phases"):
-        colab.run_colab_pipeline(
-            model="org/m",
-            detach=True,
-            dry_run=True,
-            repo_root=tmp_path,
-        )
-
-    # --max-wall-hours > 23.0 must be rejected to keep headroom inside Colab's 24h cap.
-    with pytest.raises(ValueError, match="max-wall-hours"):
-        colab.run_colab_pipeline(
-            model="org/m",
-            detach=True,
-            hf_token_all_phases=True,
-            max_wall_hours=23.5,
-            dry_run=True,
-            repo_root=tmp_path,
-        )
-
-    # --detach live run without HF_TOKEN MUST be rejected before allocating even with --drive-backup-dir.
-    monkeypatch.delenv("HF_TOKEN", raising=False)
-    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
-    monkeypatch.setattr(colab, "read_local_hf_token", lambda: None)
-    fake = _DetachFakeRunner()
-    with pytest.raises(RuntimeError, match="requires HF_TOKEN"):
-        colab.run_colab_pipeline(
-            model="org/m",
-            detach=True,
-            hf_token_all_phases=True,
-            drive_backup_dir="/content/drive/MyDrive/runs",
-            repo_root=tmp_path,
-            runner=fake,
-        )
-    assert not any(c[0] == "new_session" for c in fake.calls)
-
-
-def test_detach_mode_launches_kernel_keeps_session_hides_token_and_mounts_drive(tmp_path, monkeypatch, capsys):
-    secret = "hf_detach_secret_98765"
-    monkeypatch.setenv("HF_TOKEN", secret)
-    sess_info, hw = _good_a100_session_and_hw("sess-det")
-    fake = _DetachFakeRunner(session_info=sess_info, hw=hw, drive_mounted=False, active_before_alloc=False)
-
-    rc = colab.run_colab_pipeline(
-        model="meta-models/Muse-Glimmer-1.5-30B",
-        gpu=None,
-        run_dir="runs/test/detach-ok",
-        session_name="sess-det",
-        detach=True,
-        hf_token_all_phases=True,
-        cu_budget=200.0,
-        drive_backup_dir="/content/drive/MyDrive/ablator-runs",
-        repo_root=tmp_path,
-        runner=fake,
-    )
-    assert rc == 0
-    captured = capsys.readouterr()
-    assert secret not in captured.out
-    assert secret not in captured.err
-    assert fake.written_env is not None and secret in fake.written_env
-    assert fake.written_kernel_runner is not None and secret not in fake.written_kernel_runner
-    assert fake.written_driver is not None and 'mv -f "${RC_FILE}.tmp"' not in fake.written_driver
-    assert fake.drivemount_calls == [("sess-det", "/content/drive")]
-    assert ("launch_kernel_runner", "sess-det", colab.REMOTE_KERNEL_RUNNER) in fake.calls
-    assert not any(c[0] == "stop_session" for c in fake.calls)
-
-    rec = json.loads((tmp_path / "runs/test/detach-ok/colab_session.json").read_text(encoding="utf-8"))
-    assert secret not in json.dumps(rec)
-    assert rec["detached"] is True
-    assert rec["execution_mode"] == "kernel"
-    assert rec["remote_pid"] == 4321
-    assert rec["self_unassign"] is True
-    assert rec["session_stopped"] is False
-    # Budget 200 CU / 10 CU/hr * 0.95 = 68400s minus reserve (~1920s including pull_in_progress_max) -> ~66480s.
-    assert 65000.0 < rec["max_wall_seconds"] < 67000.0
-
-
-def test_detach_mode_stops_session_if_kernel_launch_fails(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
-    sess_info, hw = _good_a100_session_and_hw("sess-det-fail")
-    fake = _DetachFakeRunner(session_info=sess_info, hw=hw, fail_kernel_launch=True, active_before_alloc=False)
-
-    rc = colab.run_colab_pipeline(
-        model="meta-models/Muse-Glimmer-1.5-30B",
-        run_dir="runs/test/detach-fail",
-        session_name="sess-det-fail",
-        detach=True,
-        hf_token_all_phases=True,
-        repo_root=tmp_path,
-        runner=fake,
-    )
-    assert rc == 1
-    assert ("stop_session", "sess-det-fail") in fake.calls
-
-
-def test_status_attach_pull_and_stop_lifecycle(tmp_path, capsys):
-    sess_info, hw = _good_a100_session_and_hw("sess-life")
-    other_sess = colab.ColabSessionInfo(
-        name="my-personal-notebook", endpoint="ep-other", hardware="T4", shape="Standard", variant="GPU"
-    )
-    run_dir = tmp_path / "runs/m/r1"
-    run_dir.mkdir(parents=True)
-    (run_dir / "colab_job.log").write_bytes(b"already-have-")
-    (run_dir / "colab_session.json").write_text(
-        json.dumps(
-            {
-                "session_name": "sess-life",
-                "model": "org/m",
-                "run_dir": "runs/m/r1",
-                "detached": True,
-                "self_unassign": True,
-                "keep_session": False,
-                "pull_artifacts": True,
-                "usage_before": {"balance_cu": 1000.0},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    # 1. status (specific session, stale heartbeat warning, and skipping non-ablator session SSH probe)
-    stale_probe = {
-        "alive": True,
-        "pid": 4321,
-        "runner_alive": True,
-        "runner_pid": 4300,
-        "heartbeat_age_seconds": 250.0,
-        "exit_code": None,
-        "status": {"state": "running", "execution_mode": "kernel"},
-        "log_bytes": 128,
-        "log_tail": "extracting...",
-    }
-    fake_stale = _DetachFakeRunner(session_info=sess_info, hw=hw, probe_state=stale_probe)
-    assert colab.colab_status(session_name="sess-life", repo_root=tmp_path, runner=fake_stale) == 0
-    captured_stale = capsys.readouterr()
-    assert "heartbeat_age=250.0s" in captured_stale.out
-    assert "appears dead/stale" in captured_stale.err
-
-    fake_list = _DetachFakeRunner(session_info=sess_info, hw=hw, extra_sessions=[other_sess])
-    assert colab.colab_status(repo_root=tmp_path, runner=fake_list) == 0
-    list_out = capsys.readouterr().out
-    assert "non-ablator session; skipping SSH probe" in list_out
-    assert not any(c[0] == "ssh_run" and c[1] == "my-personal-notebook" for c in fake_list.calls)
-
-    # 2. --run-dir without colab_session.json must NEVER guess an unrelated active session!
-    empty_dir = tmp_path / "runs/m/no-record"
-    empty_dir.mkdir(parents=True)
-    with pytest.raises(RuntimeError, match="refusing to guess"):
-        colab.colab_stop(run_dir=str(empty_dir), repo_root=tmp_path, runner=_DetachFakeRunner(session_info=sess_info, hw=hw))
-
-    with pytest.raises(ValueError, match="does not match"):
-        colab.colab_stop(session_name="wrong-sess", run_dir=str(run_dir), repo_root=tmp_path, runner=fake_stale)
-
-    # 3. attach interrupted mid-poll detaches WITHOUT stopping session
-    fake_int = _DetachFakeRunner(session_info=sess_info, hw=hw, interrupt_on_poll=True)
-    assert colab.colab_attach(session_name="sess-life", poll_seconds=0.01, repo_root=tmp_path, runner=fake_int) == 0
-    assert not any(c[0] == "stop_session" for c in fake_int.calls)
-    capsys.readouterr()
-
-    # 3b. attach interrupted MID-PULL clears per-pull marker AND returns 130 (not 0)!
-    fake_int_pull = _DetachFakeRunner(session_info=sess_info, hw=hw, interrupt_during_pull=True)
-    assert colab.colab_attach(session_name="sess-life", poll_seconds=0.01, repo_root=tmp_path, runner=fake_int_pull) == 130
-    int_pull_err = capsys.readouterr().err
-    assert "Interrupted during artifact pull" in int_pull_err
-    assert "continues running" not in int_pull_err
-    assert any(c[0] == "ssh_run" and f"rm -f {colab.REMOTE_PULL_IN_PROGRESS_DIR}/" in c[2] for c in fake_int_pull.calls)
-    assert not any(c[0] == "ssh_run" and colab.REMOTE_PULL_DONE_FILE in c[2] for c in fake_int_pull.calls)
-
-    # 4. attach with FAILED pull must NOT touch pull_done, clears per-pull marker, and returns non-zero!
-    fake_pull_fail = _DetachFakeRunner(session_info=sess_info, hw=hw, remote_rc=0, fail_pull=True)
-    assert colab.colab_attach(session_name="sess-life", poll_seconds=0.01, repo_root=tmp_path, runner=fake_pull_fail) == 1
-    assert any(c[0] == "ssh_run" and f"touch {colab.REMOTE_PULL_IN_PROGRESS_DIR}/" in c[2] for c in fake_pull_fail.calls)
-    assert any(c[0] == "ssh_run" and f"rm -f {colab.REMOTE_PULL_IN_PROGRESS_DIR}/" in c[2] for c in fake_pull_fail.calls)
-    assert not any(c[0] == "ssh_run" and colab.REMOTE_PULL_DONE_FILE in c[2] for c in fake_pull_fail.calls)
-
-    # 5. attach with pull_artifacts=None MUST inherit rec["pull_artifacts"]=True, resume offset, and touch pull_done!
-    fake_done = _DetachFakeRunner(session_info=sess_info, hw=hw, remote_rc=0)
-    assert colab.colab_attach(session_name="sess-life", poll_seconds=0.01, repo_root=tmp_path, runner=fake_done) == 0
-    pull_calls = [c for c in fake_done.calls if c[0] == "pull_run_dir"]
-    assert pull_calls and pull_calls[-1][3] is True
-    assert any(c[0] == "ssh_run" and colab.REMOTE_PULL_DONE_FILE in c[2] for c in fake_done.calls)
-    assert not any(c[0] == "stop_session" for c in fake_done.calls)
-    assert (run_dir / "colab_remote_status.json").is_file()
-
-    # 6. attach on a --detach --keep-session record must NOT stop the session automatically!
-    keep_dir = tmp_path / "runs/m/keep"
-    keep_dir.mkdir(parents=True)
-    (keep_dir / "colab_session.json").write_text(
-        json.dumps(
-            {
-                "session_name": "sess-keep",
-                "model": "org/m",
-                "run_dir": "runs/m/keep",
-                "detached": True,
-                "self_unassign": False,
-                "keep_session": True,
-            }
-        ),
-        encoding="utf-8",
-    )
-    keep_sess, keep_hw = _good_a100_session_and_hw("sess-keep")
-    fake_keep = _DetachFakeRunner(session_info=keep_sess, hw=keep_hw, remote_rc=0)
-    assert colab.colab_attach(session_name="sess-keep", poll_seconds=0.01, repo_root=tmp_path, runner=fake_keep) == 0
-    assert not any(c[0] == "stop_session" for c in fake_keep.calls)
-
-    # 7. standalone pull uses per-pull marker AND discovers remote_run_dir from remote status JSON when no record
-    no_rec_sess, no_rec_hw = _good_a100_session_and_hw("sess-norec")
-    fake_pull = _DetachFakeRunner(session_info=no_rec_sess, hw=no_rec_hw)
-    assert colab.colab_pull(session_name="sess-norec", repo_root=tmp_path, runner=fake_pull) == 0
-    assert any(c[0] == "ssh_run" and f"touch {colab.REMOTE_PULL_IN_PROGRESS_DIR}/" in c[2] for c in fake_pull.calls)
-    assert any(c[0] == "ssh_run" and f"rm -f {colab.REMOTE_PULL_IN_PROGRESS_DIR}/" in c[2] for c in fake_pull.calls)
-    pull_discovered = [c for c in fake_pull.calls if c[0] == "pull_run_dir"]
-    assert pull_discovered and pull_discovered[0][1] == "/content/ablator/runs/discovered/r9"
-
-    # 8. stop (active and already-inactive both update local record)
-    fake_stop = _DetachFakeRunner(session_info=sess_info, hw=hw)
-    assert colab.colab_stop(session_name="sess-life", repo_root=tmp_path, runner=fake_stop) == 0
-    assert ("stop_session", "sess-life") in fake_stop.calls
-    updated = json.loads((run_dir / "colab_session.json").read_text(encoding="utf-8"))
-    assert updated["session_stopped"] is True
-
-    fake_stop_gone = _DetachFakeRunner(session_info=None, hw=hw)
-    assert colab.colab_stop(session_name="sess-life", repo_root=tmp_path, runner=fake_stop_gone) == 0
-
-
-def test_run_colab_sh_detach_dry_run_and_subcommands():
-    proc = subprocess.run(
-        [
-            "bash", str(RUN_COLAB_SH), "meta-models/Muse-Glimmer-1.5-30B",
-            "--detach",
-            "--hf-token-all-phases",
-            "--reasoning-effort", "low",
-            "--capability-tasks", "leaderboard_mmlu_pro",
-            "--capability-limit", "500",
-            "--drive-backup-dir", "/content/drive/MyDrive/ablator-runs",
-            "--cu-budget", "1000",
-            "--dry-run",
-        ],
-        cwd=str(PROJECT_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "detached Jupyter kernel (--detach)" in proc.stdout
-    assert "Remote self-unassign: True" in proc.stdout
-    assert "Drive backup target: /content/drive/MyDrive/ablator-runs/" in proc.stdout
-
-    for subcmd in ("status", "attach", "pull", "stop"):
-        p_help = subprocess.run(
-            ["bash", str(RUN_COLAB_SH), subcmd, "--help"],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert p_help.returncode == 0, p_help.stderr
-
-
-def test_remote_kernel_runner_preserves_vm_on_publish_failure_and_respects_cu_budget(tmp_path):
-    import os
-    import sys
-
-    # 1. Without --cu-budget: publish failure with exported weights skips self-unassign and records recovery state.
-    fake_pkg = tmp_path / "fake_site_1"
-    unassign_marker = tmp_path / "unassigned_1.flag"
-    _install_fake_colab_pkgs(fake_pkg, unassign_marker)
-
-    remote_run_dir = tmp_path / "run_pubfail"
-    (remote_run_dir / "artifacts").mkdir(parents=True)
-    (remote_run_dir / "artifacts" / "model.safetensors").write_text("weights", encoding="utf-8")
-    driver_fail = tmp_path / "driver_pubfail.sh"
-    driver_fail.write_text("#!/usr/bin/env bash\necho 'publish 403'\nexit 2\n", encoding="utf-8")
-    driver_fail.chmod(0o700)
-
-    drive_backup = tmp_path / "drive_pubfail"
-    status_file = tmp_path / "status_1.json"
-    script = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-pubfail-det",
-        driver_script_path=str(driver_fail),
-        log_file=str(tmp_path / "job_1.log"),
-        rc_file=str(tmp_path / "job_1.rc"),
-        pid_file=str(tmp_path / "job_1.pid"),
-        env_file=str(tmp_path / ".env_1"),
-        status_file=str(status_file),
-        pull_in_progress_file=str(tmp_path / "pip_1"),
-        pull_done_file=str(tmp_path / "pd_1"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        drive_backup_dir=str(drive_backup),
-        will_publish=True,
-        discard_artifacts=False,
-        cu_budget_enforced=False,
-    )
-    runner_py = tmp_path / "runner_pubfail.py"
-    runner_py.write_text(script, encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{fake_pkg}:{env.get('PYTHONPATH', '')}"
-    proc = subprocess.run([sys.executable, str(runner_py)], capture_output=True, text=True, env=env, timeout=15, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert not unassign_marker.is_file(), "VM must be preserved when publish fails with exported weights"
-    st = json.loads(status_file.read_text(encoding="utf-8"))
-    assert st["state"] == "preserved_for_publish_recovery"
-    assert st["preserved_for_publish_recovery"] is True
-    backed_st = json.loads((drive_backup / "sess-pubfail-det" / "status_1.json").read_text(encoding="utf-8"))
-    assert backed_st["state"] == "preserved_for_publish_recovery"
-    assert backed_st["drive_backup_ok"] is True
-
-    # 2. With --cu-budget enforced: holds VM until budget deadline (or pull_done), then unassigns cleanly.
-    fake_pkg2 = tmp_path / "fake_site_2"
-    unassign_marker2 = tmp_path / "unassigned_2.flag"
-    _install_fake_colab_pkgs(fake_pkg2, unassign_marker2)
-    script2 = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-pubfail-budget",
-        driver_script_path=str(driver_fail),
-        log_file=str(tmp_path / "job_2.log"),
-        rc_file=str(tmp_path / "job_2.rc"),
-        pid_file=str(tmp_path / "job_2.pid"),
-        env_file=str(tmp_path / ".env_2"),
-        status_file=str(tmp_path / "status_2.json"),
-        pull_in_progress_file=str(tmp_path / "pip_2"),
-        pull_done_file=str(tmp_path / "pd_2"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        max_wall_seconds=0.8,
-        will_publish=True,
-        discard_artifacts=False,
-        cu_budget_enforced=True,
-    )
-    runner_py2 = tmp_path / "runner_pubfail_budget.py"
-    runner_py2.write_text(script2, encoding="utf-8")
-    env2 = dict(os.environ)
-    env2["PYTHONPATH"] = f"{fake_pkg2}:{env2.get('PYTHONPATH', '')}"
-    proc2 = subprocess.run([sys.executable, str(runner_py2)], capture_output=True, text=True, env=env2, timeout=15, check=False)
-    assert proc2.returncode == 0, proc2.stderr
-    assert unassign_marker2.is_file(), "Budget-enforced recovery wait must unassign once budget deadline hits"
-
-
-def test_launch_kernel_runner_streams_and_detaches_immediately_on_handshake(tmp_path):
-    import sys
-    import time
-
-    # Spawn a real Python process simulating `colab exec` that prints the handshake line immediately
-    # and then stays open (as `colab exec` does while waiting on a long-running kernel cell) until SIGINT.
-    sim_exec = tmp_path / "sim_colab.py"
-    sigint_flag = tmp_path / "got_sigint.flag"
-    sim_exec.write_text(
-        "import signal, sys, time\n"
-        f"FLAG = {str(sigint_flag)!r}\n"
-        "def _h(s, f):\n"
-        "    open(FLAG, 'w').write('sigint\\n')\n"
-        "    sys.exit(0)\n"
-        "signal.signal(signal.SIGINT, _h)\n"
-        "sys.stdin.read()\n"
-        f"print('{colab.KERNEL_LAUNCH_MARKER} pid=91234', flush=True)\n"
-        "time.sleep(30)\n",
-        encoding="utf-8",
-    )
-
-    def _fake_popen(cmd, **kwargs):
-        return subprocess.Popen([sys.executable, str(sim_exec)], **kwargs)
-
-    runner = colab.ColabCliRunner(popen_subprocess=_fake_popen)
-    t0 = time.monotonic()
-    pid = runner.launch_kernel_runner("sess-stream", handshake_timeout=30.0)
-    elapsed = time.monotonic() - t0
-    assert pid == 91234
-    assert elapsed < 5.0, f"Expected immediate detach on handshake, took {elapsed:.2f}s"
-    assert sigint_flag.is_file(), "launch_kernel_runner should send SIGINT for clean colab exec teardown"
-
-
-def test_attach_no_self_unassign_preserves_vm_on_pull_failure_and_finalization_tolerates_ssh_errors(tmp_path, capsys):
-    from datetime import datetime, timezone
-
-    # 1. attach on --no-self-unassign with failed pull must retry 3x and NOT stop the VM (protect unpublished weights!).
-    sess_info, hw = _good_a100_session_and_hw("sess-noself")
-    run_dir = tmp_path / "runs/m/noself"
-    run_dir.mkdir(parents=True)
-    (run_dir / "colab_session.json").write_text(
-        json.dumps(
-            {
-                "session_name": "sess-noself",
-                "model": "org/m",
-                "run_dir": "runs/m/noself",
-                "detached": True,
-                "self_unassign": False,
-                "keep_session": False,
-                "will_publish": False,
-                "pull_artifacts": True,
-            }
-        ),
-        encoding="utf-8",
-    )
-    fake_fail = _DetachFakeRunner(session_info=sess_info, hw=hw, remote_rc=0, fail_pull=True)
-    rc = colab.colab_attach(session_name="sess-noself", poll_seconds=0.0, repo_root=tmp_path, runner=fake_fail)
-    assert rc == 1
-    pull_calls = [c for c in fake_fail.calls if c[0] == "pull_run_dir"]
-    assert len(pull_calls) == 3
-    assert not any(c[0] == "stop_session" for c in fake_fail.calls)
-    rec = json.loads((run_dir / "colab_session.json").read_text(encoding="utf-8"))
-    assert rec["session_preserved_for_pull_recovery"] is True
-
-    # 2. standalone colab_pull inherits rec["pull_artifacts"]=True when pull_artifacts=None.
-    fake_pull_inh = _DetachFakeRunner(session_info=sess_info, hw=hw)
-    assert colab.colab_pull(session_name="sess-noself", repo_root=tmp_path, runner=fake_pull_inh) == 0
-    inh_calls = [c for c in fake_pull_inh.calls if c[0] == "pull_run_dir"]
-    assert inh_calls and inh_calls[0][3] is True
-
-    # 3. colab_status list mode also emits stale/dead kernel runner WARNING.
-    stale_probe = {
-        "alive": True,
-        "pid": 4321,
-        "runner_alive": False,
-        "runner_pid": 4300,
-        "heartbeat_age_seconds": 300.0,
-        "exit_code": None,
-        "status": {"state": "running", "execution_mode": "kernel"},
-        "log_bytes": 128,
-        "log_tail": "running...",
-    }
-    fake_list_stale = _DetachFakeRunner(session_info=sess_info, hw=hw, probe_state=stale_probe)
-    assert colab.colab_status(repo_root=tmp_path, runner=fake_list_stale) == 0
-    assert "appears dead/stale" in capsys.readouterr().err
-
-    # 4. monitor_remote_job finalization wait tolerates transient SSH timeouts & failures without counting misses,
-    # refreshes proxy tokens via sessions(), and triggers on_finalizing callback.
-    class _FlakyFinalizingRunner:
-        def __init__(self):
-            self.calls = 0
-            self.refreshes = 0
-
-        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:\n", stderr=b"")
-
-        def sessions(self):
-            self.refreshes += 1
-            return [sess_info]
-
-        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=30)
-            if self.calls <= 6:
-                return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="proxy 401")
-            if self.calls == 7:
-                st = {
-                    "execution_mode": "kernel",
-                    "state": "finalizing",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                return subprocess.CompletedProcess(args=[], returncode=0, stdout=f"__ST__:{json.dumps(st)}\n", stderr="")
-            return subprocess.CompletedProcess(args=[], returncode=0, stdout="__RC__:0\n", stderr="")
-
-    flaky = _FlakyFinalizingRunner()
-    finalizing_callbacks: list[bool] = []
-    rc_f, exc_f = colab.monitor_remote_job(
-        flaky,
-        "sess-noself",
-        local_log_path=tmp_path / "flaky_fin.log",
-        poll_seconds=0.0,
-        stream_to_stdout=False,
-        on_finalizing=lambda: finalizing_callbacks.append(True),
-    )
-    assert (rc_f, exc_f) == (0, False)
-    assert flaky.refreshes == 6
-    assert finalizing_callbacks == [True]
-
-
-
-def test_remote_kernel_runner_drive_split_timeouts_and_clean_budget_race(tmp_path):
-    import os
-    import sys
-
-    fake_pkg = tmp_path / "fake_pkgs"
-    remote_run_dir = tmp_path / "remote_run"
-    remote_run_dir.mkdir(parents=True, exist_ok=True)
-    (remote_run_dir / "manifest.yaml").write_text("model: org/m\n", encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(fake_pkg)
-
-    # 1. Separate Drive copy vs flush timeouts: a slow copy (1.5s of 2.5s copy timeout) still gets
-    #    the full flush timeout (2.5s) so a 1.5s flush succeeds (total 3.0s > copy_timeout 2.5s).
-    #    Skip host-global os.sync() in the test subprocess so parallel xdist disk I/O never flakes it.
-    u_split = tmp_path / "unassigned_split.flag"
-    _install_fake_colab_pkgs(fake_pkg, u_split)
-    (fake_pkg / "google" / "colab" / "drive.py").write_text(
-        "import time\ndef flush_and_unmount():\n    time.sleep(1.5)\n",
-        encoding="utf-8",
-    )
-    driver_ok = tmp_path / "driver_ok_split.sh"
-    driver_ok.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
-    driver_ok.chmod(0o700)
-    st_split = tmp_path / "st_split.json"
-    script_split_raw = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-drv-split",
-        driver_script_path=str(driver_ok),
-        log_file=str(tmp_path / "job_split.log"),
-        rc_file=str(tmp_path / "rc_split"),
-        pid_file=str(tmp_path / "pid_split"),
-        env_file=str(tmp_path / "env_split"),
-        status_file=str(st_split),
-        pull_in_progress_file=str(tmp_path / "pip_split"),
-        pull_in_progress_dir=str(tmp_path / "pip_split.d"),
-        pull_done_file=str(tmp_path / "pd_split"),
-        budget_stop_file=str(tmp_path / "bs_split"),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-        drive_backup_timeout_seconds=2.5,
-        drive_flush_timeout_seconds=2.5,
-        drive_backup_dir=str(tmp_path / "drv_split"),
-    )
-    assert script_split_raw.count("os.sync()") == 2
-    script_split = (
-        script_split_raw.replace('str(drive_dir).startswith("/content/drive/")', "True")
-        .replace("os.sync()", "pass")
-        .replace(
-            "_backup_lightweight_artifacts(src_dir, target, excludes, log_file)",
-            "time.sleep(1.5); _backup_lightweight_artifacts(src_dir, target, excludes, log_file)",
-        )
-    )
-    runner_split = tmp_path / "runner_split.py"
-    runner_split.write_text(script_split, encoding="utf-8")
-    p_split = subprocess.run([sys.executable, str(runner_split)], capture_output=True, text=True, env=env, timeout=15, check=False)
-    assert p_split.returncode == 0, p_split.stderr
-    assert u_split.is_file()
-    st_split_obj = json.loads(st_split.read_text(encoding="utf-8"))
-    assert st_split_obj["drive_backup_ok"] is True
-    assert st_split_obj["drive_flushed"] is True
-
-    # 2. Clean completion (exit_code=0) racing with budget_stop_file preserves reason="completed",
-    #    records budget_stop_observed=True, and still forces self-unassign.
-    u_race = tmp_path / "unassigned_race.flag"
-    _install_fake_colab_pkgs(fake_pkg, u_race)
-    bs_race = tmp_path / "bs_race"
-    st_race = tmp_path / "st_race.json"
-    driver_race = tmp_path / "driver_race.sh"
-    driver_race.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(bs_race))}\nexit 0\n", encoding="utf-8")
-    driver_race.chmod(0o700)
-    script_race = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-bud-race",
-        driver_script_path=str(driver_race),
-        log_file=str(tmp_path / "job_race.log"),
-        rc_file=str(tmp_path / "rc_race"),
-        pid_file=str(tmp_path / "pid_race"),
-        env_file=str(tmp_path / "env_race"),
-        status_file=str(st_race),
-        pull_in_progress_file=str(tmp_path / "pip_race"),
-        pull_in_progress_dir=str(tmp_path / "pip_race.d"),
-        pull_done_file=str(tmp_path / "pd_race"),
-        budget_stop_file=str(bs_race),
-        self_unassign=False,
-        recovery_hold_seconds=30.0,
-    )
-    runner_race = tmp_path / "runner_race.py"
-    runner_race.write_text(script_race, encoding="utf-8")
-    p_race = subprocess.run([sys.executable, str(runner_race)], capture_output=True, text=True, env=env, timeout=15, check=False)
-    assert p_race.returncode == 0, p_race.stderr
-    assert u_race.is_file(), "budget_stop_file must still force unassign even on exit_code=0"
-    st_race_obj = json.loads(st_race.read_text(encoding="utf-8"))
-    assert st_race_obj["exit_code"] == 0
-    assert st_race_obj["reason"] == "completed"
-    assert st_race_obj["budget_stop_observed"] is True
-
-
-def test_reaper_timeout_missing_pid_and_survivors_fail_closed(tmp_path, monkeypatch):
-    import sys
-
-    monkeypatch.setenv("HF_TOKEN", "hf_reaper_secret")
-    good_sess, good_hw = _good_a100_session_and_hw("sess-reap-sec")
-
-    # 1. Reaper subprocess TimeoutExpired aborts HF_TOKEN upload, skips pull, and preserves VM.
+    assert not any(c[0] == "pull_run_dir" for c in r_reap.calls), "Must not pull concurrently while Phase A survivors remain"
+    assert ("stop_session", "sess-r4") not in r_reap.calls, "Must preserve session when Phase A stop is unverified"
+    rec_reap = json.loads((tmp_path / "runs/test/reap-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_reap["recovery_skipped_unverified_stop"] is True
+    assert rec_reap["session_preserved_for_pull_recovery"] is True
+
+    # 1b. Phase A reaper ssh_run raising (e.g. subprocess.TimeoutExpired) MUST ALSO be treated as an
+    #     unverified Phase A stop (no HF_TOKEN upload, no concurrent pull, session preserved)!
     class _ReapTimeoutRunner(_FakeRunner):
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
             if "__ABLATOR_REAP_SURVIVORS__" in (stdin_text or ""):
-                raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=timeout or 30)
+                raise subprocess.TimeoutExpired(cmd="colab ssh", timeout=45)
             return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
-    r_to = _ReapTimeoutRunner(session_info=good_sess, hw=good_hw)
-    rc_to = colab.run_colab_pipeline(
+    r_reap_to = _ReapTimeoutRunner(session_info=good_sess, hw=good_hw)
+    rc_reap_to = colab.run_colab_pipeline(
         model="org/m",
         run_dir="runs/test/reap-timeout",
-        session_name="sess-reap-sec",
+        session_name="sess-r4",
         poll_seconds=0.0,
         repo_root=tmp_path,
-        runner=r_to,
+        runner=r_reap_to,
     )
-    assert rc_to == 1
-    assert r_to.written_env is None, "HF_TOKEN MUST NOT be uploaded when reaper times out"
-    assert not any(c[0] == "pull_run_dir" for c in r_to.calls)
-    assert ("stop_session", "sess-reap-sec") not in r_to.calls
-    rec_to = json.loads((tmp_path / "runs/test/reap-timeout/colab_session.json").read_text(encoding="utf-8"))
-    assert rec_to["driver_stop_verified"] is False
-    assert rec_to["recovery_skipped_unverified_stop"] is True
+    assert rc_reap_to == 1
+    assert r_reap_to.written_env is None, "HF_TOKEN MUST NOT be uploaded when reaper times out"
+    assert not any(c[0] == "pull_run_dir" for c in r_reap_to.calls), "Must not pull concurrently on reaper timeout"
+    assert ("stop_session", "sess-r4") not in r_reap_to.calls, "Must preserve session on unverified reaper timeout"
+    rec_reap_to = json.loads((tmp_path / "runs/test/reap-timeout/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_reap_to["driver_stop_verified"] is False
+    assert "timed out" in rec_reap_to["driver_stop_error"].lower()
+    assert rec_reap_to["recovery_skipped_unverified_stop"] is True
+    assert rec_reap_to["session_preserved_for_pull_recovery"] is True
 
-    # 2. Remote Phase-A reap script fails closed on missing PID file, missing metadata, and live survivors.
-    pid_f = tmp_path / "drv.pid"
-    pid_meta_f = tmp_path / "drv.pid.meta"
-    base_f = tmp_path / "base.json"
-    base_f.write_text("[]", encoding="utf-8")
+    # 2. Exception during Phase B token upload still scrubs REMOTE_ENV_FILE (in case partial write occurred)
+    #    AND routes into pull recovery instead of destroying weights!
+    class _PhaseBExceptionRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.env_scrub_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
+                raise RuntimeError("transient ssh error uploading token")
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.env_scrub_calls += 1
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_pb = _PhaseBExceptionRunner(session_info=good_sess, hw=good_hw)
+    rc_pb = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-exc",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb,
+    )
+    assert rc_pb == 1
+    assert r_pb.env_scrub_calls == 1, "REMOTE_ENV_FILE MUST be scrubbed even if token upload raised/timed out"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb.calls)
+    rec_pb = json.loads((tmp_path / "runs/test/pb-exc/colab_session.json").read_text(encoding="utf-8"))
+    assert "transient ssh error" in rec_pb["phase_b_error"]
+
+    # 3. CU budget exceeded right after Phase A finishes -> skips HF_TOKEN upload/publish, verifies Phase A stop
+    #    BEFORE upgrading pull to recover Phase A's exported weights, and stops the VM to honor --cu-budget!
+    #    When Phase A stop cannot be verified on budget cutoff, skips concurrent pull, still stops VM, and records loss.
+    class _BudgetHitAfterPhaseARunner(_FakeRunner):
+        def __init__(self, *, unverified_stop: bool = False, **kw):
+            super().__init__(**kw)
+            self.usage_calls = 0
+            self.unverified_stop = unverified_stop
+
+        def usage(self):
+            self.usage_calls += 1
+            # 1=pre-run(1000), 2=post-alloc(999), 3=post-sync_up(999), 4=Phase A completion(999), 5=pre-Phase-B(940 >= 50).
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 4 else 940.0)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                if self.unverified_stop:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_bud = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw)
+    rc_bud = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/bud-after-a",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_bud,
+    )
+    assert rc_bud == 124
+    assert r_bud.written_env is None
+    bud_reap_idx = next(i for i, c in enumerate(r_bud.calls) if c[0] == "reap_stop")
+    bud_pull_idx = next(i for i, c in enumerate(r_bud.calls) if c[0] == "pull_run_dir" and c[3] is True)
+    assert bud_reap_idx < bud_pull_idx, "Verified Phase A stop MUST run before recovery pull on pre-publish budget cutoff"
+    assert ("stop_session", "sess-r4") in r_bud.calls
+    rec_bud = json.loads((tmp_path / "runs/test/bud-after-a/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_bud["cu_budget_exceeded_stage"] == "pre_publish"
+    assert rec_bud["bounded_weight_recovery_attempted"] is True
+
+    r_bud_unv = _BudgetHitAfterPhaseARunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    rc_bud_unv = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/bud-after-a-unv",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_bud_unv,
+    )
+    assert rc_bud_unv == 124
+    assert r_bud_unv.written_env is None
+    assert not any(c[0] == "pull_run_dir" for c in r_bud_unv.calls), "Must not pull concurrently when stop is unverified"
+    assert ("stop_session", "sess-r4") in r_bud_unv.calls, "Must still stop VM to honor --cu-budget"
+    rec_bud_unv = json.loads((tmp_path / "runs/test/bud-after-a-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_bud_unv["driver_stop_verified"] is False
+    assert rec_bud_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_bud_unv["unpublished_weights_lost_on_budget_stop"] is True
+
+    # 4. monitor_remote_job forces a fresh unthrottled CU budget check on completion and preserves real exit code!
+    class _InstantCompleteOverBudgetRunner:
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:0\n", stderr=b"")
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    # Even with usage_poll_seconds=300 and recent started_mono, completion check MUST run unthrottled and report (0, True)!
+    rc_inst, exc_inst = colab.monitor_remote_job(
+        _InstantCompleteOverBudgetRunner(),
+        "sess-inst",
+        local_log_path=tmp_path / "inst.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=300.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        stream_to_stdout=False,
+    )
+    assert (rc_inst, exc_inst) == (0, True)
+
+    # 4b. When single-phase [7] publish completes (rc=0) slightly over --cu-budget, publish_succeeded stays True
+    # (does NOT waste CU re-pulling already-published weights!) and exit code is 124.
+    class _PublishDoneOverBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up; 4+=completion over budget.
+            bal = 1000.0 if self.u_calls <= 3 else 940.0
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_pub_bud = _PublishDoneOverBudgetRunner(session_info=good_sess, hw=good_hw)
+    rc_pb_bud = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pub-done-overbud",
+        session_name="sess-r4",
+        hf_token_all_phases=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pub_bud,
+    )
+    assert rc_pb_bud == 124
+    assert any(c[0] == "pull_run_dir" and c[3] is False for c in r_pub_bud.calls)
+    rec_pb_bud = json.loads((tmp_path / "runs/test/pub-done-overbud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_bud["publish_succeeded"] is True
+    assert rec_pb_bud["cu_budget_exceeded"] is True
+
+    # 5. Unconfirmed stop on timed-out indeterminate allocation (auto-generated name) emits explicit user warning.
+    class _UnconfirmedInflightRunner(_FakeRunner):
+        def new_session(self, profile, session_name):
+            raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+        def sessions(self):
+            return []
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            return False
+
+    capsys.readouterr()
+    rc_unc = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/unc-inf",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=_UnconfirmedInflightRunner(),
+    )
+    assert rc_unc == 1
+    assert "idempotent stop was not confirmed" in capsys.readouterr().err
+
+    # 6. _extract_flag_value ignores values of preceding value-taking run.sh flags like --eval-args / --with-vendor.
+    assert colab._classify_custom_phase_range(["--eval-args", "--from=x", "--with-vendor", "--until=y"]) == (
+        False,
+        True,
+        True,
+        ["--eval-args", "--from=x", "--with-vendor", "--until=y"],
+    )
+
+    # 7. _build_remote_phase_a_reap_script fails closed when PID is missing, kills a real setsid()-escaped
+    # Phase A grandchild carrying ABLATOR_DRIVER_NONCE (even if it ignores SIGTERM!), and NEVER kills an
+    # unrelated new process that does not carry the nonce or belong to Phase A's tree!
+    import os
+    import sys
+    import time
+
+    def _wait_pid_dead_or_zombie(pid: int, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            try:
+                raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                rp = raw.rfind(")")
+                if rp != -1 and raw[rp + 2 :].split()[0] == "Z":
+                    return True
+            except OSError:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    pid_f = tmp_path / "reap.pid"
+    pid_meta_f = tmp_path / "reap_meta.json"
+    base_f = tmp_path / "reap_base.json"
     fake_proc = tmp_path / "proc_view"
     fake_proc.mkdir()
-    test_nonce = "reapsecnonce1234567890"
+    test_nonce = "testphaseanonce1234567890"
     reap_script = colab._build_remote_phase_a_reap_script(
         driver_nonce=test_nonce,
         pid_file=str(pid_f),
         pid_meta_file=str(pid_meta_f),
         baseline_file=str(base_f),
-        term_wait_seconds=0.1,
-        kill_wait_seconds=0.1,
+        term_wait_seconds=0.6,
+        kill_wait_seconds=1.0,
         proc_root=str(fake_proc),
     )
+    # Missing PID file -> fails closed (exit 1).
     p_miss = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
-    assert p_miss.returncode == 1 and "__ABLATOR_REAP_MISSING_PID__" in p_miss.stderr
+    assert p_miss.returncode == 1
+    assert "__ABLATOR_REAP_MISSING_PID__" in p_miss.stderr
 
-    # Synthetic unkillable survivor in fake_proc (kill returns cleanly in mock, proc entry stays alive -> exit 1).
+    # Missing PID identity metadata file -> fails closed (exit 1).
     pid_f.write_text("999999\n", encoding="utf-8")
-    pid_meta_f.write_text(json.dumps({"pid": 999999, "starttime": 1, "driver_nonce": test_nonce}), encoding="utf-8")
-    surv_dir = fake_proc / "888888"
-    surv_dir.mkdir()
-    (surv_dir / "stat").write_text("888888 (py) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 2 0 0\n", encoding="utf-8")
-    (surv_dir / "environ").write_bytes(f"{colab.REMOTE_DRIVER_NONCE_ENV}={test_nonce}\x00".encode())
-    mock_reap = "import os\nos.kill = lambda pid, sig: None\n" + reap_script
-    p_surv = subprocess.run([sys.executable, "-c", mock_reap], capture_output=True, text=True, check=False)
-    assert p_surv.returncode == 1 and "__ABLATOR_REAP_SURVIVORS__" in p_surv.stderr
+    p_miss_meta = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, check=False)
+    assert p_miss_meta.returncode == 1
+    assert "__ABLATOR_REAP_MISSING_PID_META__" in p_miss_meta.stderr
+
+    # Spawn a Phase-A-like child WITH ABLATOR_DRIVER_NONCE that creates a setsid()-escaped grandchild
+    # ignoring SIGTERM (proving SIGTERM -> SIGKILL escalation too!), AND an unrelated process WITHOUT the nonce.
+    escaped_pid_file = tmp_path / "escaped.pid"
+    phase_a_env = os.environ.copy()
+    phase_a_env[colab.REMOTE_DRIVER_NONCE_ENV] = test_nonce
+    launcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys; "
+                "g = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'], "
+                "start_new_session=True); "
+                f"open({str(escaped_pid_file)!r}, 'w').write(str(g.pid))"
+            ),
+        ],
+        env=phase_a_env,
+        start_new_session=True,
+    )
+    pid_f.write_text(f"{launcher.pid}\n", encoding="utf-8")
+    pid_meta_f.write_text(
+        json.dumps({"pid": launcher.pid, "starttime": 12345, "driver_nonce": test_nonce}),
+        encoding="utf-8",
+    )
+    launcher.wait(timeout=5)
+    escaped_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
+
+    unrelated_env = os.environ.copy()
+    unrelated_env.pop(colab.REMOTE_DRIVER_NONCE_ENV, None)
+    unrelated_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env=unrelated_env,
+        start_new_session=True,
+    )
+    try:
+        # Symlink PID 1, escaped Phase A grandchild, and unrelated new process into fake_proc.
+        (fake_proc / "1").symlink_to("/proc/1")
+        (fake_proc / str(escaped_pid)).symlink_to(f"/proc/{escaped_pid}")
+        (fake_proc / str(unrelated_proc.pid)).symlink_to(f"/proc/{unrelated_proc.pid}")
+        base_f.write_text("[[1, 0]]", encoding="utf-8")
+        # Both processes are alive before reap.
+        os.kill(escaped_pid, 0)
+        os.kill(unrelated_proc.pid, 0)
+        p_reap = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_reap.returncode == 0, p_reap.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_reap.stdout
+        reap_payload = json.loads(p_reap.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert any(p == escaped_pid for p, _c in reap_payload["reaped"])
+        assert any(p == unrelated_proc.pid for p, _c in reap_payload["other_new"])
+        # Escaped Phase A grandchild MUST be dead (or zombie awaiting init reap)!
+        assert _wait_pid_dead_or_zombie(escaped_pid)
+        # Unrelated process WITHOUT nonce MUST STILL BE ALIVE!
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
+
+        # 7b. PID reuse safety: even if PID_FILE points directly at unrelated_proc.pid, a mismatched starttime
+        #     in PID_META_FILE disables tree/group matching so unrelated_proc is NOT killed!
+        pid_f.write_text(f"{unrelated_proc.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": unrelated_proc.pid, "starttime": 1, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        p_reuse = subprocess.run([sys.executable, "-c", reap_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_reuse.returncode == 0, p_reuse.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_reuse.stdout
+        reuse_payload = json.loads(p_reuse.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert reuse_payload["reaped"] == []
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
+
+        # 7c. _build_remote_validated_term_script ALSO refuses to signal a reused PID (mismatched starttime)!
+        term_script_reuse = colab._build_remote_validated_term_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            proc_root=str(fake_proc),
+        )
+        p_term_reuse = subprocess.run(
+            [sys.executable, "-c", term_script_reuse], capture_output=True, text=True, timeout=15, check=False
+        )
+        assert p_term_reuse.returncode == 0
+        assert unrelated_proc.poll() is None
+        os.kill(unrelated_proc.pid, 0)
+    finally:
+        for proc_pid in (escaped_pid, unrelated_proc.pid):
+            try:
+                os.kill(proc_pid, 9)
+            except OSError:
+                pass
+        try:
+            unrelated_proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            unrelated_proc.kill()
+
+    # 7d. Positive identity-validated paths with REAL /proc/<pid>/stat starttime:
+    #     (i) EXITED driver leaving a sanitized-env (`env -i`, NO nonce!) child in its PGID/SID IS still reaped!
+    #     (ii) LIVE driver + sanitized-env child IS killed by _build_remote_validated_term_script!
+    def _read_real_starttime(pid: int) -> int:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        return int(raw[rp + 2 :].split()[19])
+
+    # (i) Exited driver + sanitized-env child in same PGID/SID (no nonce in environ!)
+    sanitized_child_pid_file = tmp_path / "sanitized_child.pid"
+    driver_exiting = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+                f"open({str(sanitized_child_pid_file)!r}, 'w').write(str(c.pid))"
+            ),
+        ],
+        env=phase_a_env,
+        start_new_session=True,
+    )
+    exiting_st = _read_real_starttime(driver_exiting.pid)
+    driver_exiting.wait(timeout=5)
+    sanitized_pid = int(sanitized_child_pid_file.read_text(encoding="utf-8").strip())
+    fake_proc_pos = tmp_path / "proc_view_pos"
+    fake_proc_pos.mkdir()
+    try:
+        (fake_proc_pos / "1").symlink_to("/proc/1")
+        (fake_proc_pos / str(sanitized_pid)).symlink_to(f"/proc/{sanitized_pid}")
+        pid_f.write_text(f"{driver_exiting.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": driver_exiting.pid, "starttime": exiting_st, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        reap_pos_script = colab._build_remote_phase_a_reap_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            baseline_file=None,
+            term_wait_seconds=0.6,
+            kill_wait_seconds=1.0,
+            proc_root=str(fake_proc_pos),
+        )
+        p_pos = subprocess.run([sys.executable, "-c", reap_pos_script], capture_output=True, text=True, timeout=15, check=False)
+        assert p_pos.returncode == 0, p_pos.stderr
+        assert "__ABLATOR_REAP_CLEAN__" in p_pos.stdout
+        pos_payload = json.loads(p_pos.stdout.split("__ABLATOR_REAP_CLEAN__", 1)[1].strip())
+        assert any(p == sanitized_pid for p, _c in pos_payload["reaped"])
+        assert _wait_pid_dead_or_zombie(sanitized_pid)
+    finally:
+        try:
+            os.kill(sanitized_pid, 9)
+        except OSError:
+            pass
+
+    # (ii) Live driver + sanitized-env child killed via validated TERM script (real starttime match!)
+    live_child_pid_file = tmp_path / "live_child.pid"
+    live_driver = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+                f"open({str(live_child_pid_file)!r}, 'w').write(str(c.pid)); "
+                "time.sleep(60)"
+            ),
+        ],
+        env=phase_a_env,
+        start_new_session=True,
+    )
+    live_st = _read_real_starttime(live_driver.pid)
+    live_child_pid: int | None = None
+    try:
+        dl_lc = time.monotonic() + 5.0
+        while not live_child_pid_file.is_file() and time.monotonic() < dl_lc:
+            time.sleep(0.05)
+        live_child_pid = int(live_child_pid_file.read_text(encoding="utf-8").strip())
+        fake_proc_live = tmp_path / "proc_view_live"
+        fake_proc_live.mkdir()
+        (fake_proc_live / "1").symlink_to("/proc/1")
+        (fake_proc_live / str(live_driver.pid)).symlink_to(f"/proc/{live_driver.pid}")
+        (fake_proc_live / str(live_child_pid)).symlink_to(f"/proc/{live_child_pid}")
+        pid_f.write_text(f"{live_driver.pid}\n", encoding="utf-8")
+        pid_meta_f.write_text(
+            json.dumps({"pid": live_driver.pid, "starttime": live_st, "driver_nonce": test_nonce}),
+            encoding="utf-8",
+        )
+        term_live = colab._build_remote_validated_term_script(
+            driver_nonce=test_nonce,
+            pid_file=str(pid_f),
+            pid_meta_file=str(pid_meta_f),
+            proc_root=str(fake_proc_live),
+        )
+        p_tl = subprocess.run([sys.executable, "-c", term_live], capture_output=True, text=True, timeout=15, check=False)
+        assert p_tl.returncode == 0
+        live_driver.wait(timeout=5)
+        assert _wait_pid_dead_or_zombie(live_child_pid)
+    finally:
+        for pid_to_kill in (live_driver.pid, live_child_pid):
+            if pid_to_kill is not None:
+                try:
+                    os.kill(pid_to_kill, 9)
+                except OSError:
+                    pass
+        try:
+            live_driver.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            live_driver.kill()
+
+    # 8. monitor_remote_job preserves real exit code (0, True) when draining a large (>256 KiB) completed log
+    # even if CU budget is exceeded mid-drain OR if a subsequent drain poll fails with SSH rc=255!
+    class _LargeLogCompletedOverBudgetRunner:
+        def __init__(self, *, fail_second_poll: bool = False):
+            self.chunk_calls = 0
+            self.term_sent = False
+            self.fail_second_poll = fail_second_poll
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.chunk_calls += 1
+            if self.chunk_calls == 1:
+                # 600 bytes total, returning first 300 bytes with rc=0 ALREADY present!
+                return subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"A" * 300), stderr=b""
+                )
+            if self.fail_second_poll:
+                return subprocess.CompletedProcess(args=[], returncode=255, stdout=b"", stderr=b"ssh connection reset")
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"B" * 300), stderr=b""
+            )
+
+        def usage(self):
+            return colab.ColabUsage(balance_cu=900.0, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "signal.SIGTERM" in (stdin_text or "") or "kill -TERM" in remote_cmd:
+                self.term_sent = True
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    large_log_runner = _LargeLogCompletedOverBudgetRunner()
+    large_log_path = tmp_path / "large.log"
+    rc_lg, exc_lg = colab.monitor_remote_job(
+        large_log_runner,
+        "sess-lg",
+        local_log_path=large_log_path,
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg, exc_lg) == (0, True)
+    assert large_log_runner.term_sent is False
+    assert large_log_path.read_bytes() == (b"A" * 300) + (b"B" * 300)
+
+    # 8b. SSH failure OR malformed header during post-rc trailing drain MUST STILL preserve observed rc=0 without SIGTERM!
+    large_log_ssh_fail = _LargeLogCompletedOverBudgetRunner(fail_second_poll=True)
+    rc_lg_f, exc_lg_f = colab.monitor_remote_job(
+        large_log_ssh_fail,
+        "sess-lg-f",
+        local_log_path=tmp_path / "large_fail.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg_f, exc_lg_f) == (0, True)
+    assert large_log_ssh_fail.term_sent is False
+
+    class _MalformedSecondHeaderRunner(_LargeLogCompletedOverBudgetRunner):
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.chunk_calls += 1
+            if self.chunk_calls == 1:
+                return subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=b"__ABLATOR_META__:600:0:0\n" + (b"A" * 300), stderr=b""
+                )
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"__ABLATOR_META__:notanint\n", stderr=b""
+            )
+
+    malformed_hdr_runner = _MalformedSecondHeaderRunner()
+    rc_lg_m, exc_lg_m = colab.monitor_remote_job(
+        malformed_hdr_runner,
+        "sess-lg-m",
+        local_log_path=tmp_path / "large_malformed.log",
+        poll_seconds=0.0,
+        usage_poll_seconds=0.0,
+        start_balance_cu=1000.0,
+        cu_budget=50.0,
+        initial_last_usage_check=float("-inf"),
+        stream_to_stdout=False,
+    )
+    assert (rc_lg_m, exc_lg_m) == (0, True)
+    assert malformed_hdr_runner.term_sent is False
+
+    # 9a. Phase B monitoring error where stop verification FAILS must NOT pull concurrently and MUST preserve
+    #     the session for manual intervention!
+    class _PhaseBMonitorFailStopUnverifiedRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+                if self.reap_calls == 1:
+                    return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+                # 2nd reap call is Phase B verified stop -> simulate stubborn survivor!
+                return subprocess.CompletedProcess(
+                    args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__:[(4242, 'python3')]"
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            if self.poll_calls >= 1:
+                raise RuntimeError("transient Phase B monitor crash")
+            return super().ssh_run_bytes(session_name, remote_cmd, force=force, timeout=timeout)
+
+    r_pb_stop = _PhaseBMonitorFailStopUnverifiedRunner(session_info=good_sess, hw=good_hw)
+    capsys.readouterr()
+    rc_pb_stop = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-stop-unverified",
+        session_name="sess-r4",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb_stop,
+    )
+    assert rc_pb_stop == 1
+    assert r_pb_stop.reap_calls == 2
+    assert not any(c[0] == "pull_run_dir" for c in r_pb_stop.calls), "Must not pull concurrently when Phase B stop is unverified"
+    assert ("stop_session", "sess-r4") not in r_pb_stop.calls, "Session must be preserved for manual intervention"
+    rec_pb_stop = json.loads((tmp_path / "runs/test/pb-stop-unverified/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_stop["phase_b_stop_verified"] is False
+    assert rec_pb_stop["recovery_skipped_unverified_phase_b_stop"] is True
+    assert rec_pb_stop["session_preserved_for_pull_recovery"] is True
+    assert "__ABLATOR_REAP_SURVIVORS__" in rec_pb_stop["phase_b_stop_error"]
+    assert "skipping concurrent artifact pull" in capsys.readouterr().err
+
+    # 9b. Phase B budget cutoff (monitor returns (124, True) without raising) MUST also run the verified
+    #     TERM->KILL stop reaper BEFORE recovery pull!
+    class _PhaseBBudgetCutoffRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            # 1=pre-run(1000), 2=post-alloc(990), 3=post-sync_up(990), 4=Phase A completion(990), 5=pre-Phase-B(990), 6=Phase B in-flight(930 >= 50)
+            bal = 930.0 if self.u_calls >= 6 else (1000.0 if self.u_calls == 1 else 990.0)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_calls += 1
+            self.calls.append(("ssh_run_bytes", session_name))
+            if self.poll_calls == 1:
+                # Phase A completes cleanly.
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:0:0\ndone\n", stderr=b"")
+            # Phase B is still running when budget check triggers (124, True).
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:1:\nwork\n", stderr=b"")
+
+    r_pb_bud = _PhaseBBudgetCutoffRunner(session_info=good_sess, hw=good_hw)
+    rc_pb_cut = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pb-budget-cutoff",
+        session_name="sess-r4",
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pb_bud,
+    )
+    assert rc_pb_cut == 124
+    assert r_pb_bud.reap_calls == 2, "Phase B budget cutoff MUST run verified TERM->KILL stop reaper"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_pb_bud.calls)
+    assert ("stop_session", "sess-r4") in r_pb_bud.calls
+    rec_pb_cut = json.loads((tmp_path / "runs/test/pb-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pb_cut["phase_b_stop_verified"] is True
+
+    # 9c. Single-phase budget cutoff (--hf-token-all-phases) ALSO runs verified TERM->KILL stop reaper BEFORE pull!
+    class _SinglePhaseBudgetCutoffRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_calls = 0
+            self.u_calls = 0
+
+        def usage(self):
+            self.u_calls += 1
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up; 4+=in-flight budget cutoff.
+            bal = 930.0 if self.u_calls >= 4 else 1000.0
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_calls += 1
+            self.calls.append(("ssh_run_bytes", session_name))
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:5:1:\nwork\n", stderr=b"")
+
+    r_sp_bud = _SinglePhaseBudgetCutoffRunner(session_info=good_sess, hw=good_hw)
+    orig_mon_r9 = colab.monitor_remote_job
+
+    def _fast_usage_mon(*args, **kwargs):
+        kwargs["initial_last_usage_check"] = float("-inf")
+        return orig_mon_r9(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "monitor_remote_job", _fast_usage_mon)
+        rc_sp_cut = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/sp-budget-cutoff",
+            session_name="sess-r4",
+            hf_token_all_phases=True,
+            cu_budget=50.0,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_sp_bud,
+        )
+    assert rc_sp_cut == 124
+    assert r_sp_bud.reap_calls == 1, "Single-phase budget cutoff MUST run verified TERM->KILL stop reaper"
+    reap_idx = next(i for i, c in enumerate(r_sp_bud.calls) if c[0] == "reap_stop")
+    pull_idx = next(i for i, c in enumerate(r_sp_bud.calls) if c[0] == "pull_run_dir")
+    assert reap_idx < pull_idx, "Verified stop reaper MUST execute BEFORE pull_run_dir"
+    rec_sp_cut = json.loads((tmp_path / "runs/test/sp-budget-cutoff/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_cut["driver_stop_verified"] is True
+
+    # 9d. Phase A & single-phase monitoring failure (12 malformed headers) routes through verified stop + recovery
+    #     (pulling exported artifacts when stop is verified; preserving session when stop is unverified)!
+    class _PhaseAMalformedRecoveryRunner(_FakeRunner):
+        def __init__(self, *, unverified_stop: bool = False, **kw):
+            super().__init__(**kw)
+            self.unverified_stop = unverified_stop
+            self.reap_calls = 0
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_HAS_ARTIFACTS__\n", stderr="")
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_calls += 1
+                if self.unverified_stop:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+                self.calls.append(("reap_stop", session_name))
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__::1:\n", stderr=b"")
+
+    r_pa_rec = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m", run_dir="runs/test/pa-mf-rec", session_name="sess-r4", poll_seconds=0.0, repo_root=tmp_path, runner=r_pa_rec
+    ) == 1
+    assert r_pa_rec.reap_calls == 1
+    pa_reap_idx = next(i for i, c in enumerate(r_pa_rec.calls) if c[0] == "reap_stop")
+    pa_pull_idx = next(i for i, c in enumerate(r_pa_rec.calls) if c[0] == "pull_run_dir" and c[3] is True)
+    assert pa_reap_idx < pa_pull_idx, "Verified Phase A stop MUST run before recovery pull"
+
+    r_pa_unv = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    assert colab.run_colab_pipeline(
+        model="org/m", run_dir="runs/test/pa-unv", session_name="sess-r4", poll_seconds=0.0, repo_root=tmp_path, runner=r_pa_unv
+    ) == 1
+    assert r_pa_unv.reap_calls == 1
+    assert not any(c[0] == "pull_run_dir" for c in r_pa_unv.calls)
+    assert ("stop_session", "sess-r4") not in r_pa_unv.calls
+    rec_pa_unv = json.loads((tmp_path / "runs/test/pa-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pa_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_pa_unv["session_preserved_for_pull_recovery"] is True
+
+    r_sp_unv = _PhaseAMalformedRecoveryRunner(session_info=good_sess, hw=good_hw, unverified_stop=True)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-unv",
+        session_name="sess-r4",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_unv,
+    ) == 1
+    assert r_sp_unv.reap_calls == 1
+    assert not any(c[0] == "pull_run_dir" for c in r_sp_unv.calls)
+    assert ("stop_session", "sess-r4") not in r_sp_unv.calls
+    rec_sp_unv = json.loads((tmp_path / "runs/test/sp-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_unv["recovery_skipped_unverified_stop"] is True
+    assert rec_sp_unv["session_preserved_for_pull_recovery"] is True
+
+    # 10. Invalid poll-header alive field is retried instead of aborting a running job, AND 12 consecutive
+    #     malformed OR headerless outputs with cu_budget=None fail cleanly with RuntimeError!
+    class _BadAliveThenOkRunner:
+        def __init__(self):
+            self.calls = 0
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:garbage:\n", stderr=b"")
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=b"__ABLATOR_META__:0:0:0\n", stderr=b"")
+
+    bad_alive_r = _BadAliveThenOkRunner()
+    assert colab.monitor_remote_job(
+        bad_alive_r, "sess-ba", local_log_path=tmp_path / "ba.log", poll_seconds=0.0, stream_to_stdout=False
+    ) == (0, False)
+    assert bad_alive_r.calls == 2
+
+    for bad_payload in (b"__ABLATOR_META__::1:\n", b"banner without newline or prefix"):
+        class _AlwaysMalformedHeaderRunner:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=self._payload, stderr=b"")
+
+        with pytest.raises(RuntimeError, match="consecutive malformed poll headers"):
+            colab.monitor_remote_job(
+                _AlwaysMalformedHeaderRunner(bad_payload),
+                "sess-mf",
+                local_log_path=tmp_path / "mf.log",
+                poll_seconds=0.0,
+                stream_to_stdout=False,
+            )
 
 
-def test_credential_scrub_verification_and_token_file_0600_mode(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("HF_TOKEN", "hf_scrub_secret")
-    good_sess, good_hw = _good_a100_session_and_hw("sess-scrub-sec")
+def test_preexisting_session_not_stopped_and_credential_scrub_verified(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HF_TOKEN", "hf_round12_secret")
+    good_sess = colab.ColabSessionInfo(
+        name="sess-r12", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
 
-    # 1. Real bash execution: upload writes mode 0600 and scrub actually deletes the file.
-    env_f = tmp_path / "remote.env"
-    env_lock = tmp_path / "remote.env.lock"
-    env_cancel = tmp_path / "remote.env.cancel"
-    nonce = "scrubnonce123456"
-    p_up = subprocess.run(
+    # 1. Pre-existing active session with the same name fails BEFORE allocation and NEVER stops it.
+    r_pre = _FakeRunner(preexisting_sessions=[good_sess])
+    with pytest.raises(RuntimeError, match="already exists on the server"):
+        colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/preexisting",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_pre,
+        )
+    assert not any(c[0] == "new_session" for c in r_pre.calls)
+    assert not any(c[0] == "stop_session" for c in r_pre.calls)
+
+    # 2. Pre-allocation `sessions()` failure fails closed BEFORE allocation and NEVER stops anything.
+    class _PreSessionsFailRunner(_FakeRunner):
+        def sessions(self):
+            raise RuntimeError("transient list error")
+
+    r_prefail = _PreSessionsFailRunner()
+    with pytest.raises(RuntimeError, match="Failed to list existing Colab sessions"):
+        colab.run_colab_pipeline(
+            model="org/m",
+            run_dir="runs/test/pre-sessions-fail",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_prefail,
+        )
+    assert not any(c[0] == "new_session" for c in r_prefail.calls)
+    assert not any(c[0] == "stop_session" for c in r_prefail.calls)
+
+    # 3. TOCTOU race / ambiguous timeout on an EXPLICIT --session name: another process creates `sess-r12`
+    #    between preflight sessions() and new_session() (whether failing with "already exists" or TimeoutExpired)
+    #    -> teardown MUST NOT blindly stop the explicit session and MUST emit CRITICAL manual-reconciliation warning!
+    class _ToctouConflictRunner(_FakeRunner):
+        def __init__(self, *, exc: Exception, **kw):
+            super().__init__(**kw)
+            self._exc = exc
+            self._after_race = False
+
+        def new_session(self, profile, session_name):
+            self.calls.append(("new_session", profile.name, session_name))
+            self._after_race = True
+            raise self._exc
+
+        def sessions(self):
+            self.calls.append(("sessions",))
+            return [good_sess] if self._after_race else []
+
+    for tag, race_exc in (
+        ("toctou-exists", RuntimeError("session 'sess-r12' already exists")),
+        ("toctou-timeout", subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)),
+    ):
+        capsys.readouterr()
+        r_race = _ToctouConflictRunner(exc=race_exc)
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_race,
+        ) == 1
+        assert not any(c[0] == "stop_session" for c in r_race.calls)
+        rec_race = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_race["ambiguous_orphan_detected"] is True
+        assert rec_race["ambiguous_orphan_manual_stop_required"] is True
+        assert "CRITICAL: allocation of explicit session" in capsys.readouterr().err
+
+    # 3b. Auto-generated (unique nonce) session failing with internal retry "timed out ... already exists"
+    #     IS unambiguously owned by this run and MUST be stopped!
+    class _AutoRetryExistsRunner(_FakeRunner):
+        def __init__(self):
+            super().__init__()
+            self.created_name: str | None = None
+
+        def new_session(self, profile, session_name):
+            self.created_name = session_name
+            self.session_info = colab.ColabSessionInfo(
+                name=session_name, endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+            )
+            self._session_created = True
+            raise RuntimeError(f"attempt 1 timed out; attempt 2: session {session_name!r} already exists")
+
+    r_auto_retry = _AutoRetryExistsRunner()
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/auto-retry-exists",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_auto_retry,
+    ) == 1
+    assert r_auto_retry.created_name is not None
+    assert ("stop_session", r_auto_retry.created_name) in r_auto_retry.calls
+    rec_ar = json.loads((tmp_path / "runs/test/auto-retry-exists/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ar["orphaned_allocation_detected"] is True
+    assert rec_ar["session_stopped"] is True
+
+    # 4. Credential scrub verifies removal (`rm -f ... && [ ! -e ... ]`, NO `|| true`): when scrub fails
+    #    after partial Phase B token upload on a retained (--keep-session) VM, records env_scrub_verified=False,
+    #    env_scrub_error, retries once with force=True, and emits CRITICAL warning to stderr!
+    class _ScrubFailPhaseBRunner(_FakeRunner):
+        def __init__(self, *, scrub_rc: int = 1, **kw):
+            super().__init__(**kw)
+            self.scrub_rc = scrub_rc
+            self.scrub_cmds: list[tuple[str, bool]] = []
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
+                raise RuntimeError("partial upload timeout")
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_cmds.append((remote_cmd, force))
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=self.scrub_rc,
+                    stdout="",
+                    stderr="permission denied" if self.scrub_rc else "",
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_sf = _ScrubFailPhaseBRunner(scrub_rc=1, session_info=good_sess, hw=good_hw)
+    rc_sf = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/scrub-fail",
+        session_name="sess-r12",
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sf,
+    )
+    assert rc_sf == 1
+    assert r_sf.scrub_cmds, "Scrub command must be attempted"
+    assert all("|| true" not in cmd and "[ ! -e " in cmd for cmd, _ in r_sf.scrub_cmds)
+    assert any(force for _, force in r_sf.scrub_cmds), "Scrub must retry with force=True on failure"
+    rec_sf = json.loads((tmp_path / "runs/test/scrub-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sf["env_scrub_verified"] is False
+    assert "permission denied" in rec_sf["env_scrub_error"]
+    assert "CRITICAL: failed to verify removal of credential file" in capsys.readouterr().err
+
+    # 5. Single-phase (`hf_token_all_phases=True`) token upload failure ALSO runs verified scrub (both pass & fail)!
+    r_sp_ok = _ScrubFailPhaseBRunner(scrub_rc=0, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-scrub-ok",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_ok,
+    ) == 1
+    assert len(r_sp_ok.scrub_cmds) == 1
+    rec_sp_ok = json.loads((tmp_path / "runs/test/sp-scrub-ok/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_ok["env_scrub_verified"] is True
+
+    capsys.readouterr()
+    r_sp_fail = _ScrubFailPhaseBRunner(scrub_rc=255, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-scrub-fail",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_fail,
+    ) == 1
+    rec_sp_fail = json.loads((tmp_path / "runs/test/sp-scrub-fail/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_fail["env_scrub_verified"] is False
+    assert rec_sp_fail["token_possibly_resident"] is True
+    sp_fail_err = capsys.readouterr().err
+    assert "CRITICAL: failed to verify removal of credential file" in sp_fail_err
+    assert "CRITICAL SECURITY WARNING" in sp_fail_err
+
+    # 6. Successful publish where stop_session() FAILS MUST attempt verified credential scrub and warn if scrub fails!
+    class _StopFailAfterPublishRunner(_FakeRunner):
+        def __init__(self, *, scrub_rc: int = 0, **kw):
+            super().__init__(**kw)
+            self.scrub_rc = scrub_rc
+            self.scrub_cmds: list[str] = []
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            return False
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_cmds.append(remote_cmd)
+                return subprocess.CompletedProcess(
+                    args=[], returncode=self.scrub_rc, stdout="", stderr="ssh fail" if self.scrub_rc else ""
+                )
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_stop_okscrub = _StopFailAfterPublishRunner(scrub_rc=0, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-fail-okscrub",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_stop_okscrub,
+    ) == 0
+    assert len(r_stop_okscrub.scrub_cmds) == 1
+    rec_so = json.loads((tmp_path / "runs/test/stop-fail-okscrub/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_so["session_stopped"] is False
+    assert rec_so["env_scrub_verified"] is True
+    assert "token_possibly_resident" not in rec_so
+
+    capsys.readouterr()
+    r_stop_badscrub = _StopFailAfterPublishRunner(scrub_rc=1, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-fail-badscrub",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_stop_badscrub,
+    ) == 0
+    rec_sb = json.loads((tmp_path / "runs/test/stop-fail-badscrub/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sb["session_stopped"] is False
+    assert rec_sb["env_scrub_verified"] is False
+    assert rec_sb["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # 7. Single-phase failed publish where artifact probe hits SSH error fails CLOSED -> upgrades pull to artifacts=True!
+    class _SinglePhaseProbeFailRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="ssh error")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_spf = _SinglePhaseProbeFailRunner(session_info=good_sess, hw=good_hw, remote_rc=2)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-probe-fail",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_spf,
+    ) == 2
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_spf.calls)
+
+    # 8. Real bash execution of _probe_remote_exported_artifacts: unreadable dir (`ls -A` failure) returns None
+    #    (NOT False!), empty dir returns False, non-empty dir returns True, missing-marker stdout returns None!
+    class _LocalBashProbeRunner:
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.run(["bash", "-c", remote_cmd], capture_output=True, text=True, check=False)
+
+    bash_probe = _LocalBashProbeRunner()
+    empty_run = tmp_path / "probe_empty"
+    (empty_run / "artifacts").mkdir(parents=True)
+    assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(empty_run)) is False
+
+    nonempty_run = tmp_path / "probe_nonempty"
+    (nonempty_run / "artifacts").mkdir(parents=True)
+    (nonempty_run / "artifacts" / "weights.safetensors").write_text("w", encoding="utf-8")
+    assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(nonempty_run)) is True
+
+    import os
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_run = tmp_path / "probe_unreadable"
+        art_dir = unreadable_run / "artifacts"
+        art_dir.mkdir(parents=True)
+        art_dir.chmod(0o000)
+        try:
+            assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(unreadable_run)) is None
+        finally:
+            art_dir.chmod(0o755)
+
+    class _NoMarkerProbeRunner:
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    assert colab._probe_remote_exported_artifacts(_NoMarkerProbeRunner(), "s", "/x") is None
+
+    # 9. Explicit --session with failed post-timeout sessions() lookup OR empty inflight sessions() MUST NOT call stop_session!
+    for tag, fail_after in (("explicit-lookup-err", True), ("explicit-inflight-empty", False)):
+        class _ExplicitTimeoutRunner(_FakeRunner):
+            def __init__(self, *, _fail_after: bool = fail_after):
+                super().__init__()
+                self._started = False
+                self._fail_after = _fail_after
+
+            def new_session(self, profile, session_name):
+                self._started = True
+                raise subprocess.TimeoutExpired(cmd=["colab", "new"], timeout=120)
+
+            def sessions(self):
+                if self._started and self._fail_after:
+                    raise RuntimeError("sessions transient failure")
+                return []
+
+        r_exp = _ExplicitTimeoutRunner()
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_exp,
+        ) == 1
+        assert not any(c[0] == "stop_session" for c in r_exp.calls)
+        rec_exp = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_exp["ambiguous_orphan_manual_stop_required"] is True
+
+    # 10. Single-phase token-bearing driver with unverified stop AND Ctrl-C interruption with --keep-session
+    #     both verify driver stop and record token_possibly_resident + CRITICAL SECURITY WARNING when stop fails!
+    class _SinglePhaseUnverifiedStopRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="survivor")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_sp_unv = _SinglePhaseUnverifiedStopRunner(session_info=good_sess, hw=good_hw, remote_rc=2)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/sp-tok-unv",
+        session_name="sess-r12",
+        hf_token_all_phases=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sp_unv,
+    ) == 2
+    rec_sp_u = json.loads((tmp_path / "runs/test/sp-tok-unv/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp_u["session_preserved_for_pull_recovery"] is True
+    assert rec_sp_u["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    class _InterruptDuringPublishRunner(_FakeRunner):
+        def __init__(self, *, reap_fail: bool = True, **kw):
+            super().__init__(**kw)
+            self.reap_fail = reap_fail
+            self.poll_n = 0
+            self.reap_attempts = 0
+
+        def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+            self.poll_n += 1
+            if self.poll_n == 2:
+                raise KeyboardInterrupt("user Ctrl-C during Phase B publish")
+            return super().ssh_run_bytes(session_name, remote_cmd, force=force, timeout=timeout)
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text and self.poll_n >= 2:
+                self.reap_attempts += 1
+                if self.reap_fail:
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="still alive")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    capsys.readouterr()
+    r_int_pb = _InterruptDuringPublishRunner(reap_fail=True, session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/int-pb-keep",
+        session_name="sess-r12",
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_int_pb,
+    ) == 130
+    assert r_int_pb.reap_attempts == 1
+    rec_ipb = json.loads((tmp_path / "runs/test/int-pb-keep/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ipb["token_possibly_resident"] is True
+    assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # 11. stop_session() raising OSError MUST NOT abort teardown: still scrubs credentials, warns, and writes record!
+    class _StopRaisesOSErrorRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.scrub_called = False
+
+        def stop_session(self, session_name: str) -> bool:
+            self.calls.append(("stop_session", session_name))
+            raise OSError("colab binary disappeared")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "rm -f" in remote_cmd and colab.REMOTE_ENV_FILE in remote_cmd:
+                self.scrub_called = True
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_os = _StopRaisesOSErrorRunner(session_info=good_sess, hw=good_hw)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-oserror",
+        session_name="sess-r12",
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_os,
+    ) == 0
+    assert r_os.scrub_called is True
+    rec_os = json.loads((tmp_path / "runs/test/stop-oserror/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_os["session_stopped"] is False
+    assert "colab binary disappeared" in rec_os["session_stop_error"]
+    assert rec_os["env_scrub_verified"] is True
+
+    # 12. Successful publish (job_rc == 0) runs descendant reaper BEFORE pull_run_dir for BOTH Phase B and single-phase:
+    #     - On a retained (--keep-session) VM or failed stop_session, a survivor skips concurrent pull, returns 1,
+    #       and records token_possibly_resident + CRITICAL SECURITY WARNING!
+    #     - When publish already succeeded and --keep-session is NOT set, a survivor does NOT preserve the billing VM:
+    #       it skips concurrent pull and STOPS the VM (killing any survivor and token)!
+    for tag, keep_flag, stop_ok, single_phase in (
+        ("pub-ok-keep-survivor", True, True, False),
+        ("pub-ok-stopfail-survivor", False, False, False),
+        ("sp-ok-keep-survivor", True, True, True),
+    ):
+        class _SurvivorAfterSuccessRunner(_FakeRunner):
+            def __init__(self, *, _stop_ok: bool = stop_ok, _single: bool = single_phase, **kw):
+                super().__init__(**kw)
+                self._stop_ok = _stop_ok
+                self._single = _single
+                self.reap_calls = 0
+
+            def stop_session(self, session_name: str) -> bool:
+                self.calls.append(("stop_session", session_name))
+                return self._stop_ok
+
+            def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+                if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                    self.reap_calls += 1
+                    # Let Phase A's pre-publish reap pass (call 1 in two-phase), fail Phase B / single-phase reap!
+                    if self._single or self.reap_calls >= 2:
+                        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="bg token child")
+                return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        capsys.readouterr()
+        r_surv = _SurvivorAfterSuccessRunner(session_info=good_sess, hw=good_hw)
+        assert colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/{tag}",
+            session_name="sess-r12",
+            keep_session=keep_flag,
+            hf_token_all_phases=single_phase,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_surv,
+        ) == 1
+        rec_sv = json.loads((tmp_path / f"runs/test/{tag}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_sv["token_possibly_resident"] is True
+        assert not any(c[0] == "pull_run_dir" for c in r_surv.calls), "Must not pull concurrently with survivor"
+        assert rec_sv["recovery_skipped_unverified_stop"] is True
+        assert "CRITICAL SECURITY WARNING" in capsys.readouterr().err
+
+    # When publish already succeeded and --keep-session is False, unverified stop stops the VM instead of preserving it!
+    r_pub_stopok = _SurvivorAfterSuccessRunner(session_info=good_sess, hw=good_hw, _stop_ok=True, _single=False)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/pub-ok-stopok-survivor",
+        session_name="sess-r12",
+        keep_session=False,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_pub_stopok,
+    ) == 1
+    assert ("stop_session", "sess-r12") in r_pub_stopok.calls
+    rec_pso = json.loads((tmp_path / "runs/test/pub-ok-stopok-survivor/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_pso.get("session_preserved_for_pull_recovery") is not True
+    assert rec_pso["session_stopped"] is True
+
+    # 13. Real flock + per-nonce cancel linearization: when the reaper runs BEFORE an in-flight launcher acquires
+    #     the launch lock, the launcher MUST see the cancel marker and abort WITHOUT spawning the driver!
+    import sys
+
+    lock_f = tmp_path / "launch.lock"
+    cancel_d = tmp_path / "cancel.d"
+    marker_ran = tmp_path / "driver_spawned.flag"
+    drv_sh = tmp_path / "fake_driver.sh"
+    drv_sh.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(marker_ran))}\n", encoding="utf-8")
+    drv_sh.chmod(0o700)
+    nonce_cancel = "canceltestnonce123456"
+
+    reap_cancel_py = colab._build_remote_phase_a_reap_script(
+        driver_nonce=nonce_cancel,
+        pid_file=str(tmp_path / "c.pid"),
+        pid_meta_file=str(tmp_path / "c.pid.json"),
+        baseline_file=None,
+        allow_missing_pid=True,
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_reap_c = subprocess.run([sys.executable, "-"], input=reap_cancel_py, capture_output=True, text=True, check=False)
+    assert p_reap_c.returncode == 0 and "__ABLATOR_REAP_CLEAN__" in p_reap_c.stdout
+    assert (cancel_d / nonce_cancel).is_file()
+
+    launch_cancel_py = colab._build_remote_driver_launch_script(
+        driver_script_path=str(drv_sh),
+        log_file=str(tmp_path / "c.log"),
+        rc_file=str(tmp_path / "c.rc"),
+        pid_file=str(tmp_path / "c.pid"),
+        pid_meta_file=str(tmp_path / "c.pid.json"),
+        extra_env={colab.REMOTE_DRIVER_NONCE_ENV: nonce_cancel},
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_launch_c = subprocess.run([sys.executable, "-"], input=launch_cancel_py, capture_output=True, text=True, check=False)
+    assert p_launch_c.returncode == 1 and "__ABLATOR_LAUNCH_CANCELLED__" in p_launch_c.stderr
+    assert not marker_ran.exists(), "Cancelled in-flight launcher MUST NOT spawn driver"
+
+    # Also verify non-cancelled launcher (with snapshot_procs_file) executes cleanly and spawns driver!
+    snap_f = tmp_path / "base_procs.json"
+    launch_ok_py = colab._build_remote_driver_launch_script(
+        driver_script_path=str(drv_sh),
+        log_file=str(tmp_path / "ok.log"),
+        rc_file=str(tmp_path / "ok.rc"),
+        pid_file=str(tmp_path / "ok.pid"),
+        pid_meta_file=str(tmp_path / "ok.pid.json"),
+        snapshot_procs_file=str(snap_f),
+        extra_env={colab.REMOTE_DRIVER_NONCE_ENV: "oknonce1234567890"},
+        launch_lock_file=str(lock_f),
+        launch_cancel_dir=str(cancel_d),
+    )
+    p_launch_ok = subprocess.run([sys.executable, "-"], input=launch_ok_py, capture_output=True, text=True, check=False)
+    assert p_launch_ok.returncode == 0, p_launch_ok.stderr
+    assert snap_f.is_file() and (tmp_path / "ok.pid").is_file() and (tmp_path / "ok.pid.json").is_file()
+
+    # 14. Unreadable parent directory on _probe_remote_exported_artifacts returns None (NOT False)!
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_parent = tmp_path / "probe_unreadable_parent"
+        nested_run = unreadable_parent / "run1"
+        (nested_run / "artifacts").mkdir(parents=True)
+        unreadable_parent.chmod(0o000)
+        try:
+            assert colab._probe_remote_exported_artifacts(bash_probe, "s", str(nested_run)) is None
+        finally:
+            unreadable_parent.chmod(0o755)
+
+    # 15. Real flock + cancel linearization for credential upload vs scrub: if scrub runs BEFORE a stalled
+    #     in-flight upload acquires the lock, the late upload MUST abort without recreating the credential file!
+    env_f = tmp_path / "test_colab_env"
+    env_lock = tmp_path / "env.lock"
+    env_cancel = tmp_path / "env_cancel.d"
+    env_nonce = "envuploadnonce123456"
+
+    scrub_bash = colab._build_remote_env_scrub_cmd(
+        remote_path=str(env_f),
+        upload_nonce=env_nonce,
+        env_lock_file=str(env_lock),
+        env_cancel_dir=str(env_cancel),
+    )
+    p_sc = subprocess.run(["bash", "-c", scrub_bash], capture_output=True, text=True, check=False)
+    assert p_sc.returncode == 0, p_sc.stderr
+    assert (env_cancel / env_nonce).is_file()
+
+    upload_bash = colab._build_remote_env_upload_cmd(
+        remote_path=str(env_f),
+        upload_nonce=env_nonce,
+        env_lock_file=str(env_lock),
+        env_cancel_dir=str(env_cancel),
+    )
+    p_up_cancelled = subprocess.run(
+        ["bash", "-c", upload_bash], input="export HF_TOKEN=secret\n", capture_output=True, text=True, check=False
+    )
+    assert p_up_cancelled.returncode == 1 and "__ABLATOR_ENV_UPLOAD_CANCELLED__" in p_up_cancelled.stderr
+    assert not env_f.exists(), "Late cancelled credential upload MUST NOT recreate REMOTE_ENV_FILE"
+
+    # And a fresh non-cancelled upload writes mode 600 cleanly, then scrub removes it cleanly!
+    fresh_nonce = "envfreshnonce123456"
+    p_up_ok = subprocess.run(
         [
             "bash",
             "-c",
             colab._build_remote_env_upload_cmd(
                 remote_path=str(env_f),
-                upload_nonce=nonce,
+                upload_nonce=fresh_nonce,
                 env_lock_file=str(env_lock),
                 env_cancel_dir=str(env_cancel),
             ),
@@ -2543,58 +2669,136 @@ def test_credential_scrub_verification_and_token_file_0600_mode(tmp_path, monkey
         text=True,
         check=False,
     )
-    assert p_up.returncode == 0, p_up.stderr
+    assert p_up_ok.returncode == 0, p_up_ok.stderr
+    assert env_f.read_text(encoding="utf-8") == "export HF_TOKEN=secret\n"
     assert (env_f.stat().st_mode & 0o777) == 0o600
-    scrub_cmd = colab._build_remote_env_scrub_cmd(
-        remote_path=str(env_f),
-        upload_nonce=nonce,
-        env_lock_file=str(env_lock),
-        env_cancel_dir=str(env_cancel),
+
+    p_sc2 = subprocess.run(
+        [
+            "bash",
+            "-c",
+            colab._build_remote_env_scrub_cmd(
+                remote_path=str(env_f),
+                upload_nonce=fresh_nonce,
+                env_lock_file=str(env_lock),
+                env_cancel_dir=str(env_cancel),
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    p_sc = subprocess.run(["bash", "-c", scrub_cmd], capture_output=True, text=True, check=False)
-    assert p_sc.returncode == 0, p_sc.stderr
-    assert not env_f.exists(), "Credential scrub command must actually delete REMOTE_ENV_FILE"
+    assert p_sc2.returncode == 0 and not env_f.exists()
 
-    # 2. Failed scrub after partial upload records env_scrub_verified=False and token_possibly_resident=True.
-    class _ScrubFailRunner(_FakeRunner):
-        def __init__(self, **kw):
-            super().__init__(**kw)
-            self.scrub_cmds: list[tuple[str, bool]] = []
-
+    # 16. Successful single-phase run (rc=0) runs verified descendant reap STRICTLY BEFORE pull_run_dir!
+    class _SinglePhaseSuccessOrderRunner(_FakeRunner):
         def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            if colab.REMOTE_ENV_FILE in remote_cmd and stdin_text is not None:
-                raise RuntimeError("partial upload timeout")
-            if colab.REMOTE_ENV_FILE in remote_cmd and "rm -f" in remote_cmd:
-                self.scrub_cmds.append((remote_cmd, force))
-                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="permission denied")
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.calls.append(("reap_stop", session_name))
             return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
 
-    capsys.readouterr()
-    r_sf = _ScrubFailRunner(session_info=good_sess, hw=good_hw)
+    r_sp_ord = _SinglePhaseSuccessOrderRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
     assert colab.run_colab_pipeline(
         model="org/m",
-        run_dir="runs/test/scrub-fail",
-        session_name="sess-scrub-sec",
-        hf_token_all_phases=True,
-        keep_session=True,
+        run_dir="runs/test/sp-ok-reap-order",
+        session_name="sess-r12",
+        no_publish=True,
         poll_seconds=0.0,
         repo_root=tmp_path,
-        runner=r_sf,
+        runner=r_sp_ord,
+    ) == 0
+    sp_reap_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "reap_stop")
+    sp_pull_idx = next(i for i, c in enumerate(r_sp_ord.calls) if c[0] == "pull_run_dir")
+    assert sp_reap_idx < sp_pull_idx, "Single-phase success MUST reap descendants BEFORE pull_run_dir"
+
+    # 17. Transient SSH failure (rc=255) during _stop_driver_verified retries ONCE with force=True after sessions() refresh,
+    #     AND session lost on server BEFORE pull_run_dir (even after rc=0) MUST return non-zero (1), NOT 0!
+    class _TransientStopRetryRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.reap_attempts: list[bool] = []
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                self.reap_attempts.append(force)
+                if len(self.reap_attempts) == 1:
+                    return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="401 unauthorized")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_tretry = _TransientStopRetryRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/stop-transient-retry",
+        session_name="sess-r12",
+        no_publish=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_tretry,
+    ) == 0
+    assert r_tretry.reap_attempts == [False, True], "Transient SSH error in stop verification must retry once with force=True"
+
+    class _SessionLostBeforePullRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                raise RuntimeError("session is no longer active on the server")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_lost = _SessionLostBeforePullRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    assert colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/lost-before-pull",
+        session_name="sess-r12",
+        no_publish=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_lost,
     ) == 1
-    assert r_sf.scrub_cmds and any(force for _, force in r_sf.scrub_cmds)
-    rec_sf = json.loads((tmp_path / "runs/test/scrub-fail/colab_session.json").read_text(encoding="utf-8"))
-    assert rec_sf["env_scrub_verified"] is False
-    assert rec_sf["token_possibly_resident"] is True
-    assert "CRITICAL" in capsys.readouterr().err
+    assert not any(c[0] == "pull_run_dir" for c in r_lost.calls)
+    rec_lost = json.loads((tmp_path / "runs/test/lost-before-pull/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_lost["session_lost_on_server"] is True
+    assert rec_lost["pull_skipped_session_lost"] is True
 
 
-def test_budget_overrides_keep_session_explicit_session_non_ablator_and_probe_fail_closed(
+def test_budget_overrides_keep_transfer_guards_tokenless_interrupt_reap_and_finite_validation(
     tmp_path, monkeypatch, capsys
 ):
-    monkeypatch.setenv("HF_TOKEN", "hf_budget_sec")
-    good_sess, good_hw = _good_a100_session_and_hw("sess-bud-sec")
+    import sys
+    import time
 
-    # 1. CU budget exhaustion OVERRIDES --keep-session and stops the VM.
+    good_sess = colab.ColabSessionInfo(
+        name="sess-r18", endpoint="ep", hardware="A100", shape="High-RAM", variant="GPU"
+    )
+    good_hw = colab.RemoteHardwareInfo(
+        gpu_name="NVIDIA A100-SXM4-80GB",
+        vram_mib=81920,
+        driver_version="580.82.07",
+        ram_bytes=167 * 1024**3,
+        disk_avail_gib=235.0,
+        python_version="3.13.18",
+        uv_path="/usr/local/bin/uv",
+    )
+
+    # 1. Non-finite --cu-budget / --request-timeout / --poll-seconds are rejected upfront (both pipeline & monitor).
+    for bad_val in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0):
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.run_colab_pipeline(model="org/m", cu_budget=bad_val, dry_run=True, repo_root=tmp_path)
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.monitor_remote_job(
+                _FakeRunner(session_info=good_sess, hw=good_hw),
+                "sess-r18",
+                local_log_path=tmp_path / "m.log",
+                cu_budget=bad_val,
+            )
+    for bad_to in (float("nan"), float("inf"), 0.0, -1.0):
+        with pytest.raises(ValueError, match="finite positive"):
+            colab.run_colab_pipeline(model="org/m", request_timeout=bad_to, dry_run=True, repo_root=tmp_path)
+    for bad_poll in (float("nan"), float("inf"), -0.5):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            colab.run_colab_pipeline(model="org/m", poll_seconds=bad_poll, dry_run=True, repo_root=tmp_path)
+
+    # 2. --cu-budget exhaustion OVERRIDES --keep-session and stops the VM (and upgrades unpublished weights pull).
+    monkeypatch.setenv("HF_TOKEN", "hf_r18_secret")
+
     class _KeepBudgetHitRunner(_FakeRunner):
         def __init__(self, **kw):
             super().__init__(**kw)
@@ -2602,134 +2806,391 @@ def test_budget_overrides_keep_session_explicit_session_non_ablator_and_probe_fa
 
         def usage(self):
             self.u_calls += 1
+            # 1=pre-run, 2=post-alloc, 3=post-sync_up, 4=Phase A completion -> over budget!
             bal = 1000.0 if self.u_calls <= 3 else 940.0
             return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
 
     r_kb = _KeepBudgetHitRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
-    assert colab.run_colab_pipeline(
+    rc_kb = colab.run_colab_pipeline(
         model="org/m",
-        run_dir="runs/test/budget-keep",
-        session_name="sess-bud-sec",
-        cu_budget=50.0,
+        run_dir="runs/test/r18-keep-budget",
+        session_name="sess-r18",
         keep_session=True,
+        cu_budget=50.0,
         poll_seconds=0.0,
         repo_root=tmp_path,
         runner=r_kb,
-    ) == 124
-    assert ("stop_session", "sess-bud-sec") in r_kb.calls
-    rec_kb = json.loads((tmp_path / "runs/test/budget-keep/colab_session.json").read_text(encoding="utf-8"))
+    )
+    assert rc_kb == 124
+    assert ("stop_session", "sess-r18") in r_kb.calls, "Budget exhaustion MUST override --keep-session and stop VM"
+    assert any(c[0] == "pull_run_dir" and c[3] is True for c in r_kb.calls), (
+        "Must upgrade unpublished-weights pull when budget overrides --keep-session"
+    )
+    rec_kb = json.loads((tmp_path / "runs/test/r18-keep-budget/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_kb["cu_budget_exceeded"] is True
+    assert rec_kb["cu_budget_exceeded_stage"] == "monitor"
+    assert rec_kb["bounded_weight_recovery_attempted"] is True
     assert rec_kb["keep_session_overridden_by_budget"] is True
+    assert rec_kb["session_stopped"] is True
 
-    # 2. TOCTOU allocation failure on an EXPLICIT --session name MUST NOT stop that session.
-    class _ExplicitToctouRunner(_FakeRunner):
-        def __init__(self):
-            super().__init__()
-            self._after_race = False
+    # If monitor exceeded budget and the initial bounded recovery pull ALSO hits its recovery cap,
+    # cu_budget_exceeded_stage stays "monitor" while bounded_weight_recovery_budget_exceeded is True!
+    class _KeepBudgetMonitorThenRecoveryAbortRunner(_KeepBudgetHitRunner):
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            raise colab.ColabBudgetExceededError("bounded recovery timeout reached")
 
-        def new_session(self, profile, session_name):
-            self._after_race = True
-            raise RuntimeError("session 'sess-bud-sec' already exists")
-
-        def sessions(self):
-            return [good_sess] if self._after_race else []
-
-    r_toctou = _ExplicitToctouRunner()
+    r_kb_ab = _KeepBudgetMonitorThenRecoveryAbortRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
     assert colab.run_colab_pipeline(
         model="org/m",
-        run_dir="runs/test/explicit-toctou",
-        session_name="sess-bud-sec",
+        run_dir="runs/test/r18-keep-budget-rec-abort",
+        session_name="sess-r18",
+        keep_session=True,
+        cu_budget=50.0,
         poll_seconds=0.0,
         repo_root=tmp_path,
-        runner=r_toctou,
-    ) == 1
-    assert not any(c[0] == "stop_session" for c in r_toctou.calls)
-
-    # 3. Sole non-ablator session MUST NOT be auto-selected when --session is omitted.
-    nb_sess, nb_hw = _good_a100_session_and_hw("my-personal-notebook")
-    r_nb = _DetachFakeRunner(session_info=nb_sess, hw=nb_hw)
-    with pytest.raises(RuntimeError, match="does not appear to be an ablator session"):
-        colab.colab_stop(repo_root=tmp_path, runner=r_nb)
-    assert not any(c[0] == "stop_session" for c in r_nb.calls)
-
-    # 4. Artifact probe SSH failure / exception MUST return None (unknown), never False (no weights).
-    class _ProbeErrorRunner(_FakeRunner):
-        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            return subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="ssh lost")
-
-    class _ProbeExcRunner(_FakeRunner):
-        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
-            raise RuntimeError("network down")
-
-    assert colab._probe_remote_exported_artifacts(_ProbeErrorRunner(), "s", "/x") is None
-    assert colab._probe_remote_exported_artifacts(_ProbeExcRunner(), "s", "/x") is None
-
-
-def test_remote_kernel_runner_killpg_reaps_driver_children(tmp_path):
-    import os
-    import shlex
-    import sys
-    import time
-
-    fake_pkg = tmp_path / "fake_pkgs_pg"
-    u_pg = tmp_path / "unassigned_pg.flag"
-    _install_fake_colab_pkgs(fake_pkg, u_pg)
-    remote_run_dir = tmp_path / "remote_run_pg"
-    remote_run_dir.mkdir(parents=True, exist_ok=True)
-    stubborn_pid_file = tmp_path / "stubborn.pid"
-    bs_pg = tmp_path / "bs_pg"
-    driver_stubborn = tmp_path / "driver_stubborn.sh"
-    driver_stubborn.write_text(
-        "#!/usr/bin/env bash\n"
-        f'{shlex.quote(sys.executable)} -c "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)" &\n'
-        f"echo $! > {shlex.quote(str(stubborn_pid_file))}\n"
-        "exit 0\n",
-        encoding="utf-8",
+        runner=r_kb_ab,
+    ) == 124
+    rec_kb_ab = json.loads(
+        (tmp_path / "runs/test/r18-keep-budget-rec-abort/colab_session.json").read_text(encoding="utf-8")
     )
-    driver_stubborn.chmod(0o700)
-    script_pg = colab.build_remote_kernel_runner_script(
-        remote_run_dir=str(remote_run_dir),
-        session_name="sess-pg-kill",
-        driver_script_path=str(driver_stubborn),
-        log_file=str(tmp_path / "job_pg.log"),
-        rc_file=str(tmp_path / "rc_pg"),
-        pid_file=str(tmp_path / "pid_pg"),
-        env_file=str(tmp_path / "env_pg"),
-        status_file=str(tmp_path / "st_pg.json"),
-        pull_in_progress_file=str(tmp_path / "pip_pg"),
-        pull_in_progress_dir=str(tmp_path / "pip_pg.d"),
-        pull_done_file=str(tmp_path / "pd_pg"),
-        budget_stop_file=str(bs_pg),
-        self_unassign=True,
-        self_unassign_grace_seconds=0,
-        pull_in_progress_max_seconds=0,
-    ).replace("grace_sec=15.0", "grace_sec=0.3")
-    runner_pg = tmp_path / "runner_pg.py"
-    runner_pg.write_text(script_pg, encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(fake_pkg)
-    p_pg = subprocess.run([sys.executable, str(runner_pg)], capture_output=True, text=True, env=env, timeout=15, check=False)
-    assert p_pg.returncode == 0, p_pg.stderr
-    stubborn_pid = int(stubborn_pid_file.read_text(encoding="utf-8").strip())
-    try:
-        deadline = time.monotonic() + 2.0
-        dead = False
-        while time.monotonic() < deadline:
-            try:
-                os.kill(stubborn_pid, 0)
-            except ProcessLookupError:
-                dead = True
-                break
-            try:
-                if " Z " in Path(f"/proc/{stubborn_pid}/stat").read_text(encoding="utf-8", errors="replace"):
-                    dead = True
-                    break
-            except OSError:
-                dead = True
-                break
-            time.sleep(0.05)
-        assert dead, f"driver grandchild pid={stubborn_pid} survived killpg escalation"
-    finally:
-        try:
-            os.kill(stubborn_pid, 9)
-        except OSError:
-            pass
+    assert rec_kb_ab["cu_budget_exceeded_stage"] == "monitor"
+    assert rec_kb_ab["bounded_weight_recovery_attempted"] is True
+    assert rec_kb_ab["bounded_weight_recovery_budget_exceeded"] is True
+    assert rec_kb_ab["unpublished_weights_lost_on_budget_stop"] is True
+
+    # 3a. Real subprocess abort during ColabCliRunner.sync_up and ColabCliRunner.pull_run_dir when budget_check trips.
+    real_runner = colab.ColabCliRunner()
+    monkeypatch.setattr(
+        real_runner,
+        "ssh_run",
+        lambda sess, cmd, **kw: subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "list_sync_files", lambda _p: None)
+        mp.setattr(colab, "build_rsync_up_cmd", lambda *_a, **_kw: sleep_cmd)
+        ticks = {"n": 0}
+
+        def _trip_up() -> bool:
+            ticks["n"] += 1
+            return ticks["n"] >= 3
+
+        t0 = time.monotonic()
+        with pytest.raises(colab.ColabBudgetExceededError, match="rsync upload"):
+            real_runner.sync_up(tmp_path, "sess-r18", budget_check=_trip_up, poll_interval=0.05)
+        assert (time.monotonic() - t0) < 5.0, "sync_up must promptly kill subprocess on budget abort"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(colab, "build_rsync_pull_cmd", lambda *_a, **_kw: sleep_cmd)
+        ticks_p = {"n": 0}
+
+        def _trip_pull() -> bool:
+            ticks_p["n"] += 1
+            return ticks_p["n"] >= 3
+
+        t0 = time.monotonic()
+        with pytest.raises(colab.ColabBudgetExceededError, match="rsync download"):
+            real_runner.pull_run_dir(
+                "/content/ablator/runs/x", tmp_path / "pull-abort", "sess-r18", budget_check=_trip_pull, poll_interval=0.05
+            )
+        assert (time.monotonic() - t0) < 5.0, "pull_run_dir must promptly kill subprocess on budget abort"
+
+    # 3b. Budget exceeded during sync_up aborts BEFORE launching remote driver, returns 124, overrides --keep-session.
+    class _SyncUpOverBudgetRunner(_FakeRunner):
+        def sync_up(self, local_repo, session_name, remote_repo_dir=colab.REMOTE_REPO_DIR, **kwargs):
+            self.calls.append(("sync_up", str(local_repo), session_name, remote_repo_dir))
+            assert kwargs.get("budget_check") is not None
+            assert kwargs.get("timeout") is not None
+            raise colab.ColabBudgetExceededError("rsync upload aborted: --cu-budget exceeded during transfer")
+
+    r_sup = _SyncUpOverBudgetRunner(session_info=good_sess, hw=good_hw)
+    rc_sup = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-syncup-bud",
+        session_name="sess-r18",
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_sup,
+    )
+    assert rc_sup == 124
+    assert not any(c[0] == "ssh_run_bytes" for c in r_sup.calls), "Must not launch driver after sync_up budget abort"
+    assert ("stop_session", "sess-r18") in r_sup.calls
+    rec_sup = json.loads((tmp_path / "runs/test/r18-syncup-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sup["cu_budget_exceeded"] is True
+    assert rec_sup["cu_budget_exceeded_stage"] == "sync_up"
+    assert rec_sup["keep_session_overridden_by_budget"] is True
+
+    # 3c. Successful slow pull_run_dir that crosses --cu-budget MUST detect exhaustion, return 124, and stop VM!
+    class _SlowPullCrossesBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_done = False
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            assert kwargs.get("budget_check") is not None
+            self.pull_done = True
+
+        def usage(self):
+            bal = 940.0 if self.pull_done else 999.0 if self.usage_calls > 0 else 1000.0
+            self.usage_calls += 1
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_slow_pull = _SlowPullCrossesBudgetRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_slow_pull = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-slow-pull-bud",
+        session_name="sess-r18",
+        no_publish=True,
+        keep_session=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_slow_pull,
+    )
+    assert rc_slow_pull == 124, "Slow successful download crossing --cu-budget must return 124, not 0"
+    assert ("stop_session", "sess-r18") in r_slow_pull.calls
+    pull_flags_sp = [c[3] for c in r_slow_pull.calls if c[0] == "pull_run_dir"]
+    assert pull_flags_sp == [False, True], (
+        "When --keep-session lightweight pull crosses --cu-budget with unpublished weights, "
+        "must upgrade to a bounded weight recovery pull (pull_artifacts=True) before stopping VM"
+    )
+    rec_sp = json.loads((tmp_path / "runs/test/r18-slow-pull-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_sp["cu_budget_exceeded"] is True
+    assert rec_sp["cu_budget_exceeded_stage"] == "pull_run_dir"
+    assert rec_sp["pull_upgraded_after_budget_override"] is True
+    assert rec_sp["bounded_weight_recovery_attempted"] is True
+    assert "pull_error" not in rec_sp, "Completed pull should not be recorded as a pull failure"
+
+    # 3d. Under-budget weight pull aborted by tight remaining budget transitions ONCE to bounded weight recovery pull!
+    #     - If bounded recovery succeeds, weights are recovered without pull_error and VM stops (rc=124).
+    #     - If bounded recovery ALSO aborts on budget, stops immediately (no retries), records loss, stops VM.
+    #     - If remote pipeline failed (rc=2) and recovery pull aborts on budget, preserves real exit code 2 (not 124).
+    class _UnderBudgetThenBoundedRecoveryRunner(_FakeRunner):
+        def __init__(self, *, fail_recovery: bool = False, **kw):
+            super().__init__(**kw)
+            self.pull_attempts = 0
+            self.pull_timeouts: list[float | None] = []
+            self.fail_recovery = fail_recovery
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.pull_attempts += 1
+            self.pull_timeouts.append(kwargs.get("timeout"))
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            if self.pull_attempts == 1 or self.fail_recovery:
+                raise colab.ColabBudgetExceededError("rsync download aborted: --cu-budget exceeded during transfer")
+
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if "__ABLATOR_HAS_ARTIFACTS__" in remote_cmd:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="__ABLATOR_HAS_ARTIFACTS__\n", stderr="")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        def usage(self):
+            # 1=pre-run(1000), 2=post-alloc(999), 3=post-sync_up(999), 4=job completion(950.1 -> rem=0.1 CU -> ~36s),
+            # 5+=pre_pull/recovery(950.1 -> bounded recovery has full 300s cap!).
+            self.usage_calls += 1
+            bal = 1000.0 if self.usage_calls == 1 else (999.0 if self.usage_calls <= 3 else 950.1)
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_rec_ok = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=0, fail_recovery=False)
+    rc_rec_ok = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-succeed",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_ok,
+    )
+    assert rc_rec_ok == 124
+    assert r_rec_ok.pull_attempts == 2, "Must transition ONCE from tight under-budget pull to bounded recovery pull"
+    assert r_rec_ok.pull_timeouts[0] is not None and r_rec_ok.pull_timeouts[1] is not None
+    assert r_rec_ok.pull_timeouts[1] > r_rec_ok.pull_timeouts[0], (
+        "Bounded recovery pull must receive recovery window (> tight 36s remaining normal budget)"
+    )
+    assert ("stop_session", "sess-r18") in r_rec_ok.calls
+    rec_rok = json.loads((tmp_path / "runs/test/r18-rec-pull-succeed/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_rok["cu_budget_exceeded"] is True
+    assert rec_rok["bounded_weight_recovery_attempted"] is True
+    assert "pull_error" not in rec_rok
+    assert "unpublished_weights_lost_on_budget_stop" not in rec_rok
+
+    r_rec_ab = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=0, fail_recovery=True)
+    rc_rec_ab = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-abort",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_ab,
+    )
+    assert rc_rec_ab == 124
+    assert r_rec_ab.pull_attempts == 2, "1 under-budget abort + 1 bounded recovery abort (no retries after budget abort)"
+    assert ("stop_session", "sess-r18") in r_rec_ab.calls
+    rec_ra = json.loads((tmp_path / "runs/test/r18-rec-pull-abort/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_ra["cu_budget_exceeded"] is True
+    assert rec_ra["cu_budget_exceeded_stage"] == "pull_run_dir", "First exceeded stage must not be overwritten"
+    assert rec_ra["bounded_weight_recovery_attempted"] is True
+    assert rec_ra["bounded_weight_recovery_budget_exceeded"] is True
+    assert rec_ra["unpublished_weights_lost_on_budget_stop"] is True
+    assert rec_ra.get("session_preserved_for_pull_recovery") is not True
+
+    # 3e. Final pull attempt failing with an ordinary error right after crossing --cu-budget MUST still detect
+    #     budget exhaustion (not preserve an over-budget VM!), attempt bounded weight recovery, and stop the VM!
+    class _FinalPullErrorOverBudgetRunner(_FakeRunner):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.pull_attempts = 0
+            self.over_budget = False
+
+        def pull_run_dir(
+            self, remote_run_dir, local_run_dir, session_name, *, pull_artifacts=False, **kwargs
+        ):
+            self.pull_attempts += 1
+            self.calls.append(("pull_run_dir", remote_run_dir, str(local_run_dir), pull_artifacts))
+            if self.pull_attempts == 3:
+                # Cross budget right on the 3rd (final) normal attempt and raise ordinary rsync RuntimeError!
+                self.over_budget = True
+            raise RuntimeError("transient ssh disconnect")
+
+        def usage(self):
+            bal = 940.0 if self.over_budget else (1000.0 if self.usage_calls == 0 else 999.0)
+            self.usage_calls += 1
+            return colab.ColabUsage(balance_cu=bal, rate_cu_per_hour=10.0, active_assignments=1, raw_output="")
+
+    r_fin_err = _FinalPullErrorOverBudgetRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    rc_fin_err = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-final-pull-err-bud",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_fin_err,
+    )
+    assert rc_fin_err == 124
+    assert ("stop_session", "sess-r18") in r_fin_err.calls, "Final pull failure over budget must stop VM, not preserve"
+    rec_fe = json.loads((tmp_path / "runs/test/r18-final-pull-err-bud/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_fe["cu_budget_exceeded"] is True
+    assert rec_fe["cu_budget_exceeded_stage"] == "pull_run_dir"
+    assert rec_fe["bounded_weight_recovery_attempted"] is True
+    assert rec_fe["unpublished_weights_lost_on_budget_stop"] is True
+    assert rec_fe.get("session_preserved_for_pull_recovery") is not True
+
+    # Non-zero remote job exit code (e.g. rc=2) MUST be preserved even if recovery pull aborts on budget (not masked as 124).
+    r_rec_rc2 = _UnderBudgetThenBoundedRecoveryRunner(session_info=good_sess, hw=good_hw, remote_rc=2, fail_recovery=True)
+    rc_rec_rc2 = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-rec-pull-rc2",
+        session_name="sess-r18",
+        no_publish=True,
+        cu_budget=50.0,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_rec_rc2,
+    )
+    assert rc_rec_rc2 == 2, "Non-zero remote job_rc must be preserved instead of masked as 124 on pull budget abort"
+    rec_rc2 = json.loads((tmp_path / "runs/test/r18-rec-pull-rc2/colab_session.json").read_text(encoding="utf-8"))
+    assert rec_rc2["remote_exit_code"] == 2
+    assert rec_rc2["cu_budget_exceeded"] is True
+    assert rec_rc2["unpublished_weights_lost_on_budget_stop"] is True
+
+    # 4. Interrupt (KeyboardInterrupt) during tokenless Phase A AND tokenless single-phase with --keep-session
+    #    MUST still reap the launched driver before leaving the session running!
+    for label, no_pub in (("phase-a", False), ("single-tokenless", True)):
+        class _TokenlessInterruptRunner(_FakeRunner):
+            def __init__(self, *, fail_reap: bool = False, **kw):
+                super().__init__(**kw)
+                self.reap_nonces: list[str] = []
+                self.fail_reap = fail_reap
+
+            def ssh_run_bytes(self, session_name, remote_cmd, *, force=False, timeout=None):
+                raise KeyboardInterrupt("user Ctrl-C during tokenless driver")
+
+            def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+                if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                    self.reap_nonces.append(stdin_text)
+                    if self.fail_reap:
+                        return subprocess.CompletedProcess(
+                            args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__"
+                        )
+                return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+        r_int = _TokenlessInterruptRunner(session_info=good_sess, hw=good_hw)
+        rc_int = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/r18-int-{label}",
+            session_name="sess-r18",
+            no_publish=no_pub,
+            keep_session=True,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_int,
+        )
+        assert rc_int == 130
+        assert len(r_int.reap_nonces) == 1, f"Interrupted tokenless {label} with --keep-session must reap driver"
+        assert ("stop_session", "sess-r18") not in r_int.calls
+        rec_int = json.loads((tmp_path / f"runs/test/r18-int-{label}/colab_session.json").read_text(encoding="utf-8"))
+        assert rec_int["driver_stop_verified"] is True
+
+        r_int_fail = _TokenlessInterruptRunner(session_info=good_sess, hw=good_hw, fail_reap=True)
+        capsys.readouterr()
+        rc_int_fail = colab.run_colab_pipeline(
+            model="org/m",
+            run_dir=f"runs/test/r18-int-fail-{label}",
+            session_name="sess-r18",
+            no_publish=no_pub,
+            keep_session=True,
+            poll_seconds=0.0,
+            repo_root=tmp_path,
+            runner=r_int_fail,
+        )
+        assert rc_int_fail == 130
+        err_int_fail = capsys.readouterr().err
+        assert "may still be running" in err_int_fail
+        rec_if = json.loads(
+            (tmp_path / f"runs/test/r18-int-fail-{label}/colab_session.json").read_text(encoding="utf-8")
+        )
+        assert rec_if["driver_stop_verified"] is False
+        assert rec_if["active_driver_possibly_running"] is True
+
+    # 5. Accurate log wording when publish succeeded, stop verification failed, and --keep-session is set.
+    class _KeepPublishUnverifiedStopRunner(_FakeRunner):
+        def ssh_run(self, session_name, remote_cmd, *, stdin_text=None, force=False, timeout=None):
+            if stdin_text and "__ABLATOR_REAP_CLEAN__" in stdin_text:
+                return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="__ABLATOR_REAP_SURVIVORS__")
+            return super().ssh_run(session_name, remote_cmd, stdin_text=stdin_text, force=force, timeout=timeout)
+
+    r_word = _KeepPublishUnverifiedStopRunner(session_info=good_sess, hw=good_hw, remote_rc=0)
+    capsys.readouterr()
+    rc_word = colab.run_colab_pipeline(
+        model="org/m",
+        run_dir="runs/test/r18-keep-wording",
+        session_name="sess-r18",
+        hf_token_all_phases=True,
+        keep_session=True,
+        poll_seconds=0.0,
+        repo_root=tmp_path,
+        runner=r_word,
+    )
+    assert rc_word == 1
+    err_word = capsys.readouterr().err
+    assert "retained due to --keep-session" in err_word
+    assert "stopping session 'sess-r18'" not in err_word
+
+
+# ---------------------------------------------------------------------------
+# Issue #1397: Detached Jupyter-kernel background execution & self-unassign
+# ---------------------------------------------------------------------------

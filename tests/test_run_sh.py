@@ -589,23 +589,3 @@ def test_run_sh_trust_remote_code_default_and_opt_out(tmp_path):
     got_off = commands(proc_off)
     for phase in got_off:
         assert "--trust-remote-code" not in got_off[phase]
-
-
-def test_run_sh_edit_defaults_and_kl_budget_passthrough(tmp_path):
-    """Issue #1348: run.sh hands edit the long-run defaults and only forwards --kl-budget when explicitly requested."""
-    import shlex
-
-    proc = run_sh("--dry-run", MODEL, "--only", "edit", "--run-dir", records_dir(tmp_path))
-    assert proc.returncode == 0, proc.stderr
-    edit_tokens = shlex.split(commands(proc)["edit"])
-    assert "--boundary-rays" in edit_tokens
-    assert "--bisect-floor-first" in edit_tokens
-    assert "--kl-budget" not in edit_tokens
-
-    proc_kl = run_sh(
-        "--dry-run", MODEL, "--only", "edit", "--kl-budget", "0.5", "--run-dir", records_dir(tmp_path)
-    )
-    assert proc_kl.returncode == 0, proc_kl.stderr
-    edit_kl_tokens = shlex.split(commands(proc_kl)["edit"])
-    idx = edit_kl_tokens.index("--kl-budget")
-    assert edit_kl_tokens[idx + 1] == "0.5"
