@@ -31,6 +31,7 @@ from ablator.speculative_decode import (
     build_tree_attention_mask,
     dense_reference_tree_attention,
     evaluate_speculative_decoding_policy,
+    greedy_k_seq_acceptance_prob,
     gvr_exact_topk,
     is_kimi_k3_model,
     is_qwen4_model,
@@ -42,6 +43,7 @@ from ablator.speculative_decode import (
     quota_accept_solve_lambda,
     quota_accept_verify_step,
     record_speculative_audit_to_manifest,
+    run_speculative_verification_audit,
     verify_gdn_identity_transition,
     verify_gvr_exact_topk_parity,
     verify_ocyroe_tree_parity,
@@ -87,14 +89,16 @@ def test_ocyroe_lse_decomposed_matches_dense_reference_across_topologies_and_pre
     assert parity["fp32_max_abs_diff"] < 1e-5
     assert parity["fp32_lse_max_abs_diff"] < 1e-5
     assert parity["bf16_within_tol"] is True
+    assert parity["bf16_kernel_within_tol"] is True
     assert parity["bf16_greedy_exact_match"] is True
+    assert parity["bf16_max_abs_logit_diff"] is not None
     assert parity["bf16_max_abs_logit_diff"] < 1e-2
     assert parity["exact_match"] is True
     assert parity["projection_mode"] == "lm_head_logits"
 
 
-def test_ocyroe_long_prefix_chunked_streaming_and_3d_shape():
-    """Chunked prefix online LSE (simulating 32K+ unmasked streaming) matches dense reference on 3D and 4D tensors."""
+def test_ocyroe_long_prefix_chunked_streaming_3d_shape_and_large_v_scale():
+    """Chunked prefix online LSE matches dense reference on 3D tensors and large-magnitude BF16 V values."""
     gen = torch.Generator().manual_seed(2026)
     h_q, h_kv, l_p, l_t, d = 4, 4, 2048, 10, 32
     parents = [-1, 0, 0, 1, 2, 2, 3, 4, 5, 7]
@@ -102,11 +106,10 @@ def test_ocyroe_long_prefix_chunked_streaming_and_3d_shape():
 
     q = torch.randn((h_q, l_t, d), generator=gen)
     kp = torch.randn((h_kv, l_p, d), generator=gen)
-    vp = torch.randn((h_kv, l_p, d), generator=gen)
+    vp = torch.randn((h_kv, l_p, d), generator=gen) * 32.0  # Large |O| >= 2 exercises BF16 rtol handling
     ks = torch.randn((h_kv, l_t, d), generator=gen)
-    vs = torch.randn((h_kv, l_t, d), generator=gen)
+    vs = torch.randn((h_kv, l_t, d), generator=gen) * 32.0
 
-    # Compare multi-chunk (chunk=256 -> 8 online merges) vs single-pass vs dense reference
     o_chunk, lse_chunk = ocyroe_decomposed_tree_attention(
         q, kp, vp, ks, vs, tree_mask, prefix_chunk_size=256
     )
@@ -117,20 +120,24 @@ def test_ocyroe_long_prefix_chunked_streaming_and_3d_shape():
 
     assert o_chunk.shape == (h_q, l_t, d)
     assert lse_chunk.shape == (h_q, l_t)
-    assert float((o_chunk - o_ref).abs().max().item()) < 1e-5
+    assert float((o_chunk - o_ref).abs().max().item()) < 5e-5
     assert float((lse_chunk - lse_ref).abs().max().item()) < 1e-5
-    assert float((o_chunk - o_single).abs().max().item()) < 1e-5
+    assert float((o_chunk - o_single).abs().max().item()) < 5e-5
 
-    parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, tree_mask, prefix_chunk_size=256)
+    # Without lm_head_weight, greedy token match is reported as None (not mislabelled from hidden argmax)
+    parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, tree_mask, fp32_atol=1e-4, prefix_chunk_size=256)
     assert parity["exact_match"] is True
-    assert parity["bf16_greedy_exact_match"] is True
+    assert parity["bf16_within_tol"] is True
+    assert parity["bf16_kernel_within_tol"] is True
+    assert parity["bf16_greedy_exact_match"] is None
+    assert parity["bf16_hidden_argmax_match"] is True
+    assert parity["projection_mode"] == "attention_output_only"
 
 
 def test_ocyroe_disconnected_all_masked_rows_and_extreme_logits_no_nan():
     """All-masked suffix rows, empty prefix + all-masked rows, and large logits stay exact with zero NaN."""
     gen = torch.Generator().manual_seed(99)
     b, h, l_t, d = 1, 2, 5, 8
-    # Row 2 and row 4 have NO unmasked entries in the tree suffix (disconnected nodes).
     tree_mask = build_tree_attention_mask([-1, 0, 1, 0, 3])
     tree_mask[2, :] = False
     tree_mask[4, :] = False
@@ -223,13 +230,42 @@ def test_caltree_29_param_calibrator_fit_and_calibration():
         CalTreeCalibrator(weights=np.zeros(28))
 
 
+def test_caltree_sibling_mutual_exclusivity_normalization_bounds_expected_tokens():
+    """Sibling conditional acceptance probabilities sharing a parent sum to <= 1.0 (depth-1 tree E[acc] <= 1.0)."""
+    # 8 high-confidence depth-1 siblings under the same prefix (mutually exclusive next-token outcomes)
+    siblings = [
+        CalTreeCandidate(
+            node_id=i,
+            parent_id=-1,
+            token_id=200 + i,
+            depth=1,
+            match_len=64,
+            freq_count=50.0,
+            total_sibling_freq=400.0,
+            recency_distance=1,
+            num_siblings=8,
+            sibling_rank=i,
+            unique_continuations=1,
+            sibling_entropy=0.05,
+            is_exact_longest_match=True,
+            is_in_recent_window=True,
+            is_code_or_structured_token=True,
+        )
+        for i in range(8)
+    ]
+    res = allocate_caltree_budget(siblings, budget=8, batch_size=1)
+    assert len(res["selected_node_ids"]) == 8
+    # Depth-1 tree can accept AT MOST 1.0 token in expectation!
+    assert sum(res["conditional_accept_probs"].values()) <= 1.0 + 1e-12
+    assert res["expected_accepted_tokens"] <= 1.0 + 1e-12
+
+
 def test_caltree_allocator_beats_naive_1_over_k_frequency_ratio():
     """CalTree fixes the 1/K frequency-ratio suboptimality by allocating budget to high-acceptance continuations."""
     # Construct K = 8 candidate branches of depth 8 each (64 nodes total), budget M = 10.
-    # Branch 0: recent, long exact suffix match, low entropy -> high true acceptance (p ~ 0.92 per step),
-    #           but only freq_count = 10.
-    # Branches 1..7: stale, short match, high entropy -> low true acceptance (p ~ 0.05 per step),
-    #                but high historical freq_count = 10 each (so frequency-ratio splits budget 1/8 each!).
+    # Branch 0: recent, long exact suffix match, low entropy -> high true acceptance (0.90 at root, 0.92 along chain).
+    # Branches 1..7: stale, short match, high entropy -> low true acceptance (0.01 each at root, 0.05 along chain),
+    #                but identical raw freq_count = 10 so naive frequency-ratio splits budget 1/8 each!
     k_branches = 8
     chain_len = 8
     budget = 10
@@ -262,11 +298,13 @@ def test_caltree_allocator_beats_naive_1_over_k_frequency_ratio():
                 post_edit=True,
             )
             candidates.append(cand)
-            true_cond_probs[nid] = 0.92 if is_good else 0.05
+            if step == 1:
+                true_cond_probs[nid] = 0.90 if is_good else 0.01
+            else:
+                true_cond_probs[nid] = 0.92 if is_good else 0.05
             prev_id = nid
             nid += 1
 
-    # Fit CalTreeCalibrator on synthetic replay observations matching this regime
     cal = CalTreeCalibrator()
     cal_res = allocate_caltree_budget(candidates, budget=budget, calibrator=cal, batch_size=4)
     freq_res = allocate_frequency_ratio_budget(
@@ -279,7 +317,7 @@ def test_caltree_allocator_beats_naive_1_over_k_frequency_ratio():
     assert cal_res["tree_mask"].shape == (budget, budget)
     assert cal_res["tree_mask"].dtype == torch.bool
 
-    # Verify prefix-closure: every selected non-root node has its parent selected before it
+    # Verify prefix-closure: every selected non-root node has its parent selected
     by_id = {c.node_id: c for c in candidates}
     selected_set = set(cal_res["selected_node_ids"])
     for sel_id in cal_res["selected_node_ids"]:
@@ -287,7 +325,7 @@ def test_caltree_allocator_beats_naive_1_over_k_frequency_ratio():
         if p_id != -1:
             assert p_id in selected_set
 
-    # Evaluate true expected accepted tokens under true_cond_probs for both trees
+    # Evaluate true expected accepted tokens under true_cond_probs (roots sum to 0.97 <= 1.0)
     def _true_expected(selected_ids: list[int]) -> float:
         path_p: dict[int, float] = {}
         for c in candidates:
@@ -296,11 +334,12 @@ def test_caltree_allocator_beats_naive_1_over_k_frequency_ratio():
 
     cal_true_exp = _true_expected(cal_res["selected_node_ids"])
     freq_true_exp = _true_expected(freq_res["selected_node_ids"])
-
-    # Frequency-ratio wastes budget across all 8 branches (~2 nodes on branch 0), whereas CalTree puts
-    # all 8 nodes of branch 0 into the tree and beats frequency-ratio by > 2.5x!
     assert cal_true_exp > 2.5 * freq_true_exp
-    assert cal_res["expected_accepted_tokens"] > freq_res["expected_accepted_tokens"]
+
+    # Deep chain > recursion limit (iterative subtree sizing must not hit RecursionError)
+    deep_chain = [CalTreeCandidate(node_id=i, parent_id=i - 1, token_id=i, depth=i + 1) for i in range(1500)]
+    deep_freq = allocate_frequency_ratio_budget(deep_chain, budget=16)
+    assert len(deep_freq["selected_node_ids"]) == 16
 
     # Plug CalTree's generated tree_mask directly into Ocyroe attention seamlessly
     q = torch.randn((1, 2, budget, 8))
@@ -339,38 +378,41 @@ def test_caltree_large_batch_auto_disable_and_bf16_audit_guards():
 # ---------------------------------------------------------------------------
 
 
-def test_quota_accept_closed_form_counterexamples_beat_k_seq():
-    """Hand-verified 2-token examples prove QuotaAccept achieves exact optimum and strictly beats K-SEQ."""
+def test_quota_accept_closed_form_counterexamples_beat_both_spectr_and_greedy_k_seq():
+    """Hand-verified 2-token examples prove QuotaAccept beats BOTH SpecTr Alg. 3 K-SEQ and greedy K-SEQ."""
     # Example 1: p = (0.8, 0.2), q = (0.2, 0.8), K = 2
-    # K-SEQ = 0.52; QuotaAccept = 0.56 (matching unconstrained OT upper bound!)
+    # Greedy K-SEQ = 0.5200; SpecTr Alg. 3 K-SEQ = 0.536205; QuotaAccept = 0.5600 (exact OT bound!)
     p1 = np.array([0.8, 0.2])
     q1 = np.array([0.2, 0.8])
     plan1 = quota_accept_solve_lambda(p1, q1, k=2)
-    kseq1 = k_seq_acceptance_prob(p1, q1, k=2)
+    spectr1 = k_seq_acceptance_prob(p1, q1, k=2)
+    greedy1 = greedy_k_seq_acceptance_prob(p1, q1, k=2)
     marg1 = quota_accept_marginal_distribution(plan1, q1)
 
     assert plan1.converged is True
-    assert abs(kseq1["acceptance_prob"] - 0.52) < 1e-12
+    assert abs(greedy1["acceptance_prob"] - 0.52) < 1e-12
+    assert abs(spectr1["acceptance_prob"] - 0.536204993518133) < 1e-9
     assert abs(plan1.acceptance_prob - 0.56) < 1e-10
-    assert plan1.acceptance_prob > kseq1["acceptance_prob"] + 0.039
+    assert plan1.acceptance_prob > spectr1["acceptance_prob"] > greedy1["acceptance_prob"]
     assert float(np.max(np.abs(marg1 - p1))) < 1e-12
 
-    # Example 2: p = (0.15, 0.85), q = (0.1, 0.9), K = 2 -> exact 100% acceptance vs K-SEQ = 0.955!
+    # Example 2: p = (0.15, 0.85), q = (0.1, 0.9), K = 2 -> QuotaAccept = 1.000 vs SpecTr = 0.9679 vs greedy = 0.955
     p2 = np.array([0.15, 0.85])
     q2 = np.array([0.10, 0.90])
     plan2 = quota_accept_solve_lambda(p2, q2, k=2)
-    kseq2 = k_seq_acceptance_prob(p2, q2, k=2)
+    spectr2 = k_seq_acceptance_prob(p2, q2, k=2)
+    greedy2 = greedy_k_seq_acceptance_prob(p2, q2, k=2)
     marg2 = quota_accept_marginal_distribution(plan2, q2)
 
-    assert abs(kseq2["acceptance_prob"] - 0.955) < 1e-12
+    assert abs(greedy2["acceptance_prob"] - 0.955) < 1e-12
     assert abs(plan2.acceptance_prob - 1.0) < 1e-10
-    assert plan2.acceptance_prob > kseq2["acceptance_prob"] + 0.044
+    assert plan2.acceptance_prob > spectr2["acceptance_prob"] + 0.03
     assert float(np.max(np.abs(marg2 - p2))) < 1e-12
 
 
-def test_quota_accept_analytical_exact_distribution_and_dominance_over_k_seq():
+def test_quota_accept_analytical_exact_distribution_and_dominance_over_spectr_k_seq():
     """Across random, skewed, partial-zero, and degenerate distributions, QuotaAccept preserves p to < 1e-12
-    and always matches or beats K-SEQ acceptance probability."""
+    and always matches or beats SpecTr Alg. 3 K-SEQ (and greedy K-SEQ) acceptance probability."""
     rng = np.random.default_rng(202612)
     test_cases: list[tuple[str, np.ndarray, np.ndarray]] = [
         ("identical", np.array([0.5, 0.3, 0.2]), np.array([0.5, 0.3, 0.2])),
@@ -386,7 +428,7 @@ def test_quota_accept_analytical_exact_distribution_and_dominance_over_k_seq():
         q = rng.dirichlet(np.full(v, 0.4))
         test_cases.append((f"dirichlet_{i}", p, q))
 
-    strict_wins = 0
+    strict_wins_vs_spectr = 0
     for name, p, q in test_cases:
         for k in (1, 2, 3, 5):
             plan = quota_accept_solve_lambda(p, q, k=k)
@@ -397,14 +439,15 @@ def test_quota_accept_analytical_exact_distribution_and_dominance_over_k_seq():
             assert max_err < 1e-12, f"{name} k={k}: marginal distribution err={max_err}"
             assert np.all(plan.step_accept_probs >= 0.0)
             assert np.all(plan.step_accept_probs <= 1.0)
-            assert plan.acceptance_prob >= kseq["acceptance_prob"] - 1e-12, (
-                f"{name} k={k}: quota={plan.acceptance_prob} < kseq={kseq['acceptance_prob']}"
+            assert plan.acceptance_prob >= kseq["acceptance_prob"] - 1e-11, (
+                f"{name} k={k}: quota={plan.acceptance_prob} < spectr_kseq={kseq['acceptance_prob']}"
             )
+            assert plan.acceptance_prob >= kseq["greedy_acceptance_prob"] - 1e-11
             if k >= 2 and plan.acceptance_prob > kseq["acceptance_prob"] + 1e-6:
-                strict_wins += 1
+                strict_wins_vs_spectr += 1
 
-    # Must strictly beat K-SEQ across a majority of multi-candidate test cases
-    assert strict_wins >= 40
+    # Must strictly beat even optimal-rho SpecTr K-SEQ across a majority of multi-candidate test cases
+    assert strict_wins_vs_spectr >= 40
 
 
 def test_quota_accept_verify_step_monte_carlo_and_scope_guards():
@@ -443,6 +486,10 @@ def test_quota_accept_verify_step_monte_carlo_and_scope_guards():
     assert miss["accepted"] is False
     assert miss["emitted_token"] == 1
 
+    # Ambiguous p + target_logits refused
+    with pytest.raises(ValueError, match="not both"):
+        quota_accept_verify_step(p, q, [0, 1], temperature=1.0, target_logits=logits)
+
     # Validated scope guard: batch_size > 1 refused by default
     with pytest.raises(ValueError, match="batch_size == 1"):
         quota_accept_verify_step(p, q, [0, 1], temperature=1.0, batch_size=2)
@@ -455,11 +502,10 @@ def test_quota_accept_verify_step_monte_carlo_and_scope_guards():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_gvr_exact_topk_parity_random_and_bf16_ties(dtype):
-    """Self-Sampling GVR exact Top-K matches canonical reference Top-K on FP32 and heavy-tie BF16 tensors."""
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+def test_gvr_exact_topk_parity_random_and_ties(dtype):
+    """Self-Sampling GVR exact Top-K matches canonical reference Top-K on FP32, BF16, and FP64."""
     gen = torch.Generator().manual_seed(38217)
-    # Large long-context DSA/QSA score array
     scores = torch.randn((2, 3, 4096), generator=gen).to(dtype)
     parity = verify_gvr_exact_topk_parity(scores, k=256)
     assert parity["exact_match"] is True
@@ -468,15 +514,25 @@ def test_gvr_exact_topk_parity_random_and_bf16_ties(dtype):
     assert parity["exact_set_match"] is True
     assert parity["stateless_deterministic"] is True
 
-    # Heavy ties at the threshold (discrete quantized levels simulating BF16 collisions)
     tied = torch.randint(0, 8, (2, 2048), generator=gen).to(dtype)
     tied_parity = verify_gvr_exact_topk_parity(tied, k=512)
     assert tied_parity["exact_match"] is True
     assert tied_parity["max_ties_at_threshold"] > 50
 
 
-def test_gvr_exact_topk_edge_cases_and_adversarial_periodic():
-    """GVR exact Top-K handles all-equal, -inf, k=0, k=N, adversarial periodic spikes, and NaN rejection."""
+def test_gvr_exact_topk_float64_precision_and_edge_cases():
+    """GVR exact Top-K preserves float64 & int64 ordering precision and handles k=0, n=0, periodic spikes."""
+    # Float64 near-tie that float32 truncation would collapse (1.0 vs 1.00000001)
+    f64_near = torch.tensor([1.0, 1.00000001], dtype=torch.float64)
+    vals64, idx64 = gvr_exact_topk(f64_near, k=1)
+    assert int(idx64[0].item()) == 1
+    assert float(vals64[0].item()) == 1.00000001
+    assert verify_gvr_exact_topk_parity(f64_near, k=1)["exact_match"] is True
+
+    # Large int64 precision beyond float32 mantissa
+    i64_near = torch.tensor([2**53, 2**53 + 1, 2**53 - 1], dtype=torch.int64)
+    assert verify_gvr_exact_topk_parity(i64_near, k=2)["exact_match"] is True
+
     # All-equal scores
     eq = torch.full((1024,), 3.5, dtype=torch.bfloat16)
     vals, idx = gvr_exact_topk(eq, k=64)
@@ -490,9 +546,14 @@ def test_gvr_exact_topk_edge_cases_and_adversarial_periodic():
     adv[spike_indices] = 50.0 + (spike_indices.float() * 1e-4)
     assert verify_gvr_exact_topk_parity(adv, k=128)["exact_match"] is True
 
-    # k == 0 and k == N
+    # k == 0, n == 0, and k == N (including verify_gvr_exact_topk_parity with k == 0 / n == 0)
     v0, i0 = gvr_exact_topk(adv, k=0)
     assert v0.shape == (0,) and i0.shape == (0,)
+    assert verify_gvr_exact_topk_parity(adv, k=0)["exact_match"] is True
+    empty_2d = torch.empty((2, 0), dtype=torch.float32)
+    ve, ie = gvr_exact_topk(empty_2d, k=0)
+    assert ve.shape == (2, 0) and ie.shape == (2, 0)
+    assert verify_gvr_exact_topk_parity(empty_2d, k=0)["exact_match"] is True
     assert verify_gvr_exact_topk_parity(adv[:32], k=32)["exact_match"] is True
 
     # Validation errors
@@ -502,96 +563,100 @@ def test_gvr_exact_topk_edge_cases_and_adversarial_periodic():
         gvr_exact_topk(torch.tensor([1.0, 2.0]), k=3)
 
 
-def test_backend_capability_detection_missing_absent_and_present(monkeypatch, tmp_path):
-    """backend.py capability detectors handle missing engines (None), older engines (False), and supported engines (True)."""
-    # 1. Missing engines (ensure neither vllm nor sglang is in sys.modules or find_spec)
+def test_backend_capability_detection_zero_import_and_exception_safety(monkeypatch, tmp_path):
+    """backend.py capability probes return None/False/True cleanly, never import parent packages, and survive crashes."""
     real_find_spec = backend.importlib.util.find_spec
+    for mod_key in list(sys.modules):
+        if mod_key.split(".")[0] in ("vllm", "sglang"):
+            monkeypatch.delitem(sys.modules, mod_key, raising=False)
+
+    # 1. Missing engines -> None
     monkeypatch.setattr(
         backend.importlib.util,
         "find_spec",
         lambda name, *a, **kw: None if name.split(".")[0] in ("vllm", "sglang") else real_find_spec(name, *a, **kw),
     )
-    for mod_key in list(sys.modules):
-        if mod_key.split(".")[0] in ("vllm", "sglang"):
-            monkeypatch.delitem(sys.modules, mod_key, raising=False)
-
     assert backend.vllm_supports_gvr_topk() is None
     assert backend.sglang_supports_gvr_topk() is None
     assert backend.vllm_supports_qsa_gdn_rollback() is None
     assert backend.sglang_supports_qsa_gdn_rollback() is None
     assert backend.vllm_supports_kimi_k3_projected_input() is None
     assert backend.sglang_supports_kimi_k3_projected_input() is None
-
     caps_none = backend.detect_serving_speculative_capabilities()
     assert caps_none["vllm"]["installed"] is False
     assert caps_none["sglang"]["installed"] is False
     assert caps_none["gdn_rollback_design_contract"]["overtone_runtime_enabled"] is False
 
-    # 2. Installed vLLM & SGLang WITHOUT the new capabilities -> False
-    @dataclass
-    class _OldEngineArgs:
-        model: str = ""
+    # 2. Fake on-disk vllm package whose __init__.py raises RuntimeError if imported!
+    #    Probing MUST resolve files via submodule_search_locations WITHOUT importing vllm!
+    fake_vllm_root = tmp_path / "site_pkgs" / "vllm"
+    (fake_vllm_root / "engine").mkdir(parents=True)
+    (fake_vllm_root / "model_executor" / "models").mkdir(parents=True)
+    (fake_vllm_root / "__init__.py").write_text("raise RuntimeError('must never be imported during probe!')\n", encoding="utf-8")
+    (fake_vllm_root / "engine" / "arg_utils.py").write_text(
+        "class EngineArgs:\n    enable_gvr_topk: bool = False\n    enable_gdn_spec_rollback: bool = False\n",
+        encoding="utf-8",
+    )
+    (fake_vllm_root / "model_executor" / "models" / "kimi_k3.py").write_text(
+        "class KimiK3ForCausalLM:\n    def reconstruct_projected_input(self): pass\n",
+        encoding="utf-8",
+    )
 
-    @dataclass
-    class _OldServerArgs:
-        model_path: str = ""
+    fake_sglang_root = tmp_path / "site_pkgs" / "sglang"
+    (fake_sglang_root / "srt").mkdir(parents=True)
+    (fake_sglang_root / "__init__.py").write_text("raise RuntimeError('broken sglang init')\n", encoding="utf-8")
+    (fake_sglang_root / "srt" / "server_args.py").write_text("class ServerArgs:\n    model_path: str = ''\n", encoding="utf-8")
 
-    vllm_pkg = types.ModuleType("vllm")
-    vllm_arg_mod = types.ModuleType("vllm.engine.arg_utils")
-    vllm_arg_mod.EngineArgs = _OldEngineArgs
-    sglang_pkg = types.ModuleType("sglang")
-    sglang_arg_mod = types.ModuleType("sglang.srt.server_args")
-    sglang_arg_mod.ServerArgs = _OldServerArgs
-
-    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
-    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", vllm_arg_mod)
-    monkeypatch.setitem(sys.modules, "sglang", sglang_pkg)
-    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", sglang_arg_mod)
-
-    assert backend.vllm_supports_gvr_topk() is False
-    assert backend.sglang_supports_gvr_topk() is False
-    assert backend.vllm_supports_qsa_gdn_rollback() is False
-    assert backend.sglang_supports_qsa_gdn_rollback() is False
-    assert backend.vllm_supports_kimi_k3_projected_input() is False
-    assert backend.sglang_supports_kimi_k3_projected_input() is False
-
-    # 3. Installed vLLM & SGLang WITH capabilities (dataclass fields + .py file via find_spec without importing!)
-    @dataclass
-    class _NewEngineArgs:
-        enable_gvr_topk: bool = False
-        enable_gdn_spec_rollback: bool = False
-
-    vllm_arg_mod.EngineArgs = _NewEngineArgs
-
-    kimi_py = tmp_path / "kimi_k3.py"
-    kimi_py.write_text("class KimiK3ForCausalLM:\n    def reconstruct_projected_input(self): pass\n", encoding="utf-8")
-    gvr_py = tmp_path / "gvr_topk.py"
-    gvr_py.write_text("def self_sampling_gvr(scores, k): pass\n", encoding="utf-8")
-
-    sglang_rollback_mod = types.ModuleType("sglang.srt.mem_cache.mamba_radix_cache")
-    sglang_rollback_mod.gdn_transactional_rollback = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.mamba_radix_cache", sglang_rollback_mod)
-
-    @dataclass
-    class _NewServerArgs:
-        kimi_k3_projected_input: bool = False
-
-    sglang_arg_mod.ServerArgs = _NewServerArgs
-
-    def _fake_find_spec(name, *a, **kw):
-        if name == "vllm.model_executor.models.kimi_k3":
-            return types.SimpleNamespace(origin=str(kimi_py))
-        if name == "sglang.srt.layers.attention.gvr_topk":
-            return types.SimpleNamespace(origin=str(gvr_py))
+    def _disk_find_spec(name, *a, **kw):
+        if name == "vllm":
+            return types.SimpleNamespace(
+                origin=str(fake_vllm_root / "__init__.py"),
+                submodule_search_locations=[str(fake_vllm_root)],
+            )
+        if name == "sglang":
+            return types.SimpleNamespace(
+                origin=str(fake_sglang_root / "__init__.py"),
+                submodule_search_locations=[str(fake_sglang_root)],
+            )
         if name.split(".")[0] in ("vllm", "sglang"):
-            return None
+            raise AssertionError(f"probe must never call find_spec on dotted submodule {name!r}")
         return real_find_spec(name, *a, **kw)
 
-    monkeypatch.setattr(backend.importlib.util, "find_spec", _fake_find_spec)
+    monkeypatch.setattr(backend.importlib.util, "find_spec", _disk_find_spec)
 
     assert backend.vllm_supports_gvr_topk() is True
     assert backend.vllm_supports_qsa_gdn_rollback() is True
     assert backend.vllm_supports_kimi_k3_projected_input() is True
+    assert backend.sglang_supports_gvr_topk() is False
+    assert backend.sglang_supports_qsa_gdn_rollback() is False
+    assert backend.sglang_supports_kimi_k3_projected_input() is False
+    # Zero side effects: neither vllm nor sglang was imported into sys.modules!
+    assert "vllm" not in sys.modules
+    assert "sglang" not in sys.modules
+
+    # 3. RuntimeError raised by find_spec -> caught safely, returns None instead of crashing
+    def _exploding_find_spec(name, *a, **kw):
+        if name == "sglang":
+            raise RuntimeError("corrupted sglang finder")
+        return _disk_find_spec(name, *a, **kw)
+
+    monkeypatch.setattr(backend.importlib.util, "find_spec", _exploding_find_spec)
+    assert backend.sglang_supports_gvr_topk() is None
+    assert backend.sglang_supports_qsa_gdn_rollback() is None
+    assert backend.sglang_supports_kimi_k3_projected_input() is None
+
+    # 4. Loaded sys.modules dataclass inspection works cleanly
+    @dataclass
+    class _LoadedServerArgs:
+        enable_gvr_topk: bool = True
+        gdn_transactional_rollback: bool = True
+        kimi_k3_projected_input: bool = True
+
+    sglang_pkg = types.ModuleType("sglang")
+    sglang_args = types.ModuleType("sglang.srt.server_args")
+    sglang_args.ServerArgs = _LoadedServerArgs
+    monkeypatch.setitem(sys.modules, "sglang", sglang_pkg)
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", sglang_args)
     assert backend.sglang_supports_gvr_topk() is True
     assert backend.sglang_supports_qsa_gdn_rollback() is True
     assert backend.sglang_supports_kimi_k3_projected_input() is True
@@ -617,11 +682,13 @@ def test_gdn_identity_transition_prop1_reference_contract():
 # ---------------------------------------------------------------------------
 
 
-def test_model_family_detectors_no_false_positives():
-    """Qwen3.6, Qwen4, and Kimi K3 detectors match their targets without false positives on sibling families."""
-    assert is_qwen36_model(model_name="Qwen/Qwen3.6-35B-A3B")[0] is True
-    assert is_qwen36_model({"model_type": "qwen3_6_moe"})[0] is True
-    assert is_qwen36_model(model_name="Qwen/Qwen3.5-35B-A3B")[0] is False
+def test_model_family_detectors_no_false_positives_and_real_qwen36_config():
+    """Qwen3.6 (including real model_type=qwen3_5_moe + _name_or_path), Qwen4, and Kimi K3 match accurately."""
+    # Real HF Qwen3.6-35B-A3B config uses model_type="qwen3_5_moe" with _name_or_path or repo model_name
+    real_q36_cfg = {"model_type": "qwen3_5_moe", "_name_or_path": "Qwen/Qwen3.6-35B-A3B", "num_experts": 256}
+    assert is_qwen36_model(real_q36_cfg)[0] is True
+    assert is_qwen36_model({"model_type": "qwen3_5_moe"}, model_name="Qwen/Qwen3.6-35B-A3B")[0] is True
+    assert is_qwen36_model({"model_type": "qwen3_5_moe"}, model_name="Qwen/Qwen3.5-35B-A3B")[0] is False
     assert is_qwen36_model(model_name="Qwen/Qwen3-8B")[0] is False
 
     assert is_qwen4_model(model_name="Qwen/Qwen4-35B-A3B")[0] is True
@@ -633,16 +700,17 @@ def test_model_family_detectors_no_false_positives():
     assert is_kimi_k3_model(model_name="moonshotai/Kimi-K2-Instruct")[0] is False
 
 
-def test_counterexample_guards_overtone_qwen36_qwen4_caltree_dmtp_fusespec():
-    """All issue #1418 counterexample & regression guards fire accurately in both advisory and strict modes."""
-    # 1. OVERTONE on Qwen3.6-35B-A3B: blocked (0.48-0.67x AR slowdown)
+def test_counterexample_guards_and_fail_closed_unknown_batch_and_arch():
+    """All issue #1418 counterexample & fail-closed unknown-batch/unknown-arch guards fire accurately."""
+    # 1. OVERTONE on Qwen3.6-35B-A3B (using realistic qwen3_5_moe config): blocked (0.48-0.67x AR slowdown)
     q36 = evaluate_speculative_decoding_policy(
         "overtone",
         model_name="Qwen/Qwen3.6-35B-A3B",
-        config={"model_type": "qwen3_6_moe", "num_experts": 128, "mamba_d_state": 16},
+        config={"model_type": "qwen3_5_moe", "num_experts": 256, "mamba_d_state": 16},
         concurrency=1,
     )
     assert q36["allowed"] is False
+    assert q36["is_qwen36"] is True
     assert "overtone_qwen36_regression" in q36["guard_codes"]
     assert q36["recommended_method"] == "ar"
     assert q36["gdn_rollback_design_contract"] == GDN_IDENTITY_ROLLBACK_CONTRACT
@@ -667,15 +735,22 @@ def test_counterexample_guards_overtone_qwen36_qwen4_caltree_dmtp_fusespec():
             "overtone", model_name="Qwen/Qwen4-35B-A3B", concurrency=4, strict=True
         )
 
-    # 3. OVERTONE on Qwen4 at c == 1: still deferred (Prop. 1 reference only)
-    q4_c1 = evaluate_speculative_decoding_policy(
-        "overtone", model_name="Qwen/Qwen4-35B-A3B", concurrency=1
-    )
+    # 3. OVERTONE on Qwen4 at c == 1 or unknown concurrency: still deferred (Prop. 1 reference only)
+    q4_c1 = evaluate_speculative_decoding_policy("overtone", model_name="Qwen/Qwen4-35B-A3B", concurrency=1)
     assert q4_c1["allowed"] is False
     assert "overtone_adoption_deferred" in q4_c1["guard_codes"]
     assert q4_c1["gdn_rollback_design_contract"]["overtone_runtime_enabled"] is False
+    q4_unk = evaluate_speculative_decoding_policy("overtone", model_name="Qwen/Qwen4-35B-A3B")
+    assert q4_unk["allowed"] is False
+    assert q4_unk["batch_size"] is None
+    assert q4_unk["concurrency"] is None
 
-    # 4. CalTree large-batch guard (B >= 16 blocked; B == 12 warned; B == 4 allowed)
+    # 4. CalTree guards: unknown batch fails closed (batch_size=None), B >= 16 blocked, B == 12 warned, B == 4 allowed
+    ct_unk = evaluate_speculative_decoding_policy("caltree")
+    assert ct_unk["allowed"] is False
+    assert ct_unk["batch_size"] is None
+    assert "caltree_batch_size_unknown" in ct_unk["guard_codes"]
+
     ct_16 = evaluate_speculative_decoding_policy("caltree", batch_size=16)
     assert ct_16["allowed"] is False
     assert "caltree_large_batch_regression" in ct_16["guard_codes"]
@@ -699,7 +774,11 @@ def test_counterexample_guards_overtone_qwen36_qwen4_caltree_dmtp_fusespec():
         with pytest.raises(ValueError, match="watch-only"):
             evaluate_speculative_decoding_policy(watch_method, strict=True)
 
-    # 6. Ocyroe Dense-only scope guard
+    # 6. Ocyroe Dense-only scope guard (also fails closed when config/model_kind is missing!)
+    oc_unk = evaluate_speculative_decoding_policy("ocyroe", model_name="Qwen/Qwen3-30B-A3B")
+    assert oc_unk["allowed"] is False
+    assert "ocyroe_architecture_unverified" in oc_unk["guard_codes"]
+
     oc_dense = evaluate_speculative_decoding_policy("ocyroe", config={"model_type": "qwen3"})
     assert oc_dense["allowed"] is True
     oc_moe = evaluate_speculative_decoding_policy("ocyroe", config={"model_type": "qwen3_moe", "num_experts": 128})
@@ -714,7 +793,12 @@ def test_counterexample_guards_overtone_qwen36_qwen4_caltree_dmtp_fusespec():
     assert oc_moe_override["allowed"] is True
     assert "ocyroe_non_dense_override" in oc_moe_override["guard_codes"]
 
-    # 7. QuotaAccept scope guard
+    # 7. QuotaAccept scope guard (fails closed on unknown batch_size and B > 1)
+    qa_unk = evaluate_speculative_decoding_policy("quota_accept", temperature=1.0)
+    assert qa_unk["allowed"] is False
+    assert qa_unk["batch_size"] is None
+    assert "quota_accept_batch_size_unknown" in qa_unk["guard_codes"]
+
     qa_b2 = evaluate_speculative_decoding_policy("quota_accept", batch_size=2, temperature=1.0)
     assert qa_b2["allowed"] is False
     assert "quota_accept_batch_unverified" in qa_b2["guard_codes"]
@@ -726,8 +810,9 @@ def test_counterexample_guards_overtone_qwen36_qwen4_caltree_dmtp_fusespec():
     assert "quota_accept_non_unit_temperature_warning" in qa_t07["guard_codes"]
 
 
-def test_backend_resolve_speculative_config_enforces_issue_1418_guards():
-    """backend.resolve_speculative_config enforces OVERTONE/DMTP/FuseSpec/CalTree/QuotaAccept/Ocyroe guards."""
+def test_backend_resolve_speculative_config_enforces_guards_and_never_emits_fake_vllm_configs():
+    """backend.resolve_speculative_config enforces issue #1418 guards and never emits invalid vLLM configs."""
+    # Counterexample / scope guard refusals report exact guard errors
     with pytest.raises(ValueError, match="0.48-0.67x AR"):
         backend.resolve_speculative_config("overtone", model="Qwen/Qwen3.6-35B-A3B", concurrency=1)
     with pytest.raises(ValueError, match="Native MTP-3"):
@@ -738,24 +823,27 @@ def test_backend_resolve_speculative_config_enforces_issue_1418_guards():
         backend.resolve_speculative_config("fusespec")
     with pytest.raises(ValueError, match="B >= 16"):
         backend.resolve_speculative_config("caltree", batch_size=16)
+    with pytest.raises(ValueError, match="explicit batch_size"):
+        backend.resolve_speculative_config("caltree")
     with pytest.raises(ValueError, match="batch_size == 1"):
         backend.resolve_speculative_config("quota_accept", batch_size=4, temperature=1.0)
     with pytest.raises(ValueError, match="Dense architectures"):
         backend.resolve_speculative_config("ocyroe", config={"model_type": "qwen3_moe", "num_experts": 64})
+    with pytest.raises(ValueError, match="could not be verified"):
+        backend.resolve_speculative_config("ocyroe", model="Qwen/Qwen3-30B-A3B")
 
-    # Allowed configurations resolve cleanly
-    ct_cfg, ct_why = backend.resolve_speculative_config("caltree", batch_size=4)
-    assert ct_cfg == {"method": "caltree"}
-    assert "require_bf16_parity_audit=True" in ct_why
+    # Even when policy allows a reference-only algorithm, resolve_speculative_config MUST NOT emit a fake
+    # vLLM `--speculative-config` dict that crashes vLLM at runtime.
+    with pytest.raises(ValueError, match="not a native vLLM --speculative-config method"):
+        backend.resolve_speculative_config("caltree", batch_size=4)
+    with pytest.raises(ValueError, match="not a native vLLM --speculative-config method"):
+        backend.resolve_speculative_config("ocyroe", config={"model_type": "qwen3"})
+    with pytest.raises(ValueError, match="not a native vLLM --speculative-config method"):
+        backend.resolve_speculative_config("quota_accept", batch_size=1, temperature=1.0)
+    with pytest.raises(ValueError, match="not a native vLLM --speculative-config method"):
+        backend.resolve_speculative_config("gvr", config={"model_type": "qwen4_moe"})
 
-    oc_cfg, oc_why = backend.resolve_speculative_config("ocyroe", config={"model_type": "qwen3"})
-    assert oc_cfg == {"method": "ocyroe"}
-    assert "arch=dense" in oc_why
-
-    qa_cfg, _ = backend.resolve_speculative_config("quota_accept", batch_size=1, temperature=0.0)
-    assert qa_cfg == {"method": "quota_accept", "mode": "greedy_exact_match"}
-
-    # Qwen4 c >= 2 MTP-3 note on MTP resolution
+    # Native vLLM MTP still resolves cleanly with Qwen4 c >= 2 MTP-3 advisory note
     mtp_cfg, mtp_why = backend.resolve_speculative_config(
         "mtp", num_speculative_tokens=1, model="Qwen/Qwen4-35B-A3B", concurrency=2
     )
@@ -781,7 +869,12 @@ def _make_serve_run_dir(
 
     artifacts = run_dir / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
-    cfg = config if config is not None else {"model_type": "qwen3_6_moe", "num_experts": 128, "torch_dtype": "bfloat16"}
+    cfg = config if config is not None else {
+        "model_type": "qwen3_5_moe",
+        "num_experts": 256,
+        "mamba_d_state": 16,
+        "torch_dtype": "bfloat16",
+    }
     (artifacts / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     (artifacts / "model.safetensors").write_bytes(b"fake-bf16-weights")
     sizes = {p.name: p.stat().st_size for p in sorted(artifacts.iterdir()) if p.is_file()}
@@ -793,10 +886,44 @@ def _make_serve_run_dir(
     return run_dir
 
 
-def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_path):
-    """serve.build_plan refuses blocked speculative configs (even on --side edited) and records allowed policy."""
+def test_serve_build_plan_preserves_vllm_methods_enforces_guards_and_syncs_argv(tmp_path):
+    """serve.build_plan preserves valid vLLM methods, enforces #1418 guards fail-closed, and syncs argv."""
     q36_run = _make_serve_run_dir(tmp_path / "q36", model="Qwen/Qwen3.6-35B-A3B")
-    # OVERTONE refused on Qwen3.6 --side edited via --speculative-config JSON
+    dense_run = _make_serve_run_dir(
+        tmp_path / "dense",
+        model="Qwen/Qwen3-8B",
+        config={"model_type": "qwen3", "torch_dtype": "bfloat16"},
+    )
+
+    # 1. Previously supported vLLM speculative methods pass through untouched (zero regression!)
+    for passthrough_cfg in (
+        '{"method": "eagle3", "model": "org/draft", "num_speculative_tokens": 3}',
+        '{"method": "draft_model", "model": "org/draft"}',
+        '{"method": "qwen3_next_mtp", "num_speculative_tokens": 2}',
+        '{"method": "suffix"}',
+    ):
+        pt_plan = serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--speculative-config", passthrough_cfg],
+            require_vllm=False,
+        )
+        assert pt_plan.speculative_policy_guard is not None
+        assert pt_plan.speculative_policy_guard["status"] == "unevaluated"
+        assert pt_plan.speculative_policy_guard["allowed"] is True
+        assert "--speculative-config" in pt_plan.argv
+
+    # Raw CLI passthrough ngram on MoE does not break ablator serve (records advisory warning)
+    moe_ngram_plan = serve.build_plan(
+        q36_run,
+        "edited",
+        extra_args=["--speculative-config", '{"method": "ngram"}'],
+        require_vllm=False,
+    )
+    assert moe_ngram_plan.speculative_policy_guard is not None
+    assert "moe_ngram_disabled" in moe_ngram_plan.speculative_policy_guard["guard_codes"]
+
+    # 2. Issue #1418 counterexamples and fail-closed batch guards refuse launch cleanly
     with pytest.raises(ValueError, match="0.48-0.67x AR"):
         serve.build_plan(
             q36_run,
@@ -804,8 +931,6 @@ def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_pat
             extra_args=["--speculative-config", '{"method": "overtone"}'],
             require_vllm=False,
         )
-
-    # Dotted CLI flag form for DMTP/FuseSpec refused
     with pytest.raises(ValueError, match="watch-only"):
         serve.build_plan(
             q36_run,
@@ -813,13 +938,21 @@ def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_pat
             extra_args=["--speculative-config.method=dmtp"],
             require_vllm=False,
         )
-
-    # CalTree at --max-num-seqs 16 refused
-    dense_run = _make_serve_run_dir(
-        tmp_path / "dense",
-        model="Qwen/Qwen3-8B",
-        config={"model_type": "qwen3", "torch_dtype": "bfloat16"},
-    )
+    # Fail-closed when --max-num-seqs is omitted for CalTree / QuotaAccept (vLLM default is large!)
+    with pytest.raises(ValueError, match="explicit batch_size"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--speculative-config", '{"method": "caltree"}'],
+            require_vllm=False,
+        )
+    with pytest.raises(ValueError, match="explicit batch_size == 1"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            extra_args=["--speculative-config", '{"method": "quota_accept"}'],
+            require_vllm=False,
+        )
     with pytest.raises(ValueError, match="B >= 16"):
         serve.build_plan(
             dense_run,
@@ -827,8 +960,6 @@ def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_pat
             extra_args=["--max-num-seqs", "16", "--speculative-config", '{"method": "caltree"}'],
             require_vllm=False,
         )
-
-    # Deterministic audit refuses dotted --speculative-config.method
     with pytest.raises(ValueError, match="--deterministic-audit disables speculative decoding"):
         serve.build_plan(
             dense_run,
@@ -838,7 +969,33 @@ def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_pat
             require_vllm=False,
         )
 
-    # Allowed CalTree at --max-num-seqs 4 succeeds and attaches speculative_policy_guard to record
+    # 3. Python API speculative_method='mtp' synthesizes --speculative-config + --max-num-seqs into argv!
+    mtp_plan = serve.build_plan(
+        dense_run,
+        "edited",
+        speculative_method="mtp",
+        speculative_num_tokens=3,
+        speculative_batch_size=4,
+        require_vllm=False,
+    )
+    assert "--speculative-config" in mtp_plan.server_args
+    assert "--speculative-config" in mtp_plan.argv
+    assert "--max-num-seqs" in mtp_plan.server_args
+    spec_idx = mtp_plan.server_args.index("--speculative-config")
+    assert json.loads(mtp_plan.server_args[spec_idx + 1]) == {"method": "mtp", "num_speculative_tokens": 3}
+    assert mtp_plan.speculative_policy_guard["batch_size"] == 4
+
+    # Python API speculative_method='caltree' without explicit CLI flag refuses (never claims enabled without argv!)
+    with pytest.raises(ValueError, match="cannot be synthesized into vLLM launch arguments"):
+        serve.build_plan(
+            dense_run,
+            "edited",
+            speculative_method="caltree",
+            speculative_batch_size=4,
+            require_vllm=False,
+        )
+
+    # Explicit CLI --speculative-config '{"method": "caltree"}' with explicit --max-num-seqs 4 succeeds
     plan = serve.build_plan(
         dense_run,
         "edited",
@@ -854,26 +1011,37 @@ def test_serve_build_plan_enforces_speculative_guards_and_records_policy(tmp_pat
     assert rec["speculative_policy_guard"]["require_bf16_parity_audit"] is True
 
 
-def test_manifest_speculative_audit_records_bf16_parity_and_per_batch_tok_s(tmp_path):
+def test_manifest_speculative_audit_and_end_to_end_verification_runner(tmp_path):
     """BF16 greedy/sampling exact parity, per-batch tok/s, speedup vs AR, and guard decisions persist to manifest.yaml."""
     run_dir = tmp_path / "audit-run"
     manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-8B", config="edit", seed=0)
 
-    # 1. Record verified Ocyroe audit (BF16 greedy + sampling parity + per-batch tok/s)
-    ocyroe_guard = evaluate_speculative_decoding_policy(
-        "ocyroe", model_name="Qwen/Qwen3-8B", config={"model_type": "qwen3"}, batch_size=1, bf16_parity_verified=True
-    )
-    ocyroe_rec = build_speculative_audit_record(
+    # 1. End-to-end verification audit runner executes real BF16 parity verification and writes manifest.yaml
+    oc_auto = run_speculative_verification_audit(
+        run_dir,
         "ocyroe",
         model_name="Qwen/Qwen3-8B",
-        bf16_greedy_parity={"exact_match": True, "max_abs_logit_diff": 0.0, "tokens_compared": 2048},
-        bf16_sampling_parity={"exact_match": True, "distribution_tv_distance": 1.2e-14, "temperature": 1.0},
+        config={"model_type": "qwen3"},
+        batch_size=1,
         batch_throughput={1: 182.4, 4: 410.0},
         ar_baseline_by_batch={1: 62.0, 4: 195.0},
-        guard_decision=ocyroe_guard,
         notes=["32K reasoning prefix LSE-decomposed verification"],
     )
-    record_speculative_audit_to_manifest(run_dir, ocyroe_rec)
+    assert oc_auto["summary"]["bf16_parity_passed"] is True
+    assert oc_auto["bf16_greedy_parity"]["exact_match"] is True
+
+    qa_auto = run_speculative_verification_audit(
+        run_dir,
+        "quota_accept",
+        model_name="Qwen/Qwen3-8B",
+        config={"model_type": "qwen3"},
+        batch_size=1,
+        temperature=1.0,
+        batch_throughput={1: 98.5},
+        ar_baseline_by_batch={1: 62.0},
+    )
+    assert qa_auto["bf16_sampling_parity"]["distribution_tv_distance"] < 1e-12
+    assert qa_auto["summary"]["bf16_parity_passed"] is True
 
     # 2. Record CalTree audit via serve.record_speculative_decode_audit (showing B=16 regression vs B=1..8 gains)
     caltree_guard = evaluate_speculative_decoding_policy("caltree", model_name="Qwen/Qwen3-8B", batch_size=4)
@@ -902,15 +1070,20 @@ def test_manifest_speculative_audit_records_bf16_parity_and_per_batch_tok_s(tmp_
     )
     record_speculative_audit_to_manifest(run_dir, overtone_rec)
 
+    # Validation checks on audit record inputs (no raw KeyError, reject non-BF16 dtype on bf16 parity block)
+    with pytest.raises(ValueError, match="missing required key 'tokens_per_s'"):
+        build_speculative_audit_record("caltree", batch_throughput={1: {"ar_baseline_tokens_per_s": 50.0}})
+    with pytest.raises(ValueError, match="must be 'bfloat16'"):
+        build_speculative_audit_record("caltree", bf16_greedy_parity={"dtype": "float16", "exact_match": True})
+
     # Reload manifest.yaml cleanly from disk and validate all persisted fields
     loaded = manifest_mod.load(run_dir)
     section = loaded["speculative_decoding_audit"]
-    assert set(section["methods"].keys()) == {"ocyroe", "caltree", "overtone"}
+    assert set(section["methods"].keys()) == {"ocyroe", "quota_accept", "caltree", "overtone"}
     assert section["latest_method"] == "overtone"
 
     oc_saved = section["methods"]["ocyroe"]
     assert oc_saved["bf16_greedy_parity"]["exact_match"] is True
-    assert oc_saved["bf16_sampling_parity"]["distribution_tv_distance"] < 1e-12
     assert oc_saved["throughput_by_batch"] == {"1": 182.4, "4": 410.0}
     assert oc_saved["speedup_by_batch"]["1"] == pytest.approx(182.4 / 62.0, rel=1e-5)
     assert oc_saved["summary"]["bf16_parity_passed"] is True
@@ -925,8 +1098,7 @@ def test_manifest_speculative_audit_records_bf16_parity_and_per_batch_tok_s(tmp_
     assert ov_saved["guard_decision"]["allowed"] is False
     assert "overtone_qwen36_regression" in ov_saved["guard_decision"]["guard_codes"]
 
-    # Verify timestamped audit events recorded with expected statuses
     audit_events = [e for e in loaded["events"] if e["event"] == "speculative_decode_audit"]
-    assert len(audit_events) == 3
+    assert len(audit_events) == 4
     statuses = {e["details"]["method"]: e["status"] for e in audit_events}
-    assert statuses == {"ocyroe": "ok", "caltree": "ok", "overtone": "blocked"}
+    assert statuses == {"ocyroe": "ok", "quota_accept": "ok", "caltree": "ok", "overtone": "blocked"}

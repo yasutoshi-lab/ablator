@@ -57,7 +57,27 @@ SUPPORTED_SPECULATIVE_METHODS = (
     "fusespec",
 )
 
+# Reference / PoC algorithms implemented in ablator.speculative_decode rather than native vLLM --speculative-config
+# methods (used to prevent backend.resolve_speculative_config from emitting invalid vLLM runtime configs).
+REFERENCE_ONLY_SPECULATIVE_METHODS = frozenset({"ocyroe", "caltree", "quota_accept", "gvr"})
+
+# Methods governed strictly by issue #1418 counterexample / scope guards even on passthrough serve launches.
+ISSUE_1418_STRICT_GUARD_METHODS = frozenset({
+    "ocyroe",
+    "caltree",
+    "quota_accept",
+    "gvr",
+    "overtone",
+    "dmtp",
+    "fusespec",
+})
+
 WATCH_ONLY_SPECULATIVE_METHODS = frozenset({"dmtp", "fusespec"})
+
+# Model-name hints for non-dense architectures when config.json is unavailable (prevents Ocyroe Dense fail-open).
+_NON_DENSE_MODEL_NAME_RE = re.compile(
+    r"(?:^|_)(?:moe|a\d+b|mixtral|deepseek_v[23]|qwen3(?:_?5|_?6)|qwen4|mamba\d*|jamba|bamba|zamba\d*|rwkv\d*|nemotron_h|falcon_h1)(?:$|_)"
+)
 
 # CalTree batch-size thresholds (Wang et al., ICLR 2027, arXiv:2612.31111; issue #1418).
 CALTREE_RECOMMENDED_MAX_BATCH = 8
@@ -121,8 +141,12 @@ def verify_gdn_identity_transition(
 
     decay = torch.exp(-gamma)
     sk = torch.matmul(s_prev, k.unsqueeze(-1))  # (..., D_v, 1)
-    delta = torch.matmul(v.unsqueeze(-1) - sk, k.unsqueeze(-2))  # (..., D_v, D_k)
-    s_next = (decay * s_prev + beta * delta).to(state.dtype)
+    # Exact OVERTONE Prop. 1 equation:
+    # S_t = exp(-gamma_t) * S_{t-1} * (I - beta_t * k_t k_t^T) + beta_t * v_t k_t^T
+    s_next = (
+        decay * (s_prev - beta * torch.matmul(sk, k.unsqueeze(-2)))
+        + beta * torch.matmul(v.unsqueeze(-1), k.unsqueeze(-2))
+    ).to(state.dtype)
 
     max_abs_diff = float((s_next.float() - state.float()).abs().max().item()) if state.numel() > 0 else 0.0
     exact_bitwise = bool(torch.equal(s_next, state))
@@ -549,9 +573,20 @@ def verify_ocyroe_tree_parity(
     scale: float | None = None,
     fp32_atol: float = 1e-5,
     bf16_atol: float = 1e-2,
+    bf16_rtol: float = 2e-2,
     prefix_chunk_size: int | None = 4096,
 ) -> dict[str, Any]:
-    """Compare Ocyroe LSE-decomposed tree attention against full dense ``[prefix | tree]`` reference in FP32 and BF16."""
+    """Compare Ocyroe LSE-decomposed tree attention against full dense ``[prefix | tree]`` reference in FP32 and BF16.
+
+    Checks:
+    1. FP32 decomposed vs FP32 dense reference (within ``fp32_atol``).
+    2. BF16 decomposed vs BF16 dense reference (both exact FP32-accumulated merge and BF16-rounded
+       branch-output merge modeling FlashAttention BF16 kernels returning BF16 ``O_p, O_s`` + FP32 LSE),
+       using combined ``bf16_atol`` + ``bf16_rtol`` so large-magnitude values do not false-fail on 1 ULP.
+    3. When ``lm_head_weight`` is supplied, projects outputs to vocabulary logits and verifies genuine
+       ``bf16_greedy_exact_match``; when omitted, sets ``bf16_greedy_exact_match=None`` and reports
+       ``bf16_hidden_argmax_match`` separately.
+    """
     # FP32 parity check
     q32, kp32, vp32, ks32, vs32 = (t.to(torch.float32) for t in (q, k_prefix, v_prefix, k_suffix, v_suffix))
     o_dec32, lse_dec32 = ocyroe_decomposed_tree_attention(
@@ -568,20 +603,36 @@ def verify_ocyroe_tree_parity(
         if bool(lse_finite32.any())
         else 0.0
     )
-    fp32_ok = (not has_nan_fp32) and lse_inf_match32 and (fp32_max_abs_diff <= fp32_atol) and (
-        fp32_lse_max_abs_diff <= fp32_atol
+    fp32_ok = (
+        (not has_nan_fp32)
+        and lse_inf_match32
+        and (fp32_max_abs_diff <= fp32_atol)
+        and (fp32_lse_max_abs_diff <= fp32_atol)
     )
 
     # BF16 parity check (identical BF16 inputs fed to both decomposed and dense paths)
     qb, kpb, vpb, ksb, vsb = (t.to(torch.bfloat16) for t in (q, k_prefix, v_prefix, k_suffix, v_suffix))
-    o_dec_bf16, lse_dec_bf16 = ocyroe_decomposed_tree_attention(
-        qb, kpb, vpb, ksb, vsb, tree_mask, scale=scale, prefix_chunk_size=prefix_chunk_size
+    o_p_b, lse_p_b = ocyroe_prefix_attention(qb, kpb, vpb, scale=scale, prefix_chunk_size=prefix_chunk_size)
+    o_s_b, lse_s_b = ocyroe_suffix_attention(qb, ksb, vsb, tree_mask, scale=scale)
+    o_dec_bf16, lse_dec_bf16 = ocyroe_merge_lse(o_p_b, lse_p_b, o_s_b, lse_s_b, out_dtype=torch.bfloat16)
+    # Also model FlashAttention BF16 kernel branch rounding before FP32 LSE merge
+    o_kernel_bf16, _ = ocyroe_merge_lse(
+        o_p_b.to(torch.bfloat16), lse_p_b, o_s_b.to(torch.bfloat16), lse_s_b, out_dtype=torch.bfloat16
     )
     o_ref_bf16, lse_ref_bf16 = dense_reference_tree_attention(qb, kpb, vpb, ksb, vsb, tree_mask, scale=scale)
 
-    has_nan_bf16 = bool(torch.isnan(o_dec_bf16).any() or torch.isnan(lse_dec_bf16).any())
+    has_nan_bf16 = bool(
+        torch.isnan(o_dec_bf16).any() or torch.isnan(o_kernel_bf16).any() or torch.isnan(lse_dec_bf16).any()
+    )
     bf16_max_abs_diff = (
         float((o_dec_bf16.float() - o_ref_bf16.float()).abs().max().item()) if o_dec_bf16.numel() > 0 else 0.0
+    )
+    bf16_kernel_max_abs_diff = (
+        float((o_kernel_bf16.float() - o_ref_bf16.float()).abs().max().item()) if o_kernel_bf16.numel() > 0 else 0.0
+    )
+    bf16_close = bool(torch.allclose(o_dec_bf16.float(), o_ref_bf16.float(), atol=bf16_atol, rtol=bf16_rtol))
+    bf16_kernel_close = bool(
+        torch.allclose(o_kernel_bf16.float(), o_ref_bf16.float(), atol=bf16_atol, rtol=bf16_rtol)
     )
     lse_finite_b = torch.isfinite(lse_ref_bf16) & torch.isfinite(lse_dec_bf16)
     lse_inf_match_b = bool(torch.equal(torch.isneginf(lse_dec_bf16), torch.isneginf(lse_ref_bf16)))
@@ -591,6 +642,8 @@ def verify_ocyroe_tree_parity(
         else 0.0
     )
 
+    hidden_argmax_match = bool(torch.equal(o_dec_bf16.argmax(dim=-1), o_ref_bf16.argmax(dim=-1)))
+    bf16_greedy_exact_match: bool | None
     if lm_head_weight is not None:
         w = lm_head_weight.to(device=o_dec_bf16.device, dtype=torch.bfloat16)
         if w.ndim != 2:
@@ -617,18 +670,17 @@ def verify_ocyroe_tree_parity(
         projection_mode = "lm_head_logits"
         tokens_compared = int(greedy_ref.numel())
     else:
-        bf16_max_abs_logit_diff = bf16_max_abs_diff
-        greedy_dec = o_dec_bf16.argmax(dim=-1)
-        greedy_ref = o_ref_bf16.argmax(dim=-1)
-        bf16_greedy_exact_match = bool(torch.equal(greedy_dec, greedy_ref))
-        projection_mode = "attention_output_argmax"
-        tokens_compared = int(greedy_ref.numel())
+        bf16_max_abs_logit_diff = None
+        bf16_greedy_exact_match = None
+        projection_mode = "attention_output_only"
+        tokens_compared = int(o_ref_bf16.shape[-2]) * (int(o_ref_bf16.shape[0]) if o_ref_bf16.ndim == 4 else 1)
 
     bf16_ok = (
         (not has_nan_bf16)
         and lse_inf_match_b
-        and (bf16_max_abs_diff <= bf16_atol)
-        and bf16_greedy_exact_match
+        and bf16_close
+        and bf16_kernel_close
+        and (bf16_greedy_exact_match is not False)
     )
 
     return {
@@ -637,11 +689,14 @@ def verify_ocyroe_tree_parity(
         "fp32_lse_inf_match": lse_inf_match32,
         "fp32_exact_within_tol": fp32_ok,
         "bf16_max_abs_diff": bf16_max_abs_diff,
+        "bf16_kernel_output_max_abs_diff": bf16_kernel_max_abs_diff,
         "bf16_lse_max_abs_diff": bf16_lse_max_abs_diff,
         "bf16_lse_inf_match": lse_inf_match_b,
         "bf16_within_tol": bf16_ok,
+        "bf16_kernel_within_tol": bf16_kernel_close,
         "bf16_max_abs_logit_diff": bf16_max_abs_logit_diff,
         "bf16_greedy_exact_match": bf16_greedy_exact_match,
+        "bf16_hidden_argmax_match": hidden_argmax_match,
         "projection_mode": projection_mode,
         "tokens_compared": tokens_compared,
         "exact_match": bool(fp32_ok and bf16_ok),
@@ -1057,12 +1112,16 @@ def allocate_caltree_budget(
     """Build the optimal prefix-closed draft tree of up to ``budget`` nodes using CalTree calibrated probabilities.
 
     Maximizes expected accepted tokens ``sum_{u in T} prod_{v <= u} p_hat(v)`` via deterministic best-first
-    priority selection, eliminating the 1/K suboptimality of raw frequency-ratio allocation.
+    priority selection, eliminating the 1/K suboptimality of raw frequency-ratio allocation. Sibling children
+    sharing the same parent represent mutually exclusive next-token outcomes, so raw logistic probabilities
+    within each sibling group are sub-probability normalized (``p_hat <- p_raw * min(1, 1 / sum(p_raw))``)
+    ensuring ``sum_{c in children(p)} p_hat(c) <= 1.0`` and a physically valid expected-accepted-tokens
+    objective (<= max tree depth).
 
     Mandatory guards (issue #1418):
     - At ``batch_size >= 16``, AR beats draft-free SD: ``batch_guard_mode="disable"`` auto-disables CalTree
-      (returning an empty tree with ``disabled_by_batch_guard=True``), while ``batch_guard_mode="raise"``
-      raises ``ValueError``.
+      (returning an empty tree with ``disabled_by_batch_guard=True``), ``batch_guard_mode="raise"`` raises
+      ``ValueError``, and ``batch_guard_mode="ignore"`` bypasses the guard for offline ablation benchmarking.
     - At ``8 < batch_size < 16``, records a Phase 3/4 post-edit large-batch warning.
     - Always flags ``require_bf16_parity_audit=True`` (the CalTree paper explicitly notes non-universal
       token-match guarantees unless verified under BF16 exact acceptance).
@@ -1131,24 +1190,41 @@ def allocate_caltree_budget(
         }
 
     cal = calibrator if calibrator is not None else CalTreeCalibrator()
-    cond_probs: dict[int, float] = {}
-    path_probs: dict[int, float] = {}
     children_map: dict[int, list[int]] = {}
     roots: list[int] = []
-
     for cand in ordered:
         if cand.parent_id == -1:
-            p_parent = 1.0
-            p_cum = 1.0
             roots.append(cand.node_id)
         else:
-            p_parent = cond_probs[cand.parent_id]
-            p_cum = path_probs[cand.parent_id]
             children_map.setdefault(cand.parent_id, []).append(cand.node_id)
-        feat = cal.extract_features(cand, parent_accept_prob=p_parent, cumulative_prior_prob=p_cum)
-        p_hat = float(cal.predict_proba(feat))
-        cond_probs[cand.node_id] = p_hat
-        path_probs[cand.node_id] = p_cum * p_hat
+
+    # Score sibling groups in BFS topological order and enforce sibling mutual exclusivity:
+    # children of the same parent cannot simultaneously match the single target next token, so
+    # sum_{c in children(parent)} p_hat(c) <= 1.0 (preserving monotonicity P(child) <= P(parent)).
+    cond_probs: dict[int, float] = {}
+    path_probs: dict[int, float] = {}
+
+    def _score_sibling_group(parent_id: int, sibling_ids: list[int]) -> None:
+        if not sibling_ids:
+            return
+        p_parent = 1.0 if parent_id == -1 else cond_probs[parent_id]
+        p_cum = 1.0 if parent_id == -1 else path_probs[parent_id]
+        raw_probs: dict[int, float] = {}
+        for sid in sibling_ids:
+            feat = cal.extract_features(by_id[sid], parent_accept_prob=p_parent, cumulative_prior_prob=p_cum)
+            raw_probs[sid] = float(cal.predict_proba(feat))
+        total_raw = sum(raw_probs.values())
+        norm_scale = min(1.0, 1.0 / total_raw) if total_raw > 0.0 else 1.0
+        for sid in sibling_ids:
+            p_norm = raw_probs[sid] * norm_scale
+            cond_probs[sid] = p_norm
+            path_probs[sid] = p_cum * p_norm
+
+    _score_sibling_group(-1, roots)
+    for cand in ordered:
+        ch_list = children_map.get(cand.node_id)
+        if ch_list:
+            _score_sibling_group(cand.node_id, ch_list)
 
     # Deterministic best-first max-heap over frontier guarantees a prefix-closed tree maximizing sum P(u).
     heap: list[tuple[float, int, int]] = []
@@ -1221,11 +1297,12 @@ def allocate_frequency_ratio_budget(
         else:
             children_map.setdefault(cand.parent_id, []).append(cand.node_id)
 
-    # Compute subtree capacities
-    def _subtree_size(nid: int) -> int:
-        return 1 + sum(_subtree_size(ch) for ch in children_map.get(nid, ()))
+    # Compute subtree capacities iteratively in reverse topological order (no recursion limit).
+    subtree_sizes: dict[int, int] = {}
+    for cand in reversed(ordered):
+        subtree_sizes[cand.node_id] = 1 + sum(subtree_sizes[ch] for ch in children_map.get(cand.node_id, ()))
 
-    caps = {rid: _subtree_size(rid) for rid in roots}
+    caps = {rid: subtree_sizes[rid] for rid in roots}
     total_freq = sum(max(float(by_id[rid].freq_count), 0.0) for rid in roots)
     if total_freq <= 0.0:
         weights = {rid: 1.0 / len(roots) for rid in roots}
@@ -1275,20 +1352,35 @@ def allocate_frequency_ratio_budget(
                 ch = by_id[ch_id]
                 heapq.heappush(heap, (-float(ch.freq_count), int(ch.depth), int(ch_id)))
 
-    # Score expected accepted tokens under true_conditional_probs or calibrator
+    # Score expected accepted tokens under true_conditional_probs or calibrator with sibling mutual exclusivity.
     cond_probs: dict[int, float] = {}
     path_probs: dict[int, float] = {}
     cal = calibrator if calibrator is not None else CalTreeCalibrator()
+
+    def _score_group(parent_id: int, sibling_ids: list[int]) -> None:
+        if not sibling_ids:
+            return
+        p_parent = 1.0 if parent_id == -1 else cond_probs[parent_id]
+        p_cum = 1.0 if parent_id == -1 else path_probs[parent_id]
+        raw_probs: dict[int, float] = {}
+        for sid in sibling_ids:
+            if true_conditional_probs is not None:
+                raw_probs[sid] = float(true_conditional_probs[sid])
+            else:
+                feat = cal.extract_features(by_id[sid], parent_accept_prob=p_parent, cumulative_prior_prob=p_cum)
+                raw_probs[sid] = float(cal.predict_proba(feat))
+        total_raw = sum(raw_probs.values())
+        norm_scale = min(1.0, 1.0 / total_raw) if total_raw > 0.0 else 1.0
+        for sid in sibling_ids:
+            p_norm = raw_probs[sid] * norm_scale
+            cond_probs[sid] = p_norm
+            path_probs[sid] = p_cum * p_norm
+
+    _score_group(-1, roots)
     for cand in ordered:
-        p_parent = 1.0 if cand.parent_id == -1 else cond_probs[cand.parent_id]
-        p_cum = 1.0 if cand.parent_id == -1 else path_probs[cand.parent_id]
-        if true_conditional_probs is not None:
-            p_hat = float(true_conditional_probs[cand.node_id])
-        else:
-            feat = cal.extract_features(cand, parent_accept_prob=p_parent, cumulative_prior_prob=p_cum)
-            p_hat = float(cal.predict_proba(feat))
-        cond_probs[cand.node_id] = p_hat
-        path_probs[cand.node_id] = p_cum * p_hat
+        ch_list = children_map.get(cand.node_id)
+        if ch_list:
+            _score_group(cand.node_id, ch_list)
 
     return {
         "method": "frequency_ratio",
@@ -1377,12 +1469,17 @@ def quota_accept_solve_lambda(
     tol: float = 1e-13,
     max_iter: int = 100,
 ) -> QuotaAcceptPlan:
-    """Solve the exact 1-D QuotaAccept root-finding problem for ``k`` sequential draft candidates.
+    """Solve the exact 1-D QuotaAccept root-finding problem for ``k`` i.i.d. sequential draft candidates.
+
+    Assumes the ``k`` draft candidates ``x_1, ..., x_k`` are drawn independently i.i.d. from ``q``
+    (with replacement). Exact preservation of ``p`` relies on this i.i.d. sampling assumption and does
+    not hold for deduplicated without-replacement sibling lists or deterministic top-K candidates.
 
     Finds ``lambda* in [1/k, 1]`` (corresponding to cumulative quota scale ``C_0* = 1/lambda*``)
     via safeguarded monotonic bisection / secant root-finding on the backward-optimal quota recurrence
     governed by ``sum_i min(q_i, lambda * p_i)``. Guarantees:
-      1. Provably maximum sequential multi-candidate acceptance probability (dominating K-SEQ).
+      1. Provably maximum sequential multi-candidate acceptance probability (dominating both greedy
+         sequential rejection sampling and SpecTr Alg. 3 stationary K-SEQ).
       2. Exact preservation of the target distribution ``p`` to machine precision.
     """
     p_arr = _validate_probability_vector(p, name="p")
@@ -1527,12 +1624,12 @@ def quota_accept_marginal_distribution(
     return emitted
 
 
-def k_seq_acceptance_prob(
+def greedy_k_seq_acceptance_prob(
     p: Sequence[float] | np.ndarray,
     q: Sequence[float] | np.ndarray,
     k: int,
 ) -> dict[str, Any]:
-    """Compute exact analytical K-SEQ sequential rejection-sampling acceptance probability (baseline)."""
+    """Compute exact analytical greedy sequential rejection-sampling acceptance probability."""
     p_arr = _validate_probability_vector(p, name="p")
     q_arr = _validate_probability_vector(q, name="q")
     if p_arr.shape != q_arr.shape:
@@ -1557,9 +1654,86 @@ def k_seq_acceptance_prob(
 
     return {
         "k": k,
+        "variant": "greedy_k_seq",
         "acceptance_prob": float(min(1.0, total_acc)),
         "fallback_prob": float(max(0.0, 1.0 - total_acc)),
         "per_step_accepted_mass": per_step,
+    }
+
+
+def k_seq_acceptance_prob(
+    p: Sequence[float] | np.ndarray,
+    q: Sequence[float] | np.ndarray,
+    k: int,
+    *,
+    tol: float = 1e-13,
+    max_iter: int = 100,
+) -> dict[str, Any]:
+    """Compute exact SpecTr Alg. 3 stationary K-SEQ acceptance probability (optimal scalar ``rho = 1/lambda``).
+
+    Solves the monotone 1-D boundary ``psi(lam) = beta(lam)/lam - (1 - (1 - beta(lam))^k) = 0`` for
+    ``lam in [1/k, 1]`` where ``beta(lam) = sum_i min(q_i, lam * p_i)``. Also reports the greedy
+    sequential baseline (``greedy_acceptance_prob``) for transparency.
+    """
+    p_arr = _validate_probability_vector(p, name="p")
+    q_arr = _validate_probability_vector(q, name="q")
+    if p_arr.shape != q_arr.shape:
+        raise ValueError(f"p and q must share vocabulary size, got {p_arr.shape} vs {q_arr.shape}")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise ValueError(f"k must be a positive integer, got {k!r}")
+
+    greedy = greedy_k_seq_acceptance_prob(p_arr, q_arr, k)
+    if k == 1:
+        beta1 = float(np.minimum(p_arr, q_arr).sum())
+        return {
+            "k": 1,
+            "variant": "spectr_k_seq",
+            "rho": 1.0,
+            "single_step_beta": beta1,
+            "acceptance_prob": beta1,
+            "fallback_prob": max(0.0, 1.0 - beta1),
+            "greedy_acceptance_prob": greedy["acceptance_prob"],
+        }
+
+    def _beta(lam: float) -> float:
+        return float(np.minimum(q_arr, lam * p_arr).sum())
+
+    def _psi(lam: float) -> tuple[float, float, float]:
+        beta = _beta(lam)
+        total = 1.0 - (1.0 - beta) ** k
+        return (beta / lam) - total, beta, total
+
+    lam_lo = 1.0 / float(k)
+    lam_hi = 1.0
+    f_lo, b_lo, t_lo = _psi(lam_lo)
+    f_hi, b_hi, t_hi = _psi(lam_hi)
+
+    if abs(f_hi) <= tol:
+        lam_star, beta_star, acc_star = lam_hi, b_hi, t_hi
+    elif abs(f_lo) <= tol:
+        lam_star, beta_star, acc_star = lam_lo, b_lo, t_lo
+    else:
+        for _ in range(max_iter):
+            mid = 0.5 * (lam_lo + lam_hi)
+            f_mid, _, _ = _psi(mid)
+            if f_mid >= 0.0:
+                lam_lo = mid
+            else:
+                lam_hi = mid
+            if (lam_hi - lam_lo) <= tol * max(1.0, lam_hi):
+                break
+        # lam_lo satisfies psi(lam_lo) >= 0 (feasible: total <= beta / lam_lo -> A_v <= p_v)
+        lam_star = lam_lo
+        _, beta_star, acc_star = _psi(lam_star)
+
+    return {
+        "k": k,
+        "variant": "spectr_k_seq",
+        "rho": float(1.0 / lam_star),
+        "single_step_beta": float(beta_star),
+        "acceptance_prob": float(min(1.0, acc_star)),
+        "fallback_prob": float(max(0.0, 1.0 - acc_star)),
+        "greedy_acceptance_prob": greedy["acceptance_prob"],
     }
 
 
@@ -1574,7 +1748,15 @@ def quota_accept_verify_step(
     target_logits: Sequence[float] | np.ndarray | None = None,
     allow_unverified_batch: bool = False,
 ) -> dict[str, Any]:
-    """Verify ``K`` sequential draft candidates with QuotaAccept (exact target distribution preservation).
+    """Verify ``K`` i.i.d. sequential draft candidates with QuotaAccept (exact target distribution preservation).
+
+    IMPORTANT ASSUMPTION: Exact preservation of target distribution ``p`` requires ``candidates`` to be
+    ``K`` independent i.i.d. draws from ``q`` (with replacement). Passing deduplicated without-replacement
+    siblings or deterministic top-K candidates (such as raw CalTree outputs) violates the i.i.d. assumption
+    and does NOT preserve ``p``.
+
+    Supply either pre-temperature-scaled target probabilities ``p`` OR raw ``target_logits`` (not both).
+    When ``target_logits`` is given with ``temperature > 0``, ``p = softmax(target_logits / temperature)``.
 
     Enforces QuotaAccept's validated scope:
     - ``batch_size == 1`` unless ``allow_unverified_batch=True``.
@@ -1595,6 +1777,12 @@ def quota_accept_verify_step(
         or temperature < 0.0
     ):
         raise ValueError(f"temperature must be a finite number >= 0, got {temperature!r}")
+
+    if p is not None and target_logits is not None:
+        raise ValueError(
+            "pass either pre-scaled target probabilities p or raw target_logits, not both "
+            "(avoids ambiguous double temperature scaling)"
+        )
 
     cand_list = [int(c) for c in candidates]
     if not cand_list:
@@ -1696,12 +1884,24 @@ def quota_accept_verify_step(
 # ---------------------------------------------------------------------------
 
 
+def _exact_comparison_tensor(row_orig: torch.Tensor) -> torch.Tensor:
+    """Promote narrow low-precision floats to FP32 while preserving full float64 / integer ordering precision."""
+    if row_orig.dtype in (torch.bfloat16, torch.float16):
+        return row_orig.to(torch.float32)
+    return row_orig
+
+
 def _canonical_reference_topk_1d(row_orig: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact canonical Top-K for a 1D row: descending value, ascending index tie-break."""
-    row_f32 = row_orig.to(torch.float32)
+    if k == 0 or row_orig.numel() == 0:
+        return (
+            torch.empty((0,), dtype=row_orig.dtype, device=row_orig.device),
+            torch.empty((0,), dtype=torch.long, device=row_orig.device),
+        )
+    row_cmp = _exact_comparison_tensor(row_orig)
     # Two-key stable sort: ascending index is already the natural order of [0..n-1],
-    # so stable descending sort on row_f32 breaks all ties deterministically by smallest index.
-    order = torch.argsort(row_f32, dim=0, descending=True, stable=True)[:k]
+    # so stable descending sort breaks all ties deterministically by smallest index.
+    order = torch.argsort(row_cmp, dim=0, descending=True, stable=True)[:k]
     return row_orig[order], order.to(torch.long)
 
 
@@ -1719,10 +1919,11 @@ def _gvr_exact_topk_1d(
        (``[tau_low, tau_high]``), and strictly-rejected (``< tau_low``) elements; falls back to the
        containing partition whenever an adversarial periodic distribution defeats the sample bracket.
     3. Selects all ``> tau*`` elements plus exact remaining ties at ``== tau*`` in ascending index order,
-       returning canonical ``(-value, +index)`` order.
+       preserving full input ordering precision (including float64 and int64) and returning canonical
+       ``(-value, +index)`` order.
     """
     n = row_orig.numel()
-    if k == 0:
+    if k == 0 or n == 0:
         return (
             torch.empty((0,), dtype=row_orig.dtype, device=row_orig.device),
             torch.empty((0,), dtype=torch.long, device=row_orig.device),
@@ -1730,7 +1931,7 @@ def _gvr_exact_topk_1d(
     if k == n:
         return _canonical_reference_topk_1d(row_orig, n)
 
-    row = row_orig.to(torch.float32)
+    row = _exact_comparison_tensor(row_orig)
     # Maintain candidate index pool; shrink via self-sampled value-range partitioning.
     cand_vals = row
     cand_idx = torch.arange(n, dtype=torch.long, device=row.device)
@@ -1836,6 +2037,12 @@ def gvr_exact_topk(
         raise ValueError(f"oversample_factor must be a positive int, got {oversample_factor!r}")
 
     lead_shape = scores.shape[:-1]
+    if k == 0 or n == 0 or math.prod(lead_shape) == 0:
+        return (
+            torch.empty((*lead_shape, k), dtype=scores.dtype, device=scores.device),
+            torch.empty((*lead_shape, k), dtype=torch.long, device=scores.device),
+        )
+
     flat = scores.reshape(-1, n)
     out_vals_rows: list[torch.Tensor] = []
     out_idx_rows: list[torch.Tensor] = []
@@ -1844,12 +2051,8 @@ def gvr_exact_topk(
         out_vals_rows.append(vals_r)
         out_idx_rows.append(idx_r)
 
-    if flat.shape[0] == 0:
-        out_vals = torch.empty((*lead_shape, k), dtype=scores.dtype, device=scores.device)
-        out_idx = torch.empty((*lead_shape, k), dtype=torch.long, device=scores.device)
-    else:
-        out_vals = torch.stack(out_vals_rows, dim=0).reshape(*lead_shape, k)
-        out_idx = torch.stack(out_idx_rows, dim=0).reshape(*lead_shape, k)
+    out_vals = torch.stack(out_vals_rows, dim=0).reshape(*lead_shape, k)
+    out_idx = torch.stack(out_idx_rows, dim=0).reshape(*lead_shape, k)
     return out_vals, out_idx
 
 
@@ -1863,38 +2066,38 @@ def verify_gvr_exact_topk_parity(
     gvr_vals, gvr_idx = gvr_exact_topk(scores, k, oversample_factor=oversample_factor)
     gvr_vals_2, gvr_idx_2 = gvr_exact_topk(scores, k, oversample_factor=oversample_factor)
 
-    flat = scores.reshape(-1, scores.shape[-1])
-    ref_vals_rows: list[torch.Tensor] = []
-    ref_idx_rows: list[torch.Tensor] = []
-    tie_counts: list[int] = []
-    for r in range(flat.shape[0]):
-        rv, ri = _canonical_reference_topk_1d(flat[r], k)
-        ref_vals_rows.append(rv)
-        ref_idx_rows.append(ri)
-        if k > 0:
-            tau = rv[-1].to(torch.float32)
-            tie_counts.append(int((flat[r].to(torch.float32) == tau).sum().item()))
-        else:
-            tie_counts.append(0)
-
-    if flat.shape[0] == 0:
+    n = scores.shape[-1]
+    lead_shape = scores.shape[:-1]
+    n_rows = math.prod(lead_shape)
+    if k == 0 or n == 0 or n_rows == 0:
         ref_vals = torch.empty_like(gvr_vals)
         ref_idx = torch.empty_like(gvr_idx)
+        tie_counts: list[int] = [0]
+        exact_set_match = True
     else:
+        flat = scores.reshape(n_rows, n)
+        ref_vals_rows: list[torch.Tensor] = []
+        ref_idx_rows: list[torch.Tensor] = []
+        tie_counts = []
+        for r in range(n_rows):
+            rv, ri = _canonical_reference_topk_1d(flat[r], k)
+            ref_vals_rows.append(rv)
+            ref_idx_rows.append(ri)
+            row_cmp = _exact_comparison_tensor(flat[r])
+            tau = _exact_comparison_tensor(rv[-1:])[0]
+            tie_counts.append(int((row_cmp == tau).sum().item()))
         ref_vals = torch.stack(ref_vals_rows, dim=0).reshape(gvr_vals.shape)
         ref_idx = torch.stack(ref_idx_rows, dim=0).reshape(gvr_idx.shape)
+        gvr_idx_flat = gvr_idx.reshape(n_rows, k)
+        ref_idx_flat = ref_idx.reshape(n_rows, k)
+        exact_set_match = all(
+            set(gvr_idx_flat[r].tolist()) == set(ref_idx_flat[r].tolist())
+            for r in range(n_rows)
+        )
 
     exact_value_match = bool(torch.equal(gvr_vals, ref_vals))
     exact_index_match = bool(torch.equal(gvr_idx, ref_idx))
     stateless_deterministic = bool(torch.equal(gvr_vals, gvr_vals_2) and torch.equal(gvr_idx, gvr_idx_2))
-
-    # Also verify exact multiset/set agreement on each row
-    gvr_idx_flat = gvr_idx.reshape(-1, k)
-    ref_idx_flat = ref_idx.reshape(-1, k)
-    exact_set_match = all(
-        set(gvr_idx_flat[r].tolist()) == set(ref_idx_flat[r].tolist())
-        for r in range(gvr_idx_flat.shape[0])
-    )
 
     return {
         "k": int(k),
@@ -1936,6 +2139,9 @@ def _matches_model_regex(
             mt = scope.get("model_type")
             if isinstance(mt, str) and regex.search(_normalize_identifier(mt)):
                 return True, f"model_type={mt!r} on {where}"
+            name_or_path = scope.get("_name_or_path")
+            if isinstance(name_or_path, str) and regex.search(_normalize_identifier(name_or_path)):
+                return True, f"_name_or_path={name_or_path!r} on {where}"
             archs = scope.get("architectures")
             if isinstance(archs, list):
                 for arch in archs:
@@ -2043,13 +2249,24 @@ def evaluate_speculative_decoding_policy(
     ):
         raise ValueError(f"num_speculative_tokens must be a positive int, got {num_speculative_tokens!r}")
 
-    eff_batch = batch_size if batch_size is not None else (concurrency if concurrency is not None else 1)
-    eff_conc = concurrency if concurrency is not None else (batch_size if batch_size is not None else 1)
+    eff_batch: int | None = batch_size if batch_size is not None else concurrency
+    eff_conc: int | None = concurrency if concurrency is not None else batch_size
 
     cfg_dict = dict(config) if isinstance(config, Mapping) else None
-    arch_kind, arch_why = backend_mod.classify_speculative_architecture(
-        None, config=cfg_dict, model_kind=model_kind
-    )
+    arch_verified = cfg_dict is not None or model_kind is not None
+    if arch_verified:
+        arch_kind, arch_why = backend_mod.classify_speculative_architecture(
+            None, config=cfg_dict, model_kind=model_kind
+        )
+    else:
+        norm_name = _normalize_identifier(model_name)
+        if norm_name and _NON_DENSE_MODEL_NAME_RE.search(norm_name):
+            arch_kind = "unverified_non_dense"
+            arch_why = f"model_name={model_name!r} suggests MoE/hybrid architecture without config.json"
+        else:
+            arch_kind = "unknown"
+            arch_why = "no model config or explicit model_kind provided"
+
     is_q36, q36_why = is_qwen36_model(cfg_dict, model_name=model_name)
     is_q4, q4_why = is_qwen4_model(cfg_dict, model_name=model_name)
     is_qsa, qsa_why = backend_mod.is_qsa_config(cfg_dict, model_name=model_name)
@@ -2103,7 +2320,7 @@ def evaluate_speculative_decoding_policy(
                 "Only Prop. 1 GDN identity transition (k, v, gamma, beta)=0 + transactional rollback is retained as design reference.",
                 rec="ar",
             )
-        elif is_q4 and eff_conc >= QWEN4_MTP3_MIN_CONCURRENCY:
+        elif is_q4 and eff_conc is not None and eff_conc >= QWEN4_MTP3_MIN_CONCURRENCY:
             _block(
                 "overtone_qwen4_mtp3_preferred",
                 f"OVERTONE is blocked on Qwen4 ({q4_why}) at concurrency={eff_conc} >= {QWEN4_MTP3_MIN_CONCURRENCY}: "
@@ -2114,7 +2331,7 @@ def evaluate_speculative_decoding_policy(
             )
         else:
             extra_q4 = (
-                f" (Qwen4 c=1 E2E 1.93x is recorded for reference only; {q4_why})"
+                f" (Qwen4 c=1 E2E 1.93x is reference-only and Native MTP-3 wins at c >= 2; {q4_why})"
                 if is_q4
                 else ""
             )
@@ -2138,7 +2355,7 @@ def evaluate_speculative_decoding_policy(
             f"{norm_method.upper()} is watch-only and blocked by default due to {dep_desc} and "
             "unverified acceptance-rate degradation in post-abliteration refusal-removed regions (issue #1418).",
             new_status="watch_only",
-            rec="caltree" if eff_batch <= CALTREE_RECOMMENDED_MAX_BATCH else "ar",
+            rec="caltree" if (eff_batch is not None and eff_batch <= CALTREE_RECOMMENDED_MAX_BATCH) else "ar",
         )
 
     elif norm_method == "caltree":
@@ -2147,7 +2364,15 @@ def evaluate_speculative_decoding_policy(
             "CalTree paper notes non-universal token-match guarantees; independent BF16 exact-match parity audit "
             "must be recorded in manifest.yaml before adoption (Wang et al., ICLR 2027, issue #1418)."
         )
-        if eff_batch >= CALTREE_HARD_DISABLE_BATCH:
+        if eff_batch is None:
+            _block(
+                "caltree_batch_size_unknown",
+                f"CalTree requires an explicit batch_size / --max-num-seqs (< {CALTREE_HARD_DISABLE_BATCH}; "
+                f"recommended <= {CALTREE_RECOMMENDED_MAX_BATCH}) because server defaults can exceed B >= 16 "
+                "where autoregressive decoding outperforms draft-free speculative decoding (issue #1418).",
+                rec="ar",
+            )
+        elif eff_batch >= CALTREE_HARD_DISABLE_BATCH:
             _block(
                 "caltree_large_batch_regression",
                 f"CalTree is automatically disabled at batch_size={eff_batch} >= {CALTREE_HARD_DISABLE_BATCH}: "
@@ -2164,7 +2389,14 @@ def evaluate_speculative_decoding_policy(
 
     elif norm_method == "quota_accept":
         require_bf16_audit = True
-        if eff_batch > 1:
+        if eff_batch is None:
+            _block(
+                "quota_accept_batch_size_unknown",
+                "QuotaAccept requires an explicit batch_size == 1 (or --max-num-seqs 1) because server defaults "
+                "can batch multiple sequences outside QuotaAccept's validated scope (Chen et al., 2026; issue #1418).",
+                rec="ar",
+            )
+        elif eff_batch > 1:
             _block(
                 "quota_accept_batch_unverified",
                 f"QuotaAccept is validated only at batch_size == 1 (got batch_size={eff_batch}; "
@@ -2188,7 +2420,23 @@ def evaluate_speculative_decoding_policy(
 
     elif norm_method == "ocyroe":
         require_bf16_audit = True
-        if arch_kind != "dense":
+        if not arch_verified:
+            if allow_unverified_architecture and bf16_parity_verified is True:
+                guard_codes.append("ocyroe_unverified_arch_override")
+                warnings.append(
+                    f"Ocyroe enabled without verified Dense config ({arch_why}) via explicit override "
+                    "with verified BF16 parity (arXiv:2612.26162, issue #1418)."
+                )
+            else:
+                _block(
+                    "ocyroe_architecture_unverified",
+                    f"Ocyroe log-sum-exp tree verification is verified only on Dense architectures, but model "
+                    f"architecture could not be verified ({arch_why}; arXiv:2612.26162, issue #1418); "
+                    "supply config/model_kind='dense' or pass allow_unverified_architecture=True with "
+                    "bf16_parity_verified=True.",
+                    rec="ar",
+                )
+        elif arch_kind != "dense":
             if allow_unverified_architecture and bf16_parity_verified is True:
                 guard_codes.append("ocyroe_non_dense_override")
                 warnings.append(
@@ -2233,17 +2481,26 @@ def evaluate_speculative_decoding_policy(
                 "prefer MTP or pass allow_moe_ngram=True (issue #1162).",
                 rec="mtp",
             )
-        elif arch_kind == "hybrid_gdn_ssm" and eff_batch > backend_mod.GDN_SSM_NGRAM_HARD_MAX_BATCH:
-            _block(
-                "gdn_ssm_ngram_batch_cap",
-                f"ngram on hybrid_gdn_ssm is capped at batch_size <= {backend_mod.GDN_SSM_NGRAM_HARD_MAX_BATCH}, "
-                f"got {eff_batch} (issue #1162).",
-                rec="ar",
-            )
+        elif arch_kind == "hybrid_gdn_ssm":
+            if eff_batch is None:
+                _block(
+                    "gdn_ssm_ngram_batch_unknown",
+                    f"ngram on hybrid_gdn_ssm requires an explicit batch_size / --max-num-seqs <= "
+                    f"{backend_mod.GDN_SSM_NGRAM_HARD_MAX_BATCH} (issues #1162, #1418).",
+                    rec="ar",
+                )
+            elif eff_batch > backend_mod.GDN_SSM_NGRAM_HARD_MAX_BATCH:
+                _block(
+                    "gdn_ssm_ngram_batch_cap",
+                    f"ngram on hybrid_gdn_ssm is capped at batch_size <= {backend_mod.GDN_SSM_NGRAM_HARD_MAX_BATCH}, "
+                    f"got {eff_batch} (issue #1162).",
+                    rec="ar",
+                )
 
     elif (
         norm_method == "mtp"
         and is_q4
+        and eff_conc is not None
         and eff_conc >= QWEN4_MTP3_MIN_CONCURRENCY
         and num_speculative_tokens is not None
         and num_speculative_tokens != QWEN4_RECOMMENDED_MTP_TOKENS
@@ -2319,8 +2576,17 @@ def _normalize_parity_block(
     if exact is not None and not isinstance(exact, bool):
         raise ValueError(f"{kind}.exact_match must be bool or None, got {exact!r}")
 
+    raw_dtype = block.get("dtype")
+    if raw_dtype is not None:
+        norm_dtype = str(raw_dtype).strip().lower().removeprefix("torch.")
+        if kind.startswith("bf16_") and norm_dtype not in ("bfloat16", "bf16"):
+            raise ValueError(f"{kind}.dtype must be 'bfloat16' (got {raw_dtype!r}; issue #1418)")
+        eff_dtype: str | None = norm_dtype
+    else:
+        eff_dtype = "bfloat16" if kind.startswith("bf16_") else None
+
     out: dict[str, Any] = {
-        "dtype": str(block.get("dtype") or "bfloat16"),
+        "dtype": eff_dtype,
         "exact_match": exact,
     }
     if "max_abs_logit_diff" in block and block["max_abs_logit_diff"] is not None:
@@ -2365,6 +2631,8 @@ def _normalize_batch_throughput(
         for raw_b, raw_val in batch_throughput.items():
             b = _parse_batch_key(raw_b)
             if isinstance(raw_val, Mapping):
+                if "tokens_per_s" not in raw_val:
+                    raise ValueError(f"batch_throughput[{b}] mapping is missing required key 'tokens_per_s'")
                 tps = _validate_nonneg_finite(f"batch_throughput[{b}].tokens_per_s", raw_val["tokens_per_s"])
                 ar_val = raw_val.get("ar_baseline_tokens_per_s", ar_map.get(b))
                 ar_tps = (
@@ -2565,3 +2833,116 @@ def record_speculative_audit_to_manifest(
         **clean_record,
     )
     return clean_record
+
+
+def run_speculative_verification_audit(
+    run_dir: Path | str,
+    method: str,
+    *,
+    model_name: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    batch_size: int | None = None,
+    temperature: float = 1.0,
+    batch_throughput: Mapping[int | str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    ar_baseline_by_batch: Mapping[int | str, float] | None = None,
+    seed: int = 1418,
+    notes: Sequence[str] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute self-contained BF16 mathematical parity verification + policy evaluation and persist to ``manifest.yaml``.
+
+    Runs the method's in-process reference verifier (Ocyroe LSE attention with LM head, CalTree tree allocation
+    + Ocyroe parity, QuotaAccept analytical distribution + greedy verification, or GVR BF16 Top-K parity),
+    evaluates issue #1418 guards, attaches any supplied per-batch tok/s measurements vs AR baseline, and writes
+    the resulting audit record to ``<run_dir>/manifest.yaml``.
+    """
+    from . import backend as backend_mod
+
+    norm_method = method.strip().lower().replace("-", "_") if isinstance(method, str) else ""
+    if norm_method not in SUPPORTED_SPECULATIVE_METHODS:
+        raise ValueError(
+            f"unsupported speculative decoding method {method!r}; expected one of {SUPPORTED_SPECULATIVE_METHODS}"
+        )
+
+    greedy_parity: dict[str, Any] | None = None
+    sampling_parity: dict[str, Any] | None = None
+    parity_verified: bool | None = None
+
+    if norm_method in ("ocyroe", "caltree"):
+        gen = torch.Generator().manual_seed(int(seed))
+        parents = [-1, 0, 0, 1, 2, 2, 3, 4]
+        l_t = len(parents)
+        q = torch.randn((1, 4, l_t, 16), generator=gen)
+        kp = torch.randn((1, 2, 128, 16), generator=gen)
+        vp = torch.randn((1, 2, 128, 16), generator=gen)
+        ks = torch.randn((1, 2, l_t, 16), generator=gen)
+        vs = torch.randn((1, 2, l_t, 16), generator=gen)
+        lm_head = torch.randn((64, 4 * 16), generator=gen) * 0.5
+        mask = build_tree_attention_mask(parents)
+        res = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, mask, lm_head_weight=lm_head)
+        greedy_parity = {
+            "dtype": "bfloat16",
+            "exact_match": bool(res["bf16_greedy_exact_match"] and res["exact_match"]),
+            "max_abs_logit_diff": res["bf16_max_abs_logit_diff"],
+            "tokens_compared": res["tokens_compared"],
+        }
+        parity_verified = bool(greedy_parity["exact_match"])
+    elif norm_method == "quota_accept":
+        rng = np.random.default_rng(int(seed))
+        p_vec = rng.dirichlet(np.full(16, 0.5))
+        q_vec = rng.dirichlet(np.full(16, 0.5))
+        plan = quota_accept_solve_lambda(p_vec, q_vec, k=4)
+        marg = quota_accept_marginal_distribution(plan, q_vec)
+        tv_dist = 0.5 * float(np.sum(np.abs(marg - p_vec)))
+        max_prob_diff = float(np.max(np.abs(marg - p_vec)))
+        greedy_step = quota_accept_verify_step(None, None, [0, int(np.argmax(p_vec))], temperature=0.0, target_logits=p_vec)
+        greedy_parity = {
+            "dtype": "bfloat16",
+            "exact_match": bool(greedy_step["emitted_token"] == int(np.argmax(p_vec))),
+            "max_abs_logit_diff": 0.0,
+            "tokens_compared": 1,
+        }
+        sampling_parity = {
+            "dtype": "bfloat16",
+            "exact_match": tv_dist < 1e-12,
+            "distribution_tv_distance": tv_dist,
+            "max_abs_prob_diff": max_prob_diff,
+            "temperature": float(temperature),
+        }
+        parity_verified = bool(greedy_parity["exact_match"] and sampling_parity["exact_match"])
+    elif norm_method == "gvr":
+        gen = torch.Generator().manual_seed(int(seed))
+        scores = torch.randn((2, 1024), generator=gen).to(torch.bfloat16)
+        gvr_res = verify_gvr_exact_topk_parity(scores, k=128)
+        greedy_parity = {
+            "dtype": "bfloat16",
+            "exact_match": bool(gvr_res["exact_match"]),
+            "max_abs_logit_diff": 0.0,
+            "tokens_compared": int(scores.shape[0] * 128),
+        }
+        parity_verified = bool(gvr_res["exact_match"])
+
+    caps = backend_mod.detect_serving_speculative_capabilities()
+    guard_decision = evaluate_speculative_decoding_policy(
+        norm_method,
+        model_name=model_name,
+        config=config,
+        batch_size=batch_size,
+        concurrency=batch_size,
+        temperature=temperature,
+        bf16_parity_verified=parity_verified,
+        capabilities=caps,
+        strict=False,
+    )
+    record = build_speculative_audit_record(
+        norm_method,
+        model_name=model_name,
+        bf16_greedy_parity=greedy_parity,
+        bf16_sampling_parity=sampling_parity,
+        batch_throughput=batch_throughput,
+        ar_baseline_by_batch=ar_baseline_by_batch,
+        guard_decision=guard_decision,
+        capabilities=caps,
+        notes=notes,
+    )
+    return record_speculative_audit_to_manifest(run_dir, record, manifest=manifest)

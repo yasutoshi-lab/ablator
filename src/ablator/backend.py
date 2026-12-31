@@ -195,13 +195,65 @@ def vllm_takes_prompt_tokens_details() -> bool | None:
 
 
 def _package_present(package_name: str) -> bool:
-    """Return True if ``package_name`` is loaded in ``sys.modules`` or discoverable via ``find_spec``."""
+    """Return True if ``package_name`` is loaded in ``sys.modules`` or discoverable via top-level ``find_spec``."""
     if package_name in sys.modules:
         return sys.modules[package_name] is not None
     try:
         return importlib.util.find_spec(package_name) is not None
-    except (ImportError, ValueError, OSError):
+    except Exception:  # noqa: BLE001 - broken optional engine finder must never crash capability probe
         return False
+
+
+def _package_search_roots(package_name: str) -> list[Path]:
+    """Return filesystem search roots for top-level ``package_name`` without importing it."""
+    roots: list[Path] = []
+    loaded = sys.modules.get(package_name)
+    if loaded is not None:
+        pkg_path = getattr(loaded, "__path__", None)
+        if pkg_path is not None:
+            for entry in pkg_path:
+                p = Path(entry)
+                if p.is_dir():
+                    roots.append(p)
+        pkg_file = getattr(loaded, "__file__", None)
+        if isinstance(pkg_file, str) and Path(pkg_file).is_file():
+            parent = Path(pkg_file).parent
+            if parent not in roots:
+                roots.append(parent)
+        return roots
+    try:
+        spec = importlib.util.find_spec(package_name)
+    except Exception:  # noqa: BLE001 - broken optional engine finder must never crash capability probe
+        return []
+    if spec is None:
+        return []
+    locs = getattr(spec, "submodule_search_locations", None)
+    if locs:
+        for entry in locs:
+            p = Path(entry)
+            if p.is_dir():
+                roots.append(p)
+    else:
+        origin = getattr(spec, "origin", None)
+        if isinstance(origin, str) and Path(origin).is_file():
+            roots.append(Path(origin).parent)
+    return roots
+
+
+def _locate_submodule_source_file(package_name: str, roots: list[Path], mod_name: str) -> Path | None:
+    """Resolve a dotted submodule's ``.py`` path purely via filesystem traversal (zero imports)."""
+    prefix = package_name + "."
+    if not mod_name.startswith(prefix):
+        return None
+    parts = mod_name[len(prefix):].split(".")
+    for root in roots:
+        py_file = root.joinpath(*parts[:-1], f"{parts[-1]}.py")
+        if py_file.is_file():
+            return py_file
+        pkg_init = root.joinpath(*parts, "__init__.py")
+        if pkg_init.is_file():
+            return pkg_init
+    return None
 
 
 def _probe_serving_capability(
@@ -215,70 +267,68 @@ def _probe_serving_capability(
 ) -> bool | None:
     """Non-intrusively probe whether an installed serving engine (vLLM / SGLang) exposes a capability (#1418).
 
-    Returns ``None`` when the engine package is not installed (or cannot be inspected), ``True`` when any
-    expected field or symbol marker is found, and ``False`` when the engine is installed and inspected
-    without exposing the capability. Reads ``.py`` origins directly via ``find_spec`` when modules are not
-    already imported so probing never triggers GPU/CUDA initialization.
+    Returns ``None`` when the engine package is not installed (or cannot be inspected cleanly), ``True`` when
+    any expected field or symbol marker is found, and ``False`` when the engine is installed and inspected
+    without exposing the capability. Never imports parent packages or submodules (resolving ``.py`` files
+    directly from top-level ``submodule_search_locations``), and catches any probe error safely.
     """
-    if not _package_present(package_name):
-        return None
-
-    import dataclasses
-    import inspect
-
-    all_markers = tuple(dict.fromkeys((*field_names, *symbol_markers)))
-    marker_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in all_markers) + r")\b")
-    field_set = set(field_names)
-    marker_set = set(all_markers)
-    inspected_any = False
-
-    def _inspect_loaded_module(mod: Any, *, check_dataclass_name: str | None = None) -> bool | None:
-        nonlocal inspected_any
-        if mod is None:
+    try:
+        if not _package_present(package_name):
             return None
-        inspected_any = True
-        if check_dataclass_name is not None:
-            cls = getattr(mod, check_dataclass_name, None)
-            if cls is not None:
-                if dataclasses.is_dataclass(cls) and any(f.name in field_set for f in dataclasses.fields(cls)):
-                    return True
-                for fname in field_names:
-                    if hasattr(cls, fname):
-                        return True
-        if any(attr in marker_set for attr in dir(mod)):
-            return True
-        try:
-            src = inspect.getsource(mod)
-        except (OSError, TypeError):
-            src = ""
-        return bool(src and marker_re.search(src))
 
-    def _inspect_module_name(mod_name: str, *, check_dataclass_name: str | None = None) -> bool:
-        nonlocal inspected_any
-        if mod_name in sys.modules:
-            return bool(_inspect_loaded_module(sys.modules[mod_name], check_dataclass_name=check_dataclass_name))
-        try:
-            spec = importlib.util.find_spec(mod_name)
-        except (ImportError, ModuleNotFoundError, ValueError, OSError):
-            return False
-        if spec is None:
-            return False
-        inspected_any = True
-        origin = getattr(spec, "origin", None)
-        if isinstance(origin, str) and origin.endswith(".py") and Path(origin).is_file():
+        import dataclasses
+        import inspect
+
+        all_markers = tuple(dict.fromkeys((*field_names, *symbol_markers)))
+        marker_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in all_markers) + r")\b")
+        field_set = set(field_names)
+        marker_set = set(all_markers)
+        roots = _package_search_roots(package_name)
+        inspected_any = False
+
+        def _inspect_loaded_module(mod: Any, *, check_dataclass_name: str | None = None) -> bool:
+            nonlocal inspected_any
+            if mod is None:
+                return False
+            inspected_any = True
+            if check_dataclass_name is not None:
+                cls = getattr(mod, check_dataclass_name, None)
+                if cls is not None:
+                    if dataclasses.is_dataclass(cls) and any(f.name in field_set for f in dataclasses.fields(cls)):
+                        return True
+                    for fname in field_names:
+                        if hasattr(cls, fname):
+                            return True
+            if any(attr in marker_set for attr in dir(mod)):
+                return True
             try:
-                text = Path(origin).read_text(encoding="utf-8", errors="ignore")
+                src = inspect.getsource(mod)
+            except Exception:  # noqa: BLE001 - arbitrary synthetic/extension modules may reject getsource
+                src = ""
+            return bool(src and marker_re.search(src))
+
+        def _inspect_module_name(mod_name: str, *, check_dataclass_name: str | None = None) -> bool:
+            nonlocal inspected_any
+            if mod_name in sys.modules:
+                return _inspect_loaded_module(sys.modules[mod_name], check_dataclass_name=check_dataclass_name)
+            src_path = _locate_submodule_source_file(package_name, roots, mod_name)
+            if src_path is None:
+                return False
+            inspected_any = True
+            try:
+                text = src_path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 return False
             return bool(marker_re.search(text))
-        return False
 
-    if _inspect_module_name(args_module, check_dataclass_name=args_class):
-        return True
-    for mod_name in module_names:
-        if _inspect_module_name(mod_name):
+        if _inspect_module_name(args_module, check_dataclass_name=args_class):
             return True
-    return False if inspected_any else None
+        for mod_name in module_names:
+            if _inspect_module_name(mod_name):
+                return True
+        return False if inspected_any else None
+    except Exception:  # noqa: BLE001 - optional serving engine probes must fail safe to None
+        return None
 
 
 def vllm_supports_gvr_topk() -> bool | None:
@@ -1809,11 +1859,16 @@ def resolve_speculative_config(
                       "workloads, issue #1116)")
 
     if not isinstance(speculative_decoding, str):
-        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
-                         "(issue #1116)")
+        raise ValueError(  # noqa: TRY004
+            f"speculative_decoding must be None, 'mtp', or 'ngram' for vLLM serving, got {speculative_decoding!r} "
+            "(issues #1116, #1418)"
+        )
     mode = speculative_decoding.strip().lower().replace("-", "_")
 
-    from .speculative_decode import SUPPORTED_SPECULATIVE_METHODS
+    from .speculative_decode import (
+        REFERENCE_ONLY_SPECULATIVE_METHODS,
+        SUPPORTED_SPECULATIVE_METHODS,
+    )
 
     if mode not in SPECULATIVE_DECODING_MODES:
         if mode in SUPPORTED_SPECULATIVE_METHODS:
@@ -1824,7 +1879,9 @@ def resolve_speculative_config(
                     raw_cfg = json_loads(path / "config.json")
                     if isinstance(raw_cfg, dict):
                         loaded_cfg = raw_cfg
-            decision = evaluate_speculative_decoding_policy(
+            # Always run the issue #1418 policy guard first so counterexample / batch / architecture violations
+            # report their exact refusal reason (e.g. Qwen3.6 OVERTONE, Qwen4 c >= 2, CalTree B >= 16, DMTP/FuseSpec).
+            evaluate_speculative_decoding_policy(
                 mode,
                 model_name=str(model) if model is not None else None,
                 config=loaded_cfg,
@@ -1835,21 +1892,21 @@ def resolve_speculative_config(
                 num_speculative_tokens=num_speculative_tokens,
                 bf16_parity_verified=bf16_parity_verified,
                 allow_unverified_architecture=allow_unverified_architecture,
-                capabilities=detect_serving_speculative_capabilities(),
+                capabilities=detect_serving_speculative_capabilities() if mode == "gvr" else None,
                 strict=True,
             )
-            spec_out: dict[str, Any] = {"method": mode}
-            if num_speculative_tokens is not None:
-                spec_out["num_speculative_tokens"] = _positive_int("num_speculative_tokens", num_speculative_tokens)
-            if decision.get("mode_detail") is not None:
-                spec_out["mode"] = decision["mode_detail"]
-            warn_note = ("; " + "; ".join(decision["warnings"])) if decision.get("warnings") else ""
-            return spec_out, (
-                f"guarded speculative decoding method={mode!r} (arch={decision['arch_kind']}; "
-                f"require_bf16_parity_audit={decision['require_bf16_parity_audit']}{warn_note}, issue #1418)"
-            )
-        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
-                         "(issue #1116)")
+            # Never emit a bogus vLLM `--speculative-config` for reference-only verification algorithms.
+            if mode in REFERENCE_ONLY_SPECULATIVE_METHODS:
+                raise ValueError(
+                    f"speculative_decoding={mode!r} is an ablator reference/verification algorithm and not a native "
+                    "vLLM --speculative-config method; use ablator.speculative_decode verification APIs and "
+                    "evaluate_speculative_decoding_policy() for policy checks, or 'mtp'/'ngram' for vLLM serving "
+                    "(issue #1418)"
+                )
+        raise ValueError(
+            f"speculative_decoding must be None, 'mtp', or 'ngram' for vLLM serving, got {speculative_decoding!r} "
+            "(issues #1116, #1418)"
+        )
 
     if batch_size is not None:
         _positive_int("batch_size", batch_size)

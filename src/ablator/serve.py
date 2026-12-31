@@ -1170,7 +1170,7 @@ def _extract_speculative_cli_request(args: list[str]) -> tuple[str | None, int |
         except ValueError as exc:
             raise ValueError(f"vLLM args has invalid JSON for --speculative-config: {exc}") from None
         if not isinstance(parsed, dict):
-            raise ValueError("vLLM args --speculative-config must be a JSON object")
+            raise ValueError("vLLM args --speculative-config must be a JSON object")  # noqa: TRY004
         if parsed.get("method") not in (None, ""):
             method = str(parsed["method"]).strip()
         if parsed.get("num_speculative_tokens") is not None:
@@ -1259,6 +1259,7 @@ def build_plan(
     prefix_cache_cap_mode: str = "clamp",
     prefix_cache_sweep: Any = None,
     speculative_method: str | None = None,
+    speculative_num_tokens: int | None = None,
     speculative_batch_size: int | None = None,
     speculative_temperature: float | None = None,
     bf16_parity_verified: bool | None = None,
@@ -1586,9 +1587,16 @@ def build_plan(
             f"conflicting speculative decoding methods: speculative_method={speculative_method!r} vs "
             f"CLI --speculative-config method={cli_spec_method!r} (issue #1418)"
         )
+    if speculative_num_tokens is not None and cli_spec_method is not None and cli_spec_tokens != speculative_num_tokens:
+        raise ValueError(
+            f"conflicting speculative token count: speculative_num_tokens={speculative_num_tokens!r} vs "
+            f"CLI --speculative-config num_speculative_tokens={cli_spec_tokens!r} (issue #1418)"
+        )
     eff_spec_method = speculative_method if speculative_method is not None else cli_spec_method
+    eff_spec_tokens = speculative_num_tokens if speculative_num_tokens is not None else cli_spec_tokens
     speculative_policy_rec: dict[str, Any] | None = None
     if eff_spec_method is not None:
+        norm_spec_method = eff_spec_method.strip().lower().replace("-", "_")
         policy_model_name = target.model
         try:
             run_manifest = manifest_mod.load(target.run_dir)
@@ -1599,26 +1607,103 @@ def build_plan(
                     policy_model_name = named_base.strip()
         except (OSError, ValueError):
             pass
-        eff_spec_batch = (
-            speculative_batch_size
-            if speculative_batch_size is not None
-            else _flag_int(server_args, "--max-num-seqs")
-        )
-        speculative_policy_rec = spec_decode_mod.evaluate_speculative_decoding_policy(
-            eff_spec_method,
-            model_name=policy_model_name,
-            config=target_cfg,
-            batch_size=eff_spec_batch,
-            concurrency=eff_spec_batch,
-            temperature=speculative_temperature,
-            num_speculative_tokens=cli_spec_tokens,
-            bf16_parity_verified=bf16_parity_verified,
-            deterministic_audit=deterministic_audit,
-            allow_unverified_architecture=allow_unverified_speculative_arch,
-            allow_moe_ngram=allow_moe_ngram,
-            capabilities=backend_mod.detect_serving_speculative_capabilities(),
-            strict=True,
-        )
+
+        cli_max_seqs = _flag_int(server_args, "--max-num-seqs")
+        if speculative_batch_size is not None:
+            if isinstance(speculative_batch_size, bool) or not isinstance(speculative_batch_size, int) or speculative_batch_size < 1:
+                raise ValueError(f"speculative_batch_size must be a positive int, got {speculative_batch_size!r}")
+            if cli_max_seqs is not None and cli_max_seqs != speculative_batch_size:
+                raise ValueError(
+                    f"conflicting batch/concurrency limits: speculative_batch_size={speculative_batch_size} vs "
+                    f"--max-num-seqs {cli_max_seqs} (issue #1418)"
+                )
+            if cli_max_seqs is None:
+                # Explicitly apply the guarded limit to the launched server so vLLM cannot exceed it.
+                server_args = [*server_args, "--max-num-seqs", str(speculative_batch_size)]
+                cli_max_seqs = speculative_batch_size
+        eff_spec_batch = cli_max_seqs
+
+        if norm_spec_method not in spec_decode_mod.SUPPORTED_SPECULATIVE_METHODS:
+            # Preserve all other valid vLLM speculative methods (e.g. eagle, eagle3, draft_model,
+            # qwen3_next_mtp, suffix) without regressing passthrough launches.
+            if speculative_method is not None and cli_spec_method is None:
+                raise ValueError(
+                    f"speculative_method={speculative_method!r} cannot be synthesized into vLLM launch args "
+                    "automatically; pass an explicit --speculative-config JSON flag instead (issue #1418)"
+                )
+            speculative_policy_rec = {
+                "rule": "speculative_decoding_policy_v1",
+                "method": norm_spec_method,
+                "allowed": True,
+                "status": "unevaluated",
+                "model_name": policy_model_name,
+                "batch_size": eff_spec_batch,
+                "concurrency": eff_spec_batch,
+                "guard_codes": ["unevaluated_vllm_method"],
+                "blocking_reasons": [],
+                "warnings": [
+                    (
+                        f"vLLM speculative method {norm_spec_method!r} is outside issue #1418 counterexample guards "
+                        "and was passed through unchanged."
+                    ),
+                ],
+                "require_bf16_parity_audit": False,
+            }
+        else:
+            # Only probe serving capabilities when relevant (avoid unnecessary probes on plain mtp/ngram).
+            probe_caps = (
+                backend_mod.detect_serving_speculative_capabilities()
+                if norm_spec_method in ("gvr", "overtone")
+                else None
+            )
+            # Strict enforcement applies to all issue #1418 guarded methods, explicit Python speculative_method
+            # requests, deterministic_audit, and explicit bf16_parity_verified=False; passthrough CLI ngram
+            # records advisory warnings without breaking launches lacking a CLI --allow-moe-ngram flag.
+            enforce_strict = (
+                norm_spec_method in spec_decode_mod.ISSUE_1418_STRICT_GUARD_METHODS
+                or speculative_method is not None
+                or deterministic_audit
+                or bf16_parity_verified is False
+            )
+            speculative_policy_rec = spec_decode_mod.evaluate_speculative_decoding_policy(
+                norm_spec_method,
+                model_name=policy_model_name,
+                config=target_cfg,
+                batch_size=eff_spec_batch,
+                concurrency=eff_spec_batch,
+                temperature=speculative_temperature,
+                num_speculative_tokens=eff_spec_tokens,
+                bf16_parity_verified=bf16_parity_verified,
+                deterministic_audit=deterministic_audit,
+                allow_unverified_architecture=allow_unverified_speculative_arch,
+                allow_moe_ngram=allow_moe_ngram,
+                capabilities=probe_caps,
+                strict=enforce_strict,
+            )
+            # If caller requested speculative_method via Python API without a CLI flag, synthesize vLLM flags for
+            # vLLM-native modes (mtp/ngram) or refuse so LaunchPlan.argv never diverges from the recorded policy.
+            if speculative_method is not None and cli_spec_method is None:
+                if norm_spec_method in backend_mod.SPECULATIVE_DECODING_MODES:
+                    synth_cfg, _ = backend_mod.resolve_speculative_config(
+                        norm_spec_method,
+                        num_speculative_tokens=eff_spec_tokens,
+                        model=policy_model_name,
+                        config=target_cfg,
+                        batch_size=eff_spec_batch,
+                        concurrency=eff_spec_batch,
+                        bf16_parity_verified=bf16_parity_verified,
+                        allow_moe_ngram=allow_moe_ngram,
+                    )
+                    server_args = [*server_args, *backend_mod.vllm_speculative_args(synth_cfg)]
+                else:
+                    raise ValueError(
+                        f"speculative_method={speculative_method!r} is a reference/verification algorithm and cannot "
+                        "be synthesized into vLLM launch arguments automatically; pass an explicit "
+                        "--speculative-config flag only when targeting a custom engine build that implements it "
+                        "(issue #1418)"
+                    )
+        # Keep argv strictly synchronized with any injected --speculative-config / --max-num-seqs flags.
+        argv = [*vllm_cmd, target.model, *server_args]
 
     return LaunchPlan(
         target=target,
