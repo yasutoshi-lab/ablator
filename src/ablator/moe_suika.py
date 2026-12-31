@@ -222,6 +222,11 @@ def check_phase4_boundary(
                 f"phase={raw_phase!r} refers to ablator edit's internal final-edit stage (mutable weights); "
                 "MoE-Suika requires post-edit frozen evaluation/serving ('phase4' / 'frozen_eval')"
             )
+        elif norm_phase in EXPLICITLY_FORBIDDEN_PHASES:
+            reasons.append(
+                f"phase={raw_phase!r} is explicitly forbidden (mutable pre-evaluation/edit phase; "
+                "MoE-Suika is restricted to frozen post-edit 'phase4' / 'frozen_eval')"
+            )
         else:
             reasons.append(
                 f"phase={raw_phase!r} is not allowed (MoE-Suika is restricted to frozen post-edit 'phase4' / "
@@ -2035,10 +2040,16 @@ def restore_bf16_tensor_on_device(
 
     dev = device_draft.device
     dp = get_device_permutation(device_draft.shape, device_draft.layout, dev) if dev_perm is None else dev_perm
-    if dp.name != encoded.permutation_name:
+    if (
+        dp.name != encoded.permutation_name
+        or dp.layout != encoded.layout
+        or dp.shape != encoded.shape
+        or dp.numel != encoded.numel
+    ):
         raise MoESuikaIntegrityError(
-            f"Storage permutation mismatch: sidecar uses {encoded.permutation_name!r}, "
-            f"got device permutation {dp.name!r}"
+            f"Storage permutation mismatch: sidecar expects ({encoded.permutation_name!r}, {encoded.layout}, "
+            f"shape={encoded.shape}, numel={encoded.numel}), got ({dp.name!r}, {dp.layout}, "
+            f"shape={dp.shape}, numel={dp.numel})"
         )
 
     if payload_host is None:
@@ -2978,6 +2989,7 @@ class SuikaModeSelection:
     parallel_bytes_per_expert: float | None = None
     parallel_decode_seconds: float | None = None
     uncompressed_bytes_per_expert: float | None = None
+    extra_miss_overhead_seconds: float = 0.0
     suika_miss_seconds: float | None = None
     baseline_bf16_miss_seconds: float | None = None
     predicted_miss_speedup: float | None = None
@@ -3000,6 +3012,7 @@ class SuikaModeSelection:
             "predicted_miss_speedup": (
                 None if self.predicted_miss_speedup is None else round(float(self.predicted_miss_speedup), 6)
             ),
+            "extra_miss_overhead_seconds": float(self.extra_miss_overhead_seconds),
             "suika_miss_seconds": self.suika_miss_seconds,
             "baseline_bf16_miss_seconds": self.baseline_bf16_miss_seconds,
             "fallback_reason": self.fallback_reason,
@@ -3029,13 +3042,15 @@ def select_suika_mode(
     parallel_bytes_per_expert: float | None = None,
     parallel_decode_seconds: float | None = None,
     uncompressed_bytes_per_expert: float | None = None,
+    extra_miss_overhead_seconds: float = 0.0,
+    forced_mode: str | None = None,
 ) -> SuikaModeSelection:
     """Select ``compact`` when ``R_io >= threshold`` (default 1.0), else ``parallel`` (Eq.6-7, issue #1416).
 
-    When ``uncompressed_bytes_per_expert`` is provided, also evaluates the per-miss net gain against standard
-    uncompressed BF16 offload: ``T_suika(x) = b_x / B_PCIe + t_x`` vs ``T_bf16 = b_BF16 / B_PCIe``. If
-    ``T_suika(x) >= T_bf16``, sets ``net_gain_positive=False``, ``recommended_runtime_mode="standard_bf16_offload"``,
-    and ``fallback_reason="slower_than_standard_bf16_offload"``.
+    When ``uncompressed_bytes_per_expert`` is provided, evaluates per-miss net gain against standard uncompressed
+    BF16 offload: ``T_suika(x) = b_x / B_PCIe + t_x + extra_miss_overhead_seconds`` vs ``T_bf16 = b_BF16 / B_PCIe``.
+    When ``forced_mode`` is None and the ``R_io``-selected mode has ``T_suika >= T_bf16``, checks whether the other
+    format achieves ``T_suika < T_bf16`` before recommending ``standard_bf16_offload``.
     """
     thr = _validate_positive_finite(threshold, "threshold")
     if parallel_bytes_per_expert is not None:
@@ -3048,6 +3063,17 @@ def select_suika_mode(
         uncompressed_bytes_per_expert = _validate_positive_finite(
             uncompressed_bytes_per_expert, "uncompressed_bytes_per_expert"
         )
+    if isinstance(extra_miss_overhead_seconds, bool) or not isinstance(
+        extra_miss_overhead_seconds, (int, float, np.number)
+    ):
+        raise TypeError(
+            f"extra_miss_overhead_seconds must be a non-negative finite number, got {extra_miss_overhead_seconds!r}"
+        )
+    t_extra = float(extra_miss_overhead_seconds)
+    if not math.isfinite(t_extra) or t_extra < 0.0:
+        raise ValueError(f"extra_miss_overhead_seconds must be non-negative and finite, got {t_extra!r}")
+    if forced_mode is not None and str(forced_mode).strip().lower() not in SUPPORTED_FORMATS:
+        raise ValueError(f"forced_mode must be None or one of {SUPPORTED_FORMATS}, got {forced_mode!r}")
 
     r_io = compute_r_io(
         cache_hit_rate_h0=cache_hit_rate_h0,
@@ -3060,7 +3086,7 @@ def select_suika_mode(
     amortized_xfer = (miss_rate * float(compact_bytes_per_expert)) / float(pcie_bandwidth_bps)
 
     if r_io >= thr:
-        mode = "compact"
+        r_io_mode = "compact"
         regime = "io_bound"
         rationale = (
             f"R_io={r_io:.4f} >= {thr:.2f} (PCIe H2D transfer {amortized_xfer * 1e6:.2f} us >= "
@@ -3068,7 +3094,7 @@ def select_suika_mode(
             f"B_PCIe={pcie_bandwidth_bps / 1e9:.2f} GB/s): selecting Compact to minimize H2D bytes."
         )
     else:
-        mode = "parallel"
+        r_io_mode = "parallel"
         regime = "decode_bound"
         rationale = (
             f"R_io={r_io:.4f} < {thr:.2f} (PCIe H2D transfer {amortized_xfer * 1e6:.2f} us < "
@@ -3076,6 +3102,7 @@ def select_suika_mode(
             f"B_PCIe={pcie_bandwidth_bps / 1e9:.2f} GB/s): selecting Parallel for faster decode."
         )
 
+    mode = str(forced_mode).strip().lower() if forced_mode is not None else r_io_mode
     suika_miss_s: float | None = None
     bf16_miss_s: float | None = None
     pred_speedup: float | None = None
@@ -3085,18 +3112,47 @@ def select_suika_mode(
 
     if uncompressed_bytes_per_expert is not None:
         bf16_miss_s = float(uncompressed_bytes_per_expert) / float(pcie_bandwidth_bps)
-        if mode == "compact":
-            suika_miss_s = float(compact_bytes_per_expert) / float(pcie_bandwidth_bps) + float(compact_decode_seconds)
-        elif parallel_bytes_per_expert is not None and parallel_decode_seconds is not None:
-            suika_miss_s = float(parallel_bytes_per_expert) / float(pcie_bandwidth_bps) + float(
-                parallel_decode_seconds
+        compact_miss_s = (
+            float(compact_bytes_per_expert) / float(pcie_bandwidth_bps) + float(compact_decode_seconds) + t_extra
+        )
+        parallel_miss_s = (
+            (
+                float(parallel_bytes_per_expert) / float(pcie_bandwidth_bps)
+                + float(parallel_decode_seconds)
+                + t_extra
             )
+            if (parallel_bytes_per_expert is not None and parallel_decode_seconds is not None)
+            else None
+        )
+
+        primary_miss_s = (
+            compact_miss_s if (mode == "compact" or parallel_miss_s is None) else parallel_miss_s
+        )
+        suika_miss_s = primary_miss_s
+        if primary_miss_s < bf16_miss_s:
+            net_gain_positive = True
+            rec_runtime = mode
+        elif forced_mode is None and parallel_miss_s is not None:
+            alt_mode = "parallel" if mode == "compact" else "compact"
+            alt_miss_s = parallel_miss_s if alt_mode == "parallel" else compact_miss_s
+            if alt_miss_s < bf16_miss_s:
+                suika_miss_s = alt_miss_s
+                net_gain_positive = True
+                rec_runtime = alt_mode
+                rationale = (
+                    f"{rationale} Primary mode {mode!r} exceeded BF16 H2D ({primary_miss_s * 1e3:.3f}ms >= "
+                    f"{bf16_miss_s * 1e3:.3f}ms), switching runtime recommendation to {alt_mode!r} "
+                    f"({alt_miss_s * 1e3:.3f}ms < {bf16_miss_s * 1e3:.3f}ms)."
+                )
+            else:
+                net_gain_positive = False
+                rec_runtime = "standard_bf16_offload"
         else:
-            suika_miss_s = float(compact_bytes_per_expert) / float(pcie_bandwidth_bps) + float(compact_decode_seconds)
-        pred_speedup = bf16_miss_s / max(suika_miss_s, 1e-12)
-        net_gain_positive = suika_miss_s < bf16_miss_s
-        if not net_gain_positive:
+            net_gain_positive = False
             rec_runtime = "standard_bf16_offload"
+
+        pred_speedup = bf16_miss_s / max(suika_miss_s, 1e-12)
+        if not net_gain_positive:
             fb_reason = (
                 f"slower_than_standard_bf16_offload(suika_miss={suika_miss_s * 1e3:.3f}ms >= "
                 f"bf16_h2d={bf16_miss_s * 1e3:.3f}ms, predicted_speedup={pred_speedup:.3f}x)"
@@ -3118,6 +3174,7 @@ def select_suika_mode(
         parallel_bytes_per_expert=parallel_bytes_per_expert,
         parallel_decode_seconds=parallel_decode_seconds,
         uncompressed_bytes_per_expert=uncompressed_bytes_per_expert,
+        extra_miss_overhead_seconds=t_extra,
         suika_miss_seconds=suika_miss_s,
         baseline_bf16_miss_seconds=bf16_miss_s,
         predicted_miss_speedup=pred_speedup,
@@ -3221,6 +3278,9 @@ def probe_suika_codec_mode(
     probe_iters: int = 3,
     measure_pcie_bw_fn: Any = None,
     measure_decode_fn: Any = None,
+    include_forward_verify_overhead: bool = False,
+    measure_verify_fn: Any = None,
+    forced_mode: str | None = None,
 ) -> SuikaProbeResult:
     """Run the startup probe on the actual execution decode backend and select ``compact`` vs ``parallel`` via ``R_io``."""
     t_probe_start = time.perf_counter()
@@ -3325,6 +3385,24 @@ def probe_suika_codec_mode(
         bw_bps = DEFAULT_PCIE_GEN4_X16_BPS
         bw_source = "default_pcie_gen4_x16"
 
+    extra_overhead_s = 0.0
+    if include_forward_verify_overhead:
+        if measure_verify_fn is not None:
+            raw_ov = measure_verify_fn(weights_probe)
+            if isinstance(raw_ov, bool) or not isinstance(raw_ov, (int, float, np.number)):
+                raise TypeError(f"measure_verify_fn() must return a non-negative finite float, got {raw_ov!r}")
+            extra_overhead_s = float(raw_ov)
+            if not math.isfinite(extra_overhead_s) or extra_overhead_s < 0.0:
+                raise ValueError(f"measure_verify_fn() must be non-negative and finite, got {extra_overhead_s!r}")
+        else:
+            import zlib
+
+            raw_mv = memoryview(np.ascontiguousarray(raw_orig_u16).view(np.uint8))
+            tv0 = time.perf_counter()
+            for _ in range(int(probe_iters)):
+                zlib.crc32(raw_mv)
+            extra_overhead_s = max((time.perf_counter() - tv0) / int(probe_iters), 0.0)
+
     selection = select_suika_mode(
         cache_hit_rate_h0=cache_hit_rate_h0,
         compact_bytes_per_expert=enc_compact.compressed_bytes,
@@ -3334,6 +3412,8 @@ def probe_suika_codec_mode(
         parallel_bytes_per_expert=enc_parallel.compressed_bytes,
         parallel_decode_seconds=t_p,
         uncompressed_bytes_per_expert=enc_compact.uncompressed_bytes,
+        extra_miss_overhead_seconds=extra_overhead_s,
+        forced_mode=forced_mode,
     )
     elapsed = time.perf_counter() - t_probe_start
     return SuikaProbeResult(
@@ -3392,11 +3472,13 @@ def build_moe_suika_audit_record(
     max_abs_logit_diff: float = 0.0,
     tokens_matched: int = 0,
     tokens_total: int = 0,
-    phase: str = "phase4",
+    phase: str | None = None,
+    stage: str | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
     """Build a YAML/JSON-serializable Phase-4 MoE-Suika benchmark & parity audit record (issue #1416)."""
-    require_phase4_boundary(phase=phase)
+    boundary = require_phase4_boundary(phase=phase, stage=stage)
+    eff_phase = str(boundary["phase"])
     base_bytes = _validate_non_negative_int(baseline_bf16_h2d_bytes, "baseline_bf16_h2d_bytes")
     suika_bytes = _validate_non_negative_int(suika_h2d_bytes, "suika_h2d_bytes")
     exp_ver = _validate_non_negative_int(experts_verified, "experts_verified")
@@ -3447,7 +3529,7 @@ def build_moe_suika_audit_record(
         "schema": "moe_suika_phase4_audit_v1",
         "reference": "arXiv:2612.32217",
         "issue": 1416,
-        "phase": "phase4",
+        "phase": eff_phase,
         "layout": str(layout),
         "selected_mode": str(selected_mode),
         "decode_backend": str(decode_backend),
@@ -3515,14 +3597,18 @@ def record_moe_suika_audit_to_manifest(
 
     parity = audit_record.get("parity") or {}
     throughput = audit_record.get("throughput") or {}
+    h2d_transfer = audit_record.get("h2d_transfer") or {}
     speedup = throughput.get("speedup")
+    bytes_saved = h2d_transfer.get("bytes_saved")
     if audit_record.get("selected_mode") == "standard_bf16_offload":
         status = "fallback"
     elif not parity.get("passed", False):
         status = "error"
-    elif speedup is not None and float(speedup) < 1.0:
-        # Parity and H2D byte reduction succeeded, but throughput regressed (e.g. eager PyTorch decode without
-        # a fused CUDA kernel); never label a throughput regression as "ok".
+    elif speedup is None:
+        # Cannot certify "ok" without an end-to-end throughput measurement.
+        status = "unmeasured"
+    elif float(speedup) < 1.0 or (bytes_saved is not None and int(bytes_saved) <= 0):
+        # Parity passed, but throughput regressed or H2D bytes were not reduced; never label as "ok".
         status = "degraded"
     else:
         status = "ok"
@@ -3536,7 +3622,8 @@ def benchmark_moe_suika_vs_baseline(
     model: Any,
     input_ids: torch.Tensor,
     *,
-    phase: str = "phase4",
+    phase: str | None = None,
+    stage: str | None = None,
     editing_active: bool = False,
     mutable_weights: bool = False,
     weights_frozen: bool = True,
@@ -3563,18 +3650,21 @@ def benchmark_moe_suika_vs_baseline(
 ) -> dict[str, Any]:
     """Measure baseline BF16 offload vs MoE-Suika H2D bytes, prefill throughput, and bitwise/token parity (issue #1416).
 
-    Measures actual bytes transferred during the baseline pass AND during the MoE-Suika pass, and restores
-    the model's exact prior MoE-Suika configuration on exit unless ``keep_enabled=True``.
+    Measures actual bytes transferred during the baseline pass AND during the MoE-Suika pass (including any
+    skipped non-BF16 pinned expert modules still using standard offload), and restores the model's exact prior
+    MoE-Suika configuration on exit unless ``keep_enabled=True``.
     """
     from . import expert_offload
 
-    require_phase4_boundary(
+    boundary = require_phase4_boundary(
         phase=phase,
+        stage=stage,
         editing_active=editing_active,
         mutable_weights=mutable_weights,
         weights_frozen=weights_frozen,
         model=model,
     )
+    eff_phase = str(boundary["phase"])
     if run_dir is not None and not verify_sha256:
         raise ValueError("verify_sha256=True is required when recording a MoE-Suika audit to manifest.yaml")
     if isinstance(warmup_iters, bool) or int(warmup_iters) < 0:
@@ -3627,6 +3717,7 @@ def benchmark_moe_suika_vs_baseline(
         enable_rec = expert_offload.enable_moe_suika_offload(
             model,
             phase=phase,
+            stage=stage,
             editing_active=editing_active,
             mutable_weights=mutable_weights,
             weights_frozen=weights_frozen,
@@ -3675,17 +3766,18 @@ def benchmark_moe_suika_vs_baseline(
                 max_abs_logit_diff=0.0,
                 tokens_matched=int(baseline_tokens.numel()),
                 tokens_total=int(baseline_tokens.numel()),
-                phase=phase,
+                phase=eff_phase,
                 notes=str(enable_rec.get("reason") or "fallback_to_standard_bf16_offload"),
             )
             if run_dir is not None:
                 record_moe_suika_audit_to_manifest(run_dir, manifest, audit)
             return audit
 
-        # 3) MoE-Suika timed measurement.
+        # 3) MoE-Suika timed measurement (also track standard-offload bytes for any skipped non-BF16 modules).
         for _ in range(int(warmup_iters)):
             _run_forward()
         expert_offload.reset_moe_suika_stats(model)
+        expert_offload.reset_offload_transfer_stats(model)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         t1 = time.perf_counter()
@@ -3701,15 +3793,21 @@ def benchmark_moe_suika_vs_baseline(
             raise RuntimeError("MoE-Suika benchmark produced no logits")
         suika_tokens = suika_logits.argmax(dim=-1)
 
+        # Boundary freshness audit (outside timed loop) confirms zero silent weight mutation during benchmark.
+        expert_offload.audit_moe_suika_freshness(model)
+
         stats = expert_offload.get_moe_suika_stats(model)
+        suika_skipped_xfer = expert_offload.get_offload_transfer_stats(model)
         is_cuda_run = str(enable_rec.get("draft_residency")) == "cuda"
         if is_cuda_run:
             measured_base_bytes = int(baseline_xfer["cuda_h2d_bytes"])
-            measured_suika_bytes = int(stats["actual_cuda_h2d_bytes"])
+            measured_suika_bytes = int(stats["actual_cuda_h2d_bytes"]) + int(suika_skipped_xfer["cuda_h2d_bytes"])
             meas_kind = "actual_cuda_h2d_bytes"
         else:
             measured_base_bytes = int(baseline_xfer["logical_copy_bytes"])
-            measured_suika_bytes = int(stats["sidecar_payload_bytes"])
+            measured_suika_bytes = int(stats["sidecar_payload_bytes"]) + int(
+                suika_skipped_xfer["logical_copy_bytes"]
+            )
             meas_kind = "cpu_logical_transfer_bytes"
 
         logits_equal = bool(torch.equal(suika_logits, baseline_logits))
@@ -3743,7 +3841,7 @@ def benchmark_moe_suika_vs_baseline(
             max_abs_logit_diff=max_diff,
             tokens_matched=tokens_matched,
             tokens_total=tokens_total,
-            phase=phase,
+            phase=eff_phase,
         )
         if run_dir is not None:
             record_moe_suika_audit_to_manifest(run_dir, manifest, audit)
