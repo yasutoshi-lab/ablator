@@ -16,6 +16,7 @@ import json
 import math
 import re
 import weakref
+from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -1178,6 +1179,17 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     assert prov_non_num["sources"] == ["primary", "escalation", "escalation"]
     assert len(esc_prompts) == 2
 
+    # make_efficient_jev_refusal_judge normalizes numpy / 0-D tensor / Fraction agreement_threshold
+    # cleanly before passing to CascadeJudge(confidence_threshold=...).
+    for tau_val in (np.float32(0.8), torch.tensor(0.8), Fraction(4, 5)):
+        cj = make_efficient_jev_refusal_judge(
+            score_layout_fn=lambda _p, ordered: [1.0 for _ in ordered],
+            escalation_judge=llm,
+            agreement_threshold=tau_val,
+        )
+        assert isinstance(cj, CascadeJudge)
+        assert cj.confidence_threshold == pytest.approx(0.8, abs=1e-6)
+
     # Empty batch with fallback-equipped EfficientJevChoiceJudge reports fallback_rate=None (not 0.0).
     assert unusable_fb_jev.evaluate_batch([])["fallback_rate"] is None
 
@@ -1375,6 +1387,9 @@ def test_tess_greedy_exact_match_with_partial_rejections_eos_and_guard_enforceme
         expected_total_chars=96,
     )
     assert verifier_cap.fixed_template_ratio == pytest.approx(parsed["fixed_template_ratio"])
+
+    with pytest.raises(ValueError, match="zero-length"):
+        extract_static_template_segments(template, placeholder_pattern="")
 
     verifier = TessTemplateVerifier.from_template(
         template,
@@ -1731,6 +1746,42 @@ def test_tokenbox_lossless_three_condition_reuse_invalidation_and_guards():
     assert isinstance(on_cpu, torch.Tensor)
     assert on_cpu.device.type == "cpu"
     assert float(on_cpu.sum().item()) == 8.0
+
+    # CPU-only deterministic regression test: verify_tokenbox_cross_prompt_equivalence moves BOTH
+    # baseline and cached vision tokens to target_device before calling projector_lm_fn!
+    meta_seen_devices: list[str] = []
+
+    def meta_checking_projector(vt: torch.Tensor, p: str) -> torch.Tensor:
+        meta_seen_devices.append(vt.device.type)
+        return torch.full(vt.shape, float(len(p)), dtype=vt.dtype, device="cpu")
+
+    eq_meta_dev = verify_tokenbox_cross_prompt_equivalence(
+        img,
+        prompts_3cond,
+        vision_encoder_id="meta-dev-enc",
+        preprocess_config={"resize": 8},
+        vision_encoder_fn=encoder_fn,
+        projector_lm_fn=meta_checking_projector,
+        cache=TokenBoxVisionCache(max_entries=4),
+        target_device="meta",
+        atol=0.0,
+    )
+    assert eq_meta_dev["equivalent"] is True
+    assert eq_meta_dev["max_abs_diff"] == 0.0
+    assert meta_seen_devices == ["meta"] * (2 * len(prompts_3cond))
+
+    # Non-tensor vision encoder output raises TypeError (not AssertionError) even under -O.
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        verify_tokenbox_cross_prompt_equivalence(
+            img,
+            prompts_3cond[:1],
+            vision_encoder_id="np-enc",
+            preprocess_config={},
+            vision_encoder_fn=lambda _x: np.ones((2, 4), dtype=np.float32),  # type: ignore[arg-type,return-value]
+            projector_lm_fn=projector_lm_fn,
+            cache=TokenBoxVisionCache(max_entries=4),
+        )
+
     if torch.cuda.is_available():
         toks_cuda, hit_cuda = dev_cache.get_or_encode(
             b"img_dev",
@@ -1803,6 +1854,22 @@ def test_spq_mask_positions_zero_leakage_and_prefix_kv_cache_parity():
     pos = layout["position_ids"].tolist()
     # Shared prefix positions 0..4, then EACH question resets to 5..5+L_r-1 for RoPE parity!
     assert pos == [0, 1, 2, 3, 4, 5, 6, 7, 5, 6, 7, 8, 5, 6]
+
+    # apply_rope_1d moves CPU position_ids onto x.device cleanly (works on meta/accelerator inputs!).
+    x_meta = torch.empty((2, 4, 8), dtype=torch.float32, device="meta")
+    pos_cpu = torch.arange(4, dtype=torch.long, device="cpu")
+    rot_meta = apply_rope_1d(x_meta, pos_cpu)
+    assert rot_meta.device.type == "meta"
+    assert rot_meta.shape == x_meta.shape
+    with pytest.raises(ValueError, match="base must be > 0"):
+        apply_rope_1d(torch.randn((2, 4, 8)), pos_cpu, base=0.0)
+    if torch.cuda.is_available():
+        x_cuda = torch.randn((2, 4, 8), dtype=torch.float32, device="cuda:0")
+        rot_from_cpu_pos = apply_rope_1d(x_cuda, pos_cpu)
+        rot_from_cuda_pos = apply_rope_1d(x_cuda, pos_cpu.to("cuda:0"))
+        assert rot_from_cpu_pos.device.type == "cuda"
+        assert float((rot_from_cpu_pos - rot_from_cuda_pos).abs().max().item()) == 0.0
+
     # Strictly zero cross-question attention.
     spans = layout["question_spans"]
     for i, (si, ei) in enumerate(spans):
@@ -1914,7 +1981,27 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
     assert '"fast_judge_exact_acceleration_audit_v1"' in serialized
     assert audit["measurement_mode"] == "cpu_reference_equivalence"
     assert audit["live_vllm_verified"] is False
-    assert 0.0 < audit["spq"]["speedup"] <= 6.0
+    assert math.isfinite(audit["spq"]["speedup"]) and audit["spq"]["speedup"] > 0.0
+
+    # Deterministic synthetic-clock test: control time.perf_counter directly so speedup verification
+    # never depends on host load or real wall-clock jitter.
+    import ablator.evaluate.efficient_jev as jev_mod
+
+    tick = {"t": 0.0}
+
+    def fake_perf_counter() -> float:
+        tick["t"] += 0.001
+        return tick["t"]
+
+    monkeypatch.setattr(jev_mod.time, "perf_counter", fake_perf_counter)
+    det_audit = benchmark_fast_judge_components(
+        k=5, head_dim=32, prefix_len=24, suffix_len=6, num_spq_questions=4, seed=7
+    )
+    assert det_audit["efficient_jev"]["speedup"] == pytest.approx(1.0)
+    assert det_audit["spq"]["speedup"] == pytest.approx(1.0)
+    assert det_audit["tokenbox"]["wall_clock_speedup"] == pytest.approx(1.0)
+    assert torch.get_num_threads() == threads_before
+    monkeypatch.undo()
 
     assert audit["efficient_jev"]["k"] == 5
     assert audit["efficient_jev"]["m"] == 4
@@ -2166,7 +2253,22 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
     )
     assert any("qwen3_30b_a3b_eagle3_degradation" in r for r in rec_empty_reasons["tess"]["blocked_reasons"])
 
-    with pytest.raises(ValueError, match="sequence of strings"):
+    for bad_reasons in ("not_a_list", bytearray(b"ab")):
+        with pytest.raises(ValueError, match="sequence of strings"):
+            build_fast_judge_audit_record(
+                tess={
+                    "eligible": False,
+                    "model_name": "Qwen/Qwen3-8B",
+                    "temperature": 0.0,
+                    "concurrency": 1,
+                    "fixed_template_ratio": 0.7,
+                    "eagle3_enabled": False,
+                    "greedy_exact_match_verified": False,
+                    "blocked_reasons": bad_reasons,
+                }
+            )
+
+    with pytest.raises(ValueError, match="elements must be strings"):
         build_fast_judge_audit_record(
             tess={
                 "eligible": False,
@@ -2176,7 +2278,7 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
                 "fixed_template_ratio": 0.7,
                 "eagle3_enabled": False,
                 "greedy_exact_match_verified": False,
-                "blocked_reasons": "not_a_list",
+                "blocked_reasons": [None, "x"],
             }
         )
 

@@ -50,6 +50,7 @@ import enum
 import hashlib
 import json
 import math
+import numbers
 import re
 import statistics
 import time
@@ -156,7 +157,7 @@ def _require_finite_float(
                 f"{name} must be a 0-D real numeric array or float, got shape={value.shape} dtype={value.dtype}"
             )
         fval = float(value.item())
-    elif isinstance(value, (int, float, np.number)):
+    elif isinstance(value, (int, float, np.number, numbers.Real)):
         fval = float(value)
     else:
         raise ValueError(f"{name} must be a finite float, got {value!r}")  # noqa: TRY004
@@ -2109,6 +2110,8 @@ def extract_static_template_segments(
     # Slice strictly by match spans so capturing groups in `placeholder_pattern` never leak
     # placeholder text into static segments or inflate `fixed_template_ratio`.
     matches = list(pat.finditer(template))
+    if any(m.start() == m.end() for m in matches):
+        raise ValueError("placeholder_pattern must not match zero-length spans")
     raw_segments: list[str] = []
     prev = 0
     for match in matches:
@@ -3000,7 +3003,12 @@ def verify_tokenbox_cross_prompt_equivalence(
     for prompt in prompts:
         v_toks = vision_encoder_fn(image_data)
         base_encoder_calls += 1
-        if dest_device is not None and isinstance(v_toks, torch.Tensor) and v_toks.device != dest_device:
+        if not isinstance(v_toks, torch.Tensor):
+            raise TypeError(
+                "vision_encoder_fn must return a torch.Tensor for verify_tokenbox_cross_prompt_equivalence, "
+                f"got {type(v_toks).__name__}"
+            )
+        if dest_device is not None and v_toks.device != dest_device:
             v_toks = v_toks.to(device=dest_device)
         baseline_outputs.append(projector_lm_fn(v_toks, prompt))
     baseline_ms = (time.perf_counter() - t0) * 1000.0
@@ -3024,7 +3032,11 @@ def verify_tokenbox_cross_prompt_equivalence(
             encode_fn=_counted_encode,
             target_device=target_device,
         )
-        assert isinstance(v_toks, torch.Tensor)
+        if not isinstance(v_toks, torch.Tensor):
+            raise TypeError(
+                "TokenBox cache returned non-tensor vision tokens for verify_tokenbox_cross_prompt_equivalence, "
+                f"got {type(v_toks).__name__}"
+            )
         hit_flags.append(hit)
         cached_outputs.append(projector_lm_fn(v_toks, prompt))
     cached_ms = (time.perf_counter() - t1) * 1000.0
@@ -3076,9 +3088,10 @@ def apply_rope_1d(
         raise ValueError(f"RoPE requires even head_dim, got {d}")
     if position_ids.ndim != 1 or position_ids.shape[0] != l_seq:
         raise ValueError(f"position_ids must have shape [{l_seq}], got {tuple(position_ids.shape)}")
+    rope_base = _require_finite_float("base", base, min_value=0.0, min_exclusive=True)
     half = d // 2
-    inv_freq = 1.0 / (float(base) ** (torch.arange(0, half, dtype=torch.float64, device=t.device) / half))
-    angles = position_ids.to(torch.float64).unsqueeze(1) * inv_freq.unsqueeze(0)  # [L, D/2]
+    inv_freq = 1.0 / (rope_base ** (torch.arange(0, half, dtype=torch.float64, device=t.device) / half))
+    angles = position_ids.to(device=t.device, dtype=torch.float64).unsqueeze(1) * inv_freq.unsqueeze(0)  # [L, D/2]
     cos = torch.cos(angles).to(t.dtype).unsqueeze(0)
     sin = torch.sin(angles).to(t.dtype).unsqueeze(0)
     x1 = t[..., :half]
@@ -3766,9 +3779,16 @@ def build_fast_judge_audit_record(
         if raw_blocked is None:
             merged_blocked = list(recheck["blocked_reasons"])
         else:
-            if isinstance(raw_blocked, (str, bytes)) or not isinstance(raw_blocked, Sequence):
+            if isinstance(raw_blocked, (str, bytes, bytearray)) or not isinstance(raw_blocked, Sequence):
                 raise ValueError("tess.blocked_reasons must be a sequence of strings or None")
-            caller_blocked = [str(r) for r in raw_blocked if str(r).strip()]
+            caller_blocked: list[str] = []
+            for r in raw_blocked:
+                if not isinstance(r, str):
+                    raise ValueError(  # noqa: TRY004
+                        f"tess.blocked_reasons elements must be strings, got {type(r).__name__}"
+                    )
+                if r.strip():
+                    caller_blocked.append(r)
             # Always retain both caller-supplied reasons and any guard reasons found by recheck.
             merged_blocked = list(dict.fromkeys([*caller_blocked, *recheck["blocked_reasons"]]))
         if claimed_eligible and merged_blocked:
@@ -4243,7 +4263,8 @@ def benchmark_fast_judge_components(
                     preprocess_config={"resize": [16, 16], "norm": "imagenet"},
                     encode_fn=_fake_vision_encoder,
                 )
-                assert isinstance(vt, torch.Tensor)
+                if not isinstance(vt, torch.Tensor):
+                    raise TypeError(f"Expected torch.Tensor from TokenBox cache, got {type(vt).__name__}")
                 _fake_projector_lm(vt, p_txt)
             tb_cached_samples_ms.append(max(1e-6, (time.perf_counter() - t_tb1) * 1000.0))
         tb_wall_speedup = statistics.median(tb_base_samples_ms) / statistics.median(tb_cached_samples_ms)

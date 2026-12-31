@@ -3434,7 +3434,7 @@ def make_efficient_jev_refusal_judge(
     return CascadeJudge(
         jev,
         escalation_judge,
-        confidence_threshold=agreement_threshold,
+        confidence_threshold=jev.config.agreement_threshold,
         valid_labels=frozenset(choices),
         name=name,
     )
