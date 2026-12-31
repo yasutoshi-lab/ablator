@@ -153,7 +153,7 @@ jobs:
             print(f"shard {g}: {float(outputs[f'elapsed_{g}']):.2f} s, exit {outputs[f'status_{g}']}")
           total = sum(float(outputs[f"elapsed_{g}"]) for g in groups)
           print(f"the shards took {total:.2f} s in total against the {RULE_SECONDS} s rule "
-                "(docs/evaluation.md 7-C-1, issues #94, #128, #630, #1429 and #1487)")
+                "(docs/development-workflow.md, issues #94, #128, #630, #1429 and #1487)")
 
           # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not
           # read as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check
