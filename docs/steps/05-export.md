@@ -26,8 +26,9 @@
 ### BF16 書き出し・ストリーミング・LoRA アダプタ
 
 ```bash
-# run.sh 経由（BF16 主成果物のみ。--gguf を追加すると GGUF 変換と再検証も実行）
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only export
+# run.sh 経由（[3] edit 済みの既存 run-dir を指定。BF16 主成果物のみ。--gguf を追加すると GGUF 変換と再検証も実行）
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only export \
+  --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001
 
 # シャード単位の省メモリ書き出し（ベースがローカルディレクトリまたは Hub キャッシュに存在する場合）
 uv run --no-sync ablator export \

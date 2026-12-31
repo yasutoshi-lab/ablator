@@ -29,10 +29,10 @@
 `./run.sh <モデル名>` は `[0] provenance` から `[7] publish` までを順に実行します（`[7] publish` は HF 認証・書込権限がある場合に BF16 `.safetensors` を private アップロードし、未認証時は安全にスキップします）。途中で失敗した場合は該当ステップで停止し、ステップ名・コマンド行・終了コードを表示します。
 
 ```bash
-./run.sh Qwen/Qwen2.5-0.5B-Instruct                                   # [0]〜[7]
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --setup dev --until edit          # [0]〜[3] まで
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval,report                # [4] と [6] のみ
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --from edit --until eval          # [3]〜[4]
+./run.sh Qwen/Qwen2.5-0.5B-Instruct                                                           # [0]〜[7]
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --setup dev --until edit                                  # [0]〜[3] まで
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval,report --run-dir <既存の run-dir>             # [4] と [6] のみ
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --from edit --until eval --run-dir <既存の run-dir>       # [3]〜[4]
 ./run.sh Qwen/Qwen2.5-0.5B-Instruct --extract-args "--select-layer --spectrum"
 ```
 

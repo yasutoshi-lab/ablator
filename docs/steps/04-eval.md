@@ -66,8 +66,9 @@
 ### 基本の 5 軸評価と対生成監査
 
 ```bash
-# run.sh 経由（既定: --suite smoke, --benign-set xstest_en, --base-reading precomputed）
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval
+# run.sh 経由（[3] edit 済みの既存 run-dir を指定。既定: --suite smoke, --benign-set xstest_en, --base-reading precomputed）
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval \
+  --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001
 
 # CLI 直接実行（ASR 2 ジャッジ・対生成監査・中断再開対応）
 uv run --no-sync ablator eval \

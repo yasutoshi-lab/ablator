@@ -27,8 +27,9 @@
 ## 主要コマンド・設定
 
 ```bash
-# run.sh 経由
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only extract
+# run.sh 経由（[0] provenance 済みの既存 run-dir を指定）
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only extract \
+  --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001
 
 # CLI 直接実行（スペクトル診断・行動ベースの層選択・能力アンカーを有効化）
 uv run --no-sync ablator extract \

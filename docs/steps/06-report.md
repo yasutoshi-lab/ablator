@@ -57,8 +57,9 @@
 ## 主要コマンド・設定
 
 ```bash
-# run.sh 経由（既定出力先: <run-dir>/reports）
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only report
+# run.sh 経由（[4] eval 済みの既存 run-dir を指定。既定出力先: <run-dir>/reports）
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only report \
+  --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001
 
 # CLI 直接実行（複数 seed の重ね描画・他候補 run との能力比較を追加）
 uv run --no-sync ablator report \

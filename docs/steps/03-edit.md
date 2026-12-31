@@ -39,8 +39,9 @@ score = refusal_rate
 ## 主要コマンド・設定
 
 ```bash
-# run.sh 経由（推奨既定値: rank 4, rank-order screen, boundary-rays 5, layer-gradient-steps 20 等）
-./run.sh Qwen/Qwen2.5-0.5B-Instruct --only edit
+# run.sh 経由（[1][2] extract 済みの既存 run-dir を指定。推奨既定値: rank 4, rank-order screen, boundary-rays 5, layer-gradient-steps 20 等）
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only edit \
+  --run-dir runs/Qwen2.5-0.5B-Instruct/20260101-0000-00001
 
 # CLI 直接実行
 uv run --no-sync ablator edit \
