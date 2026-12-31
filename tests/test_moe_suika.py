@@ -1320,24 +1320,52 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
     assert crc_calls[0] == 32  # Boundary audit checked all 32 expert tensors!
     crc_calls[0] = 0
 
-    # Codex R4 P1 regression: `param.data[eid].copy_(...)` with default verify_on_forward=False MUST be caught in O(1)
-    # on forward (0 CRC calls!), unwrap plain params, discard hot/anchor caches, and serve exact edited logits next!
-    with torch.no_grad():
-        replacement_row = plain.model.layers[0].mlp.experts.down_proj.data[0].clone() + 0.5
-        hooked.model.layers[0].mlp.experts.down_proj.data[0].copy_(replacement_row)
-        plain.model.layers[0].mlp.experts.down_proj.data[0].copy_(replacement_row)
-    edited_ref_copy = _logits(plain, ids)
-    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
-        _logits(hooked, ids)
-    assert crc_calls[0] == 0  # Caught via O(1) __torch_dispatch__ write-trap, ZERO CRC overhead!
-    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
-    assert getattr(mod0, "_ablator_hot", None) is None
-    assert getattr(mod0, "_ablator_anchor", None) is None
-    assert not isinstance(mod0._parameters["down_proj"], expert_offload._Phase4MutationGuardTensor)
-    assert torch.equal(_logits(hooked, ids), edited_ref_copy)
+    # Codex R4 P1 + Claude R5 Nit 1: verify EVERY post-enable mutation pattern is caught on FIRST forward in O(1)
+    # with default verify_on_forward=False (0 CRC calls!), unwrapping plain params & clearing hot/anchor caches!
+    def _mutate_copy(t):
+        t.data[0].copy_(t.data[0].clone() + 0.5)
 
-    # Case A0b: Pre-captured raw tensor reference bypassing wrapper is STILL caught by audit_moe_suika_freshness!
-    raw_ref = hooked.model.layers[0].mlp.experts.down_proj.data
+    def _mutate_scalar(t):
+        for eid in range(t.shape[0]):
+            t.data[eid, 3, 5] += 1.0
+
+    def _mutate_mul(t):
+        t.data.mul_(2.0)
+
+    def _mutate_u16(t):
+        t.view(torch.uint16)[0, 0, 0] = 0x3F80
+
+    def _mutate_unbind(t):
+        t.unbind(0)[0].zero_()
+
+    for mut_fn in (_mutate_copy, _mutate_scalar, _mutate_mul, _mutate_u16, _mutate_unbind):
+        expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        crc_calls[0] = 0
+        with torch.no_grad():
+            mut_fn(hooked.model.layers[0].mlp.experts.down_proj)
+            mut_fn(plain.model.layers[0].mlp.experts.down_proj)
+        edited_ref_m = _logits(plain, ids)
+        with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+            _logits(hooked, ids)
+        assert crc_calls[0] == 0  # Caught via O(1) __torch_dispatch__ write-trap, ZERO CRC overhead!
+        assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+        assert getattr(mod0, "_ablator_anchor", None) is None
+        assert not isinstance(mod0._parameters["down_proj"], expert_offload._Phase4MutationGuardTensor)
+        assert torch.equal(_logits(hooked, ids), edited_ref_m)
+
+    # Claude R5 P2-2 + Nit 2 + Nit 4: `p.data = new` raises MoESuikaPhaseBoundaryError loudly,
+    # disable() after a trapped write also clears derived hot/anchor caches, and deepcopy/torch.save succeed!
     expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
     expert_offload.enable_moe_suika_offload(
         hooked,
@@ -1350,15 +1378,106 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
         available_host_ram_bytes=4 * 1024**3,
         host_headroom_bytes=64 * 1024**2,
     )
-    with torch.no_grad():
-        raw_ref[0, 3, 5] += 1.0
-        plain.model.layers[0].mlp.experts.down_proj.data[0, 3, 5] += 1.0
-    edited_ref_0 = _logits(plain, ids)
+    import copy as _copy
+    import io as _io
+
+    sd_buf = _io.BytesIO()
+    torch.save(hooked.state_dict(), sd_buf)
+    assert sd_buf.tell() > 0
+    dc_param = _copy.deepcopy(mod0._parameters["down_proj"])
+    assert isinstance(dc_param, torch.nn.Parameter)
+    assert not isinstance(dc_param, expert_offload._Phase4MutationGuardTensor)
+
     with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
-        expert_offload.audit_moe_suika_freshness(hooked)
-    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+        hooked.model.layers[0].mlp.experts.down_proj.data = torch.zeros_like(
+            hooked.model.layers[0].mlp.experts.down_proj
+        )
+    # Disabling after a trapped mutation also discards derived anchor/hot caches (Claude R5 Nit 2).
+    expert_offload.disable_moe_suika_offload(hooked)
     assert getattr(mod0, "_ablator_anchor", None) is None
-    assert torch.equal(_logits(hooked, ids), edited_ref_0)
+
+    # Codex R5 P1 + Claude R5 P2-1: EVERY pre-existing alias captured BEFORE enable_moe_suika_offload
+    # (backing tensor, pre-enable Parameter ref, pre-enable Parameter view, AND pre-enable `.data` alias)
+    # MUST be caught on the VERY FIRST forward even with verify_on_forward=False!
+    for alias_kind in ("backing", "pre_param_ref", "pre_param_view", "pre_data_alias"):
+        pre_p = mod0._parameters["down_proj"]
+        backing_t = mod0._ablator_host_bindings["down_proj"][2]
+        pre_view = pre_p[0]
+        pre_data = pre_p.data
+        expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        with torch.no_grad():
+            if alias_kind == "backing":
+                backing_t.add_(0.25)
+                plain.model.layers[0].mlp.experts.down_proj.data.add_(0.25)
+            elif alias_kind == "pre_param_ref":
+                pre_p.add_(0.25)
+                plain.model.layers[0].mlp.experts.down_proj.data.add_(0.25)
+            elif alias_kind == "pre_param_view":
+                pre_view.add_(0.25)
+                plain.model.layers[0].mlp.experts.down_proj.data[0].add_(0.25)
+            else:
+                for eid in range(pre_data.shape[0]):
+                    pre_data[eid, 3, 5] += 0.25
+                    plain.model.layers[0].mlp.experts.down_proj.data[eid, 3, 5] += 0.25
+        edited_alias_ref = _logits(plain, ids)
+        if alias_kind == "pre_data_alias" and not expert_offload._soft_dirty_tracking_available():
+            with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+                expert_offload.audit_moe_suika_freshness(hooked)
+        else:
+            with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+                _logits(hooked, ids)
+        assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+        assert getattr(mod0, "_ablator_anchor", None) is None
+        assert torch.equal(_logits(hooked, ids), edited_alias_ref)
+
+    # Multi-model concurrent soft-dirty isolation: enabling Model B MUST preserve Model A's dirty latch!
+    if expert_offload._soft_dirty_tracking_available():
+        pre_a = mod0._parameters["down_proj"].data
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        with torch.no_grad():
+            for eid in range(pre_a.shape[0]):
+                pre_a[eid, 2, 4] += 0.5
+                plain.model.layers[0].mlp.experts.down_proj.data[eid, 2, 4] += 0.5
+        edited_concurrent_ref = _logits(plain, ids)
+        # Enabling an unrelated Model B triggers process clear_refs, which MUST latch Model A's dirty pages first!
+        model_b = _tiny_bf16_moe(dtype=torch.bfloat16)
+        cpu_offload(model_b, execution_device=torch.device("cpu"))
+        expert_offload.pin_offloaded_experts(model_b, pin=False)
+        expert_offload.enable_moe_suika_offload(
+            model_b,
+            phase="phase4",
+            mode="compact",
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+            _logits(hooked, ids)
+        assert torch.equal(_logits(hooked, ids), edited_concurrent_ref)
+        expert_offload.unpin_offloaded_experts(model_b)
 
     # Case A1: Single-element `.data[eid, 3, 5] += 1.0` WITH verify_on_forward=True -> caught on forward!
     expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
@@ -1793,13 +1912,49 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
     expert_offload.unpin_offloaded_experts(m_kw_phase)
     monkeypatch.setenv(expert_offload.MOE_SUIKA_ENV, "1")
 
-    # 2) phase="phase3" raises MoESuikaPhaseBoundaryError BEFORE pinning ANY module (zero partial mutation)!
-    m_p3 = _tiny_bf16_moe(dtype=torch.bfloat16)
-    cpu_offload(m_p3, execution_device=torch.device("cpu"))
-    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
-        expert_offload.pin_offloaded_experts(m_p3, pin=False, phase="phase3")
-    assert expert_offload._iter_pinned_modules(m_p3) == []
-    assert not hasattr(m_p3, "_ablator_offload_policy")
+    # 2) phase="phase3", editing_active=True, weights_frozen=False, stage="phase3", bogus layout/mode ALL fail
+    # BEFORE pinning ANY module (zero partial mutation, Claude R5 P3-1)!
+    for bad_call in (
+        {"phase": "phase3", "exc": moe_suika.MoESuikaPhaseBoundaryError},
+        {"phase": "phase4", "moe_suika_kwargs": {"editing_active": True}, "exc": moe_suika.MoESuikaPhaseBoundaryError},
+        {"phase": "phase4", "moe_suika_kwargs": {"weights_frozen": False}, "exc": moe_suika.MoESuikaPhaseBoundaryError},
+        {"phase": "phase4", "moe_suika_kwargs": {"stage": "phase3"}, "exc": moe_suika.MoESuikaPhaseBoundaryError},
+        {"phase": "phase4", "moe_suika_kwargs": {"layout": "bogus"}, "exc": ValueError},
+        {"phase": "phase4", "moe_suika_kwargs": {"mode": "fast"}, "exc": ValueError},
+    ):
+        exc_type = bad_call["exc"]
+        m_bad = _tiny_bf16_moe(dtype=torch.bfloat16)
+        cpu_offload(m_bad, execution_device=torch.device("cpu"))
+        with pytest.raises(exc_type):
+            expert_offload.pin_offloaded_experts(
+                m_bad,
+                pin=False,
+                moe_suika=True,
+                phase=bad_call["phase"],
+                moe_suika_kwargs=bad_call.get("moe_suika_kwargs"),
+            )
+        assert expert_offload._iter_pinned_modules(m_bad) == []
+        assert not hasattr(m_bad, "_ablator_offload_policy")
+
+    # 2a) stage="frozen_eval" via moe_suika_kwargs without phase= IS accepted cleanly (Claude R5 P3-1)!
+    m_stage = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_stage, execution_device=torch.device("cpu"))
+    pin_stage = expert_offload.pin_offloaded_experts(
+        m_stage,
+        pin=False,
+        moe_suika=True,
+        moe_suika_kwargs={
+            "stage": "frozen_eval",
+            "total_vram_bytes": 2 * 1024**3,
+            "headroom_bytes": 64 * 1024**2,
+            "kv_cache_bytes": 0,
+            "available_host_ram_bytes": 4 * 1024**3,
+            "host_headroom_bytes": 64 * 1024**2,
+        },
+    )
+    assert pin_stage["moe_suika"]["enabled"] is True
+    assert torch.equal(_logits(m_stage, ids), ref_logits)
+    expert_offload.unpin_offloaded_experts(m_stage)
 
     # 2b) ABULATOR_MOE_SUIKA=1 + ABULATOR_MOE_SUIKA_PHASE=phase4 activates through normal provenance-style call (no phase= arg)!
     monkeypatch.setenv(expert_offload.MOE_SUIKA_PHASE_ENV, "phase4")
@@ -2086,6 +2241,24 @@ def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path
     assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 2
     assert torch.equal(_logits(hooked, ids), ref_prior_logits)
 
+    # keep_enabled=True when benchmark's enable falls back (tight VRAM) preserves caller's prior valid state (Nit 5)!
+    moe_suika.benchmark_moe_suika_vs_baseline(
+        hooked,
+        ids,
+        phase="phase4",
+        layout="marlin_g128",
+        mode="parallel",
+        total_vram_bytes=1024,
+        headroom_bytes=512,
+        warmup_iters=0,
+        benchmark_iters=1,
+        keep_enabled=True,
+    )
+    kept_prior = expert_offload.get_moe_suika_record(hooked)
+    assert kept_prior is not None and kept_prior["enabled"] is True
+    assert kept_prior["layout"] == "gguf_q4_0_g32" and kept_prior["selected_mode"] == "compact"
+    assert torch.equal(_logits(hooked, ids), ref_prior_logits)
+
     # Pre-benchmark mutation of prior state MUST NOT be restored as stale sidecars on benchmark exit!
     with torch.no_grad():
         hooked.model.layers[0].mlp.experts.down_proj.data[0, 3, 5] += 1.0
@@ -2126,6 +2299,72 @@ def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path
     assert fb_audit["selected_mode"] == "standard_bf16_offload"
     reloaded2 = manifest_mod.load(run_dir)
     assert reloaded2["events"][-1]["status"] == "fallback"
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_benchmark_synchronizes_all_model_cuda_devices_and_skips_sync_on_cpu(monkeypatch):
+    """Codex R5 P2 + Claude R5 Nit 6: syncs EVERY model CUDA device (not just current) and skips sync on CPU."""
+    ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(41))
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+
+    synced: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: synced.append(dev))
+
+    # 1) CPU-only model on a CUDA-capable host MUST NOT call torch.cuda.synchronize()!
+    moe_suika.benchmark_moe_suika_vs_baseline(
+        hooked,
+        ids,
+        phase="phase4",
+        mode="compact",
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+        warmup_iters=0,
+        benchmark_iters=1,
+    )
+    assert synced == []
+
+    # 2) Multi-GPU pinned modules (cuda:0 and cuda:1): synchronize MUST be called explicitly with BOTH devices!
+    class _StubExpertMod(torch.nn.Module):
+        def __init__(self, dev: torch.device):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(2, 4, 4, dtype=torch.bfloat16), requires_grad=False)
+            self._ablator_pinned = {"device": dev, "names": ["w"]}
+            self._ablator_moe_suika = None
+            self._ablator_baseline_logical_bytes = 0
+            self._ablator_baseline_cuda_h2d_bytes = 0
+
+    class _StubMultiGpuModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.e0 = _StubExpertMod(torch.device("cuda:0"))
+            self.e1 = _StubExpertMod(torch.device("cuda:1"))
+
+        def forward(self, input_ids):
+            return torch.zeros((input_ids.shape[0], input_ids.shape[1], 8), dtype=torch.bfloat16)
+
+    stub = _StubMultiGpuModel().eval()
+    moe_suika.benchmark_moe_suika_vs_baseline(
+        stub,
+        ids,
+        phase="phase4",
+        mode="compact",
+        total_vram_bytes=1024,
+        headroom_bytes=512,
+        warmup_iters=0,
+        benchmark_iters=1,
+    )
+    assert synced == [
+        torch.device("cuda:0"),
+        torch.device("cuda:1"),
+        torch.device("cuda:0"),
+        torch.device("cuda:1"),
+    ]
     expert_offload.unpin_offloaded_experts(hooked)
 
 

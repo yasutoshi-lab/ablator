@@ -3706,6 +3706,27 @@ def benchmark_moe_suika_vs_baseline(
     if hasattr(model, "_ablator_moe_suika_record"):
         delattr(model, "_ablator_moe_suika_record")
 
+    # Collect ONLY and ALL CUDA devices actually used by the model / pinned experts / inputs so:
+    # (1) non-current and multi-GPU CUDA execution devices are ALL synchronized around timed intervals, and
+    # (2) CPU-only model benchmarks on GPU hosts never touch CUDA or initialize a stray CUDA context.
+    cuda_sync_devs_set: set[torch.device] = set()
+    if input_ids.device.type == "cuda":
+        cuda_sync_devs_set.add(input_ids.device)
+    if hasattr(model, "parameters"):
+        for p in model.parameters():
+            if p.device.type == "cuda":
+                cuda_sync_devs_set.add(p.device)
+    for _, mod in expert_offload._iter_pinned_modules(model):
+        dev = mod._ablator_pinned.get("device")
+        if isinstance(dev, torch.device) and dev.type == "cuda":
+            cuda_sync_devs_set.add(dev)
+    cuda_sync_devices = sorted(cuda_sync_devs_set, key=str)
+
+    def _sync_cuda_devices() -> None:
+        if cuda_sync_devices and torch.cuda.is_available():
+            for dev in cuda_sync_devices:
+                torch.cuda.synchronize(dev)
+
     n_tokens = max(1, int(input_ids.numel()))
 
     def _run_forward() -> torch.Tensor:
@@ -3714,20 +3735,19 @@ def benchmark_moe_suika_vs_baseline(
             return out.logits if hasattr(out, "logits") else out
 
     enable_completed = False
+    enable_activated = False
     audit_failed = False
     try:
         # 1) Baseline BF16 offload measurement (with real transferred-byte accounting).
         for _ in range(int(warmup_iters)):
             _run_forward()
         expert_offload.reset_offload_transfer_stats(model)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _sync_cuda_devices()
         t0 = time.perf_counter()
         baseline_logits: torch.Tensor | None = None
         for _ in range(int(benchmark_iters)):
             baseline_logits = _run_forward()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _sync_cuda_devices()
         baseline_s = max(time.perf_counter() - t0, 1e-9)
         baseline_lat_ms = (baseline_s * 1000.0) / int(benchmark_iters)
         baseline_tps = (n_tokens * int(benchmark_iters)) / baseline_s
@@ -3761,8 +3781,9 @@ def benchmark_moe_suika_vs_baseline(
             verify_sha256=verify_sha256,
         )
         enable_completed = True
+        enable_activated = bool(enable_rec.get("enabled"))
 
-        if not enable_rec["enabled"]:
+        if not enable_activated:
             is_cuda_run = baseline_xfer["cuda_h2d_bytes"] > 0
             measured_base_bytes = (
                 int(baseline_xfer["cuda_h2d_bytes"]) if is_cuda_run else int(baseline_xfer["logical_copy_bytes"])
@@ -3801,14 +3822,12 @@ def benchmark_moe_suika_vs_baseline(
             _run_forward()
         expert_offload.reset_moe_suika_stats(model)
         expert_offload.reset_offload_transfer_stats(model)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _sync_cuda_devices()
         t1 = time.perf_counter()
         suika_logits: torch.Tensor | None = None
         for _ in range(int(benchmark_iters)):
             suika_logits = _run_forward()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _sync_cuda_devices()
         suika_s = max(time.perf_counter() - t1, 1e-9)
         suika_lat_ms = (suika_s * 1000.0) / int(benchmark_iters)
         suika_tps = (n_tokens * int(benchmark_iters)) / suika_s
@@ -3874,7 +3893,7 @@ def benchmark_moe_suika_vs_baseline(
             record_moe_suika_audit_to_manifest(run_dir, manifest, audit)
         return audit
     finally:
-        if audit_failed or (keep_enabled and enable_completed):
+        if audit_failed or (keep_enabled and enable_completed and enable_activated):
             for _, st in prior_states:
                 st.release()
         else:
@@ -3904,6 +3923,7 @@ def benchmark_moe_suika_vs_baseline(
                     for mod, st in prior_states:
                         st.install_guarded_params(mod)
                         mod._ablator_moe_suika = st
+                    expert_offload._arm_soft_dirty_tracking([st for _, st in prior_states])
                     if prior_had_record and prior_record is not None:
                         prior_record.pop("stats", None)
                         model._ablator_moe_suika_record = prior_record

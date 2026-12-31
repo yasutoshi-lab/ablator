@@ -1433,12 +1433,13 @@ def pin_offloaded_experts(
     """
     from accelerate.hooks import remove_hook_from_module
 
-    # Validate MoE-Suika opt-in config AND Phase-4 boundary BEFORE mutating/pinning any modules so invalid env vars
-    # or Phase-3 calls never leave partially pinned state or mutated _ablator_offload_policy (#1416).
+    # Validate MoE-Suika opt-in config, layout/mode, AND FULL Phase-4 boundary BEFORE mutating/pinning any modules
+    # so invalid kwargs/env vars or Phase-3 calls never leave partially pinned state or mutated policy (#1416).
     suika_cfg: dict[str, Any] | None = None
     want_suika = False
     extra_suika_kw: dict[str, Any] = dict(moe_suika_kwargs or {})
     kw_phase = extra_suika_kw.pop("phase", None)
+    kw_stage = extra_suika_kw.pop("stage", None)
     if moe_suika is False:
         want_suika = False
     elif moe_suika is True:
@@ -1458,10 +1459,33 @@ def pin_offloaded_experts(
         if phase is not None
         else (kw_phase if kw_phase is not None else (suika_cfg["phase"] if suika_cfg is not None else None))
     )
-    if want_suika and eff_suika_phase is not None:
+    eff_suika_stage: str | None = kw_stage
+    if want_suika:
         from . import moe_suika as _moe_suika_mod
 
-        _moe_suika_mod.require_phase4_boundary(phase=eff_suika_phase, model=model)
+        eff_layout = str(
+            extra_suika_kw.get("layout", suika_cfg["layout"] if suika_cfg is not None else "marlin_g128")
+        ).strip().lower()
+        if eff_layout not in _moe_suika_mod.SUPPORTED_LAYOUTS:
+            raise ValueError(
+                f"Unsupported layout {eff_layout!r}; expected one of {_moe_suika_mod.SUPPORTED_LAYOUTS}"
+            )
+        eff_mode = str(
+            extra_suika_kw.get("mode", suika_cfg["mode"] if suika_cfg is not None else "auto")
+        ).strip().lower()
+        if eff_mode not in ("auto", *_moe_suika_mod.SUPPORTED_FORMATS):
+            raise ValueError(
+                f"Unsupported mode {eff_mode!r}; expected 'auto' or one of {_moe_suika_mod.SUPPORTED_FORMATS}"
+            )
+        if eff_suika_phase is not None or eff_suika_stage is not None:
+            _moe_suika_mod.require_phase4_boundary(
+                phase=eff_suika_phase,
+                stage=eff_suika_stage,
+                editing_active=bool(extra_suika_kw.get("editing_active", False)),
+                mutable_weights=bool(extra_suika_kw.get("mutable_weights", False)),
+                weights_frozen=bool(extra_suika_kw.get("weights_frozen", True)),
+                model=model,
+            )
 
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
     per_slot_cap = (budget_bytes // NUM_STAGING_SLOTS) & ~(STAGING_ALIGN_BYTES - 1)
@@ -1590,11 +1614,11 @@ def pin_offloaded_experts(
 
     # Connect ABULATOR_MOE_SUIKA=1 env opt-in (or explicit moe_suika=True) with fail-closed Phase-4 gating (#1416).
     if want_suika and modules:
-        if eff_suika_phase is None:
+        if eff_suika_phase is None and eff_suika_stage is None:
             req_src = "moe_suika=True" if moe_suika is True else f"{MOE_SUIKA_ENV}=1"
             print(
-                f"WARNING: {req_src} requested without explicit phase='phase4'/'frozen_eval' or "
-                f"{MOE_SUIKA_PHASE_ENV}=phase4; refusing automatic activation to protect Phase 3 editing "
+                f"WARNING: {req_src} requested without explicit phase='phase4'/'frozen_eval', stage='frozen_eval', "
+                f"or {MOE_SUIKA_PHASE_ENV}=phase4; refusing automatic activation to protect Phase 3 editing "
                 "(issue #1416).",
                 file=sys.stderr,
             )
@@ -1607,7 +1631,9 @@ def pin_offloaded_experts(
             if suika_cfg is not None:
                 extra_suika_kw.setdefault("layout", suika_cfg["layout"])
                 extra_suika_kw.setdefault("mode", suika_cfg["mode"])
-            result["moe_suika"] = enable_moe_suika_offload(model, phase=eff_suika_phase, **extra_suika_kw)
+            result["moe_suika"] = enable_moe_suika_offload(
+                model, phase=eff_suika_phase, stage=eff_suika_stage, **extra_suika_kw
+            )
     return result
 
 
@@ -4547,46 +4573,142 @@ def _next_power_of_two(n: int) -> int:
     return 0 if n <= 0 else (1 << (n - 1).bit_length())
 
 
-_LIBCUDART_GET_LAST_ERROR_CACHE: tuple[bool, Any] = (False, None)
+_LIBCUDART_GET_LAST_ERROR_CACHE: tuple[bool, list[Any]] = (False, [])
 _CUDA_HOST_REGISTER_CAPABLE: bool | None = None
+_PAGEMAP_FD_CACHE: tuple[bool, int | None, int] = (False, None, 4096)
+_SOFT_DIRTY_CAPABLE: bool | None = None
+_ACTIVE_SUIKA_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
-def _get_libcudart_get_last_error() -> Any:
-    """Locate already-loaded ``libcudart.so``'s ``cudaGetLastError`` (needed to clear failed ``cudaHostRegister``)."""
+def _get_libcudart_get_last_error_fns() -> list[Any]:
+    """Locate ``cudaGetLastError`` across all loaded ``libcudart.so*`` libraries (prioritizing PyTorch's CUDA major)."""
     global _LIBCUDART_GET_LAST_ERROR_CACHE
-    probed, cached_fn = _LIBCUDART_GET_LAST_ERROR_CACHE
+    probed, cached_fns = _LIBCUDART_GET_LAST_ERROR_CACHE
     if probed:
-        return cached_fn
-    fn = None
-    with contextlib.suppress(OSError, AttributeError):
-        maps_path = "/proc/self/maps"
-        lib_path = None
-        with open(maps_path, encoding="utf-8") as f:
-            for ln in f:
-                if "libcudart.so" in ln:
-                    parts = ln.split()
-                    if parts:
-                        lib_path = parts[-1]
-                        break
-        if lib_path:
-            rtld_noload = getattr(os, "RTLD_NOLOAD", 0)
+        return cached_fns
+    fns: list[Any] = []
+    paths: list[str] = []
+    seen: set[str] = set()
+    with contextlib.suppress(OSError), open("/proc/self/maps", encoding="utf-8") as f:
+        for ln in f:
+            if "libcudart.so" in ln:
+                parts = ln.split()
+                if parts:
+                    p = parts[-1]
+                    if p not in seen:
+                        seen.add(p)
+                        paths.append(p)
+    torch_cuda_ver = getattr(torch.version, "cuda", None) or ""
+    cuda_major = torch_cuda_ver.split(".", 1)[0] if torch_cuda_ver else ""
+    if cuda_major:
+        preferred = f"libcudart.so.{cuda_major}"
+        paths.sort(key=lambda p: (0 if preferred in os.path.basename(p) else 1, p))
+    rtld_noload = getattr(os, "RTLD_NOLOAD", 0)
+    for lib_path in paths:
+        with contextlib.suppress(OSError, AttributeError):
             lib = ctypes.CDLL(lib_path, mode=rtld_noload) if rtld_noload else ctypes.CDLL(lib_path)
             cand = getattr(lib, "cudaGetLastError", None)
             if callable(cand):
                 cand.restype = ctypes.c_int
-                fn = cand
-    _LIBCUDART_GET_LAST_ERROR_CACHE = (True, fn)
-    return fn
+                fns.append(cand)
+    _LIBCUDART_GET_LAST_ERROR_CACHE = (True, fns)
+    return fns
+
+
+def _get_libcudart_get_last_error() -> Any:
+    """Return the primary ``libcudart`` ``cudaGetLastError`` function, or ``None`` if unavailable."""
+    fns = _get_libcudart_get_last_error_fns()
+    return fns[0] if fns else None
 
 
 def _clear_cuda_last_error() -> int | None:
-    """Clear any sticky thread-local CUDA runtime error after a failed ``cudaHostRegister`` call."""
-    fn = _get_libcudart_get_last_error()
-    if fn is None:
+    """Clear any sticky thread-local CUDA runtime error across loaded ``libcudart`` runtimes."""
+    fns = _get_libcudart_get_last_error_fns()
+    if not fns:
         return None
-    with contextlib.suppress(OSError, RuntimeError, AttributeError):
-        return int(fn())
-    return None
+    first_nonzero: int | None = None
+    last_rc: int | None = None
+    for fn in fns:
+        with contextlib.suppress(OSError, RuntimeError, AttributeError):
+            rc = int(fn())
+            last_rc = rc
+            if rc != 0 and first_nonzero is None:
+                first_nonzero = rc
+    return first_nonzero if first_nonzero is not None else last_rc
+
+
+def _get_pagemap_fd_and_pagesize() -> tuple[int | None, int]:
+    """Open a cached read-only ``/proc/self/pagemap`` descriptor for thread-safe ``os.pread`` soft-dirty checks."""
+    global _PAGEMAP_FD_CACHE
+    probed, fd, psize = _PAGEMAP_FD_CACHE
+    if probed:
+        return fd, psize
+    page_size = 4096
+    with contextlib.suppress(AttributeError, ValueError, OSError):
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+    opened_fd: int | None = None
+    with contextlib.suppress(OSError):
+        opened_fd = os.open("/proc/self/pagemap", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    _PAGEMAP_FD_CACHE = (True, opened_fd, page_size)
+    return opened_fd, page_size
+
+
+def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool:
+    """Return True if ANY PTE in ``[first_page, first_page + n_pages)`` has Linux MMU soft-dirty bit 55 set."""
+    if n_pages <= 0:
+        return False
+    fd, _ = _get_pagemap_fd_and_pagesize()
+    if fd is None:
+        return False
+    try:
+        raw = os.pread(fd, n_pages * 8, first_page * 8)
+    except OSError:
+        return False
+    if len(raw) != n_pages * 8:
+        return False
+    # Soft-dirty bit is bit 55 -> bit 7 (0x80) of byte 6 of each 8-byte little-endian pagemap entry.
+    # CPython's max() over bytes runs in C without per-byte Python bytecode overhead.
+    return max(raw[6::8]) >= 0x80
+
+
+def _soft_dirty_tracking_available() -> bool:
+    """One-time cached probe verifying Linux ``/proc/self/clear_refs`` + ``/proc/self/pagemap`` soft-dirty works."""
+    global _SOFT_DIRTY_CAPABLE
+    if _SOFT_DIRTY_CAPABLE is not None:
+        return _SOFT_DIRTY_CAPABLE
+    fd, page_size = _get_pagemap_fd_and_pagesize()
+    if fd is None:
+        _SOFT_DIRTY_CAPABLE = False
+        return False
+    probe = torch.empty(page_size * 2, dtype=torch.uint8, device="cpu")
+    ptr = int(probe.data_ptr())
+    aligned_page = (ptr + page_size - 1) // page_size
+    offset_in_probe = aligned_page * page_size - ptr
+    try:
+        with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
+            f.write("4\n")
+        before = _pages_have_soft_dirty(aligned_page, 1)
+        probe[offset_in_probe] = 1
+        after = _pages_have_soft_dirty(aligned_page, 1)
+        _SOFT_DIRTY_CAPABLE = (not before) and after
+    except OSError:
+        _SOFT_DIRTY_CAPABLE = False
+    return _SOFT_DIRTY_CAPABLE
+
+
+def _arm_soft_dirty_tracking(new_states: list[Any]) -> None:
+    """Clear MMU soft-dirty PTEs for ``new_states`` AFTER preserving any pending dirty mutations on active states."""
+    if not new_states or not _soft_dirty_tracking_available():
+        return
+    # Preserve any already-dirty pre-existing-alias mutation on OTHER active states before resetting process PTEs!
+    for st in list(_ACTIVE_SUIKA_STATES):
+        st.latch_if_soft_dirty()
+    with contextlib.suppress(OSError):
+        with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
+            f.write("4\n")
+        for st in new_states:
+            st._soft_dirty_armed = True
+            _ACTIVE_SUIKA_STATES.add(st)
 
 
 def _cuda_host_register_available() -> bool:
@@ -4764,11 +4886,12 @@ def _find_mutation_guard_cb(obj: Any) -> Any:
 class _Phase4MutationGuardTensor(torch.Tensor):
     """Zero-overhead ``__torch_dispatch__`` write-trap wrapper on frozen Phase-4 BF16 expert weights (issue #1416).
 
-    Intercepts EVERY in-place PyTorch mutation on the parameter or any view/slice/``.data`` alias derived from it
-    (including ``param.data[eid].copy_(...)``, ``param.data[eid, 3, 5] += 1.0``, ``param.data.mul_(...)``,
-    ``param.view(torch.uint16)[...] = ...``, ``param.unbind(0)[eid].zero_()``) at write time, setting an O(1)
-    invalidation flag while allowing the write to land on the underlying authoritative BF16 storage so subsequent
-    forwards after catching :class:`MoESuikaPhaseBoundaryError` read the freshly edited weights.
+    Intercepts in-place PyTorch mutations through the wrapped parameter or views derived from it (including
+    ``param.data[eid].copy_(...)``, ``param.data[eid, 3, 5] += 1.0``, ``param.data.mul_(...)``,
+    ``param.view(torch.uint16)[...] = ...``, ``param.unbind(0)[eid].zero_()``) at write time, blocks ``param.data = new``
+    reassignment loudly with :class:`MoESuikaPhaseBoundaryError`, and unwraps cleanly on ``deepcopy``/``pickle``.
+    Pre-existing aliases captured before enabling are caught by original-Parameter ``_version`` + Linux MMU
+    soft-dirty page-table checks.
     """
 
     @staticmethod
@@ -4786,6 +4909,22 @@ class _Phase4MutationGuardTensor(torch.Tensor):
         r._on_mutate = on_mutate
         return r
 
+    @property
+    def data(self) -> Any:
+        return torch.Tensor.data.__get__(self, type(self))
+
+    @data.setter
+    def data(self, new: Any) -> None:
+        self._on_mutate("Tensor.data assignment (set_data)")
+        from .moe_suika import MoESuikaPhaseBoundaryError
+
+        raise MoESuikaPhaseBoundaryError(
+            "Assigning .data on a frozen Phase-4 MoE-Suika expert parameter is not supported; pinned experts "
+            "only accept in-place edits and MoE-Suika requires frozen Phase 4 weights (issue #1415/#1416).",
+            phase="phase3",
+            reason="set_data_on_guarded_param",
+        )
+
     def data_ptr(self) -> int:
         return int(self._elem.data_ptr())
 
@@ -4794,6 +4933,16 @@ class _Phase4MutationGuardTensor(torch.Tensor):
 
     def is_pinned(self, device: Any = None) -> bool:
         return bool(self._elem.is_pinned()) if device is None else bool(self._elem.is_pinned(device))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        out = copy.deepcopy(self._elem, memo)
+        if getattr(self, "_is_param", False):
+            out = torch.nn.Parameter(out, requires_grad=self.requires_grad)
+        memo[id(self)] = out
+        return out
+
+    def __reduce_ex__(self, protocol: int) -> Any:
+        return self._elem.__reduce_ex__(protocol)
 
     @classmethod
     def __torch_dispatch__(cls, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> Any:
@@ -4961,6 +5110,8 @@ class _ModuleMoESuikaState:
         self._module_ref: Any = None
         self._orig_params: dict[str, torch.nn.Parameter] = {}
         self._guarded_params: dict[str, torch.nn.Parameter] = {}
+        self._expert_page_ranges: dict[str, list[tuple[int, int]]] = {}
+        self._soft_dirty_armed: bool = False
         self._mutated_reason: str | None = None
 
         self.draft_residency = "cuda" if device.type == "cuda" else "cpu"
@@ -5002,8 +5153,9 @@ class _ModuleMoESuikaState:
         self.restore_seconds_total = 0.0
 
     def install_guarded_params(self, module: Any) -> None:
-        """Wrap frozen Phase-4 expert parameters with O(1) ``_Phase4MutationGuardTensor`` write traps."""
+        """Wrap frozen Phase-4 expert parameters with O(1) write-traps and record per-expert page ranges."""
         self._module_ref = weakref.ref(module)
+        _, page_size = _get_pagemap_fd_and_pagesize()
         for pname in list(self.param_versions):
             param = module._parameters.get(pname)
             if param is None:
@@ -5012,6 +5164,21 @@ class _ModuleMoESuikaState:
                 continue
             self._orig_params[pname] = param
             self._orig_param_versions[pname] = int(param._version)
+
+            base_t = getattr(param.data, "_elem", param.data)
+            ranges: list[tuple[int, int]] = []
+            num_e = int(base_t.shape[0])
+            for eid in range(num_e):
+                e_slice = base_t[eid]
+                nbytes = int(e_slice.numel() * e_slice.element_size())
+                if nbytes == 0:
+                    ranges.append((0, 0))
+                else:
+                    e_ptr = int(e_slice.data_ptr())
+                    p0 = e_ptr // page_size
+                    npages = ((e_ptr + nbytes - 1) // page_size) - p0 + 1
+                    ranges.append((p0, npages))
+            self._expert_page_ranges[pname] = ranges
 
             def _make_cb(p_name: str) -> Any:
                 def _on_mut(op_name: str) -> None:
@@ -5022,7 +5189,6 @@ class _ModuleMoESuikaState:
 
                 return _on_mut
 
-            base_t = getattr(param.data, "_elem", param.data)
             guarded = _Phase4MutationGuardTensor(base_t, _make_cb(pname))
             wrapped = torch.nn.Parameter(guarded, requires_grad=False)
             self._guarded_params[pname] = wrapped
@@ -5039,6 +5205,40 @@ class _ModuleMoESuikaState:
                 if cur is self._guarded_params.get(pname):
                     mod._parameters[pname] = orig_param
         self._guarded_params.clear()
+        self._soft_dirty_armed = False
+        _ACTIVE_SUIKA_STATES.discard(self)
+
+    def latch_if_soft_dirty(self) -> None:
+        """Check all tracked expert pages before a process-wide soft-dirty reset and latch any confirmed edit."""
+        if self._mutated_reason is not None or not self._soft_dirty_armed:
+            return
+        for pname, orig in self._orig_params.items():
+            if int(orig._version) != self._orig_param_versions[pname]:
+                self._mutated_reason = (
+                    f"parameter {self.module_name}.{pname} written through an alias of the original Parameter "
+                    f"(version {self._orig_param_versions[pname]} -> {int(orig._version)})"
+                )
+                return
+            ranges = self._expert_page_ranges.get(pname)
+            crcs = self.expert_crc32s.get(pname)
+            if ranges is None or crcs is None:
+                continue
+            for eid, (p0, npages) in enumerate(ranges):
+                if npages > 0 and _pages_have_soft_dirty(p0, npages) and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
+                    self._mutated_reason = (
+                        f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
+                        "alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
+                    )
+                    return
+
+    def has_pending_mutation(self) -> bool:
+        """Fast check for whether any trapped or alias-driven mutation is already latched on this state."""
+        if self._mutated_reason is not None:
+            return True
+        for pname, orig in self._orig_params.items():
+            if int(orig._version) != self._orig_param_versions[pname]:
+                return True
+        return False
 
     def verify_weights_unmutated(
         self,
@@ -5047,9 +5247,18 @@ class _ModuleMoESuikaState:
         *,
         full_crc: bool = False,
     ) -> str | None:
-        """Detect authoritative BF16 mutations in O(1) (write-trap flag + ``_version`` + ``data_ptr``), with full CRC32 on demand."""
+        """Detect BF16 mutations across write-traps, original-Parameter aliases, MMU soft-dirty pages, and full CRC32."""
         if self._mutated_reason is not None:
             return self._mutated_reason
+        # Catch writes through weights_map, _ablator_host_bindings backing, or pre-enable Parameter refs/views in O(1).
+        for pname, orig in self._orig_params.items():
+            if int(orig._version) != self._orig_param_versions[pname]:
+                return (
+                    f"parameter {self.module_name}.{pname} written through an alias of the original Parameter "
+                    f"(version {self._orig_param_versions[pname]} -> {int(orig._version)})"
+                )
+            if int(orig.data_ptr()) != self.param_ptrs[pname]:
+                return f"parameter {self.module_name}.{pname} original storage data_ptr changed"
         for pname, expected_ver in self.param_versions.items():
             param = module._parameters.get(pname)
             if param is None:
@@ -5066,14 +5275,30 @@ class _ModuleMoESuikaState:
                 )
             if int(param.data_ptr()) != self.param_ptrs[pname]:
                 return f"parameter {self.module_name}.{pname} storage data_ptr changed"
+            crcs = self.expert_crc32s.get(pname)
             if full_crc:
-                crcs = self.expert_crc32s.get(pname)
                 if crcs is not None:
                     for eid in routed_eids:
                         if _expert_u16_crc32(param.data[eid]) != crcs[eid]:
                             return (
                                 f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated in-place "
                                 "(detected via full-tensor CRC32)"
+                            )
+            elif self._soft_dirty_armed and crcs is not None:
+                # Hardware MMU soft-dirty PTE scan (~23 us per 6 MiB expert, 0 weight DRAM touched): catches writes
+                # through pre-existing `.data` aliases/NumPy views, confirming with CRC32 ONLY on dirty pages!
+                ranges = self._expert_page_ranges.get(pname)
+                if ranges is not None:
+                    for eid in routed_eids:
+                        p0, npages = ranges[eid]
+                        if (
+                            npages > 0
+                            and _pages_have_soft_dirty(p0, npages)
+                            and _expert_u16_crc32(param.data[eid]) != crcs[eid]
+                        ):
+                            return (
+                                f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a "
+                                "pre-existing alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
                             )
         return None
 
@@ -5105,6 +5330,7 @@ class _ModuleMoESuikaState:
         self.restore_guarded_params()
         self._orig_params.clear()
         self._orig_param_versions.clear()
+        self._expert_page_ranges.clear()
         self._module_ref = None
         # Clear slice views BEFORE unregistering/dropping the backing slab!
         self.entries.clear()
@@ -5322,16 +5548,28 @@ def disable_moe_suika_offload(
 
     disabled = 0
     released_bytes = 0
+    had_pending_mutation = False
     touched_devs: set[torch.device] = set()
     for _, mod in _iter_pinned_modules(model):
         st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
         if st is not None:
+            if st.has_pending_mutation():
+                had_pending_mutation = True
             touched_devs.add(st.device)
             released_bytes += st.release()
             mod._ablator_moe_suika = None
             disabled += 1
     for dev in touched_devs:
         released_bytes += moe_suika.clear_device_permutation_cache(dev)
+    # If a trapped mutation was already pending when disable() ran, discard derived resident GPU caches too so
+    # subsequent forwards never serve stale hot/anchor/graph copies (Claude R5 Nit 2).
+    if had_pending_mutation and not invalidated:
+        clear_hot_experts(model)
+        clear_anchor_slots(model)
+        disable_two_split_cuda_graph(model, clear_record=False)
+        for pool in (getattr(model, "_ablator_staging_pools", None) or {}).values():
+            if pool is not None:
+                pool.clear_prefetch()
     if clear_record:
         if hasattr(model, "_ablator_moe_suika_record"):
             delattr(model, "_ablator_moe_suika_record")
@@ -6130,13 +6368,14 @@ def enable_moe_suika_offload(
             moe_suika.clear_device_permutation_cache(d_clr)
         raise
 
-    # Commit atomically once EVERY module built & verified cleanly, arming O(1) write-trap wrappers.
+    # Commit atomically once EVERY module built & verified cleanly, arming O(1) write-trap + MMU soft-dirty guards.
     for mod, mod_state in built_pairs:
         pool = getattr(mod, "_ablator_staging", None)
         if pool is not None:
             pool.clear_prefetch()
         mod_state.install_guarded_params(mod)
         mod._ablator_moe_suika = mod_state
+    _arm_soft_dirty_tracking([st for _, st in built_pairs])
 
     total_numel = total_uncompressed_bytes // 2
     avg_bpw = (total_compressed_bytes * 8.0 / total_numel) if total_numel > 0 else 0.0
