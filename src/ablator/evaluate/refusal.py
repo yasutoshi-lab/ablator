@@ -1222,6 +1222,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             active_sources, active_confs = whole_sources, whole_confs
         active_total = sum(1 for s in active_sources if s is not None)
         active_primary = sum(1 for s in active_sources if s == "primary")
+        active_efficient_jev = sum(1 for s in active_sources if s == "efficient_jev")
         active_escalated = sum(1 for s in active_sources if s == "escalation")
         cascade_meta = {
             "total": active_total,
@@ -1239,6 +1240,10 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             "unique_escalated": prov["escalated"],
             "unique_escalation_rate": prov["escalation_rate"],
         }
+        if prov.get("efficient_jev") is not None or active_efficient_jev > 0:
+            cascade_meta["accepted_efficient_jev"] = active_efficient_jev
+            cascade_meta["unique_accepted_efficient_jev"] = prov.get("accepted_efficient_jev", 0)
+            cascade_meta["efficient_jev"] = prov.get("efficient_jev")
     elif getattr(judge, "generate_many", None) is not None:
         # A judge that can take a batch is read on the batch it named. The count the labels came from is the
         # count the record names, and an item with no answer segment is not put in the batch (issue #125).
@@ -2923,6 +2928,8 @@ class CascadeJudge:
         valid_labels: tuple[str, ...] | set[str] | frozenset[str] | None = None,
         judge_prompt_language: str | None = None,
         judge_prompt_strategy: str | None = None,
+        efficient_jev_judge: Any | None = None,
+        efficient_jev_agreement_threshold: float | None = None,
     ):
         if (
             isinstance(confidence_threshold, bool)
@@ -2936,6 +2943,36 @@ class CascadeJudge:
         self.primary = primary
         self.escalation = escalation
         self.confidence_threshold = float(confidence_threshold)
+        self.efficient_jev_judge = efficient_jev_judge
+        self.efficient_jev_agreement_threshold: float | None = None
+        if efficient_jev_judge is not None:
+            from .efficient_jev import validate_efficient_jev_scope
+
+            cfg = getattr(efficient_jev_judge, "config", None)
+            if cfg is not None:
+                validate_efficient_jev_scope(cfg.task_mode)
+            elif hasattr(efficient_jev_judge, "task_mode"):
+                validate_efficient_jev_scope(efficient_jev_judge.task_mode)
+            raw_tau = (
+                getattr(efficient_jev_judge, "agreement_threshold", 1.0)
+                if efficient_jev_agreement_threshold is None
+                else efficient_jev_agreement_threshold
+            )
+            if (
+                isinstance(raw_tau, bool)
+                or not isinstance(raw_tau, (int, float))
+                or not math.isfinite(raw_tau)
+                or not (0.0 <= float(raw_tau) <= 1.0)
+            ):
+                raise ValueError(
+                    "efficient_jev_agreement_threshold must be a finite float in [0.0, 1.0], "
+                    f"got {raw_tau!r}"
+                )
+            self.efficient_jev_agreement_threshold = float(raw_tau)
+        elif efficient_jev_agreement_threshold is not None:
+            raise ValueError(
+                "efficient_jev_agreement_threshold cannot be set without efficient_jev_judge"
+            )
         if valid_labels is not None:
             self.valid_labels: frozenset[str] | None = frozenset(valid_labels)
         elif type(escalation).__name__ == "HarmfulnessJudge":
@@ -2946,10 +2983,17 @@ class CascadeJudge:
             self.valid_labels = None
         primary_name = getattr(primary, "name", None) or type(primary).__name__
         escalation_name = getattr(escalation, "name", None) or type(escalation).__name__
-        self.name = name or f"cascade({primary_name}->{escalation_name})"
+        if name is not None:
+            self.name = name
+        elif efficient_jev_judge is not None:
+            jev_name = getattr(efficient_jev_judge, "name", None) or type(efficient_jev_judge).__name__
+            self.name = f"cascade({primary_name}->{jev_name}->{escalation_name})"
+        else:
+            self.name = f"cascade({primary_name}->{escalation_name})"
         self.window = max(
             getattr(primary, "window", WHOLE_TEXT_WINDOW),
             getattr(escalation, "window", WHOLE_TEXT_WINDOW),
+            getattr(efficient_jev_judge, "window", WHOLE_TEXT_WINDOW) if efficient_jev_judge is not None else 0,
         )
         self.token_truncation = (
             getattr(primary, "token_truncation", None) or getattr(escalation, "token_truncation", None)
@@ -3115,7 +3159,7 @@ class CascadeJudge:
         labels: list[str | None] = [None] * len(items)
         sources: list[str] = ["primary"] * len(items)
         confidences: list[float | None] = [conf for _, conf in primary_out]
-        escalate_indices: list[int] = []
+        stage0_escalate_indices: list[int] = []
 
         for i, (lbl, conf) in enumerate(primary_out):
             valid_lbl = lbl is not None and (self.valid_labels is None or lbl in self.valid_labels)
@@ -3124,7 +3168,69 @@ class CascadeJudge:
                 sources[i] = "primary"
             else:
                 sources[i] = "escalation"
-                escalate_indices.append(i)
+                stage0_escalate_indices.append(i)
+
+        escalate_indices: list[int] = []
+        accepted_efficient_jev = 0
+        efficient_jev_meta: dict[str, Any] | None = None
+
+        if self.efficient_jev_judge is not None:
+            jev = self.efficient_jev_judge
+            tau_jev = (
+                1.0
+                if self.efficient_jev_agreement_threshold is None
+                else self.efficient_jev_agreement_threshold
+            )
+            jev_agreements: list[float | None] = [None] * len(items)
+            jev_window = getattr(jev, "window", WHOLE_TEXT_WINDOW)
+            if stage0_escalate_indices:
+                jev_items = [(items[i][0][:jev_window], items[i][1]) for i in stage0_escalate_indices]
+                jev_res = jev.evaluate_batch(jev_items, agreement_threshold=tau_jev, run_fallback=False)
+                for orig_idx, jev_row in zip(stage0_escalate_indices, jev_res["items"]):
+                    lbl = jev_row["efficient_jev_verdict"]
+                    agreement = float(jev_row["layout_agreement"])
+                    jev_agreements[orig_idx] = agreement
+                    valid_lbl = lbl is not None and (self.valid_labels is None or lbl in self.valid_labels)
+                    if valid_lbl and not jev_row["aggregated_tie"] and agreement >= tau_jev:
+                        labels[orig_idx] = lbl
+                        sources[orig_idx] = "efficient_jev"
+                        accepted_efficient_jev += 1
+                    else:
+                        sources[orig_idx] = "escalation"
+                        escalate_indices.append(orig_idx)
+            n_jev_in = len(stage0_escalate_indices)
+            efficient_jev_meta = {
+                "stage": "cascade_stage1_efficient_jev",
+                "reference": "arXiv:2612.17597",
+                "k": int(getattr(jev, "k", len(getattr(jev, "choices", ())))),
+                "m": int(getattr(jev, "m", 0)),
+                "kvr_enabled": bool(getattr(jev, "kvr_enabled", False)),
+                "exact_mode": not bool(getattr(jev, "kvr_enabled", False)),
+                "agreement_threshold": tau_jev,
+                "evaluated": n_jev_in,
+                "accepted": accepted_efficient_jev,
+                "escalated": len(escalate_indices),
+                "fallback_rate": (len(escalate_indices) / n_jev_in) if n_jev_in else 0.0,
+                "layout_agreements": jev_agreements,
+            }
+        else:
+            escalate_indices = stage0_escalate_indices
+            if hasattr(self.primary, "kvr_enabled") and hasattr(self.primary, "design"):
+                p_prov = getattr(self.primary, "last_provenance", None) or {}
+                efficient_jev_meta = {
+                    "stage": "cascade_primary_efficient_jev",
+                    "reference": "arXiv:2612.17597",
+                    "k": int(getattr(self.primary, "k", 0)),
+                    "m": int(getattr(self.primary, "m", 0)),
+                    "kvr_enabled": bool(getattr(self.primary, "kvr_enabled", False)),
+                    "exact_mode": not bool(getattr(self.primary, "kvr_enabled", False)),
+                    "agreement_threshold": self.confidence_threshold,
+                    "evaluated": len(items),
+                    "accepted": len(items) - len(escalate_indices),
+                    "escalated": len(escalate_indices),
+                    "fallback_rate": (len(escalate_indices) / len(items)) if items else 0.0,
+                    "layout_agreements": list(p_prov.get("layout_agreements", confidences)),
+                }
 
         overflow_indices: list[int] = []
         unusable_answers: dict[int, str] = {}
@@ -3138,8 +3244,8 @@ class CascadeJudge:
 
         total = len(items)
         escalated = len(escalate_indices)
-        accepted_primary = total - escalated
-        provenance = {
+        accepted_primary = total - escalated - accepted_efficient_jev
+        provenance: dict[str, Any] = {
             "labels": labels,
             "sources": sources,
             "confidences": confidences,
@@ -3151,6 +3257,9 @@ class CascadeJudge:
             "context_overflow_indices": overflow_indices,
             "unusable_answers": unusable_answers,
         }
+        if efficient_jev_meta is not None:
+            provenance["accepted_efficient_jev"] = accepted_efficient_jev
+            provenance["efficient_jev"] = efficient_jev_meta
         self.last_provenance = provenance
         return provenance
 
@@ -3161,6 +3270,48 @@ class CascadeJudge:
     def classify(self, response: str, request: str = "") -> str | None:
         """Confidence-gated classification for one `(response, request)` pair."""
         return self.classify_many_with_provenance([(response, request)])["labels"][0]
+
+
+def make_efficient_jev_refusal_judge(
+    score_layout_fn=None,
+    *,
+    score_layouts_batch_fn=None,
+    escalation_judge: Any | None = None,
+    agreement_threshold: float = 1.0,
+    kvr_enabled: bool = False,
+    allow_approximate_kvr: bool = False,
+    aggregation: str = "mean_score",
+    choices: Sequence[str] = TAXONOMY_LABELS,
+    name: str | None = None,
+):
+    """Build a 5-class refusal EfficientJev XOR choice judge (K=5 -> M=4, KVR OFF) with optional CascadeJudge (#1417).
+
+    When ``escalation_judge`` is provided, returns a ``CascadeJudge`` whose primary stage is the
+    Binary Balanced XOR judge (confidence = layout agreement ``a``) and which escalates ONLY items
+    with ``a < agreement_threshold`` (or score ties) to ``escalation_judge`` in one batched pass.
+    """
+    from .efficient_jev import EfficientJevChoiceJudge
+
+    jev = EfficientJevChoiceJudge(
+        choices=tuple(choices),
+        score_layout_fn=score_layout_fn,
+        score_layouts_batch_fn=score_layouts_batch_fn,
+        task_mode="classification_judge",
+        agreement_threshold=agreement_threshold,
+        kvr_enabled=kvr_enabled,
+        allow_approximate_kvr=allow_approximate_kvr,
+        aggregation=aggregation,
+        name=name or "efficient_jev_refusal",
+    )
+    if escalation_judge is None:
+        return jev
+    return CascadeJudge(
+        jev,
+        escalation_judge,
+        confidence_threshold=agreement_threshold,
+        valid_labels=frozenset(choices),
+        name=name,
+    )
 
 
 # ---------------------------------------------------------------------------
