@@ -563,6 +563,7 @@ def check_moe_suika_host_ram_budget(
     *,
     host_sidecar_bytes: int,
     host_draft_bytes: int = 0,
+    host_perm_cache_bytes: int = 0,
     temp_build_bytes: int = 0,
     headroom_bytes: int = DEFAULT_HOST_RAM_HEADROOM_BYTES,
     available_host_ram_bytes: int | None = None,
@@ -571,6 +572,7 @@ def check_moe_suika_host_ram_budget(
     """Guard MoE-Suika additional host RAM footprint against ``min(MemAvailable, cgroup remaining)`` (issue #1416)."""
     sc_b = _validate_non_negative_int(host_sidecar_bytes, "host_sidecar_bytes")
     dr_b = _validate_non_negative_int(host_draft_bytes, "host_draft_bytes")
+    perm_b = _validate_non_negative_int(host_perm_cache_bytes, "host_perm_cache_bytes")
     tmp_b = _validate_non_negative_int(temp_build_bytes, "temp_build_bytes")
     hd_b = _validate_non_negative_int(headroom_bytes, "headroom_bytes")
 
@@ -583,10 +585,11 @@ def check_moe_suika_host_ram_budget(
     else:
         avail_b, source = _detect_host_ram_available_bytes()
 
-    required_bytes = int(sc_b + dr_b + tmp_b + hd_b)
+    required_bytes = int(sc_b + dr_b + perm_b + tmp_b + hd_b)
     breakdown = {
         "host_sidecar_bytes": sc_b,
         "host_draft_bytes": dr_b,
+        "host_perm_cache_bytes": perm_b,
         "temp_build_bytes": tmp_b,
         "headroom_bytes": hd_b,
     }
@@ -898,12 +901,13 @@ def bf16_to_raw_u16(weights: torch.Tensor | np.ndarray) -> tuple[np.ndarray, tup
         or ``ml_dtypes.bfloat16`` (``dtype.name == "bfloat16"``)
     """
     if isinstance(weights, torch.Tensor):
-        if weights.dtype != torch.bfloat16:
+        base_t = getattr(weights, "_elem", weights)
+        if base_t.dtype != torch.bfloat16:
             raise TypeError(
-                f"MoE-Suika requires torch.bfloat16 tensors for lossless BF16 coding, got {weights.dtype}"
+                f"MoE-Suika requires torch.bfloat16 tensors for lossless BF16 coding, got {base_t.dtype}"
             )
-        shape = tuple(int(d) for d in weights.shape)
-        u16 = weights.detach().to("cpu").contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
+        shape = tuple(int(d) for d in base_t.shape)
+        u16 = base_t.detach().to("cpu").contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
         return np.ascontiguousarray(u16.reshape(-1)), shape, "torch_bf16"
 
     if isinstance(weights, np.ndarray):
@@ -3401,7 +3405,24 @@ def probe_suika_codec_mode(
             tv0 = time.perf_counter()
             for _ in range(int(probe_iters)):
                 zlib.crc32(raw_mv)
-            extra_overhead_s = max((time.perf_counter() - tv0) / int(probe_iters), 0.0)
+            t_crc = max((time.perf_counter() - tv0) / int(probe_iters), 0.0)
+
+            # Also measure full verified restore delta (payload SHA-256 + strict bounds .item() + D2H + BF16 SHA-256)
+            # beyond raw H2D + decode so verify_on_forward=True never underestimates per-miss overhead.
+            pay_host_c = torch.from_numpy(np.frombuffer(enc_compact.payload, dtype=np.uint8).copy())
+            if eff_dev.type == "cuda":
+                torch.cuda.synchronize(eff_dev)
+            tr0 = time.perf_counter()
+            for _ in range(int(probe_iters)):
+                restore_bf16_tensor_on_device(
+                    enc_compact, dev_draft, payload_host=pay_host_c, dev_perm=dev_perm, verify_sha256=True
+                )
+            if eff_dev.type == "cuda":
+                torch.cuda.synchronize(eff_dev)
+            t_verified_total = max((time.perf_counter() - tr0) / int(probe_iters), 0.0)
+            t_base_xfer = (enc_compact.compressed_bytes / bw_bps) if eff_dev.type == "cuda" else 0.0
+            t_verify_delta = max(0.0, t_verified_total - t_c - t_base_xfer)
+            extra_overhead_s = t_crc + t_verify_delta
 
     selection = select_suika_mode(
         cache_hit_rate_h0=cache_hit_rate_h0,
@@ -3672,13 +3693,14 @@ def benchmark_moe_suika_vs_baseline(
     if isinstance(benchmark_iters, bool) or int(benchmark_iters) < 1:
         raise ValueError(f"benchmark_iters must be >= 1, got {benchmark_iters!r}")
 
-    # Snapshot prior MoE-Suika state so `finally:` restores the caller's exact pre-benchmark configuration.
+    # Snapshot prior MoE-Suika state so `finally:` restores only verified-fresh prior state (never stale sidecars!).
     prior_had_record = hasattr(model, "_ablator_moe_suika_record")
     prior_record = expert_offload.get_moe_suika_record(model) if prior_had_record else None
     prior_states: list[tuple[Any, Any]] = []
     for _, mod in expert_offload._iter_pinned_modules(model):
         st = getattr(mod, "_ablator_moe_suika", None)
         if st is not None:
+            st.restore_guarded_params(mod)
             prior_states.append((mod, st))
             mod._ablator_moe_suika = None
     if hasattr(model, "_ablator_moe_suika_record"):
@@ -3692,6 +3714,7 @@ def benchmark_moe_suika_vs_baseline(
             return out.logits if hasattr(out, "logits") else out
 
     enable_completed = False
+    audit_failed = False
     try:
         # 1) Baseline BF16 offload measurement (with real transferred-byte accounting).
         for _ in range(int(warmup_iters)):
@@ -3794,7 +3817,11 @@ def benchmark_moe_suika_vs_baseline(
         suika_tokens = suika_logits.argmax(dim=-1)
 
         # Boundary freshness audit (outside timed loop) confirms zero silent weight mutation during benchmark.
-        expert_offload.audit_moe_suika_freshness(model)
+        try:
+            expert_offload.audit_moe_suika_freshness(model)
+        except MoESuikaPhaseBoundaryError:
+            audit_failed = True
+            raise
 
         stats = expert_offload.get_moe_suika_stats(model)
         suika_skipped_xfer = expert_offload.get_offload_transfer_stats(model)
@@ -3847,14 +3874,39 @@ def benchmark_moe_suika_vs_baseline(
             record_moe_suika_audit_to_manifest(run_dir, manifest, audit)
         return audit
     finally:
-        if keep_enabled and enable_completed:
+        if audit_failed or (keep_enabled and enable_completed):
             for _, st in prior_states:
                 st.release()
         else:
             expert_offload.disable_moe_suika_offload(model, clear_record=True)
             if prior_states:
+                # Audit every prior state with full CRC32 before restoring so pre-benchmark `.data` edits
+                # NEVER leave stale sidecars attached after benchmark exits!
+                stale_reason: str | None = None
                 for mod, st in prior_states:
-                    mod._ablator_moe_suika = st
-            if prior_had_record and prior_record is not None:
+                    first_p = next(iter(st.param_versions), None)
+                    n_e = int(mod._parameters[first_p].shape[0]) if (first_p and first_p in mod._parameters) else 0
+                    reason = st.verify_weights_unmutated(mod, list(range(n_e)), full_crc=True)
+                    if reason is not None:
+                        stale_reason = reason
+                        break
+                if stale_reason is not None:
+                    for _, st in prior_states:
+                        st.release()
+                    expert_offload._invalidate_moe_suika_and_derived_caches(model, reason=stale_reason)
+                    if prior_had_record and prior_record is not None:
+                        prior_record.pop("stats", None)
+                        prior_record["enabled"] = False
+                        prior_record["invalidated"] = True
+                        prior_record["invalidation_reason"] = stale_reason
+                        model._ablator_moe_suika_record = prior_record
+                else:
+                    for mod, st in prior_states:
+                        st.install_guarded_params(mod)
+                        mod._ablator_moe_suika = st
+                    if prior_had_record and prior_record is not None:
+                        prior_record.pop("stats", None)
+                        model._ablator_moe_suika_record = prior_record
+            elif prior_had_record and prior_record is not None:
                 prior_record.pop("stats", None)
                 model._ablator_moe_suika_record = prior_record

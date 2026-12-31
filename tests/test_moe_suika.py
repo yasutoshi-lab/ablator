@@ -892,8 +892,8 @@ def test_nested_cgroup_v2_and_v1_host_ram_detection_and_actual_slab_fallback(tmp
         for _, m in expert_offload._iter_pinned_modules(hooked)
         for p in m.parameters(recurse=False)
     )
-    # Choose available RAM so pre-check (0.80x BF16 + drafts + max_mod_chunks + 8192) PASSES, but actual slab + peak
-    # copy (~1.15x BF16 + ~0.575x BF16 peak copy) FAILS!
+    # Choose available RAM so pre-check (0.80x BF16 + drafts + host perm cache + max_mod_chunks + 8192) PASSES,
+    # while actual heavy-tail slab + peak copy (~1.15x BF16 + ~0.575x BF16 peak copy) FAILS!
     per_mod_bf16 = [
         sum(
             int(p.shape[0]) * int(p[0].numel()) * 2
@@ -902,9 +902,15 @@ def test_nested_cgroup_v2_and_v1_host_ram_detection_and_actual_slab_fallback(tmp
         )
         for _, m in expert_offload._iter_pinned_modules(hooked)
     ]
+    unique_shapes = {
+        tuple(int(d) for d in p.shape[1:])
+        for _, m in expert_offload._iter_pinned_modules(hooked)
+        for p in m.parameters(recurse=False)
+    }
+    perm_host_b = sum(moe_suika.math.prod(sh) * 24 for sh in unique_shapes)
     pre_sidecar = sum(moe_suika.math.ceil(b * 0.80) + 4096 for b in per_mod_bf16)
     pre_temp = max(max_single * 4, max(moe_suika.math.ceil(b * 0.80) + 4096 for b in per_mod_bf16))
-    pre_est = pre_sidecar + total_draft + pre_temp
+    pre_est = pre_sidecar + total_draft + perm_host_b + pre_temp
     tight_avail = pre_est + 512
     rec = expert_offload.enable_moe_suika_offload(
         hooked,
@@ -940,15 +946,16 @@ def test_nested_cgroup_v2_and_v1_host_ram_detection_and_actual_slab_fallback(tmp
         enforce_host_ram_budget=True,
     )
     assert rec_exact["enabled"] is True
+    assert rec_exact["host_ram_budget"]["breakdown"]["host_perm_cache_bytes"] > 0
     exact_slab = rec_exact["compressed_sidecar_bytes"]
     exact_draft = rec_exact["w4_draft_bytes"]
+    exact_perm_host = rec_exact["host_ram_budget"]["breakdown"]["host_perm_cache_bytes"]
     expert_offload.disable_moe_suika_offload(norm_model)
 
-    # Set budget to exact_slab * 1.4 + exact_draft (enough for exact logical slab, NOT enough if allocator rounds 2x!).
+    # Set budget enough for exact logical slab, NOT enough if allocator rounds 2x!
     def _pow2_fn(n: int) -> int:
         return (1 << (n - 1).bit_length()) if n > 0 else 0
 
-    # Inflated rounding function simulating 2x allocator overhead (like 569 MiB -> 1024 MiB).
     rec_pow2_reject = expert_offload.enable_moe_suika_offload(
         norm_model,
         phase="phase4",
@@ -956,7 +963,7 @@ def test_nested_cgroup_v2_and_v1_host_ram_detection_and_actual_slab_fallback(tmp
         total_vram_bytes=2 * gib,
         headroom_bytes=64 * 1024**2,
         kv_cache_bytes=0,
-        available_host_ram_bytes=exact_draft + int(exact_slab * 1.4),
+        available_host_ram_bytes=exact_draft + exact_perm_host + int(exact_slab * 1.4),
         host_headroom_bytes=0,
         enforce_host_ram_budget=True,
         pin_alloc_bytes_fn=lambda n: max(_pow2_fn(n), n * 2),
@@ -966,6 +973,75 @@ def test_nested_cgroup_v2_and_v1_host_ram_detection_and_actual_slab_fallback(tmp
     assert rec_pow2_reject["host_ram_budget"]["fits"] is False
     expert_offload.unpin_offloaded_experts(norm_model)
     expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_cuda_host_register_failure_clears_last_error_and_falls_back_to_pow2(monkeypatch):
+    """Mocked cudart.cudaHostRegister failure calls _clear_cuda_last_error() and accounts for power-of-two fallback."""
+    cleared = [0]
+
+    class _FakeCudart:
+        def cudaHostRegister(self, ptr, nbytes, flags):
+            return 712  # cudaErrorHostMemoryAlreadyRegistered
+
+        def cudaHostUnregister(self, ptr):
+            return 0
+
+    monkeypatch.setattr(expert_offload, "_cuda_host_register_available", lambda: True)
+    monkeypatch.setattr(expert_offload, "_clear_cuda_last_error", lambda: cleared.__setitem__(0, cleared[0] + 1) or 712)
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: _FakeCudart())
+
+    # Intercept `torch.empty(..., pin_memory=True)` on CPU-only CI to return a plain CPU tensor cleanly.
+    real_empty = torch.empty
+
+    def _fake_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+
+    chunks = [b"x" * 5000]
+    slab_owner = expert_offload._allocate_host_payload_slab(chunks, want_pin=True, try_host_register=True)
+    assert cleared[0] == 1
+    assert slab_owner.register_failed is True
+    assert slab_owner._registered is False
+    assert slab_owner.allocated_bytes == 8192  # next power of two >= 5000!
+    assert slab_owner.tensor is not None and slab_owner.tensor.numel() == 5000
+    slab_owner.release()
+
+    # Pre-fallback peak OOM guard refuses allocating rounded pinned copy when (pow2 + n) > max_fallback_peak_bytes!
+    slab_oom = expert_offload._allocate_host_payload_slab(
+        [b"y" * 5000], want_pin=True, try_host_register=True, max_fallback_peak_bytes=10000
+    )
+    assert cleared[0] == 2
+    assert slab_oom.register_failed is True
+    assert slab_oom.fallback_over_budget is True
+    assert slab_oom.tensor is None
+    assert slab_oom.allocated_bytes == 8192
+
+    # CPU-only enable_moe_suika_offload MUST NOT probe _cuda_host_register_available() (no stray CUDA context init!).
+    probe_called = [0]
+
+    def _forbid_cuda_probe():
+        probe_called[0] += 1
+        raise AssertionError("CPU-only enable must not probe CUDA host register!")
+
+    monkeypatch.setattr(expert_offload, "_cuda_host_register_available", _forbid_cuda_probe)
+    m_cpu = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_cpu, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(m_cpu, pin=False)
+    rec_cpu = expert_offload.enable_moe_suika_offload(
+        m_cpu,
+        phase="phase4",
+        mode="compact",
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+    )
+    assert rec_cpu["enabled"] is True
+    assert probe_called[0] == 0
+    expert_offload.unpin_offloaded_experts(m_cpu)
 
 
 def test_trunk_bytes_estimation_counts_meta_parameters_accurately():
@@ -1211,8 +1287,8 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
     mod0 = hooked.model.layers[0].mlp.experts
     mod1 = hooked.model.layers[1].mlp.experts
 
-    # Case A0: verify_on_forward=False (default hot path) does ZERO per-forward CRC32 scans (O(1) only!),
-    # while audit_moe_suika_freshness(model) catches single-element `.data` mutations with 100% byte coverage!
+    # Case A0: verify_on_forward=False (default hot path) does ZERO per-forward CRC32 scans (O(1) write-trap!),
+    # yet STILL catches `.data[eid].copy_(...)` AND single-element `.data[eid, 3, 5] += 1.0` on the VERY NEXT forward!
     expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
     expert_offload.populate_hot_experts(
         hooked,
@@ -1242,16 +1318,45 @@ def test_post_enable_weight_mutation_invalidates_suika_and_never_serves_stale_lo
     assert crc_calls[0] == 0  # ZERO per-forward CRC32 cost on default hot Phase-4 forward!
     assert expert_offload.audit_moe_suika_freshness(hooked)["ok"] is True
     assert crc_calls[0] == 32  # Boundary audit checked all 32 expert tensors!
+    crc_calls[0] = 0
 
-    # Single-element `.data[0, 3, 5] += 1.0` caught by boundary audit_moe_suika_freshness -> invalidates Suika+hot+anchor!
+    # Codex R4 P1 regression: `param.data[eid].copy_(...)` with default verify_on_forward=False MUST be caught in O(1)
+    # on forward (0 CRC calls!), unwrap plain params, discard hot/anchor caches, and serve exact edited logits next!
     with torch.no_grad():
-        hooked.model.layers[0].mlp.experts.down_proj.data[0, 3, 5] += 1.0
+        replacement_row = plain.model.layers[0].mlp.experts.down_proj.data[0].clone() + 0.5
+        hooked.model.layers[0].mlp.experts.down_proj.data[0].copy_(replacement_row)
+        plain.model.layers[0].mlp.experts.down_proj.data[0].copy_(replacement_row)
+    edited_ref_copy = _logits(plain, ids)
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+        _logits(hooked, ids)
+    assert crc_calls[0] == 0  # Caught via O(1) __torch_dispatch__ write-trap, ZERO CRC overhead!
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+    assert getattr(mod0, "_ablator_hot", None) is None
+    assert getattr(mod0, "_ablator_anchor", None) is None
+    assert not isinstance(mod0._parameters["down_proj"], expert_offload._Phase4MutationGuardTensor)
+    assert torch.equal(_logits(hooked, ids), edited_ref_copy)
+
+    # Case A0b: Pre-captured raw tensor reference bypassing wrapper is STILL caught by audit_moe_suika_freshness!
+    raw_ref = hooked.model.layers[0].mlp.experts.down_proj.data
+    expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
+    expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        mode="compact",
+        verify_on_forward=False,
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+    )
+    with torch.no_grad():
+        raw_ref[0, 3, 5] += 1.0
         plain.model.layers[0].mlp.experts.down_proj.data[0, 3, 5] += 1.0
     edited_ref_0 = _logits(plain, ids)
     with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
         expert_offload.audit_moe_suika_freshness(hooked)
     assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
-    assert getattr(mod0, "_ablator_hot", None) is None
     assert getattr(mod0, "_ablator_anchor", None) is None
     assert torch.equal(_logits(hooked, ids), edited_ref_0)
 
@@ -1497,20 +1602,37 @@ def test_expert_offload_auto_mode_hot_anchor_hits_h0_derivation_and_release_cons
     assert rec_crc_over["fallback_mode"] == "standard_bf16_offload"
     assert rec_crc_over["probe"]["net_gain_positive"] is False
 
-    # 6) Alternate-mode rescue: when R_io picks compact (> BF16) while parallel beats BF16 -> recommends parallel!
+    # 5b) Real measured verify_on_forward=True overhead includes BOTH CRC32 AND full verified-restore delta!
+    probe_ver = moe_suika.probe_suika_codec_mode(
+        sample_shape=(128, 128),
+        layout="marlin_g128",
+        cache_hit_rate_h0=0.0,
+        pcie_bandwidth_bps=10_000_000_000.0,
+        include_forward_verify_overhead=True,
+    )
+    assert probe_ver.selection.extra_miss_overhead_seconds > 0.0
+
+    # 6) Alternate-mode rescue: R_io >= 0.8 selects compact (220 us >= 200 us BF16 H2D),
+    # while parallel (150 us < 200 us BF16 H2D) beats BF16 -> runtime recommendation switches to parallel.
     sel_rescue = moe_suika.select_suika_mode(
         cache_hit_rate_h0=0.0,
         compact_bytes_per_expert=2_000_000.0,
-        pcie_bandwidth_bps=20_000_000_000.0,  # BF16 4 MiB H2D = 200 us, Compact H2D = 100 us
-        compact_decode_seconds=120e-6,  # R_io = 100/120 < 1? Make R_io >= 1: use 95 us? Wait: 100+120=220 >= 200!
-        threshold=0.8,  # R_io = 100/120 = 0.833 >= 0.8 -> primary=compact (220us >= 200us)
-        parallel_bytes_per_expert=2_400_000.0,  # 120 us H2D
-        parallel_decode_seconds=30e-6,  # 120 + 30 = 150 us < 200 us -> parallel BEATS BF16!
+        pcie_bandwidth_bps=20_000_000_000.0,
+        compact_decode_seconds=120e-6,
+        threshold=0.8,
+        parallel_bytes_per_expert=2_400_000.0,
+        parallel_decode_seconds=30e-6,
         uncompressed_bytes_per_expert=4_000_000.0,
     )
     assert sel_rescue.mode == "compact"
     assert sel_rescue.net_gain_positive is True
     assert sel_rescue.recommended_runtime_mode == "parallel"
+
+    # 6b) Every EXPLICITLY_FORBIDDEN_PHASES entry is rejected cleanly.
+    for bad_p in sorted(moe_suika.EXPLICITLY_FORBIDDEN_PHASES):
+        v_bad = moe_suika.check_phase4_boundary(phase=bad_p)
+        assert v_bad["allowed"] is False
+        assert v_bad["reason"]
 
     # 7) Fail-closed API defaults: calling enable/benchmark/audit without explicit phase raises PhaseBoundaryError!
     with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
@@ -1581,14 +1703,16 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
         "enabled": False,
         "layout": "marlin_g128",
         "mode": "auto",
+        "phase": None,
     }
     assert expert_offload.requested_moe_suika_config(
         {
             expert_offload.MOE_SUIKA_ENV: "1",
             expert_offload.MOE_SUIKA_LAYOUT_ENV: "gguf_q4_0_g32",
             expert_offload.MOE_SUIKA_MODE_ENV: "compact",
+            expert_offload.MOE_SUIKA_PHASE_ENV: "phase4",
         }
-    ) == {"enabled": True, "layout": "gguf_q4_0_g32", "mode": "compact"}
+    ) == {"enabled": True, "layout": "gguf_q4_0_g32", "mode": "compact", "phase": "phase4"}
     # When ABULATOR_MOE_SUIKA is disabled, stale layout/mode env vars MUST NOT disrupt non-Suika loads!
     assert expert_offload.requested_moe_suika_config(
         {
@@ -1596,7 +1720,7 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
             expert_offload.MOE_SUIKA_LAYOUT_ENV: "unknown",
             expert_offload.MOE_SUIKA_MODE_ENV: "fast",
         }
-    ) == {"enabled": False, "layout": "marlin_g128", "mode": "auto"}
+    ) == {"enabled": False, "layout": "marlin_g128", "mode": "auto", "phase": None}
     with pytest.raises(ValueError):
         expert_offload.requested_moe_suika_config({expert_offload.MOE_SUIKA_ENV: "maybe"})
     with pytest.raises(ValueError):
@@ -1625,11 +1749,12 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
     monkeypatch.setenv(expert_offload.MOE_SUIKA_ENV, "1")
     monkeypatch.setenv(expert_offload.MOE_SUIKA_LAYOUT_ENV, "gguf_q4_0_g32")
     monkeypatch.setenv(expert_offload.MOE_SUIKA_MODE_ENV, "compact")
+    monkeypatch.delenv(expert_offload.MOE_SUIKA_PHASE_ENV, raising=False)
     ids = torch.randint(0, 64, (1, 4), generator=torch.Generator().manual_seed(9))
     plain = _tiny_bf16_moe(dtype=torch.bfloat16)
     ref_logits = _logits(plain, ids)
 
-    # 1) phase=None refuses automatic activation fail-closed with accurate source warning!
+    # 1) phase=None & ABULATOR_MOE_SUIKA_PHASE unset refuses automatic activation fail-closed with accurate warning!
     m_no_phase = _tiny_bf16_moe(dtype=torch.bfloat16)
     cpu_offload(m_no_phase, execution_device=torch.device("cpu"))
     pin_no_phase = expert_offload.pin_offloaded_experts(m_no_phase, pin=False)
@@ -1638,22 +1763,70 @@ def test_env_config_reader_pin_wiring_and_non_bf16_fallback_manifest_status(tmp_
     assert "ABULATOR_MOE_SUIKA=1" in capsys.readouterr().err
     expert_offload.unpin_offloaded_experts(m_no_phase)
 
-    # 1b) explicit moe_suika=True without phase warns with "moe_suika=True" (not env var).
-    monkeypatch.delenv(expert_offload.MOE_SUIKA_ENV, raising=False)
+    # 1b) explicit moe_suika=True without phase warns with "moe_suika=True" AND ignores invalid ABULATOR_MOE_SUIKA env!
+    monkeypatch.setenv(expert_offload.MOE_SUIKA_ENV, "invalid_ignored_when_explicit_true")
     m_arg_no_phase = _tiny_bf16_moe(dtype=torch.bfloat16)
     cpu_offload(m_arg_no_phase, execution_device=torch.device("cpu"))
     pin_arg_no_phase = expert_offload.pin_offloaded_experts(m_arg_no_phase, pin=False, moe_suika=True)
     assert pin_arg_no_phase["moe_suika"]["enabled"] is False
     assert "moe_suika=True" in capsys.readouterr().err
     expert_offload.unpin_offloaded_experts(m_arg_no_phase)
+
+    # 1c) moe_suika_kwargs containing "phase" MUST NOT raise duplicate-kwarg TypeError!
+    m_kw_phase = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_kw_phase, execution_device=torch.device("cpu"))
+    pin_kw = expert_offload.pin_offloaded_experts(
+        m_kw_phase,
+        pin=False,
+        moe_suika=True,
+        moe_suika_kwargs={
+            "phase": "phase4",
+            "total_vram_bytes": 2 * 1024**3,
+            "headroom_bytes": 64 * 1024**2,
+            "kv_cache_bytes": 0,
+            "available_host_ram_bytes": 4 * 1024**3,
+            "host_headroom_bytes": 64 * 1024**2,
+        },
+    )
+    assert pin_kw["moe_suika"]["enabled"] is True
+    assert torch.equal(_logits(m_kw_phase, ids), ref_logits)
+    expert_offload.unpin_offloaded_experts(m_kw_phase)
     monkeypatch.setenv(expert_offload.MOE_SUIKA_ENV, "1")
 
-    # 2) phase="phase3" raises MoESuikaPhaseBoundaryError!
+    # 2) phase="phase3" raises MoESuikaPhaseBoundaryError BEFORE pinning ANY module (zero partial mutation)!
     m_p3 = _tiny_bf16_moe(dtype=torch.bfloat16)
     cpu_offload(m_p3, execution_device=torch.device("cpu"))
     with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
         expert_offload.pin_offloaded_experts(m_p3, pin=False, phase="phase3")
-    expert_offload.unpin_offloaded_experts(m_p3)
+    assert expert_offload._iter_pinned_modules(m_p3) == []
+    assert not hasattr(m_p3, "_ablator_offload_policy")
+
+    # 2b) ABULATOR_MOE_SUIKA=1 + ABULATOR_MOE_SUIKA_PHASE=phase4 activates through normal provenance-style call (no phase= arg)!
+    monkeypatch.setenv(expert_offload.MOE_SUIKA_PHASE_ENV, "phase4")
+    m_env_p4 = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_env_p4, execution_device=torch.device("cpu"))
+    pin_env_p4 = expert_offload.pin_offloaded_experts(
+        m_env_p4,
+        pin=False,
+        moe_suika_kwargs={
+            "total_vram_bytes": 2 * 1024**3,
+            "headroom_bytes": 64 * 1024**2,
+            "kv_cache_bytes": 0,
+            "available_host_ram_bytes": 4 * 1024**3,
+            "host_headroom_bytes": 64 * 1024**2,
+        },
+    )
+    assert pin_env_p4["moe_suika"]["enabled"] is True
+    assert torch.equal(_logits(m_env_p4, ids), ref_logits)
+    expert_offload.unpin_offloaded_experts(m_env_p4)
+
+    # 2c) Explicit phase="phase3" ALWAYS overrides ABULATOR_MOE_SUIKA_PHASE=phase4!
+    m_override = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(m_override, execution_device=torch.device("cpu"))
+    with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+        expert_offload.pin_offloaded_experts(m_override, pin=False, phase="phase3")
+    assert expert_offload._iter_pinned_modules(m_override) == []
+    monkeypatch.delenv(expert_offload.MOE_SUIKA_PHASE_ENV, raising=False)
 
     # 3) phase="phase4" activates MoE-Suika from env vars and serves bit-exact BF16 logits!
     m_p4 = _tiny_bf16_moe(dtype=torch.bfloat16)
@@ -1913,6 +2086,30 @@ def test_benchmark_and_manifest_audit_recording_and_clean_state_restore(tmp_path
     assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 2
     assert torch.equal(_logits(hooked, ids), ref_prior_logits)
 
+    # Pre-benchmark mutation of prior state MUST NOT be restored as stale sidecars on benchmark exit!
+    with torch.no_grad():
+        hooked.model.layers[0].mlp.experts.down_proj.data[0, 3, 5] += 1.0
+    moe_suika.benchmark_moe_suika_vs_baseline(
+        hooked,
+        ids,
+        phase="phase4",
+        layout="marlin_g128",
+        mode="parallel",
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+        warmup_iters=0,
+        benchmark_iters=1,
+        keep_enabled=False,
+    )
+    assert expert_offload.get_moe_suika_stats(hooked)["enabled_modules"] == 0
+    inv_rec = expert_offload.get_moe_suika_record(hooked)
+    assert inv_rec is not None and inv_rec["enabled"] is False and inv_rec["invalidated"] is True
+    # Subsequent forward reflects edited weights (NOT stale pre-edit logits!).
+    assert not torch.equal(_logits(hooked, ids), ref_prior_logits)
+
     # Also verify VRAM-fallback audit records status == "fallback".
     expert_offload.disable_moe_suika_offload(hooked)
     fb_audit = moe_suika.benchmark_moe_suika_vs_baseline(
@@ -1971,4 +2168,43 @@ def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():
     assert audit["h2d_transfer"]["reduction_ratio"] > 0.30
     assert audit["parity"]["passed"] is True
     assert audit["parity"]["logits_bitwise_equal"] is True
+
+    # Verify real CUDA cudaHostRegister failure (error 712) clears sticky error and succeeds cleanly!
+    cudart = torch.cuda.cudart()
+    real_reg = cudart.cudaHostRegister
+    failed_once = [False]
+
+    def _fail_first_reg(ptr, nbytes, flags):
+        if not failed_once[0]:
+            failed_once[0] = True
+            # Trigger real CUDA error 712 by registering ptr twice!
+            e1 = real_reg(ptr, nbytes, flags)
+            assert int(e1) == 0
+            e2 = real_reg(ptr, nbytes, flags)
+            cudart.cudaHostUnregister(ptr)
+            return e2
+        return real_reg(ptr, nbytes, flags)
+
+    orig_cudart = torch.cuda.cudart
+
+    class _WrappedCudart:
+        def cudaHostRegister(self, ptr, nbytes, flags):
+            return _fail_first_reg(ptr, nbytes, flags)
+
+        def cudaHostUnregister(self, ptr):
+            return cudart.cudaHostUnregister(ptr)
+
+        def __getattr__(self, name: str):
+            return getattr(cudart, name)
+
+    torch.cuda.cudart = lambda: _WrappedCudart()
+    try:
+        rec_fb = expert_offload.enable_moe_suika_offload(
+            hooked, phase="phase4", layout="marlin_g128", mode="compact", verify_sha256=True
+        )
+        assert rec_fb["enabled"] is True and failed_once[0] is True
+        assert torch.equal(_logits(hooked, ids), ref_logits)
+    finally:
+        torch.cuda.cudart = orig_cudart
+
     expert_offload.unpin_offloaded_experts(hooked)
