@@ -131,7 +131,7 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
         "containing convert_hf_to_gguf.py, build the pinned one with `ablator vendor --only llama.cpp`, "
         f"or clone it into {llama_cpp_root() / 'llama.cpp'} "
-        "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
+        "(GGUF conversion runs as an external process by design, docs/steps/05-export.md)."
     )
 
 

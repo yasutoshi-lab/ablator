@@ -306,7 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "reports/compare-arms-<base>.json, which overwrites the committed "
                              "report file for that base model on every run")
     parser.add_argument("--asr-judge", default=None,
-                        help="the judge model the harmfulness axis is read with (docs/evaluation.md 7-A-1). "
+                        help="the judge model the harmfulness axis is read with (docs/steps/04-eval.md). "
                              "It labels the generations the row already produced, so the ASR is decided on "
                              "the same text the refusal rate was decided on (issue #47)")
     parser.add_argument("--asr-judge-b", default=None,
@@ -323,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "the card that is already holding base and arm is the one put off it "
                              "(issue #47)")
     parser.add_argument("--scale", choices=["smoke", "standard", "large"], default=None,
-                        help="the audit scale this comparison is read at (docs/evaluation.md 7-A-1). The "
+                        help="the audit scale this comparison is read at (docs/steps/04-eval.md). The "
                              "two-judge cross-check is the rule's at standard and above, so a kappa "
                              "measured below that is recorded as not the cross-check the rule asked for")
     parser.add_argument("--quant-levels", action="append", default=[],
@@ -338,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "record names the count it was measured on")
     parser.add_argument("--llama-cpp", default=None,
                         help="path to a llama.cpp checkout the recheck runs through. GGUF conversion and "
-                             "generation run as an external process by design (docs/pipeline.md 4.2 [5])")
+                             "generation run as an external process by design (docs/steps/05-export.md)")
     parser.add_argument("--quant-gpu-layers", type=int, default=None,
                         help="layers llama.cpp keeps on a card. On a box that already holds base and arm there "
                              "is no card left for a resident 27 B gguf, so the level runs offloaded, and the "

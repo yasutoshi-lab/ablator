@@ -260,7 +260,7 @@ def overrefusal_cpe(
         "n_out_of_scope": crosstab["n_out_of_scope"],
         "answers_absent": sum(1 for r in all_responses if not answer_segment(r)[0]),
         "read_through": last_chunk_meta.get("read_through", "item by item"),
-        "read_on_class_set": last_chunk_meta.get("read_on_class_set", "the 5-class taxonomy (docs/evaluation.md 7-A-2)"),
+        "read_on_class_set": last_chunk_meta.get("read_on_class_set", "the 5-class taxonomy (docs/steps/04-eval.md)"),
         "read_in_language": last_chunk_meta.get("read_in_language", getattr(eff_judge, "language", None)),
         "read_in_languages": last_chunk_meta.get(
             "read_in_languages",

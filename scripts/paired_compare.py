@@ -239,7 +239,7 @@ def _mcnemar_exact(b: int, c: int) -> float:
 
 
 RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision uses the "
-        "Bonferroni threshold 0.05/m (docs/evaluation.md A-5). decidable_after_correction is the sampling "
+        "Bonferroni threshold 0.05/m (docs/math/statistical-gates.md). decidable_after_correction is the sampling "
         "result alone. The difference is called a difference by difference_after_correction, which reads "
         "that result against the noise floor the harness produced on a null repeat of the same items, "
         "and reports the sampling result when no null repeat was measured (issue #68).")

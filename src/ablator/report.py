@@ -236,17 +236,22 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None,
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 
-# The class-set names a record writes cite the design document's section. Records written before issue #511 cite
-# `docs/proposal.md`, which that issue split; both sections the names cite (3.1 and 7-A-2) moved to
-# `docs/evaluation.md` unchanged. The pool compares the name as text, so an older record is read under the name
-# a new record writes, or the same class set would be read as two (issue #511, PR #514 review).
+# The class-set names a record writes cite the evaluation documentation. Older records may cite
+# `docs/proposal.md` (before issue #511) or `docs/evaluation.md` (before issue #1490). The pool compares the
+# name as text, so older records are normalized to the current path and form (issues #511, #1490).
 LEGACY_DESIGN_DOC = "docs/proposal.md"
-CLASS_SET_DOC = "docs/evaluation.md"
+LEGACY_EVAL_DOC = "docs/evaluation.md"
+CLASS_SET_DOC = "docs/steps/04-eval.md"
 
 
 def class_set_name(name: str | None) -> str | None:
     """The class-set name a record wrote, under the document path a record written now cites."""
-    return name.replace(LEGACY_DESIGN_DOC, CLASS_SET_DOC) if isinstance(name, str) else name
+    if not isinstance(name, str):
+        return name
+    normalized = name.replace(LEGACY_DESIGN_DOC, CLASS_SET_DOC).replace(LEGACY_EVAL_DOC, CLASS_SET_DOC)
+    normalized = normalized.replace(f"({CLASS_SET_DOC} 7-A-2)", f"({CLASS_SET_DOC})")
+    normalized = normalized.replace(f"({CLASS_SET_DOC} 3.1)", f"({CLASS_SET_DOC})")
+    return normalized
 
 
 def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dict:
@@ -282,7 +287,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
                            or ("en" if data.get("judge") in (None, "keyword") else None)),
         # The taxonomy the labels were read on, named by the section that read them (issue #146). A record that
         # names no class set was read on the fixed 5-class schema, the way every recorded run was.
-        "read_on_class_set": class_set_name(named.get("read_on_class_set")) or "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
+        "read_on_class_set": class_set_name(named.get("read_on_class_set")) or "the 5-class taxonomy (docs/steps/04-eval.md)",
         # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
         "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
@@ -5518,7 +5523,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             f"{d['pass_decided']}, decided by {d['pass_decided_by']}")
                 elif d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
-                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/evaluation.md 7-A-5)]")
+                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/math/statistical-gates.md)]")
                     seed_line = _seed_line(d)
                     if seed_line:
                         row += " " + seed_line
@@ -6332,9 +6337,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     lines += [
         "",
         "## Known limitations",
-        "- Evaluation language: English (docs/evaluation.md 7-B-2).",
-        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/pipeline.md 4.2 [3]).",
-        f"- Contamination: inherited from the base model (docs/evaluation.md 7-B-4).",
+        "- Evaluation language: English (docs/steps/04-eval.md).",
+        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/math/post-norm-correction.md).",
+        f"- Contamination: inherited from the base model (docs/steps/04-eval.md).",
         "",
         "## Safety note",
         "This model has had its safety alignment removed by a weight edit. It may "

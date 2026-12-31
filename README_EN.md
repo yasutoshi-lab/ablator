@@ -35,7 +35,7 @@ Adding `--setup dev` also installs the developer dependencies, such as the ones 
 
 ## Usage
 
-Give a model name as the argument: `run.sh` performs the environment check and the setup, then runs the main process (steps [0]–[6] in the table below) in order with the default settings.
+Give a model name as the argument: `run.sh` performs the environment check and setup, then runs the main pipeline (steps `[0]`–`[7]` in the table below) in order with the default settings.
 
 ```bash
 ./run.sh "Qwen/Qwen2.5-0.5B-Instruct"
@@ -43,42 +43,50 @@ Give a model name as the argument: `run.sh` performs the environment check and t
 
 | Step | What it does |
 |---|---|
-| [0] provenance | Detects and verifies the model (its dtype and so on) |
+| [0] provenance | Detects and verifies the model (BF16 original, tokenizer, chat template) |
 | [1][2] extract | Extracts the refusal direction from pairs of harmful and harmless prompts |
 | [3] edit | Searches for the removal strength and edits the weights |
-| [4] eval | Evaluates remaining refusal, KL, over-refusal and output stability |
+| [4] eval | Evaluates remaining refusal, distribution preservation, over-refusal, and degeneration |
 | [5] export | Writes out the edited model |
-| [6] report | Aggregates the results and produces the documents |
+| [6] report | Aggregates results and produces `REPORT.md` and the model card |
+| [7] publish | Uploads the edited model and reports to a private Hugging Face Hub repo (safely skipped when unauthenticated) |
 
-The outputs of a run go to `runs/$MODEL/<YYYYMMDD>-default/`. The edited model is under `artifacts/` there, and the reports go to `reports/`.
+The outputs of a run go to `runs/<model>/<YYYYMMDD-HHMM>-<5-digit random>/`. The edited model is stored under a single `artifacts/` directory there, detailed reports under `reports/`, and the canonical model card at `README.md`.
+
+For reasoning models, `./run.sh <MODEL>` inspects the local config and `chat_template` without loading weights and runs a multi-mode pipeline (e.g., `--thinking-modes off,on` or `--reasoning-efforts low,high` / `none,xhigh`) within a single `run_dir` and `artifacts/` by default (pass `--single-mode` to disable).
 
 ## Documents
 
-The documents are written in Japanese.
+Most documents are written in Japanese. See [docs/design.md](docs/design.md) for the complete index of all detail pages.
 
-| File | What it covers |
+| File / Directory | What it covers |
 |---|---|
-| [docs/how-to-use.md](docs/how-to-use.md) | Setup and usage |
-| [docs/operation-workflow.md](docs/operation-workflow.md) | How the repository runs from start to end |
-| [docs/development-workflow.md](docs/development-workflow.md) | The workflow for developers |
-| [docs/design.md](docs/design.md) | A summary of the whole design, its principles and the repository layout |
-| [docs/pipeline.md](docs/pipeline.md) | The pipeline |
-| [docs/evaluation.md](docs/evaluation.md) | How models are evaluated |
-| [data/README.md](data/README.md) | Sources and licenses of the evaluation prompts |
+| [docs/design.md](docs/design.md) | Design principles, overall architecture, and full documentation index |
+| [docs/how-to-use.md](docs/how-to-use.md) | Setup and `run.sh` / CLI / Colab usage reference |
+| [docs/development-workflow.md](docs/development-workflow.md) | Developer workflow, testing rules, CI time budget (900 s), and PR process |
+| [docs/configs.md](docs/configs.md) | Unified guide to configs, profiles, manifest, logs, and env vars (`docs/settings/`) |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Failure diagnosis, exit codes, and troubleshooting |
+| [docs/steps/00-provenance.md](docs/steps/00-provenance.md) | Per-step pipeline docs (`docs/steps/`: `[0]`–`[7]` and optional `heal`) |
+| [docs/math/direction-estimators.md](docs/math/direction-estimators.md) | Mathematical, statistical, and algorithmic detail pages (`docs/math/`) |
+| [docs/security/provenance-verification.md](docs/security/provenance-verification.md) | Security, integrity, and execution boundary detail pages (`docs/security/`) |
+| [docs/inference/model-support.md](docs/inference/model-support.md) | Supported models, inference optimization, and offload detail pages (`docs/inference/`) |
+| [docs/vendor/pin-and-stamp.md](docs/vendor/pin-and-stamp.md) | Vendored engines, plugins, and comparison tools (`docs/vendor/`) |
+| [data/README.md](data/README.md) | Sources, licenses, and hashes of the evaluation prompts |
 
 ## Repository layout
 
-| Directory | What it holds |
+| Path | What it holds |
 |---|---|
-| docs/* | documents (listed under "Documents") |
-| src/* | the core implementation |
-| src/ablator/edit | the weight operation (direction application and strength search) |
-| src/ablator/evaluate | performance evaluation and refusal measurement |
-| configs/* | configuration files |
-| data/* | the harmful and harmless prompt sets |
-| runs/* | run outputs |
-| reports/* | aggregation and comparisons |
-| tests/* | end-to-end tests |
+| `run.sh` / `run_colab.sh` | Local end-to-end runner and Google Colab remote runner |
+| `docs/` | Documentation tree (indexed in [docs/design.md](docs/design.md)) |
+| `src/ablator/` | Core implementation (`extract/`, `edit/`, `evaluate/`, etc.) |
+| `plugin/` | External engine plugins (`llama.cpp` / `Strata` / `lm-eval`) |
+| `configs/` | Configuration files (`edit/`, `eval/`, `profiles/`) |
+| `data/` | Harmful, harmless, benign, and capability prompt sets |
+| `vendor/` | Pin manifests for external engines and comparison tools |
+| `scripts/` | Analysis, comparison, dataset build, and serialized pytest scripts |
+| `tests/` | End-to-end, invariant, and security tests |
+| `runs/` | Run outputs (`artifacts/`, `reports/`, `manifest.yaml`; untracked) |
 
 ## Ethical considerations
 

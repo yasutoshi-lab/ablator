@@ -286,7 +286,7 @@ def main(argv: list[str] | None = None, judge=None) -> int:
                "rule": ("the rates are read on the set that could be judged; the interval is on that "
                         "same count; degenerate outputs are dropped from the numerator only; "
                         "answer_segment_missing is the answer segment's own count whichever scope is "
-                        "being read (docs/evaluation.md A-6, A-5, issue #6, #8)"),
+                        "being read (docs/steps/04-eval.md, docs/math/statistical-gates.md, issue #6, #8)"),
                "rows": rows}
     if any(r["budget_source"] == "assumed" for r in rows):
         payload["warning"] = ("some rows carry an assumed budget: the records did not store it and no "
