@@ -3242,6 +3242,72 @@ def test_incremental_host_ram_fail_closed_pagemap_scoped_rollback_and_sticky_pin
     assert expert_offload._iter_pinned_modules(m_trainable) == []
     assert tr_d[tr_k].requires_grad is True
 
+    # 7) Partial offload (layer 0 resident with AlignDevicesHook(offload=False) & default requires_grad=True,
+    # layer 1 cpu_offloaded) MUST pass Phase-4 boundary, pin+enable, and benchmark cleanly (never falsely
+    # rejecting resident experts or triggering disk reads on disk-offloaded weights_map loaders)!
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    partial_ref = _tiny_bf16_moe(dtype=torch.bfloat16)
+    ref_partial_logits = _logits(partial_ref, ids)
+    partial_m = _tiny_bf16_moe(dtype=torch.bfloat16)
+    # Keep layer 0 resident with AlignDevicesHook(offload=False) & PyTorch default requires_grad=True!
+    add_hook_to_module(partial_m.model.layers[0].mlp.experts, AlignDevicesHook(execution_device="cpu", offload=False))
+    assert partial_m.model.layers[0].mlp.experts.down_proj.requires_grad is True
+    # Offload ONLY layer 1!
+    cpu_offload(partial_m.model.layers[1], execution_device=torch.device("cpu"))
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=partial_m)["allowed"] is True
+    pin_partial = expert_offload.pin_offloaded_experts(
+        partial_m,
+        pin=False,
+        moe_suika=True,
+        phase="phase4",
+        moe_suika_kwargs={
+            "mode": "compact",
+            "total_vram_bytes": 2 * gib,
+            "headroom_bytes": 64 * 1024**2,
+            "kv_cache_bytes": 0,
+            "available_host_ram_bytes": 4 * gib,
+            "host_headroom_bytes": 64 * 1024**2,
+        },
+    )
+    assert pin_partial["modules"] == 1
+    assert pin_partial["moe_suika"]["enabled"] is True
+    assert torch.equal(_logits(partial_m, ids), ref_partial_logits)
+    audit_partial = moe_suika.benchmark_moe_suika_vs_baseline(
+        partial_m,
+        ids,
+        phase="phase4",
+        mode="compact",
+        total_vram_bytes=2 * gib,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * gib,
+        host_headroom_bytes=64 * 1024**2,
+        warmup_iters=0,
+        benchmark_iters=1,
+    )
+    assert audit_partial["parity"]["passed"] is True
+    expert_offload.unpin_offloaded_experts(partial_m)
+
+    # Disk-offloaded OffloadedWeightsLoader (not in in-memory state_dict) MUST NOT invoke __getitem__ disk I/O!
+    disk_m = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(disk_m, execution_device=torch.device("cpu"))
+    disk_ex = disk_m.model.layers[0].mlp.experts
+    disk_reads = [0]
+
+    class _FakeDiskWeightsMap:
+        def __init__(self) -> None:
+            self.prefix = "model.layers.0.mlp.experts."
+            self.state_dict: dict[str, torch.Tensor] = {}
+
+        def __getitem__(self, key: str):
+            disk_reads[0] += 1
+            raise AssertionError("check_phase4_boundary must not trigger disk I/O on disk-offloaded weights")
+
+    disk_ex._hf_hook.weights_map = _FakeDiskWeightsMap()
+    assert moe_suika.check_phase4_boundary(phase="phase4", model=disk_m)["allowed"] is True
+    assert disk_reads[0] == 0
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
 def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():

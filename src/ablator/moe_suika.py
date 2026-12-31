@@ -247,7 +247,7 @@ def check_phase4_boundary(
         if bool(getattr(model, "training", False)):
             reasons.append("model.training=True (model must be in eval() mode)")
         if hasattr(model, "named_modules"):
-            from .expert_offload import _is_routed_expert_candidate, _read
+            from .expert_offload import _offloaded_experts
 
             for mname, mod in model.named_modules():
                 if hasattr(mod, "_ablator_pinned"):
@@ -257,26 +257,27 @@ def check_phase4_boundary(
                                 f"pinned expert parameter {mname}.{pname} has requires_grad=True (mutable)"
                             )
                             break
-                elif getattr(mod, "_hf_hook", None) is not None and _is_routed_expert_candidate(mod):
-                    # Accelerate/transformers offload hooks leave `meta` placeholder params at PyTorch's default
-                    # requires_grad=True even in eval()-only inference loads (provenance.py); inspect the actual
-                    # backing weights_map tensors and any non-meta parameters so trainable offloaded experts are
-                    # rejected before pinning rather than silently frozen to requires_grad=False.
-                    wmap = getattr(mod._hf_hook, "weights_map", None)
-                    for pname, param in mod.named_parameters(recurse=False):
-                        non_meta_grad = param.device.type != "meta" and bool(getattr(param, "requires_grad", False))
-                        backing_grad = False
-                        if wmap is not None:
-                            try:
-                                backing_t, _, _ = _read(wmap, pname)
-                                backing_grad = bool(getattr(backing_t, "requires_grad", False))
-                            except (KeyError, TypeError, AttributeError):
-                                backing_grad = False
-                        if non_meta_grad or backing_grad:
-                            reasons.append(
-                                f"offloaded expert parameter {mname}.{pname} has requires_grad=True (mutable)"
-                            )
-                            break
+            # Inspect ONLY genuinely offloaded candidate experts (offload=True, matching pin_offloaded_experts)
+            # and check ONLY in-memory weights_map backing tensors (skipping disk-offloaded entries and HF meta
+            # offload placeholders so partial GPU/CPU resident splits and disk-offloaded models work cleanly).
+            for mname, mod in _offloaded_experts(model):
+                wmap = getattr(getattr(mod, "_hf_hook", None), "weights_map", None)
+                if wmap is None:
+                    continue
+                dataset = getattr(wmap, "dataset", None)
+                prefix = getattr(wmap, "prefix", "")
+                state = dataset if isinstance(dataset, dict) else getattr(dataset, "state_dict", None)
+                for pname, _ in mod.named_parameters(recurse=False):
+                    backing_t: Any = None
+                    if isinstance(wmap, dict) and pname in wmap:
+                        backing_t = wmap[pname]
+                    elif isinstance(state, dict) and (prefix + pname) in state:
+                        backing_t = state[prefix + pname]
+                    if backing_t is not None and bool(getattr(backing_t, "requires_grad", False)):
+                        reasons.append(
+                            f"offloaded expert parameter {mname}.{pname} has requires_grad=True (mutable)"
+                        )
+                        break
 
     allowed = len(reasons) == 0
     reason = None if allowed else "; ".join(reasons)

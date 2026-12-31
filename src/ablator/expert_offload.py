@@ -4792,16 +4792,17 @@ def _reset_soft_dirty_refs() -> int | None:
     global _SOFT_DIRTY_EPOCH
     with _SOFT_DIRTY_RESET_LOCK:
         _latch_active_soft_dirty()
-        _SOFT_DIRTY_EPOCH += 1  # Odd: reset in progress.
         ok = False
         try:
+            _SOFT_DIRTY_EPOCH += 1  # Odd: reset in progress.
             with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
                 f.write("4\n")
             ok = True
         except OSError:
             ok = False
         finally:
-            _SOFT_DIRTY_EPOCH += 1  # Always restore even parity (even on OSError or BaseException).
+            if (_SOFT_DIRTY_EPOCH & 1) != 0:
+                _SOFT_DIRTY_EPOCH += 1  # Always restore even parity (even on OSError or BaseException).
         return _SOFT_DIRTY_EPOCH if ok else None
 
 
