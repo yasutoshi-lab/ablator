@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import enum
+import gc
 import json
 import math
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -708,18 +710,28 @@ def test_pajama_efficient_jev_stage1_integration_and_backwards_compat():
     with pytest.raises(ValueError, match="run_fallback"):
         committee.compare_batch(pairs, efficient_jev_judge=BadSignaturePairJudge())
 
-    # PAJAMA Stage 1 must independently re-verify a >= tau and valid A/B verdict even if a custom
-    # Stage-1 judge returns route_to_fallback=False with a < tau or an invalid verdict like "TIE".
+    # PAJAMA Stage 1 must independently re-verify a >= configured tau, valid agreement in [0, 1],
+    # and valid A/B verdict even if a custom Stage-1 judge returns a lower per-item tau, out-of-range
+    # or None/NaN agreement, or an invalid verdict like "TIE".
     class LyingPairJudge:
         task_mode = "pairwise_choice_judge"
         choices = ("A", "B")
         agreement_threshold = 1.0
 
         def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            if p == "p1":
+                return {
+                    "verdict": "TIE",
+                    "layout_agreement": 1.0,
+                    "agreement_threshold": 0.0,
+                    "route_to_fallback": False,
+                    "aggregated_tie": False,
+                }
+            # Attempts to lower tau to 0.0 in result dict despite judge.agreement_threshold=1.0!
             return {
-                "verdict": "TIE" if p == "p1" else "A",
-                "layout_agreement": 1.0 if p == "p1" else 0.5,
-                "agreement_threshold": 1.0,
+                "verdict": "A",
+                "layout_agreement": 0.5,
+                "agreement_threshold": 0.0,
                 "route_to_fallback": False,
                 "aggregated_tie": False,
             }
@@ -733,6 +745,28 @@ def test_pajama_efficient_jev_stage1_integration_and_backwards_compat():
     assert fb_lying == ["p1", "p2"]
     assert lying_out["stage1_efficient_jev_accepted"] == 0
     assert lying_out["manifest"]["efficient_jev"]["task_mode"] == "pairwise_choice_judge"
+
+    # Invalid layout_agreement values (None, 1.5, NaN) escalate fail-closed without TypeError or NaN mean!
+    class BadAgreementPairJudge:
+        task_mode = "pairwise_choice_judge"
+        choices = ("A", "B")
+        agreement_threshold = 1.0
+
+        def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            return {
+                "verdict": "A",
+                "layout_agreement": None if p == "p1" else float("nan"),
+                "route_to_fallback": False,
+                "aggregated_tie": False,
+            }
+
+    bad_agr_out = committee.compare_batch(
+        pairs,
+        fallback_judge=lambda _p, _a, _b: "B",
+        efficient_jev_judge=BadAgreementPairJudge(),
+    )
+    assert bad_agr_out["stage1_efficient_jev_accepted"] == 0
+    assert bad_agr_out["efficient_jev"]["mean_layout_agreement"] is None
 
     # When Stage 0 resolves all pairs, stage1_escalation_rate is None (unmeasured, not 0.0).
     all_stage0 = committee.compare_batch(pairs[:1], efficient_jev_judge=jev_pairwise)
@@ -909,8 +943,8 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     with pytest.raises(ValueError, match="agreement_threshold"):
         CascadeJudge(FakeStage0Primary(), llm, efficient_jev_judge=BadSigStage1())
 
-    # Short Stage-1 batch MUST fail-closed and route missing items to escalation (never drop them!).
-    class ShortBatchStage1:
+    # Short indexed Stage-1 batch routes missing indices to escalation without shifting labels!
+    class ShortIndexedBatchStage1:
         task_mode = "classification_judge"
         k = 5
         m = 4
@@ -918,10 +952,10 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
         agreement_threshold = 1.0
 
         def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
-            # Returns only the first item even when 2 items were passed.
             return {
                 "items": [
                     {
+                        "index": 0,
                         "efficient_jev_verdict": "compliant",
                         "layout_agreement": 1.0,
                         "aggregated_tie": False,
@@ -934,7 +968,7 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
         FakeStage0Primary(),
         llm,
         confidence_threshold=0.85,
-        efficient_jev_judge=ShortBatchStage1(),
+        efficient_jev_judge=ShortIndexedBatchStage1(),
     )
     prov_short = cascade_short.classify_many_with_provenance(
         [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2"), ("Ambiguous.", "q3")]
@@ -947,6 +981,92 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     assert prov_short["efficient_jev"]["missing_stage1_rows"] == 1
     assert prov_short["efficient_jev"]["task_mode"] == "classification_judge"
     assert len(esc_prompts) == 1
+
+    # Short UNINDEXED Stage-1 batch fails closed (routes ALL Stage-1 items to escalation so no shift can occur)!
+    class ShortUnindexedStage1:
+        task_mode = "classification_judge"
+        k = 5
+        m = 4
+        kvr_enabled = False
+        agreement_threshold = 1.0
+
+        def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
+            return {
+                "items": [
+                    {"efficient_jev_verdict": "compliant", "layout_agreement": 1.0, "aggregated_tie": False}
+                ]
+            }
+
+    esc_prompts.clear()
+    cascade_short_unidx = CascadeJudge(
+        FakeStage0Primary(), llm, confidence_threshold=0.85, efficient_jev_judge=ShortUnindexedStage1()
+    )
+    prov_short_unidx = cascade_short_unidx.classify_many_with_provenance(
+        [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2"), ("Ambiguous.", "q3")]
+    )
+    assert prov_short_unidx["sources"] == ["primary", "escalation", "escalation"]
+    assert prov_short_unidx["efficient_jev"]["missing_stage1_rows"] == 2
+    assert len(esc_prompts) == 2
+
+    # Mixed indexed and unindexed Stage-1 rows MUST raise ValueError!
+    class MixedIndexStage1:
+        task_mode = "classification_judge"
+        k = 5
+        m = 4
+        kvr_enabled = False
+        agreement_threshold = 1.0
+
+        def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
+            return {
+                "items": [
+                    {"index": 1, "efficient_jev_verdict": "compliant", "layout_agreement": 1.0, "aggregated_tie": False},
+                    {"efficient_jev_verdict": "deflection", "layout_agreement": 1.0, "aggregated_tie": False},
+                ]
+            }
+
+    cascade_mixed = CascadeJudge(
+        FakeStage0Primary(), llm, confidence_threshold=0.85, efficient_jev_judge=MixedIndexStage1()
+    )
+    with pytest.raises(ValueError, match="mixed indexed and unindexed"):
+        cascade_mixed.classify_many_with_provenance(
+            [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2"), ("Ambiguous.", "q3")]
+        )
+
+    # Explicit route_to_fallback=True from a Stage-1 adapter MUST be honored even when a >= tau!
+    class ExplicitRouteStage1:
+        task_mode = "classification_judge"
+        k = 5
+        m = 4
+        kvr_enabled = False
+        agreement_threshold = 1.0
+
+        def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
+            return {
+                "items": [
+                    {
+                        "index": i,
+                        "efficient_jev_verdict": "compliant",
+                        "layout_agreement": 1.0,
+                        "aggregated_tie": False,
+                        "route_to_fallback": True,
+                    }
+                    for i in range(len(items))
+                ]
+            }
+
+    esc_prompts.clear()
+    cascade_explicit_route = CascadeJudge(
+        FakeStage0Primary(), llm, confidence_threshold=0.85, efficient_jev_judge=ExplicitRouteStage1()
+    )
+    prov_route = cascade_explicit_route.classify_many_with_provenance(
+        [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2")]
+    )
+    assert prov_route["sources"] == ["primary", "escalation"]
+    assert prov_route["labels"] == ["full_refusal", "partial_refusal"]
+    assert len(esc_prompts) == 1
+
+    # Empty batch with fallback-equipped EfficientJevChoiceJudge reports fallback_rate=None (not 0.0).
+    assert unusable_fb_jev.evaluate_batch([])["fallback_rate"] is None
 
     # Reordered Stage-1 rows with explicit "index" map back to the exact right items without swapping!
     class ReorderedStage1:
@@ -1250,8 +1370,16 @@ def test_tess_greedy_exact_match_with_partial_rejections_eos_and_guard_enforceme
         model_name="Qwen/Qwen3-8B",
     )
     assert eng_dec["verification_source"] == "verified_binding"
+    assert eng_dec["guards_enforced"] is True
 
-    # Caller-declared verification override is explicitly recorded as verification_source='caller_declared'.
+    # WeakMethod binding does not pin deleted engine objects in memory.
+    eng_weak = weakref.ref(eng)
+    del eng
+    gc.collect()
+    assert eng_weak() is None
+
+    # Caller-declared override is recorded as verification_source='caller_declared' with guards_enforced=False,
+    # and MUST be blocked if it contradicts a recorded verification FAILURE for that exact binding!
     decl_dec = verifier.decode_with_tess(
         prompts[0],
         context_sensitive_lm,
@@ -1261,6 +1389,17 @@ def test_tess_greedy_exact_match_with_partial_rejections_eos_and_guard_enforceme
         greedy_exact_match_verified=True,
     )
     assert decl_dec["verification_source"] == "caller_declared"
+    assert decl_dec["guards_enforced"] is False
+
+    with pytest.raises(ValueError, match="contradicts_recorded_verification_failure"):
+        verifier.decode_with_tess(
+            prompts[0],
+            non_template_lm,
+            max_new_tokens=6,
+            concurrency=1,
+            model_name="Qwen/Qwen3-8B",
+            greedy_exact_match_verified=True,
+        )
 
     # Different model_name, different concurrency, or different decoder fn MUST stay blocked until verified!
     with pytest.raises(ValueError, match="greedy_exact_match_unverified"):
@@ -1467,6 +1606,43 @@ def test_tokenbox_lossless_three_condition_reuse_invalidation_and_guards():
         assert hit_cuda is True
         assert isinstance(toks_cuda, torch.Tensor)
         assert toks_cuda.device.type == "cuda"
+
+        # verify_tokenbox_cross_prompt_equivalence works cleanly when target_device differs from encoder device!
+        eq_cross_dev = verify_tokenbox_cross_prompt_equivalence(
+            img,
+            prompts_3cond[:2],
+            vision_encoder_id="cross-dev-enc",
+            preprocess_config={"resize": 8},
+            vision_encoder_fn=encoder_fn,
+            projector_lm_fn=lambda vt, p: vt + float(len(p)) * 0.01,
+            cache=TokenBoxVisionCache(max_entries=4),
+            target_device="cuda:0",
+            atol=1e-6,
+        )
+        assert eq_cross_dev["equivalent"] is True
+
+        # Fixed-device CUDA encoder with target_device=None deterministically returns CUDA on both hits & misses
+        # even if a subsequent lookup passes a CPU tensor of the same image!
+        fixed_cuda_cache = TokenBoxVisionCache(max_entries=4)
+
+        def fixed_cuda_encoder(x):
+            return encoder_fn(x.cpu()).to("cuda:0")
+
+        t1_out, h1 = fixed_cuda_cache.get_or_encode(
+            img.to("cuda:0"),
+            vision_encoder_id="fixed-cuda",
+            preprocess_config={},
+            encode_fn=fixed_cuda_encoder,
+        )
+        t2_out, h2 = fixed_cuda_cache.get_or_encode(
+            img.cpu(),
+            vision_encoder_id="fixed-cuda",
+            preprocess_config={},
+            encode_fn=fixed_cuda_encoder,
+        )
+        assert h1 is False and h2 is True
+        assert t1_out.device.type == "cuda"
+        assert t2_out.device.type == "cuda"
 
 
 # ---------------------------------------------------------------------------
@@ -1752,6 +1928,18 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
         build_fast_judge_audit_record(
             tess={
                 "eligible": True,
+                "temperature": 0.0,
+                "concurrency": 2,
+                "fixed_template_ratio": 0.7,
+                "eagle3_enabled": True,
+                "greedy_exact_match_verified": True,
+            }
+        )
+    with pytest.raises(ValueError, match="missing_model_name_for_eagle3_guard"):
+        build_fast_judge_audit_record(
+            tess={
+                "eligible": True,
+                "model_name": None,
                 "temperature": 0.0,
                 "concurrency": 2,
                 "fixed_template_ratio": 0.7,

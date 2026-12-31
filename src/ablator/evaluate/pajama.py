@@ -231,30 +231,56 @@ class PairwiseProgramCommittee:
                 stage0_routed += 1
                 if efficient_jev_judge is not None:
                     jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
-                    agreement = float(jev_res["layout_agreement"])
-                    agreements.append(agreement)
+                    raw_agr = jev_res.get("layout_agreement") if isinstance(jev_res, dict) else None
+                    agreement: float | None = None
+                    if not isinstance(raw_agr, bool) and raw_agr is not None:
+                        try:
+                            f_agr = float(raw_agr)
+                        except (TypeError, ValueError):
+                            f_agr = float("nan")
+                        if math.isfinite(f_agr) and 0.0 <= f_agr <= 1.0:
+                            agreement = f_agr
+                    if agreement is not None:
+                        agreements.append(agreement)
+                    # Always enforce the judge's configured agreement_threshold (never allow a
+                    # per-item dict payload to lower tau below the configured judge threshold).
+                    cfg_tau = getattr(efficient_jev_judge, "agreement_threshold", None)
                     tau = float(
-                        jev_res.get(
-                            "agreement_threshold",
-                            getattr(efficient_jev_judge, "agreement_threshold", 1.0),
-                        )
+                        cfg_tau
+                        if cfg_tau is not None
+                        else (jev_res.get("agreement_threshold", 1.0) if isinstance(jev_res, dict) else 1.0)
                     )
-                    raw_verdict = jev_res.get("verdict")
+                    raw_verdict = jev_res.get("verdict") if isinstance(jev_res, dict) else None
                     norm_verdict = str(raw_verdict).strip().upper() if raw_verdict is not None else None
-                    has_tie = bool(jev_res.get("aggregated_tie", False))
+                    has_tie = bool(jev_res.get("aggregated_tie", False)) if isinstance(jev_res, dict) else True
+                    routed_flag = bool(jev_res.get("route_to_fallback", False)) if isinstance(jev_res, dict) else True
                     accept_stage1 = (
-                        not bool(jev_res.get("route_to_fallback", False))
+                        not routed_flag
                         and not has_tie
-                        and math.isfinite(agreement)
+                        and agreement is not None
                         and agreement >= tau
                         and norm_verdict in ("A", "B")
                     )
                     pred["efficient_jev"] = {
-                        "k": int(jev_res.get("k", getattr(efficient_jev_judge, "k", 2))),
-                        "m": int(jev_res.get("m", getattr(efficient_jev_judge, "m", 2))),
-                        "kvr_enabled": bool(jev_res.get("kvr_enabled", getattr(efficient_jev_judge, "kvr_enabled", False))),
+                        "k": int(
+                            jev_res.get("k", getattr(efficient_jev_judge, "k", 2))
+                            if isinstance(jev_res, dict)
+                            else getattr(efficient_jev_judge, "k", 2)
+                        ),
+                        "m": int(
+                            jev_res.get("m", getattr(efficient_jev_judge, "m", 2))
+                            if isinstance(jev_res, dict)
+                            else getattr(efficient_jev_judge, "m", 2)
+                        ),
+                        "kvr_enabled": bool(
+                            jev_res.get("kvr_enabled", getattr(efficient_jev_judge, "kvr_enabled", False))
+                            if isinstance(jev_res, dict)
+                            else getattr(efficient_jev_judge, "kvr_enabled", False)
+                        ),
                         "layout_agreement": agreement,
-                        "layout_winners": list(jev_res.get("layout_winners", [])),
+                        "layout_winners": (
+                            list(jev_res.get("layout_winners", [])) if isinstance(jev_res, dict) else []
+                        ),
                         "agreement_threshold": tau,
                         "route_to_fallback": not accept_stage1,
                     }

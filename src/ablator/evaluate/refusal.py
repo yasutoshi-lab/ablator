@@ -3226,12 +3226,19 @@ class CascadeJudge:
                         f"expected {len(stage0_escalate_indices)}"
                     )
                 # Map rows by explicit "index" when provided so reordered rows cannot swap labels.
+                # Reject mixed indexed/unindexed batches, and fail closed on short unindexed batches
+                # because dropped positions cannot be disambiguated safely.
                 row_by_pos: dict[int, Mapping[str, Any]] = {}
                 if jev_rows is not None:
-                    has_explicit_index = all(
-                        isinstance(r, Mapping) and "index" in r for r in jev_rows
+                    indexed_count = sum(
+                        1 for r in jev_rows if isinstance(r, Mapping) and "index" in r
                     )
-                    if has_explicit_index:
+                    if 0 < indexed_count < len(jev_rows):
+                        raise ValueError(
+                            "efficient_jev_judge.evaluate_batch returned mixed indexed and unindexed items "
+                            f"({indexed_count}/{len(jev_rows)} indexed)"
+                        )
+                    if indexed_count == len(jev_rows) and len(jev_rows) > 0:
                         for r in jev_rows:
                             r_idx = r["index"]
                             if (
@@ -3244,10 +3251,11 @@ class CascadeJudge:
                                     f"efficient_jev_judge.evaluate_batch returned invalid or duplicate item index {r_idx!r}"
                                 )
                             row_by_pos[r_idx] = r
-                    else:
+                    elif len(jev_rows) == len(stage0_escalate_indices):
                         for pos, r in enumerate(jev_rows):
                             if isinstance(r, Mapping):
                                 row_by_pos[pos] = r
+                    # Else: short unindexed list -> leave row_by_pos empty so all items escalate fail-closed.
                 for pos, orig_idx in enumerate(stage0_escalate_indices):
                     jev_row = row_by_pos.get(pos)
                     if jev_row is None:
@@ -3263,6 +3271,7 @@ class CascadeJudge:
                     valid_lbl = lbl is not None and (self.valid_labels is None or lbl in self.valid_labels)
                     if (
                         valid_lbl
+                        and not bool(jev_row.get("route_to_fallback", False))
                         and not bool(jev_row.get("aggregated_tie", False))
                         and agreement is not None
                         and agreement >= tau_jev
