@@ -2440,6 +2440,195 @@ def test_benchmark_synchronizes_all_model_cuda_devices_and_skips_sync_on_cpu(mon
     expert_offload.unpin_offloaded_experts(hooked)
 
 
+def test_r8_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(monkeypatch: pytest.MonkeyPatch):
+    """Codex R7 P2 + Claude R7 P3-1/P3-2/Nits: multi-GPU KV VRAM split, probe-time latch, and CRC disable fallback."""
+    mib = 1024**2
+
+    # 1) Multi-GPU KV-cache VRAM attribution (Codex R7 P2): EVERY device reserves its proportional share of KV!
+    class _StubExpertMod(torch.nn.Module):
+        def __init__(self, dev: torch.device):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(4, 32, 32, dtype=torch.bfloat16), requires_grad=False)
+            self._ablator_pinned = {"device": dev, "names": ["w"]}
+            self._ablator_moe_suika = None
+
+    class _StubUnevenMultiGpuModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.e0 = _StubExpertMod(torch.device("cuda:0"))
+            self.e1 = _StubExpertMod(torch.device("cuda:1"))
+            self.e2 = _StubExpertMod(torch.device("cuda:1"))
+            self.config = type(
+                "_Cfg",
+                (),
+                {
+                    "num_hidden_layers": 12,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "hidden_size": 512,
+                    "head_dim": 64,
+                },
+            )()
+
+    stub = _StubUnevenMultiGpuModel().eval()
+    # 1a) Explicit kv_cache_bytes=300 MiB across 3 layers (1 on cuda:0, 2 on cuda:1) -> 100 MiB vs 200 MiB!
+    # Give cuda:0 plenty of free VRAM (4 GiB), and cuda:1 only 180 MiB (fits without KV, MUST fail WITH 200 MiB KV!).
+    rec_explicit = expert_offload.enable_moe_suika_offload(
+        stub,
+        phase="phase4",
+        mode="compact",
+        kv_cache_bytes=300 * mib,
+        headroom_bytes=16 * mib,
+        free_vram_fn=lambda dev: 4096 * mib if str(dev) == "cuda:0" else 180 * mib,
+    )
+    assert rec_explicit["enabled"] is False
+    per_dev = rec_explicit["vram_budget"]["per_device"]
+    assert per_dev["cuda:0"]["fits"] is True
+    assert per_dev["cuda:1"]["fits"] is False
+    assert per_dev["cuda:0"]["breakdown"]["kv_cache_bytes"] == 100 * mib
+    assert per_dev["cuda:1"]["breakdown"]["kv_cache_bytes"] == 200 * mib
+
+    # 1b) Auto-estimated kv_cache_bytes=None from model.config ALSO attributes proportionally across cuda:0 & cuda:1!
+    est_kv = expert_offload.estimate_kv_cache_bytes(stub, batch_size=1, max_seq_len=16384)
+    assert est_kv > 0
+    rec_auto_kv = expert_offload.enable_moe_suika_offload(
+        stub,
+        phase="phase4",
+        mode="compact",
+        kv_cache_bytes=None,
+        batch_size=1,
+        max_seq_len=16384,
+        headroom_bytes=16 * mib,
+        free_vram_fn=lambda dev: 4096 * mib if str(dev) == "cuda:0" else 1 * mib,
+    )
+    assert rec_auto_kv["enabled"] is False
+    per_dev_auto = rec_auto_kv["vram_budget"]["per_device"]
+    assert per_dev_auto["cuda:0"]["breakdown"]["kv_cache_bytes"] == moe_suika.math.ceil(est_kv * 1 / 3)
+    assert per_dev_auto["cuda:1"]["breakdown"]["kv_cache_bytes"] == moe_suika.math.ceil(est_kv * 2 / 3)
+
+    # 2) disable_moe_suika_offload() clears stale anchor cache after pre-alias write EVEN when soft-dirty is unavailable!
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(91))
+    plain = _tiny_bf16_moe(dtype=torch.bfloat16)
+    hooked = _tiny_bf16_moe(dtype=torch.bfloat16)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False)
+    mod0 = hooked.model.layers[0].mlp.experts
+    mod1 = hooked.model.layers[1].mlp.experts
+    pre_alias = mod0._parameters["down_proj"].data
+    expert_offload.populate_anchor_slots(hooked, anchor_expert_ids={mod0: 0, mod1: 0})
+    with monkeypatch.context() as mp:
+        mp.setattr(expert_offload, "_soft_dirty_tracking_available", lambda: False)
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        assert mod0._ablator_moe_suika._soft_dirty_armed is False
+        with torch.no_grad():
+            for eid in range(pre_alias.shape[0]):
+                pre_alias[eid, 0, 0] += 0.5
+                plain.model.layers[0].mlp.experts.down_proj.data[eid, 0, 0] += 0.5
+        expert_offload.disable_moe_suika_offload(hooked)
+    assert getattr(mod0, "_ablator_anchor", None) is None
+    assert torch.equal(_logits(hooked, ids), _logits(plain, ids))
+
+    # 3) _soft_dirty_tracking_available() MUST latch inherited active states BEFORE resetting clear_refs (fork safety)!
+    if expert_offload._soft_dirty_tracking_available():
+        pre_alias_fork = mod0._parameters["down_proj"].data
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        st0 = mod0._ablator_moe_suika
+        with torch.no_grad():
+            for eid in range(pre_alias_fork.shape[0]):
+                pre_alias_fork[eid, 1, 1] += 0.25
+        # Simulate a forked child's first probe by invalidating _SOFT_DIRTY_CAPABLE cache!
+        monkeypatch.setattr(expert_offload, "_SOFT_DIRTY_CAPABLE", (None, False))
+        assert expert_offload._soft_dirty_tracking_available() is True
+        # Active state's dirty edit MUST already be latched before clear_refs wiped PTEs!
+        assert st0._mutated_reason is not None
+        with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+            _logits(hooked, ids)
+
+    # 4) Pageable CPU buffer charges CRC32 cost (not pagemap scan) in _measure_freshness_overhead (Claude R7 P3-2)!
+    crc_calls = [0]
+    real_crc = expert_offload._expert_u16_crc32
+
+    def _counting_crc(t):
+        crc_calls[0] += 1
+        return real_crc(t)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(expert_offload, "_expert_u16_crc32", _counting_crc)
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="auto",
+            verify_on_forward=False,
+            pcie_bandwidth_bps=10_000_000_000.0,
+            measure_decode_fn=lambda fmt, enc, draft: 1e-8,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+    assert crc_calls[0] >= 3
+
+    # 5) verify_on_forward=True scales t_crc by 1/(1 - h0) (Claude R7 Nit 3)!
+    import time as _time
+    import zlib as _zlib
+
+    real_zlib_crc32 = _zlib.crc32
+
+    def _slow_crc32(data, value=0):
+        _time.sleep(0.0005)
+        return real_zlib_crc32(data, value)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_zlib, "crc32", _slow_crc32)
+        probe_h0_low = moe_suika.probe_suika_codec_mode(
+            sample_shape=(32, 32),
+            layout="marlin_g128",
+            cache_hit_rate_h0=0.0,
+            pcie_bandwidth_bps=10_000_000_000.0,
+            measure_decode_fn=lambda fmt, enc, draft: 1e-8,
+            include_forward_verify_overhead=True,
+            device="cpu",
+            warmup_iters=0,
+            probe_iters=1,
+        )
+        probe_h0_high = moe_suika.probe_suika_codec_mode(
+            sample_shape=(32, 32),
+            layout="marlin_g128",
+            cache_hit_rate_h0=0.95,
+            pcie_bandwidth_bps=10_000_000_000.0,
+            measure_decode_fn=lambda fmt, enc, draft: 1e-8,
+            include_forward_verify_overhead=True,
+            device="cpu",
+            warmup_iters=0,
+            probe_iters=1,
+        )
+    assert probe_h0_high.selection.extra_miss_overhead_seconds >= 0.009
+    assert probe_h0_high.selection.extra_miss_overhead_seconds > probe_h0_low.selection.extra_miss_overhead_seconds * 3.0
+
+    expert_offload.unpin_offloaded_experts(hooked)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU (conftest masks CUDA on CPU CI)")
 def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():
     """Real CUDA GPU verification: compressed-payload-only H2D, GPU-resident W4 draft, and bit-exact BF16 logits."""

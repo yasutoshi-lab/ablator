@@ -31,6 +31,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import types
 import weakref
@@ -4612,6 +4613,7 @@ def _next_power_of_two(n: int) -> int:
 _LIBCUDART_GET_LAST_ERROR_CACHE: tuple[bool, list[Any]] = (False, [])
 _CUDA_HOST_REGISTER_CAPABLE: bool | None = None
 _PAGEMAP_FD_CACHE: tuple[int | None, int | None, int] = (None, None, 4096)
+_PAGEMAP_LOCK = threading.Lock()
 _SOFT_DIRTY_CAPABLE: tuple[int | None, bool] = (None, False)
 _ACTIVE_SUIKA_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
 
@@ -4680,18 +4682,28 @@ def _get_pagemap_fd_and_pagesize() -> tuple[int | None, int]:
     cached_pid, fd, psize = _PAGEMAP_FD_CACHE
     if cached_pid == cur_pid:
         return fd, psize
-    # If forked from a parent process, close the inherited parent pagemap fd and open the child's own pagemap!
-    if fd is not None:
+    with _PAGEMAP_LOCK:
+        cached_pid, fd, psize = _PAGEMAP_FD_CACHE
+        if cached_pid == cur_pid:
+            return fd, psize
+        # If forked from a parent process, close the inherited parent pagemap fd and open the child's own pagemap!
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        page_size = 4096
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        opened_fd: int | None = None
         with contextlib.suppress(OSError):
-            os.close(fd)
-    page_size = 4096
-    with contextlib.suppress(AttributeError, ValueError, OSError):
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-    opened_fd: int | None = None
-    with contextlib.suppress(OSError):
-        opened_fd = os.open("/proc/self/pagemap", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    _PAGEMAP_FD_CACHE = (cur_pid, opened_fd, page_size)
-    return opened_fd, page_size
+            opened_fd = os.open("/proc/self/pagemap", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        _PAGEMAP_FD_CACHE = (cur_pid, opened_fd, page_size)
+        return opened_fd, page_size
+
+
+def _latch_active_soft_dirty() -> None:
+    """Preserve any already-dirty pre-existing-alias mutation on active states before resetting process PTEs."""
+    for st in list(_ACTIVE_SUIKA_STATES):
+        st.latch_if_soft_dirty()
 
 
 def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool:
@@ -4733,6 +4745,8 @@ def _soft_dirty_tracking_available() -> bool:
     aligned_page = (ptr + page_size - 1) // page_size
     offset_in_probe = aligned_page * page_size - ptr
     try:
+        # Preserve dirty PTEs on any inherited active states (e.g. post-fork Model A) BEFORE resetting clear_refs!
+        _latch_active_soft_dirty()
         with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
             f.write("4\n")
         before = _pages_have_soft_dirty(aligned_page, 1)
@@ -4751,8 +4765,7 @@ def _arm_soft_dirty_tracking(new_states: list[Any]) -> None:
     if not new_states or not _soft_dirty_tracking_available():
         return
     # Preserve any already-dirty pre-existing-alias mutation on OTHER active states before resetting process PTEs!
-    for st in list(_ACTIVE_SUIKA_STATES):
-        st.latch_if_soft_dirty()
+    _latch_active_soft_dirty()
     with contextlib.suppress(OSError):
         with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
             f.write("4\n")
@@ -5276,9 +5289,11 @@ class _ModuleMoESuikaState:
         self._soft_dirty_armed = False
         _ACTIVE_SUIKA_STATES.discard(self)
 
-    def latch_if_soft_dirty(self) -> None:
-        """Check all tracked expert pages before a process-wide soft-dirty reset and latch any confirmed edit."""
-        if self._mutated_reason is not None or not self._soft_dirty_armed:
+    def latch_if_soft_dirty(self, *, fallback_crc: bool = False) -> None:
+        """Check all tracked experts and latch any confirmed edit before soft-dirty reset or teardown."""
+        if self._mutated_reason is not None:
+            return
+        if not self._soft_dirty_armed and not fallback_crc:
             return
         for pname, orig in self._orig_params.items():
             if int(orig._version) != self._orig_param_versions[pname]:
@@ -5287,17 +5302,28 @@ class _ModuleMoESuikaState:
                     f"(version {self._orig_param_versions[pname]} -> {int(orig._version)})"
                 )
                 return
-            ranges = self._expert_page_ranges.get(pname)
             crcs = self.expert_crc32s.get(pname)
-            if ranges is None or crcs is None:
+            if crcs is None:
                 continue
-            for eid, (p0, npages) in enumerate(ranges):
-                if npages > 0 and _pages_have_soft_dirty(p0, npages) and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
-                    self._mutated_reason = (
-                        f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
-                        "alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
-                    )
-                    return
+            if self._soft_dirty_armed:
+                ranges = self._expert_page_ranges.get(pname)
+                if ranges is None:
+                    continue
+                for eid, (p0, npages) in enumerate(ranges):
+                    if npages > 0 and _pages_have_soft_dirty(p0, npages) and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
+                        self._mutated_reason = (
+                            f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
+                            "alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
+                        )
+                        return
+            else:
+                for eid, expected_crc in enumerate(crcs):
+                    if _expert_u16_crc32(orig.data[eid]) != expected_crc:
+                        self._mutated_reason = (
+                            f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
+                            "alias (detected via CRC32 content check)"
+                        )
+                        return
 
     def has_pending_mutation(self) -> bool:
         """Fast check for whether any trapped or alias-driven mutation is already latched on this state."""
@@ -5624,10 +5650,25 @@ def disable_moe_suika_offload(
     released_bytes = 0
     had_pending_mutation = False
     touched_devs: set[torch.device] = set()
-    for _, mod in _iter_pinned_modules(model):
+    pinned_mods = _iter_pinned_modules(model)
+    has_derived_caches = (not invalidated) and (
+        any(
+            getattr(m, "_ablator_hot", None) is not None
+            or getattr(m, "_ablator_anchor", None) is not None
+            or getattr(m, "_ablator_graph_runner", None) is not None
+            for _, m in pinned_mods
+        )
+        or any(
+            getattr(pool, "prefetched", None) is not None
+            for pool in (getattr(model, "_ablator_staging_pools", None) or {}).values()
+            if pool is not None
+        )
+    )
+    for _, mod in pinned_mods:
         st: _ModuleMoESuikaState | None = getattr(mod, "_ablator_moe_suika", None)
         if st is not None:
-            st.latch_if_soft_dirty()
+            if has_derived_caches and not had_pending_mutation:
+                st.latch_if_soft_dirty(fallback_crc=True)
             if st.has_pending_mutation():
                 had_pending_mutation = True
             touched_devs.add(st.device)
@@ -5920,6 +5961,11 @@ def enable_moe_suika_offload(
     failing_vram: dict[str, Any] | None = None
     first_dev = ordered_devs[0]
     live_free_query = total_vram_bytes is None and available_vram_bytes is None
+    if kv_cache_bytes is None:
+        total_kv_bytes = int(estimate_kv_cache_bytes(model, batch_size=batch_size, max_seq_len=max_seq_len))
+    else:
+        total_kv_bytes = moe_suika._validate_non_negative_int(kv_cache_bytes, "kv_cache_bytes")
+    num_eligible = len(eligible)
 
     for dev_idx, dev in enumerate(ordered_devs):
         pool_d = pools_map.get(dev)
@@ -5950,7 +5996,13 @@ def enable_moe_suika_offload(
         routed_out_bytes = max_module_bf16_bytes_by_dev.get(dev, 0)
         dev_workspace = int(perm_cache_bytes + decode_tmp_bytes + routed_out_bytes)
 
-        dev_kv = kv_cache_bytes if dev_idx == 0 else 0
+        # Distribute total KV-cache footprint proportionally across every execution device hosting expert layers
+        # so multi-GPU non-zero devices reserve their layer share of KV VRAM (Codex R7 P2).
+        dev_kv = (
+            total_kv_bytes
+            if len(ordered_devs) == 1
+            else math.ceil(total_kv_bytes * len(by_device[dev]) / num_eligible)
+        )
         vc = moe_suika.check_moe_suika_vram_budget(
             w4_draft_bytes=draft_bytes_by_dev[dev],
             total_vram_bytes=total_vram_bytes,
@@ -5962,7 +6014,7 @@ def enable_moe_suika_offload(
             headroom_bytes=eff_headroom,
             trunk_already_resident=dev_trunk_resident,
             staging_already_allocated=dev_staging_already,
-            model=model if (dev_kv is None) else None,
+            model=None,
             batch_size=batch_size,
             max_seq_len=max_seq_len,
             device=dev,
@@ -6089,9 +6141,10 @@ def enable_moe_suika_offload(
             if measure_verify_fn is not None:
                 return float(measure_verify_fn(w_probe))
             miss_scale = 1.0 / max(1.0 - float(eff_h0), 1e-3)
-            if soft_dirty_ok:
+            base_w = getattr(w_probe, "_elem", w_probe)
+            is_pinned_w = bool(getattr(base_w, "is_pinned", lambda: False)())
+            if soft_dirty_ok and is_pinned_w:
                 _, psize = _get_pagemap_fd_and_pagesize()
-                base_w = getattr(w_probe, "_elem", w_probe)
                 n_b = int(base_w.numel() * base_w.element_size())
                 if n_b <= 0:
                     return 0.0
@@ -6103,7 +6156,7 @@ def enable_moe_suika_offload(
                     _pages_have_soft_dirty(p0_w, npages_w)
                 per_scan = max((time.perf_counter() - tf0) / 3.0, 0.0)
                 return per_scan * miss_scale
-            # Soft-dirty unavailable -> verify_weights_unmutated falls back to CRC32 content check!
+            # Soft-dirty unavailable OR pageable CPU buffer (Linux VMA VM_SOFTDIRTY triggers CRC32 on clean forwards):
             tf0 = time.perf_counter()
             for _ in range(3):
                 _expert_u16_crc32(w_probe)

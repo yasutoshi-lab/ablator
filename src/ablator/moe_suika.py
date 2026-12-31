@@ -3423,7 +3423,8 @@ def probe_suika_codec_mode(
             t_verified_total = max((time.perf_counter() - tr0) / int(probe_iters), 0.0)
             t_base_xfer = (enc_compact.compressed_bytes / bw_bps) if eff_dev.type == "cuda" else 0.0
             t_verify_delta = max(0.0, t_verified_total - t_c - t_base_xfer)
-            extra_overhead_s = t_crc + t_verify_delta
+            miss_scale = 1.0 / max(1.0 - float(cache_hit_rate_h0), 1e-3)
+            extra_overhead_s = t_crc * miss_scale + t_verify_delta
     elif forward_freshness_overhead_fn is not None:
         raw_ov = forward_freshness_overhead_fn(weights_probe)
         if isinstance(raw_ov, bool) or not isinstance(raw_ov, (int, float, np.number)):
