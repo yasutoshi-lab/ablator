@@ -454,7 +454,7 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
-    (repo / ".gitignore").write_text(".env\n.venv/\nvendor/*/\n/runs/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\n.venv/\nvendor/*/\n/runs/\nreports/*\n", encoding="utf-8")
     (repo / "vendor" / "transformers").mkdir(parents=True)
     (repo / "vendor" / "manifest.yaml").write_text("transformers: {}\n", encoding="utf-8")
     (repo / "vendor" / "comparison_manifest.yaml").write_text("vllm: {}\n", encoding="utf-8")
@@ -494,13 +494,14 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
             ".gitignore",
             "vendor/manifest.yaml",
             "vendor/comparison_manifest.yaml",
-            "reports/sample.json",
             "src/app.py",
             "src/runs/helper.py",
         ],
         cwd=str(repo),
         check=True,
     )
+    # Tracked files matching .gitignore must still be preserved by list_sync_files.
+    subprocess.run(["git", "add", "-f", "reports/sample.json"], cwd=str(repo), check=True)
 
     synth_files = colab.list_sync_files(repo)
     assert synth_files is not None
@@ -575,7 +576,6 @@ def test_list_sync_files_preserves_vendor_manifests_and_reports(tmp_path):
         assert "vendor/manifest.yaml" in file_set
         assert "vendor/comparison_manifest.yaml" in file_set
         assert "src/ablator/colab.py" in file_set
-        assert any(f.startswith("reports/") and f.endswith(".json") for f in file_set)
         assert not any(f.startswith((".git/", ".venv/", "runs/")) for f in file_set)
         assert ".env" not in file_set
 

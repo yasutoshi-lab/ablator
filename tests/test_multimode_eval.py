@@ -1097,12 +1097,12 @@ def test_e2e_single_mode_override_via_chat_template_kwargs_and_resume_preserves_
 
 
 # ---------------------------------------------------------------------------
-# 6. Regression tests (Codex P2 #1/#2 + Claude Majors #1-#5 & Minors)
+# 6. Resume, unmeasured-mode, inherited-plan, and stale-state regressions
 # ---------------------------------------------------------------------------
 
 
 def test_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_pmi(tmp_path: Path, monkeypatch):
-    """Claude Major #2 + Codex P2 #2: full --resume loads 0 models; partial --resume skips resumed mode base reads
+    """Full --resume loads 0 models; partial --resume skips resumed mode base reads
     and invalidates/updates stale PMI when refusal is rerun while overrefusal is resumed."""
     run_dir, data_root = _setup_eval_run_dir(
         tmp_path / "res_pre",
@@ -1172,7 +1172,7 @@ def test_precomputed_full_and_partial_resume_skips_loads_and_invalidates_stale_p
 def test_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_benign_pmi(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #1 & #4 + Minor #4: judged_n=0 leaves degeneration_rate=None (never falls back to
+    """judged_n=0 leaves degeneration_rate=None (never falls back to
     degeneration.rate), empty heldout leaves pmi_mean=None (never substitutes benign PMI), and summary marks
     unmeasured modes explicitly."""
     # 1. Empty heldout under resident -> pmi_mean and base_pmi_mean MUST be None (never benign PMI!).
@@ -1243,7 +1243,7 @@ def test_judged_n_zero_preserves_none_degeneration_and_no_harmful_no_silent_beni
 def test_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_accepted(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #3 & Minor #6: inherited reasoning_efforts plan keeps its exact chat_template_kwargs
+    """Inherited reasoning_efforts plan keeps its exact chat_template_kwargs
     without re-injecting top-level manifest ct; explicit --reasoning-efforts accepts full family budget keys."""
     from ablator.multimode import resolve_multimode_plan
 
@@ -1292,7 +1292,7 @@ def test_inherited_efforts_not_mutated_by_manifest_ct_and_family_level_budgets_a
 def test_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_reproduce(
     tmp_path: Path, monkeypatch
 ):
-    """Claude Major #5 + Minor #3, #7, #9: plain single-mode eval clears stale manifest['eval'] and
+    """Plain single-mode eval clears stale manifest['eval'] and
     eval/multimode_eval.json; mid-mode failure logs error event and clears stale manifest['eval'];
     adapter in-place reuse records accurate not_read wording; single-mode reproduce still compares named_by."""
     # 1. Explicit multi-mode eval followed by plain single-mode eval (NO --single-mode flag, no manifest.multi_mode)
@@ -1373,7 +1373,7 @@ def test_stale_eval_cleanup_mid_mode_failure_adapter_inplace_and_single_mode_rep
     assert "edited in place" in mm_ad["modes"]["off"]["response_quality_not_read"]
     assert "released" not in mm_ad["modes"]["off"]["response_quality_not_read"]
 
-    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs (Claude Minor #9).
+    # 4. Single-mode eval reproduce.compare still detects generation_budget_named_by diffs.
     sm_orig = {
         "model": "m",
         "events": [{"event": "eval", "status": "ok", "details": {"generation_budget": 16, "generation_budget_named_by": "a"}}],
@@ -1835,9 +1835,16 @@ def test_parent_auto_discovered_judge_calibration_propagates_to_modes(tmp_path: 
 
 
 def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
-    """Required evaluation section without a result record must fail the decision (fail-closed)."""
+    """Required evaluation section without a result record fails closed without reading stale disk files,
+    and a manifest with no recorded criteria returns undecided (`passed is None`)."""
     run_dir = tmp_path / "missing_sec_run"
-    run_dir.mkdir(parents=True)
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    # Place a stale passing refusal.json on disk; _summarize_eval_decision must read only `results`.
+    (eval_dir / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.0, "judged_n": 10}),
+        encoding="utf-8",
+    )
     manifest = {
         "model": "org/m",
         "edit": {"arm": "weight", "refusal_target": 0.1},
@@ -1850,6 +1857,16 @@ def test_eval_decision_fails_when_required_section_missing(tmp_path: Path):
     )
     assert decision["passed"] is False
     assert decision["sections"]["refusal"]["passed"] is False
+    assert decision["sections"]["refusal"]["reason"] == "no record"
+
+    # Without any recorded criterion, decision must remain undecided (`None`), never `True`.
+    undecided = cli._summarize_eval_decision(
+        run_dir,
+        {},
+        results={},
+        arm="weight",
+    )
+    assert undecided["passed"] is None
 
 
 def test_eval_reasoning_efforts_ignores_stale_sub_decision(tmp_path: Path, monkeypatch):

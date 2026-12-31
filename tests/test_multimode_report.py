@@ -1879,7 +1879,7 @@ def test_1452_layout_reasoning_efforts_trailing_eval_efforts_and_arm_parity(tmp_
     assert "## Multi-mode evaluation breakdown" not in md_other
 
 
-def test_multimode_gate_requires_recorded_criteria_codex(tmp_path: Path):
+def test_multimode_gate_requires_recorded_criteria(tmp_path: Path):
     """Multi-mode publish gate and REPORT.md never approve a run solely from recorded gate.passed=True when
     no refusal/overrefusal/KL criteria are recorded."""
     run_dir = tmp_path / "run_no_crit"

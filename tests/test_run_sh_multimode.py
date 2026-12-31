@@ -780,7 +780,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--eval-args", "--single-mode"], "conflicts with"),
         ("Qwen/Qwen4-30B-A3B", ["--reasoning-efforts", "low,high", "--edit-args", "--thinking-modes off,on"], "conflicts with"),
         ("Qwen/Qwen3-8B", ["--single-mode", "--edit-args", "--single-mode"], "named both"),
-        # Phase-specific --chat-template-kwargs with mode-controlling keys conflict fail-fast with explicit multi-mode (R1).
+        # Phase-specific --chat-template-kwargs with mode-controlling keys conflict fail-fast with explicit multi-mode.
         (
             "Qwen/Qwen3-8B",
             ["--thinking-modes", "off,on", "--eval-args", r'--chat-template-kwargs "{\"enable_thinking\": false}"'],
@@ -791,7 +791,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
             ["--reasoning-efforts", "low,high", "--extract-args", r'--chat-template-kwargs "{\"reasoning_effort\": \"xhigh\"}"'],
             "conflicts with --reasoning-efforts",
         ),
-        # Reverse direction: top-level mode-control --chat-template-kwargs + phase-args multi-mode flags (R2).
+        # Reverse direction: top-level mode-control --chat-template-kwargs + phase-args multi-mode flags.
         (
             "Qwen/Qwen3-8B",
             ["--chat-template-kwargs", '{"enable_thinking": false}', "--edit-args", "--thinking-modes off,on"],
@@ -807,7 +807,7 @@ def test_run_sh_phase_args_mode_override_suppresses_auto_injection_on_that_phase
             ["--chat-template-kwargs", '{"reasoning_effort": "high"}', "--extract-args", "--reasoning-efforts low,high"],
             "conflicts with a multi-mode flag in --extract-args",
         ),
-        # Phase options incompatible with multi-mode fail fast when multi-mode is explicit (R1).
+        # Phase options incompatible with multi-mode fail fast when multi-mode is explicit.
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--extract-args", "--category-directions"], "--category-directions"),
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--edit-args", "--kl-budget-sweep 0.1,0.3"], "--kl-budget-sweep"),
         ("Qwen/Qwen3-8B", ["--thinking-modes", "off,on", "--edit-args", "--reuse-trials-from /tmp/prev"], "--reuse-trials-from"),
@@ -930,7 +930,7 @@ def test_run_sh_re_detects_multimode_after_provenance_populates_cache(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. R1 dual-review regression tests
+# 4. Detection, resume, budget propagation, and eval-decision regressions
 # ---------------------------------------------------------------------------
 
 
@@ -1003,7 +1003,7 @@ def test_resuming_single_mode_run_preserves_single_mode_and_opt_out(tmp_path):
 
 
 def test_non_mode_chat_template_kwargs_passes_single_mode_when_resuming_multimode(tmp_path):
-    """Codex P2 #2 + Claude Minor #2: non-mode --chat-template-kwargs on a multi_mode manifest passes --single-mode."""
+    """Non-mode --chat-template-kwargs on a multi_mode manifest passes --single-mode."""
     env = _hermetic_env(tmp_path)
     r_mm = tmp_path / "r_mm_nonmode_ct"
     r_mm.mkdir()
@@ -1042,7 +1042,7 @@ def test_non_mode_chat_template_kwargs_passes_single_mode_when_resuming_multimod
 
 
 def test_auto_multimode_steps_aside_for_incompatible_phase_options(tmp_path):
-    """Claude Major #4: auto multi-mode steps aside for --kl-budget-sweep / --category-directions / etc."""
+    """Auto multi-mode steps aside for --kl-budget-sweep / --category-directions / etc."""
     env = _hermetic_env(tmp_path)
     proc = _run_sh(
         "--dry-run", "Qwen/Qwen3-8B",
@@ -1089,7 +1089,7 @@ def test_auto_multimode_steps_aside_for_incompatible_phase_options(tmp_path):
 
 
 def test_post_extract_budget_propagation_to_edit_and_eval(tmp_path):
-    """Claude Major #2: --extract-args '--max-new-tokens 512' propagates extract's recorded budgets to edit & eval."""
+    """--extract-args '--max-new-tokens 512' propagates extract's recorded budgets to edit & eval."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     run_dir = tmp_path / "extract_budget_run"
@@ -1139,7 +1139,7 @@ def test_post_extract_budget_propagation_to_edit_and_eval(tmp_path):
 
 
 def test_non_mode_only_phases_skip_multimode_detect(tmp_path):
-    """Claude Minor #3: --only report/export/publish runs cleanly even without multimode_detect importable."""
+    """--only report/export/publish runs cleanly even without multimode_detect importable."""
     fake_repo = tmp_path / "isolated_repo"
     (fake_repo / "src" / "ablator").mkdir(parents=True)
     shutil.copy2(RUN_SH, fake_repo / "run.sh")
@@ -1160,7 +1160,7 @@ def test_non_mode_only_phases_skip_multimode_detect(tmp_path):
 
 
 def test_relative_model_path_resolved_from_repo_dir(tmp_path):
-    """Claude Minor #4: calling run.sh from outside REPO_DIR resolves relative <MODEL> against REPO_DIR."""
+    """Calling run.sh from outside REPO_DIR resolves relative <MODEL> against REPO_DIR."""
     fake_repo = tmp_path / "rel_repo"
     shutil.copytree(PROJECT_ROOT / "src" / "ablator", fake_repo / "src" / "ablator")
     shutil.copy2(RUN_SH, fake_repo / "run.sh")
@@ -1226,7 +1226,7 @@ def test_dry_run_argv_accepted_by_cli_parser(tmp_path):
 
 
 def test_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
-    """Claude Major #1 (read_eval_decision): handles effort sub-runs without top-level eval/refusal.json."""
+    """read_eval_decision handles effort sub-runs without top-level eval/refusal.json."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Stub uv: `ablator eval` succeeds without modifying pre-populated sweep files; `uv run --no-sync python` runs real python.
@@ -1311,7 +1311,7 @@ def test_read_eval_decision_supports_multimode_sweep_layouts(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. R2 dual-review regression tests
+# 5. Partial budget merge, single-mode override resume, and latest-layout regressions
 # ---------------------------------------------------------------------------
 
 
@@ -1667,7 +1667,7 @@ def test_deepseek_r1_with_local_thinking_template_still_detected(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. R3 dual-review regression tests
+# 6. Budget precedence, summary-only effort events, and non-mode kwargs regressions
 # ---------------------------------------------------------------------------
 
 
@@ -1981,7 +1981,7 @@ def test_single_mode_override_resume_preserves_condition_with_non_mode_kwargs(tm
 
 
 # ---------------------------------------------------------------------------
-# 7. R4 dual-review regression tests
+# 7. Phase-budget merge, fail-closed missing sub-run, and config-only DeepSeek regressions
 # ---------------------------------------------------------------------------
 
 
