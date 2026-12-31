@@ -194,6 +194,240 @@ def vllm_takes_prompt_tokens_details() -> bool | None:
     return False if inspected_any else None
 
 
+def _package_present(package_name: str) -> bool:
+    """Return True if ``package_name`` is loaded in ``sys.modules`` or discoverable via ``find_spec``."""
+    if package_name in sys.modules:
+        return sys.modules[package_name] is not None
+    try:
+        return importlib.util.find_spec(package_name) is not None
+    except (ImportError, ValueError, OSError):
+        return False
+
+
+def _probe_serving_capability(
+    package_name: str,
+    *,
+    args_module: str,
+    args_class: str,
+    field_names: tuple[str, ...],
+    module_names: tuple[str, ...],
+    symbol_markers: tuple[str, ...],
+) -> bool | None:
+    """Non-intrusively probe whether an installed serving engine (vLLM / SGLang) exposes a capability (#1418).
+
+    Returns ``None`` when the engine package is not installed (or cannot be inspected), ``True`` when any
+    expected field or symbol marker is found, and ``False`` when the engine is installed and inspected
+    without exposing the capability. Reads ``.py`` origins directly via ``find_spec`` when modules are not
+    already imported so probing never triggers GPU/CUDA initialization.
+    """
+    if not _package_present(package_name):
+        return None
+
+    import dataclasses
+    import inspect
+
+    all_markers = tuple(dict.fromkeys((*field_names, *symbol_markers)))
+    marker_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in all_markers) + r")\b")
+    field_set = set(field_names)
+    marker_set = set(all_markers)
+    inspected_any = False
+
+    def _inspect_loaded_module(mod: Any, *, check_dataclass_name: str | None = None) -> bool | None:
+        nonlocal inspected_any
+        if mod is None:
+            return None
+        inspected_any = True
+        if check_dataclass_name is not None:
+            cls = getattr(mod, check_dataclass_name, None)
+            if cls is not None:
+                if dataclasses.is_dataclass(cls) and any(f.name in field_set for f in dataclasses.fields(cls)):
+                    return True
+                for fname in field_names:
+                    if hasattr(cls, fname):
+                        return True
+        if any(attr in marker_set for attr in dir(mod)):
+            return True
+        try:
+            src = inspect.getsource(mod)
+        except (OSError, TypeError):
+            src = ""
+        return bool(src and marker_re.search(src))
+
+    def _inspect_module_name(mod_name: str, *, check_dataclass_name: str | None = None) -> bool:
+        nonlocal inspected_any
+        if mod_name in sys.modules:
+            return bool(_inspect_loaded_module(sys.modules[mod_name], check_dataclass_name=check_dataclass_name))
+        try:
+            spec = importlib.util.find_spec(mod_name)
+        except (ImportError, ModuleNotFoundError, ValueError, OSError):
+            return False
+        if spec is None:
+            return False
+        inspected_any = True
+        origin = getattr(spec, "origin", None)
+        if isinstance(origin, str) and origin.endswith(".py") and Path(origin).is_file():
+            try:
+                text = Path(origin).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+            return bool(marker_re.search(text))
+        return False
+
+    if _inspect_module_name(args_module, check_dataclass_name=args_class):
+        return True
+    for mod_name in module_names:
+        if _inspect_module_name(mod_name):
+            return True
+    return False if inspected_any else None
+
+
+def vllm_supports_gvr_topk() -> bool | None:
+    """Detect whether installed vLLM exposes Self-Sampling GVR exact Top-K kernel support (issue #1418)."""
+    return _probe_serving_capability(
+        "vllm",
+        args_module="vllm.engine.arg_utils",
+        args_class="EngineArgs",
+        field_names=("enable_gvr_topk", "gvr_topk", "use_gvr_topk"),
+        module_names=(
+            "vllm._custom_ops",
+            "vllm.attention.ops.gvr_topk",
+            "vllm.v1.attention.ops.gvr_topk",
+            "vllm.v1.attention.backends.sparse",
+        ),
+        symbol_markers=("gvr_topk", "self_sampling_gvr", "gvr_sparse_topk", "gvr_top_k", "enable_gvr_topk"),
+    )
+
+
+def sglang_supports_gvr_topk() -> bool | None:
+    """Detect whether installed SGLang exposes Self-Sampling GVR exact Top-K kernel support (issue #1418)."""
+    return _probe_serving_capability(
+        "sglang",
+        args_module="sglang.srt.server_args",
+        args_class="ServerArgs",
+        field_names=("enable_gvr_topk", "gvr_topk", "use_gvr_topk"),
+        module_names=(
+            "sglang.srt.layers.attention.gvr_topk",
+            "sglang.srt.layers.attention.sparse_attn",
+            "sglang.srt.layers.attention.nsa_backend",
+        ),
+        symbol_markers=("gvr_topk", "self_sampling_gvr", "gvr_sparse_topk", "gvr_top_k", "enable_gvr_topk"),
+    )
+
+
+def vllm_supports_qsa_gdn_rollback() -> bool | None:
+    """Detect whether installed vLLM exposes QSA / GDN transactional state rollback support (issue #1418).
+
+    Tracks upstream support for OVERTONE Prop. 1-style GDN identity transition ``(k, v, gamma, beta) = 0``
+    plus transactional recurrent-state rollback without enabling OVERTONE itself.
+    """
+    return _probe_serving_capability(
+        "vllm",
+        args_module="vllm.engine.arg_utils",
+        args_class="EngineArgs",
+        field_names=("enable_gdn_spec_rollback", "gdn_transactional_rollback", "qsa_spec_rollback"),
+        module_names=(
+            "vllm.v1.spec_decode.eagle",
+            "vllm.v1.worker.gpu_model_runner",
+            "vllm.model_executor.layers.mamba.gated_delta_net",
+            "vllm.model_executor.layers.mamba.mamba_mixer2",
+        ),
+        symbol_markers=(
+            "gdn_transactional_rollback",
+            "qsa_spec_rollback",
+            "transactional_state_rollback",
+            "gdn_identity_transition",
+            "enable_gdn_spec_rollback",
+        ),
+    )
+
+
+def sglang_supports_qsa_gdn_rollback() -> bool | None:
+    """Detect whether installed SGLang exposes QSA / GDN transactional state rollback support (issue #1418)."""
+    return _probe_serving_capability(
+        "sglang",
+        args_module="sglang.srt.server_args",
+        args_class="ServerArgs",
+        field_names=("enable_gdn_spec_rollback", "gdn_transactional_rollback", "qsa_spec_rollback"),
+        module_names=(
+            "sglang.srt.speculative.spec_info",
+            "sglang.srt.mem_cache.mamba_radix_cache",
+            "sglang.srt.layers.attention.gated_delta_net",
+        ),
+        symbol_markers=(
+            "gdn_transactional_rollback",
+            "qsa_spec_rollback",
+            "transactional_state_rollback",
+            "gdn_identity_transition",
+            "enable_gdn_spec_rollback",
+        ),
+    )
+
+
+def vllm_supports_kimi_k3_projected_input() -> bool | None:
+    """Detect whether installed vLLM exposes Kimi K3 projected-input reconstruction support (issue #1418)."""
+    return _probe_serving_capability(
+        "vllm",
+        args_module="vllm.engine.arg_utils",
+        args_class="EngineArgs",
+        field_names=("enable_projected_input_reconstruction", "kimi_k3_projected_input"),
+        module_names=(
+            "vllm.model_executor.models.kimi_k3",
+            "vllm.model_executor.models.kimi_k2",
+            "vllm.model_executor.models.deepseek_v2",
+        ),
+        symbol_markers=(
+            "projected_input_reconstruct",
+            "reconstruct_projected_input",
+            "enable_projected_input_reconstruction",
+            "kimi_k3_projected_input",
+            "KimiK3ForCausalLM",
+        ),
+    )
+
+
+def sglang_supports_kimi_k3_projected_input() -> bool | None:
+    """Detect whether installed SGLang exposes Kimi K3 projected-input reconstruction support (issue #1418)."""
+    return _probe_serving_capability(
+        "sglang",
+        args_module="sglang.srt.server_args",
+        args_class="ServerArgs",
+        field_names=("enable_projected_input_reconstruction", "kimi_k3_projected_input"),
+        module_names=(
+            "sglang.srt.models.kimi_k3",
+            "sglang.srt.models.kimi_k2",
+            "sglang.srt.models.deepseek_v2",
+        ),
+        symbol_markers=(
+            "projected_input_reconstruct",
+            "reconstruct_projected_input",
+            "enable_projected_input_reconstruction",
+            "kimi_k3_projected_input",
+            "KimiK3ForCausalLM",
+        ),
+    )
+
+
+def detect_serving_speculative_capabilities() -> dict[str, Any]:
+    """Summarize vLLM and SGLang runtime support for GVR Top-K, QSA/GDN rollback, and Kimi K3 (#1418)."""
+    from .speculative_decode import GDN_IDENTITY_ROLLBACK_CONTRACT
+
+    return {
+        "vllm": {
+            "installed": _package_present("vllm"),
+            "gvr_topk": vllm_supports_gvr_topk(),
+            "qsa_gdn_rollback": vllm_supports_qsa_gdn_rollback(),
+            "kimi_k3_projected_input": vllm_supports_kimi_k3_projected_input(),
+        },
+        "sglang": {
+            "installed": _package_present("sglang"),
+            "gvr_topk": sglang_supports_gvr_topk(),
+            "qsa_gdn_rollback": sglang_supports_qsa_gdn_rollback(),
+            "kimi_k3_projected_input": sglang_supports_kimi_k3_projected_input(),
+        },
+        "gdn_rollback_design_contract": dict(GDN_IDENTITY_ROLLBACK_CONTRACT),
+    }
+
+
 def headroom_bytes(total: int) -> int:
     return max(total // HEADROOM_DIVISOR, 0)
 
@@ -1528,6 +1762,13 @@ def allow_speculative_auto_adoption(record: dict[str, Any] | None) -> tuple[bool
     return True, "CUDA graph, GPU name, and chat template provenance verified"
 
 
+def evaluate_speculative_decoding_policy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Evaluate issue #1418 speculative decoding guards (OVERTONE/Qwen3.6/Qwen4/CalTree/QuotaAccept/DMTP/FuseSpec)."""
+    from .speculative_decode import evaluate_speculative_decoding_policy as _eval_policy
+
+    return _eval_policy(*args, **kwargs)
+
+
 def resolve_speculative_config(
     speculative_decoding: str | None = None,
     *,
@@ -1539,6 +1780,10 @@ def resolve_speculative_config(
     revision: str | None = None,
     model_kind: str | None = None,
     batch_size: int | None = None,
+    concurrency: int | None = None,
+    temperature: float | None = None,
+    bf16_parity_verified: bool | None = None,
+    allow_unverified_architecture: bool = False,
     allow_moe_ngram: bool = False,
     gdn_output_parity_verified: bool | None = None,
     num_linear_layers: int | None = None,
@@ -1546,11 +1791,15 @@ def resolve_speculative_config(
     available_vram_bytes: int | None = None,
     vram_guard_mode: str = "reject",
 ) -> tuple[dict[str, Any] | None, str]:
-    """Resolve opt-in training-free speculative decoding config for vLLM (issues #1116, #1162).
+    """Resolve opt-in training-free speculative decoding config for vLLM (issues #1116, #1162, #1418).
 
     - ``None`` (default): disabled so high-concurrency workloads are never degraded unexpectedly.
     - ``"mtp"``: uses the checkpoint's built-in multi-token prediction head (`num_speculative_tokens`, default 1).
     - ``"ngram"``: training-free prompt-lookup N-gram drafting (`num_speculative_tokens`, `prompt_lookup_max`).
+    - Issue #1418 guarded methods (``"ocyroe"``, ``"caltree"``, ``"quota_accept"``, ``"gvr"``, ``"overtone"``,
+      ``"dmtp"``, ``"fusespec"``): routed through ``evaluate_speculative_decoding_policy(..., strict=True)`` so
+      counterexamples (Qwen3.6 OVERTONE, Qwen4 c >= 2 OVERTONE, CalTree B >= 16, DMTP/FuseSpec watch-only)
+      are refused automatically.
     """
     if speculative_decoding is None:
         if num_speculative_tokens is not None or prompt_lookup_max is not None or prompt_lookup_min is not None:
@@ -1562,13 +1811,54 @@ def resolve_speculative_config(
     if not isinstance(speculative_decoding, str):
         raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
                          "(issue #1116)")
-    mode = speculative_decoding.strip().lower()
+    mode = speculative_decoding.strip().lower().replace("-", "_")
+
+    from .speculative_decode import SUPPORTED_SPECULATIVE_METHODS
+
     if mode not in SPECULATIVE_DECODING_MODES:
+        if mode in SUPPORTED_SPECULATIVE_METHODS:
+            loaded_cfg = config
+            if loaded_cfg is None and model is not None:
+                path, _ = cache_dir(model, revision)
+                if path is not None and path.is_dir():
+                    raw_cfg = json_loads(path / "config.json")
+                    if isinstance(raw_cfg, dict):
+                        loaded_cfg = raw_cfg
+            decision = evaluate_speculative_decoding_policy(
+                mode,
+                model_name=str(model) if model is not None else None,
+                config=loaded_cfg,
+                model_kind=model_kind,
+                batch_size=batch_size,
+                concurrency=concurrency,
+                temperature=temperature,
+                num_speculative_tokens=num_speculative_tokens,
+                bf16_parity_verified=bf16_parity_verified,
+                allow_unverified_architecture=allow_unverified_architecture,
+                capabilities=detect_serving_speculative_capabilities(),
+                strict=True,
+            )
+            spec_out: dict[str, Any] = {"method": mode}
+            if num_speculative_tokens is not None:
+                spec_out["num_speculative_tokens"] = _positive_int("num_speculative_tokens", num_speculative_tokens)
+            if decision.get("mode_detail") is not None:
+                spec_out["mode"] = decision["mode_detail"]
+            warn_note = ("; " + "; ".join(decision["warnings"])) if decision.get("warnings") else ""
+            return spec_out, (
+                f"guarded speculative decoding method={mode!r} (arch={decision['arch_kind']}; "
+                f"require_bf16_parity_audit={decision['require_bf16_parity_audit']}{warn_note}, issue #1418)"
+            )
         raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
                          "(issue #1116)")
 
     if batch_size is not None:
         _positive_int("batch_size", batch_size)
+    if concurrency is not None:
+        _positive_int("concurrency", concurrency)
+    if bf16_parity_verified is False:
+        raise ValueError(
+            f"speculative_decoding={mode!r} refused because bf16_parity_verified=False (issue #1418)"
+        )
 
     arch_kind, arch_why = classify_speculative_architecture(
         model, config=config, revision=revision, model_kind=model_kind
@@ -1581,6 +1871,19 @@ def resolve_speculative_config(
                              "speculative_decoding='ngram' (issue #1116)")
         n_tokens = (DEFAULT_MTP_SPECULATIVE_TOKENS if num_speculative_tokens is None
                     else _positive_int("num_speculative_tokens", num_speculative_tokens))
+        from .speculative_decode import (
+            QWEN4_MTP3_MIN_CONCURRENCY,
+            QWEN4_RECOMMENDED_MTP_TOKENS,
+            is_qwen4_model,
+        )
+
+        eff_c = concurrency if concurrency is not None else (batch_size or 1)
+        is_q4, _ = is_qwen4_model(config, model_name=str(model) if model is not None else None)
+        if is_q4 and eff_c >= QWEN4_MTP3_MIN_CONCURRENCY and n_tokens != QWEN4_RECOMMENDED_MTP_TOKENS:
+            notes.append(
+                f"Qwen4 at concurrency={eff_c} >= {QWEN4_MTP3_MIN_CONCURRENCY} favors Native "
+                f"MTP-{QWEN4_RECOMMENDED_MTP_TOKENS} (issue #1418)"
+            )
         if (
             arch_kind in ("hybrid_gdn_ssm", "hybrid_moe")
             and num_linear_layers is not None
@@ -1602,7 +1905,7 @@ def resolve_speculative_config(
         extra = ("; " + "; ".join(notes)) if notes else ""
         return cfg, (f"opt-in MTP speculative decoding (num_speculative_tokens={n_tokens}; arch={arch_kind}; "
                      f"requires checkpoint MTP head and can hurt high-concurrency throughput{extra}, "
-                     "issues #1116, #1162)")
+                     "issues #1116, #1162, #1418)")
 
     # mode == "ngram": apply architecture-specific guards (#1162)
     if arch_kind in ("moe", "hybrid_moe"):

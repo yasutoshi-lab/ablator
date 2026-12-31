@@ -42,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 from . import artifacts as artifacts_mod
 from . import backend as backend_mod
 from . import manifest as manifest_mod
+from . import speculative_decode as spec_decode_mod
 from . import vendor as vendor_mod
 from . import vllm_determinism as vllm_det_mod
 
@@ -110,6 +111,7 @@ class LaunchPlan:
     qsa_length_guard: dict[str, Any] | None = None
     hybrid_apc_diagnostics: dict[str, Any] | None = None
     audit_preset_check: dict[str, Any] | None = None
+    speculative_policy_guard: dict[str, Any] | None = None
 
     def record(
         self,
@@ -176,6 +178,8 @@ class LaunchPlan:
             rec["hybrid_apc_diagnostics"] = copy.deepcopy(self.hybrid_apc_diagnostics)
         if self.audit_preset_check is not None:
             rec["audit_preset_check"] = copy.deepcopy(self.audit_preset_check)
+        if self.speculative_policy_guard is not None:
+            rec["speculative_policy_guard"] = copy.deepcopy(self.speculative_policy_guard)
         if smoke_check is not None:
             rec["smoke_check"] = copy.deepcopy(smoke_check)
         if startup_self_test is not None:
@@ -1152,6 +1156,85 @@ def _replace_flag_value(args: list[str], name: str, new_value: str) -> list[str]
     return out
 
 
+def _extract_speculative_cli_request(args: list[str]) -> tuple[str | None, int | None, bool]:
+    """Extract ``(method, num_speculative_tokens, has_any_speculative_flag)`` from vLLM CLI args (#1418)."""
+    method: str | None = None
+    num_tokens: int | None = None
+    has_any = False
+
+    spec_cfg_vals = _collect_flag_values(args, ("--speculative-config",))
+    for raw in spec_cfg_vals:
+        has_any = True
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"vLLM args has invalid JSON for --speculative-config: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("vLLM args --speculative-config must be a JSON object")
+        if parsed.get("method") not in (None, ""):
+            method = str(parsed["method"]).strip()
+        if parsed.get("num_speculative_tokens") is not None:
+            raw_n = parsed["num_speculative_tokens"]
+            if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n < 0:
+                raise ValueError(f"--speculative-config num_speculative_tokens must be a non-negative int, got {raw_n!r}")
+            num_tokens = raw_n if raw_n > 0 else None
+
+    dotted_methods = _collect_flag_values(args, ("--speculative-config.method",))
+    for dm in dotted_methods:
+        has_any = True
+        if dm.strip():
+            method = dm.strip()
+
+    dotted_tokens = _collect_flag_values(
+        args, ("--speculative-config.num-speculative-tokens", "--num-speculative-tokens")
+    )
+    for dt in dotted_tokens:
+        has_any = True
+        try:
+            dt_int = int(dt)
+        except ValueError:
+            raise ValueError(f"num_speculative_tokens must be an integer, got {dt!r}") from None
+        if dt_int < 0:
+            raise ValueError(f"num_speculative_tokens must be >= 0, got {dt_int}")
+        num_tokens = dt_int if dt_int > 0 else None
+
+    if _collect_flag_values(args, ("--speculative-model",)):
+        has_any = True
+
+    return method, num_tokens, has_any
+
+
+def record_speculative_decode_audit(
+    run_dir: Path | str,
+    *,
+    method: str,
+    model_name: str | None = None,
+    bf16_greedy_parity: dict[str, Any] | None = None,
+    bf16_sampling_parity: dict[str, Any] | None = None,
+    batch_throughput: Any = None,
+    ar_baseline_by_batch: dict[int | str, float] | None = None,
+    guard_decision: dict[str, Any] | None = None,
+    capabilities: dict[str, Any] | None = None,
+    provenance: dict[str, Any] | None = None,
+    notes: list[str] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build and record a speculative decoding audit entry into ``<run_dir>/manifest.yaml`` (issue #1418)."""
+    record = spec_decode_mod.build_speculative_audit_record(
+        method,
+        model_name=model_name,
+        bf16_greedy_parity=bf16_greedy_parity,
+        bf16_sampling_parity=bf16_sampling_parity,
+        batch_throughput=batch_throughput,
+        ar_baseline_by_batch=ar_baseline_by_batch,
+        guard_decision=guard_decision,
+        capabilities=capabilities,
+        provenance=provenance,
+        notes=notes,
+    )
+    return spec_decode_mod.record_speculative_audit_to_manifest(run_dir, record, manifest=manifest)
+
+
 def build_plan(
     run_dir: Path | str,
     side: str,
@@ -1175,6 +1258,12 @@ def build_plan(
     prefix_cache_replicas: int = 1,
     prefix_cache_cap_mode: str = "clamp",
     prefix_cache_sweep: Any = None,
+    speculative_method: str | None = None,
+    speculative_batch_size: int | None = None,
+    speculative_temperature: float | None = None,
+    bf16_parity_verified: bool | None = None,
+    allow_unverified_speculative_arch: bool = False,
+    allow_moe_ngram: bool = False,
 ) -> LaunchPlan:
     """Resolve the side target from ``manifest.yaml``, validate all flags, and construct a ``LaunchPlan``."""
     norm_host = normalize_host(host)
@@ -1301,11 +1390,21 @@ def build_plan(
                 "target vLLM does not expose --enable-prompt-tokens-details required by --deterministic-audit; "
                 "upgrade vLLM (issue #1403)"
             )
-        for spec_flag in ("--speculative-config", "--speculative-model", "--num-speculative-tokens"):
+        for spec_flag in (
+            "--speculative-config",
+            "--speculative-config.method",
+            "--speculative-model",
+            "--num-speculative-tokens",
+        ):
             if _collect_flag_values(sanitized_extra, (spec_flag,)):
                 raise ValueError(
                     f"--deterministic-audit disables speculative decoding and refuses {spec_flag} (issue #1163)"
                 )
+        if speculative_method is not None:
+            raise ValueError(
+                f"--deterministic-audit disables speculative decoding and refuses speculative_method={speculative_method!r} "
+                "(issues #1163, #1418)"
+            )
         kv_vals = _collect_flag_values(sanitized_extra, ("--kv-cache-dtype",))
         if kv_vals:
             for kv in kv_vals:
@@ -1477,6 +1576,50 @@ def build_plan(
         if not audit_preset_rec["allowed"]:
             raise ValueError(str(audit_preset_rec["error"]))
 
+    cli_spec_method, cli_spec_tokens, _ = _extract_speculative_cli_request(server_args)
+    if (
+        speculative_method is not None
+        and cli_spec_method is not None
+        and speculative_method.strip().lower().replace("-", "_") != cli_spec_method.strip().lower().replace("-", "_")
+    ):
+        raise ValueError(
+            f"conflicting speculative decoding methods: speculative_method={speculative_method!r} vs "
+            f"CLI --speculative-config method={cli_spec_method!r} (issue #1418)"
+        )
+    eff_spec_method = speculative_method if speculative_method is not None else cli_spec_method
+    speculative_policy_rec: dict[str, Any] | None = None
+    if eff_spec_method is not None:
+        policy_model_name = target.model
+        try:
+            run_manifest = manifest_mod.load(target.run_dir)
+            if isinstance(run_manifest, dict):
+                prov = run_manifest.get("provenance") if isinstance(run_manifest.get("provenance"), dict) else {}
+                named_base = run_manifest.get("model") or prov.get("source")
+                if isinstance(named_base, str) and named_base.strip():
+                    policy_model_name = named_base.strip()
+        except (OSError, ValueError):
+            pass
+        eff_spec_batch = (
+            speculative_batch_size
+            if speculative_batch_size is not None
+            else _flag_int(server_args, "--max-num-seqs")
+        )
+        speculative_policy_rec = spec_decode_mod.evaluate_speculative_decoding_policy(
+            eff_spec_method,
+            model_name=policy_model_name,
+            config=target_cfg,
+            batch_size=eff_spec_batch,
+            concurrency=eff_spec_batch,
+            temperature=speculative_temperature,
+            num_speculative_tokens=cli_spec_tokens,
+            bf16_parity_verified=bf16_parity_verified,
+            deterministic_audit=deterministic_audit,
+            allow_unverified_architecture=allow_unverified_speculative_arch,
+            allow_moe_ngram=allow_moe_ngram,
+            capabilities=backend_mod.detect_serving_speculative_capabilities(),
+            strict=True,
+        )
+
     return LaunchPlan(
         target=target,
         argv=argv,
@@ -1497,6 +1640,7 @@ def build_plan(
         qsa_length_guard=qsa_length_guard_rec,
         hybrid_apc_diagnostics=hybrid_apc_rec,
         audit_preset_check=audit_preset_rec,
+        speculative_policy_guard=speculative_policy_rec,
     )
 
 
