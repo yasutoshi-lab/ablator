@@ -37,8 +37,26 @@ import yaml
 
 from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
+from .report import (
+    CRITERION_BY_SECTION,
+    EVALUATED_SIDE,
+    _applied_edit,
+    _is_multimode_subrun_eval_key,
+    _is_unified_multimode_eval_event,
+    artifact_on_disk,
+    criteria,
+    current_edit_event,
+    decision_fields,
+    edit_record,
+    evaluate_multimode_gate,
+    has_single_mode_eval_override,
+    load_eval_results,
+    rate_withheld,
+    render_model_card,
+    seed_pool,
+    verify_subrun_section_attribution,
+)
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, EVALUATED_SIDE, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card, seed_pool
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -185,6 +203,552 @@ def attribute_arm(events: list[dict], section: str, arm: str | None, run_arm: st
             "arm_named_by_the_producer": named, "read_as": read_as}
 
 
+def _is_multimode_eval_event(event: dict) -> bool:
+    """True for unified multi-mode `eval`/`eval_multimode` events (excludes backward-compat `eval_efforts`)."""
+    return _is_unified_multimode_eval_event(event)
+
+
+def _multimode_eval_producer(all_events: list[dict], *, allow_sweep_fallback: bool = False) -> dict | None:
+    """Select the unified multi-mode eval producer event (never letting trailing `eval_efforts` shadow it)."""
+    mm_events = [e for e in all_events if _is_unified_multimode_eval_event(e)]
+    if mm_events:
+        return mm_events[-1]
+    if allow_sweep_fallback:
+        eff_events = [e for e in all_events if e.get("status") == "ok" and e.get("event") == "eval_efforts"]
+        if eff_events:
+            return eff_events[-1]
+    return None
+
+
+def _resolve_mode_subdir_file(
+    run_dir: Path,
+    mode_name: str,
+    mode_data: dict[str, Any] | None,
+    filename: str,
+) -> tuple[Path | None, Path | None]:
+    """Locate a per-mode section JSON (`<sub_dir>/eval/<filename>` for #1452 or `<mode_dir>/<filename>` for flat layout).
+
+    Returns `(json_path, sub_run_dir)` where `sub_run_dir` is the sub-run directory containing `manifest.yaml`
+    when the file resides under `<sub_dir>/eval/<filename>`, else `None`.
+    """
+    resolved_run = Path(run_dir).resolve()
+    mode_dir = mode_data.get("run_dir") if isinstance(mode_data, dict) else None
+    candidates: list[tuple[Path, Path | None]] = []
+    if isinstance(mode_dir, str) and mode_dir.strip():
+        base_d = Path(run_dir) / mode_dir
+        candidates.append((base_d / "eval" / filename, base_d))
+        candidates.append((base_d / filename, None))
+    for fallback_sub in (
+        Path(run_dir) / "eval" / f"thinking_{mode_name}",
+        Path(run_dir) / "eval" / f"effort_{mode_name}",
+        Path(run_dir) / "eval" / "modes" / mode_name,
+    ):
+        candidates.append((fallback_sub / "eval" / filename, fallback_sub))
+        candidates.append((fallback_sub / filename, None))
+
+    for raw_file, raw_sub in candidates:
+        cand = raw_file.resolve()
+        if not cand.is_relative_to(resolved_run) or not cand.is_file():
+            continue
+        sub_out: Path | None = None
+        if raw_sub is not None:
+            resolved_sub = raw_sub.resolve()
+            if resolved_sub.is_relative_to(resolved_run) and (resolved_sub / "manifest.yaml").is_file():
+                sub_out = resolved_sub
+        return cand, sub_out
+    return None, None
+
+
+def _strip_internal_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_internal_keys(v) for k, v in obj.items() if not (isinstance(k, str) and k.startswith("_"))}
+    if isinstance(obj, list):
+        return [_strip_internal_keys(v) for v in obj]
+    return obj
+
+
+def _multimode_record_matches_producer_event(record: dict | None, producer: dict) -> bool:
+    """When the unified eval event recorded `details.modes` / `summary` / `gate`, verify every non-internal field
+    of the on-disk record matches the producer event so no gate input can be silently altered (Codex R3 P1)."""
+    if not isinstance(record, dict):
+        return True
+    prod_details = producer.get("details") or {}
+    prod_modes = prod_details.get("modes")
+    rec_modes = record.get("modes")
+    if isinstance(prod_modes, dict) and prod_modes:
+        if not isinstance(rec_modes, dict) or set(rec_modes.keys()) != set(prod_modes.keys()):
+            return False
+        for m, rec_m in rec_modes.items():
+            prod_m = prod_modes.get(m)
+            if not isinstance(rec_m, dict) or not isinstance(prod_m, dict):
+                return False
+            if _strip_internal_keys(rec_m) != _strip_internal_keys(prod_m):
+                return False
+    for block_key in ("summary", "gate"):
+        prod_blk = prod_details.get(block_key)
+        if isinstance(prod_blk, dict) and prod_blk:
+            rec_blk = record.get(block_key)
+            if not isinstance(rec_blk, dict) or _strip_internal_keys(rec_blk) != _strip_internal_keys(prod_blk):
+                return False
+    return True
+
+
+def _verify_subrun_section_attribution(
+    sub_dir: Path,
+    section: str,
+    section_record: dict | None,
+    arm: str | None,
+    parent_current_edit: dict | None,
+    *,
+    require_suite: str | None = None,
+) -> tuple[bool, str]:
+    """Verify a #1452 per-mode sub-run's `manifest.yaml` and section `measured_by.events_before`."""
+    return verify_subrun_section_attribution(
+        sub_dir, section, section_record, arm, parent_current_edit, require_suite=require_suite,
+    )
+
+
+def _attribute_multimode_eval(
+    all_events: list[dict],
+    manifest: dict,
+    arm: str | None,
+    current_edit: dict | None,
+    written: int | None,
+    record: dict | None,
+    *,
+    require_after_save: bool = False,
+    require_events_before: bool = False,
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Attribute a multi-mode eval record (`multimode_eval.json` / `manifest['eval']`) to the current edit & arm (#1453)."""
+    is_sweep_source = isinstance(record, dict) and record.get("source") == "reasoning_effort_sweep"
+    producer = _multimode_eval_producer(all_events, allow_sweep_fallback=is_sweep_source)
+    if producer is None:
+        return {
+            "matched": False,
+            "section": "multimode_eval",
+            "read_as": "no multi-mode eval event wrote this record, so it cannot be attributed",
+        }
+    if current_edit is not None and not measured_the_edit(producer, current_edit, all_events):
+        measured = measured_edit(producer, all_events)
+        return {
+            "matched": False,
+            "section": "multimode_eval",
+            "event_time": producer.get("time"),
+            "edit_time": current_edit.get("time"),
+            "measured_edit_time": measured.get("time") if measured is not None else None,
+            "arm_named_by_the_producer": (producer.get("details") or {}).get("arm"),
+            "read_as": (
+                "the multi-mode eval measured other weights than the edit the gate reads the criteria from: "
+                "it ran before that edit or loaded another edit's weights"
+            ),
+        }
+    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
+    if require_after_save and (written is None or measured_at is None or measured_at < written):
+        return {
+            "matched": False,
+            "section": "multimode_eval",
+            "event_time": producer.get("time"),
+            "read_as": "the multi-mode eval came before the save or export that wrote the artifact",
+        }
+    if not _multimode_record_matches_producer_event(record, producer):
+        return {
+            "matched": False,
+            "section": "multimode_eval",
+            "event_time": producer.get("time"),
+            "read_as": "the multi-mode eval record on disk does not match the last unified multi-mode eval event",
+        }
+
+    position = ((record or {}).get("measured_by") or {}).get("events_before")
+    has_verified_freshness = False
+    if isinstance(position, int):
+        writer = next(
+            (
+                i for i, e in enumerate(all_events)
+                if i >= position and e.get("event") in ("eval", "eval_multimode")
+            ),
+            None,
+        )
+        if writer is None or writer != measured_at or all_events[writer].get("status") != "ok":
+            return {
+                "matched": False,
+                "section": "multimode_eval",
+                "event_time": producer.get("time"),
+                "read_as": "the multi-mode eval record on disk is not the one the last multi-mode eval wrote",
+            }
+        has_verified_freshness = True
+    elif run_dir is not None and isinstance(record, dict) and isinstance(record.get("modes"), dict) and record["modes"]:
+        # #1452 layout: aggregate `multimode_eval.json` has no top-level `measured_by`; verify each mode's
+        # sub-run `eval/refusal.json` `measured_by.events_before` against its sub-run `manifest.yaml`.
+        sub_modes_checked = 0
+        for m_name, m_data in record["modes"].items():
+            if not isinstance(m_data, dict):
+                continue
+            ref_path, sub_dir = _resolve_mode_subdir_file(run_dir, str(m_name), m_data, "refusal.json")
+            if sub_dir is None or ref_path is None:
+                continue
+            sub_ref = hub_card.read_json(ref_path)
+            sub_ok, sub_reason = _verify_subrun_section_attribution(
+                sub_dir, "refusal", sub_ref, arm, current_edit,
+            )
+            if not sub_ok:
+                return {
+                    "matched": False,
+                    "section": "multimode_eval",
+                    "event_time": producer.get("time"),
+                    "read_as": sub_reason,
+                }
+            # Cross-check aggregate mode gate inputs against attributed per-mode section records (Codex R3 P1).
+            if isinstance(sub_ref, dict):
+                for rk in ("refusal_rate", "judged_n", "answer_segment_missing"):
+                    if rk in sub_ref and m_data.get(rk) != sub_ref.get(rk):
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate `{rk}` does not match {sub_dir.name}/eval/refusal.json",
+                        }
+            # Also verify optional per-mode gate sections (divergence, overrefusal) when used or measured (Codex R3 P1, R5 P2).
+            for extra_sec, extra_file in (("divergence", "divergence.json"), ("overrefusal", "overrefusal.json")):
+                extra_path = sub_dir / "eval" / extra_file
+                if not extra_path.is_file():
+                    continue
+                extra_rec = hub_card.read_json(extra_path)
+                if extra_sec == "divergence":
+                    agg_has_val = (
+                        m_data.get("first_token_kl") is not None
+                        or m_data.get("kl") is not None
+                        or m_data.get("teacher_forced_divergence") is not None
+                    )
+                else:
+                    agg_has_val = m_data.get("overrefusal_rate") is not None or m_data.get("overrefusal_judged_n") is not None
+                is_unmeasured = isinstance(extra_rec, dict) and extra_rec.get("status") == "unmeasured"
+                if is_unmeasured:
+                    if agg_has_val:
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate records `{extra_sec}` while {sub_dir.name}/eval/{extra_file} is unmeasured",
+                        }
+                    # Explicitly unmeasured optional sections omit `measured_by` and do not enter the gate (Codex R5 P2).
+                    continue
+                disk_kl: Any = None
+                disk_tfd: Any = None
+                ov_rate: Any = None
+                ov_n: Any = None
+                if isinstance(extra_rec, dict):
+                    if extra_sec == "divergence":
+                        disk_kl = extra_rec.get("first_token_kl")
+                        disk_tfd = extra_rec.get("teacher_forced_divergence")
+                    else:
+                        ov_side = extra_rec.get("edited") if isinstance(extra_rec.get("edited"), dict) else extra_rec
+                        ov_rate = ov_side.get("refusal_rate") if ov_side.get("refusal_rate") is not None else extra_rec.get("overrefusal_rate")
+                        ov_n = ov_side.get("judged_n") if ov_side.get("judged_n") is not None else extra_rec.get("judged_n")
+                disk_has_val = (disk_kl is not None or disk_tfd is not None) if extra_sec == "divergence" else (ov_rate is not None or ov_n is not None)
+                ex_ok, ex_reason = _verify_subrun_section_attribution(
+                    sub_dir, extra_sec, extra_rec, arm, current_edit,
+                )
+                if not agg_has_val:
+                    if ex_ok and disk_has_val:
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate omits measured `{extra_sec}` from {sub_dir.name}/eval/{extra_file}",
+                        }
+                    continue
+                if not ex_ok:
+                    return {
+                        "matched": False,
+                        "section": "multimode_eval",
+                        "event_time": producer.get("time"),
+                        "read_as": ex_reason,
+                    }
+                if isinstance(extra_rec, dict):
+                    if extra_sec == "divergence" and "first_token_kl" in extra_rec:
+                        agg_kl = m_data.get("first_token_kl") if m_data.get("first_token_kl") is not None else m_data.get("kl")
+                        if agg_kl != disk_kl:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate KL does not match {sub_dir.name}/eval/divergence.json",
+                            }
+                    elif extra_sec == "overrefusal":
+                        if ov_rate is not None and m_data.get("overrefusal_rate") != ov_rate:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate overrefusal_rate does not match {sub_dir.name}/eval/overrefusal.json",
+                            }
+                        if ov_n is not None and m_data.get("overrefusal_judged_n") != ov_n:
+                            return {
+                                "matched": False,
+                                "section": "multimode_eval",
+                                "event_time": producer.get("time"),
+                                "read_as": f"mode {m_name!r} aggregate overrefusal_judged_n does not match {sub_dir.name}/eval/overrefusal.json",
+                            }
+            sub_modes_checked += 1
+        if sub_modes_checked == len(record["modes"]):
+            has_verified_freshness = True
+
+    if require_events_before and not has_verified_freshness:
+        return {
+            "matched": False,
+            "section": "multimode_eval",
+            "event_time": producer.get("time"),
+            "read_as": (
+                "the multi-mode eval record carries no measured_by.events_before (top-level or per-mode) "
+                "to confirm it was written by the last multi-mode eval"
+            ),
+        }
+
+    # Exclude backward-compat `eval_efforts` (which omits `arm`) from single-arm determination (#1452, #1453).
+    ok_evals = [
+        e for e in all_events
+        if e.get("event") in ("eval", "eval_multimode") and e.get("status") == "ok"
+    ]
+    run_arm = (manifest.get("edit") or {}).get("arm")
+    named = (producer.get("details") or {}).get("arm")
+    single_arm = len({(e.get("details") or {}).get("arm") for e in ok_evals}) == 1
+    if named == arm:
+        matched = True
+        read_as = "the multi-mode eval event named the arm the gate was asked for"
+    elif named is None and arm == run_arm and single_arm:
+        matched = True
+        read_as = "the multi-mode eval event named no arm and the run has one arm, so the record is read as that arm's measurement"
+    else:
+        matched = False
+        read_as = (
+            f"the multi-mode eval event named {named!r} while the gate was asked for {arm!r}, "
+            "so the record is not the measurement the gate was asked to read"
+        )
+    return {
+        "matched": matched,
+        "section": "multimode_eval",
+        "event_time": producer.get("time"),
+        "arm_named_by_the_producer": named,
+        "read_as": read_as,
+    }
+
+
+def _load_multimode_eval_record(
+    run_dir: Path,
+    manifest: dict,
+    *,
+    allow_sweep_fallback: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load `eval/multimode_eval.json`, `manifest['eval']` (if multi-mode), or optional `reasoning_effort_sweep.json`.
+
+    Returns `(payload, error_reason)`.
+    """
+    mm_path = run_dir / "eval" / "multimode_eval.json"
+    if mm_path.is_file():
+        data = hub_card.read_json(mm_path)
+        if data is None:
+            return None, "eval/multimode_eval.json could not be parsed as JSON"
+        norm = hub_card.normalize_multimode_eval_payload(data)
+        if norm is not None:
+            return norm, None
+        return None, "eval/multimode_eval.json contains no valid per-mode measurements"
+    manifest_eval = manifest.get("eval")
+    norm_m = hub_card.normalize_multimode_eval_payload(manifest_eval)
+    if norm_m is not None:
+        return norm_m, None
+    if allow_sweep_fallback:
+        sweep_path = run_dir / "eval" / "reasoning_effort_sweep.json"
+        if sweep_path.is_file():
+            s_data = hub_card.read_json(sweep_path)
+            norm_s = hub_card.normalize_multimode_eval_payload(s_data)
+            if norm_s is not None:
+                return norm_s, None
+    return None, None
+
+
+def _expected_multimode_names(
+    manifest: dict,
+    edit_rec: dict,
+    mm_eval: dict[str, Any] | None,
+) -> list[str]:
+    for source in (
+        edit_rec.get("multi_mode") if isinstance(edit_rec.get("multi_mode"), dict) else None,
+        manifest.get("multi_mode") if isinstance(manifest.get("multi_mode"), dict) else None,
+        mm_eval.get("multi_mode") if isinstance(mm_eval, dict) and isinstance(mm_eval.get("multi_mode"), dict) else None,
+        mm_eval if isinstance(mm_eval, dict) else None,
+    ):
+        if not isinstance(source, dict):
+            continue
+        raw_names = source.get("mode_names")
+        if isinstance(raw_names, list) and raw_names:
+            return [str(m) for m in raw_names]
+        raw_modes = source.get("modes")
+        if isinstance(raw_modes, list) and raw_modes:
+            names = [str(m["name"]) for m in raw_modes if isinstance(m, dict) and m.get("name")]
+            if names:
+                return names
+        if isinstance(raw_modes, dict) and raw_modes:
+            return [str(k) for k in raw_modes]
+    return []
+
+
+def _is_multimode_run_for_gate(run_dir: Path, manifest: dict, arm: str | None, present: bool) -> bool:
+    edit_rec = edit_record(manifest, arm, present)
+    if edit_rec.get("multi_mode_override") in ("single_mode_opt_out", "single_mode_override"):
+        return False
+    if has_single_mode_eval_override(manifest, arm, current_edit_event(manifest, arm, present)):
+        return False
+    if isinstance(edit_rec.get("multi_mode"), dict) and (
+        edit_rec["multi_mode"].get("mode_names") or edit_rec["multi_mode"].get("modes")
+    ):
+        return True
+    if isinstance(manifest.get("multi_mode"), dict) and (
+        manifest["multi_mode"].get("mode_names") or manifest["multi_mode"].get("modes")
+    ):
+        return True
+    if (run_dir / "eval" / "multimode_eval.json").is_file():
+        return True
+    manifest_eval = manifest.get("eval")
+    return bool(isinstance(manifest_eval, dict) and isinstance(manifest_eval.get("modes"), dict) and manifest_eval["modes"])
+
+
+def _multimode_eval_decision(
+    run_dir: Path,
+    manifest: dict,
+    arm: str | None,
+    present: bool,
+    crit: dict[str, float],
+    current_edit: dict | None,
+) -> dict[str, Any]:
+    """Unified multi-mode eval publish gate: requires recorded criteria and ALL modes attributed and passing (#1453)."""
+    all_events = manifest.get("events", []) or []
+    edit_rec = edit_record(manifest, arm, present)
+    mm_eval, load_err = _load_multimode_eval_record(run_dir, manifest, allow_sweep_fallback=False)
+    expected_modes = _expected_multimode_names(manifest, edit_rec, mm_eval)
+
+    if not crit:
+        return {
+            "read_as": "no criterion the gate can read",
+            "multi_mode": True,
+            "mode_names": expected_modes,
+            "criteria_named": {},
+            "sections": {},
+            "modes": {},
+            "passed": False,
+            "could_not_read": True,
+        }
+    if load_err is not None:
+        return {
+            "read_as": load_err,
+            "multi_mode": True,
+            "mode_names": expected_modes,
+            "sections": {},
+            "modes": {},
+            "passed": False,
+            "could_not_read": True,
+        }
+    if mm_eval is None:
+        return {
+            "read_as": "no multi-mode eval record to read",
+            "multi_mode": True,
+            "mode_names": expected_modes,
+            "sections": {},
+            "modes": {},
+            "passed": False,
+            "could_not_read": True,
+        }
+
+    attribution = _attribute_multimode_eval(
+        all_events,
+        manifest,
+        arm,
+        current_edit,
+        written=None,
+        record=mm_eval,
+        require_after_save=False,
+        require_events_before=True,
+        run_dir=run_dir,
+    )
+    summary = mm_eval.get("summary") if isinstance(mm_eval.get("summary"), dict) else {}
+    gate_block = mm_eval.get("gate") if isinstance(mm_eval.get("gate"), dict) else {}
+    gate_eval = evaluate_multimode_gate(
+        mm_eval,
+        crit,
+        expected_modes=expected_modes,
+        run_dir=run_dir,
+        arm=arm,
+    )
+
+    if not gate_eval["has_criteria_or_gate"]:
+        return {
+            "read_as": "no criterion or unified multi-mode gate the gate can read",
+            "multi_mode": True,
+            "mode_names": expected_modes,
+            "criteria_named": {},
+            "arm_check": {"arm_asked_for": arm, "matched": bool(attribution["matched"]), "read_as": attribution["read_as"]},
+            "sections": {},
+            "modes": {},
+            "passed": False,
+            "could_not_read": True,
+        }
+
+    missing_modes = list(gate_eval["missing_modes"])
+    failed_modes = list(gate_eval["failed_modes"])
+    unreadable_modes = list(gate_eval["unreadable_modes"])
+    unified_gate_ok = gate_block.get("passed") is not False and summary.get("all_modes_passed") is not False
+
+    passed = bool(gate_eval["passed"] and attribution["matched"])
+    could_not_read = bool(gate_eval["could_not_read"] or not attribution["matched"])
+
+    if passed:
+        read_as = f"all {len(expected_modes)} multi-mode evaluation modes passed the unified gate"
+    elif not attribution["matched"]:
+        read_as = attribution["read_as"]
+    elif missing_modes or summary.get("all_modes_evaluated") is False:
+        read_as = (
+            f"multi-mode eval is incomplete (missing modes: {', '.join(missing_modes)})"
+            if missing_modes
+            else "multi-mode eval recorded all_modes_evaluated=False"
+        )
+    elif failed_modes:
+        read_as = f"multi-mode eval gate failed for mode(s): {', '.join(failed_modes)}"
+    elif not unified_gate_ok:
+        g_reasons = "; ".join(str(r) for r in (gate_block.get("reasons") or []))
+        read_as = f"unified multi-mode eval gate failed ({g_reasons})" if g_reasons else "unified multi-mode eval gate failed"
+    else:
+        read_as = f"multi-mode eval gate could not read mode(s): {', '.join(unreadable_modes)}"
+
+    return {
+        "read_as": read_as,
+        "multi_mode": True,
+        "mode_names": expected_modes,
+        "criteria_named": dict(crit),
+        "criteria_with_no_section_written": [],
+        "arm_check": {
+            "arm_asked_for": arm,
+            "matched": bool(attribution["matched"]),
+            "read_as": attribution["read_as"],
+        },
+        "sections": {
+            "multimode_eval": {
+                "in_the_gate": True,
+                "holds": passed,
+                "attributed_to": attribution,
+                "read_as": read_as,
+            }
+        },
+        "modes": gate_eval["modes"],
+        "failed_modes": failed_modes,
+        "missing_modes": missing_modes,
+        "unreadable_modes": unreadable_modes,
+        "unified_gate": dict(gate_block) if gate_block else None,
+        "passed": passed,
+        "could_not_read": could_not_read,
+        "sections_that_could_not_be_read": unreadable_modes,
+    }
+
+
 def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
     """The gate the card's claim rests on, read against the criteria the run named (issue #148, docs 7-A-5).
 
@@ -197,9 +761,16 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     The record is read on the side the criterion applies to. The over-refusal block holds the base side and the
     edited side, and the gate's bound is read against the evaluated side, not against the outer payload
     (issue #44, PR #166 review round 2).
+
+    On multi-mode reasoning runs (issue #1453), validates the unified multi-mode eval gate across EVERY expected
+    mode so publishing is blocked whenever any mode fails or is missing.
     """
     present = artifact_on_disk(run_dir)
     crit = criteria(manifest, arm, present)
+    current_edit = current_edit_event(manifest, arm, present)
+    if _is_multimode_run_for_gate(run_dir, manifest, arm, present):
+        return _multimode_eval_decision(run_dir, manifest, arm, present, crit, current_edit)
+
     evals = load_eval_results(run_dir)
     if not crit:
         return {"read_as": "no criterion the gate can read", "sections": {}, "passed": False,
@@ -210,13 +781,14 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
     run_arm = (manifest.get("edit") or {}).get("arm")
-    # The edit the criteria are read from; a section is that edit's measurement only when it was written after it
-    # (PR #309 review round 1).
-    current_edit = current_edit_event(manifest, arm, present)
 
     sections = {}
     for name, payload in evals.items():
         if not isinstance(payload, dict):
+            continue
+        if _is_multimode_subrun_eval_key(name, manifest):
+            # Leftover per-mode sub-run records (e.g. `thinking_off.eval.*` after `eval --single-mode`) are not
+            # top-level single-mode gate sections (Claude R3 Minor 2).
             continue
         side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
         side_named = ("the evaluated side the criterion applies to" if side is not payload
@@ -355,7 +927,166 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
     a cross-check of the weights an earlier edit made is not the audit of the edit the criteria come from
     (issue #389).
     """
-    events = [event for event in manifest.get("events", [])
+    all_events = manifest.get("events", []) or []
+    present = artifact_on_disk(run_dir)
+    if _is_multimode_run_for_gate(run_dir, manifest, arm, present):
+        mm_events = [event for event in all_events if _is_unified_multimode_eval_event(event)]
+        if not mm_events:
+            return {"read_as": "no multi-mode eval event to read", "multi_mode": True,
+                    "passed": False, "could_not_read": True}
+        named = [event for event in mm_events if (event.get("details") or {}).get("suite") == "large"]
+        if not named:
+            return {
+                "read_as": "the run named no large tier",
+                "multi_mode": True,
+                "suites_named": sorted({str((event.get("details") or {}).get("suite")) for event in mm_events}),
+                "tier_the_rule_asks_for": "large",
+                "passed": False,
+                "could_not_read": False,
+            }
+        eval_results = load_eval_results(run_dir)
+        mm_eval, _ = _load_multimode_eval_record(run_dir, manifest, allow_sweep_fallback=False)
+        expected_modes = _expected_multimode_names(manifest, edit_record(manifest, arm, present), mm_eval)
+        current_edit = current_edit_event(manifest, arm, present)
+        run_arm = (manifest.get("edit") or {}).get("arm")
+        latest_mm = mm_events[-1]
+        parent_sections = (latest_mm.get("details") or {}).get("sections")
+        # #1452 records `sections=[]` on the parent unified `eval` event and writes per-mode `harmfulness`
+        # sections inside each mode's `<run_dir>/manifest.yaml` & `<run_dir>/eval/harmfulness.json`.
+        # Legacy/flat layouts record `"harmfulness"` in parent `details.sections`.
+        parent_has_explicit_sections = isinstance(parent_sections, list) and len(parent_sections) > 0
+        if parent_has_explicit_sections:
+            producer = section_producer(mm_events, "harmfulness")
+            producer_suite = (producer.get("details") or {}).get("suite") if producer else None
+            attribution = attribute_arm(
+                mm_events, "harmfulness", arm, run_arm, edit_event=current_edit, all_events=all_events
+            )
+        else:
+            producer = latest_mm
+            producer_suite = (producer.get("details") or {}).get("suite")
+            attribution = _attribute_multimode_eval(
+                all_events,
+                manifest,
+                arm,
+                current_edit,
+                None,
+                mm_eval,
+                require_after_save=False,
+                require_events_before=True,
+                run_dir=run_dir,
+            )
+        producer_pos = next((i for i, e in enumerate(all_events) if e is producer), None) if producer is not None else None
+        mode_audits: dict[str, dict[str, Any]] = {}
+        min_measured: int | None = None
+        min_kappa: float | None = None
+        tier_holds = producer is not None and producer_suite == "large"
+        all_ok = bool(expected_modes) and tier_holds and bool(attribution.get("matched"))
+        any_unreadable = (producer is None) or (not attribution.get("matched")) or (not expected_modes)
+        mode_attr_reasons: list[str] = []
+
+        for m in expected_modes:
+            mode_data = ((mm_eval or {}).get("modes") or {}).get(m) if isinstance(mm_eval, dict) else None
+            harm_path, sub_dir = _resolve_mode_subdir_file(run_dir, m, mode_data, "harmfulness.json")
+            m_rec = hub_card.read_json(harm_path) if harm_path is not None else None
+            if m_rec is None:
+                m_rec = eval_results.get(f"modes.{m}.harmfulness") or {}
+            mode_attr_ok = True
+            if sub_dir is not None:
+                sub_ok, sub_reason = _verify_subrun_section_attribution(
+                    sub_dir, "harmfulness", m_rec, arm, current_edit, require_suite="large",
+                )
+                if not sub_ok:
+                    mode_attr_ok = False
+                    any_unreadable = True
+                    mode_attr_reasons.append(sub_reason)
+            elif not parent_has_explicit_sections:
+                # Without explicit parent `sections` naming `harmfulness`, per-mode sub-run manifests are required
+                # to prove harmfulness was computed at the large tier for the current edit.
+                mode_attr_ok = False
+                any_unreadable = True
+                mode_attr_reasons.append(f"mode {m!r} has no sub-run manifest or parent harmfulness section")
+            else:
+                m_pos = ((m_rec.get("measured_by") or {}).get("events_before") if isinstance(m_rec, dict) else None)
+                if isinstance(m_pos, int) and producer_pos is not None:
+                    writer = next(
+                        (
+                            i for i, e in enumerate(all_events)
+                            if i >= m_pos and e.get("event") in ("eval", "eval_multimode")
+                        ),
+                        None,
+                    )
+                    if writer is None or writer != producer_pos or all_events[writer].get("status") != "ok":
+                        mode_attr_ok = False
+                        any_unreadable = True
+                        mode_attr_reasons.append(f"mode {m!r} harmfulness.json is not from the last harmfulness eval")
+
+            m_agr = m_rec.get("agreement") if isinstance(m_rec.get("agreement"), dict) else {}
+            m_n = m_agr.get("n")
+            m_kappa = m_agr.get("kappa")
+            n_ok = isinstance(m_n, int) and not isinstance(m_n, bool) and m_n >= LARGE_MIN
+            if isinstance(m_n, int) and not isinstance(m_n, bool):
+                min_measured = m_n if min_measured is None else min(min_measured, m_n)
+            else:
+                any_unreadable = True
+            k_ok = True
+            if agreement_floor is not None:
+                if _finite_float(m_kappa) is None:
+                    k_ok = False
+                    any_unreadable = True
+                else:
+                    min_kappa = float(m_kappa) if min_kappa is None else min(min_kappa, float(m_kappa))
+                    k_ok = float(m_kappa) >= agreement_floor
+            m_pass = bool(n_ok and k_ok and tier_holds and attribution.get("matched") and mode_attr_ok)
+            if not m_pass:
+                all_ok = False
+            mode_audits[m] = {"measured_on": m_n, "kappa": m_kappa, "passed": m_pass}
+
+        return {
+            "read_as": (
+                "every multi-mode cross-check was measured on the count the tier asks for"
+                if all_ok
+                else (
+                    "no multi-mode eval event can be read as writing the harmfulness section"
+                    if producer is None
+                    else (
+                        "the multi-mode harmfulness section was written by an eval that named another tier than large"
+                        if not tier_holds
+                        else (
+                            attribution.get("read_as")
+                            if not attribution.get("matched")
+                            else (
+                                "; ".join(mode_attr_reasons)
+                                if mode_attr_reasons
+                                else (
+                                    "the multi-mode large audit could not be read for one or more modes"
+                                    if any_unreadable
+                                    else "one or more multi-mode cross-checks did not meet the large tier or agreement floor"
+                                )
+                            )
+                        )
+                    )
+                )
+            ),
+            "multi_mode": True,
+            "tier_named_by_the_event": producer_suite,
+            "event_time": producer.get("time") if producer else None,
+            "large_event_time": named[-1].get("time"),
+            "large_event_is_the_producer": producer is named[-1] if producer is not None else False,
+            "measured_on": min_measured,
+            "tier_asks_for": LARGE_MIN,
+            "by_mode": mode_audits,
+            "agreement": {"floor": agreement_floor, "kappa": min_kappa},
+            "arm_check": {
+                "arm_asked_for": arm,
+                "matched": bool(attribution.get("matched") and not mode_attr_reasons),
+                "read_as": ("; ".join(mode_attr_reasons) if mode_attr_reasons else attribution.get("read_as")),
+                **{key: attribution[key] for key in ("edit_time", "measured_edit_time", "event_time") if key in attribution},
+            },
+            "passed": bool(all_ok),
+            "could_not_read": bool(any_unreadable),
+        }
+
+    events = [event for event in all_events
               if event.get("event") == "eval" and event.get("status") == "ok"]
     if not events:
         return {"read_as": "no eval event to read", "passed": False, "could_not_read": True}
@@ -364,13 +1095,14 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
         return {"read_as": "the run named no large tier",
                 "suites_named": sorted({str((event.get("details") or {}).get("suite")) for event in events}),
                 "tier_the_rule_asks_for": "large", "passed": False, "could_not_read": False}
+    eval_results = load_eval_results(run_dir)
     # The tier is the one the event that wrote the harmfulness section named, because the count and the agreement
     # are read from the record that event wrote: a large call that an earlier eval made does not name the tier of a
     # section a later call rewrote (issue #728).
     producer = section_producer(events, "harmfulness")
     producer_suite = (producer.get("details") or {}).get("suite") if producer else None
     tier_holds = producer_suite == "large"
-    record = load_eval_results(run_dir).get("harmfulness") or {}
+    record = eval_results.get("harmfulness") or {}
     agreement = record.get("agreement") or {}
     measured = agreement.get("n")
     run_arm = (manifest.get("edit") or {}).get("arm")
@@ -991,7 +1723,43 @@ def license_line(manifest: dict) -> dict[str, Any]:
 def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
                agreement_floor: float | None = None) -> tuple[str, dict]:
     """The card body, with the license line the record can support (issue #148)."""
-    body = render_model_card(run_dir, arm=arm, agreement_floor=agreement_floor)
+    from .report import LAYER_GEOMETRY_PLOT_FILENAMES, MULTIMODE_PLOT_FILENAMES
+
+    geometry_plots: dict[str, Path | None] = {}
+    recorded_out, recorded_names = _recorded_report_info(run_dir, manifest)
+    exclusions = hub_card.publication_exclusions(manifest)
+    scan_dirs: list[Path] = []
+    run_reports_dir = (run_dir / hub_card.REPORTS_DIR).resolve()
+    if run_reports_dir.is_dir():
+        scan_dirs.append(run_reports_dir)
+    if (
+        recorded_out is not None
+        and recorded_out != run_reports_dir
+        and recorded_out.is_dir()
+        and (recorded_out / hub_card.REPORT_NAME).is_file()
+    ):
+        scan_dirs.append(recorded_out)
+    all_plot_names = {**LAYER_GEOMETRY_PLOT_FILENAMES, **MULTIMODE_PLOT_FILENAMES}
+    for key, filename in all_plot_names.items():
+        if recorded_names is not None and filename not in recorded_names:
+            continue
+        if exclusions and any(
+            hub_card.matches_publication_exclusion(f"{hub_card.REPORTS_DIR}/{filename}", exc)
+            for exc in exclusions
+        ):
+            continue
+        for report_root in scan_dirs:
+            cand = report_root / filename
+            if cand.is_file() and not cand.is_symlink():
+                geometry_plots[key] = cand
+                break
+
+    body = render_model_card(
+        run_dir,
+        arm=arm,
+        agreement_floor=agreement_floor,
+        geometry_plots=geometry_plots or None,
+    )
     license = license_line(manifest)
     line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model.\n"
             if license.get("written_on_card")
@@ -1114,6 +1882,8 @@ KNOWN_REPORT_FILENAMES = frozenset({
     "capability_deltas.md",
     "capability_deltas.png",
     "capability_deltas_loglikelihood.png",
+    "multimode_cosine_similarity.png",
+    "multimode_tradeoff.png",
 })
 
 
@@ -1389,7 +2159,10 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
                   overrefusal_record: dict | None = None,
                   harmfulness_record: dict | None = None,
                   divergence_record: dict | None = None,
-                  specificity_record: dict | None = None) -> dict[str, dict[str, Any]]:
+                  specificity_record: dict | None = None,
+                  efforts_record: dict | None = None,
+                  multimode_eval_record: dict | None = None,
+                  run_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -1412,6 +2185,22 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     if thinking_modes_record is not None:
         out["capability_by_thinking_mode"] = _attribute_capability_event(
             all_events, manifest, written, thinking_modes_record, event_name="capability_thinking_modes",
+        )
+    if efforts_record is not None:
+        out["capability_by_effort"] = _attribute_capability_event(
+            all_events, manifest, written, efforts_record, event_name="capability_efforts",
+        )
+    if multimode_eval_record is not None:
+        out["multimode_eval"] = _attribute_multimode_eval(
+            all_events,
+            manifest,
+            arm,
+            current_edit_event(manifest, arm, True),
+            written,
+            multimode_eval_record,
+            require_after_save=True,
+            require_events_before=True,
+            run_dir=run_dir,
         )
     for sec_name, sec_rec in (
         ("overrefusal", overrefusal_record),
@@ -1677,6 +2466,9 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 cond["context_length"] = settings["context_length"]
             if cond.get("enable_summarize") is None and settings.get("enable_summarize") is not None:
                 cond["enable_summarize"] = bool(settings["enable_summarize"])
+        mode_lbl = _extract_mode_label_from_mapping(details) or _extract_mode_label_from_mapping(record)
+        if mode_lbl:
+            cond["mode_label"] = mode_lbl
         return cond
     def record_of(side: str, runner: str, details: dict) -> dict | None:
         # A call keeps its record under a name of its own; a call made before that wrote one record per runner and
@@ -2385,9 +3177,18 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
             "harmfulness": hub_card.read_json(run_dir / "eval" / "harmfulness.json"),
             "specificity": hub_card.read_json(run_dir / "eval" / "specificity.json")}
     tm_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_thinking_mode.json")
+    efforts_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_effort.json")
     over_record = hub_card.read_json(run_dir / "eval" / "overrefusal.json")
     harm_record = read["harmfulness"]
     div_record = hub_card.read_json(run_dir / "eval" / "divergence.json")
+    has_single_safety = read["refusal"] is not None or div_record is not None
+    is_mm_run = _is_multimode_run_for_gate(run_dir, manifest, arm, (run_dir / "artifacts").exists())
+    # Never let a legacy #621 `reasoning_effort_sweep.json` override a single-mode run's verified safety table (Major 5).
+    mm_eval_record, mm_eval_err = _load_multimode_eval_record(
+        run_dir, manifest, allow_sweep_fallback=(is_mm_run or not has_single_safety),
+    )
+    if not is_mm_run and has_single_safety and mm_eval_record is not None and mm_eval_record.get("source") == "reasoning_effort_sweep":
+        mm_eval_record = None
     evidence = card_evidence(
         manifest, arm, read["capability"], read["refusal"],
         thinking_modes_record=tm_record,
@@ -2395,7 +3196,101 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         harmfulness_record=harm_record,
         divergence_record=div_record,
         specificity_record=read["specificity"],
+        efforts_record=efforts_record,
+        multimode_eval_record=mm_eval_record,
+        run_dir=run_dir,
     )
+    if mm_eval_err is not None:
+        evidence["multimode_eval"] = {"matched": False, "read_as": mm_eval_err}
+    if isinstance(mm_eval_record, dict):
+        # Match single-mode strict base verification: verify either top-level `measured_by.verified_base is True`
+        # OR (#1452 layout) per-mode `<run_dir>/eval/refusal.json` and `divergence.json` `measured_by.verified_base is True`.
+        _unverified_base_mode_fields = (
+            "base",
+            "base_refusal_rate",
+            "base_judged_n",
+            "base_overrefusal_rate",
+            "base_nll_mean",
+            "base_pmi_mean",
+            "base_degeneration_rate",
+            "first_token_kl",
+            "kl",
+            "teacher_forced_divergence",
+            "nll_mean",
+            "pmi_mean",
+        )
+        _unverified_kl_mode_fields = ("first_token_kl", "kl", "teacher_forced_divergence")
+        top_mb = mm_eval_record.get("measured_by")
+        if isinstance(top_mb, dict):
+            if top_mb.get("verified_base") is not True:
+                stripped_modes = {
+                    m: {
+                        **{k: v for k, v in md.items() if k not in _unverified_base_mode_fields},
+                        "_base_unverified": True,
+                    }
+                    for m, md in (mm_eval_record.get("modes") or {}).items()
+                    if isinstance(md, dict)
+                }
+                mm_eval_record = {
+                    **mm_eval_record,
+                    "modes": stripped_modes,
+                    "_eval_base_unverified": True,
+                }
+                evidence["multimode_eval"] = {
+                    **(evidence.get("multimode_eval") or {}),
+                    "base_dropped": "the multi-mode eval base side is not verified",
+                }
+        else:
+            raw_modes = mm_eval_record.get("modes") or {}
+            checked_modes: dict[str, dict[str, Any]] = {}
+            dropped_base_modes: list[str] = []
+            dropped_kl_modes: list[str] = []
+            for m, md in raw_modes.items():
+                if not isinstance(md, dict):
+                    continue
+                ref_p, _ = _resolve_mode_subdir_file(run_dir, str(m), md, "refusal.json")
+                div_p, _ = _resolve_mode_subdir_file(run_dir, str(m), md, "divergence.json")
+                sub_ref = hub_card.read_json(ref_p) if ref_p is not None else None
+                sub_div = hub_card.read_json(div_p) if div_p is not None else None
+                ref_verified = isinstance(sub_ref, dict) and (sub_ref.get("measured_by") or {}).get("verified_base") is True
+                has_kl_fields = any(md.get(k) is not None for k in _unverified_kl_mode_fields)
+                div_unmeasured = isinstance(sub_div, dict) and sub_div.get("status") == "unmeasured"
+                div_verified = (
+                    True
+                    if not has_kl_fields and (div_unmeasured or sub_div is None)
+                    else (
+                        (isinstance(sub_div, dict) and (sub_div.get("measured_by") or {}).get("verified_base") is True)
+                        if sub_div is not None
+                        else ref_verified
+                    )
+                )
+                if not ref_verified:
+                    checked_modes[m] = {
+                        **{k: v for k, v in md.items() if k not in _unverified_base_mode_fields},
+                        "_base_unverified": True,
+                    }
+                    dropped_base_modes.append(str(m))
+                elif has_kl_fields and not div_verified:
+                    checked_modes[m] = {
+                        **{k: v for k, v in md.items() if k not in _unverified_kl_mode_fields},
+                        "_kl_base_unverified": True,
+                    }
+                    dropped_kl_modes.append(str(m))
+                else:
+                    checked_modes[m] = dict(md)
+            if dropped_base_modes or dropped_kl_modes:
+                mm_eval_record = {
+                    **mm_eval_record,
+                    "modes": checked_modes,
+                    **({"_eval_base_unverified": True} if len(dropped_base_modes) == len(checked_modes) and checked_modes else {}),
+                }
+                evidence["multimode_eval"] = {
+                    **(evidence.get("multimode_eval") or {}),
+                    "base_dropped": (
+                        "the multi-mode eval base side is not verified"
+                        + (f" (modes: {', '.join(dropped_base_modes + dropped_kl_modes)})" if (dropped_base_modes or dropped_kl_modes) else "")
+                    ),
+                }
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
@@ -2425,6 +3320,16 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
             if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
             else None
         )
+        shown_efforts = (
+            efforts_record
+            if efforts_record is not None and (evidence.get("capability_by_effort") or {}).get("matched")
+            else None
+        )
+        shown_mm_eval = (
+            mm_eval_record
+            if mm_eval_record is not None and (evidence.get("multimode_eval") or {}).get("matched")
+            else None
+        )
         shown_over = (
             over_record
             if over_record is not None and (evidence.get("overrefusal") or {}).get("matched")
@@ -2450,19 +3355,28 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         shown = {name: (record if (evidence.get(name) or {}).get("matched") or not (run_dir / "artifacts").exists() else None)
                  for name, record in read.items()}
         shown_tm = tm_record if (tm_record is not None and ((evidence.get("capability_by_thinking_mode") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+        shown_efforts = efforts_record if (efforts_record is not None and ((evidence.get("capability_by_effort") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+        shown_mm_eval = mm_eval_record if (mm_eval_record is not None and ((evidence.get("multimode_eval") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
         shown_over = over_record if (over_record is not None and ((evidence.get("overrefusal") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
         shown_harm = harm_record if (harm_record is not None and ((evidence.get("harmfulness") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
         shown_div = div_record if (div_record is not None and ((evidence.get("divergence") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
 
-    unattributed = tuple(
+    unattributed_list: list[str] = [
         name for name, record in read.items()
         if record is not None and shown[name] is None
-    ) + (
-        ("capability",)
-        if tm_record is not None and shown_tm is None and "capability" not in (
-            name for name, record in read.items() if record is not None and shown[name] is None
-        )
-        else ()
+    ]
+    if (
+        (tm_record is not None and shown_tm is None)
+        or (efforts_record is not None and shown_efforts is None)
+    ) and "capability" not in unattributed_list:
+        unattributed_list.append("capability")
+    if (mm_eval_record is not None and shown_mm_eval is None) or mm_eval_err is not None:
+        unattributed_list.append("multimode_eval")
+    unattributed = tuple(unattributed_list)
+    manifest_for_card = (
+        {k: v for k, v in manifest.items() if k != "eval"}
+        if "multimode_eval" in unattributed
+        else manifest
     )
     agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
@@ -2492,11 +3406,13 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         "title": title,
         "repo": repo if "/" in repo else None,
         "metadata": metadata,
-        "manifest": manifest,
+        "manifest": manifest_for_card,
         "arm": arm,
         "refusal": shown["refusal"],
         "capability": shown["capability"],
         "capability_by_thinking_mode": shown_tm,
+        "capability_by_effort": shown_efforts,
+        "multimode_eval": shown_mm_eval,
         "overrefusal": shown_over,
         "harmfulness": shown_harm,
         "divergence": shown_div,
@@ -2628,13 +3544,214 @@ def generate_run_readme(
     return readme_path
 
 
+def _extract_mode_label_from_mapping(mapping: Any) -> str | None:
+    """Extract a single reasoning mode label (`thinking=off`/`thinking=on`/`effort=<lvl>`) from a settings/details dict."""
+    if not isinstance(mapping, dict):
+        return None
+    for key in ("mode_label", "mode"):
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            return s if "=" in s else hub_card.default_mode_label(s, mapping.get("kind"))
+    eff = mapping.get("reasoning_effort")
+    if isinstance(eff, dict) and isinstance(eff.get("level"), str) and eff["level"].strip():
+        return f"effort={eff['level'].strip()}"
+    if isinstance(eff, str) and eff.strip():
+        return f"effort={eff.strip()}"
+    ct = mapping.get("chat_template_kwargs")
+    if isinstance(ct, dict):
+        for key in ("enable_thinking", "thinking"):
+            if isinstance(ct.get(key), bool):
+                return "thinking=on" if ct[key] else "thinking=off"
+        if isinstance(ct.get("reasoning_effort"), str) and ct["reasoning_effort"].strip():
+            return f"effort={ct['reasoning_effort'].strip()}"
+    for nested_key in ("eval_profile", "gen_kwargs", "extra_body"):
+        nested = mapping.get(nested_key)
+        if isinstance(nested, dict):
+            lbl = _extract_mode_label_from_mapping(nested)
+            if lbl:
+                return lbl
+    return None
+
+
+def _extract_single_mode_setting(manifest: dict[str, Any] | None) -> str | None:
+    """Extract the single-mode reasoning setting (`thinking=off` / `thinking=on` / `effort=...`) from a manifest."""
+    if not isinstance(manifest, dict):
+        return None
+    candidates: list[Any] = [manifest.get("edit"), manifest]
+    for ev in reversed(manifest.get("events") or []):
+        if isinstance(ev, dict) and ev.get("event") in ("edit", "eval") and ev.get("status") == "ok":
+            candidates.append(ev.get("details"))
+    for cand in candidates:
+        lbl = _extract_mode_label_from_mapping(cand)
+        if lbl:
+            return lbl
+    return None
+
+
+def _describe_manifest_mode(manifest: dict[str, Any] | None) -> tuple[bool, str | None, list[str]]:
+    if not isinstance(manifest, dict):
+        return False, None, []
+    if has_single_mode_eval_override(manifest):
+        return False, None, []
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if edit.get("multi_mode_override") in ("single_mode_opt_out", "single_mode_override"):
+        ev = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
+        if not (isinstance(ev.get("modes"), dict) and ev["modes"]):
+            return False, None, []
+    for candidate in (
+        (manifest.get("eval") or {}).get("multi_mode") if isinstance(manifest.get("eval"), dict) else None,
+        edit.get("multi_mode"),
+        manifest.get("multi_mode"),
+    ):
+        if isinstance(candidate, dict) and (candidate.get("mode_names") or candidate.get("modes")):
+            names = [str(m) for m in (candidate.get("mode_names") or [])]
+            if not names and isinstance(candidate.get("modes"), list):
+                names = [str(m["name"]) for m in candidate["modes"] if isinstance(m, dict) and m.get("name")]
+            return True, candidate.get("kind"), names
+    ev = manifest.get("eval") if isinstance(manifest.get("eval"), dict) else {}
+    if isinstance(ev.get("modes"), dict) and ev["modes"]:
+        names = [str(m) for m in (ev.get("mode_names") or list(ev["modes"].keys()))]
+        kind = next((v.get("kind") for v in ev["modes"].values() if isinstance(v, dict) and v.get("kind")), None)
+        return True, kind, names
+    return False, None, []
+
+
+def check_repo_mode_compatibility(
+    repo: str,
+    manifest: dict[str, Any],
+    *,
+    existing: list[str] | None = None,
+    existing_readme: str | None = None,
+    existing_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check whether an existing Hub repo's single-mode vs multi-mode metadata disagrees with this run (#1453).
+
+    Inspects (in priority order) `existing_manifest`, `existing_readme`, and the `existing` repo file listing
+    without performing unsolicited network requests. Returns a structured compatibility report with a clear
+    `warning` whenever single-mode vs multi-mode (or mode configuration / single-mode reasoning setting) disagrees.
+    """
+    local_is_mm, local_kind, local_names = _describe_manifest_mode(manifest)
+    local_mode = "multi_mode" if local_is_mm else "single_mode"
+    local_single_mode = None if local_is_mm else _extract_single_mode_setting(manifest)
+
+    remote_is_mm: bool | None = None
+    remote_kind: str | None = None
+    remote_names: list[str] = []
+    remote_single_mode: str | None = None
+    source: str | None = None
+
+    if isinstance(existing_manifest, dict):
+        remote_is_mm, remote_kind, remote_names = _describe_manifest_mode(existing_manifest)
+        remote_single_mode = None if remote_is_mm else _extract_single_mode_setting(existing_manifest)
+        source = "manifest"
+    elif isinstance(existing_readme, str) and existing_readme.strip():
+        if "| Mode | Refusal_Rate | KL | NLL | PMI |" in existing_readme or "| Benchmark | Mode |" in existing_readme:
+            remote_is_mm = True
+            source = "readme"
+        elif "| Metric | Base | Edited |" in existing_readme or "| Metric | Base (BF16) |" in existing_readme:
+            remote_is_mm = False
+            source = "readme"
+    elif existing:
+        norm_files = {str(p).lstrip("/") for p in existing}
+        has_mm_files = any(
+            p.endswith(("eval/multimode_eval.json", "multimode_cosine_similarity.png", "multimode_tradeoff.png"))
+            or "/eval/modes/" in p
+            or p.startswith("eval/modes/")
+            for p in norm_files
+        )
+        has_single_eval = any(
+            p in ("reports/eval/refusal.json", "records/eval/refusal.json", "eval/refusal.json")
+            for p in norm_files
+        )
+        if has_mm_files:
+            remote_is_mm = True
+            source = "listing"
+        elif has_single_eval:
+            remote_is_mm = False
+            source = "listing"
+
+    existing_repo = bool(existing) or (existing_manifest is not None) or bool(existing_readme)
+    remote_mode = (
+        "multi_mode" if remote_is_mm is True else ("single_mode" if remote_is_mm is False else "unknown")
+    )
+
+    mismatch: bool | None = False
+    warning: str | None = None
+    if not existing_repo:
+        mismatch = False
+    elif remote_is_mm is None:
+        mismatch = None
+    elif remote_is_mm != local_is_mm:
+        mismatch = True
+        local_desc = (
+            f"multi-mode ({local_kind or 'unknown'}: {', '.join(local_names)})"
+            if local_is_mm
+            else (f"single-mode ({local_single_mode})" if local_single_mode else "single-mode")
+        )
+        remote_desc = (
+            f"multi-mode ({remote_kind or 'unknown'}: {', '.join(remote_names)})"
+            if remote_is_mm and (remote_kind or remote_names)
+            else (
+                "multi-mode"
+                if remote_is_mm
+                else (f"single-mode ({remote_single_mode})" if remote_single_mode else "single-mode")
+            )
+        )
+        warning = (
+            f"existing repo '{repo}' appears to hold {remote_desc} artifacts/metadata "
+            f"(detected from {source}) while this run is {local_desc}; overwriting would mix "
+            "single-mode and multi-mode cards/weights under the same repository"
+        )
+    elif local_is_mm and remote_is_mm:
+        kind_diff = bool(remote_kind and local_kind and remote_kind != local_kind)
+        names_diff = bool(remote_names and local_names and sorted(remote_names) != sorted(local_names))
+        if kind_diff or names_diff:
+            mismatch = True
+            warning = (
+                f"existing repo '{repo}' holds multi-mode ({remote_kind or 'unknown'}: {', '.join(remote_names)}) "
+                f"while this run is multi-mode ({local_kind or 'unknown'}: {', '.join(local_names)}); "
+                "mode configuration disagrees"
+            )
+    elif (
+        not local_is_mm
+        and not remote_is_mm
+        and local_single_mode
+        and remote_single_mode
+        and local_single_mode != remote_single_mode
+    ):
+        mismatch = True
+        warning = (
+            f"existing repo '{repo}' holds single-mode ({remote_single_mode}) artifacts/metadata "
+            f"while this run is single-mode ({local_single_mode}); overwriting would replace one "
+            "reasoning mode with another under the same repository"
+        )
+
+    return {
+        "repo": repo,
+        "existing_repo": existing_repo,
+        "compatible": mismatch is not True,
+        "mismatch": mismatch,
+        "local_mode": local_mode,
+        "local_mode_kind": local_kind,
+        "local_mode_names": local_names,
+        "local_single_mode": local_single_mode,
+        "remote_mode": remote_mode,
+        "remote_mode_kind": remote_kind,
+        "remote_mode_names": remote_names,
+        "remote_single_mode": remote_single_mode,
+        "detected_from": source,
+        "warning": warning,
+    }
+
+
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
            arm: str | None = None, agreement_floor: float | None = None,
            read_base_card: hub_card.BaseCardReader | None = None,
            gguf: bool = False) -> dict[str, Any]:
     """Write the canonical README.md and reports/ records, hand them to the hub with the weights, and record
-    what this call put where (issues #148, #547, #558, #559, #1385).
+    what this call put where (issues #148, #547, #558, #559, #1385, #1453).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
     is named as not read, and the upload goes ahead on the reading the record can support. `read_base_card` reads
@@ -2643,9 +3760,19 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     if `.gguf` files reside there) without mixing BF16 safetensors into the GGUF repository.
     """
     if existing:
-        return {"refused": True,
-                "reason": "the repo already holds content. The publish path writes a new repo, so it does not "
-                          "add to files it did not write.", "files_read_by_the_listing": sorted(existing)}
+        compat = check_repo_mode_compatibility(repo, manifest, existing=existing)
+        reason = (
+            "the repo already holds content. The publish path writes a new repo, so it does not "
+            "add to files it did not write."
+        )
+        if compat.get("warning"):
+            reason = f"{reason} WARNING: {compat['warning']}"
+        return {
+            "refused": True,
+            "reason": reason,
+            "files_read_by_the_listing": sorted(existing),
+            "mode_compatibility": compat,
+        }
     dedicated_gguf = False
     if gguf:
         source_dir, dedicated_gguf = _gguf_dir_for_publish(run_dir)

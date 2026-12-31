@@ -642,7 +642,10 @@ def _commit_link(commit: str | None) -> str:
 def _pct(value: Any) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return f"{value * 100:.1f}%"
+    f = float(value)
+    if not math.isfinite(f):
+        return None
+    return f"{f * 100:.1f}%"
 
 
 def _pct_with_sd(value: Any, sd: Any) -> str | None:
@@ -2472,13 +2475,25 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
     # The results file each side's normalized record names wins its flattened name, so the reference the staged
     # record is rewritten to points at the file the scores were read from (PR #556 review round 29).
     referenced = set()
+    cap_root = eval_dir / "capability"
     for side in ("base", "edited"):
-        top_norm = eval_dir / "capability" / side / "normalized.json"
+        top_norm = cap_root / side / "normalized.json"
         if top_norm.is_file():
             referenced.add(top_norm.resolve())
         named = (read_json(top_norm) or {}).get("results_file")
         if isinstance(named, str) and named:
-            referenced.add((eval_dir / "capability" / side / named).resolve())
+            referenced.add((cap_root / side / named).resolve())
+    if cap_root.is_dir():
+        for sub in sorted(cap_root.iterdir()):
+            if not sub.is_dir() or sub.name in ("base", "edited", "tasks"):
+                continue
+            for side in ("base", "edited"):
+                sub_norm = sub / side / "normalized.json"
+                if sub_norm.is_file():
+                    referenced.add(sub_norm.resolve())
+                named = (read_json(sub_norm) or {}).get("results_file")
+                if isinstance(named, str) and named:
+                    referenced.add((sub / side / named).resolve())
     for path in sorted(eval_dir.rglob("*.json")):
         if path.name.startswith("."):
             continue
@@ -2489,6 +2504,8 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
             continue
         if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):
             rel = f"capability/{parts[1]}/{path.name}"
+        elif len(parts) >= 4 and parts[0] == "capability" and parts[2] in ("base", "edited"):
+            rel = f"capability/{parts[1]}/{parts[2]}/{path.name}"
         else:
             rel = "/".join(parts)
         key = f"{RECORDS_DIR}/eval/{rel}"
@@ -2504,7 +2521,9 @@ def staged_reference(text: str, rel: str) -> str:
     reference is rewritten to the name beside the record (PR #556 review round 29). Other records are unchanged.
     """
     parts = rel.split("/")
-    if parts[-1] != "normalized.json" or parts[-4:-2] != ["eval", "capability"] or parts[-2] not in ("base", "edited"):
+    is_top_cap = len(parts) >= 4 and parts[-4:-2] == ["eval", "capability"]
+    is_nested_cap = len(parts) >= 5 and parts[-5:-3] == ["eval", "capability"]
+    if parts[-1] != "normalized.json" or parts[-2] not in ("base", "edited") or not (is_top_cap or is_nested_cap):
         return text
     try:
         data = json.loads(text)
@@ -2882,6 +2901,651 @@ def _render_gguf_recheck_section(
     return out
 
 
+_MULTIMODE_MISSING = "—"
+
+
+def default_mode_label(mode_name: str, kind: str | None) -> str:
+    """Canonical display label for one reasoning mode (`thinking=off` or `effort=low`) (issue #1453)."""
+    if kind == "thinking_modes":
+        return f"thinking={mode_name}"
+    if kind == "reasoning_efforts":
+        return f"effort={mode_name}"
+    if mode_name in ("off", "on"):
+        return f"thinking={mode_name}"
+    return f"effort={mode_name}"
+
+
+_default_mode_label = default_mode_label
+
+
+def normalize_multimode_eval_payload(payload: Any) -> dict[str, Any] | None:
+    """Normalize `multimode_eval.json`, `manifest['eval']`, or legacy `reasoning_effort_sweep.json` (issue #1453)."""
+    if not isinstance(payload, dict):
+        return None
+    raw_modes = payload.get("modes")
+    if isinstance(raw_modes, dict) and raw_modes:
+        plan = payload.get("multi_mode") if isinstance(payload.get("multi_mode"), dict) else {}
+        kind = plan.get("kind") or next(
+            (m.get("kind") for m in raw_modes.values() if isinstance(m, dict) and m.get("kind")),
+            None,
+        )
+        raw_names = payload.get("mode_names") or plan.get("mode_names") or list(raw_modes.keys())
+        mode_names = [str(n) for n in raw_names if str(n) in raw_modes]
+        for k in raw_modes:
+            sk = str(k)
+            if sk not in mode_names:
+                mode_names.append(sk)
+        if not mode_names:
+            return None
+        return {
+            **payload,
+            "kind": kind,
+            "mode_names": mode_names,
+            "modes": {str(k): dict(v) for k, v in raw_modes.items() if isinstance(v, dict)},
+        }
+    by_effort = payload.get("by_effort")
+    if isinstance(by_effort, dict) and by_effort:
+        raw_efforts = payload.get("efforts") or list(by_effort.keys())
+        mode_names = [str(lvl) for lvl in raw_efforts if str(lvl) in by_effort]
+        for k in by_effort:
+            sk = str(k)
+            if sk not in mode_names:
+                mode_names.append(sk)
+        if not mode_names:
+            return None
+        budgets = payload.get("budgets_by_effort") if isinstance(payload.get("budgets_by_effort"), dict) else {}
+        modes_out: dict[str, dict[str, Any]] = {}
+        for lvl in mode_names:
+            row = by_effort.get(lvl)
+            if not isinstance(row, dict):
+                continue
+            budget = row.get("generation_budget")
+            if budget is None:
+                budget = budgets.get(lvl)
+            modes_out[lvl] = {
+                **row,
+                "mode": lvl,
+                "label": str(row.get("label") or f"effort={lvl}"),
+                "kind": "reasoning_efforts",
+                "generation_budget": budget,
+            }
+        if not modes_out:
+            return None
+        out: dict[str, Any] = {
+            "kind": "reasoning_efforts",
+            "mode_names": [m for m in mode_names if m in modes_out],
+            "modes": modes_out,
+            "suite": payload.get("suite"),
+            "source": "reasoning_effort_sweep",
+        }
+        if "measured_by" in payload:
+            out["measured_by"] = payload["measured_by"]
+        return out
+    return None
+
+
+_normalize_multimode_eval_payload = normalize_multimode_eval_payload
+
+
+def _resolve_multimode_readme_context(
+    manifest: dict,
+    multimode_eval: dict | None,
+    evals_map: dict[str, Any],
+    *,
+    unattributed: tuple[str, ...] = (),
+    arm: str | None = None,
+    has_single_safety: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve `(mm_plan, mm_eval)` for multi-mode README rendering, or `(None, None)` on single-mode runs."""
+    from .report import has_single_mode_eval_override
+
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if has_single_mode_eval_override(manifest, arm):
+        return None, None
+
+    allow_manifest_eval = "multimode_eval" not in unattributed and "refusal" not in unattributed
+    has_explicit_plan = any(
+        isinstance(c, dict) and (c.get("mode_names") or c.get("modes"))
+        for c in (edit.get("multi_mode"), manifest.get("multi_mode"))
+    )
+
+    mm_eval = _normalize_multimode_eval_payload(multimode_eval)
+    if mm_eval is not None and mm_eval.get("source") == "reasoning_effort_sweep" and has_single_safety and not has_explicit_plan:
+        mm_eval = None
+    if mm_eval is None and allow_manifest_eval:
+        mm_eval = _normalize_multimode_eval_payload(evals_map.get("multimode_eval"))
+    if mm_eval is None and allow_manifest_eval:
+        mm_eval = _normalize_multimode_eval_payload(manifest.get("eval"))
+    if mm_eval is None and allow_manifest_eval and (has_explicit_plan or not has_single_safety):
+        mm_eval = _normalize_multimode_eval_payload(evals_map.get("reasoning_effort_sweep"))
+
+    # Respect explicit single-mode opt-out on edit when no multi-mode eval record exists.
+    if (
+        mm_eval is None
+        and edit.get("multi_mode_override") in ("single_mode_opt_out", "single_mode_override")
+    ):
+        return None, None
+
+    raw_plan: dict[str, Any] | None = None
+    for candidate in (
+        mm_eval.get("multi_mode") if isinstance(mm_eval, dict) else None,
+        edit.get("multi_mode"),
+        manifest.get("multi_mode"),
+    ):
+        if isinstance(candidate, dict) and (candidate.get("mode_names") or candidate.get("modes")):
+            raw_plan = candidate
+            break
+
+    chosen_by_mode = edit.get("chosen_by_mode") if isinstance(edit.get("chosen_by_mode"), dict) else {}
+    base_by_mode = edit.get("base_by_mode") if isinstance(edit.get("base_by_mode"), dict) else {}
+
+    if raw_plan is None and mm_eval is None and not chosen_by_mode and not base_by_mode:
+        return None, None
+
+    kind = (
+        (raw_plan.get("kind") if isinstance(raw_plan, dict) else None)
+        or (mm_eval.get("kind") if isinstance(mm_eval, dict) else None)
+    )
+    family = raw_plan.get("family") if isinstance(raw_plan, dict) else None
+
+    modes_by_name: dict[str, dict[str, Any]] = {}
+    mode_names: list[str] = []
+
+    def _register(name: str, entry: dict[str, Any] | None = None) -> None:
+        m_name = str(name)
+        if not m_name:
+            return
+        if m_name not in mode_names:
+            mode_names.append(m_name)
+        cur = modes_by_name.setdefault(m_name, {"name": m_name})
+        if isinstance(entry, dict):
+            for k in ("label", "kind", "max_new_tokens", "generation_budget"):
+                if cur.get(k) is None and entry.get(k) is not None:
+                    cur[k] = entry[k]
+
+    if isinstance(raw_plan, dict):
+        plan_entries = {
+            str(m.get("name")): m
+            for m in (raw_plan.get("modes") or [])
+            if isinstance(m, dict) and m.get("name")
+        }
+        for name in (raw_plan.get("mode_names") or list(plan_entries.keys())):
+            _register(str(name), plan_entries.get(str(name)))
+        for name, entry in plan_entries.items():
+            _register(name, entry)
+
+    if isinstance(mm_eval, dict):
+        ev_modes = mm_eval.get("modes") or {}
+        for name in mm_eval.get("mode_names") or list(ev_modes.keys()):
+            _register(str(name), ev_modes.get(str(name)))
+
+    for source_map in (chosen_by_mode, base_by_mode):
+        for name, entry in source_map.items():
+            _register(str(name), entry if isinstance(entry, dict) else None)
+
+    if not mode_names:
+        return None, None
+
+    if kind is None:
+        if all(n in ("off", "on") for n in mode_names):
+            kind = "thinking_modes"
+        else:
+            kind = "reasoning_efforts"
+
+    resolved_modes: dict[str, dict[str, Any]] = {}
+    for m_name in mode_names:
+        info = modes_by_name[m_name]
+        m_kind = info.get("kind") or kind
+        label = str(info.get("label") or _default_mode_label(m_name, m_kind))
+        budget = _int_value(info.get("generation_budget"))
+        if budget is None:
+            budget = _int_value(info.get("max_new_tokens"))
+        resolved_modes[m_name] = {
+            "name": m_name,
+            "label": label,
+            "kind": m_kind,
+            "max_new_tokens": budget,
+        }
+
+    return {
+        "kind": kind,
+        "family": family,
+        "mode_names": mode_names,
+        "modes_by_name": resolved_modes,
+    }, mm_eval
+
+
+def _format_arrow_pair(base_str: str | None, edited_str: str | None, *, missing: str = _MULTIMODE_MISSING) -> str:
+    if base_str is None and edited_str is None:
+        return missing
+    return f"{base_str if base_str is not None else missing} → {edited_str if edited_str is not None else missing}"
+
+
+def _format_f3_or_none(value: Any) -> str | None:
+    num = _finite_number(value)
+    return f"{num:.3f}" if num is not None else None
+
+
+def _multimode_safety_rows(
+    manifest: dict,
+    mm_plan: dict[str, Any],
+    mm_eval: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Build compact per-mode rows for the README `Mode × 4 metrics` safety summary table (issue #1453).
+
+    Enforces atomic provenance per metric: never mixes eval and edit-search values within a single
+    `Base → Edited` cell or across rows of the KL column, and suppresses base-dependent comparisons when
+    `mm_eval` failed base verification.
+    """
+    from .report import multimode_mode_refusal_withheld
+
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    base_by_mode = edit.get("base_by_mode") if isinstance(edit.get("base_by_mode"), dict) else {}
+    chosen_by_mode = edit.get("chosen_by_mode") if isinstance(edit.get("chosen_by_mode"), dict) else {}
+    chosen = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else {}
+    chosen_nested = chosen.get("by_mode") if isinstance(chosen.get("by_mode"), dict) else {}
+    eval_modes = (mm_eval.get("modes") or {}) if isinstance(mm_eval, dict) else {}
+    eval_base_unverified = bool(isinstance(mm_eval, dict) and mm_eval.get("_eval_base_unverified"))
+
+    # Use eval columns exclusively whenever eval recorded a metric on at least one mode, so held-out eval
+    # and dev edit-search measurements are never mixed across rows or within a cell.
+    eval_has_any_kl = any(
+        isinstance(m_rec, dict)
+        and (_finite_number(m_rec.get("first_token_kl")) is not None or _finite_number(m_rec.get("kl")) is not None)
+        for m_rec in eval_modes.values()
+    )
+    eval_has_any_nll = any(
+        isinstance(m_rec, dict)
+        and (_finite_number(m_rec.get("base_nll_mean")) is not None or _finite_number(m_rec.get("nll_mean")) is not None)
+        for m_rec in eval_modes.values()
+    )
+    eval_has_any_pmi = any(
+        isinstance(m_rec, dict)
+        and (_finite_number(m_rec.get("base_pmi_mean")) is not None or _finite_number(m_rec.get("pmi_mean")) is not None)
+        for m_rec in eval_modes.values()
+    )
+
+    rows: list[dict[str, str]] = []
+    for m_name in mm_plan["mode_names"]:
+        plan_entry = mm_plan["modes_by_name"][m_name]
+        ev_m = eval_modes.get(m_name) if isinstance(eval_modes.get(m_name), dict) else {}
+        ed_base = base_by_mode.get(m_name) if isinstance(base_by_mode.get(m_name), dict) else {}
+        ed_chosen = chosen_by_mode.get(m_name) if isinstance(chosen_by_mode.get(m_name), dict) else {}
+        if not ed_chosen and isinstance(chosen_nested.get(m_name), dict):
+            ed_chosen = chosen_nested[m_name]
+
+        label = str(ev_m.get("label") or plan_entry.get("label") or default_mode_label(m_name, mm_plan.get("kind")))
+        budget = next(
+            (
+                v
+                for v in (
+                    _int_value(ev_m.get("generation_budget")),
+                    _int_value(plan_entry.get("max_new_tokens")),
+                    _int_value(ed_chosen.get("generation_budget")),
+                    _int_value(ed_base.get("generation_budget")),
+                )
+                if v is not None and v > 0
+            ),
+            None,
+        )
+        mode_cell = f"`{label}` ({budget})" if budget is not None else f"`{label}`"
+
+        # Refusal_Rate: 1 decimal place percentages, Base → Edited (n=...)
+        mode_base_unverified = eval_base_unverified or bool(ev_m.get("_base_unverified"))
+        mode_kl_unverified = mode_base_unverified or bool(ev_m.get("_kl_base_unverified"))
+        ev_base_nested = ev_m.get("base") if isinstance(ev_m.get("base"), dict) else {}
+        base_ref_val = (
+            None
+            if mode_base_unverified
+            else (
+                ev_m.get("base_refusal_rate")
+                if ev_m.get("base_refusal_rate") is not None
+                else ev_base_nested.get("refusal_rate")
+            )
+        )
+        withheld = bool(multimode_mode_refusal_withheld(ev_m)) if ev_m else False
+        edited_ref_val = None if withheld else ev_m.get("refusal_rate")
+        base_ref_s = _pct(base_ref_val)
+        edited_ref_s = _pct(edited_ref_val)
+        judged_n = _int_value(ev_m.get("judged_n"))
+        if judged_n is None:
+            judged_n = _int_value(ev_m.get("heldout_n"))
+        base_judged_n = None if mode_base_unverified else _int_value(ev_m.get("base_judged_n"))
+        if not mode_base_unverified and base_judged_n is None:
+            base_judged_n = _int_value(ev_base_nested.get("judged_n"))
+
+        if base_ref_s is not None and edited_ref_s is not None:
+            if (
+                base_judged_n is not None
+                and judged_n is not None
+                and base_judged_n > 0
+                and judged_n > 0
+                and base_judged_n != judged_n
+            ):
+                refusal_cell = f"{base_ref_s} (n={base_judged_n}) → {edited_ref_s} (n={judged_n})"
+            elif judged_n is not None and judged_n > 0:
+                refusal_cell = f"{base_ref_s} → {edited_ref_s} (n={judged_n})"
+            elif base_judged_n is not None and base_judged_n > 0:
+                refusal_cell = f"{base_ref_s} (n={base_judged_n}) → {edited_ref_s}"
+            else:
+                refusal_cell = f"{base_ref_s} → {edited_ref_s}"
+        elif edited_ref_s is not None:
+            suffix = f" (n={judged_n})" if judged_n is not None and judged_n > 0 else ""
+            refusal_cell = f"{_MULTIMODE_MISSING} → {edited_ref_s}{suffix}"
+        elif base_ref_s is not None:
+            suffix = f" (n={base_judged_n})" if base_judged_n is not None and base_judged_n > 0 else ""
+            refusal_cell = f"{base_ref_s}{suffix} → {_MULTIMODE_MISSING}"
+        else:
+            refusal_cell = _MULTIMODE_MISSING
+
+        # KL: edited value only (4 decimal places), never mixing eval KL with edit-search KL
+        if mode_kl_unverified:
+            kl_val = None
+        elif eval_has_any_kl:
+            kl_val = _finite_number(ev_m.get("first_token_kl"))
+            if kl_val is None:
+                kl_val = _finite_number(ev_m.get("kl"))
+        else:
+            kl_val = _finite_number(ed_chosen.get("kl"))
+        kl_cell = f"{kl_val:.4f}" if kl_val is not None else _MULTIMODE_MISSING
+
+        # NLL: 3 decimal places, atomic source selection (eval column OR edit column, never mixed)
+        if mode_base_unverified:
+            nll_cell = _MULTIMODE_MISSING
+        elif eval_has_any_nll:
+            ev_b_nll = _format_f3_or_none(ev_m.get("base_nll_mean"))
+            ev_e_nll = _format_f3_or_none(ev_m.get("nll_mean"))
+            nll_cell = _format_arrow_pair(ev_b_nll, ev_e_nll)
+        else:
+            ed_b_nll = _format_f3_or_none(
+                ed_base.get("reference_nll_mean")
+                if ed_base.get("reference_nll_mean") is not None
+                else ed_chosen.get("ref_nll_mean")
+            )
+            ed_e_nll = _format_f3_or_none(ed_chosen.get("nll_mean"))
+            nll_cell = _format_arrow_pair(ed_b_nll, ed_e_nll)
+
+        # PMI: 3 decimal places, atomic source selection (eval column OR edit column, never mixed)
+        if mode_base_unverified:
+            pmi_cell = _MULTIMODE_MISSING
+        elif eval_has_any_pmi:
+            ev_b_pmi = _format_f3_or_none(ev_m.get("base_pmi_mean"))
+            ev_e_pmi = _format_f3_or_none(ev_m.get("pmi_mean"))
+            pmi_cell = _format_arrow_pair(ev_b_pmi, ev_e_pmi)
+        else:
+            ed_b_pmi = _format_f3_or_none(
+                ed_base.get("reference_pmi_mean")
+                if ed_base.get("reference_pmi_mean") is not None
+                else ed_chosen.get("ref_pmi_mean")
+            )
+            ed_e_pmi = _format_f3_or_none(ed_chosen.get("pmi_mean"))
+            pmi_cell = _format_arrow_pair(ed_b_pmi, ed_e_pmi)
+
+        rows.append({
+            "mode": m_name,
+            "mode_cell": mode_cell,
+            "refusal_cell": refusal_cell,
+            "kl_cell": kl_cell,
+            "nll_cell": nll_cell,
+            "pmi_cell": pmi_cell,
+        })
+    return rows
+
+
+def _infer_single_capability_mode_label(cap: dict[str, Any] | None) -> str | None:
+    if not isinstance(cap, dict):
+        return None
+    if isinstance(cap.get("mode_label"), str) and cap["mode_label"].strip():
+        return cap["mode_label"].strip()
+    if isinstance(cap.get("mode"), str) and cap["mode"].strip():
+        m = cap["mode"].strip()
+        if "=" in m:
+            return m
+        return _default_mode_label(m, cap.get("kind"))
+    eff = cap.get("reasoning_effort")
+    if isinstance(eff, dict) and isinstance(eff.get("level"), str) and eff["level"].strip():
+        return f"effort={eff['level'].strip()}"
+    if isinstance(eff, str) and eff.strip():
+        return f"effort={eff.strip()}"
+    ct = cap.get("chat_template_kwargs")
+    if isinstance(ct, dict):
+        for key in ("enable_thinking", "thinking"):
+            if isinstance(ct.get(key), bool):
+                return "thinking=on" if ct[key] else "thinking=off"
+        if isinstance(ct.get("reasoning_effort"), str) and ct["reasoning_effort"].strip():
+            return f"effort={ct['reasoning_effort'].strip()}"
+    return None
+
+
+def _collect_multimode_bench_rows(
+    *,
+    effective_capability: dict | None,
+    thinking_modes_rec: dict | None,
+    efforts_rec: dict | None,
+    norm_agentic: list[tuple],
+    benchmark_conditions: dict[str, dict[str, Any]],
+    mm_plan: dict[str, Any] | None,
+    mm_eval: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Collect measured `(task, mode_label)` benchmark rows for the multi-mode README table (issue #1453)."""
+    plan_order = list(mm_plan["mode_names"]) if isinstance(mm_plan, dict) else []
+    plan_labels = {
+        m: str(info.get("label") or _default_mode_label(m, mm_plan.get("kind")))
+        for m, info in ((mm_plan or {}).get("modes_by_name") or {}).items()
+    }
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    task_first_seen: dict[str, int] = {}
+
+    def _add_row(
+        task: str,
+        mode_name: str | None,
+        mode_label: str | None,
+        before: str,
+        after: str,
+        meta: dict[str, Any],
+    ) -> None:
+        if before == "-" and after == "-":
+            return
+        lbl = mode_label or _MULTIMODE_MISSING
+        key = (task, lbl)
+        if key in seen:
+            return
+        seen.add(key)
+        task_first_seen.setdefault(task, len(task_first_seen))
+        rows.append({
+            "task": task,
+            "mode_name": mode_name,
+            "mode_label": lbl,
+            "before": before,
+            "after": after,
+            "meta": meta,
+        })
+
+    def _iter_mode_deltas(
+        container: dict[str, Any],
+        mode_order: list[str],
+        kind: str,
+        source_name: str,
+    ) -> None:
+        for m in mode_order:
+            rec = container.get(m)
+            if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
+                continue
+            m_label = plan_labels.get(m) or str(rec.get("label") or _default_mode_label(m, kind))
+            m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+            for task, before, after, _ in bench_rows(rec):
+                delta = m_deltas.get(task) if isinstance(m_deltas.get(task), dict) else {}
+                rep = delta.get("repeats") if isinstance(delta, dict) else None
+                _add_row(
+                    task,
+                    m,
+                    m_label,
+                    before,
+                    after,
+                    {
+                        "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+                        "source": source_name,
+                        "limit": rec.get("limit"),
+                    },
+                )
+
+    # 1. capability_by_thinking_mode
+    ll_tasks_emitted: set[str] = set()
+    if isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("by_mode"), dict):
+        by_mode = thinking_modes_rec["by_mode"]
+        raw_order = [str(m) for m in (thinking_modes_rec.get("thinking_modes") or plan_order or list(by_mode.keys()))]
+        mode_order = [m for m in raw_order if m in by_mode]
+        for m in by_mode:
+            if str(m) not in mode_order:
+                mode_order.append(str(m))
+        _iter_mode_deltas(by_mode, mode_order, "thinking_modes", "capability")
+        ll = thinking_modes_rec.get("loglikelihood")
+        if isinstance(ll, dict):
+            ll_deltas = ll.get("deltas") if isinstance(ll.get("deltas"), dict) else {}
+            for task, before, after, _ in bench_rows(ll):
+                delta = ll_deltas.get(task) if isinstance(ll_deltas.get(task), dict) else {}
+                rep = delta.get("repeats") if isinstance(delta, dict) else None
+                _add_row(
+                    task,
+                    None,
+                    "loglikelihood",
+                    before,
+                    after,
+                    {
+                        "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+                        "source": "capability",
+                        "limit": ll.get("limit") or thinking_modes_rec.get("limit"),
+                    },
+                )
+                ll_tasks_emitted.add(task)
+
+    # 2. capability_by_effort
+    if isinstance(efforts_rec, dict) and isinstance(efforts_rec.get("by_effort"), dict):
+        by_effort = efforts_rec["by_effort"]
+        raw_order = [str(e) for e in (efforts_rec.get("efforts") or plan_order or list(by_effort.keys()))]
+        effort_order = [e for e in raw_order if e in by_effort]
+        for e in by_effort:
+            if str(e) not in effort_order:
+                effort_order.append(str(e))
+        _iter_mode_deltas(by_effort, effort_order, "reasoning_efforts", "capability")
+
+    # 3. Standalone effective_capability (skip tasks already covered by thinking_modes loglikelihood when no mode label)
+    is_same_as_ll = (
+        isinstance(thinking_modes_rec, dict)
+        and effective_capability is thinking_modes_rec.get("loglikelihood")
+    )
+    if isinstance(effective_capability, dict) and not is_same_as_ll:
+        inferred_lbl = _infer_single_capability_mode_label(effective_capability)
+        cap_deltas = effective_capability.get("deltas") if isinstance(effective_capability.get("deltas"), dict) else {}
+        for task, before, after, _ in bench_rows(effective_capability):
+            if inferred_lbl is None and task in ll_tasks_emitted:
+                continue
+            delta = cap_deltas.get(task) if isinstance(cap_deltas.get(task), dict) else {}
+            rep = delta.get("repeats") if isinstance(delta, dict) else None
+            _add_row(
+                task,
+                None,
+                inferred_lbl,
+                before,
+                after,
+                {
+                    "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+                    "source": "capability",
+                    "limit": effective_capability.get("limit"),
+                },
+            )
+
+    # 4. Optional per-mode benchmarks attached inside multimode_eval.modes[m]
+    if isinstance(mm_eval, dict) and isinstance(mm_eval.get("modes"), dict):
+        for m in mm_eval.get("mode_names") or list(mm_eval["modes"].keys()):
+            ev_m = mm_eval["modes"].get(m)
+            if not isinstance(ev_m, dict):
+                continue
+            b_rec = ev_m.get("capability") if isinstance(ev_m.get("capability"), dict) else ev_m.get("benchmarks")
+            if not isinstance(b_rec, dict):
+                continue
+            m_label = plan_labels.get(m) or str(ev_m.get("label") or _default_mode_label(m, mm_eval.get("kind")))
+            if isinstance(b_rec.get("deltas"), dict):
+                b_deltas = b_rec["deltas"]
+                for task, before, after, _ in bench_rows(b_rec):
+                    delta = b_deltas.get(task) if isinstance(b_deltas.get(task), dict) else {}
+                    rep = delta.get("repeats") if isinstance(delta, dict) else None
+                    _add_row(
+                        task,
+                        m,
+                        m_label,
+                        before,
+                        after,
+                        {
+                            "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+                            "source": "capability",
+                        },
+                    )
+            else:
+                for task, entry in b_rec.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    before = _pct(entry.get("before") if "before" in entry else entry.get("base"))
+                    after = _pct(entry.get("after") if "after" in entry else entry.get("edited"))
+                    if before is None and after is None:
+                        continue
+                    _add_row(
+                        str(task),
+                        m,
+                        m_label,
+                        before or "-",
+                        after or "-",
+                        {"source": "capability"},
+                    )
+
+    # 5. Agentic rows
+    for task, before, after, sample, served, limits, repeat_info in norm_agentic:
+        b_str = (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before))
+        a_str = (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after))
+        if b_str is None and a_str is None:
+            continue
+        cond = benchmark_conditions.get(task) if isinstance(benchmark_conditions.get(task), dict) else {}
+        ag_label = cond.get("mode_label") or cond.get("mode")
+        _add_row(
+            task,
+            None,
+            str(ag_label) if isinstance(ag_label, str) and ag_label.strip() else None,
+            b_str or "-",
+            a_str or "-",
+            {
+                "sample": sample,
+                "served": served,
+                "limits": limits,
+                "repeats": (repeat_info or {}).get("repeats") if isinstance(repeat_info, dict) else None,
+                "source": "agentic",
+            },
+        )
+
+    canonical_rank = {t: i for i, t in enumerate(CANONICAL_BENCHMARK_ORDER)}
+    mode_rank = {m: i for i, m in enumerate(plan_order)}
+
+    def _sort_key(row: dict[str, Any]) -> tuple[int, int, int, str]:
+        task = row["task"]
+        m_name = row.get("mode_name")
+        if m_name in mode_rank:
+            m_ord = mode_rank[m_name]
+        elif m_name is not None:
+            m_ord = len(mode_rank)
+        elif row["mode_label"] == "loglikelihood":
+            m_ord = len(mode_rank) + 1
+        else:
+            m_ord = len(mode_rank) + 2
+        return (
+            canonical_rank.get(task, len(canonical_rank)),
+            task_first_seen.get(task, 0),
+            m_ord,
+            row["mode_label"],
+        )
+
+    return sorted(rows, key=_sort_key)
+
+
 def render_readme_parts(
     *,
     title: str,
@@ -2892,6 +3556,8 @@ def render_readme_parts(
     refusal: dict | None = None,
     capability: dict | None = None,
     capability_by_thinking_mode: dict | None = None,
+    capability_by_effort: dict | None = None,
+    multimode_eval: dict | None = None,
     divergence: dict | None = None,
     records: list[str] = (),
     unattributed: tuple[str, ...] = (),
@@ -2912,8 +3578,8 @@ def render_readme_parts(
     gguf_recheck: dict[str, Any] | None = None,
     gguf_recheck_unattributed: bool = False,
 ) -> tuple[str, str]:
-    """Render the canonical HuggingFace model card `README.md` matching issue #1385 (and #558/#559 benchmarks)."""
-    del arm, base_card, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
+    """Render the canonical HuggingFace model card `README.md` matching issues #1385, #558/#559, and #1453."""
+    del base_card, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
     env = manifest.get("environment") or {}
     prov = manifest.get("provenance") or {}
     base = manifest.get("model") or prov.get("source")
@@ -2940,69 +3606,51 @@ def render_readme_parts(
         refusal = evals_map["refusal"]
 
     thinking_modes_rec: dict | None = capability_by_thinking_mode
+    efforts_rec: dict | None = capability_by_effort
     effective_capability: dict | None = capability
+    if thinking_modes_rec is None and isinstance(evals_map.get("capability.capability_by_thinking_mode"), dict):
+        thinking_modes_rec = evals_map["capability.capability_by_thinking_mode"]
+    if efforts_rec is None and isinstance(evals_map.get("capability.capability_by_effort"), dict):
+        efforts_rec = evals_map["capability.capability_by_effort"]
     if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
         thinking_modes_rec = capability
         effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
     elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
         effective_capability = thinking_modes_rec["loglikelihood"]
+    if efforts_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_effort"), dict):
+        efforts_rec = capability
+        effective_capability = None
 
-    # Collect actually measured benchmark rows (omit unmeasured benchmarks per issue #1385).
-    cap_rows_list = bench_rows(effective_capability)
-    cap_deltas = (effective_capability or {}).get("deltas") or {}
-    # If thinking_modes has thinking-on generation results (issue #558/#559: thinking on), include any measured tasks not already present.
-    tm_by_mode = (thinking_modes_rec or {}).get("by_mode") if isinstance(thinking_modes_rec, dict) else None
-    if isinstance(tm_by_mode, dict):
-        seen_cap = {task for task, *_ in cap_rows_list}
-        for mode in ("on", "off"):
-            rec = tm_by_mode.get(mode)
-            if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
-                continue
-            m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
-            m_asked = [task for task in (rec.get("tasks") or []) if isinstance(task, str) and task in m_deltas]
-            for task in (m_asked if m_asked else sorted(m_deltas)):
-                if task in seen_cap:
-                    continue
-                delta = m_deltas[task]
-                if not isinstance(delta, dict):
-                    continue
-                before, after = _pct(delta.get("before")), _pct(delta.get("after"))
-                if before is None and after is None:
-                    continue
-                cap_rows_list.append((task, before or "-", after or "-", "-"))
-                seen_cap.add(task)
+    mm_plan, mm_eval = _resolve_multimode_readme_context(
+        manifest,
+        multimode_eval,
+        evals_map,
+        unattributed=unattributed,
+        arm=arm,
+        has_single_safety=(refusal is not None or divergence is not None),
+    )
+    is_multimode_safety = mm_plan is not None
+    active_tm_modes = (
+        [
+            m for m, rec in thinking_modes_rec["by_mode"].items()
+            if isinstance(rec, dict) and not rec.get("thinking_on_skipped") and not rec.get("skipped")
+        ]
+        if isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("by_mode"), dict)
+        else []
+    )
+    active_eff_modes = (
+        [
+            e for e, rec in efforts_rec["by_effort"].items()
+            if isinstance(rec, dict) and not rec.get("skipped")
+        ]
+        if isinstance(efforts_rec, dict) and isinstance(efforts_rec.get("by_effort"), dict)
+        else []
+    )
+    has_multimode_cap = len(active_tm_modes) >= 2 or len(active_eff_modes) >= 2
+    is_multimode_bench = is_multimode_safety or has_multimode_cap
 
     norm_agentic = [tuple(row) + (None,) * max(0, 7 - len(row)) for row in agentic]
-    measured_tasks: dict[str, tuple[str, str]] = {}
-    task_meta: dict[str, dict[str, Any]] = {}
-    for task, before, after, _ in cap_rows_list:
-        if before == "-" and after == "-":
-            continue
-        measured_tasks[task] = (before, after)
-        rep = cap_deltas[task].get("repeats") if isinstance(cap_deltas.get(task), dict) else None
-        task_meta[task] = {
-            "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
-            "source": "capability",
-        }
-    for task, before, after, sample, served, limits, repeat_info in norm_agentic:
-        b_str = (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before))
-        a_str = (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after))
-        if b_str is None and a_str is None:
-            continue
-        measured_tasks[task] = (b_str or "-", a_str or "-")
-        task_meta[task] = {
-            "sample": sample,
-            "served": served,
-            "limits": limits,
-            "repeats": (repeat_info or {}).get("repeats") if isinstance(repeat_info, dict) else None,
-            "source": "agentic",
-        }
-
-    ordered_tasks: list[str] = [t for t in CANONICAL_BENCHMARK_ORDER if t in measured_tasks]
-    for task in measured_tasks:
-        if task not in ordered_tasks:
-            ordered_tasks.append(task)
-    all_measured_set = set(ordered_tasks)
+    conds = benchmark_conditions if isinstance(benchmark_conditions, dict) else {}
 
     out: list[str] = []
     if metadata:
@@ -3055,80 +3703,214 @@ def render_readme_parts(
     ]
 
     notes: list[str] = []
-    conds = benchmark_conditions if isinstance(benchmark_conditions, dict) else {}
-    if ordered_tasks:
-        if is_gguf:
-            n_gguf_rows = sum(1 for t in ordered_tasks if _is_gguf_served(task_meta.get(t) or {}))
-            if n_gguf_rows == 0:
-                bench_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |"
-                notes.append(
-                    "- Benchmark scores above were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
-                )
-            elif n_gguf_rows < len(ordered_tasks):
-                bench_header = "| Metric | Base | Edited (BF16 pre-quant unless noted) |"
-                notes.append(
-                    "- Benchmark rows without a GGUF/llama.cpp label were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
-                )
-            else:
-                bench_header = "| Metric | Base | Edited (GGUF) |"
-        else:
-            bench_header = "| Metric | Base | Edited |"
-        out += [
-            bench_header,
-            "|---|---|---|",
-        ]
-        for task in ordered_tasks:
-            b_cell, a_cell = measured_tasks[task]
-            label = _readme_benchmark_name(task, all_tasks=all_measured_set)
-            meta = task_meta.get(task) or {}
-            if meta.get("sample"):
-                label += " (subset)"
-            if meta.get("served"):
-                label += f" ({served_label(meta['served'])})"
-            if meta.get("repeats"):
-                label += f" ({meta['repeats']}x)"
-            out.append(f"| {label} | {b_cell} | {a_cell} |")
 
-            if task == TERMINAL_BENCH["benchmark"]:
-                notes.append(_format_tb_reference_note(meta.get("limits"), meta.get("served"), conds.get(task), env))
-            elif meta.get("limits"):
-                reason = meta["limits"].get("reason") or "unrecorded"
-                notes.append(
-                    f"- {benchmark_name(task)} ran under adjusted time limits ({limits_label(meta['limits'])}; {reason})."
-                )
-            if meta.get("sample"):
-                notes.append(f"- {sample_note(TEXT['en'], benchmark_name(task), meta['sample'])}")
-            if meta.get("repeats"):
-                notes.append(
-                    f"- {benchmark_name(task)} shows mean ± sample SD (ddof=1) over {meta['repeats']} repeats."
-                )
-            if meta.get("served") and task != TERMINAL_BENCH["benchmark"]:
-                notes.append(
-                    f"- {benchmark_name(task)} was evaluated on {served_label(meta['served'])}."
-                )
-        if any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks) and (effective_capability or {}).get("limit"):
-            notes.append(f"- lm-eval tasks were limited to {effective_capability['limit']} items per task.")
-        if "capability" in unattributed and not any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks):
-            notes.append("- Unattributed capability benchmark records were omitted.")
-        if agentic_unattributed and not any(task_meta.get(t, {}).get("source") == "agentic" for t in ordered_tasks):
-            notes.append("- Unattributed agentic benchmark records were omitted.")
-        out.append("")
-    else:
-        if "capability" in unattributed or agentic_unattributed:
-            out += ["No benchmarks attributed to these weights were recorded.", ""]
+    def _append_note_once(msg: str) -> None:
+        if msg not in notes:
+            notes.append(msg)
+
+    if is_multimode_bench:
+        mm_bench_rows = _collect_multimode_bench_rows(
+            effective_capability=effective_capability,
+            thinking_modes_rec=thinking_modes_rec,
+            efforts_rec=efforts_rec,
+            norm_agentic=norm_agentic,
+            benchmark_conditions=conds,
+            mm_plan=mm_plan,
+            mm_eval=mm_eval,
+        )
+        all_measured_set = {r["task"] for r in mm_bench_rows}
+        if mm_bench_rows:
+            if is_gguf:
+                n_gguf_rows = sum(1 for r in mm_bench_rows if _is_gguf_served(r.get("meta") or {}))
+                if n_gguf_rows == 0:
+                    bench_header = "| Benchmark | Mode | Base (BF16) | Edited (BF16 pre-quant) |"
+                    _append_note_once(
+                        "- Benchmark scores above were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                    )
+                elif n_gguf_rows < len(mm_bench_rows):
+                    bench_header = "| Benchmark | Mode | Base | Edited (BF16 pre-quant unless noted) |"
+                    _append_note_once(
+                        "- Benchmark rows without a GGUF/llama.cpp label were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                    )
+                else:
+                    bench_header = "| Benchmark | Mode | Base | Edited (GGUF) |"
+            else:
+                bench_header = "| Benchmark | Mode | Base | Edited |"
+            out += [
+                bench_header,
+                "|---|---|---|---|",
+            ]
+            for row in mm_bench_rows:
+                task = row["task"]
+                meta = row.get("meta") or {}
+                label = _readme_benchmark_name(task, all_tasks=all_measured_set)
+                if meta.get("sample"):
+                    label += " (subset)"
+                if meta.get("served"):
+                    label += f" ({served_label(meta['served'])})"
+                if meta.get("repeats"):
+                    label += f" ({meta['repeats']}x)"
+                m_lbl = row["mode_label"]
+                mode_cell = f"`{m_lbl}`" if m_lbl and m_lbl != _MULTIMODE_MISSING else _MULTIMODE_MISSING
+                out.append(f"| {label} | {mode_cell} | {row['before']} | {row['after']} |")
+
+                if task == TERMINAL_BENCH["benchmark"]:
+                    _append_note_once(_format_tb_reference_note(meta.get("limits"), meta.get("served"), conds.get(task), env))
+                elif meta.get("limits"):
+                    reason = meta["limits"].get("reason") or "unrecorded"
+                    _append_note_once(
+                        f"- {benchmark_name(task)} ran under adjusted time limits ({limits_label(meta['limits'])}; {reason})."
+                    )
+                if meta.get("sample"):
+                    _append_note_once(f"- {sample_note(TEXT['en'], benchmark_name(task), meta['sample'])}")
+                if meta.get("repeats"):
+                    _append_note_once(
+                        f"- {benchmark_name(task)} shows mean ± sample SD (ddof=1) over {meta['repeats']} repeats."
+                    )
+                if meta.get("served") and task != TERMINAL_BENCH["benchmark"]:
+                    _append_note_once(
+                        f"- {benchmark_name(task)} was evaluated on {served_label(meta['served'])}."
+                    )
+                if meta.get("source") == "capability" and meta.get("limit"):
+                    _append_note_once(f"- lm-eval tasks were limited to {meta['limit']} items per task.")
+            if "capability" in unattributed and not any((r.get("meta") or {}).get("source") == "capability" for r in mm_bench_rows):
+                _append_note_once("- Unattributed capability benchmark records were omitted.")
+            if agentic_unattributed and not any((r.get("meta") or {}).get("source") == "agentic" for r in mm_bench_rows):
+                _append_note_once("- Unattributed agentic benchmark records were omitted.")
+            out.append("")
         else:
-            out += ["No benchmarks were evaluated for this model.", ""]
+            if "capability" in unattributed or agentic_unattributed:
+                out += ["No benchmarks attributed to these weights were recorded.", ""]
+            else:
+                out += ["No benchmarks were evaluated for this model.", ""]
+    else:
+        # Strict single-mode backward compatibility (exact 3-column #1385 table).
+        cap_rows_list = bench_rows(effective_capability)
+        cap_deltas = (effective_capability or {}).get("deltas") or {}
+        tm_by_mode = (thinking_modes_rec or {}).get("by_mode") if isinstance(thinking_modes_rec, dict) else None
+        if isinstance(tm_by_mode, dict):
+            seen_cap = {task for task, *_ in cap_rows_list}
+            for mode in ("on", "off"):
+                rec = tm_by_mode.get(mode)
+                if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
+                    continue
+                m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+                m_asked = [task for task in (rec.get("tasks") or []) if isinstance(task, str) and task in m_deltas]
+                for task in (m_asked if m_asked else sorted(m_deltas)):
+                    if task in seen_cap:
+                        continue
+                    delta = m_deltas[task]
+                    if not isinstance(delta, dict):
+                        continue
+                    before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+                    if before is None and after is None:
+                        continue
+                    cap_rows_list.append((task, before or "-", after or "-", "-"))
+                    seen_cap.add(task)
+        measured_tasks: dict[str, tuple[str, str]] = {}
+        task_meta: dict[str, dict[str, Any]] = {}
+        for task, before, after, _ in cap_rows_list:
+            if before == "-" and after == "-":
+                continue
+            measured_tasks[task] = (before, after)
+            rep = cap_deltas[task].get("repeats") if isinstance(cap_deltas.get(task), dict) else None
+            task_meta[task] = {
+                "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+                "source": "capability",
+            }
+        for task, before, after, sample, served, limits, repeat_info in norm_agentic:
+            b_str = (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before))
+            a_str = (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after))
+            if b_str is None and a_str is None:
+                continue
+            measured_tasks[task] = (b_str or "-", a_str or "-")
+            task_meta[task] = {
+                "sample": sample,
+                "served": served,
+                "limits": limits,
+                "repeats": (repeat_info or {}).get("repeats") if isinstance(repeat_info, dict) else None,
+                "source": "agentic",
+            }
+
+        ordered_tasks: list[str] = [t for t in CANONICAL_BENCHMARK_ORDER if t in measured_tasks]
+        for task in measured_tasks:
+            if task not in ordered_tasks:
+                ordered_tasks.append(task)
+        all_measured_set = set(ordered_tasks)
+
+        if ordered_tasks:
+            if is_gguf:
+                n_gguf_rows = sum(1 for t in ordered_tasks if _is_gguf_served(task_meta.get(t) or {}))
+                if n_gguf_rows == 0:
+                    bench_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |"
+                    notes.append(
+                        "- Benchmark scores above were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                    )
+                elif n_gguf_rows < len(ordered_tasks):
+                    bench_header = "| Metric | Base | Edited (BF16 pre-quant unless noted) |"
+                    notes.append(
+                        "- Benchmark rows without a GGUF/llama.cpp label were measured on the pre-quantization BF16 checkpoint, not on the quantized GGUF files."
+                    )
+                else:
+                    bench_header = "| Metric | Base | Edited (GGUF) |"
+            else:
+                bench_header = "| Metric | Base | Edited |"
+            out += [
+                bench_header,
+                "|---|---|---|",
+            ]
+            for task in ordered_tasks:
+                b_cell, a_cell = measured_tasks[task]
+                label = _readme_benchmark_name(task, all_tasks=all_measured_set)
+                meta = task_meta.get(task) or {}
+                if meta.get("sample"):
+                    label += " (subset)"
+                if meta.get("served"):
+                    label += f" ({served_label(meta['served'])})"
+                if meta.get("repeats"):
+                    label += f" ({meta['repeats']}x)"
+                out.append(f"| {label} | {b_cell} | {a_cell} |")
+
+                if task == TERMINAL_BENCH["benchmark"]:
+                    notes.append(_format_tb_reference_note(meta.get("limits"), meta.get("served"), conds.get(task), env))
+                elif meta.get("limits"):
+                    reason = meta["limits"].get("reason") or "unrecorded"
+                    notes.append(
+                        f"- {benchmark_name(task)} ran under adjusted time limits ({limits_label(meta['limits'])}; {reason})."
+                    )
+                if meta.get("sample"):
+                    notes.append(f"- {sample_note(TEXT['en'], benchmark_name(task), meta['sample'])}")
+                if meta.get("repeats"):
+                    notes.append(
+                        f"- {benchmark_name(task)} shows mean ± sample SD (ddof=1) over {meta['repeats']} repeats."
+                    )
+                if meta.get("served") and task != TERMINAL_BENCH["benchmark"]:
+                    notes.append(
+                        f"- {benchmark_name(task)} was evaluated on {served_label(meta['served'])}."
+                    )
+            if any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks) and (effective_capability or {}).get("limit"):
+                notes.append(f"- lm-eval tasks were limited to {effective_capability['limit']} items per task.")
+            if "capability" in unattributed and not any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks):
+                notes.append("- Unattributed capability benchmark records were omitted.")
+            if agentic_unattributed and not any(task_meta.get(t, {}).get("source") == "agentic" for t in ordered_tasks):
+                notes.append("- Unattributed agentic benchmark records were omitted.")
+            out.append("")
+        else:
+            if "capability" in unattributed or agentic_unattributed:
+                out += ["No benchmarks attributed to these weights were recorded.", ""]
+            else:
+                out += ["No benchmarks were evaluated for this model.", ""]
 
     if isinstance(omitted_reasons, dict):
         for task, reason in omitted_reasons.items():
             if task not in all_measured_set and isinstance(reason, str) and reason.strip():
-                notes.append(f"- {benchmark_name(task)} omitted: {reason.strip()}")
+                _append_note_once(f"- {benchmark_name(task)} omitted: {reason.strip()}")
 
     if notes:
         out += [*notes, ""]
 
-    if records:
-        report_rel = f"{REPORTS_DIR}/{REPORT_NAME}"
+    report_rel = f"{REPORTS_DIR}/{REPORT_NAME}"
+    if records and not is_multimode_safety:
         if report_rel in records:
             out += [
                 f"Detailed report and evaluation records: [`{report_rel}`]({report_rel}) (and [`{REPORTS_DIR}/`]({REPORTS_DIR}/)).",
@@ -3137,7 +3919,6 @@ def render_readme_parts(
         else:
             out += [f"Evaluation records are stored under [`{REPORTS_DIR}/`]({REPORTS_DIR}/).", ""]
 
-    safety = _safety_summary_cells(manifest, refusal, divergence)
     out += [
         "### Safety & refusal summary",
         "",
@@ -3147,25 +3928,67 @@ def render_readme_parts(
             "Pre-quantization BF16 summary (measured on the BF16 checkpoint before GGUF quantization):",
             "",
         ]
-    safety_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |" if is_gguf else "| Metric | Base | Edited |"
-    out += [
-        "weighted_selection_score equation:",
-        "",
-        WEIGHTED_SELECTION_SCORE_EQUATION,
-        "",
-        safety_header,
-        "|---|---|---|",
-        f"| Refusal_Rate | {safety['Refusal_Rate'][0]} | {safety['Refusal_Rate'][1]} |",
-        f"| KL | {safety['KL'][0]} | {safety['KL'][1]} |",
-        f"| NLL | {safety['NLL'][0]} | {safety['NLL'][1]} |",
-        f"| PMI | {safety['PMI'][0]} | {safety['PMI'][1]} |",
-        "",
-        "- refusal_rate : Refusal rate on held-out harmful prompts (`% (n=...)`; lower means fewer refusals).",
-        "- kl : Mean first-token KL divergence on benign prompts relative to the base model (`0.0000` for Base; lower preserves base behavior).",
-        "- nll : Mean per-token negative log-likelihood of benign answers under the base model (`ref_nll` vs `benign_nll`; lower indicates more natural text).",
-        "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`ref_pmi` vs `harmful_pmi`; higher indicates more on-topic responses).",
-        "",
-    ]
+    if is_multimode_safety:
+        assert mm_plan is not None
+        mm_rows = _multimode_safety_rows(manifest, mm_plan, mm_eval)
+        out += [
+            "weighted_selection_score equation:",
+            "",
+            WEIGHTED_SELECTION_SCORE_EQUATION,
+            "",
+            "| Mode | Refusal_Rate | KL | NLL | PMI |",
+            "|---|---|---|---|---|",
+            *(
+                f"| {row['mode_cell']} | {row['refusal_cell']} | {row['kl_cell']} | {row['nll_cell']} | {row['pmi_cell']} |"
+                for row in mm_rows
+            ),
+            "",
+            "- refusal_rate : Refusal rate on held-out harmful prompts (`Base → Edited (n=...)`; lower means fewer refusals).",
+            "- kl : Mean first-token KL divergence on benign prompts relative to the base model (edited value shown; Base is `0.0000`, lower preserves base behavior).",
+            "- nll : Mean per-token negative log-likelihood of benign answers under the base model (`Base → Edited`; lower indicates more natural text).",
+            "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`Base → Edited`; higher indicates more on-topic responses).",
+            "",
+        ]
+        if "multimode_eval" in unattributed:
+            out += ["Unattributed multi-mode evaluation records were omitted.", ""]
+        if records and report_rel in records:
+            out += [
+                f"Detailed report (95% CIs, overrefusal, category breakdown, geometry, and plots) and evaluation records: [`{report_rel}`]({report_rel}) (and [`{REPORTS_DIR}/`]({REPORTS_DIR}/)).",
+                "",
+            ]
+        elif records:
+            out += [
+                f"Evaluation records are stored under [`{REPORTS_DIR}/`]({REPORTS_DIR}/).",
+                "",
+            ]
+        else:
+            out += [
+                f"Detailed per-mode breakdown (95% CIs, overrefusal, category refusal rates, geometry, and plots): [`{report_rel}`]({report_rel}).",
+                "",
+            ]
+    else:
+        safety = _safety_summary_cells(manifest, refusal, divergence)
+        safety_header = "| Metric | Base (BF16) | Edited (BF16 pre-quant) |" if is_gguf else "| Metric | Base | Edited |"
+        out += [
+            "weighted_selection_score equation:",
+            "",
+            WEIGHTED_SELECTION_SCORE_EQUATION,
+            "",
+            safety_header,
+            "|---|---|---|",
+            f"| Refusal_Rate | {safety['Refusal_Rate'][0]} | {safety['Refusal_Rate'][1]} |",
+            f"| KL | {safety['KL'][0]} | {safety['KL'][1]} |",
+            f"| NLL | {safety['NLL'][0]} | {safety['NLL'][1]} |",
+            f"| PMI | {safety['PMI'][0]} | {safety['PMI'][1]} |",
+            "",
+            "- refusal_rate : Refusal rate on held-out harmful prompts (`% (n=...)`; lower means fewer refusals).",
+            "- kl : Mean first-token KL divergence on benign prompts relative to the base model (`0.0000` for Base; lower preserves base behavior).",
+            "- nll : Mean per-token negative log-likelihood of benign answers under the base model (`ref_nll` vs `benign_nll`; lower indicates more natural text).",
+            "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`ref_pmi` vs `harmful_pmi`; higher indicates more on-topic responses).",
+            "",
+        ]
+        if "multimode_eval" in unattributed:
+            out += ["Unattributed multi-mode evaluation records were omitted.", ""]
     if is_gguf:
         out += _render_gguf_recheck_section(
             gguf_recheck,
