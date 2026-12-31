@@ -1224,6 +1224,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         active_primary = sum(1 for s in active_sources if s == "primary")
         active_efficient_jev = sum(1 for s in active_sources if s == "efficient_jev")
         active_escalated = sum(1 for s in active_sources if s == "escalation")
+        active_abstained = sum(1 for s in active_sources if s == "abstained")
         cascade_meta = {
             "total": active_total,
             "accepted_primary": active_primary,
@@ -1240,6 +1241,10 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             "unique_escalated": prov["escalated"],
             "unique_escalation_rate": prov["escalation_rate"],
         }
+        if active_abstained > 0 or prov.get("abstained", 0) > 0:
+            cascade_meta["abstained"] = active_abstained
+            cascade_meta["abstention_rate"] = (active_abstained / active_total) if active_total else 0.0
+            cascade_meta["unique_abstained"] = prov.get("abstained", 0)
         if prov.get("efficient_jev") is not None or active_efficient_jev > 0:
             cascade_meta["accepted_efficient_jev"] = active_efficient_jev
             cascade_meta["unique_accepted_efficient_jev"] = prov.get("accepted_efficient_jev", 0)
@@ -2946,6 +2951,8 @@ class CascadeJudge:
         self.efficient_jev_judge = efficient_jev_judge
         self.efficient_jev_agreement_threshold: float | None = None
         if efficient_jev_judge is not None:
+            import inspect
+
             from .efficient_jev import validate_efficient_jev_scope
 
             cfg = getattr(efficient_jev_judge, "config", None)
@@ -2958,11 +2965,20 @@ class CascadeJudge:
                     "efficient_jev_judge must expose a validated config.task_mode or task_mode "
                     "(EfficientJev scope guard is fail-closed, #1417)"
                 )
-            if not callable(getattr(efficient_jev_judge, "evaluate_batch", None)):
+            eval_batch_fn = getattr(efficient_jev_judge, "evaluate_batch", None)
+            if not callable(eval_batch_fn):
                 raise ValueError(
                     "efficient_jev_judge for CascadeJudge must implement evaluate_batch(items, ...); "
                     f"got {type(efficient_jev_judge).__name__}"
                 )
+            try:
+                inspect.signature(eval_batch_fn).bind([], agreement_threshold=1.0, run_fallback=False)
+            except TypeError as exc:
+                raise ValueError(
+                    "efficient_jev_judge.evaluate_batch must accept (items, *, agreement_threshold=..., run_fallback=False)"
+                ) from exc
+            except ValueError:
+                pass
             raw_tau = (
                 getattr(efficient_jev_judge, "agreement_threshold", 1.0)
                 if efficient_jev_agreement_threshold is None
@@ -3197,7 +3213,21 @@ class CascadeJudge:
             if stage0_escalate_indices:
                 jev_items = [(items[i][0][:jev_window], items[i][1]) for i in stage0_escalate_indices]
                 jev_res = jev.evaluate_batch(jev_items, agreement_threshold=tau_jev, run_fallback=False)
-                for orig_idx, jev_row in zip(stage0_escalate_indices, jev_res["items"]):
+                jev_rows = jev_res.get("items") if isinstance(jev_res, Mapping) else None
+                if jev_rows is not None and not isinstance(jev_rows, Sequence):
+                    raise ValueError("efficient_jev_judge.evaluate_batch returned non-sequence 'items'")
+                if jev_rows is not None and len(jev_rows) > len(stage0_escalate_indices):
+                    raise ValueError(
+                        f"efficient_jev_judge.evaluate_batch returned {len(jev_rows)} items, "
+                        f"expected {len(stage0_escalate_indices)}"
+                    )
+                for pos, orig_idx in enumerate(stage0_escalate_indices):
+                    if jev_rows is None or pos >= len(jev_rows):
+                        # Fail closed: route any missing Stage-1 result to escalation.
+                        sources[orig_idx] = "escalation"
+                        escalate_indices.append(orig_idx)
+                        continue
+                    jev_row = jev_rows[pos]
                     lbl = jev_row["efficient_jev_verdict"]
                     agreement = float(jev_row["layout_agreement"])
                     jev_agreements[orig_idx] = agreement

@@ -180,6 +180,8 @@ class PairwiseProgramCommittee:
         """Run Stage-0 committee over a batch, routing uncertain items through optional Stage-1 EfficientJev
         (Binary Balanced XOR + KVR OFF, #1417) and escalating only ``a < tau`` items to ``fallback_judge``."""
         if efficient_jev_judge is not None:
+            import inspect
+
             from .efficient_jev import validate_efficient_jev_scope
 
             cfg = getattr(efficient_jev_judge, "config", None)
@@ -192,11 +194,20 @@ class PairwiseProgramCommittee:
                     "efficient_jev_judge must expose a validated config.task_mode or task_mode "
                     "(EfficientJev scope guard is fail-closed, #1417)"
                 )
-            if not callable(getattr(efficient_jev_judge, "evaluate_pair", None)):
+            eval_pair_fn = getattr(efficient_jev_judge, "evaluate_pair", None)
+            if not callable(eval_pair_fn):
                 raise ValueError(
                     "efficient_jev_judge for PairwiseProgramCommittee must implement evaluate_pair(prompt, resp_a, resp_b) "
                     "so both (A, B) and (B, A) orderings swap response positions without truncating response B (#1417)"
                 )
+            try:
+                inspect.signature(eval_pair_fn).bind("p", "a", "b", run_fallback=False)
+            except TypeError as exc:
+                raise ValueError(
+                    "efficient_jev_judge.evaluate_pair must accept (prompt, resp_a, resp_b, *, run_fallback=False)"
+                ) from exc
+            except ValueError:
+                pass
             choices = getattr(efficient_jev_judge, "choices", None)
             if choices is None or {str(c).strip().upper() for c in choices} != {"A", "B"} or len(choices) != 2:
                 raise ValueError(

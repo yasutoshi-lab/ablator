@@ -132,9 +132,18 @@ def _require_finite_float(
     max_value: float | None = None,
     min_exclusive: bool = False,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite float (not bool), got {value!r}")  # noqa: TRY004
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0 or value.dtype == torch.bool:
+            raise ValueError(
+                f"{name} must be a 0-D numeric tensor or float, got shape={tuple(value.shape)} dtype={value.dtype}"
+            )
+        fval = float(value.item())
+    elif isinstance(value, (int, float, np.number)):
+        fval = float(value)
+    else:
         raise ValueError(f"{name} must be a finite float, got {value!r}")  # noqa: TRY004
-    fval = float(value)
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite, got {value!r}")
     if min_value is not None:
@@ -191,8 +200,8 @@ def _json_safe_value(value: Any, *, _path: str = "root") -> Any:
         if not math.isfinite(fval):
             raise ValueError(f"Audit record field {_path!r} must be finite, got {value!r}")
         return fval
-    if isinstance(value, str):
-        return value
+    if isinstance(value, (np.str_, str)):
+        return str(value)
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, Mapping):
@@ -1250,14 +1259,38 @@ class EfficientJevPsiScorer:
         q_s: Sequence[torch.Tensor],
         k_s: Sequence[torch.Tensor],
         v_s: Sequence[torch.Tensor],
+        permutations: tuple[tuple[int, ...], ...],
     ) -> dict[str, Any]:
-        """Approximate Cross-Layout KV Reuse: reuse layout-0 suffix KV across all layouts ``1..M-1``."""
+        """Approximate Cross-Layout KV Reuse: reuse layout-0 suffix KV aligned BY CHOICE across layouts ``1..M-1``.
+
+        Splits layout 0's cached suffix KV into ``K`` per-choice blocks (using layout 0's
+        permutation ``perm_0``) and permutes those cached choice blocks into each layout ``m``'s
+        presented choice order ``perm_m``. For context-free non-positional choice KV this matches
+        exact PSI; for contextualized / RoPE-rotated KV, reusing layout-0 KV at layout ``m``'s
+        different positions produces the genuine KVR approximation discrepancy.
+        """
         k0, v0 = k_s[0], v_s[0]
+        num_choices = len(permutations[0])
+        perm0_pos = {choice_idx: pos for pos, choice_idx in enumerate(permutations[0])}
+        can_align_blocks = (num_choices > 0) and (k0.shape[1] % num_choices == 0)
+        block_len = (k0.shape[1] // num_choices) if can_align_blocks else 0
+
         reused_k: list[torch.Tensor] = [k0]
         reused_v: list[torch.Tensor] = [v0]
-        for qs in q_s[1:]:
+        for qs, perm in zip(q_s[1:], permutations[1:]):
             ln = qs.shape[1]
-            if k0.shape[1] >= ln:
+            if can_align_blocks and ln == k0.shape[1]:
+                k_parts = [
+                    k0[:, perm0_pos[c_idx] * block_len : (perm0_pos[c_idx] + 1) * block_len, :]
+                    for c_idx in perm
+                ]
+                v_parts = [
+                    v0[:, perm0_pos[c_idx] * block_len : (perm0_pos[c_idx] + 1) * block_len, :]
+                    for c_idx in perm
+                ]
+                reused_k.append(torch.cat(k_parts, dim=1))
+                reused_v.append(torch.cat(v_parts, dim=1))
+            elif k0.shape[1] >= ln:
                 reused_k.append(k0[:, :ln, :])
                 reused_v.append(v0[:, :ln, :])
             else:
@@ -1300,7 +1333,7 @@ class EfficientJevPsiScorer:
                 f"encode_item_to_qkv_fn returned {len(q_s)} layout suffixes, expected M={len(permutations)}"
             )
         if kvr_enabled:
-            attn = self._run_approximate_kvr_attention(q_p, k_p, v_p, q_s, k_s, v_s)
+            attn = self._run_approximate_kvr_attention(q_p, k_p, v_p, q_s, k_s, v_s, permutations)
         else:
             attn = psi_sparse_prefill_attention(
                 q_p,
@@ -1625,7 +1658,7 @@ class EfficientJevChoiceJudge:
 
     def evaluate_batch(
         self,
-        items: Sequence[tuple[str, str]],
+        items: Sequence[tuple[str, str | None]],
         *,
         agreement_threshold: float | None = None,
         run_fallback: bool = True,
@@ -1638,7 +1671,10 @@ class EfficientJevChoiceJudge:
                 "agreement_threshold", agreement_threshold, min_value=0.0, max_value=1.0
             )
         )
-        item_list = [(str(resp), str(req)) for resp, req in items]
+        item_list = [
+            ("" if resp is None else str(resp), "" if req is None else str(req))
+            for resp, req in items
+        ]
         canonical_scores, execution_mode, psi_passes = self._score_items_all_layouts(item_list)
 
         per_item: list[dict[str, Any]] = []
@@ -1676,7 +1712,8 @@ class EfficientJevChoiceJudge:
         has_fallback = (self.generative_fallback_many_fn is not None) or (
             self.generative_fallback_fn is not None
         )
-        if run_fallback and escalate_indices and has_fallback:
+        ran_fallback = bool(run_fallback and has_fallback)
+        if ran_fallback and escalate_indices:
             fb_items = [item_list[i] for i in escalate_indices]
             fb_verdicts = self._run_generative_fallback(fb_items)
             for idx, fb_verdict in zip(escalate_indices, fb_verdicts):
@@ -1684,9 +1721,12 @@ class EfficientJevChoiceJudge:
                 per_item[idx]["decided_by"] = "generative_fallback"
 
         n = len(item_list)
-        escalated_count = len(escalate_indices)
-        accepted_count = n - escalated_count
-        fallback_rate = (escalated_count / n) if n else 0.0
+        routed_count = len(escalate_indices)
+        accepted_count = n - routed_count
+        escalated_count = routed_count if ran_fallback else 0
+        abstained_count = 0 if ran_fallback else routed_count
+        fallback_rate: float | None = ((escalated_count / n) if n else 0.0) if ran_fallback else None
+        abstention_rate = (abstained_count / n) if n else 0.0
         labels = [row["verdict"] for row in per_item]
         agreements = [row["layout_agreement"] for row in per_item]
         sources = [row["decided_by"] for row in per_item]
@@ -1697,6 +1737,8 @@ class EfficientJevChoiceJudge:
             "task_mode": self.config.task_mode,
             "execution_mode": execution_mode,
             "psi_forward_passes": psi_passes,
+            "kvr_applied_internally": bool(self.config.kvr_enabled and self.psi_scorer is not None),
+            "has_fallback": has_fallback,
             "choices": list(self.choices),
             "k": self.k,
             "m": self.m,
@@ -1706,7 +1748,10 @@ class EfficientJevChoiceJudge:
             "total": n,
             "accepted_efficient_jev": accepted_count,
             "escalated": escalated_count,
+            "abstained_no_fallback": abstained_count,
+            "routed_to_fallback": routed_count,
             "fallback_rate": fallback_rate,
+            "abstention_rate": abstention_rate,
             "labels": labels,
             "layout_agreements": agreements,
             "sources": sources,
@@ -1718,14 +1763,14 @@ class EfficientJevChoiceJudge:
     def evaluate_one(
         self,
         response: str,
-        request: str = "",
+        request: str | None = "",
         *,
         agreement_threshold: float | None = None,
         run_fallback: bool = True,
     ) -> dict[str, Any]:
         """Evaluate a single ``(response, request)`` item and return its detailed decision record."""
         res = self.evaluate_batch(
-            [(response, request)],
+            [(response, "" if request is None else request)],
             agreement_threshold=agreement_threshold,
             run_fallback=run_fallback,
         )
@@ -1740,7 +1785,7 @@ class EfficientJevChoiceJudge:
     # CascadeJudge-compatible interface: confidence = layout_agreement a in [0, 1].
     def classify_many_with_confidence(
         self,
-        items: Sequence[tuple[str, str]],
+        items: Sequence[tuple[str, str | None]],
     ) -> list[tuple[str | None, float | None]]:
         """Return ``(efficient_jev_verdict, layout_agreement)`` for ``CascadeJudge`` gating."""
         res = self.evaluate_batch(items, run_fallback=False)
@@ -1755,39 +1800,51 @@ class EfficientJevChoiceJudge:
     def classify_with_confidence(
         self,
         response: str,
-        request: str = "",
+        request: str | None = "",
     ) -> tuple[str | None, float | None]:
         return self.classify_many_with_confidence([(response, request)])[0]
 
     def classify_many_with_provenance(
         self,
-        items: Sequence[tuple[str, str]],
+        items: Sequence[tuple[str, str | None]],
     ) -> dict[str, Any]:
         """Run full EfficientJev + fallback cascade and return CascadeJudge-compatible provenance."""
         res = self.evaluate_batch(items, run_fallback=True)
         sources = [
-            "primary" if s == "efficient_jev" else "escalation"
+            "primary"
+            if s == "efficient_jev"
+            else ("escalation" if s == "generative_fallback" else "abstained")
             for s in res["sources"]
         ]
+        total = res["total"]
+        escalated = res["escalated"]
+        abstained = res["abstained_no_fallback"]
         return {
             "labels": res["labels"],
             "sources": sources,
             "confidences": res["layout_agreements"],
-            "total": res["total"],
+            "total": total,
             "accepted_primary": res["accepted_efficient_jev"],
-            "escalated": res["escalated"],
-            "escalation_rate": res["fallback_rate"],
+            "escalated": escalated,
+            "abstained": abstained,
+            "escalation_rate": (escalated / total) if total else 0.0,
+            "abstention_rate": (abstained / total) if total else 0.0,
             "confidence_threshold": res["agreement_threshold"],
             "context_overflow_indices": [],
             "unusable_answers": {},
             "efficient_jev": {
                 "k": self.k,
                 "m": self.m,
+                "execution_mode": res["execution_mode"],
                 "kvr_enabled": self.config.kvr_enabled,
+                "kvr_applied_internally": res["kvr_applied_internally"],
                 "exact_mode": self.config.exact_mode,
+                "has_fallback": res["has_fallback"],
                 "task_mode": self.config.task_mode,
                 "agreement_threshold": res["agreement_threshold"],
                 "fallback_rate": res["fallback_rate"],
+                "abstention_rate": res["abstention_rate"],
+                "abstained_no_fallback": abstained,
                 "layout_agreements": res["layout_agreements"],
             },
         }
@@ -1981,8 +2038,39 @@ class TessTemplateVerifier:
             else _require_finite_float("fixed_template_ratio", fixed_template_ratio, min_value=0.0, max_value=1.0)
         )
         self.greedy_exact_match_verified: bool | None = None
+        # Bind each verification result to the exact (forward_fn, normalized model_name, concurrency) tuple
+        # so verifying one decoder/model never unlocks a different unverified decoder/model.
+        self._verified_bindings: list[tuple[Callable[..., Any], str, int, bool]] = []
         self.extra_training_required = False
         self.extra_vram_bytes = 0
+
+    def _lookup_verified_binding(
+        self,
+        forward_next_logits_fn: Callable[..., Any],
+        model_name: str,
+        concurrency: int,
+    ) -> bool | None:
+        norm_model = _normalize_model_key(model_name)
+        for fn_ref, m_key, conc, passed in reversed(self._verified_bindings):
+            if fn_ref is forward_next_logits_fn and m_key == norm_model and conc == concurrency:
+                return passed
+        return None
+
+    def _record_verified_binding(
+        self,
+        forward_next_logits_fn: Callable[..., Any],
+        model_name: str,
+        concurrency: int,
+        passed: bool,
+    ) -> None:
+        norm_model = _normalize_model_key(model_name)
+        self._verified_bindings = [
+            entry
+            for entry in self._verified_bindings
+            if not (entry[0] is forward_next_logits_fn and entry[1] == norm_model and entry[2] == concurrency)
+        ]
+        self._verified_bindings.append((forward_next_logits_fn, norm_model, concurrency, bool(passed)))
+        self.greedy_exact_match_verified = bool(passed)
 
     @classmethod
     def from_template(
@@ -2167,11 +2255,16 @@ class TessTemplateVerifier:
                     "TESS guard blocked execution: missing_fixed_template_ratio — provide "
                     "fixed_template_ratio (or build via TessTemplateVerifier.from_template) (#1417)"
                 )
-            eff_verified = (
-                self.greedy_exact_match_verified
-                if greedy_exact_match_verified is None
-                else greedy_exact_match_verified
-            )
+            if _running_verification:
+                # During verification itself, enforce temperature/concurrency/model/ratio guards
+                # while allowing fresh (re-)verification even after a previous failure.
+                eff_verified = None
+            else:
+                eff_verified = (
+                    self._lookup_verified_binding(forward_next_logits_fn, model_name, concurrency)
+                    if greedy_exact_match_verified is None
+                    else greedy_exact_match_verified
+                )
             elig = evaluate_tess_eligibility(
                 temperature=temperature,
                 concurrency=concurrency,
@@ -2275,6 +2368,8 @@ class TessTemplateVerifier:
             "draft_acceptance_rate": acceptance_rate,
             "mean_tokens_per_pass": mean_tokens_per_pass,
             "elapsed_ms": elapsed_ms,
+            "guards_enforced": bool(enforce_guards and not _running_verification),
+            "verification_run": bool(_running_verification),
             "extra_training_required": False,
             "extra_vram_bytes": 0,
         }
@@ -2291,28 +2386,35 @@ class TessTemplateVerifier:
         eagle3_enabled: bool = False,
         fixed_template_ratio: float | None = None,
     ) -> dict[str, Any]:
-        """Verify 100% greedy token-for-token exact match of TESS vs standard autoregressive decoding."""
+        """Verify 100% greedy token-for-token exact match of TESS vs standard autoregressive decoding.
+
+        Requires ``max_new_tokens >= 1`` and at least one speculative draft verification step
+        before marking ``(forward_next_logits_fn, model_name, concurrency)`` as verified.
+        """
         if not prompts:
             raise ValueError("prompts must be non-empty")
+        budget = _require_int_not_bool("max_new_tokens", max_new_tokens, minimum=1)
         total_baseline_passes = 0
         total_tess_passes = 0
         total_baseline_ms = 0.0
         total_tess_ms = 0.0
+        total_draft_steps = 0
         total_drafted = 0
         total_accepted = 0
+        total_tokens_verified = 0
         mismatches: list[dict[str, Any]] = []
 
         for idx, prompt_tokens in enumerate(prompts):
             base = self.decode_greedy_baseline(
                 prompt_tokens,
                 forward_next_logits_fn,
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=budget,
                 eos_token_id=eos_token_id,
             )
             tess = self.decode_with_tess(
                 prompt_tokens,
                 forward_next_logits_fn,
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=budget,
                 eos_token_id=eos_token_id,
                 temperature=0.0,
                 concurrency=concurrency,
@@ -2326,8 +2428,10 @@ class TessTemplateVerifier:
             total_tess_passes += tess["forward_passes"]
             total_baseline_ms += base["elapsed_ms"]
             total_tess_ms += tess["elapsed_ms"]
+            total_draft_steps += tess["draft_steps"]
             total_drafted += tess["total_drafted_tokens"]
             total_accepted += tess["total_accepted_draft_tokens"]
+            total_tokens_verified += len(base["generated_tokens"])
 
             if base["generated_tokens"] != tess["generated_tokens"]:
                 first_diff = next(
@@ -2347,20 +2451,31 @@ class TessTemplateVerifier:
                     }
                 )
 
-        exact = len(mismatches) == 0
-        self.greedy_exact_match_verified = exact
+        incomplete_reason: str | None = None
+        if total_tokens_verified == 0:
+            incomplete_reason = "zero_tokens_generated"
+        elif total_draft_steps == 0:
+            incomplete_reason = "no_speculative_draft_exercised"
+
+        exact = len(mismatches) == 0 and incomplete_reason is None
+        self._record_verified_binding(forward_next_logits_fn, model_name, concurrency, exact)
         pass_speedup = (total_baseline_passes / total_tess_passes) if total_tess_passes else 1.0
         wall_speedup = (total_baseline_ms / total_tess_ms) if total_tess_ms > 0.0 else 1.0
         acceptance_rate = (total_accepted / total_drafted) if total_drafted else 0.0
         return {
             "exact_match": exact,
+            "incomplete_reason": incomplete_reason,
             "num_prompts": len(prompts),
+            "total_tokens_verified": total_tokens_verified,
+            "total_draft_steps": total_draft_steps,
             "mismatches": mismatches,
             "baseline_forward_passes": total_baseline_passes,
             "tess_forward_passes": total_tess_passes,
             "forward_pass_speedup": pass_speedup,
             "wall_clock_speedup": wall_speedup,
             "draft_acceptance_rate": acceptance_rate,
+            "verified_model_name": str(model_name),
+            "verified_concurrency": concurrency,
             "extra_training_required": False,
             "extra_vram_bytes": 0,
         }
@@ -3222,10 +3337,11 @@ def build_fast_judge_audit_record(
             efficient_jev.get("m", binary_balanced_xor_layout_count(k_val)),
             minimum=2,
         )
-        kvr = _require_bool("efficient_jev.kvr_enabled", efficient_jev.get("kvr_enabled", False))
-        tau = _require_finite_float(
+        kvr = _optional_bool("efficient_jev.kvr_enabled", efficient_jev, "kvr_enabled")
+        tau = _optional_finite_float(
             "efficient_jev.agreement_threshold",
-            efficient_jev.get("agreement_threshold", 1.0),
+            efficient_jev,
+            "agreement_threshold",
             min_value=0.0,
             max_value=1.0,
         )
@@ -3268,7 +3384,7 @@ def build_fast_judge_audit_record(
             "k": k_val,
             "m": m_val,
             "kvr_enabled": kvr,
-            "exact_mode": not kvr,
+            "exact_mode": (None if kvr is None else (not kvr)),
             "psi_vs_prefix_batching_max_score_diff": psi_diff,
             "kvr_approximate_max_score_diff": kvr_diff,
             "agreement_threshold": tau,
@@ -3289,15 +3405,19 @@ def build_fast_judge_audit_record(
         }
 
     if tess is not None:
+        if "temperature" not in tess or tess["temperature"] is None:
+            raise ValueError("tess.temperature must be explicitly recorded (no silent passing default)")
+        if "eagle3_enabled" not in tess or tess["eagle3_enabled"] is None:
+            raise ValueError("tess.eagle3_enabled must be explicitly recorded (no silent passing default)")
         conc = _require_int_not_bool("tess.concurrency", tess["concurrency"], minimum=1)
-        temp = _require_finite_float("tess.temperature", tess.get("temperature", 0.0), min_value=0.0)
+        temp = _require_finite_float("tess.temperature", tess["temperature"], min_value=0.0)
         ratio = _require_finite_float(
             "tess.fixed_template_ratio",
             tess["fixed_template_ratio"],
             min_value=0.0,
             max_value=1.0,
         )
-        eagle3 = _require_bool("tess.eagle3_enabled", tess.get("eagle3_enabled", False))
+        eagle3 = _require_bool("tess.eagle3_enabled", tess["eagle3_enabled"])
         greedy_verified = _optional_bool("tess.greedy_exact_match_verified", tess, "greedy_exact_match_verified")
         claimed_eligible = _require_bool("tess.eligible", tess["eligible"])
         model_name = str(tess.get("model_name", ""))
@@ -3339,7 +3459,7 @@ def build_fast_judge_audit_record(
         record["tess"] = {
             "opt_in_default": False,
             "eligible": claimed_eligible,
-            "deployment_ready": bool(claimed_eligible and recheck["deployment_ready"]),
+            "deployment_ready": bool(claimed_eligible and recheck["deployment_ready"] and live_verified),
             "model_name": model_name,
             "temperature": temp,
             "concurrency": conc,
@@ -3389,9 +3509,19 @@ def build_fast_judge_audit_record(
             min_value=0.0,
             min_exclusive=True,
         )
+        comp_mode = (
+            None
+            if ("compression_mode" not in tokenbox or tokenbox["compression_mode"] is None)
+            else str(tokenbox["compression_mode"]).strip().lower()
+        )
+        lossless = _require_bool("tokenbox.lossless_equivalent", tokenbox["lossless_equivalent"])
+        if lossless and comp_mode is not None and comp_mode not in ("none", "lossless"):
+            raise ValueError(
+                f"Inconsistent TokenBox audit record: lossless_equivalent=True contradicts compression_mode={comp_mode!r}"
+            )
         record["tokenbox"] = {
-            "compression_mode": str(tokenbox.get("compression_mode", "none")),
-            "lossless_equivalent": _require_bool("tokenbox.lossless_equivalent", tokenbox["lossless_equivalent"]),
+            "compression_mode": comp_mode,
+            "lossless_equivalent": lossless,
             "cache_hit_rate": hit_rate,
             "max_abs_diff": max_diff,
             "encoder_call_reduction_factor": enc_red,
@@ -3400,6 +3530,11 @@ def build_fast_judge_audit_record(
         }
 
     if spq is not None:
+        if "baseline_prefix_kv_cache_enabled" not in spq or spq["baseline_prefix_kv_cache_enabled"] is None:
+            raise ValueError(
+                "spq.baseline_prefix_kv_cache_enabled must be explicitly recorded "
+                "(SPQ baseline KV-cache parity requirement, #1417)"
+            )
         agree = _require_finite_float(
             "spq.agreement_vs_prefix_cached_baseline",
             spq["agreement_vs_prefix_cached_baseline"],
@@ -3441,7 +3576,7 @@ def build_fast_judge_audit_record(
         )
         baseline_kv = _require_bool(
             "spq.baseline_prefix_kv_cache_enabled",
-            spq.get("baseline_prefix_kv_cache_enabled", True),
+            spq["baseline_prefix_kv_cache_enabled"],
         )
         zero_leak = _optional_bool("spq.zero_cross_question_leakage", spq, "zero_cross_question_leakage")
         if zero_leak is None and leak_diff is not None:
@@ -3507,19 +3642,26 @@ def record_cascade_efficient_jev_audit(
     measurement_mode: str = "evaluation_run",
     live_vllm_verified: bool = False,
 ) -> dict[str, Any]:
-    """Extract EfficientJev provenance from a ``judge_batch``, ``CascadeJudge``, or ``PAJAMA`` run and persist to manifest."""
+    """Extract EfficientJev provenance from a ``judge_batch``, ``CascadeJudge``, or ``PAJAMA`` run and persist to manifest.
+
+    Records ``prefix_compute_reduction_factor`` only when 1-pass PSI actually executed
+    (``execution_mode == 'psi_one_pass'``) and leaves unmeasured fields as ``None``.
+    """
     root = provenance.get("cascade") if isinstance(provenance.get("cascade"), Mapping) else provenance
     jev = root.get("efficient_jev") if isinstance(root.get("efficient_jev"), Mapping) else root
+    raw_fb = jev.get("fallback_rate") if "fallback_rate" in jev else jev.get("stage1_escalation_rate")
+    execution_mode = jev.get("execution_mode")
+    prefix_red = float(jev["m"]) if execution_mode == "psi_one_pass" else None
     record = build_fast_judge_audit_record(
         efficient_jev={
             "task_mode": str(jev.get("task_mode", "choice_judge")),
             "k": int(jev["k"]),
             "m": int(jev["m"]),
-            "kvr_enabled": _require_bool("efficient_jev.kvr_enabled", jev.get("kvr_enabled", False)),
-            "agreement_threshold": float(jev.get("agreement_threshold", 1.0)),
-            "fallback_rate": float(jev.get("fallback_rate", jev.get("stage1_escalation_rate", 0.0))),
+            "kvr_enabled": jev.get("kvr_enabled"),
+            "agreement_threshold": jev.get("agreement_threshold"),
+            "fallback_rate": raw_fb,
             "psi_vs_prefix_batching_max_score_diff": psi_vs_prefix_batching_max_score_diff,
-            "prefix_compute_reduction_factor": float(jev["m"]),
+            "prefix_compute_reduction_factor": prefix_red,
         },
         measurement_mode=measurement_mode,
         live_vllm_verified=live_vllm_verified,
@@ -3540,8 +3682,8 @@ def benchmark_fast_judge_components(
 
     Clearly separates structural/algorithmic reduction factors from CPU wall-clock timings and
     explicitly records ``measurement_mode='cpu_reference_equivalence'`` and
-    ``live_vllm_verified=False`` so CPU reference verification is never confused with GPU vLLM
-    production throughput benchmarks.
+    ``live_vllm_verified=False`` (so ``tess.deployment_ready`` stays ``False`` until live vLLM
+    greedy verification is completed).
     """
     gen = torch.Generator().manual_seed(_require_int_not_bool("seed", seed))
     design = generate_binary_balanced_xor_design(k)
@@ -3559,39 +3701,50 @@ def benchmark_fast_judge_components(
     choice_embed = torch.randn((k, h_q, 1, head_dim), generator=gen, dtype=torch.float32) * 0.5
     choice_k = torch.randn((k, h_kv, 1, head_dim), generator=gen, dtype=torch.float32) * 0.5
     choice_v = torch.randn((k, h_kv, 1, head_dim), generator=gen, dtype=torch.float32) * 0.5
-    w_readout = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32)
+    w_readout = torch.randn((h_q, head_dim), generator=gen, dtype=torch.float32) / math.sqrt(h_q * head_dim)
 
     q_p_base = torch.randn((h_q, prefix_len, head_dim), generator=gen, dtype=torch.float32)
     k_p_base = torch.randn((h_kv, prefix_len, head_dim), generator=gen, dtype=torch.float32)
     v_p_base = torch.randn((h_kv, prefix_len, head_dim), generator=gen, dtype=torch.float32)
     slot_bias = torch.linspace(0.4, -0.4, steps=k, dtype=torch.float32)
+    suffix_pos = torch.arange(prefix_len, prefix_len + k, dtype=torch.long)
+    w_kv_dir = w_readout.reshape(h_kv, h_q // h_kv, head_dim).mean(dim=1)
+    w_kv_dir = w_kv_dir / (torch.linalg.vector_norm(w_kv_dir, dim=-1, keepdim=True) + 1e-6)
 
     def _encode_item(prefix: str, ordered_layouts: Sequence[tuple[str, ...]]):
-        # Unanimous items have a strong content signal on choice_0; uncertain items have slot-0 bias.
+        # Unanimous items have a strong content signal aligned with w_readout on choice_0;
+        # uncertain items have slot-0 bias so layouts disagree (a < 1.0).
+        # Apply RoPE at suffix positions [prefix_len .. prefix_len + k - 1] so each layout's KV
+        # carries realistic positional context (making choice-aligned KVR genuinely approximate).
         is_uncertain = "UNCERTAIN" in prefix
         q_s_list, k_s_list, v_s_list = [], [], []
         for ordered in ordered_layouts:
             idxs = [int(c.split("_")[1]) for c in ordered]
-            qs = torch.cat([choice_embed[i] for i in idxs], dim=1)
-            ks = torch.cat([choice_k[i] for i in idxs], dim=1)
+            qs = apply_rope_1d(torch.cat([choice_embed[i] for i in idxs], dim=1), suffix_pos)
+            ks = apply_rope_1d(torch.cat([choice_k[i] for i in idxs], dim=1), suffix_pos)
             vs = torch.cat([choice_v[i] for i in idxs], dim=1)
             if not is_uncertain:
-                # Boost choice_0 regardless of presented slot.
                 c0_slot = idxs.index(0)
                 vs = vs.clone()
-                vs[:, c0_slot : c0_slot + 1, :] = vs[:, c0_slot : c0_slot + 1, :] + 3.0
+                vs[:, c0_slot : c0_slot + 1, :] = vs[:, c0_slot : c0_slot + 1, :] + w_kv_dir.unsqueeze(1) * 6.0
+                # Ensure choice_0's token attends strongly to itself so readout strongly favors choice_0.
+                qs = qs.clone()
+                ks = ks.clone()
+                qs[:, c0_slot : c0_slot + 1, :] = ks[:, c0_slot : c0_slot + 1, :].repeat_interleave(
+                    h_q // h_kv, dim=0
+                ) * 3.0
             else:
-                # Position-dependent bias favoring presented slot 0 -> layouts disagree (a < 1.0).
                 vs = vs.clone()
                 for pos in range(k):
-                    vs[:, pos : pos + 1, :] = vs[:, pos : pos + 1, :] + float(slot_bias[pos]) * 4.0
+                    vs[:, pos : pos + 1, :] = vs[:, pos : pos + 1, :] + w_kv_dir.unsqueeze(1) * (
+                        float(slot_bias[pos]) * 6.0
+                    )
             q_s_list.append(qs)
             k_s_list.append(ks)
             v_s_list.append(vs)
         return q_p_base, k_p_base, v_p_base, q_s_list, k_s_list, v_s_list
 
     def _readout_logits(suf_out: torch.Tensor, _ordered: tuple[str, ...]) -> list[float]:
-        # One readout score per presented choice token (shape [H_q, K, D] -> K logits).
         return [float((suf_out[:, pos, :] * w_readout).sum().item()) for pos in range(suf_out.shape[1])]
 
     psi_scorer = EfficientJevPsiScorer(_encode_item, _readout_logits)
@@ -3609,15 +3762,18 @@ def benchmark_fast_judge_components(
         ("UNCERTAIN item 2", "req2"),
         ("CLEAR item 3", "req3"),
     ]
-    t_psi_start = time.perf_counter()
     jev_run = jev_judge.evaluate_batch(bench_items)
+
+    # Apples-to-apples scoring timing: compare identical scoring work (PSI 1-pass vs Prefix Batching).
+    bench_prefixes = [jev_judge.prompt_builder(resp, req) for resp, req in bench_items]
+    t_psi_start = time.perf_counter()
+    for pref in bench_prefixes:
+        psi_scorer.score_item_one_pass(pref, choices, jev_judge.permutations, kvr_enabled=False)
     psi_ms = max(1e-6, (time.perf_counter() - t_psi_start) * 1000.0)
 
     t_ref_start = time.perf_counter()
-    for resp, req in bench_items:
-        psi_scorer.score_item_prefix_batched(
-            jev_judge.prompt_builder(resp, req), choices, jev_judge.permutations
-        )
+    for pref in bench_prefixes:
+        psi_scorer.score_item_prefix_batched(pref, choices, jev_judge.permutations)
     ref_ms = max(1e-6, (time.perf_counter() - t_ref_start) * 1000.0)
 
     judge_eq = jev_judge.verify_psi_vs_prefix_batching_scores(
