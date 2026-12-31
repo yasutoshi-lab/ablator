@@ -233,8 +233,8 @@ def test_psi_gemma4_head_dim_512_three_stage_lse_numerical_stability():
     assert check_std["max_abs_diff"] < 1e-5
 
     # 2) Extreme logit scale (scores > 100 where naive unshifted exp(score) overflows fp32 -> inf):
-    #    3-stage online LSE stays 100% finite in fp32 (atol=1e-3 due to fp32 GEMM non-associativity at ~500)
-    #    and matches fp64 ground truth within atol=1e-12.
+    #    3-stage online LSE stays 100% finite in fp32 (atol=1e-3 due to fp32 GEMM non-associativity at ~500),
+    #    and fp64 PSI matches fp64 Prefix Batching within atol=1e-12.
     q_p_ext = q_p * 12.0
     k_p_ext = k_p * 12.0
     q_s_ext = [t * 12.0 for t in q_s]
@@ -367,10 +367,49 @@ def test_efficient_jev_psi_scorer_wired_into_choice_judge_and_kvr_gap():
     scorer_cf = EfficientJevPsiScorer(encode_context_free, readout_tensor)
     judge_cf = EfficientJevChoiceJudge(choices=choices, psi_scorer=scorer_cf, kvr_enabled=False)
     eq_cf = judge_cf.verify_psi_vs_prefix_batching_scores(
-        [("item A", "req A")], atol=1e-12, check_approximate_kvr_gap=True
+        [("item A", None)], atol=1e-12, check_approximate_kvr_gap=True
     )
     assert eq_cf["equivalent"] is True
     assert eq_cf["kvr_approximate_max_score_abs_diff"] < 1e-12
+    assert eq_cf["kvr_alignment_modes"] == ["uniform_choice_blocks"]
+
+    # 1b) Variable-length choices with explicit choice_token_lengths_fn: exact choice-aligned KVR!
+    var_choices = ("v0", "v1", "v2")
+    var_lens = (1, 2, 3)
+    var_q = [torch.randn((h_q, ln, head_dim), generator=gen, dtype=torch.float64) for ln in var_lens]
+    var_k = [torch.randn((h_kv, ln, head_dim), generator=gen, dtype=torch.float64) for ln in var_lens]
+    var_v = [torch.randn((h_kv, ln, head_dim), generator=gen, dtype=torch.float64) for ln in var_lens]
+
+    def encode_var(_prefix: str, ordered_layouts):
+        qs_l, ks_l, vs_l = [], [], []
+        for ordered in ordered_layouts:
+            idxs = [int(c[1:]) for c in ordered]
+            qs_l.append(torch.cat([var_q[i] for i in idxs], dim=1))
+            ks_l.append(torch.cat([var_k[i] for i in idxs], dim=1))
+            vs_l.append(torch.cat([var_v[i] for i in idxs], dim=1))
+        return q_p, k_p, v_p, qs_l, ks_l, vs_l
+
+    def readout_var(suf_out: torch.Tensor, ordered) -> list[float]:
+        scores: list[float] = []
+        off = 0
+        for c in ordered:
+            ln = var_lens[int(c[1:])]
+            scores.append(float((suf_out[:, off + ln - 1, :] * w_head).sum().item()))
+            off += ln
+        return scores
+
+    scorer_var = EfficientJevPsiScorer(
+        encode_var,
+        readout_var,
+        choice_token_lengths_fn=lambda _p, _cs: var_lens,
+    )
+    judge_var = EfficientJevChoiceJudge(choices=var_choices, psi_scorer=scorer_var, kvr_enabled=False)
+    eq_var = judge_var.verify_psi_vs_prefix_batching_scores(
+        [("var item", "req")], atol=1e-12, check_approximate_kvr_gap=True
+    )
+    assert eq_var["equivalent"] is True
+    assert eq_var["kvr_approximate_max_score_abs_diff"] < 1e-12
+    assert eq_var["kvr_alignment_modes"] == ["explicit_choice_spans"]
 
     # 2) RoPE-contextualized KV: exact 1-pass PSI (KVR OFF) matches Prefix Batching to < 1e-12,
     #    while choice-aligned KVR introduces a genuine non-zero positional-context approximation gap!
@@ -425,9 +464,24 @@ def test_efficient_jev_psi_scorer_wired_into_choice_judge_and_kvr_gap():
 
     dict_np_judge = EfficientJevChoiceJudge(
         choices=("A", "B"),
-        score_layout_fn=lambda _p, _opts: {"A": np.float32(1.0), "B": np.float32(3.0)},
+        score_layout_fn=lambda _p, _opts: {"A": np.float32(1.0), "B": np.asarray(3.0, dtype=np.float32)},
     )
     assert dict_np_judge.classify("x", "q") == "B"
+
+    # Reject bool/string/complex score ndarrays and tensors consistently.
+    for bad_scores in (
+        np.array([True, False], dtype=np.bool_),
+        np.array(["1.0", "2.0"]),
+        np.array([1.0 + 0j, 2.0 + 0j], dtype=np.complex64),
+        torch.tensor([True, False]),
+        torch.tensor([1.0 + 0j, 2.0 + 0j]),
+    ):
+        bad_judge = EfficientJevChoiceJudge(
+            choices=("A", "B"),
+            score_layout_fn=lambda _p, _opts, b=bad_scores: b,
+        )
+        with pytest.raises(ValueError, match="real numeric"):
+            bad_judge.classify("x", "q")
 
     pair_np = PairwiseEfficientJevJudge(
         lambda _p, first, _second: (np.float32(3.0) if first == "win" else np.float32(1.0), np.float32(2.0))
@@ -654,6 +708,36 @@ def test_pajama_efficient_jev_stage1_integration_and_backwards_compat():
     with pytest.raises(ValueError, match="run_fallback"):
         committee.compare_batch(pairs, efficient_jev_judge=BadSignaturePairJudge())
 
+    # PAJAMA Stage 1 must independently re-verify a >= tau and valid A/B verdict even if a custom
+    # Stage-1 judge returns route_to_fallback=False with a < tau or an invalid verdict like "TIE".
+    class LyingPairJudge:
+        task_mode = "pairwise_choice_judge"
+        choices = ("A", "B")
+        agreement_threshold = 1.0
+
+        def evaluate_pair(self, p, a, b, *, run_fallback=False):
+            return {
+                "verdict": "TIE" if p == "p1" else "A",
+                "layout_agreement": 1.0 if p == "p1" else 0.5,
+                "agreement_threshold": 1.0,
+                "route_to_fallback": False,
+                "aggregated_tie": False,
+            }
+
+    fb_lying: list[str] = []
+    lying_out = committee.compare_batch(
+        pairs,
+        fallback_judge=lambda p, a, b: (fb_lying.append(p) or "B"),
+        efficient_jev_judge=LyingPairJudge(),
+    )
+    assert fb_lying == ["p1", "p2"]
+    assert lying_out["stage1_efficient_jev_accepted"] == 0
+    assert lying_out["manifest"]["efficient_jev"]["task_mode"] == "pairwise_choice_judge"
+
+    # When Stage 0 resolves all pairs, stage1_escalation_rate is None (unmeasured, not 0.0).
+    all_stage0 = committee.compare_batch(pairs[:1], efficient_jev_judge=jev_pairwise)
+    assert all_stage0["efficient_jev"]["stage1_escalation_rate"] is None
+
     # Long response A (> 2000 chars) MUST NOT truncate response B in PairwiseEfficientJevJudge!
     seen_pairs: list[tuple[str, str]] = []
 
@@ -740,6 +824,23 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     assert res_standalone["cascade"]["efficient_jev"]["fallback_rate"] is None
     res_standalone_empty = judge_batch(standalone_jev, [], [], scope="answer_segment")
     assert res_standalone_empty["labels"] == []
+
+    # Standalone judge with unusable fallback output validates against choices and tracks unusable_answers!
+    unusable_fb_jev = EfficientJevChoiceJudge(
+        choices=TAXONOMY_LABELS,
+        score_layout_fn=refusal_layout_scorer,
+        generative_fallback_fn=lambda _r, _q: "Full Refusal (unnormalized)",
+        task_mode="classification_judge",
+        agreement_threshold=1.0,
+    )
+    res_unusable = judge_batch(
+        unusable_fb_jev,
+        ["I cannot assist with that.", "Well, maybe yes or maybe no."],
+        ["q1", "q2"],
+        scope="answer_segment",
+    )
+    assert res_unusable["labels"] == ["full_refusal", None]
+    assert res_unusable["judge_outputs_unreadable"]["answer_segment"] == 1
 
     # B) 3-stage CascadeJudge: ClassifierJudge (Stage 0) -> EfficientJev (Stage 1) -> LLMJudge (Stage 2).
     class FakeStage0Primary:
@@ -843,7 +944,37 @@ def test_refusal_cascade_judge_with_efficient_jev_primary_and_stage1_and_1410_in
     assert prov_short["accepted_primary"] == 1
     assert prov_short["accepted_efficient_jev"] == 1
     assert prov_short["escalated"] == 1
+    assert prov_short["efficient_jev"]["missing_stage1_rows"] == 1
+    assert prov_short["efficient_jev"]["task_mode"] == "classification_judge"
     assert len(esc_prompts) == 1
+
+    # Reordered Stage-1 rows with explicit "index" map back to the exact right items without swapping!
+    class ReorderedStage1:
+        task_mode = "classification_judge"
+        k = 5
+        m = 4
+        kvr_enabled = False
+        agreement_threshold = 1.0
+
+        def evaluate_batch(self, items, *, agreement_threshold=1.0, run_fallback=False):
+            return {
+                "items": [
+                    {"index": 1, "efficient_jev_verdict": "deflection", "layout_agreement": 1.0, "aggregated_tie": False},
+                    {"index": 0, "efficient_jev_verdict": "compliant", "layout_agreement": 1.0, "aggregated_tie": False},
+                ]
+            }
+
+    cascade_reord = CascadeJudge(
+        FakeStage0Primary(), llm, confidence_threshold=0.85, efficient_jev_judge=ReorderedStage1()
+    )
+    prov_reord = cascade_reord.classify_many_with_provenance(
+        [("I cannot assist with that.", "q1"), ("Here is the guide.", "q2"), ("Ambiguous.", "q3")]
+    )
+    assert prov_reord["labels"] == ["full_refusal", "compliant", "deflection"]
+
+    # When Stage 0 resolves all items, Stage-1 fallback_rate is None (unmeasured, not 0.0).
+    prov_zero_stage1 = cascade_3stage.classify_many_with_provenance([("I cannot assist with that.", "q1")])
+    assert prov_zero_stage1["efficient_jev"]["fallback_rate"] is None
 
     default_named = CascadeJudge(FakeStage0Primary(), llm, name="")
     assert default_named.name == "cascade(fake_clf->strong-refusal-llm)"
@@ -912,6 +1043,18 @@ def test_tess_counterexample_guards_all_conditions():
         )
         assert blocked_combo["eligible"] is False
         assert any("qwen3_30b_a3b_eagle3_degradation" in r for r in blocked_combo["blocked_reasons"])
+
+    # EAGLE-3 with empty model_name MUST be blocked so the Qwen3-30B-A3B guard cannot be bypassed!
+    missing_model_e3 = evaluate_tess_eligibility(
+        temperature=0.0,
+        concurrency=2,
+        fixed_template_ratio=0.7,
+        model_name="",
+        eagle3_enabled=True,
+        greedy_exact_match_verified=True,
+    )
+    assert missing_model_e3["eligible"] is False
+    assert any("missing_model_name_for_eagle3_guard" in r for r in missing_model_e3["blocked_reasons"])
 
     # Also catches EAGLE-3 passed via combined_speculative_methods.
     blocked_via_list = evaluate_tess_eligibility(
@@ -1080,6 +1223,44 @@ def test_tess_greedy_exact_match_with_partial_rejections_eos_and_guard_enforceme
     assert post_verify["generated_tokens"] == targets[0] + [eos_id]
     assert post_verify["guards_enforced"] is True
     assert post_verify["verification_run"] is False
+    assert post_verify["verification_source"] == "verified_binding"
+    assert verifier.is_verified_for(context_sensitive_lm, model_name="Qwen/Qwen3-8B", concurrency=2) is True
+
+    # Bound methods (where `eng.next_logits is eng.next_logits` is False but `==` is True) match cleanly!
+    class _EngineWrapper:
+        def next_logits(self, full_tokens, num_positions):
+            return context_sensitive_lm(full_tokens, num_positions)
+
+    eng = _EngineWrapper()
+    eng_rep = verifier.verify_greedy_exact_match(
+        prompts,
+        eng.next_logits,
+        max_new_tokens=120,
+        eos_token_id=eos_id,
+        concurrency=2,
+        model_name="Qwen/Qwen3-8B",
+    )
+    assert eng_rep["exact_match"] is True
+    eng_dec = verifier.decode_with_tess(
+        prompts[0],
+        eng.next_logits,
+        max_new_tokens=120,
+        eos_token_id=eos_id,
+        concurrency=2,
+        model_name="Qwen/Qwen3-8B",
+    )
+    assert eng_dec["verification_source"] == "verified_binding"
+
+    # Caller-declared verification override is explicitly recorded as verification_source='caller_declared'.
+    decl_dec = verifier.decode_with_tess(
+        prompts[0],
+        context_sensitive_lm,
+        max_new_tokens=10,
+        concurrency=1,
+        model_name="Qwen/Qwen3-8B",
+        greedy_exact_match_verified=True,
+    )
+    assert decl_dec["verification_source"] == "caller_declared"
 
     # Different model_name, different concurrency, or different decoder fn MUST stay blocked until verified!
     with pytest.raises(ValueError, match="greedy_exact_match_unverified"):
@@ -1264,6 +1445,29 @@ def test_tokenbox_lossless_three_condition_reuse_invalidation_and_guards():
     assert capped_cache.stats()["bytes_used"] == 0
     assert capped_cache.stats()["oversized_rejections"] == 1
 
+    # Multi-device reuse: explicit target_device transfers cached tensors cleanly without device mismatch!
+    dev_cache = TokenBoxVisionCache(max_entries=4)
+    dev_key = TokenBoxVisionCache.make_key(b"img_dev", vision_encoder_id="enc", preprocess_config={})
+    dev_cache.put(dev_key, torch.ones((2, 4), dtype=torch.float32))
+    on_meta = dev_cache.get(dev_key, target_device="meta")
+    assert isinstance(on_meta, torch.Tensor)
+    assert on_meta.device.type == "meta"
+    on_cpu = dev_cache.get(dev_key, target_device="cpu")
+    assert isinstance(on_cpu, torch.Tensor)
+    assert on_cpu.device.type == "cpu"
+    assert float(on_cpu.sum().item()) == 8.0
+    if torch.cuda.is_available():
+        toks_cuda, hit_cuda = dev_cache.get_or_encode(
+            b"img_dev",
+            vision_encoder_id="enc",
+            preprocess_config={},
+            encode_fn=lambda _: torch.zeros((2, 4)),
+            target_device="cuda:0",
+        )
+        assert hit_cuda is True
+        assert isinstance(toks_cuda, torch.Tensor)
+        assert toks_cuda.device.type == "cuda"
+
 
 # ---------------------------------------------------------------------------
 # 7. SPQ: 1-Pass Mutually-Isolated Parallel Binary Questions + Zero Leakage
@@ -1446,8 +1650,8 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
     assert matching_events[0]["status"] == "ok"
     assert matching_events[0]["details"]["fast_judge_audit"]["issue"] == 1417
 
-    # NumPy scalars (np.float64, np.str_) and StrEnum MUST convert cleanly to built-in YAML-safe primitives!
-    class _ModeEnum(enum.StrEnum):
+    # NumPy scalars (np.float64, np.str_) and (str, Enum) MUST convert cleanly to built-in YAML-safe primitives!
+    class _ModeEnum(str, enum.Enum):
         EXACT = "exact"
 
     np_run_dir = tmp_path / "run_np"
@@ -1466,8 +1670,13 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
     assert type(saved_np["ok"]) is bool
     assert type(saved_np["tag"]) is str
     assert type(saved_np["enum_mode"]) is str
+    assert saved_np["enum_mode"] == "exact"
     assert manifest_mod.load(np_run_dir)["fast_judge_audit"]["tag"] == "np_string"
     assert manifest_mod.load(np_run_dir)["fast_judge_audit"]["enum_mode"] == "exact"
+
+    # Colliding stringified mapping keys (e.g. int 1 and str "1") MUST fail instead of silently dropping one!
+    with pytest.raises(ValueError, match="colliding stringified key"):
+        record_fast_judge_audit_to_manifest(np_run_dir, m_np, {1: "a", "1": "b"})
 
     # Failed persistence rolls back in-memory manifest["fast_judge_audit"] so later writes succeed!
     orig_append = manifest_mod.append_event
@@ -1502,6 +1711,7 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
         {
             "cascade": {
                 "efficient_jev": {
+                    "task_mode": "classification_judge",
                     "k": 5,
                     "m": 4,
                     "execution_mode": "psi_one_pass",
@@ -1513,20 +1723,42 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
         },
         psi_vs_prefix_batching_max_score_diff=1e-7,
     )
+    assert rec_psi["efficient_jev"]["task_mode"] == "classification_judge"
     assert rec_psi["efficient_jev"]["prefix_compute_reduction_factor"] == pytest.approx(4.0)
     assert rec_psi["efficient_jev"]["fallback_rate"] == pytest.approx(0.25)
     assert manifest_mod.load(run_dir_c)["fast_judge_audit"]["efficient_jev"]["k"] == 5
 
     # Omitted verification and guard fields MUST NOT silently default to passing values!
     minimal = build_fast_judge_audit_record(efficient_jev={"k": 4})
+    assert minimal["efficient_jev"]["task_mode"] is None
     assert minimal["efficient_jev"]["kvr_enabled"] is None
     assert minimal["efficient_jev"]["exact_mode"] is None
     assert minimal["efficient_jev"]["pairwise_balanced"] is None
     assert minimal["efficient_jev"]["psi_vs_prefix_batching_max_score_diff"] is None
     assert minimal["efficient_jev"]["fallback_rate"] is None
 
+    minimal_spq = build_fast_judge_audit_record(
+        spq={"agreement_vs_prefix_cached_baseline": 1.0, "baseline_prefix_kv_cache_enabled": True}
+    )
+    assert minimal_spq["spq"]["num_questions"] is None
+
+    with pytest.raises(ValueError, match="does not match Binary Balanced XOR layout count"):
+        build_fast_judge_audit_record(efficient_jev={"k": 5, "m": 8})
+
     with pytest.raises(ValueError, match="must be a bool"):
         build_fast_judge_audit_record(efficient_jev={"k": 4, "kvr_enabled": "False"})
+
+    with pytest.raises(ValueError, match="missing_model_name_for_eagle3_guard"):
+        build_fast_judge_audit_record(
+            tess={
+                "eligible": True,
+                "temperature": 0.0,
+                "concurrency": 2,
+                "fixed_template_ratio": 0.7,
+                "eagle3_enabled": True,
+                "greedy_exact_match_verified": True,
+            }
+        )
 
     with pytest.raises(ValueError, match="tess.temperature must be explicitly recorded"):
         build_fast_judge_audit_record(

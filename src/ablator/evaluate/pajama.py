@@ -233,20 +233,34 @@ class PairwiseProgramCommittee:
                     jev_res = efficient_jev_judge.evaluate_pair(prompt, ra, rb, run_fallback=False)
                     agreement = float(jev_res["layout_agreement"])
                     agreements.append(agreement)
+                    tau = float(
+                        jev_res.get(
+                            "agreement_threshold",
+                            getattr(efficient_jev_judge, "agreement_threshold", 1.0),
+                        )
+                    )
+                    raw_verdict = jev_res.get("verdict")
+                    norm_verdict = str(raw_verdict).strip().upper() if raw_verdict is not None else None
+                    has_tie = bool(jev_res.get("aggregated_tie", False))
+                    accept_stage1 = (
+                        not bool(jev_res.get("route_to_fallback", False))
+                        and not has_tie
+                        and math.isfinite(agreement)
+                        and agreement >= tau
+                        and norm_verdict in ("A", "B")
+                    )
                     pred["efficient_jev"] = {
                         "k": int(jev_res.get("k", getattr(efficient_jev_judge, "k", 2))),
                         "m": int(jev_res.get("m", getattr(efficient_jev_judge, "m", 2))),
                         "kvr_enabled": bool(jev_res.get("kvr_enabled", getattr(efficient_jev_judge, "kvr_enabled", False))),
                         "layout_agreement": agreement,
                         "layout_winners": list(jev_res.get("layout_winners", [])),
-                        "agreement_threshold": float(
-                            jev_res.get("agreement_threshold", getattr(efficient_jev_judge, "agreement_threshold", 1.0))
-                        ),
-                        "route_to_fallback": bool(jev_res["route_to_fallback"]),
+                        "agreement_threshold": tau,
+                        "route_to_fallback": not accept_stage1,
                     }
-                    if not jev_res["route_to_fallback"] and jev_res.get("verdict") is not None:
+                    if accept_stage1:
                         stage1_accepted += 1
-                        pred["verdict"] = str(jev_res["verdict"]).strip().upper()
+                        pred["verdict"] = norm_verdict
                         pred["decided_by"] = "efficient_jev_stage1"
                         pred["stage0_routed"] = True
                         pred["route_to_fallback"] = False
@@ -287,9 +301,16 @@ class PairwiseProgramCommittee:
                 "manifest": self.to_manifest(fallback_rate=fallback_rate),
             }
 
+        jev_cfg = getattr(efficient_jev_judge, "config", None)
+        jev_task_mode = (
+            jev_cfg.task_mode
+            if (jev_cfg is not None and hasattr(jev_cfg, "task_mode"))
+            else getattr(efficient_jev_judge, "task_mode", "pairwise_choice_judge")
+        )
         jev_summary = {
             "stage": "cascade_stage1_efficient_jev",
             "reference": "arXiv:2612.17597",
+            "task_mode": str(jev_task_mode),
             "k": int(getattr(efficient_jev_judge, "k", 2)),
             "m": int(getattr(efficient_jev_judge, "m", 2)),
             "kvr_enabled": bool(getattr(efficient_jev_judge, "kvr_enabled", False)),
@@ -299,7 +320,7 @@ class PairwiseProgramCommittee:
             "stage0_routed_rate": (stage0_routed / n) if n else 0.0,
             "stage1_accepted_count": stage1_accepted,
             "stage1_escalated_count": stage1_escalated,
-            "stage1_escalation_rate": (stage1_escalated / stage0_routed) if stage0_routed else 0.0,
+            "stage1_escalation_rate": (stage1_escalated / stage0_routed) if stage0_routed else None,
             "mean_layout_agreement": (sum(agreements) / len(agreements)) if agreements else None,
         }
         return {

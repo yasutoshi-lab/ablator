@@ -3210,9 +3210,13 @@ class CascadeJudge:
             primary_confidences = list(confidences)
             jev_agreements: list[float | None] = [None] * len(items)
             jev_window = getattr(jev, "window", WHOLE_TEXT_WINDOW)
+            missing_stage1_rows = 0
+            agreement_escalated = 0
+            jev_execution_mode: str | None = None
             if stage0_escalate_indices:
                 jev_items = [(items[i][0][:jev_window], items[i][1]) for i in stage0_escalate_indices]
                 jev_res = jev.evaluate_batch(jev_items, agreement_threshold=tau_jev, run_fallback=False)
+                jev_execution_mode = jev_res.get("execution_mode") if isinstance(jev_res, Mapping) else None
                 jev_rows = jev_res.get("items") if isinstance(jev_res, Mapping) else None
                 if jev_rows is not None and not isinstance(jev_rows, Sequence):
                     raise ValueError("efficient_jev_judge.evaluate_batch returned non-sequence 'items'")
@@ -3221,38 +3225,82 @@ class CascadeJudge:
                         f"efficient_jev_judge.evaluate_batch returned {len(jev_rows)} items, "
                         f"expected {len(stage0_escalate_indices)}"
                     )
+                # Map rows by explicit "index" when provided so reordered rows cannot swap labels.
+                row_by_pos: dict[int, Mapping[str, Any]] = {}
+                if jev_rows is not None:
+                    has_explicit_index = all(
+                        isinstance(r, Mapping) and "index" in r for r in jev_rows
+                    )
+                    if has_explicit_index:
+                        for r in jev_rows:
+                            r_idx = r["index"]
+                            if (
+                                isinstance(r_idx, bool)
+                                or not isinstance(r_idx, int)
+                                or not (0 <= r_idx < len(stage0_escalate_indices))
+                                or r_idx in row_by_pos
+                            ):
+                                raise ValueError(
+                                    f"efficient_jev_judge.evaluate_batch returned invalid or duplicate item index {r_idx!r}"
+                                )
+                            row_by_pos[r_idx] = r
+                    else:
+                        for pos, r in enumerate(jev_rows):
+                            if isinstance(r, Mapping):
+                                row_by_pos[pos] = r
                 for pos, orig_idx in enumerate(stage0_escalate_indices):
-                    if jev_rows is None or pos >= len(jev_rows):
+                    jev_row = row_by_pos.get(pos)
+                    if jev_row is None:
                         # Fail closed: route any missing Stage-1 result to escalation.
+                        missing_stage1_rows += 1
                         sources[orig_idx] = "escalation"
                         escalate_indices.append(orig_idx)
                         continue
-                    jev_row = jev_rows[pos]
-                    lbl = jev_row["efficient_jev_verdict"]
-                    agreement = float(jev_row["layout_agreement"])
+                    lbl = jev_row.get("efficient_jev_verdict")
+                    raw_agr = jev_row.get("layout_agreement")
+                    agreement = _valid_confidence(raw_agr)
                     jev_agreements[orig_idx] = agreement
                     valid_lbl = lbl is not None and (self.valid_labels is None or lbl in self.valid_labels)
-                    if valid_lbl and not jev_row["aggregated_tie"] and agreement >= tau_jev:
+                    if (
+                        valid_lbl
+                        and not bool(jev_row.get("aggregated_tie", False))
+                        and agreement is not None
+                        and agreement >= tau_jev
+                    ):
                         labels[orig_idx] = lbl
                         sources[orig_idx] = "efficient_jev"
                         confidences[orig_idx] = agreement
                         accepted_efficient_jev += 1
                     else:
+                        agreement_escalated += 1
                         sources[orig_idx] = "escalation"
                         escalate_indices.append(orig_idx)
             n_jev_in = len(stage0_escalate_indices)
+            n_jev_scored = n_jev_in - missing_stage1_rows
+            jev_cfg = getattr(jev, "config", None)
+            jev_task_mode = (
+                jev_cfg.task_mode
+                if (jev_cfg is not None and hasattr(jev_cfg, "task_mode"))
+                else getattr(jev, "task_mode", "classification_judge")
+            )
             efficient_jev_meta = {
                 "stage": "cascade_stage1_efficient_jev",
                 "reference": "arXiv:2612.17597",
+                "task_mode": str(jev_task_mode),
+                "execution_mode": jev_execution_mode,
                 "k": int(getattr(jev, "k", len(getattr(jev, "choices", ())))),
                 "m": int(getattr(jev, "m", 0)),
                 "kvr_enabled": bool(getattr(jev, "kvr_enabled", False)),
                 "exact_mode": not bool(getattr(jev, "kvr_enabled", False)),
                 "agreement_threshold": tau_jev,
                 "evaluated": n_jev_in,
+                "scored": n_jev_scored,
                 "accepted": accepted_efficient_jev,
                 "escalated": len(escalate_indices),
-                "fallback_rate": (len(escalate_indices) / n_jev_in) if n_jev_in else 0.0,
+                "agreement_escalated": agreement_escalated,
+                "missing_stage1_rows": missing_stage1_rows,
+                "fallback_rate": (len(escalate_indices) / n_jev_in) if n_jev_in else None,
+                "agreement_fallback_rate": (agreement_escalated / n_jev_scored) if n_jev_scored else None,
                 "layout_agreements": jev_agreements,
                 "primary_confidences": primary_confidences,
             }
@@ -3262,11 +3310,21 @@ class CascadeJudge:
                 if items:
                     p_prov = getattr(self.primary, "last_provenance", None) or {}
                     layout_agreements = list(p_prov.get("layout_agreements", confidences))
+                    p_exec_mode = p_prov.get("execution_mode")
                 else:
                     layout_agreements = []
+                    p_exec_mode = None
+                p_cfg = getattr(self.primary, "config", None)
+                p_task_mode = (
+                    p_cfg.task_mode
+                    if (p_cfg is not None and hasattr(p_cfg, "task_mode"))
+                    else getattr(self.primary, "task_mode", "classification_judge")
+                )
                 efficient_jev_meta = {
                     "stage": "cascade_primary_efficient_jev",
                     "reference": "arXiv:2612.17597",
+                    "task_mode": str(p_task_mode),
+                    "execution_mode": p_exec_mode,
                     "k": int(getattr(self.primary, "k", 0)),
                     "m": int(getattr(self.primary, "m", 0)),
                     "kvr_enabled": bool(getattr(self.primary, "kvr_enabled", False)),
@@ -3275,7 +3333,7 @@ class CascadeJudge:
                     "evaluated": len(items),
                     "accepted": len(items) - len(escalate_indices),
                     "escalated": len(escalate_indices),
-                    "fallback_rate": (len(escalate_indices) / len(items)) if items else 0.0,
+                    "fallback_rate": (len(escalate_indices) / len(items)) if items else None,
                     "layout_agreements": layout_agreements,
                 }
 
