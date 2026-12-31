@@ -22,8 +22,10 @@ Implements MoE-Suika (Peirui Liu et al., 2026, arXiv:2612.32217):
    Provides explicit bijective storage permutations ``pi(i)`` for:
      - ``gguf_q4_0_g32``: group-32 split-half nibble layout matching llama.cpp ``block_q4_0`` nibble placement
        (logical ``0..15`` in low nibbles, ``16..31`` in high nibbles) with symmetric center-8 quantization;
-     - ``marlin_g128``: group-128 16x64 warp-tile + ``lop3`` ``[0, 2, 4, 6, 1, 3, 5, 7]`` bijective permutation
-       (external checkpoints with custom ``(Q, S)`` can be ingested via :meth:`W4Draft.from_external`).
+     - ``marlin_g128``: built-in group-128 16x64 warp-tile + ``lop3`` ``[0, 2, 4, 6, 1, 3, 5, 7]`` bijective
+       permutation (external upstream Marlin/vLLM checkpoints with custom repack orders pass their exact
+       ``StoragePermutation`` via ``permutation=...`` in :meth:`W4Draft.from_external`,
+       :func:`encode_bf16_residual`, and :func:`restore_bf16_u16`).
    Supports both serialized wire formats:
      - ``compact``: draft-conditioned multi-tier bit-packed residuals + 16-bit literal escape (~7.7-8.2 bpw);
      - ``parallel``: 1-byte/lane warp-ballot-friendly tiled residual stream + 16-bit literal escape (~9.1-9.4 bpw).
@@ -332,8 +334,10 @@ def check_moe_suika_vram_budget(
     trunk_bytes: int = 0,
     kv_cache_bytes: int | None = None,
     staging_bytes: int = 0,
+    suika_workspace_bytes: int = 0,
     headroom_bytes: int = DEFAULT_VRAM_HEADROOM_BYTES,
     trunk_already_resident: bool = False,
+    staging_already_allocated: bool = False,
     model: Any = None,
     batch_size: int = 1,
     max_seq_len: int = 16384,
@@ -343,12 +347,14 @@ def check_moe_suika_vram_budget(
     """Guard MoE-Suika auto-activation against host GPU VRAM budget (issue #1416).
 
     When querying a live CUDA device (or ``free_vram_fn``), checks against **free + cached-free VRAM** rather than
-    raw total VRAM so memory already occupied by other processes or resident tensors is never oversubscribed.
+    raw total VRAM, excludes already-resident trunk / already-allocated staging buffers from the new-allocation
+    requirement (avoiding double-counting), and accounts for MoE-Suika working memory (``suika_workspace_bytes``).
     Falls back cleanly to ``standard_bf16_offload`` whenever the required footprint exceeds available VRAM.
     """
     draft_b = _validate_non_negative_int(w4_draft_bytes, "w4_draft_bytes")
     trunk_b = _validate_non_negative_int(trunk_bytes, "trunk_bytes")
     stage_b = _validate_non_negative_int(staging_bytes, "staging_bytes")
+    work_b = _validate_non_negative_int(suika_workspace_bytes, "suika_workspace_bytes")
     headroom_b = _validate_non_negative_int(headroom_bytes, "headroom_bytes")
 
     if kv_cache_bytes is None:
@@ -364,6 +370,7 @@ def check_moe_suika_vram_budget(
     budget_source: str
     budget_bytes: int | None = None
     eff_trunk_already_resident = bool(trunk_already_resident)
+    eff_staging_already_allocated = bool(staging_already_allocated)
 
     if total_vram_bytes is not None and available_vram_bytes is not None:
         tot_b = _validate_non_negative_int(total_vram_bytes, "total_vram_bytes")
@@ -392,13 +399,16 @@ def check_moe_suika_vram_budget(
         budget_source = "cuda_unavailable"
 
     effective_trunk_b = 0 if eff_trunk_already_resident else trunk_b
-    required_bytes = int(draft_b + effective_trunk_b + kv_b + stage_b + headroom_b)
+    effective_stage_b = 0 if eff_staging_already_allocated else stage_b
+    required_bytes = int(draft_b + effective_trunk_b + kv_b + effective_stage_b + work_b + headroom_b)
     breakdown = {
         "w4_draft_bytes": draft_b,
         "trunk_bytes": trunk_b,
         "effective_trunk_bytes": effective_trunk_b,
         "kv_cache_bytes": kv_b,
         "staging_bytes": stage_b,
+        "effective_staging_bytes": effective_stage_b,
+        "suika_workspace_bytes": work_b,
         "headroom_bytes": headroom_b,
     }
 
@@ -449,10 +459,80 @@ def check_moe_suika_vram_budget(
     }
 
 
-def _detect_host_ram_available_bytes() -> tuple[int | None, str]:
-    """Read ``min(MemAvailable, cgroup remaining)`` on Linux hosts for host RAM budgeting."""
+def _read_cgroup_remaining_bytes(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    """Walk the current process's cgroup hierarchy (v2 or v1) and return the tightest ``max - current`` limit."""
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
+    with contextlib.suppress(OSError), open(proc_cgroup_path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier_id, controllers, rel_path = parts
+            if hier_id == "0" and controllers == "":
+                v2_rel = rel_path
+            elif "memory" in controllers.split(","):
+                v1_mem_rel = rel_path
+
+    min_rem: int | None = None
+
+    def _walk_v2(start_rel: str) -> None:
+        nonlocal min_rem
+        rel = start_rel.lstrip("/")
+        cur = (cgroup_root / rel) if rel else cgroup_root
+        root_resolved = cgroup_root.resolve()
+        while True:
+            with contextlib.suppress(OSError, ValueError):
+                max_p = cur / "memory.max"
+                cur_p = cur / "memory.current"
+                if max_p.is_file() and cur_p.is_file():
+                    max_txt = max_p.read_text(encoding="utf-8").strip()
+                    if max_txt != "max":
+                        rem = max(0, int(max_txt) - int(cur_p.read_text(encoding="utf-8").strip()))
+                        min_rem = rem if min_rem is None else min(min_rem, rem)
+            if cur.resolve() == root_resolved or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    if v2_rel is not None:
+        _walk_v2(v2_rel)
+    else:
+        _walk_v2("")
+
+    if min_rem is None and v1_mem_rel is not None:
+        v1_root = cgroup_root / "memory"
+        rel = v1_mem_rel.lstrip("/")
+        cur = (v1_root / rel) if rel else v1_root
+        v1_resolved = v1_root.resolve() if v1_root.exists() else v1_root
+        while True:
+            with contextlib.suppress(OSError, ValueError):
+                lim_p = cur / "memory.limit_in_bytes"
+                use_p = cur / "memory.usage_in_bytes"
+                if lim_p.is_file() and use_p.is_file():
+                    lim = int(lim_p.read_text(encoding="utf-8").strip())
+                    use = int(use_p.read_text(encoding="utf-8").strip())
+                    if lim < (1 << 50):
+                        rem = max(0, lim - use)
+                        min_rem = rem if min_rem is None else min(min_rem, rem)
+            if cur == v1_root or (cur.exists() and cur.resolve() == v1_resolved) or cur.parent == cur:
+                break
+            cur = cur.parent
+    return min_rem
+
+
+def _detect_host_ram_available_bytes(
+    *,
+    proc_meminfo_path: Path = Path("/proc/meminfo"),
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[int | None, str]:
+    """Read ``min(MemAvailable, process cgroup hierarchy remaining)`` on Linux hosts for host RAM budgeting."""
     mem_avail: int | None = None
-    with contextlib.suppress(OSError, ValueError), open("/proc/meminfo", encoding="utf-8") as f:
+    with contextlib.suppress(OSError, ValueError), open(proc_meminfo_path, encoding="utf-8") as f:
         for line in f:
             if line.startswith("MemAvailable:"):
                 parts = line.split()
@@ -460,28 +540,17 @@ def _detect_host_ram_available_bytes() -> tuple[int | None, str]:
                     mem_avail = int(parts[1]) * 1024
                 break
 
-    cgroup_rem: int | None = None
-    # cgroup v2
-    with contextlib.suppress(OSError, ValueError):
-        max_txt = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
-        cur_txt = Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip()
-        if max_txt != "max":
-            cgroup_rem = max(0, int(max_txt) - int(cur_txt))
-    # cgroup v1 fallback
-    if cgroup_rem is None:
-        with contextlib.suppress(OSError, ValueError):
-            lim = int(Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text(encoding="utf-8").strip())
-            use = int(Path("/sys/fs/cgroup/memory/memory.usage_in_bytes").read_text(encoding="utf-8").strip())
-            # Ignore effectively unlimited cgroup v1 sentinels (>= 1 TiB above MemAvailable or near INT64_MAX).
-            if lim < (1 << 50):
-                cgroup_rem = max(0, lim - use)
+    cgroup_rem = _read_cgroup_remaining_bytes(
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
 
     if mem_avail is not None and cgroup_rem is not None:
-        return min(mem_avail, cgroup_rem), "min(proc_meminfo_available,cgroup_remaining)"
+        return min(mem_avail, cgroup_rem), "min(proc_meminfo_available,cgroup_hierarchy_remaining)"
     if mem_avail is not None:
         return mem_avail, "proc_meminfo_available"
     if cgroup_rem is not None:
-        return cgroup_rem, "cgroup_remaining"
+        return cgroup_rem, "cgroup_hierarchy_remaining"
     return None, "host_ram_unavailable"
 
 
@@ -1060,11 +1129,17 @@ def _compute_draft_sha256(
     group_size: int,
     scale_dtype: str,
     shape: tuple[int, ...],
+    numel: int | None = None,
     packed_q: bytes,
     scales_u16: np.ndarray,
+    permutation_name: str | None = None,
 ) -> str:
+    eff_numel = (int(math.prod(shape)) if shape else 1) if numel is None else int(numel)
     h = hashlib.sha256()
-    header = f"{layout}|{group_size}|{scale_dtype}|{','.join(str(d) for d in shape)}|".encode("ascii")
+    perm_part = "" if permutation_name is None else f"|{permutation_name}"
+    header = (
+        f"{layout}|{group_size}|{scale_dtype}|{','.join(str(d) for d in shape)}|{eff_numel}{perm_part}|"
+    ).encode("ascii")
     h.update(header)
     h.update(packed_q)
     h.update(np.ascontiguousarray(scales_u16, dtype="<u2").tobytes())
@@ -1083,19 +1158,45 @@ class W4Draft:
     packed_q: bytes
     scales_u16: np.ndarray
     draft_sha256: str
+    permutation_name: str | None = None
 
     def __post_init__(self) -> None:
-        # Defensive read-only copy prevents callers from mutating scales_u16 after digest binding.
+        if self.layout not in SUPPORTED_LAYOUTS:
+            raise MoESuikaIntegrityError(f"Unsupported W4Draft layout {self.layout!r}")
+        if self.scale_dtype not in SUPPORTED_SCALE_DTYPES:
+            raise MoESuikaIntegrityError(f"Unsupported W4Draft scale_dtype {self.scale_dtype!r}")
+        if self.group_size < 1:
+            raise MoESuikaIntegrityError(f"W4Draft group_size must be >= 1, got {self.group_size}")
+        if any(d < 0 for d in self.shape):
+            raise MoESuikaIntegrityError(f"W4Draft shape dimensions must be non-negative, got {self.shape}")
+        expected_numel = int(math.prod(self.shape)) if self.shape else 1
+        if int(self.numel) != expected_numel:
+            raise MoESuikaIntegrityError(
+                f"W4Draft numel mismatch: shape={self.shape} implies {expected_numel}, got {self.numel}"
+            )
+        expected_q_bytes = (expected_numel + 1) // 2
+        if len(self.packed_q) != expected_q_bytes:
+            raise MoESuikaIntegrityError(
+                f"W4Draft packed_q length mismatch: expected {expected_q_bytes} bytes for numel={expected_numel}, "
+                f"got {len(self.packed_q)}"
+            )
         scales_ro = np.ascontiguousarray(np.asarray(self.scales_u16, dtype="<u2")).copy()
         scales_ro.setflags(write=False)
         object.__setattr__(self, "scales_u16", scales_ro)
+        expected_groups = (expected_numel + self.group_size - 1) // self.group_size if expected_numel > 0 else 0
+        if int(scales_ro.size) != expected_groups:
+            raise MoESuikaIntegrityError(
+                f"W4Draft scales count mismatch: expected {expected_groups} groups, got {scales_ro.size}"
+            )
         expected_sha = _compute_draft_sha256(
             layout=self.layout,
             group_size=self.group_size,
             scale_dtype=self.scale_dtype,
             shape=self.shape,
+            numel=expected_numel,
             packed_q=self.packed_q,
             scales_u16=scales_ro,
+            permutation_name=self.permutation_name,
         )
         if self.draft_sha256 != expected_sha:
             raise MoESuikaIntegrityError(
@@ -1120,8 +1221,9 @@ class W4Draft:
         shape: tuple[int, ...] | list[int],
         layout: str = "marlin_g128",
         scale_dtype: str | None = None,
+        permutation: StoragePermutation | None = None,
     ) -> W4Draft:
-        """Ingest a pre-existing external W4 draft ``(Q, S)`` already packed in ``layout`` storage order ``pi(i)``."""
+        """Ingest a pre-existing external W4 draft ``(Q, S)`` packed in ``layout`` or custom ``permutation`` order."""
         if layout not in SUPPORTED_LAYOUTS:
             raise ValueError(f"Unsupported layout {layout!r}; expected one of {SUPPORTED_LAYOUTS}")
         eff_scale_dtype = LAYOUT_DEFAULT_SCALE_DTYPE[layout] if scale_dtype is None else str(scale_dtype).lower()
@@ -1132,6 +1234,22 @@ class W4Draft:
             raise ValueError(f"Shape dimensions must be non-negative, got {norm_shape}")
         numel = int(math.prod(norm_shape)) if norm_shape else 1
         group_size = LAYOUT_GROUP_SIZES[layout]
+
+        perm_name: str | None = None
+        if permutation is not None:
+            if not permutation.verify_bijection():
+                raise MoESuikaIntegrityError("External StoragePermutation failed bijection check")
+            if permutation.numel != numel or permutation.shape != norm_shape:
+                raise ValueError(
+                    f"External permutation shape {permutation.shape} (numel={permutation.numel}) does not match "
+                    f"{norm_shape} (numel={numel})"
+                )
+            if permutation.layout != layout or permutation.group_size != group_size:
+                raise ValueError(
+                    f"External permutation ({permutation.layout}, g={permutation.group_size}) does not match "
+                    f"({layout}, g={group_size})"
+                )
+            perm_name = permutation.name
 
         if isinstance(packed_q, np.ndarray):
             q_bytes = np.ascontiguousarray(packed_q, dtype=np.uint8).tobytes()
@@ -1168,8 +1286,10 @@ class W4Draft:
             group_size=group_size,
             scale_dtype=eff_scale_dtype,
             shape=norm_shape,
+            numel=numel,
             packed_q=q_bytes,
             scales_u16=s_flat,
+            permutation_name=perm_name,
         )
         return cls(
             layout=layout,
@@ -1180,6 +1300,7 @@ class W4Draft:
             packed_q=q_bytes,
             scales_u16=s_flat,
             draft_sha256=digest,
+            permutation_name=perm_name,
         )
 
 
@@ -1377,11 +1498,50 @@ class DevicePermutation:
     shape: tuple[int, ...]
     numel: int
     device: torch.device
-    perm_dev: torch.Tensor  # int64 on device
-    group_ids_storage_dev: torch.Tensor  # int64 on device
+    perm_dev: torch.Tensor  # int32 or int64 on device
+    group_ids_storage_dev: torch.Tensor  # int32 or int64 on device
+
+    @property
+    def total_bytes(self) -> int:
+        return int(
+            self.perm_dev.numel() * self.perm_dev.element_size()
+            + self.group_ids_storage_dev.numel() * self.group_ids_storage_dev.element_size()
+        )
 
 
 _DEVICE_PERM_CACHE: dict[tuple[tuple[int, ...], str, str], DevicePermutation] = {}
+
+
+def clear_device_permutation_cache(device: Any = None) -> int:
+    """Release cached device-side permutation tensors (for ``device`` or all devices) and return freed bytes."""
+    released = 0
+    if device is None:
+        for dp in _DEVICE_PERM_CACHE.values():
+            released += dp.total_bytes
+        _DEVICE_PERM_CACHE.clear()
+        return released
+    target = str(torch.device(device))
+    drop_keys = [k for k in _DEVICE_PERM_CACHE if k[2] == target]
+    for k in drop_keys:
+        released += _DEVICE_PERM_CACHE.pop(k).total_bytes
+    return released
+
+
+def build_device_permutation(permutation: StoragePermutation, device: Any) -> DevicePermutation:
+    """Upload a custom or built-in :class:`StoragePermutation` onto ``device`` (using int32 when numel < 2^31)."""
+    dev = torch.device(device)
+    idx_dtype = torch.int32 if permutation.numel < (1 << 31) else torch.long
+    perm_dev = torch.from_numpy(permutation.perm.copy()).to(device=dev, dtype=idx_dtype)
+    grp_dev = torch.from_numpy(permutation.group_ids_storage.copy()).to(device=dev, dtype=idx_dtype)
+    return DevicePermutation(
+        layout=permutation.layout,
+        name=permutation.name,
+        shape=permutation.shape,
+        numel=permutation.numel,
+        device=dev,
+        perm_dev=perm_dev,
+        group_ids_storage_dev=grp_dev,
+    )
 
 
 def get_device_permutation(shape: tuple[int, ...], layout: str, device: Any) -> DevicePermutation:
@@ -1393,18 +1553,7 @@ def get_device_permutation(shape: tuple[int, ...], layout: str, device: Any) -> 
     if cached is not None:
         return cached
     sp = build_storage_permutation(norm_shape, layout)
-    perm_dev = torch.from_numpy(sp.perm.copy()).to(device=dev, dtype=torch.long)
-    grp_dev = torch.from_numpy(sp.group_ids_storage.copy()).to(device=dev, dtype=torch.long)
-    dp = DevicePermutation(
-        layout=layout,
-        name=sp.name,
-        shape=norm_shape,
-        numel=sp.numel,
-        device=dev,
-        perm_dev=perm_dev,
-        group_ids_storage_dev=grp_dev,
-    )
-    # Keep cache bounded so varied test shapes do not grow unboundedly.
+    dp = build_device_permutation(sp, dev)
     if len(_DEVICE_PERM_CACHE) >= 128:
         _DEVICE_PERM_CACHE.clear()
     _DEVICE_PERM_CACHE[key] = dp
@@ -1539,16 +1688,13 @@ def _read_le_u16_torch(raw_u8: torch.Tensor) -> torch.Tensor:
     return pairs[:, 0] | (pairs[:, 1] << 8)
 
 
-def _f32_to_bf16_u16_rne_torch(values_f32: torch.Tensor) -> torch.Tensor:
-    """Deterministic IEEE-754 RNE ``float32 -> BF16 uint16`` (returned as ``int32`` in ``0..65535``) on CPU/CUDA."""
-    u = values_f32.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    exp = (u >> 23) & 0xFF
-    mant = u & 0x007FFFFF
-    is_nan = (exp == 0xFF) & (mant != 0)
-    rounding_bias = 0x7FFF + ((u >> 16) & 1)
-    rounded = ((u + rounding_bias) >> 16) & 0xFFFF
-    nan_u16 = ((u >> 16) | 0x0040) & 0xFFFF
-    return torch.where(is_nan, nan_u16, rounded).to(torch.int32)
+def _f32_nonneg_to_bf16_u16_rne_torch(values_f32: torch.Tensor) -> torch.Tensor:
+    """Deterministic IEEE-754 RNE ``float32 -> BF16 uint16`` for non-negative finite floats using compact int32 ops."""
+    # Non-negative finite float32 has bit 31 == 0 and u <= 0x7F7FFFFF, so u + 0x8000 <= 0x7F807FFF < 0x7FFFFFFF:
+    # signed int32 arithmetic is exact with zero overflow and half the peak VRAM of int64.
+    u = values_f32.contiguous().view(torch.int32)
+    rounding_bias = ((u >> 16) & 1) + 0x7FFF
+    return (u + rounding_bias) >> 16
 
 
 def _compute_w4_anchor_torch(
@@ -1588,14 +1734,22 @@ def _compute_w4_anchor_torch(
 
     factor = torch.where(c != 0, abs_c, torch.ones_like(abs_c)).to(torch.float32)
     prod_f32 = factor * s_f32
-    prod_u = prod_f32.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    prod_overflow = ((prod_u >> 23) & 0xFF) == 0xFF
+    del factor, s_f32
+    # factor >= 1 and s_f32 >= 0 -> prod_f32 >= 0 -> bit 31 is 0 in int32.
+    prod_i32 = prod_f32.contiguous().view(torch.int32)
+    prod_overflow = ((prod_i32 >> 23) & 0xFF) == 0xFF
+    del prod_i32
 
     safe_prod = torch.where(prod_overflow, torch.zeros_like(prod_f32), prod_f32)
-    est_bf16 = _f32_to_bf16_u16_rne_torch(safe_prod)
+    del prod_f32
+    est_bf16 = _f32_nonneg_to_bf16_u16_rne_torch(safe_prod)
+    del safe_prod
     est_mag = (est_bf16 >> 4) & 0x07FF
+    del est_bf16
     est_mag = torch.where(prod_overflow | (est_mag >= 0x07F8), torch.full_like(est_mag, 0x07F7), est_mag)
+    del prod_overflow
     est_mag = torch.where(s_valid, est_mag, torch.zeros_like(est_mag))
+    del s_valid
 
     center_shift = 8 * CENTER_EXPONENT_OFFSET
     anchor_mag = torch.where(c != 0, est_mag, (est_mag - center_shift).clamp_min(0))
@@ -1879,8 +2033,20 @@ def restore_bf16_tensor_on_device(
             f"got {device_draft.draft_sha256[:16]}..."
         )
 
+    dev = device_draft.device
+    dp = get_device_permutation(device_draft.shape, device_draft.layout, dev) if dev_perm is None else dev_perm
+    if dp.name != encoded.permutation_name:
+        raise MoESuikaIntegrityError(
+            f"Storage permutation mismatch: sidecar uses {encoded.permutation_name!r}, "
+            f"got device permutation {dp.name!r}"
+        )
+
     if payload_host is None:
         raw_bytes = encoded.payload
+        if not raw_bytes and encoded.compressed_bytes > 0:
+            raise MoESuikaIntegrityError(
+                "Metadata-only SuikaEncodedTensor has no inline payload; pass payload_host=..."
+            )
         if verify_sha256:
             actual_payload_sha = hashlib.sha256(raw_bytes).hexdigest()
             if actual_payload_sha != encoded.payload_sha256:
@@ -1892,11 +2058,12 @@ def restore_bf16_tensor_on_device(
         )
         host_u8 = torch.from_numpy(np.frombuffer(raw_bytes, dtype=np.uint8).copy())
     else:
-        host_u8 = payload_host
+        host_u8 = payload_host.contiguous()
         total_len = int(host_u8.numel())
-        hdr_bytes = host_u8[:24].numpy().tobytes()
+        host_np = host_u8.numpy()
+        hdr_bytes = host_np[:24].tobytes()
         if verify_sha256:
-            actual_payload_sha = hashlib.sha256(host_u8.numpy().tobytes()).hexdigest()
+            actual_payload_sha = hashlib.sha256(memoryview(host_np)).hexdigest()
             if actual_payload_sha != encoded.payload_sha256:
                 raise MoESuikaIntegrityError(
                     f"Sidecar payload SHA-256 mismatch: expected {encoded.payload_sha256}, got {actual_payload_sha}"
@@ -1905,7 +2072,6 @@ def restore_bf16_tensor_on_device(
             hdr_bytes, total_len, fmt=encoded.format, device_draft=device_draft
         )
 
-    dev = device_draft.device
     if dev.type == "cuda":
         payload_dev = host_u8.to(dev, non_blocking=False)
         actual_cuda_h2d_bytes = int(host_u8.numel() * host_u8.element_size())
@@ -1918,7 +2084,7 @@ def restore_bf16_tensor_on_device(
         device_draft,
         fmt=encoded.format,
         n_escaped=n_escaped,
-        dev_perm=dev_perm,
+        dev_perm=dp,
         strict_bounds_check=verify_sha256,
     )
 
@@ -1973,6 +2139,31 @@ class SuikaEncodedTensor:
         if self.uncompressed_bytes <= 0:
             return 0.0
         return 1.0 - (float(self.compressed_bytes) / float(self.uncompressed_bytes))
+
+    def without_payload(self) -> SuikaEncodedTensor:
+        """Return a metadata-only copy with ``payload=b''`` so host RAM never duplicates pinned payload slabs."""
+        if not self.payload:
+            return self
+        return SuikaEncodedTensor(
+            format=self.format,
+            layout=self.layout,
+            group_size=self.group_size,
+            scale_dtype=self.scale_dtype,
+            center_exp_offset=self.center_exp_offset,
+            permutation_name=self.permutation_name,
+            shape=self.shape,
+            numel=self.numel,
+            uncompressed_bytes=self.uncompressed_bytes,
+            compressed_bytes=self.compressed_bytes,
+            bpw=self.bpw,
+            escape_count=self.escape_count,
+            escape_rate=self.escape_rate,
+            raw_bf16_sha256=self.raw_bf16_sha256,
+            payload_sha256=self.payload_sha256,
+            draft_sha256=self.draft_sha256,
+            payload=b"",
+            tensor_name=self.tensor_name,
+        )
 
     def metadata_dict(self) -> dict[str, Any]:
         return {
@@ -2344,6 +2535,7 @@ def encode_bf16_residual(
     layout: str = "marlin_g128",
     scale_dtype: str | None = None,
     tensor_name: str | None = None,
+    permutation: StoragePermutation | None = None,
 ) -> tuple[SuikaEncodedTensor, W4Draft]:
     """Encode BF16 weights into a lossless MoE-Suika residual sidecar conditioned on W4 draft ``(Q, S)``."""
     norm_fmt = str(fmt).strip().lower()
@@ -2363,7 +2555,17 @@ def encode_bf16_residual(
                 f"{shape} (numel={numel})"
             )
 
-    perm = build_storage_permutation(shape, eff_draft.layout)
+    perm = build_storage_permutation(shape, eff_draft.layout) if permutation is None else permutation
+    if not perm.verify_bijection():
+        raise MoESuikaIntegrityError("StoragePermutation failed bijection verification")
+    if perm.numel != numel or perm.layout != eff_draft.layout:
+        raise ValueError(
+            f"Permutation ({perm.layout}, numel={perm.numel}) does not match draft ({eff_draft.layout}, numel={numel})"
+        )
+    if eff_draft.permutation_name is not None and eff_draft.permutation_name != perm.name:
+        raise MoESuikaIntegrityError(
+            f"Draft permutation {eff_draft.permutation_name!r} does not match supplied permutation {perm.name!r}"
+        )
     raw_storage_u16 = perm.to_storage(raw_logical_u16)
     q_storage = eff_draft.unpack_q_storage()
     _, anchor_sign, anchor_mag = compute_w4_anchor_upper12(eff_draft, permutation=perm)
@@ -2408,6 +2610,7 @@ def restore_bf16_u16(
     draft: W4Draft,
     *,
     verify_sha256: bool = True,
+    permutation: StoragePermutation | None = None,
 ) -> np.ndarray:
     """Restore raw 16-bit BF16 words (``np.ndarray[uint16]`` of ``encoded.shape``) using the NumPy reference."""
     if encoded.format not in SUPPORTED_FORMATS:
@@ -2437,7 +2640,7 @@ def restore_bf16_u16(
                 f"Sidecar payload SHA-256 mismatch: expected {encoded.payload_sha256}, got {actual_payload_sha}"
             )
 
-    perm = build_storage_permutation(encoded.shape, encoded.layout)
+    perm = build_storage_permutation(encoded.shape, encoded.layout) if permutation is None else permutation
     if perm.name != encoded.permutation_name:
         raise MoESuikaIntegrityError(
             f"Storage permutation mismatch: sidecar uses {encoded.permutation_name!r}, "
@@ -2469,14 +2672,18 @@ def restore_bf16_tensor(
     *,
     device: Any = "cpu",
     verify_sha256: bool = True,
+    permutation: StoragePermutation | None = None,
 ) -> torch.Tensor:
     """Restore a bit-exact ``torch.bfloat16`` tensor from ``(encoded, draft)`` on ``device``."""
     dev = torch.device(device)
     if dev.type == "cuda":
         dev_draft = upload_w4_draft_to_device(draft, dev)
-        restored, _ = restore_bf16_tensor_on_device(encoded, dev_draft, verify_sha256=verify_sha256)
+        dev_perm = build_device_permutation(permutation, dev) if permutation is not None else None
+        restored, _ = restore_bf16_tensor_on_device(
+            encoded, dev_draft, dev_perm=dev_perm, verify_sha256=verify_sha256
+        )
         return restored
-    raw_u16 = restore_bf16_u16(encoded, draft, verify_sha256=verify_sha256)
+    raw_u16 = restore_bf16_u16(encoded, draft, verify_sha256=verify_sha256, permutation=permutation)
     return raw_u16_to_bf16_tensor(raw_u16, encoded.shape, device=dev)
 
 
@@ -2623,7 +2830,7 @@ def save_w4_draft(path: str | Path, draft: W4Draft) -> dict[str, Any]:
     """Atomically write an offline :class:`W4Draft` binary artifact paired with a residual sidecar."""
     target = Path(path)
     scales_bytes = np.ascontiguousarray(draft.scales_u16, dtype="<u2").tobytes()
-    meta = {
+    meta: dict[str, Any] = {
         "schema_version": W4DRAFT_VERSION,
         "layout": draft.layout,
         "group_size": int(draft.group_size),
@@ -2632,6 +2839,8 @@ def save_w4_draft(path: str | Path, draft: W4Draft) -> dict[str, Any]:
         "numel": int(draft.numel),
         "draft_sha256": draft.draft_sha256,
     }
+    if draft.permutation_name is not None:
+        meta["permutation_name"] = draft.permutation_name
     meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
     header = _W4DRAFT_HEADER_STRUCT.pack(
         W4DRAFT_MAGIC, W4DRAFT_VERSION, len(meta_bytes), len(draft.packed_q), len(scales_bytes)
@@ -2690,6 +2899,7 @@ def load_w4_draft(path: str | Path) -> W4Draft:
         packed_q=packed_q,
         scales_u16=scales_u16,
         draft_sha256=str(meta["draft_sha256"]),
+        permutation_name=(None if meta.get("permutation_name") is None else str(meta["permutation_name"])),
     )
 
 
@@ -2752,7 +2962,7 @@ def compute_r_io(
 
 @dataclass(frozen=True)
 class SuikaModeSelection:
-    """Structured Eq.6-7 Compact vs Parallel mode selection decision."""
+    """Structured Eq.6-7 Compact vs Parallel selection + net-gain check vs standard BF16 offload."""
 
     mode: str
     r_io: float
@@ -2767,12 +2977,32 @@ class SuikaModeSelection:
     rationale: str
     parallel_bytes_per_expert: float | None = None
     parallel_decode_seconds: float | None = None
+    uncompressed_bytes_per_expert: float | None = None
+    suika_miss_seconds: float | None = None
+    baseline_bf16_miss_seconds: float | None = None
+    predicted_miss_speedup: float | None = None
+    net_gain_positive: bool | None = None
+    recommended_runtime_mode: str = ""
+    fallback_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.recommended_runtime_mode:
+            rec = self.mode if (self.net_gain_positive is not False) else "standard_bf16_offload"
+            object.__setattr__(self, "recommended_runtime_mode", rec)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "rule": "moe_suika_r_io_selection_eq6_eq7_v1",
             "reference": "arXiv:2612.32217",
             "mode": self.mode,
+            "recommended_runtime_mode": self.recommended_runtime_mode,
+            "net_gain_positive": self.net_gain_positive,
+            "predicted_miss_speedup": (
+                None if self.predicted_miss_speedup is None else round(float(self.predicted_miss_speedup), 6)
+            ),
+            "suika_miss_seconds": self.suika_miss_seconds,
+            "baseline_bf16_miss_seconds": self.baseline_bf16_miss_seconds,
+            "fallback_reason": self.fallback_reason,
             "r_io": round(float(self.r_io), 6),
             "threshold": float(self.threshold),
             "regime": self.regime,
@@ -2784,6 +3014,7 @@ class SuikaModeSelection:
             "amortized_transfer_seconds": float(self.amortized_transfer_seconds),
             "parallel_bytes_per_expert": self.parallel_bytes_per_expert,
             "parallel_decode_seconds": self.parallel_decode_seconds,
+            "uncompressed_bytes_per_expert": self.uncompressed_bytes_per_expert,
             "rationale": self.rationale,
         }
 
@@ -2797,8 +3028,15 @@ def select_suika_mode(
     threshold: float = DEFAULT_R_IO_THRESHOLD,
     parallel_bytes_per_expert: float | None = None,
     parallel_decode_seconds: float | None = None,
+    uncompressed_bytes_per_expert: float | None = None,
 ) -> SuikaModeSelection:
-    """Select ``compact`` when ``R_io >= threshold`` (default 1.0), else ``parallel`` (Eq.6-7, issue #1416)."""
+    """Select ``compact`` when ``R_io >= threshold`` (default 1.0), else ``parallel`` (Eq.6-7, issue #1416).
+
+    When ``uncompressed_bytes_per_expert`` is provided, also evaluates the per-miss net gain against standard
+    uncompressed BF16 offload: ``T_suika(x) = b_x / B_PCIe + t_x`` vs ``T_bf16 = b_BF16 / B_PCIe``. If
+    ``T_suika(x) >= T_bf16``, sets ``net_gain_positive=False``, ``recommended_runtime_mode="standard_bf16_offload"``,
+    and ``fallback_reason="slower_than_standard_bf16_offload"``.
+    """
     thr = _validate_positive_finite(threshold, "threshold")
     if parallel_bytes_per_expert is not None:
         parallel_bytes_per_expert = _validate_positive_finite(
@@ -2806,6 +3044,10 @@ def select_suika_mode(
         )
     if parallel_decode_seconds is not None:
         parallel_decode_seconds = _validate_positive_finite(parallel_decode_seconds, "parallel_decode_seconds")
+    if uncompressed_bytes_per_expert is not None:
+        uncompressed_bytes_per_expert = _validate_positive_finite(
+            uncompressed_bytes_per_expert, "uncompressed_bytes_per_expert"
+        )
 
     r_io = compute_r_io(
         cache_hit_rate_h0=cache_hit_rate_h0,
@@ -2834,6 +3076,33 @@ def select_suika_mode(
             f"B_PCIe={pcie_bandwidth_bps / 1e9:.2f} GB/s): selecting Parallel for faster decode."
         )
 
+    suika_miss_s: float | None = None
+    bf16_miss_s: float | None = None
+    pred_speedup: float | None = None
+    net_gain_positive: bool | None = None
+    rec_runtime = mode
+    fb_reason: str | None = None
+
+    if uncompressed_bytes_per_expert is not None:
+        bf16_miss_s = float(uncompressed_bytes_per_expert) / float(pcie_bandwidth_bps)
+        if mode == "compact":
+            suika_miss_s = float(compact_bytes_per_expert) / float(pcie_bandwidth_bps) + float(compact_decode_seconds)
+        elif parallel_bytes_per_expert is not None and parallel_decode_seconds is not None:
+            suika_miss_s = float(parallel_bytes_per_expert) / float(pcie_bandwidth_bps) + float(
+                parallel_decode_seconds
+            )
+        else:
+            suika_miss_s = float(compact_bytes_per_expert) / float(pcie_bandwidth_bps) + float(compact_decode_seconds)
+        pred_speedup = bf16_miss_s / max(suika_miss_s, 1e-12)
+        net_gain_positive = suika_miss_s < bf16_miss_s
+        if not net_gain_positive:
+            rec_runtime = "standard_bf16_offload"
+            fb_reason = (
+                f"slower_than_standard_bf16_offload(suika_miss={suika_miss_s * 1e3:.3f}ms >= "
+                f"bf16_h2d={bf16_miss_s * 1e3:.3f}ms, predicted_speedup={pred_speedup:.3f}x)"
+            )
+            rationale = f"{rationale} Net-gain guard recommends standard_bf16_offload ({fb_reason})."
+
     return SuikaModeSelection(
         mode=mode,
         r_io=r_io,
@@ -2848,14 +3117,25 @@ def select_suika_mode(
         rationale=rationale,
         parallel_bytes_per_expert=parallel_bytes_per_expert,
         parallel_decode_seconds=parallel_decode_seconds,
+        uncompressed_bytes_per_expert=uncompressed_bytes_per_expert,
+        suika_miss_seconds=suika_miss_s,
+        baseline_bf16_miss_seconds=bf16_miss_s,
+        predicted_miss_speedup=pred_speedup,
+        net_gain_positive=net_gain_positive,
+        recommended_runtime_mode=rec_runtime,
+        fallback_reason=fb_reason,
     )
 
 
 @dataclass(frozen=True)
 class SuikaProbeResult:
-    """Result of the <1s MoE-Suika startup probe (Eq.6-7)."""
+    """Result of the <1s MoE-Suika startup probe (Eq.6-7 + net-gain check vs standard BF16 offload)."""
 
     selected_mode: str
+    recommended_runtime_mode: str
+    net_gain_positive: bool
+    predicted_miss_speedup: float
+    fallback_reason: str | None
     r_io: float
     layout: str
     selection: SuikaModeSelection
@@ -2879,6 +3159,10 @@ class SuikaProbeResult:
             "rule": "moe_suika_startup_probe_v1",
             "reference": "arXiv:2612.32217",
             "selected_mode": self.selected_mode,
+            "recommended_runtime_mode": self.recommended_runtime_mode,
+            "net_gain_positive": bool(self.net_gain_positive),
+            "predicted_miss_speedup": round(float(self.predicted_miss_speedup), 6),
+            "fallback_reason": self.fallback_reason,
             "r_io": round(float(self.r_io), 6),
             "layout": self.layout,
             "decode_backend": self.decode_backend,
@@ -3049,10 +3333,15 @@ def probe_suika_codec_mode(
         threshold=threshold,
         parallel_bytes_per_expert=enc_parallel.compressed_bytes,
         parallel_decode_seconds=t_p,
+        uncompressed_bytes_per_expert=enc_compact.uncompressed_bytes,
     )
     elapsed = time.perf_counter() - t_probe_start
     return SuikaProbeResult(
         selected_mode=selection.mode,
+        recommended_runtime_mode=selection.recommended_runtime_mode,
+        net_gain_positive=bool(selection.net_gain_positive),
+        predicted_miss_speedup=float(selection.predicted_miss_speedup or 0.0),
+        fallback_reason=selection.fallback_reason,
         r_io=selection.r_io,
         layout=layout,
         selection=selection,
@@ -3094,6 +3383,8 @@ def build_moe_suika_audit_record(
     decode_backend: str = "torch_cpu",
     draft_residency: str = "cpu",
     h2d_measurement: str = "cpu_logical_transfer_bytes",
+    h2d_baseline_kind: str = "measured_baseline_offload_transfer",
+    throughput_measurement_kind: str = "prefill_forward_tokens_per_sec",
     experts_verified: int = 0,
     experts_total: int = 0,
     sha256_all_match: bool | None = None,
@@ -3166,6 +3457,7 @@ def build_moe_suika_audit_record(
         "host_ram_budget": dict(host_ram_budget) if isinstance(host_ram_budget, dict) else None,
         "h2d_transfer": {
             "measurement": str(h2d_measurement),
+            "baseline_kind": str(h2d_baseline_kind),
             "baseline_bf16_bytes": base_bytes,
             "suika_compressed_bytes": suika_bytes,
             "bytes_saved": bytes_saved,
@@ -3174,6 +3466,7 @@ def build_moe_suika_audit_record(
             "compression_ratio": round(compression_ratio, 6),
         },
         "throughput": {
+            "measurement_kind": str(throughput_measurement_kind),
             "baseline_tokens_per_sec": (
                 None if baseline_tokens_per_sec is None else round(float(baseline_tokens_per_sec), 4)
             ),
@@ -3221,12 +3514,18 @@ def record_moe_suika_audit_to_manifest(
         manifest = manifest_mod.load(run_path)
 
     parity = audit_record.get("parity") or {}
+    throughput = audit_record.get("throughput") or {}
+    speedup = throughput.get("speedup")
     if audit_record.get("selected_mode") == "standard_bf16_offload":
         status = "fallback"
-    elif parity.get("passed", False):
-        status = "ok"
-    else:
+    elif not parity.get("passed", False):
         status = "error"
+    elif speedup is not None and float(speedup) < 1.0:
+        # Parity and H2D byte reduction succeeded, but throughput regressed (e.g. eager PyTorch decode without
+        # a fused CUDA kernel); never label a throughput regression as "ok".
+        status = "degraded"
+    else:
+        status = "ok"
 
     manifest_mod.update(manifest, moe_suika=audit_record)
     manifest_mod.append_event(run_path, manifest, event_name, status=status, **audit_record)
@@ -3254,6 +3553,7 @@ def benchmark_moe_suika_vs_baseline(
     host_headroom_bytes: int = DEFAULT_HOST_RAM_HEADROOM_BYTES,
     enforce_vram_budget: bool = True,
     enforce_host_ram_budget: bool = True,
+    require_net_speedup: bool = False,
     verify_sha256: bool = True,
     warmup_iters: int = 1,
     benchmark_iters: int = 3,
@@ -3261,10 +3561,10 @@ def benchmark_moe_suika_vs_baseline(
     run_dir: str | Path | None = None,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Measure baseline BF16 offload vs MoE-Suika H2D bytes, throughput, and bitwise/token parity (issue #1416).
+    """Measure baseline BF16 offload vs MoE-Suika H2D bytes, prefill throughput, and bitwise/token parity (issue #1416).
 
     Measures actual bytes transferred during the baseline pass AND during the MoE-Suika pass, and restores
-    the model's MoE-Suika state cleanly on exit unless ``keep_enabled=True``.
+    the model's exact prior MoE-Suika configuration on exit unless ``keep_enabled=True``.
     """
     from . import expert_offload
 
@@ -3282,7 +3582,18 @@ def benchmark_moe_suika_vs_baseline(
     if isinstance(benchmark_iters, bool) or int(benchmark_iters) < 1:
         raise ValueError(f"benchmark_iters must be >= 1, got {benchmark_iters!r}")
 
-    expert_offload.disable_moe_suika_offload(model, clear_record=False)
+    # Snapshot prior MoE-Suika state so `finally:` restores the caller's exact pre-benchmark configuration.
+    prior_had_record = hasattr(model, "_ablator_moe_suika_record")
+    prior_record = expert_offload.get_moe_suika_record(model) if prior_had_record else None
+    prior_states: list[tuple[Any, Any]] = []
+    for _, mod in expert_offload._iter_pinned_modules(model):
+        st = getattr(mod, "_ablator_moe_suika", None)
+        if st is not None:
+            prior_states.append((mod, st))
+            mod._ablator_moe_suika = None
+    if hasattr(model, "_ablator_moe_suika_record"):
+        delattr(model, "_ablator_moe_suika_record")
+
     n_tokens = max(1, int(input_ids.numel()))
 
     def _run_forward() -> torch.Tensor:
@@ -3290,27 +3601,28 @@ def benchmark_moe_suika_vs_baseline(
             out = model(input_ids=input_ids)
             return out.logits if hasattr(out, "logits") else out
 
-    # 1) Baseline BF16 offload measurement (with real transferred-byte accounting).
-    for _ in range(int(warmup_iters)):
-        _run_forward()
-    expert_offload.reset_offload_transfer_stats(model)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    baseline_logits: torch.Tensor | None = None
-    for _ in range(int(benchmark_iters)):
-        baseline_logits = _run_forward()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    baseline_s = max(time.perf_counter() - t0, 1e-9)
-    baseline_lat_ms = (baseline_s * 1000.0) / int(benchmark_iters)
-    baseline_tps = (n_tokens * int(benchmark_iters)) / baseline_s
-    if baseline_logits is None:  # pragma: no cover - benchmark_iters >= 1
-        raise RuntimeError("Baseline benchmark produced no logits")
-    baseline_tokens = baseline_logits.argmax(dim=-1)
-    baseline_xfer = expert_offload.get_offload_transfer_stats(model)
-
+    enable_completed = False
     try:
+        # 1) Baseline BF16 offload measurement (with real transferred-byte accounting).
+        for _ in range(int(warmup_iters)):
+            _run_forward()
+        expert_offload.reset_offload_transfer_stats(model)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        baseline_logits: torch.Tensor | None = None
+        for _ in range(int(benchmark_iters)):
+            baseline_logits = _run_forward()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        baseline_s = max(time.perf_counter() - t0, 1e-9)
+        baseline_lat_ms = (baseline_s * 1000.0) / int(benchmark_iters)
+        baseline_tps = (n_tokens * int(benchmark_iters)) / baseline_s
+        if baseline_logits is None:  # pragma: no cover - benchmark_iters >= 1
+            raise RuntimeError("Baseline benchmark produced no logits")
+        baseline_tokens = baseline_logits.argmax(dim=-1)
+        baseline_xfer = expert_offload.get_offload_transfer_stats(model)
+
         # 2) Enable MoE-Suika (Phase 4 only + VRAM & Host RAM budget guards).
         enable_rec = expert_offload.enable_moe_suika_offload(
             model,
@@ -3331,8 +3643,10 @@ def benchmark_moe_suika_vs_baseline(
             host_headroom_bytes=host_headroom_bytes,
             enforce_vram_budget=enforce_vram_budget,
             enforce_host_ram_budget=enforce_host_ram_budget,
+            require_net_speedup=require_net_speedup,
             verify_sha256=verify_sha256,
         )
+        enable_completed = True
 
         if not enable_rec["enabled"]:
             is_cuda_run = baseline_xfer["cuda_h2d_bytes"] > 0
@@ -3435,5 +3749,14 @@ def benchmark_moe_suika_vs_baseline(
             record_moe_suika_audit_to_manifest(run_dir, manifest, audit)
         return audit
     finally:
-        if not keep_enabled:
-            expert_offload.disable_moe_suika_offload(model, clear_record=False)
+        if keep_enabled and enable_completed:
+            for _, st in prior_states:
+                st.release()
+        else:
+            expert_offload.disable_moe_suika_offload(model, clear_record=True)
+            if prior_states:
+                for mod, st in prior_states:
+                    mod._ablator_moe_suika = st
+            if prior_had_record and prior_record is not None:
+                prior_record.pop("stats", None)
+                model._ablator_moe_suika_record = prior_record
