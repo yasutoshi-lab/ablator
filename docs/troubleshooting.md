@@ -126,7 +126,7 @@
 
 ### `ablator publish` がゲートで停止する
 
-公開ゲートは eval の合格・監査記録・成果物 SHA-256 の一致・GGUF 時の `gguf_recheck`・マルチモード帰属の整合を検証し、いずれかが欠けると fail-closed で停止します。
+通常の `ablator publish`（`--public` を含む）では、公開ゲートが eval の合格・監査記録・成果物 SHA-256 の一致・GGUF 時の `gguf_recheck`・マルチモード帰属の整合を検証し、いずれかが欠けると fail-closed で停止します（`run.sh` 既定の `--auto-private` では `artifact` ゲートと可視性・既存リポジトリ保護のみブロックします）。
 
 - `manifest.yaml` と `artifacts/` のハッシュ不一致がある場合は、改変や再実行漏れがないか確認し、`ablator reproduce` または再 `export` で整合を取る。
 - `--public` で公開する場合は `eval` 合格および必要な監査（`large` 監査等）を完了した run を対象にする。詳細は [公開ゲート](security/publish-gate.md) を参照してください。

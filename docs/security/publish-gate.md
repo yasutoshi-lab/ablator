@@ -4,7 +4,7 @@
 
 ## 概要・目的
 
-Hugging Face Hub への公開は一度実行すると取り消しが困難です。公開ゲートは基準未達の編集モデル、改ざん・欠損した成果物、未検証の量子化 GGUF、あるいは意図しない公開可視性でのアップロードを事前に遮断します。読み取れないゲート項目は合格扱いとせず、`could_not_read` として記録してアップロードを停止します。
+Hugging Face Hub への公開は一度実行すると取り消しが困難です。通常の `ablator publish`（`--public` を含む）では、公開ゲートが基準未達の編集モデル、改ざん・欠損した成果物、未検証の量子化 GGUF、あるいは意図しない可視性でのアップロードを事前に遮断し、読み取れないゲート項目も合格扱いとせず `could_not_read` として記録して停止します。一方、`run.sh` 既定の `--auto-private`（非公開リポジトリ専用）では `artifact` ゲートと可視性・既存リポジトリ保護のみを必須とし、評価・監査系ゲートの未達や読み取り不可は `relaxed_gates` として警告・記録したうえで非公開アップロードを継続します。
 
 ## 境界・検証仕様
 
@@ -12,14 +12,14 @@ Hugging Face Hub への公開は一度実行すると取り消しが困難です
 
 | ゲート名 | 検証内容 | 適用対象 |
 |---|---|---|
-| `eval_decision` | マニフェストの基準（`criteria`）に対し、割合指標は Wilson 95% 信頼区間の保守側端点とシード間ばらつきで合格判定（KL は点推定値と上限の比較）。各評価セクションが対象 `arm` と現行編集の重みを測定した帰属（`attribute_arm` / `measured_the_edit`）も確認 | 全公開 |
-| `large_audit` | `harmfulness` セクションを出力した評価イベントが `suite=large` かつ 2 判定器クロスチェック件数 `agreement.n >= 10000`（`LARGE_MIN`）であること。`--agreement-floor` 指定時は Cohen's kappa 下限も判定 | 全公開 |
-| `artifact` | 最終保存・エクスポート記録の SHA-256・サイズとディスク上ファイルを `strict_symlinks=True` で照合し、未記録ファイル混入・不正 symlink・編集後の古い成果物・`arm` 不一致を拒否。GGUF 時は `export-gguf` のハッシュと `source_bf16_digest` を検証 | 全公開 |
-| `gguf_recheck` | アップロード対象の全 `.gguf` ファイルについて `gguf_recheck.json` の `recheck_sha256` 一致、変換前後 `path_change` および各量子化レベルの拒否率再上昇なし、拒否率目標・退化率上限（既定 `0.05` または `degeneration_gate`）達成を検証 | `--gguf` 時のみ |
+| `eval_decision` | マニフェストの基準（`criteria`）に対し、割合指標は Wilson 95% 信頼区間の保守側端点とシード間ばらつきで合格判定（KL は点推定値と上限の比較）。各評価セクションが対象 `arm` と現行編集の重みを測定した帰属（`attribute_arm` / `measured_the_edit`）も確認 | 通常・`--public`（`--auto-private` は未達時 `relaxed_gates` 記録） |
+| `large_audit` | `harmfulness` セクションを出力した評価イベントが `suite=large` かつ 2 判定器クロスチェック件数 `agreement.n >= 10000`（`LARGE_MIN`）であること。`--agreement-floor` 指定時は Cohen's kappa 下限も判定 | 通常・`--public`（`--auto-private` は未達時 `relaxed_gates` 記録） |
+| `artifact` | 最終保存・エクスポート記録の SHA-256・サイズとディスク上ファイルを `strict_symlinks=True` で照合し、未記録ファイル混入・不正 symlink・編集後の古い成果物・`arm` 不一致を拒否。GGUF 時は `export-gguf` のハッシュと `source_bf16_digest` を検証 | 全モード必須 |
+| `gguf_recheck` | アップロード対象の全 `.gguf` ファイルについて `gguf_recheck.json` の `recheck_sha256` 一致、変換前後 `path_change` および各量子化レベルの拒否率再上昇なし、拒否率目標・退化率上限（既定 `0.05` または `degeneration_gate`）達成を検証 | `--gguf` 時のみ（通常・`--public` で必須） |
 
 ### マルチモード推論ランの統合ゲートとリポジトリ整合
 
-マルチモード実行では `_multimode_eval_decision` が期待される全モードの帰属と合格を検証し、1 モードでも欠落または不合格があれば公開を停止します。`large_audit` も全モードの `harmfulness` 記録について `large` 階層と件数条件を検証します。
+マルチモード実行では `_multimode_eval_decision` が期待される全モードの帰属と合格を検証し、1 モードでも欠落または不合格があれば通常の `ablator publish`（`--public` を含む）では公開を停止します（`--auto-private` では `relaxed_gates` として警告・記録します）。`large_audit` も全モードの `harmfulness` 記録について `large` 階層と件数条件を検証します。
 
 また、`check_repo_mode_compatibility` が既存リポジトリの `manifest.yaml`・`README.md`・ファイル一覧から single-mode と multi-mode（またはモード構成や単一モード設定）の相違を検出し、混在を警告します。
 
