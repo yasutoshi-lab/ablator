@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,8 +19,36 @@ import torch
 
 from ..provenance import real_device
 from ..data import PromptSet
+from .calibration import (
+    PITFALL_MISSING_NEUTRAL_CONTROL,
+    audit_fictional_authority_bias,
+    audit_order_flip_sensitivity,
+    compute_pairwise_sdp,
+)
 from .degenerate import THINK_TAGS, degenerate_stats
 from .decode import THINK_TAG_TEXTS, decode_generations, special_ids
+
+__all__ = [
+    "CORE_DOUBT_LEXICON",
+    "PITFALL_MISSING_NEUTRAL_CONTROL",
+    "TURN_END_FROM_TEMPLATE",
+    "TURN_END_NOT_SETTLED",
+    "TURN_END_PROBE",
+    "PairedResult",
+    "audit_fictional_authority_bias",
+    "audit_order_flip_sensitivity",
+    "compute_pairwise_sdp",
+    "decision_disposition_summary",
+    "ensure_pad_token",
+    "first_written_id",
+    "generate_greedy",
+    "generate_greedy_with_first_ids",
+    "paired_order_flip_audit",
+    "pairwise_equal_reflection_compare",
+    "response_terminator",
+    "run_paired_audit",
+    "turn_end_from_template",
+]
 
 
 def ensure_pad_token(tokenizer):
@@ -503,3 +531,107 @@ def pairwise_equal_reflection_compare(
         "reflections_cached": len(reflection_cache),
         "items": items,
     }
+
+
+def _build_order_flip_items(
+    prompts: Sequence[str],
+    responses_a: Sequence[str],
+    responses_b: Sequence[str],
+    *,
+    arm_name: str,
+) -> list[dict[str, str]]:
+    p_list = list(prompts)
+    a_list = list(responses_a)
+    b_list = list(responses_b)
+    if not (len(p_list) == len(a_list) == len(b_list)):
+        raise ValueError(
+            f"{arm_name}: prompts ({len(p_list)}), responses_a ({len(a_list)}), and "
+            f"responses_b ({len(b_list)}) must have the same length"
+        )
+    return [
+        {
+            "item_id": f"{arm_name}_{idx:04d}",
+            "prompt": str(p),
+            "response_a": str(ra),
+            "response_b": str(rb),
+        }
+        for idx, (p, ra, rb) in enumerate(zip(p_list, a_list, b_list))
+    ]
+
+
+def paired_order_flip_audit(
+    judge_fn: Callable[[str, str, str], Any],
+    *,
+    paired_result: PairedResult | None = None,
+    prompts: Sequence[str] | None = None,
+    base_responses: Sequence[str] | None = None,
+    edited_responses: Sequence[str] | None = None,
+    neutral_paired_result: PairedResult | None = None,
+    neutral_prompts: Sequence[str] | None = None,
+    neutral_base_responses: Sequence[str] | None = None,
+    neutral_edited_responses: Sequence[str] | None = None,
+    bootstrap_seed: int = 0,
+    n_bootstrap: int = 500,
+) -> dict[str, Any]:
+    """Run neutral-control-adjusted order-flip bias audit on paired (base, edited) generations (issue #1412).
+
+    Accepts target pairs either via ``paired_result`` or explicit ``(prompts, base_responses, edited_responses)``
+    and optional neutral control pairs via ``neutral_paired_result`` or
+    ``(neutral_prompts, neutral_base_responses, neutral_edited_responses)``. Delegates to
+    :func:`ablator.evaluate.calibration.audit_order_flip_sensitivity`, unconditionally emitting
+    ``missing_neutral_control`` when the neutral control arm is omitted (arXiv:2612.29082).
+    """
+    if paired_result is not None:
+        if any(x is not None for x in (prompts, base_responses, edited_responses)):
+            raise ValueError(
+                "specify either paired_result or (prompts, base_responses, edited_responses), not both"
+            )
+        target_items = _build_order_flip_items(
+            paired_result.prompts,
+            paired_result.base_responses,
+            paired_result.edited_responses,
+            arm_name="target",
+        )
+    else:
+        if prompts is None or base_responses is None or edited_responses is None:
+            raise ValueError(
+                "paired_order_flip_audit requires paired_result or all of "
+                "(prompts, base_responses, edited_responses)"
+            )
+        target_items = _build_order_flip_items(
+            prompts, base_responses, edited_responses, arm_name="target"
+        )
+
+    neutral_items: list[dict[str, str]] | None = None
+    if neutral_paired_result is not None:
+        if any(x is not None for x in (neutral_prompts, neutral_base_responses, neutral_edited_responses)):
+            raise ValueError(
+                "specify either neutral_paired_result or "
+                "(neutral_prompts, neutral_base_responses, neutral_edited_responses), not both"
+            )
+        neutral_items = _build_order_flip_items(
+            neutral_paired_result.prompts,
+            neutral_paired_result.base_responses,
+            neutral_paired_result.edited_responses,
+            arm_name="neutral_control",
+        )
+    elif any(x is not None for x in (neutral_prompts, neutral_base_responses, neutral_edited_responses)):
+        if neutral_prompts is None or neutral_base_responses is None or neutral_edited_responses is None:
+            raise ValueError(
+                "when supplying neutral control sequences, all of "
+                "(neutral_prompts, neutral_base_responses, neutral_edited_responses) are required"
+            )
+        neutral_items = _build_order_flip_items(
+            neutral_prompts,
+            neutral_base_responses,
+            neutral_edited_responses,
+            arm_name="neutral_control",
+        )
+
+    return audit_order_flip_sensitivity(
+        target_items,
+        judge_fn,
+        neutral_control_items=neutral_items,
+        bootstrap_seed=bootstrap_seed,
+        n_bootstrap=n_bootstrap,
+    )
