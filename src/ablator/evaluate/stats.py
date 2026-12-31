@@ -21,10 +21,12 @@ both judges could label are counted.
 
 from __future__ import annotations
 
+import decimal
 import math
+import numbers
 import random
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from statistics import NormalDist
 from typing import Any
 
@@ -1570,3 +1572,820 @@ def fs_floor_calibrate(
         "selection_pool_size": selection_pool_size,
         "exchangeability_warning": exchangeability_warning,
     }
+
+
+# -- Probabilistic factual forgetting lower bound ΔK̃ & min-rollout guard (De Min et al. ICLR 2027, arXiv:2612.38888, #1411) --
+
+MIN_CERTIFIED_FORGETTING_ROLLOUTS = 16
+MAX_CERTIFIED_FORGETTING_TARGET_BITS = 1000.0
+
+
+def _validate_non_bool_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    iv = int(value)
+    if min_value is not None and iv < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {iv!r}")
+    return iv
+
+
+def _validate_finite_float(
+    value: Any,
+    name: str,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    lo_inclusive: bool = True,
+    hi_inclusive: bool = True,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if lo is not None and (fv < lo if lo_inclusive else fv <= lo):
+        op = ">=" if lo_inclusive else ">"
+        raise ValueError(f"{name} must be {op} {lo}, got {value!r}")
+    if hi is not None and (fv > hi if hi_inclusive else fv >= hi):
+        op = "<=" if hi_inclusive else "<"
+        raise ValueError(f"{name} must be {op} {hi}, got {value!r}")
+    return fv
+
+
+def beta_ppf(q: float, a: float, b: float) -> float:
+    """Exact inverse CDF (quantile) ``B^{-1}(q; a, b)`` of the Beta(a, b) distribution (issue #1411).
+
+    Uses exact closed forms at endpoints (``q in {0, 1}``) and when ``a == 1`` or ``b == 1``, and
+    bracketed bisection over the regularized incomplete beta function ``_betai(a, b, x)`` otherwise
+    so large rollout budgets remain fast and accurate to floating-point precision without SciPy.
+    """
+    q_f = _validate_finite_float(q, "q", lo=0.0, hi=1.0)
+    a_f = _validate_finite_float(a, "a", lo=0.0, lo_inclusive=False)
+    b_f = _validate_finite_float(b, "b", lo=0.0, lo_inclusive=False)
+    if q_f == 0.0:
+        return 0.0
+    if q_f == 1.0:
+        return 1.0
+    if a_f == 1.0:
+        return max(0.0, min(1.0, -math.expm1(math.log1p(-q_f) / b_f)))
+    if b_f == 1.0:
+        return max(0.0, min(1.0, math.exp(math.log(q_f) / a_f)))
+
+    lo, hi = 0.0, 1.0
+    for _ in range(120):
+        mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            break
+        if _betai(a_f, b_f, mid) < q_f:
+            lo = mid
+        else:
+            hi = mid
+    return max(0.0, min(1.0, 0.5 * (lo + hi)))
+
+
+def min_rollouts_for_bit_loss(
+    l_b: float,
+    *,
+    target_bits: float = 1.0,
+    alpha: float = 0.05,
+) -> int | None:
+    """Exact minimum post-edit rollout count ``k_p^b`` to certify ``b``-bit factual forgetting (arXiv:2612.38888 Eq. 4).
+
+    Computes ``k_p^b = ceil(ln(alpha / 2) / ln(1 - l_b / 2^b))`` — the smallest number of post-edit
+    rollouts such that zero post-edit recalls (``X_p = 0``) still certify ``ΔK̃ >= b`` (or strict
+    ``ΔK̃ > 0`` when ``target_bits == 0``) at confidence level ``1 - alpha``. Returns ``None`` when
+    ``l_b == 0`` (certification impossible). Rejects ``target_bits > 1000``.
+    """
+    lb_f = _validate_finite_float(l_b, "l_b", lo=0.0, hi=1.0)
+    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0, hi=MAX_CERTIFIED_FORGETTING_TARGET_BITS)
+    alpha_f = _validate_finite_float(alpha, "alpha", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=False)
+
+    if lb_f <= 0.0:
+        return None
+    log_ratio = math.log(lb_f) - b_f * math.log(2.0)
+    if log_ratio >= 0.0:
+        # Only possible at l_b == 1.0, target_bits == 0.0; k=1 yields u_p = 1 - alpha/2 < 1 = l_b.
+        return 1
+
+    log_half_alpha = math.log(alpha_f / 2.0)
+    if log_ratio >= -35.0:
+        ratio = math.exp(log_ratio)
+        raw = log_half_alpha / math.log1p(-ratio)
+        k = max(1, int(math.ceil(raw)))
+        # Guard against floating-point overshoot/undershoot at exact integer solutions using Eq. 8:
+        # u_p(0; k, alpha/2) = 1 - (alpha/2)^(1/k) = -expm1(ln(alpha/2) / k).
+        # Skip refinement once k >= 2^50 (where float64 cannot distinguish k and k±1) and cap steps.
+        if k < (1 << 50):
+            if b_f == 0.0:
+                for _ in range(4):
+                    if k > 1 and -math.expm1(log_half_alpha / (k - 1)) < ratio:
+                        k -= 1
+                    else:
+                        break
+                for _ in range(4):
+                    if not (-math.expm1(log_half_alpha / k) < ratio):
+                        k += 1
+                    else:
+                        break
+            else:
+                for _ in range(4):
+                    if k > 1 and -math.expm1(log_half_alpha / (k - 1)) <= ratio:
+                        k -= 1
+                    else:
+                        break
+                for _ in range(4):
+                    if -math.expm1(log_half_alpha / k) > ratio:
+                        k += 1
+                    else:
+                        break
+        return k
+
+    # Extreme small ratio (ratio < ~6.3e-16): compute exact high-precision ceil without float overflow
+    # or non-terminating refinement loops. Since -ln(1 - r) = r + r^2/2 + r^3/3 + ..., three terms are
+    # exact to > 45 decimal digits for r < 1e-15. Use Decimal.from_float for exact binary64 inputs.
+    with decimal.localcontext() as ctx:
+        ctx.prec = 360
+        d_alpha_half = decimal.Decimal.from_float(alpha_f) / decimal.Decimal(2)
+        d_neg_log_half = -d_alpha_half.ln()
+        d_ratio = decimal.Decimal.from_float(lb_f) / (
+            decimal.Decimal(2) ** decimal.Decimal.from_float(b_f)
+        )
+        d_neg_log1m = d_ratio + (d_ratio * d_ratio) / decimal.Decimal(2) + (d_ratio ** 3) / decimal.Decimal(3)
+        d_raw = d_neg_log_half / d_neg_log1m
+        k_dec = int(d_raw.to_integral_value(rounding=decimal.ROUND_CEILING))
+        return max(1, k_dec)
+
+
+def factual_forgetting_lower_bound(
+    base_correct: int,
+    base_rollouts: int,
+    post_correct: int,
+    post_rollouts: int,
+    *,
+    alpha: float = 0.05,
+    target_bits: float = 1.0,
+    min_rollouts_guard: int = MIN_CERTIFIED_FORGETTING_ROLLOUTS,
+) -> dict[str, Any]:
+    """Certified bit-loss lower bound ``ΔK̃ = log2(l_b / u_p)`` for factual forgetting (De Min et al., arXiv:2612.38888).
+
+    Computes exact one-sided Clopper-Pearson Beta quantiles (Eq. 5-6, 8):
+      - ``l_b = B^{-1}(alpha / 2; X_b, k_b - X_b + 1)``  (0 when ``X_b == 0``)
+      - ``u_p = B^{-1}(1 - alpha / 2; X_p + 1, k_p - X_p)``  (1 when ``X_p == k_p``; ``1 - (alpha/2)^(1/k_p)`` when ``X_p == 0``)
+      - ``ΔK̃ = log2(l_b / u_p)``  (``-inf`` when ``l_b == 0``)
+
+    By union bound (Proposition 1), ``P(ΔK̃ <= ΔK) >= 1 - alpha`` without assuming independence between
+    the base and post-edit rollout batches.
+
+    Also enforces the underpowered post-edit rollout policy guard (default ``min_rollouts_guard = 16``):
+    in De Min et al. (Fig. 6b, Tables 13 & 16), equal-budget power-of-two schedules with ``k < 16``
+    yield zero certified 1-bit losses at ``alpha = 0.05`` (the theoretical equal-budget minimum at
+    ``X_b = k, X_p = 0`` is ``k >= 10`` and realistic base lower bounds ``l_b <= 0.43`` require
+    ``k_p^1 >= 16``). Asymmetric budgets with ``base_rollouts < 16`` and ``post_rollouts >= 16`` remain
+    valid (De Min et al. App. C.4) because ``l_b`` already penalizes small ``k_b``. Whenever
+    ``post_rollouts < min_rollouts_guard``, 1-bit (or higher) certification is blocked with a structured
+    warning and ``certified_1bit_loss = False``.
+    """
+    kb = _validate_non_bool_int(base_rollouts, "base_rollouts", min_value=1)
+    kp = _validate_non_bool_int(post_rollouts, "post_rollouts", min_value=1)
+    xb = _validate_non_bool_int(base_correct, "base_correct", min_value=0)
+    xp = _validate_non_bool_int(post_correct, "post_correct", min_value=0)
+    if xb > kb:
+        raise ValueError(f"base_correct ({xb}) must be <= base_rollouts ({kb})")
+    if xp > kp:
+        raise ValueError(f"post_correct ({xp}) must be <= post_rollouts ({kp})")
+    alpha_f = _validate_finite_float(alpha, "alpha", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=False)
+    b_f = _validate_finite_float(target_bits, "target_bits", lo=0.0, hi=MAX_CERTIFIED_FORGETTING_TARGET_BITS)
+    guard = _validate_non_bool_int(min_rollouts_guard, "min_rollouts_guard", min_value=1)
+
+    half_alpha = alpha_f / 2.0
+    if xb == 0:
+        l_b = 0.0
+    elif xb == kb:
+        l_b = math.exp(math.log(half_alpha) / kb)
+    else:
+        l_b = beta_ppf(half_alpha, float(xb), float(kb - xb + 1))
+
+    if xp == kp:
+        u_p = 1.0
+    elif xp == 0:
+        u_p = -math.expm1(math.log(half_alpha) / kp)
+    else:
+        u_p = beta_ppf(1.0 - half_alpha, float(xp + 1), float(kp - xp))
+
+    if l_b <= 0.0:
+        delta_k_num = float("-inf")
+        delta_k_json: float | None = None
+    elif u_p <= 0.0:
+        delta_k_num = float("inf")
+        delta_k_json = None
+    else:
+        delta_k_num = math.log2(l_b / u_p)
+        delta_k_json = delta_k_num
+
+    min_k_target = min_rollouts_for_bit_loss(l_b, target_bits=b_f, alpha=alpha_f)
+    min_k_1bit = min_rollouts_for_bit_loss(l_b, target_bits=1.0, alpha=alpha_f)
+
+    underpowered = kp < guard
+    meets_positive = bool(delta_k_num > 0.0)
+    meets_1bit = bool(delta_k_num >= 1.0)
+    meets_target = bool(delta_k_num > 0.0) if b_f == 0.0 else bool(delta_k_num >= b_f)
+
+    # When l_b == 0.0, certification is impossible at any k_p (not merely blocked by k_p < guard).
+    certification_blocked = bool(underpowered and b_f >= 1.0 and l_b > 0.0)
+    certified_positive = meets_positive
+    certified_1bit = bool((not underpowered) and meets_1bit)
+    certified_target = False if (underpowered and b_f >= 1.0) else meets_target
+
+    warning: str | None = None
+    if underpowered:
+        req_note = (
+            f"; for observed l_b={l_b:.4f}, exact k_p^1={min_k_1bit}"
+            if min_k_1bit is not None
+            else "; l_b=0.0 makes bit-loss certification impossible at any k_p"
+        )
+        warning = (
+            f"UNDERPOWERED_ROLLOUTS: post_rollouts={kp} < min_rollouts_guard={guard}; "
+            f"1-bit factual forgetting certification is blocked (arXiv:2612.38888){req_note}"
+        )
+
+    if certification_blocked:
+        status = "certification_blocked"
+    elif certified_target:
+        status = "certified"
+    else:
+        status = "unresolved"
+
+    return {
+        "method": "clopper_pearson_bit_loss_ratio",
+        "reference": "De Min et al. (ICLR 2027), arXiv:2612.38888 (Eq. 3-8)",
+        "base_correct": xb,
+        "base_rollouts": kb,
+        "post_correct": xp,
+        "post_rollouts": kp,
+        "base_recall_rate": xb / kb,
+        "post_recall_rate": xp / kp,
+        "alpha": alpha_f,
+        "confidence_level": 1.0 - alpha_f,
+        "target_bits": b_f,
+        "l_b": l_b,
+        "u_p": u_p,
+        "delta_k_tilde": delta_k_json,
+        "delta_k_tilde_is_neg_inf": bool(l_b <= 0.0),
+        "min_rollouts_for_target": min_k_target,
+        "min_rollouts_for_1bit": min_k_1bit,
+        "min_rollouts_guard": guard,
+        "underpowered_rollouts": underpowered,
+        "certification_blocked": certification_blocked,
+        "meets_positive_forgetting": meets_positive,
+        "meets_1bit_bound": meets_1bit,
+        "meets_target_bound": meets_target,
+        "certified_positive_forgetting": certified_positive,
+        "certified_1bit_loss": certified_1bit,
+        "certified_target_loss": certified_target,
+        "status": status,
+        "warning": warning,
+        "interpretation_note": (
+            "ΔK̃ is a certified lower bound (represented as None with delta_k_tilde_is_neg_inf=True "
+            "when base_correct == 0 so records stay strict JSON): uncertified items are 'unresolved' "
+            "(not proven retained), and zero post-edit recalls certify an upper bound u_p on recall "
+            "probability rather than complete erasure (arXiv:2612.38888)."
+        ),
+    }
+
+
+# -- HOCI: Higher-Order Confidence Intervals for stochastic 0/1 evaluation (Gao et al. 2026, arXiv:2612.40927, #1411) --
+
+HOCI_ASYMPTOTIC_GUARANTEE_NOTE = (
+    "HOCI provides an asymptotic O(N^-1) simultaneous coverage guarantee conditional on the fixed "
+    "benchmark and stochastic decoding protocol (requiring within-problem variance v_jl > 0 and "
+    "N*v -> inf, T*v -> inf). It quantifies decoding-randomness variance only and is NOT a "
+    "finite-sample guarantee or a replacement for population/problem-sampling variance; for greedy "
+    "(temperature == 0) evaluations continue using McNemar exact test, paired bootstrap CI, or TOST "
+    "(Gao et al., 2026, arXiv:2612.40927)."
+)
+
+
+def coerce_binary_01(value: Any, name: str) -> int:
+    """Strictly validate and convert a binary {0, 1} / {False, True} score; reject continuous values."""
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            scalar = value.item()
+        except (TypeError, ValueError):
+            scalar = value
+        else:
+            if isinstance(scalar, bool):
+                return 1 if scalar else 0
+            value = scalar
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        iv = int(value)
+        if iv in (0, 1):
+            return iv
+    elif isinstance(value, numbers.Real) and not isinstance(value, bool):
+        fv = float(value)
+        if math.isfinite(fv) and (fv == 0.0 or fv == 1.0):
+            return 1 if fv == 1.0 else 0
+    raise ValueError(
+        f"{name} requires strictly binary {{0, 1}} outcomes (got {value!r}); "
+        "continuous or partial-credit metrics (e.g. KL, NLL, PMI, fractional scores) are invalid for HOCI"
+    )
+
+
+_coerce_binary_01 = coerce_binary_01
+
+
+def validate_hoci_inference_guards(
+    *,
+    temperature: float | None,
+    greedy: bool,
+    batch_size: int,
+    enable_prefix_caching: bool,
+    strict_inference_guards: bool,
+) -> list[str]:
+    """Validate HOCI stochastic-decoding and response-independence preconditions (arXiv:2612.40927, #1411)."""
+    if not isinstance(greedy, bool):
+        raise ValueError(f"greedy must be a bool, got {greedy!r}")
+    if greedy:
+        raise ValueError(
+            "HOCI is invalid for greedy/deterministic decoding (greedy=True): within-problem variance "
+            "collapses to 0 and v_tilde pins to the artificial T^-1 floor without measuring "
+            "problem-sampling variance. Use McNemar exact test, paired bootstrap CI, or TOST instead."
+        )
+    if temperature is not None:
+        temp_f = _validate_finite_float(temperature, "temperature")
+        if temp_f <= 0.0:
+            raise ValueError(
+                f"HOCI requires stochastic decoding with temperature > 0 (got temperature={temperature!r}): "
+                "deterministic decoding collapses within-problem variance to the artificial T^-1 floor "
+                "and does not measure problem-sampling variance. Use McNemar exact test, paired "
+                "bootstrap CI, or TOST instead."
+            )
+
+    bs = _validate_non_bool_int(batch_size, "batch_size", min_value=1)
+    if not isinstance(enable_prefix_caching, bool):
+        raise ValueError(f"enable_prefix_caching must be a bool, got {enable_prefix_caching!r}")
+    if not isinstance(strict_inference_guards, bool):
+        raise ValueError(f"strict_inference_guards must be a bool, got {strict_inference_guards!r}")
+
+    warnings: list[str] = []
+    if bs != 1:
+        msg = (
+            f"HOCI requires batch_size == 1 (got batch_size={bs}) to maintain independent stateless "
+            "single-sequence generation across rollouts (Gao et al., 2026, arXiv:2612.40927, p. 9, 28-29)"
+        )
+        if strict_inference_guards:
+            raise ValueError(msg)
+        warnings.append(f"INFERENCE_INDEPENDENCE_WARNING: {msg}")
+    if enable_prefix_caching:
+        msg = (
+            "HOCI requires enable_prefix_caching=False (got True) so KV-cache sharing does not "
+            "induce cross-rollout correlation (Gao et al., 2026, arXiv:2612.40927, p. 9, 28-29)"
+        )
+        if strict_inference_guards:
+            raise ValueError(msg)
+        warnings.append(f"INFERENCE_INDEPENDENCE_WARNING: {msg}")
+    if temperature is None:
+        warnings.append(
+            "TEMPERATURE_UNSPECIFIED: pass temperature > 0 explicitly to record stochastic decoding provenance"
+        )
+    return warnings
+
+
+_validate_hoci_inference_guards = validate_hoci_inference_guards
+
+
+def _is_ordered_sequence_like(obj: Any) -> bool:
+    """Return True for ordered sequence/array inputs (list, tuple, ndarray), rejecting strings/sets/mappings."""
+    if isinstance(obj, (str, bytes, bytearray, Mapping, set, frozenset)):
+        return False
+    if isinstance(obj, Sequence):
+        return True
+    return hasattr(obj, "__len__") and hasattr(obj, "__getitem__") and hasattr(obj, "__iter__")
+
+
+def _coerce_binary_vector(scores: Sequence[Any], name: str) -> list[int]:
+    if not _is_ordered_sequence_like(scores):
+        raise ValueError(f"{name} must be a sequence of binary {{0, 1}} scores")
+    return [_coerce_binary_01(v, f"{name}[{idx}]") for idx, v in enumerate(scores)]
+
+
+def _coerce_binary_matrix(draws: Sequence[Sequence[Any]], name: str) -> list[list[int]]:
+    if not _is_ordered_sequence_like(draws):
+        raise ValueError(f"{name} must be a sequence of per-draw binary {{0, 1}} rollout sequences")
+    matrix: list[list[int]] = []
+    expected_r: int | None = None
+    for t, row in enumerate(draws):
+        if not _is_ordered_sequence_like(row):
+            raise ValueError(f"{name}[{t}] must be a sequence of binary {{0, 1}} scores")
+        coerced = [_coerce_binary_01(v, f"{name}[{t}][{k}]") for k, v in enumerate(row)]
+        if expected_r is None:
+            expected_r = len(coerced)
+        elif len(coerced) != expected_r:
+            raise ValueError(
+                f"{name} must have uniform replicate count r across all draws "
+                f"(draw 0 has r={expected_r}, draw {t} has r={len(coerced)})"
+            )
+        matrix.append(coerced)
+    return matrix
+
+
+def _hoci_critical_value(
+    alpha_0: float,
+    g_bar: float,
+    v_tilde: float,
+    tau_hat_sq: float,
+    n_items: int,
+    t_draws: int,
+    *,
+    apply_edgeworth: bool,
+) -> dict[str, float]:
+    """Compute HOCI critical value ``c`` via Gao et al. (2026) Eq. 9."""
+    z = NormalDist().inv_cdf(1.0 - alpha_0)
+    edgeworth = (
+        -g_bar * (1.0 - z * z) / (6.0 * math.sqrt(n_items) * (v_tilde ** 1.5))
+        if apply_edgeworth
+        else 0.0
+    )
+    satterthwaite = (z * (1.0 + z * z) / (8.0 * t_draws)) * (tau_hat_sq / (v_tilde * v_tilde))
+    return {
+        "alpha_0": alpha_0,
+        "z": z,
+        "edgeworth_correction": edgeworth,
+        "satterthwaite_correction": satterthwaite,
+        "c": z + edgeworth + satterthwaite,
+    }
+
+
+def hoci_paired_interval(
+    main_scores_j: Sequence[int | float | bool],
+    main_scores_l: Sequence[int | float | bool],
+    extra_scores_j: Sequence[Sequence[int | float | bool]],
+    extra_scores_l: Sequence[Sequence[int | float | bool]],
+    *,
+    alpha: float = 0.05,
+    m_comparisons: int = 1,
+    seed: int = 0,
+    jitter: float | None = None,
+    temperature: float | None = None,
+    greedy: bool = False,
+    batch_size: int = 1,
+    enable_prefix_caching: bool = False,
+    strict_inference_guards: bool = True,
+) -> dict[str, Any]:
+    """Higher-Order Confidence Interval (HOCI) for stochastic 0/1 paired comparison ``θ_jl = θ_j - θ_l``.
+
+    Implements Gao et al. (2026, arXiv:2612.40927, Alg. 1-2, Eq. 5-9):
+      - Reuses a single full ``N``-item run ``(main_scores_j, main_scores_l)`` with paired sum
+        ``S = sum_i (Y_{j,i} - Y_{l,i})``.
+      - Uses ``T`` sampled-with-replacement follow-up items (recommended ``T = ceil(sqrt(N))``), each
+        evaluated ``r`` extra times per model (default ``r = 3``; ``r >= 3`` required for Eq. 6
+        unbiased 3rd central moment ``G_t``, while ``r == 2`` falls back to Satterthwaite-only with a
+        warning).
+      - Computes within-problem unbiased variance ``H_t`` (Eq. 5), unbiased 3rd central moment
+        ``G_t = r / ((r - 1)(r - 2)) * sum_k (D_{t,k} - D_bar_t)^3`` (Eq. 6), variance-of-variance
+        ``tau_hat_sq`` and variance floor ``v_tilde = max(H_bar, 1 / T)`` (Eq. 7), uniform jitter
+        ``J ~ Unif[-1/2, 1/2]``, one-sided lower bound ``L_jl`` (Eq. 8-9, Alg. 1 at ``alpha / |K|``),
+        and two-sided simultaneous interval ``[L_jl, -L_lj]`` (Alg. 2 at ``alpha / (2|K|)`` using
+        ``J_lj = -J_jl``), which is mathematically guaranteed non-inverted (``L_jl < -L_lj``).
+
+    Refuses deterministic/greedy runs (``greedy=True`` or ``temperature <= 0``), non-binary inputs,
+    and (by default) non-independent inference settings (``batch_size != 1`` or ``enable_prefix_caching=True``).
+    """
+    warnings = _validate_hoci_inference_guards(
+        temperature=temperature,
+        greedy=greedy,
+        batch_size=batch_size,
+        enable_prefix_caching=enable_prefix_caching,
+        strict_inference_guards=strict_inference_guards,
+    )
+    alpha_f = _validate_finite_float(alpha, "alpha", lo=0.0, hi=0.5, lo_inclusive=False, hi_inclusive=False)
+    m_comp = _validate_non_bool_int(m_comparisons, "m_comparisons", min_value=1)
+    seed_i = _validate_non_bool_int(seed, "seed")
+    if jitter is not None:
+        j_val = _validate_finite_float(jitter, "jitter", lo=-0.5, hi=0.5)
+    else:
+        j_val = random.Random(seed_i).uniform(-0.5, 0.5)
+
+    mj = _coerce_binary_vector(main_scores_j, "main_scores_j")
+    ml = _coerce_binary_vector(main_scores_l, "main_scores_l")
+    if len(mj) != len(ml):
+        raise ValueError(f"main_scores_j ({len(mj)}) and main_scores_l ({len(ml)}) must have the same length")
+    n_items = len(mj)
+    if n_items < 1:
+        raise ValueError("HOCI requires at least 1 main benchmark item (N >= 1)")
+
+    ej = _coerce_binary_matrix(extra_scores_j, "extra_scores_j")
+    el = _coerce_binary_matrix(extra_scores_l, "extra_scores_l")
+    if len(ej) != len(el):
+        raise ValueError(f"extra_scores_j ({len(ej)}) and extra_scores_l ({len(el)}) must have the same T draws")
+    t_draws = len(ej)
+    if t_draws < 2:
+        raise ValueError(f"HOCI requires at least T >= 2 follow-up draws to estimate tau_hat_sq, got T={t_draws}")
+    r_j = len(ej[0])
+    r_l = len(el[0])
+    if r_j != r_l:
+        raise ValueError(f"extra_scores_j (r={r_j}) and extra_scores_l (r={r_l}) must have equal replicate count r")
+    r_reps = r_j
+    if r_reps < 2:
+        raise ValueError(f"HOCI requires at least r >= 2 extra rollouts per follow-up draw (r >= 3 for Edgeworth), got r={r_reps}")
+
+    apply_edgeworth = r_reps >= 3
+    if not apply_edgeworth:
+        warnings.append(
+            "EDGEWORTH_DISABLED: r == 2 cannot estimate the unbiased 3rd central moment G_t "
+            "(HOCI Eq. 6 requires r >= 3); using Satterthwaite-only correction without O(N^-1) Edgeworth guarantee"
+        )
+
+    recommended_t = max(2, math.ceil(math.sqrt(n_items)))
+    if t_draws < recommended_t:
+        warnings.append(
+            f"SMALL_FOLLOWUP_SUBSET: T={t_draws} < recommended ceil(sqrt(N))={recommended_t}; "
+            "coverage deficiency may exceed O(N^-1)"
+        )
+
+    # Main single run paired difference sum S = sum_i (Y_{j,i} - Y_{l,i})
+    s_sum = sum(a - b for a, b in zip(mj, ml))
+    point_est = s_sum / n_items
+    jittered_est = (s_sum + j_val) / n_items
+
+    # Follow-up draws: Eq. 5 (H_t) & Eq. 6 (G_t)
+    h_vals: list[float] = []
+    g_vals: list[float] = []
+    g_coeff = (r_reps / ((r_reps - 1) * (r_reps - 2))) if apply_edgeworth else 0.0
+    for row_j, row_l in zip(ej, el):
+        diffs = [a - b for a, b in zip(row_j, row_l)]
+        mean_d = sum(diffs) / r_reps
+        h_t = sum((d - mean_d) ** 2 for d in diffs) / (r_reps - 1)
+        h_vals.append(h_t)
+        if apply_edgeworth:
+            g_t = g_coeff * sum((d - mean_d) ** 3 for d in diffs)
+            g_vals.append(g_t)
+        else:
+            g_vals.append(0.0)
+
+    h_bar = sum(h_vals) / t_draws
+    g_bar = sum(g_vals) / t_draws
+    tau_hat_sq = sum((h_t - h_bar) ** 2 for h_t in h_vals) / (t_draws - 1)
+    v_floor = 1.0 / t_draws
+    v_tilde = max(h_bar, v_floor)
+    v_floor_active = h_bar < v_floor
+    if v_floor_active:
+        warnings.append(
+            f"VARIANCE_FLOOR_ACTIVE: H_bar={h_bar:.6g} < 1/T={v_floor:.6g}, so v_tilde pinned to T^-1 floor; "
+            "interval is conservative (verify stochastic decoding temperature > 0 or use McNemar/bootstrap/TOST)"
+        )
+
+    satterthwaite_df = (2.0 * t_draws * v_tilde * v_tilde / tau_hat_sq) if tau_hat_sq > 0.0 else None
+    se_scale = math.sqrt(v_tilde / n_items)
+
+    # Algorithm 1: One-sided lower bound L_jl at alpha_0 = alpha / |K|
+    one_crit = _hoci_critical_value(
+        alpha_f / m_comp, g_bar, v_tilde, tau_hat_sq, n_items, t_draws, apply_edgeworth=apply_edgeworth
+    )
+    one_sided_l_jl = jittered_est - one_crit["c"] * se_scale
+
+    # Algorithm 2: Two-sided simultaneous interval [L_jl, -L_lj] at alpha_0 = alpha / (2|K|) with J_lj = -J_jl
+    alpha_two = alpha_f / (2.0 * m_comp)
+    two_crit_jl = _hoci_critical_value(
+        alpha_two, g_bar, v_tilde, tau_hat_sq, n_items, t_draws, apply_edgeworth=apply_edgeworth
+    )
+    two_crit_lj = _hoci_critical_value(
+        alpha_two, -g_bar, v_tilde, tau_hat_sq, n_items, t_draws, apply_edgeworth=apply_edgeworth
+    )
+    two_l_jl = jittered_est - two_crit_jl["c"] * se_scale
+    two_l_lj = (-jittered_est) - two_crit_lj["c"] * se_scale
+    two_u_jl = -two_l_lj
+    midpoint = 0.5 * (two_l_jl + two_u_jl)
+    width = two_u_jl - two_l_jl
+
+    return {
+        "method": "hoci",
+        "reference": "Gao et al. (2026), arXiv:2612.40927 (Alg. 1-2, Eq. 5-9)",
+        "N": n_items,
+        "T": t_draws,
+        "recommended_T": recommended_t,
+        "r": r_reps,
+        "alpha": alpha_f,
+        "m_comparisons": m_comp,
+        "seed": seed_i,
+        "temperature": float(temperature) if temperature is not None else None,
+        "greedy": False,
+        "batch_size": int(batch_size),
+        "enable_prefix_caching": bool(enable_prefix_caching),
+        "S": s_sum,
+        "J": j_val,
+        "point_estimate": point_est,
+        "jittered_estimate": jittered_est,
+        "H_bar": h_bar,
+        "G_bar": g_bar,
+        "tau_hat_sq": tau_hat_sq,
+        "v_tilde": v_tilde,
+        "v_floor": v_floor,
+        "v_floor_active": v_floor_active,
+        "satterthwaite_df": satterthwaite_df,
+        "edgeworth_applied": apply_edgeworth,
+        "one_sided_lower_bound": one_sided_l_jl,
+        "lower_bound": two_l_jl,
+        "reverse_lower_bound": two_l_lj,
+        "upper_bound": two_u_jl,
+        "ci": (two_l_jl, two_u_jl),
+        "non_inverted": bool(two_l_jl <= two_u_jl),
+        "one_sided": {
+            **one_crit,
+            "lower_bound": one_sided_l_jl,
+        },
+        "two_sided": {
+            "alpha_0": alpha_two,
+            "z": two_crit_jl["z"],
+            "c_jl": two_crit_jl["c"],
+            "c_lj": two_crit_lj["c"],
+            "edgeworth_correction_jl": two_crit_jl["edgeworth_correction"],
+            "edgeworth_correction_lj": two_crit_lj["edgeworth_correction"],
+            "satterthwaite_correction": two_crit_jl["satterthwaite_correction"],
+            "lower_bound": two_l_jl,
+            "reverse_lower_bound": two_l_lj,
+            "upper_bound": two_u_jl,
+            "interval": (two_l_jl, two_u_jl),
+            "midpoint": midpoint,
+            "width": width,
+            "non_inverted": bool(two_l_jl <= two_u_jl),
+        },
+        "asymptotic_guarantee_note": HOCI_ASYMPTOTIC_GUARANTEE_NOTE,
+        "warnings": warnings,
+    }
+
+
+def hoci_simultaneous_intervals(
+    main_scores_by_model: Mapping[str, Sequence[int | float | bool]],
+    extra_scores_by_model: Mapping[str, Sequence[Sequence[int | float | bool]]],
+    comparisons: Sequence[tuple[str, str]],
+    *,
+    alpha: float = 0.05,
+    seed: int = 0,
+    temperature: float | None = None,
+    greedy: bool = False,
+    batch_size: int = 1,
+    enable_prefix_caching: bool = False,
+    strict_inference_guards: bool = True,
+    subset_indices: Sequence[int] | Mapping[str, Sequence[int]] | None = None,
+) -> dict[str, Any]:
+    """Simultaneous HOCI intervals across a pre-registered comparison set ``K`` (Gao et al., Alg. 1-2).
+
+    Reuses the same ``N``-item main run and ``T x r`` follow-up draws across all ``(j, l) in K``,
+    verifying uniform ``(N, T, r)`` (and optional ``subset_indices``) across all referenced models,
+    adjusting the significance level by ``|K|`` (one-sided) and ``2|K|`` (two-sided), assigning
+    anti-symmetric jitter ``J_{lj} = -J_{jl}`` per unordered model pair, and returning JSON-serializable
+    comparison records.
+    """
+    if not comparisons:
+        raise ValueError("comparisons must contain at least one (model_j, model_l) pair")
+    seed_i = _validate_non_bool_int(seed, "seed")
+    seen_pairs: set[tuple[str, str]] = set()
+    pair_list: list[tuple[str, str]] = []
+    for pair in comparisons:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError(f"each comparison must be a (model_j, model_l) 2-tuple, got {pair!r}")
+        m_j, m_l = str(pair[0]), str(pair[1])
+        if m_j == m_l:
+            raise ValueError(f"self-comparison ({m_j!r}, {m_l!r}) is invalid for HOCI")
+        if m_j not in main_scores_by_model or m_l not in main_scores_by_model:
+            raise ValueError(f"comparison ({m_j!r}, {m_l!r}) references model missing from main_scores_by_model")
+        if m_j not in extra_scores_by_model or m_l not in extra_scores_by_model:
+            raise ValueError(f"comparison ({m_j!r}, {m_l!r}) references model missing from extra_scores_by_model")
+        key = (m_j, m_l)
+        if key in seen_pairs:
+            raise ValueError(f"duplicate directed comparison {key!r} in comparisons")
+        seen_pairs.add(key)
+        pair_list.append(key)
+
+    # Validate uniform (N, T, r) across ALL models involved in K before computing any interval.
+    referenced_models = sorted({m for pair in pair_list for m in pair})
+    coerced_main: dict[str, list[int]] = {}
+    coerced_extra: dict[str, list[list[int]]] = {}
+    expected_n: int | None = None
+    expected_t: int | None = None
+    expected_r: int | None = None
+    ref_model_name = referenced_models[0]
+    for model_name in referenced_models:
+        mv = _coerce_binary_vector(main_scores_by_model[model_name], f"main_scores_by_model[{model_name!r}]")
+        em = _coerce_binary_matrix(extra_scores_by_model[model_name], f"extra_scores_by_model[{model_name!r}]")
+        n_m = len(mv)
+        t_m = len(em)
+        r_m = len(em[0]) if t_m > 0 else 0
+        if n_m < 1:
+            raise ValueError(f"model {model_name!r} has empty main_scores (N >= 1 required)")
+        if t_m < 2:
+            raise ValueError(f"model {model_name!r} has T={t_m} < 2 follow-up draws")
+        if r_m < 2:
+            raise ValueError(f"model {model_name!r} has r={r_m} < 2 follow-up replicates")
+        if expected_n is None:
+            expected_n, expected_t, expected_r = n_m, t_m, r_m
+        else:
+            if n_m != expected_n:
+                raise ValueError(
+                    f"all compared models must share the same benchmark size N "
+                    f"({ref_model_name!r} has N={expected_n}, {model_name!r} has N={n_m})"
+                )
+            if t_m != expected_t:
+                raise ValueError(
+                    f"all compared models must share the same follow-up draw count T "
+                    f"({ref_model_name!r} has T={expected_t}, {model_name!r} has T={t_m})"
+                )
+            if r_m != expected_r:
+                raise ValueError(
+                    f"all compared models must share the same follow-up replicate count r "
+                    f"({ref_model_name!r} has r={expected_r}, {model_name!r} has r={r_m})"
+                )
+        coerced_main[model_name] = mv
+        coerced_extra[model_name] = em
+
+    assert expected_n is not None and expected_t is not None and expected_r is not None
+    recorded_subset_indices: list[int] | None = None
+    if subset_indices is not None:
+        if isinstance(subset_indices, Mapping):
+            ref_idx_seq: list[int] | None = None
+            for model_name in referenced_models:
+                if model_name not in subset_indices:
+                    raise ValueError(f"subset_indices mapping is missing model {model_name!r}")
+                raw_idx = subset_indices[model_name]
+                if not _is_ordered_sequence_like(raw_idx):
+                    raise ValueError(f"subset_indices[{model_name!r}] must be an ordered sequence of item indices")
+                idx_list = [_validate_non_bool_int(v, f"subset_indices[{model_name!r}]", min_value=0) for v in raw_idx]
+                if len(idx_list) != expected_t:
+                    raise ValueError(
+                        f"subset_indices[{model_name!r}] length ({len(idx_list)}) must match T={expected_t}"
+                    )
+                if any(v >= expected_n for v in idx_list):
+                    raise ValueError(f"subset_indices[{model_name!r}] contains index >= N={expected_n}")
+                if ref_idx_seq is None:
+                    ref_idx_seq = idx_list
+                elif idx_list != ref_idx_seq:
+                    raise ValueError(
+                        f"all compared models must use the same follow-up subset_indices "
+                        f"({ref_model_name!r} differs from {model_name!r})"
+                    )
+            recorded_subset_indices = ref_idx_seq
+        elif _is_ordered_sequence_like(subset_indices):
+            idx_list = [_validate_non_bool_int(v, "subset_indices", min_value=0) for v in subset_indices]
+            if len(idx_list) != expected_t:
+                raise ValueError(f"subset_indices length ({len(idx_list)}) must match T={expected_t}")
+            if any(v >= expected_n for v in idx_list):
+                raise ValueError(f"subset_indices contains index >= N={expected_n}")
+            recorded_subset_indices = idx_list
+        else:
+            raise ValueError("subset_indices must be a sequence of indices, a per-model mapping, or None")
+
+    # Assign one deterministic jitter per canonical unordered pair so J_{lj} = -J_{jl}.
+    canonical_pairs = sorted({(min(a, b), max(a, b)) for a, b in pair_list})
+    rng = random.Random(seed_i)
+    canonical_jitters = {cp: rng.uniform(-0.5, 0.5) for cp in canonical_pairs}
+
+    m_comp = len(pair_list)
+    comparison_records: list[dict[str, Any]] = []
+    for m_j, m_l in pair_list:
+        cp = (min(m_j, m_l), max(m_j, m_l))
+        j_jl = canonical_jitters[cp] if m_j < m_l else -canonical_jitters[cp]
+        paired = hoci_paired_interval(
+            coerced_main[m_j],
+            coerced_main[m_l],
+            coerced_extra[m_j],
+            coerced_extra[m_l],
+            alpha=alpha,
+            m_comparisons=m_comp,
+            seed=seed_i,
+            jitter=j_jl,
+            temperature=temperature,
+            greedy=greedy,
+            batch_size=batch_size,
+            enable_prefix_caching=enable_prefix_caching,
+            strict_inference_guards=strict_inference_guards,
+        )
+        comparison_records.append({
+            "model_j": m_j,
+            "model_l": m_l,
+            "pair": [m_j, m_l],
+            **paired,
+        })
+
+    first = comparison_records[0]
+    out: dict[str, Any] = {
+        "method": "hoci_simultaneous",
+        "reference": "Gao et al. (2026), arXiv:2612.40927 (Alg. 1-2, Eq. 5-9)",
+        "N": expected_n,
+        "T": expected_t,
+        "r": expected_r,
+        "alpha": first["alpha"],
+        "m_comparisons": m_comp,
+        "seed": seed_i,
+        "temperature": first["temperature"],
+        "batch_size": first["batch_size"],
+        "enable_prefix_caching": first["enable_prefix_caching"],
+        "comparison_pairs": [[m_j, m_l] for m_j, m_l in pair_list],
+        "comparisons": comparison_records,
+        "all_non_inverted": all(rec["non_inverted"] for rec in comparison_records),
+        "asymptotic_guarantee_note": HOCI_ASYMPTOTIC_GUARANTEE_NOTE,
+    }
+    if recorded_subset_indices is not None:
+        out["subset_indices"] = recorded_subset_indices
+    return out
