@@ -4669,14 +4669,19 @@ _LIBCUDART_GET_LAST_ERROR_CACHE: tuple[bool, list[Any]] = (False, [])
 _CUDA_HOST_REGISTER_CAPABLE: bool | None = None
 _PAGEMAP_FD_CACHE: tuple[int | None, int | None, int] = (None, None, 4096)
 _PAGEMAP_LOCK = threading.Lock()
+_SOFT_DIRTY_RESET_LOCK = threading.Lock()
+_SOFT_DIRTY_EPOCH = 0  # Monotonic seqlock: even = quiescent, odd = clear_refs reset in progress.
 _SOFT_DIRTY_CAPABLE: tuple[int | None, bool] = (None, False)
 _ACTIVE_SUIKA_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _reset_pagemap_lock_in_child() -> None:
-    """Re-create ``_PAGEMAP_LOCK`` in forked child processes to prevent deadlocks if parent forked while holding it."""
-    global _PAGEMAP_LOCK
+    """Re-create module locks and normalize seqlock parity in forked child processes."""
+    global _PAGEMAP_LOCK, _SOFT_DIRTY_RESET_LOCK, _SOFT_DIRTY_EPOCH
     _PAGEMAP_LOCK = threading.Lock()
+    _SOFT_DIRTY_RESET_LOCK = threading.Lock()
+    if (_SOFT_DIRTY_EPOCH & 1) != 0:
+        _SOFT_DIRTY_EPOCH += 1
 
 
 if hasattr(os, "register_at_fork"):
@@ -4771,6 +4776,28 @@ def _latch_active_soft_dirty() -> None:
         st.latch_if_soft_dirty()
 
 
+def _reset_soft_dirty_refs() -> int | None:
+    """Latch active dirty PTEs, write ``4`` to ``/proc/self/clear_refs``, and advance ``_SOFT_DIRTY_EPOCH``.
+
+    The seqlock epoch (odd while resetting, even once quiescent) guarantees that any concurrent pre-existing-alias
+    write occurring between latching and ``clear_refs`` (or racing with a concurrent forward) cannot be lost:
+    every previously armed state sees ``_SOFT_DIRTY_EPOCH != _armed_epoch`` and performs a one-time post-reset
+    CRC32 check per routed expert before resuming O(1) pagemap scanning.
+    """
+    global _SOFT_DIRTY_EPOCH
+    with _SOFT_DIRTY_RESET_LOCK:
+        _latch_active_soft_dirty()
+        _SOFT_DIRTY_EPOCH += 1  # Odd: reset in progress.
+        try:
+            with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
+                f.write("4\n")
+        except OSError:
+            _SOFT_DIRTY_EPOCH += 1  # Restore even parity on failure.
+            return None
+        _SOFT_DIRTY_EPOCH += 1  # Next even epoch: reset complete.
+        return _SOFT_DIRTY_EPOCH
+
+
 def _pages_have_soft_dirty(first_page: int, n_pages: int) -> bool | None:
     """Return True if ANY PTE in ``[first_page, first_page + n_pages)`` has soft-dirty bit 55 set, False if all are
     clean, or ``None`` if ``/proc/self/pagemap`` is unavailable or read returns short/error (fail-closed -> CRC32).
@@ -4811,47 +4838,42 @@ def _soft_dirty_tracking_available() -> bool:
     ptr = int(probe.data_ptr())
     aligned_page = (ptr + page_size - 1) // page_size
     offset_in_probe = aligned_page * page_size - ptr
-    try:
-        # Preserve dirty PTEs on any inherited active states (e.g. post-fork Model A) BEFORE resetting clear_refs!
-        _latch_active_soft_dirty()
-        with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
-            f.write("4\n")
-        before = _pages_have_soft_dirty(aligned_page, 1)
-        probe[offset_in_probe] = 1
-        after = _pages_have_soft_dirty(aligned_page, 1)
-        ok = (before is False) and (after is True)
-        _SOFT_DIRTY_CAPABLE = (cur_pid, ok)
-    except OSError:
+    if _reset_soft_dirty_refs() is None:
         _SOFT_DIRTY_CAPABLE = (cur_pid, False)
-        ok = False
+        return False
+    before = _pages_have_soft_dirty(aligned_page, 1)
+    probe[offset_in_probe] = 1
+    after = _pages_have_soft_dirty(aligned_page, 1)
+    ok = (before is False) and (after is True)
+    _SOFT_DIRTY_CAPABLE = (cur_pid, ok)
     return ok
 
 
 def _arm_soft_dirty_tracking(new_states: list[Any]) -> None:
-    """Clear MMU soft-dirty PTEs for ``new_states`` AFTER preserving any pending dirty mutations on active states."""
+    """Clear MMU soft-dirty PTEs for ``new_states`` while protecting concurrent active states via seqlock epoch."""
     if not new_states or not _soft_dirty_tracking_available():
         return
-    # Preserve any already-dirty pre-existing-alias mutation on OTHER active states before resetting process PTEs!
-    _latch_active_soft_dirty()
-    with contextlib.suppress(OSError):
-        with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
-            f.write("4\n")
-        for st in new_states:
-            # Empirically confirm tracked expert pages actually cleared soft-dirty (e.g. catches allocators like
-            # PYTORCH_CUDA_ALLOC_CONF=pinned_use_cuda_host_register:True where kernel pte_is_pinned() skips
-            # clear_refs on long-term pinned COW pages, leaving PTEs permanently dirty).
-            clears_cleanly = True
-            for ranges in st._expert_page_ranges.values():
-                for p0, npages in ranges:
-                    if npages > 0:
-                        if _pages_have_soft_dirty(p0, npages) is not False:
-                            clears_cleanly = False
-                        break
-                if not clears_cleanly:
+    epoch = _reset_soft_dirty_refs()
+    if epoch is None:
+        return
+    for st in new_states:
+        # Empirically confirm tracked expert pages actually cleared soft-dirty (e.g. catches allocators like
+        # PYTORCH_CUDA_ALLOC_CONF=pinned_use_cuda_host_register:True where kernel pte_is_pinned() skips
+        # clear_refs on long-term pinned COW pages, leaving PTEs permanently dirty).
+        clears_cleanly = True
+        for ranges in st._expert_page_ranges.values():
+            for p0, npages in ranges:
+                if npages > 0:
+                    if _pages_have_soft_dirty(p0, npages) is not False:
+                        clears_cleanly = False
                     break
-            if clears_cleanly:
-                st._soft_dirty_armed = True
-                _ACTIVE_SUIKA_STATES.add(st)
+            if not clears_cleanly:
+                break
+        if clears_cleanly:
+            st._armed_epoch = epoch
+            st._verified_epochs.clear()
+            st._soft_dirty_armed = True
+            _ACTIVE_SUIKA_STATES.add(st)
 
 
 def _cuda_host_register_available() -> bool:
@@ -5269,6 +5291,8 @@ class _ModuleMoESuikaState:
         self._guarded_params: dict[str, torch.nn.Parameter] = {}
         self._expert_page_ranges: dict[str, list[tuple[int, int]]] = {}
         self._soft_dirty_armed: bool = False
+        self._armed_epoch: int = 0
+        self._verified_epochs: dict[tuple[str, int], int] = {}
         self._mutated_reason: str | None = None
 
         self.draft_residency = "cuda" if device.type == "cuda" else "cpu"
@@ -5367,6 +5391,8 @@ class _ModuleMoESuikaState:
                     mod._parameters[pname] = orig_param
         self._guarded_params.clear()
         self._soft_dirty_armed = False
+        self._armed_epoch = 0
+        self._verified_epochs.clear()
         _ACTIVE_SUIKA_STATES.discard(self)
 
     def latch_if_soft_dirty(self, *, fallback_crc: bool = False) -> None:
@@ -5389,15 +5415,21 @@ class _ModuleMoESuikaState:
                 ranges = self._expert_page_ranges.get(pname)
                 if ranges is None:
                     continue
+                cur_epoch = _SOFT_DIRTY_EPOCH
                 for eid, (p0, npages) in enumerate(ranges):
-                    if (
-                        npages > 0
-                        and _pages_have_soft_dirty(p0, npages) is not False
-                        and _expert_u16_crc32(orig.data[eid]) != crcs[eid]
-                    ):
+                    if npages <= 0:
+                        continue
+                    key = (pname, eid)
+                    need_crc = (
+                        (cur_epoch & 1) != 0
+                        or self._verified_epochs.get(key, self._armed_epoch) != cur_epoch
+                        or _pages_have_soft_dirty(p0, npages) is not False
+                        or _SOFT_DIRTY_EPOCH != cur_epoch
+                    )
+                    if need_crc and _expert_u16_crc32(orig.data[eid]) != crcs[eid]:
                         self._mutated_reason = (
                             f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a pre-existing "
-                            "alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
+                            "alias (detected via MMU soft-dirty / epoch-guarded CRC32 check)"
                         )
                         return
             else:
@@ -5465,22 +5497,33 @@ class _ModuleMoESuikaState:
                                 "(detected via full-tensor CRC32)"
                             )
             elif crcs is not None:
-                # Hardware MMU soft-dirty PTE scan (proportional to routed expert page count; ~25 us per 6 MiB expert,
-                # 0 weight DRAM touched): catches CPU writes through pre-existing `.data` aliases/NumPy views,
-                # confirming with CRC32 ONLY on dirty pages. (DMA D2H writes to pinned RAM are caught at audit boundaries.)
+                # Hardware MMU soft-dirty PTE scan guarded by _SOFT_DIRTY_EPOCH seqlock:
+                # - At constant epoch, clean forwards run ONLY the O(pages) pagemap scan (0 CRC32s).
+                # - If another model/probe resets process-wide clear_refs (advancing _SOFT_DIRTY_EPOCH), each
+                #   routed expert runs a guaranteed one-time post-reset CRC32 check so concurrent alias writes
+                #   during the reset window can never be missed. (DMA D2H writes are caught at audit boundaries.)
                 ranges = self._expert_page_ranges.get(pname)
                 if ranges is not None:
                     for eid in routed_eids:
                         p0, npages = ranges[eid]
-                        if (
-                            npages > 0
-                            and _pages_have_soft_dirty(p0, npages) is not False
-                            and _expert_u16_crc32(param.data[eid]) != crcs[eid]
-                        ):
-                            return (
-                                f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a "
-                                "pre-existing alias (detected via MMU soft-dirty page check + CRC32 confirmation)"
-                            )
+                        if npages <= 0:
+                            continue
+                        key = (pname, eid)
+                        e1 = _SOFT_DIRTY_EPOCH
+                        need_crc = (e1 & 1) != 0 or self._verified_epochs.get(key, self._armed_epoch) != e1
+                        if not need_crc:
+                            dirty = _pages_have_soft_dirty(p0, npages)
+                            e2 = _SOFT_DIRTY_EPOCH
+                            need_crc = (e2 != e1) or (dirty is not False)
+                        if need_crc:
+                            e_crc_start = _SOFT_DIRTY_EPOCH
+                            if _expert_u16_crc32(param.data[eid]) != crcs[eid]:
+                                return (
+                                    f"parameter {self.module_name}.{pname}[{eid}] BF16 data mutated through a "
+                                    "pre-existing alias (detected via MMU soft-dirty / epoch-guarded CRC32 check)"
+                                )
+                            if (e_crc_start & 1) == 0 and _SOFT_DIRTY_EPOCH == e_crc_start:
+                                self._verified_epochs[key] = e_crc_start
         return None
 
     def restore_expert_tensor(self, pname: str, expert_id: int, device: torch.device) -> torch.Tensor:
@@ -5894,15 +5937,29 @@ def _normalize_exec_device(raw_dev: Any) -> torch.device | None:
     return d
 
 
+def _hook_exec_device(hook: Any) -> torch.device | None:
+    """Resolve an execution device from an Accelerate hook or nested ``SequentialHook``."""
+    if hook is None:
+        return None
+    d = _normalize_exec_device(getattr(hook, "execution_device", None))
+    if d is not None:
+        return d
+    nested = getattr(hook, "hooks", None)
+    if nested is not None:
+        for sub_h in nested:
+            d = _hook_exec_device(sub_h)
+            if d is not None:
+                return d
+    return None
+
+
 def _module_exec_device(mod: Any) -> torch.device | None:
     """Resolve the execution device of a decoder/attention module across hooks, pinned metadata, and parameters."""
     if mod is None:
         return None
-    h = getattr(mod, "_hf_hook", None)
-    if h is not None:
-        d = _normalize_exec_device(getattr(h, "execution_device", None))
-        if d is not None:
-            return d
+    d = _hook_exec_device(getattr(mod, "_hf_hook", None))
+    if d is not None:
+        return d
     p_st = getattr(mod, "_ablator_pinned", None)
     if isinstance(p_st, dict):
         d = _normalize_exec_device(p_st.get("device"))
@@ -5910,11 +5967,9 @@ def _module_exec_device(mod: Any) -> torch.device | None:
             return d
     if hasattr(mod, "modules"):
         for sub in mod.modules():
-            sh = getattr(sub, "_hf_hook", None)
-            if sh is not None:
-                d = _normalize_exec_device(getattr(sh, "execution_device", None))
-                if d is not None:
-                    return d
+            d = _hook_exec_device(getattr(sub, "_hf_hook", None))
+            if d is not None:
+                return d
     if hasattr(mod, "parameters"):
         for p in mod.parameters():
             d = _normalize_exec_device(p.device)
@@ -5929,20 +5984,18 @@ def _module_exec_device(mod: Any) -> torch.device | None:
 
 
 def _find_decoder_layers(model: Any) -> tuple[str, list[Any]] | None:
-    """Locate the ordered decoder layer sequence on common HuggingFace and custom MoE model layouts."""
-    candidates = (
-        ("model.layers", getattr(getattr(model, "model", None), "layers", None)),
-        (
-            "language_model.model.layers",
-            getattr(getattr(getattr(model, "language_model", None), "model", None), "layers", None),
-        ),
+    """Locate the ordered text-decoder layer sequence across VLM-wrapped and CausalLM HuggingFace layouts."""
+    from .edit.weights import text_decoder_layers
+
+    prefix, layers = text_decoder_layers(model)
+    if prefix is not None and layers:
+        return prefix, layers
+    for fallback_prefix, seq in (
         ("transformer.h", getattr(getattr(model, "transformer", None), "h", None)),
         ("gpt_neox.layers", getattr(getattr(model, "gpt_neox", None), "layers", None)),
-        ("layers", getattr(model, "layers", None)),
-    )
-    for prefix, seq in candidates:
+    ):
         if isinstance(seq, (torch.nn.ModuleList, list, tuple)) and len(seq) > 0:
-            return prefix, list(seq)
+            return fallback_prefix, list(seq)
     return None
 
 
@@ -5955,7 +6008,10 @@ def _attribute_kv_cache_bytes_by_device(
     max_seq_len: int,
 ) -> dict[torch.device, int]:
     """Attribute ``total_kv_bytes`` across multi-GPU devices using actual attention-layer placement & hybrid
-    ``layer_types`` weights (falling back to proportional expert-module counts only when no decoder layers exist).
+    ``layer_types``/``sliding_window`` weights.
+
+    Falls back to proportional expert-module counts when no text decoder layers are discovered, when total KV
+    attention weight is zero, or when no placed attention layer matches any MoE execution device.
     """
     if total_kv_bytes <= 0:
         return dict.fromkeys(ordered_devs, 0)
@@ -6394,10 +6450,7 @@ def enable_moe_suika_offload(
                 # Empirically verify this pinned buffer's PTEs actually clear on clear_refs (catches allocators like
                 # pinned_use_cuda_host_register:True where kernel pte_is_pinned() keeps soft-dirty permanently set).
                 clears_cleanly = False
-                with contextlib.suppress(OSError):
-                    _latch_active_soft_dirty()
-                    with open("/proc/self/clear_refs", "w", encoding="utf-8") as f:
-                        f.write("4\n")
+                if _reset_soft_dirty_refs() is not None:
                     clears_cleanly = _pages_have_soft_dirty(p0_w, npages_w) is False
                 if clears_cleanly:
                     tf0 = time.perf_counter()

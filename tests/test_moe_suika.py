@@ -2588,6 +2588,67 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
     assert per_hyb["cuda:0"]["fits"] is True
     assert per_hyb["cuda:1"]["fits"] is False
 
+    # 1e) VLM-wrapped layout (model.language_model.layers, e.g. Qwen3.5/Qwen4-MoE ImageTextToText) + SequentialHook +
+    # sliding_window weighting + unplaced layer attribution!
+    class _FakeSeqHook:
+        def __init__(self, inner_hooks: list[object]):
+            self.hooks = inner_hooks
+
+    class _StubVlmWrappedHybridModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Wrap layers under model.language_model.layers (VLM path) with sliding_window=4096 vs max_seq_len=16384:
+            # - layer 0 (cuda:0 via SequentialHook): sliding_attention -> weight 4096 (1/7 of KV)
+            # - layer 1 (cuda:0): linear_attention -> weight 0
+            # - layer 2 (cuda:1): full_attention -> weight 16384 (4/7 of KV)
+            # - layer 3 (unplaced -> split 50/50 across the 2 MoE devices): sliding_attention -> weight 4096 + 4096 -> wait:
+            #   Make layer 3 unplaced full_attention? Even cleaner: layer 0 sliding (4096 on cuda:0), layer 1 full
+            #   (16384 on cuda:1), layer 2 unplaced sliding (4096 split 50/50 across 2 expert modules: +2048 each).
+            #   Total weight = 4096 + 16384 + 4096 = 24576 -> cuda:0 gets 6144/24576 = 25%, cuda:1 gets 18432/24576 = 75%!
+            l0 = _StubDecoderLayer(torch.device("cuda:0"), torch.device("cuda:0"))
+            l0.self_attn._hf_hook = _FakeSeqHook([_FakeOffloadHook(torch.device("cuda:0"))])
+            l1 = _StubDecoderLayer(torch.device("cuda:1"), torch.device("cuda:1"))
+            l2 = torch.nn.Module()  # unplaced attention layer (no hook, no params)
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            self.model.language_model.layers = torch.nn.ModuleList([l0, l1, l2])
+            self.config = type(
+                "_Cfg",
+                (),
+                {
+                    "text_config": type(
+                        "_TxtCfg",
+                        (),
+                        {
+                            "num_hidden_layers": 3,
+                            "num_attention_heads": 8,
+                            "num_key_value_heads": 4,
+                            "hidden_size": 512,
+                            "head_dim": 64,
+                            "sliding_window": 4096,
+                            "layer_types": ["sliding_attention", "full_attention", "sliding_attention"],
+                        },
+                    )()
+                },
+            )()
+
+    vlm_hybrid = _StubVlmWrappedHybridModel().eval()
+    rec_vlm_kv = expert_offload.enable_moe_suika_offload(
+        vlm_hybrid,
+        phase="phase4",
+        mode="compact",
+        kv_cache_bytes=400 * mib,
+        max_seq_len=16384,
+        headroom_bytes=16 * mib,
+        free_vram_fn=lambda dev: 4096 * mib if str(dev) == "cuda:0" else 260 * mib,
+    )
+    assert rec_vlm_kv["enabled"] is False
+    per_vlm = rec_vlm_kv["vram_budget"]["per_device"]
+    assert per_vlm["cuda:0"]["breakdown"]["kv_cache_bytes"] == 100 * mib  # 6144 / 24576 = 25%
+    assert per_vlm["cuda:1"]["breakdown"]["kv_cache_bytes"] == 300 * mib  # 18432 / 24576 = 75%
+    assert per_vlm["cuda:0"]["fits"] is True
+    assert per_vlm["cuda:1"]["fits"] is False
+
     # 2) disable_moe_suika_offload() clears stale anchor cache after pre-alias write EVEN when soft-dirty is unavailable!
     ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(91))
     plain = _tiny_bf16_moe(dtype=torch.bfloat16)
@@ -2645,6 +2706,76 @@ def test_multi_gpu_kv_attribution_soft_dirty_probe_latch_and_fallback_disable(mo
         assert st0._mutated_reason is not None
         with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
             _logits(hooked, ids)
+
+        # 3b) Concurrent pre-existing-alias write occurring AFTER _latch_active_soft_dirty() and BEFORE clear_refs
+        # wipes PTEs MUST STILL be caught via _SOFT_DIRTY_EPOCH seqlock mismatch (zero race window)!
+        pre_alias_race = mod0._parameters["down_proj"].data
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        st_race = mod0._ablator_moe_suika
+        armed_ep = st_race._armed_epoch
+        real_latch = expert_offload._latch_active_soft_dirty
+        injected_write = [False]
+
+        def _latch_then_concurrent_write():
+            real_latch()
+            if not injected_write[0]:
+                injected_write[0] = True
+                # Simulate another thread writing via pre-existing alias right BEFORE clear_refs wipes bit 55!
+                with torch.no_grad():
+                    for eid in range(pre_alias_race.shape[0]):
+                        pre_alias_race[eid, 1, 2] += 0.5
+
+        with monkeypatch.context() as mp:
+            mp.setattr(expert_offload, "_latch_active_soft_dirty", _latch_then_concurrent_write)
+            new_ep = expert_offload._reset_soft_dirty_refs()
+        assert injected_write[0] is True
+        assert new_ep is not None and new_ep > armed_ep
+        # Even though clear_refs wiped bit 55 AFTER our write, epoch mismatch forces CRC32 and catches the edit!
+        assert st_race._mutated_reason is None
+        with pytest.raises(moe_suika.MoESuikaPhaseBoundaryError):
+            _logits(hooked, ids)
+
+        # 3c) On an UNMUTATED active model after another model's clear_refs reset, each routed expert verifies ONCE
+        # via CRC32 and then returns to 0-CRC32 pagemap scanning on subsequent clean forwards!
+        expert_offload.enable_moe_suika_offload(
+            hooked,
+            phase="phase4",
+            mode="compact",
+            verify_on_forward=False,
+            total_vram_bytes=2 * 1024**3,
+            headroom_bytes=64 * 1024**2,
+            kv_cache_bytes=0,
+            available_host_ram_bytes=4 * 1024**3,
+            host_headroom_bytes=64 * 1024**2,
+        )
+        assert expert_offload._reset_soft_dirty_refs() is not None
+        crc_after_reset = [0]
+        real_crc_ep = expert_offload._expert_u16_crc32
+
+        def _count_ep_crc(t):
+            crc_after_reset[0] += 1
+            return real_crc_ep(t)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(expert_offload, "_expert_u16_crc32", _count_ep_crc)
+            mp.setattr(expert_offload, "_pages_have_soft_dirty", lambda p0, npages: False)
+            _logits(hooked, ids)
+            first_fwd_crcs = crc_after_reset[0]
+            _logits(hooked, ids)
+            second_fwd_crcs = crc_after_reset[0] - first_fwd_crcs
+        assert first_fwd_crcs > 0
+        assert second_fwd_crcs == 0
+        expert_offload.disable_moe_suika_offload(hooked)
 
     # 4) Pageable CPU buffer charges CRC32 cost INSIDE probe_suika_codec_mode (not just pagemap scan)!
     in_probe_pageable = [False]
