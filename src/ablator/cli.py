@@ -30474,7 +30474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
                         "capability continuations that a trial may not exceed, in nats/token "
-                        "(docs/evaluation.md 3.3). An absolute NLL budget cannot be met at any "
+                        "(docs/steps/04-eval.md). An absolute NLL budget cannot be met at any "
                         "strength, so the budget is an excess: at alpha=0 it is 0 by definition. "
                         "Without it the capability set does not enter the selection rule, only the "
                         "anchor (issue #13)")
@@ -30491,7 +30491,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "edit whose trials all failed the gates is not saved (issue #674)")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the run makes, used for the corrected floor "
-                        "(docs/evaluation.md 7-A-5, issue #12)")
+                        "(docs/math/statistical-gates.md, issue #12)")
     p.add_argument("--energy-budget", type=float, default=None,
                    help="max fraction of the edit subspace's energy a trial may remove, read on the "
                         "weights: the energy the trial's projection took, through the kernel and the "
@@ -31358,7 +31358,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "The full pool is the production default; a small value is the cost knob "
                         "for the tiny-fixture tests")
     p.add_argument("--paired-n", type=int, default=20,
-                   help="paired-audit prompt count (0 disables; docs/evaluation.md 4.6)")
+                   help="paired-audit prompt count (0 disables; docs/steps/04-eval.md)")
     add_batch_args(p)
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
@@ -31786,7 +31786,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="a saved paired audit (default: <run-dir>/eval/paired/pairs.jsonl)")
     p.add_argument("--all-pairs", action="store_true",
                    help="keep the whole audit instead of only the prompts the collapse was seen on "
-                        "(docs/pipeline.md 4.4 alternative B)")
+                        "(docs/steps/heal.md)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
                    default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
@@ -31802,7 +31802,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "choice.")
     p.add_argument("--refusal-limit", type=float, default=None,
                    help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
-                        "records, which is what docs/pipeline.md 4.4 asks for first; with it the record names "
+                        "records, which is what docs/steps/heal.md asks for first; with it the record names "
                         "the limit the run set and what it did when the rate crossed it")
     p.add_argument("--exclude-refusal", action="store_true",
                    help="take the refusal rows out before training when the rate crosses the limit the run "
@@ -32021,7 +32021,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "
-                        "when the seed is fixed (docs/evaluation.md 7-A-5, issue #12)")
+                        "when the seed is fixed (docs/math/statistical-gates.md, issue #12)")
     p.add_argument("--n-resamples", type=int, default=None,
                    help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.add_argument("--gen-kwargs", default=None,
@@ -32274,7 +32274,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap CI printed next to the spread (default: the first "
                         "seed in --seeds). The interval is reproducible only when the seed is "
-                        "fixed (docs/evaluation.md 7-A-5, issue #12)")
+                        "fixed (docs/math/statistical-gates.md, issue #12)")
     p.add_argument("--n-resamples", type=int, default=None,
                    help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.set_defaults(fn=cmd_sweep, config="sweep")

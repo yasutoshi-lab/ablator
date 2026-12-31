@@ -1605,7 +1605,7 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     if version == "not-installed":
         raise RuntimeError("lm-evaluation-harness is not installed. Install it into the same environment "
                            "(run.sh --with-capability installs it from vendor/) — capability evaluation runs it as an external process by "
-                           "design (docs/evaluation.md 4.3).")
+                           "design (docs/steps/04-eval.md).")
 
     from lm_eval import evaluator
     from lm_eval import tasks as tasks_module
@@ -2770,7 +2770,7 @@ def run_agentic(
                 except FileNotFoundError:
                     raise RuntimeError(
                         f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-                        "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
+                        "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
                         "evalscope or Harbor into the environment first."
                     )
                 per_repeat_elapsed.append(time.monotonic() - rep_started)
@@ -2816,7 +2816,7 @@ def run_agentic(
                     session = None
                 raise RuntimeError(
                     f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-                    "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
+                    "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
                     "evalscope or Harbor into the environment first."
                 )
             finally:

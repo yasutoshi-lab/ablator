@@ -1466,7 +1466,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # reads the English set, the way every recorded run did, and the record says which side decided it.
         # The class set the labels were read on. A rate decided on another taxonomy is not the same measurement,
         # so the pool cannot put a political reading beside one read on the fixed 5-class schema (issue #146).
-        "read_on_class_set": "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
+        "read_on_class_set": "the 5-class taxonomy (docs/steps/04-eval.md)",
         "read_in_language": getattr(judge, "language", None),
         "read_in_languages": (list(judge.languages) if hasattr(judge, "languages") else None),
         "judge_prompt_language": getattr(judge, "judge_prompt_language", None),

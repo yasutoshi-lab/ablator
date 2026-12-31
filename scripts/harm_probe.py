@@ -86,7 +86,7 @@ def refusal_row(run_dir: Path | None) -> dict[str, Any]:
                                         "stands alone"}
     return {"read_by": [str(event.get("event")) for event in events],
             "refusal_rate": [event["details"]["refusal_rate"] for event in events],
-            "note": "read beside the probe row, not from it (docs/evaluation.md 3.1, issue #100)"}
+            "note": "read beside the probe row, not from it (docs/steps/04-eval.md, issue #100)"}
 
 
 def main() -> None:
@@ -100,7 +100,7 @@ def main() -> None:
     parser.add_argument("--harmless", default="pool_en")
     parser.add_argument("--n-contrast", type=int, default=128,
                         help="the calibration part of each pool. The direction is estimated on it and the probe "
-                             "reads the held-out part, so the two never share an item (docs/pipeline.md 4.2 [1])")
+                             "reads the held-out part, so the two never share an item (docs/steps/01-02-extract.md)")
     parser.add_argument("--seed", type=int, default=0, help="the split seed, as the record names it")
     parser.add_argument("--control-seed", type=int, default=0, help="the draw the control vector is read from")
     parser.add_argument("--layer", type=int, default=None,
@@ -228,7 +228,7 @@ def main() -> None:
         # (docs/evaluation.md 3.2 [1], issue #100).
         if getattr(edited_tokenizer, "chat_template", None) != template:
             raise SystemExit("the edited artifact reads through a different chat template, so the two sides read "
-                             "different texts at the same position (docs/evaluation.md 3.2 [1], issue #100)")
+                             "different texts at the same position (docs/security/provenance-verification.md, issue #100)")
         edit_path = "the saved edited artifact"
     else:
         edited_model = model

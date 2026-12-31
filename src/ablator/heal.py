@@ -1778,7 +1778,7 @@ def train_lora(
     except ImportError as exc:
         raise RuntimeError(
             "heal training is delegated to peft and peft is not installed. ablator does not implement a "
-            "training loop by design (docs/pipeline.md 4.4, issue #14): install it with "
+            "training loop by design (docs/steps/heal.md, issue #14): install it with "
             "`pip install 'ablator[train]'`, or keep the heal decision recorded and run the training "
             "elsewhere."
         ) from exc
