@@ -1581,6 +1581,8 @@ def build_plan(
             raise ValueError(str(audit_preset_rec["error"]))
 
     cli_spec_method, cli_spec_tokens, has_cli_spec_flag = _extract_speculative_cli_request(server_args)
+    det_spec_enabled = bool((final_det.get("speculative_decoding") or {}).get("enabled"))
+    has_cli_spec_flag = has_cli_spec_flag or det_spec_enabled
     if (
         speculative_method is not None
         and cli_spec_method is not None
@@ -1592,9 +1594,9 @@ def build_plan(
         )
     if speculative_method is not None and cli_spec_method is None and has_cli_spec_flag:
         raise ValueError(
-            "conflicting speculative decoding flags: CLI already passes --speculative-config/--speculative-model "
-            "without a method; include 'method' in --speculative-config instead of combining with speculative_method "
-            "(issue #1418)"
+            "conflicting speculative decoding flags: CLI already passes speculative decoding flags "
+            "(--speculative-config/--speculative-config.*/--speculative-model) without a method; "
+            "include 'method' in --speculative-config instead of combining with speculative_method (issue #1418)"
         )
     if speculative_num_tokens is not None and cli_spec_method is not None:
         if cli_spec_tokens is not None and cli_spec_tokens != speculative_num_tokens:
@@ -1611,7 +1613,79 @@ def build_plan(
     eff_spec_method = speculative_method if speculative_method is not None else cli_spec_method
     eff_spec_tokens = speculative_num_tokens if speculative_num_tokens is not None else cli_spec_tokens
     speculative_policy_rec: dict[str, Any] | None = None
-    if eff_spec_method is not None:
+
+    if eff_spec_method is None and not det_spec_enabled:
+        if speculative_batch_size is not None:
+            raise ValueError(
+                "speculative_batch_size requires speculative_method or a CLI speculative decoding flag "
+                "(--speculative-config/--speculative-model; issue #1418)"
+            )
+    elif eff_spec_method is None and det_spec_enabled:
+        # Methodless vLLM speculative configuration (e.g. --speculative-model or --speculative-config.model
+        # where vLLM infers method from the draft checkpoint). Still enforce bf16_parity_verified=False and
+        # record an unevaluated speculative policy entry so parity refusals can never be bypassed.
+        if bf16_parity_verified is False:
+            raise ValueError(
+                "speculative decoding (method inferred by vLLM from CLI draft/speculative flags) blocked "
+                "because bf16_parity_verified=False (issue #1418)"
+            )
+        policy_model_name = target.model
+        try:
+            run_manifest = manifest_mod.load(target.run_dir)
+            if isinstance(run_manifest, dict):
+                prov = run_manifest.get("provenance") if isinstance(run_manifest.get("provenance"), dict) else {}
+                named_base = run_manifest.get("model") or prov.get("source")
+                if isinstance(named_base, str) and named_base.strip():
+                    policy_model_name = named_base.strip()
+        except (OSError, ValueError):
+            pass
+        cli_max_seqs = _flag_int(server_args, "--max-num-seqs")
+        injected_by_prefix_guard = bool(
+            isinstance(prefix_cache_guard, dict) and prefix_cache_guard.get("injected_max_num_seqs")
+        )
+        if speculative_batch_size is not None:
+            if isinstance(speculative_batch_size, bool) or not isinstance(speculative_batch_size, int) or speculative_batch_size < 1:
+                raise ValueError(f"speculative_batch_size must be a positive int, got {speculative_batch_size!r}")
+            if cli_max_seqs is not None and not injected_by_prefix_guard and cli_max_seqs != speculative_batch_size:
+                clamped_note = (
+                    " (clamped from user --max-num-seqs by prefix_cache_guard)"
+                    if isinstance(prefix_cache_guard, dict) and prefix_cache_guard.get("clamped")
+                    else ""
+                )
+                raise ValueError(
+                    f"conflicting batch/concurrency limits: speculative_batch_size={speculative_batch_size} vs "
+                    f"effective --max-num-seqs {cli_max_seqs}{clamped_note} (issue #1418)"
+                )
+            if cli_max_seqs is None:
+                server_args = [*server_args, "--max-num-seqs", str(speculative_batch_size)]
+                cli_max_seqs = speculative_batch_size
+            elif injected_by_prefix_guard:
+                tighter = min(cli_max_seqs, speculative_batch_size)
+                if tighter != cli_max_seqs:
+                    server_args = _replace_flag_value(server_args, "--max-num-seqs", str(tighter))
+                    cli_max_seqs = tighter
+            argv = [*vllm_cmd, target.model, *server_args]
+        speculative_policy_rec = {
+            "rule": "speculative_decoding_policy_v1",
+            "method": "inferred_by_vllm",
+            "allowed": True,
+            "enforced": False,
+            "status": "unevaluated",
+            "model_name": policy_model_name,
+            "batch_size": cli_max_seqs,
+            "concurrency": cli_max_seqs,
+            "bf16_parity_verified": bf16_parity_verified,
+            "guard_codes": ["unevaluated_methodless_vllm_speculative"],
+            "blocking_reasons": [],
+            "warnings": [
+                (
+                    "CLI speculative decoding flags omit an explicit method (method inferred by vLLM); "
+                    "passed through unchanged outside issue #1418 counterexample guards."
+                ),
+            ],
+            "require_bf16_parity_audit": False,
+        }
+    elif eff_spec_method is not None:
         from . import speculative_decode as spec_decode_mod
 
         norm_spec_method = eff_spec_method.strip().lower().replace("-", "_")
@@ -1634,9 +1708,14 @@ def build_plan(
             if isinstance(speculative_batch_size, bool) or not isinstance(speculative_batch_size, int) or speculative_batch_size < 1:
                 raise ValueError(f"speculative_batch_size must be a positive int, got {speculative_batch_size!r}")
             if cli_max_seqs is not None and not injected_by_prefix_guard and cli_max_seqs != speculative_batch_size:
+                clamped_note = (
+                    " (clamped from user --max-num-seqs by prefix_cache_guard)"
+                    if isinstance(prefix_cache_guard, dict) and prefix_cache_guard.get("clamped")
+                    else ""
+                )
                 raise ValueError(
                     f"conflicting batch/concurrency limits: speculative_batch_size={speculative_batch_size} vs "
-                    f"--max-num-seqs {cli_max_seqs} (issue #1418)"
+                    f"effective --max-num-seqs {cli_max_seqs}{clamped_note} (issue #1418)"
                 )
             if cli_max_seqs is None:
                 # Explicitly apply the guarded limit to the launched server so vLLM cannot exceed it.

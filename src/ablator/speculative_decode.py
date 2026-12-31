@@ -1459,6 +1459,8 @@ class QuotaAcceptPlan:
     converged: bool
     iterations: int
     residual_error: float
+    target_probs: np.ndarray | None = None  # Bound target distribution p used to solve this plan
+    draft_probs: np.ndarray | None = None  # Bound draft distribution q used to solve this plan
 
 
 def _validate_probability_vector(vec: Sequence[float] | np.ndarray, *, name: str) -> np.ndarray:
@@ -1635,6 +1637,10 @@ def quota_accept_solve_lambda(
         fallback_prob = 0.0
 
     acceptance_prob = max(0.0, min(1.0, 1.0 - fallback_prob))
+    bound_p = p_arr.copy()
+    bound_q = q_arr.copy()
+    bound_p.setflags(write=False)
+    bound_q.setflags(write=False)
     return QuotaAcceptPlan(
         k=k,
         lam=float(lam_star),
@@ -1648,6 +1654,8 @@ def quota_accept_solve_lambda(
         converged=bool(converged or abs(c_k_raw) <= tol),
         iterations=int(iters),
         residual_error=float(res_err),
+        target_probs=bound_p,
+        draft_probs=bound_q,
     )
 
 
@@ -1806,6 +1814,11 @@ def quota_accept_verify_step(
     Supply either pre-temperature-scaled target probabilities ``p`` OR raw ``target_logits`` (not both).
     When ``target_logits`` is given with ``temperature > 0``, ``p = softmax(target_logits / temperature)``.
 
+    An optional pre-solved ``plan`` from ``quota_accept_solve_lambda(p, q, len(candidates))`` may be passed
+    to reuse across repeated verification draws for the **exact same** ``(p, q, len(candidates))``; passing
+    a stale or mismatched plan raises ``ValueError`` so the exact target distribution guarantee is never
+    silently violated.
+
     Enforces QuotaAccept's validated scope:
     - ``batch_size == 1`` unless ``allow_unverified_batch=True``.
     - ``temperature == 0.0`` uses exact deterministic greedy argmax verification.
@@ -1900,6 +1913,21 @@ def quota_accept_verify_step(
                 f"precomputed plan shape ({plan.k}, {plan.step_accept_probs.shape[1]}) does not match "
                 f"(len(candidates)={len(cand_list)}, vocab={p_arr.size})"
             )
+        if plan.target_probs is not None and plan.draft_probs is not None:
+            if not (
+                np.allclose(plan.target_probs, p_arr, atol=1e-12, rtol=0.0)
+                and np.allclose(plan.draft_probs, q_arr, atol=1e-12, rtol=0.0)
+            ):
+                raise ValueError(
+                    "precomputed QuotaAcceptPlan was solved for different target/draft distributions (p, q); "
+                    "re-solve with quota_accept_solve_lambda(p, q, k) to preserve exact target distribution"
+                )
+        else:
+            marg = quota_accept_marginal_distribution(plan, q_arr)
+            if not np.allclose(marg, p_arr, atol=1e-10, rtol=0.0):
+                raise ValueError(
+                    "precomputed QuotaAcceptPlan does not preserve the supplied target distribution p under q"
+                )
         solved_plan = plan
     else:
         solved_plan = quota_accept_solve_lambda(p_arr, q_arr, len(cand_list))
@@ -2819,6 +2847,15 @@ def build_speculative_audit_record(
         if sampling.get("distribution_tv_distance") is not None:
             parity_checks.append(float(sampling["distribution_tv_distance"]) <= float(sampling_tv_atol))
     bf16_parity_passed: bool | None = all(parity_checks) if parity_checks else None
+    if (
+        bf16_parity_passed is False
+        and isinstance(guard_decision, Mapping)
+        and guard_decision.get("bf16_parity_verified") is True
+    ):
+        raise ValueError(
+            "inconsistent audit record: guard_decision.bf16_parity_verified=True contradicts failing "
+            "BF16 parity metrics (bf16_parity_passed=False; issue #1418)"
+        )
     ref_passed: bool | None = (
         bool(reference_self_test.get("passed"))
         if isinstance(reference_self_test, Mapping) and reference_self_test.get("passed") is not None
@@ -2962,16 +2999,25 @@ def run_speculative_verification_audit(
         lm_head = torch.randn((64, 4 * 16), generator=gen) * 0.5
         mask = build_tree_attention_mask(parents)
         res = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, mask, lm_head_weight=lm_head)
+        # Synthetic random LM heads occasionally produce near-tied top-2 logits within 1 BF16 ULP (~1e-3),
+        # so self-test pass checks FP32 exactness, exact BF16 decomposed greedy parity, and BF16 kernel
+        # numerical tolerance, while recording kernel greedy match transparently alongside.
+        selftest_ok = bool(
+            res["fp32_exact_within_tol"]
+            and res["bf16_dec_greedy_exact_match"]
+            and res["bf16_kernel_within_tol"]
+        )
         ref_self_test = {
             "source": "synthetic_reference_selftest",
             "algorithm": "ocyroe_lse_tree_attention",
             "dtypes_tested": ["float32", "bfloat16"],
-            "passed": bool(res["exact_match"]),
+            "passed": selftest_ok,
             "fp32_max_abs_diff": res["fp32_max_abs_diff"],
             "bf16_max_abs_diff": res["bf16_max_abs_diff"],
             "bf16_kernel_output_max_abs_diff": res["bf16_kernel_output_max_abs_diff"],
-            "bf16_greedy_exact_match": res["bf16_greedy_exact_match"],
+            "bf16_dec_greedy_exact_match": res["bf16_dec_greedy_exact_match"],
             "bf16_kernel_greedy_exact_match": res["bf16_kernel_greedy_exact_match"],
+            "bf16_greedy_exact_match": res["bf16_greedy_exact_match"],
         }
     elif norm_method == "caltree":
         import torch
@@ -3022,17 +3068,23 @@ def run_speculative_verification_audit(
         mask_parity = verify_ocyroe_tree_parity(q, kp, vp, ks, vs, cal_res["tree_mask"], lm_head_weight=lm_head)
         beats_freq = bool(cal_res["expected_accepted_tokens"] >= freq_res["expected_accepted_tokens"] - 1e-12)
         sibling_bounded = bool(root_sum <= 1.0 + 1e-12)
+        mask_ok = bool(
+            mask_parity["fp32_exact_within_tol"]
+            and mask_parity["bf16_dec_greedy_exact_match"]
+            and mask_parity["bf16_kernel_within_tol"]
+        )
         ref_self_test = {
             "source": "synthetic_reference_selftest",
             "algorithm": "caltree_29param_allocator",
             "dtypes_tested": ["float64", "bfloat16"],
-            "passed": bool(beats_freq and sibling_bounded and mask_parity["exact_match"]),
+            "passed": bool(beats_freq and sibling_bounded and mask_ok),
             "caltree_expected_accepted": cal_res["expected_accepted_tokens"],
             "frequency_ratio_expected_accepted": freq_res["expected_accepted_tokens"],
             "beats_frequency_ratio": beats_freq,
             "root_sibling_prob_sum": root_sum,
             "sibling_sum_bounded": sibling_bounded,
-            "ocyroe_tree_mask_parity": bool(mask_parity["exact_match"]),
+            "ocyroe_tree_mask_parity": mask_ok,
+            "ocyroe_kernel_greedy_exact_match": mask_parity["bf16_kernel_greedy_exact_match"],
         }
     elif norm_method == "quota_accept":
         rng = np.random.default_rng(int(seed))

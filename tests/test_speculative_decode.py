@@ -522,6 +522,13 @@ def test_quota_accept_verify_step_monte_carlo_and_scope_guards():
     with pytest.raises(ValueError, match="not both"):
         quota_accept_verify_step(p, q, [0, 1], temperature=1.0, target_logits=logits)
 
+    # Stale / mismatched precomputed plan refused (cannot silently violate exact target distribution)
+    p_other = np.array([0.10, 0.10, 0.10, 0.70])
+    with pytest.raises(ValueError, match="different target/draft distributions"):
+        quota_accept_verify_step(p_other, q, [0, 1, 2], rng=rng, temperature=1.0, plan=plan)
+    with pytest.raises(ValueError, match="different target/draft distributions"):
+        quota_accept_verify_step(None, q, [0, 1, 2], rng=rng, temperature=0.7, target_logits=logits, plan=plan)
+
     # Validated scope guard: batch_size > 1 refused by default
     with pytest.raises(ValueError, match="batch_size == 1"):
         quota_accept_verify_step(p, q, [0, 1], temperature=1.0, batch_size=2)
@@ -960,25 +967,50 @@ def test_serve_build_plan_preserves_vllm_methods_enforces_guards_and_syncs_argv(
     assert moe_ngram_plan.speculative_policy_guard["advisory_reasons"]
     assert "moe_ngram_disabled" in moe_ngram_plan.speculative_policy_guard["guard_codes"]
 
-    # bf16_parity_verified=False refuses EVEN passthrough vLLM methods like eagle3
-    with pytest.raises(ValueError, match="bf16_parity_verified=False"):
-        serve.build_plan(
-            dense_run,
-            "edited",
-            extra_args=["--speculative-config", '{"method": "eagle3", "model": "org/draft"}'],
-            bf16_parity_verified=False,
-            require_vllm=False,
-        )
+    # bf16_parity_verified=False refuses EVEN passthrough and methodless vLLM speculative flags
+    for spec_extra in (
+        ["--speculative-config", '{"method": "eagle3", "model": "org/draft"}'],
+        ["--speculative-config", '{"model": "org/draft", "num_speculative_tokens": 5}'],
+        ["--speculative-model", "org/draft"],
+        ["--speculative-config.model=org/draft"],
+    ):
+        with pytest.raises(ValueError, match="bf16_parity_verified=False"):
+            serve.build_plan(
+                dense_run,
+                "edited",
+                extra_args=spec_extra,
+                bf16_parity_verified=False,
+                require_vllm=False,
+            )
 
-    # Incomplete CLI --speculative-config combined with speculative_method refuses instead of duplicating flags
-    with pytest.raises(ValueError, match="conflicting speculative decoding flags"):
-        serve.build_plan(
-            dense_run,
-            "edited",
-            extra_args=["--speculative-config", '{"num_speculative_tokens": 4}'],
-            speculative_method="mtp",
-            require_vllm=False,
-        )
+    # Methodless CLI speculative config records an unevaluated audit entry (never None)
+    methodless_plan = serve.build_plan(
+        dense_run,
+        "edited",
+        extra_args=["--speculative-config", '{"model": "org/draft", "num_speculative_tokens": 5}'],
+        require_vllm=False,
+    )
+    assert methodless_plan.speculative_policy_guard is not None
+    assert methodless_plan.speculative_policy_guard["method"] == "inferred_by_vllm"
+    assert methodless_plan.speculative_policy_guard["status"] == "unevaluated"
+
+    # Incomplete or dotted CLI speculative flags combined with speculative_method refuse instead of duplicating
+    for conflict_extra in (
+        ["--speculative-config", '{"num_speculative_tokens": 4}'],
+        ["--speculative-config.model=org/draft"],
+    ):
+        with pytest.raises(ValueError, match="conflicting speculative decoding flags"):
+            serve.build_plan(
+                dense_run,
+                "edited",
+                extra_args=conflict_extra,
+                speculative_method="mtp",
+                require_vllm=False,
+            )
+
+    # Orphan speculative_batch_size without any speculative method/flag raises ValueError
+    with pytest.raises(ValueError, match="speculative_batch_size requires"):
+        serve.build_plan(dense_run, "edited", speculative_batch_size=4, require_vllm=False)
 
     # Auto-injected prefix-cache cap + speculative_batch_size tightens cleanly without spurious conflict
     tight_plan = serve.build_plan(
@@ -1186,11 +1218,17 @@ def test_manifest_speculative_audit_and_reference_selftest_separation(tmp_path):
     )
     record_speculative_audit_to_manifest(run_dir, overtone_rec)
 
-    # Validation checks on audit record inputs (no raw KeyError, reject non-BF16 dtype on bf16 parity block)
+    # Validation checks on audit record inputs (no raw KeyError, reject non-BF16 dtype & guard/parity contradictions)
     with pytest.raises(ValueError, match="missing required key 'tokens_per_s'"):
         build_speculative_audit_record("caltree", batch_throughput={1: {"ar_baseline_tokens_per_s": 50.0}})
     with pytest.raises(ValueError, match="must be 'bfloat16'"):
         build_speculative_audit_record("caltree", bf16_greedy_parity={"dtype": "float16", "exact_match": True})
+    with pytest.raises(ValueError, match="inconsistent audit record"):
+        build_speculative_audit_record(
+            "caltree",
+            bf16_greedy_parity={"exact_match": False, "max_abs_logit_diff": 0.5},
+            guard_decision={"allowed": True, "bf16_parity_verified": True},
+        )
 
     # Reload manifest.yaml cleanly from disk and validate all persisted fields
     loaded = manifest_mod.load(run_dir)
