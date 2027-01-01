@@ -33,8 +33,12 @@ CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_coun
                        "transformers_source", "vllm_source",
                        "flash_linear_attention", "causal_conv1d", "hf_kernels", "linear_attention_kernels")
 # The commit, the OS, the CPU and the driver name the machine a card reports, and a difference there does not by
-# itself make two readings different (issue #547).
-NAMES_ONLY = ("python", "ablator", "lm_eval", "lm_eval_source", "ablator_commit", "os", "cpu", "gpu_driver")
+# itself make two readings different (issue #547). RAM limit metadata is likewise host/run resource configuration
+# (issue #1488).
+NAMES_ONLY = (
+    "python", "ablator", "lm_eval", "lm_eval_source", "ablator_commit", "os", "cpu", "gpu_driver",
+    "ram_limit_bytes", "ram_limit_source", "ram_swap_allowed",
+)
 # The packages `ablator vendor` installs from a pinned checkout, by the name the record gives them
 SOURCED = {"transformers": "transformers", "lm_eval": "lm_eval", "vllm": "vllm"}
 LINEAR_ATTENTION_PACKAGES = (
@@ -232,6 +236,13 @@ def collect() -> dict[str, Any]:
     info["os"] = os_name()
     info["cpu"] = cpu_name()
     info["gpu_driver"] = gpu_driver() if info["cuda_available"] else "no-gpu"
+    from .cuda_oom import ram_limit_info
+
+    ram_info = ram_limit_info()
+    if ram_info["limit_bytes"] is not None or ram_info["source"] is not None:
+        info["ram_limit_bytes"] = ram_info["limit_bytes"]
+        info["ram_limit_source"] = ram_info["source"]
+        info["ram_swap_allowed"] = ram_info["swap_allowed"]
     return info
 
 

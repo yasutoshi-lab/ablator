@@ -46,13 +46,13 @@
 
 ## セットアップ
 
-依存として[`uv`](https://docs.astral.sh/uv/) が必要です。
+依存として [`uv`](https://docs.astral.sh/uv/) と、Linux の **cgroup v2**（ユーザー空間でのメモリコントローラ委譲および `systemd-run --user --scope`）が必要です。cgroup v2 が未導入または無効な環境では、先に導入・有効化してください（一時的な回避は `--no-ram-limit`）。
 
 ```bash
 ./run.sh --setup-only
 ```
 
-`--setup dev` を追加すると、テストとグラフ出力など、開発者向けの依存もインストールします。
+`--setup dev` を追加すると、テストとグラフ出力など、開発者向けの依存もインストールします。`run.sh` は既定でデバイス RAM 総容量の 85% を全プロセス共通のハード上限（`MemorySwapMax=0`）として適用します（`--ram-limit-pct` / `--ram-limit` / `--allow-ram-swap` / `--no-ram-limit` で変更できます）。
 
 ## 利用方法
 

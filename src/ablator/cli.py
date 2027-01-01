@@ -4232,7 +4232,7 @@ def _cmd_extract_multimode(
             clear_exception_frames(exc)
             _retry_offload = True
         if _retry_offload:
-            from .cuda_oom import turn_offload_on_in_process
+            from .cuda_oom import estimate_model_weight_bytes, ram_limit_bytes, turn_offload_on_in_process
 
             model = None
             h_states_m = l_states_m = al_h_m = al_l_m = None
@@ -4249,7 +4249,17 @@ def _cmd_extract_multimode(
                 "extract ran out of GPU memory after releasing the generation server, "
                 "so extract turned the offload on"
             )
-            budget = turn_offload_on_in_process(reason)
+            est_bytes = (
+                estimate_model_weight_bytes(
+                    args.model,
+                    revision=args.revision,
+                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                )
+                if ram_limit_bytes() is not None else None
+            )
+            budget = turn_offload_on_in_process(
+                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+            )
             print(
                 f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                 f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} =="
@@ -6073,7 +6083,7 @@ def _cmd_extract_body(
             clear_exception_frames(exc)
             _retry_offload = True
         if _retry_offload:
-            from .cuda_oom import turn_offload_on_in_process
+            from .cuda_oom import estimate_model_weight_bytes, ram_limit_bytes, turn_offload_on_in_process
 
             # Drop references to the failed load and any collected tensors after leaving the except block, so GC and
             # empty_cache release VRAM before computing the fallback budget (PR #1352 codex and agy review round 14).
@@ -6082,7 +6092,17 @@ def _cmd_extract_body(
             aligned_h = aligned_l = directions = harmless_means = None
             reason = ("extract ran out of GPU memory after releasing the generation server, "
                       "so extract turned the offload on")
-            budget = turn_offload_on_in_process(reason)
+            est_bytes = (
+                estimate_model_weight_bytes(
+                    args.model,
+                    revision=args.revision,
+                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                )
+                if ram_limit_bytes() is not None else None
+            )
+            budget = turn_offload_on_in_process(
+                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+            )
             print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                   f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
 
@@ -33750,12 +33770,25 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        from .cuda_oom import (EXIT_CUDA_OOM, caused_by_cuda_oom, phase_cannot_restart, reset_phase_cannot_restart)
+        from .cuda_oom import (
+            EXIT_CUDA_OOM,
+            EXIT_RAM_LIMIT_EXCEEDED,
+            caused_by_cuda_oom,
+            find_ram_limit_exceeded,
+            phase_cannot_restart,
+            reset_phase_cannot_restart,
+        )
 
         reset_phase_cannot_restart()
         try:
             return args.fn(args)
-        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
+        except Exception as exc:  # noqa: BLE001 - only RAM limit safety stops or CUDA OOM become exit codes
+            # RAM limit safety stop takes precedence over CUDA OOM (even if raised during an in-process OOM handler),
+            # so run.sh never retries or auto-raises the RAM limit (issue #1488).
+            ram_exc = find_ram_limit_exceeded(exc)
+            if ram_exc is not None:
+                print(str(ram_exc), file=sys.stderr)
+                return EXIT_RAM_LIMIT_EXCEEDED
             # The failure that ended the phase is read with what it was raised from, so a catch that wraps an out of
             # memory still reads as one, and one absorbed earlier does not (PR #1352 codex review round 5).
             if not caused_by_cuda_oom(exc):

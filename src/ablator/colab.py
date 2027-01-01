@@ -818,6 +818,8 @@ _RUN_SH_VALUE_FLAGS: frozenset[str] = frozenset(
         "--chat-template-kwargs",
         "--reasoning-effort",
         "--max-memory",
+        "--ram-limit-pct",
+        "--ram-limit",
         "--suite",
         "--benign-set",
         "--out",
@@ -990,6 +992,15 @@ def build_remote_driver_script(
         base_args.append("--no-trust-remote-code")
     if no_publish and not publish_only_stage:
         base_args.append("--no-publish")
+    # Colab runs inside a Google-managed container without a systemd user manager; opt out of run.sh's
+    # systemd-run cgroup v2 wrap by default unless the caller explicitly passed a --ram-limit* flag (#1488).
+    _ram_limit_flags = {"--ram-limit", "--ram-limit-pct", "--no-ram-limit", "--allow-ram-swap"}
+    colab_auto_no_ram_limit = not any(
+        tok in _ram_limit_flags or tok.startswith(("--ram-limit=", "--ram-limit-pct="))
+        for tok in run_sh_args
+    )
+    if colab_auto_no_ram_limit:
+        base_args.append("--no-ram-limit")
 
     publish_extra_words: list[str] = []
     if publish_repo:
@@ -1042,6 +1053,13 @@ def build_remote_driver_script(
         [
             f"cd {shlex.quote(remote_repo_dir)} || exit 1",
             'echo "=== [colab-driver] start: $(date -Is) ==="',
+            *(
+                [
+                    'echo "=== [colab-driver] note: passing --no-ram-limit (Colab container has no systemd user manager; VM container enforces RAM limit) ==="'
+                ]
+                if colab_auto_no_ram_limit
+                else []
+            ),
             'nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv || true',
             'free -h || true',
             'df -h / /content || true',

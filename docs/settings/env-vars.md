@@ -21,6 +21,11 @@
 | `ABULATOR_NO_DISK_OFFLOAD` | 未設定（`run.sh` では既定 `1`） / `1` | GPU + CPU 超過時の暗黙ディスクオフロードを拒否（`cuda_oom.py`, `run.sh`） |
 | `ABULATOR_ALLOW_DISK_OFFLOAD` | 未設定 / `1` | ディスクオフロードを明示許可。`run.sh --allow-disk-offload` に対応（`cuda_oom.py`, `run.sh`） |
 | `ABULATOR_OFFLOAD_FOLDER` | 未設定 / ディレクトリパス | ディスクオフロード許可時の一時退避ディレクトリ親パス（`cuda_oom.py`） |
+| `ABULATOR_RAM_LIMIT_PCT` | `85` / `10`〜`98`（小数可） | `run.sh` が cgroup v2 で全プロセスへ強制する RAM 上限の割合（`run.sh --ram-limit-pct` と対応、`ABULATOR_RAM_LIMIT` と排他、#1488） |
+| `ABULATOR_RAM_LIMIT` | 未設定 / 容量文字列（例: `40G`, `55GiB`） | `run.sh` が強制する RAM 上限の絶対値（`run.sh --ram-limit` と対応、`ABULATOR_RAM_LIMIT_PCT` と排他、#1488） |
+| `ABULATOR_ALLOW_RAM_SWAP` | 未設定・`0` / `1` | `1` で `MemorySwapMax=0` を解除しスワップを許可（英文警告ログを出力、`run.sh --allow-ram-swap` と対応、#1488） |
+| `ABULATOR_NO_RAM_LIMIT` | 未設定・`0` / `1` | `1` で cgroup v2 RAM 上限強制を無効化（`run.sh --no-ram-limit` と対応、#1488） |
+| `ABULATOR_RAM_LIMIT_BYTES` | `run.sh` が設定 / バイト数 | 算出されたハード RAM 上限を各 Python フェーズへ伝播する内部変数（`run.sh`, `cuda_oom.py`, `provenance.py`, `environment.py`, `timing.py`） |
 
 ### 2. MoE エキスパートオフロード（`src/ablator/expert_offload.py`）
 

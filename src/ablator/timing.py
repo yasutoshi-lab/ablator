@@ -342,6 +342,10 @@ class StepTimer:
             # The weight budget the retry loaded with (ABULATOR_MAX_MEMORY as run.sh exported it); None without one.
             "offload_fallback_max_memory": (os.environ.get("ABULATOR_MAX_MEMORY") or None)
             if _offload_fallback_reason() else None,
+            # Process-wide cgroup v2 RAM limit propagated from run.sh (issue #1488); None when unset.
+            "ram_limit_bytes": _ram_limit_snapshot()["limit_bytes"],
+            "ram_limit_source": _ram_limit_snapshot()["source"],
+            "ram_swap_allowed": _ram_limit_snapshot()["swap_allowed"],
         }
         if include_gpu_clock_state:
             out["gpu_clock_state"] = capture_gpu_clock_state(
@@ -356,6 +360,12 @@ def _offload_fallback_reason() -> str | None:
     from .cuda_oom import offload_fallback_reason
 
     return offload_fallback_reason()
+
+
+def _ram_limit_snapshot() -> dict[str, Any]:
+    from .cuda_oom import ram_limit_info
+
+    return ram_limit_info()
 
 
 def record_step_timing(

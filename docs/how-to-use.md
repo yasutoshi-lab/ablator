@@ -10,7 +10,7 @@
 ./run.sh --setup-only --setup dev     # 環境確認とセットアップのみ（モデル名は省略可）
 ```
 
-事前に必要な依存は `uv` のみです。venv の作成、torch の導入、本体の導入は `run.sh` が実施し、導入済みの処理はスキップします。
+事前に必要な依存は `uv` と Linux **cgroup v2**（ユーザー空間でのメモリコントローラ委譲および `systemd-run --user --scope`）です。cgroup v2 が利用できない環境ではエラーで停止するため、先に有効化してください（一時回避は `--no-ram-limit`）。venv の作成、torch の導入、本体の導入は `run.sh` が実施し、導入済みの処理はスキップします。
 
 | オプション | 内容 |
 |---|---|
@@ -53,6 +53,10 @@
 | `--max-memory <json>` | `ABULATOR_MAX_MEMORY` として設定します。指定すると OOM 時のオフロード自動切替は無効になります |
 | `--no-offload-fallback` | GPU 単体試行と OOM 時のオフロード自動再試行を無効にします（[#1349](https://github.com/yasutoshi-lab/ablator/issues/1349)） |
 | `--allow-disk-offload` | GPU + CPU 超過時のディスクオフロードを許可します（既定は拒否、[#1353](https://github.com/yasutoshi-lab/ablator/issues/1353)） |
+| `--ram-limit-pct <N>` | デバイス RAM 総容量（親 cgroup 上限があれば小さい方）に対する全プロセス共通のハード上限割合（`10`〜`98`、小数可、既定 `85`、環境変数 `ABULATOR_RAM_LIMIT_PCT`、`--ram-limit` と排他、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |
+| `--ram-limit <SIZE>` | 全プロセス共通のハード RAM 上限を絶対値で指定します（例: `40G`, `55GiB`、環境変数 `ABULATOR_RAM_LIMIT`、`--ram-limit-pct` と排他、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |
+| `--allow-ram-swap` | 既定のスワップ禁止（`MemorySwapMax=0`）を解除しスワップ利用を許可します（環境変数 `ABULATOR_ALLOW_RAM_SWAP=1`、実行時に英文警告ログを出力、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |
+| `--no-ram-limit` | cgroup v2 による RAM 上限強制を無効化します（環境変数 `ABULATOR_NO_RAM_LIMIT=1`、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |
 | `--trust-remote-code` / `--no-trust-remote-code` | カスタムコード付きモデルの `trust_remote_code` を切替えます（`run.sh` 既定は有効。外部ジャッジへは伝搬しません、[#1387](https://github.com/yasutoshi-lab/ablator/issues/1387)・[#1389](https://github.com/yasutoshi-lab/ablator/issues/1389)） |
 | `--thinking-modes` / `--reasoning-efforts` / `--single-mode` | Reasoning モデルのマルチモード制御（`--max-new-tokens-by-effort`、`--thinking-on-max-new-tokens`、`--reasoning-effort`、`--chat-template-kwargs` を含む。詳細は [モデル対応一覧](inference/model-support.md)） |
 | `--suite smoke`, `--benign-set xstest_en` | `eval` のスイートと過剰拒否データセット |

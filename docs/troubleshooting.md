@@ -16,10 +16,17 @@
 | 終了コード | 意味 | 確認先 |
 |---|---|---|
 | `0` | 全指定ステップが完了（`eval` の合否は終了時の一覧に表示） | 終了時サマリー、`manifest.yaml` |
-| `1` | いずれかのステップが失敗、または `--eval-fail-exit-code` 指定時に `eval` の合否を読めない | 失敗ステップの stderr、`logs/<step>.jsonl` |
+| `1` | いずれかのステップが失敗（フェーズ終了コード `75` / `76` / `137` を含む）、または `--eval-fail-exit-code` 指定時に `eval` の合否を読めない | 失敗ステップの stderr、`logs/<step>.jsonl` |
 | `2` | 呼び出し引数の誤り、フラグ競合、前提ステップの record 欠損 | `run.sh --help`、`--run-dir` |
-| `75` | CUDA OOM（`EXIT_CUDA_OOM`）。`run.sh` が自動でオフロード再試行を制御する | 後述「CUDA OOM」 |
 | `3`〜`125`（指定値） | `--eval-fail-exit-code <n>` 指定時に `eval` が基準未達 | `<run-dir>/reports/REPORT.md`、`eval/` |
+
+各フェーズ CLI（`uv run --no-sync ablator ...`）の主な特殊終了コードは次のとおりです（`run.sh` はサマリーに該当コードを記録し、自身は終了コード `1` で終了します）。
+
+| フェーズ終了コード | 意味 | 確認先 |
+|---|---|---|
+| `75` | CUDA OOM（`EXIT_CUDA_OOM`）。`run.sh` が自動でオフロード再試行を制御する | 後述「CUDA OOM」 |
+| `76` | RAM 上限超過の安全停止（`EXIT_RAM_LIMIT_EXCEEDED`、#1488）。上限を自動引き上げせず停止する | 後述「RAM 上限超過・cgroup OOM」 |
+| `137` | cgroup v2 `MemoryMax` 到達による OOM-kill（`SIGKILL`、#1488） | 後述「RAM 上限超過・cgroup OOM」 |
 
 ## 2. CUDA OOM（終了コード `75`）とオフロード関連
 
@@ -43,6 +50,14 @@
 
 - ホスト RAM や GPU 側の予算を増やして CPU オフロード内に収める。
 - やむを得ずディスクオフロードを許可する場合は、`--allow-disk-offload`（または環境変数 `ABULATOR_ALLOW_DISK_OFFLOAD=1`）を明示指定する。
+
+### RAM 上限超過（フェーズ終了コード `76`）または cgroup OOM（フェーズ終了コード `137`）で停止する
+
+`run.sh` は既定で総 RAM（親 cgroup 上限があれば小さい方）の 85% を cgroup v2 ハード上限（`MemoryMax` + `MemorySwapMax=0`）として適用し、上限超過時は自動引き上げせず安全停止します（#1488）。
+
+- ホストの空き RAM を確認したうえで、`--ram-limit-pct 90` / `95` または `--ram-limit <SIZE>` と `--from <phase> --run-dir <dir>` を指定して再開する。
+- 総 RAM 自体を超える場合は `--allow-disk-offload` または `--base-reading precomputed` 等の省メモリ設定を検討する。
+- cgroup v2 が利用できない環境で停止した場合は、cgroup v2 と systemd ユーザー空間のメモリ委譲（`Delegate=memory`）を有効化する（一時回避のみ `--no-ram-limit`）。
 
 ### `save_pretrained` で重み変換の復帰エラーが発生する
 

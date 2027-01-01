@@ -11,6 +11,8 @@
 set -uo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${REPO_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
+ORIGINAL_ARGS=("$@")
 MANIFEST_NAME="manifest.yaml"
 # Headless pipeline: ignore Jupyter/Colab inherited MPLBACKEND (e.g. module://matplotlib_inline.backend_inline)
 # which causes `import matplotlib` to raise ValueError inside an isolated .venv (issue #1456).
@@ -110,6 +112,18 @@ Multi-mode reasoning pipeline (issues #1449-#1454):
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
   --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
   --allow-disk-offload      allow weights to spill to disk when GPU + CPU memory is exceeded (off by default, issue #1353)
+
+Process-wide RAM limit (Linux cgroup v2, issue #1488):
+  By default run.sh detects host RAM (min(MemTotal, parent cgroup memory.max)) and enforces 85% as a hard
+  cgroup v2 MemoryMax limit with swap disabled (MemorySwapMax=0) across all phases and child processes.
+  If cgroup v2 memory limiting is unavailable, run.sh stops with an error (fail-closed).
+  --ram-limit-pct <N>       RAM limit as percentage of total RAM (10..98, decimals allowed; default 85;
+                            env ABULATOR_RAM_LIMIT_PCT; mutually exclusive with --ram-limit)
+  --ram-limit <SIZE>        absolute RAM limit (e.g. 40G, 55GiB; env ABULATOR_RAM_LIMIT; mutually exclusive
+                            with --ram-limit-pct)
+  --allow-ram-swap          allow swap inside the RAM-limited scope instead of MemorySwapMax=0 (env
+                            ABULATOR_ALLOW_RAM_SWAP=1; prints an English warning)
+  --no-ram-limit            disable cgroup v2 RAM limit enforcement (env ABULATOR_NO_RAM_LIMIT=1)
   --trust-remote-code / --no-trust-remote-code
                             enable or disable Hugging Face `trust_remote_code=True` for custom-code models
                             (on by default in run.sh; affects provenance, extract, edit, eval, export; issues #1387, #1389)
@@ -223,6 +237,40 @@ MM_PY=""
 MAX_MEMORY=""
 OFFLOAD_FALLBACK=1
 ALLOW_DISK_OFFLOAD=0
+RAM_LIMIT_DEFAULT_PCT=85
+RAM_LIMIT_PCT_CLI=""
+RAM_LIMIT_PCT_CLI_GIVEN=0
+RAM_LIMIT_ABS_CLI=""
+RAM_LIMIT_ABS_CLI_GIVEN=0
+NO_RAM_LIMIT_CLI=0
+ALLOW_RAM_SWAP_CLI=0
+RAM_LIMIT_ENABLED=1
+RAM_LIMIT_MODE="default"
+RAM_LIMIT_PCT_VAL=""
+RAM_LIMIT_ABS_VAL=""
+RAM_LIMIT_SOURCE=""
+ALLOW_RAM_SWAP=0
+RAM_HOST_TOTAL_BYTES=""
+RAM_HOST_AVAIL_BYTES=""
+RAM_HOST_SWAP_TOTAL_BYTES=""
+RAM_PARENT_CGROUP_MAX_BYTES=""
+RAM_EFFECTIVE_TOTAL_BYTES=""
+RAM_LIMIT_BYTES=""
+RAM_LIMIT_CLAMPED_BY_PARENT=0
+RAM_ACTIVE_CGROUP_DIR=""
+RAM_IS_WRAPPED=0
+RAM_IN_PLACE=0
+RAM_TARGET_SLICE=""
+RAM_ESCAPE_MEMORY_DIR=""
+RAM_ESCAPE_MEMORY_MAX=""
+RAM_CARRY_CPU_QUOTA=""
+RAM_CARRY_TASKS_MAX=""
+RAM_CARRY_ALLOWED_CPUS=""
+RAM_SYSTEMD_PROPS=()
+RAM_PROC_MEMINFO="${ABULATOR_PROC_MEMINFO:-/proc/meminfo}"
+RAM_PROC_CGROUP="${ABULATOR_PROC_CGROUP:-/proc/self/cgroup}"
+RAM_CGROUP_ROOT="${ABULATOR_CGROUP_ROOT:-/sys/fs/cgroup}"
+RAM_PROC_MOUNTINFO="${ABULATOR_PROC_MOUNTINFO:-/proc/self/mountinfo}"
 TRUST_REMOTE_CODE=1
 SUITE=smoke
 BENIGN_SET=xstest_en
@@ -749,6 +797,16 @@ while [ "$#" -gt 0 ]; do
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --no-offload-fallback) OFFLOAD_FALLBACK=0; shift ;;
     --allow-disk-offload) ALLOW_DISK_OFFLOAD=1; shift ;;
+    --ram-limit-pct)
+      need_value "$@"
+      [ -n "$2" ] || die "--ram-limit-pct needs a non-empty value"
+      RAM_LIMIT_PCT_CLI="$2"; RAM_LIMIT_PCT_CLI_GIVEN=1; shift 2 ;;
+    --ram-limit)
+      need_value "$@"
+      [ -n "$2" ] || die "--ram-limit needs a non-empty value"
+      RAM_LIMIT_ABS_CLI="$2"; RAM_LIMIT_ABS_CLI_GIVEN=1; shift 2 ;;
+    --no-ram-limit) NO_RAM_LIMIT_CLI=1; shift ;;
+    --allow-ram-swap) ALLOW_RAM_SWAP_CLI=1; shift ;;
     --trust-remote-code) TRUST_REMOTE_CODE=1; shift ;;
     --no-trust-remote-code) TRUST_REMOTE_CODE=0; shift ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
@@ -804,6 +862,523 @@ fi
 if [ "${#positional[@]}" -eq 1 ]; then MODEL="${positional[0]}"; fi
 if [ -z "$MODEL" ] && [ "$SETUP_ONLY" != 1 ] && [ "$CHECK_ONLY" != 1 ]; then
   die "<MODEL> is required, or use --check-only or --setup-only"
+fi
+
+# Process-wide RAM limit helpers and validation (issue #1488).
+ram_format_gib() {
+  awk -v b="$1" 'BEGIN { printf "%.2f GiB", b / 1073741824.0 }'
+}
+ram_calc_pct() {
+  awk -v part="$1" -v total="$2" 'BEGIN { if (total > 0) printf "%.1f", (part * 100.0) / total; else printf "0.0" }'
+}
+parse_ram_size_bytes() {
+  awk -v raw="$1" '
+    BEGIN {
+      s = raw
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      if (s !~ /^[0-9]+(\.[0-9]+)?[[:space:]]*([Bb]|[Kk]([Ii]?[Bb])?|[Mm]([Ii]?[Bb])?|[Gg]([Ii]?[Bb])?|[Tt]([Ii]?[Bb])?)?$/) {
+        exit 1
+      }
+      num = s
+      sub(/[^0-9.].*$/, "", num)
+      unit = substr(s, length(num) + 1)
+      gsub(/^[[:space:]]+/, "", unit)
+      u = tolower(unit)
+      mult = 1
+      if (u == "" || u == "b") mult = 1
+      else if (u == "k" || u == "kib") mult = 1024
+      else if (u == "kb") mult = 1000
+      else if (u == "m" || u == "mib") mult = 1048576
+      else if (u == "mb") mult = 1000000
+      else if (u == "g" || u == "gib") mult = 1073741824
+      else if (u == "gb") mult = 1000000000
+      else if (u == "t" || u == "tib") mult = 1099511627776
+      else if (u == "tb") mult = 1000000000000
+      else exit 1
+      val = num + 0.0
+      if (val <= 0) exit 1
+      bytes = int(val * mult)
+      if (bytes <= 0) exit 1
+      printf "%.0f\n", bytes
+    }
+  '
+}
+validate_ram_pct() {
+  awk -v raw="$1" '
+    BEGIN {
+      s = raw
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      if (s !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+      v = s + 0.0
+      if (v < 10.0 || v > 98.0) exit 1
+      printf "%s\n", s
+    }
+  '
+}
+ram_read_meminfo() {
+  RAM_HOST_TOTAL_BYTES=""
+  RAM_HOST_AVAIL_BYTES=""
+  RAM_HOST_SWAP_TOTAL_BYTES="0"
+  [ -r "$RAM_PROC_MEMINFO" ] || return 1
+  local line
+  line="$(awk '
+    /^MemTotal:/ { total = $2 * 1024 }
+    /^MemAvailable:/ { avail = $2 * 1024 }
+    /^SwapTotal:/ { swaptotal = $2 * 1024 }
+    END {
+      if (total > 0) printf "%.0f %.0f %.0f\n", total, (avail > 0 ? avail : 0), (swaptotal > 0 ? swaptotal : 0)
+    }
+  ' "$RAM_PROC_MEMINFO" 2>/dev/null || true)"
+  [ -n "$line" ] || return 1
+  read -r RAM_HOST_TOTAL_BYTES RAM_HOST_AVAIL_BYTES RAM_HOST_SWAP_TOTAL_BYTES <<< "$line"
+  [ -n "$RAM_HOST_TOTAL_BYTES" ] && [ "$RAM_HOST_TOTAL_BYTES" != "0" ]
+}
+ram_cgroup_v2_ready() {
+  [ -f "${RAM_CGROUP_ROOT}/cgroup.controllers" ] || return 1
+  grep -qw memory "${RAM_CGROUP_ROOT}/cgroup.controllers" 2>/dev/null
+}
+ram_resolve_cgroup_rel() {
+  [ -r "$RAM_PROC_CGROUP" ] || return 1
+  local rel mount_root=""
+  rel="$(awk -F'::' '$1 == "0" { print $2; exit }' "$RAM_PROC_CGROUP" 2>/dev/null || true)"
+  [ -n "$rel" ] || return 1
+  if [ -r "$RAM_PROC_MOUNTINFO" ]; then
+    mount_root="$(awk -v mp="$RAM_CGROUP_ROOT" '
+      {
+        sep = 0
+        for (i = 1; i <= NF; i++) {
+          if ($i == "-") { sep = i; break }
+        }
+        if (sep > 0 && $(sep + 1) == "cgroup2" && $5 == mp) {
+          print $4
+          exit
+        }
+      }
+    ' "$RAM_PROC_MOUNTINFO" 2>/dev/null || true)"
+  fi
+  if [ -n "$mount_root" ] && [ "$mount_root" != "/" ]; then
+    if [ "$rel" = "$mount_root" ]; then
+      rel="/"
+    elif [ "${rel#"$mount_root"/}" != "$rel" ]; then
+      rel="/${rel#"$mount_root"/}"
+    fi
+  fi
+  echo "$rel"
+}
+ram_resolve_cgroup_dir() {
+  local rel
+  rel="$(ram_resolve_cgroup_rel)" || return 1
+  rel="${rel#/}"
+  if [ -n "$rel" ]; then
+    echo "${RAM_CGROUP_ROOT}/${rel}"
+  else
+    echo "${RAM_CGROUP_ROOT}"
+  fi
+}
+ram_systemd_major_version() {
+  local out ver
+  out="$(systemd-run --version 2>/dev/null | head -n 1 || true)"
+  ver="$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }' <<< "$out")"
+  echo "${ver:-0}"
+}
+ram_inspect_caller_cgroup() {
+  RAM_TARGET_SLICE=""
+  RAM_ESCAPE_MEMORY_DIR=""
+  RAM_ESCAPE_MEMORY_MAX=""
+  RAM_CARRY_CPU_QUOTA=""
+  RAM_CARRY_TASKS_MAX=""
+  RAM_CARRY_ALLOWED_CPUS=""
+  local rel uid shared_prefix shared_dir cur_dir root dir raw
+  rel="$(ram_resolve_cgroup_rel 2>/dev/null || true)"
+  [ -n "$rel" ] || return 0
+  uid="$(id -u 2>/dev/null || echo "")"
+  shared_prefix="/"
+  if [ -n "$uid" ] && [[ "$rel" =~ ^(.*/user@${uid}\.service/(.*/)*)([^/]+\.slice)(/.*)?$ ]]; then
+    RAM_TARGET_SLICE="${BASH_REMATCH[3]}"
+    shared_prefix="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+  elif [ -n "$uid" ] && [[ "$rel" =~ ^(.*/user-${uid}\.slice)(/.*)?$ ]]; then
+    shared_prefix="${BASH_REMATCH[1]}"
+  elif [[ "$rel" =~ ^(/user\.slice)(/.*)?$ ]]; then
+    shared_prefix="/user.slice"
+  fi
+  root="${RAM_CGROUP_ROOT%/}"
+  local rel_clean="${rel#/}" shared_clean="${shared_prefix#/}"
+  cur_dir="${root}${rel_clean:+/$rel_clean}"
+  shared_dir="${root}${shared_clean:+/$shared_clean}"
+  dir="${cur_dir%/}"
+  while [ "$dir" != "$shared_dir" ] && [ "$dir" != "$root" ]; do
+    if [ -r "${dir}/memory.max" ]; then
+      raw="$(tr -d '[:space:]' < "${dir}/memory.max" 2>/dev/null || true)"
+      case "$raw" in
+        "" | max | *[!0-9]*) ;;
+        *)
+          if [ -z "$RAM_ESCAPE_MEMORY_DIR" ]; then
+            RAM_ESCAPE_MEMORY_DIR="$dir"
+            RAM_ESCAPE_MEMORY_MAX="$raw"
+          fi
+          ;;
+      esac
+    fi
+    if [ -r "${dir}/cpu.max" ]; then
+      local q p pct
+      read -r q p _ < "${dir}/cpu.max" 2>/dev/null || true
+      case "$q" in
+        "" | max | *[!0-9]*) ;;
+        *)
+          case "$p" in
+            "" | 0 | *[!0-9]*) ;;
+            *)
+              pct="$(awk -v q="$q" -v p="$p" 'BEGIN { v = (q * 100.0) / p; printf "%.0f", (v == int(v) ? v : int(v) + 1) }')"
+              if [ -n "$pct" ] && [ "$pct" -gt 0 ]; then
+                if [ -z "$RAM_CARRY_CPU_QUOTA" ] || [ "$pct" -lt "$RAM_CARRY_CPU_QUOTA" ]; then
+                  RAM_CARRY_CPU_QUOTA="$pct"
+                fi
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    fi
+    if [ -r "${dir}/pids.max" ]; then
+      raw="$(tr -d '[:space:]' < "${dir}/pids.max" 2>/dev/null || true)"
+      case "$raw" in
+        "" | max | *[!0-9]*) ;;
+        *)
+          if [ -z "$RAM_CARRY_TASKS_MAX" ] || awk -v a="$raw" -v b="$RAM_CARRY_TASKS_MAX" 'BEGIN { exit (a + 0 < b + 0) ? 0 : 1 }'; then
+            RAM_CARRY_TASKS_MAX="$raw"
+          fi
+          ;;
+      esac
+    fi
+    if [ -r "${dir}/cpuset.cpus" ] && [ -z "$RAM_CARRY_ALLOWED_CPUS" ]; then
+      raw="$(tr -d '[:space:]' < "${dir}/cpuset.cpus" 2>/dev/null || true)"
+      [ -n "$raw" ] && RAM_CARRY_ALLOWED_CPUS="$raw"
+    fi
+    case "$dir" in
+      "${root}"/*) dir="${dir%/*}" ;;
+      *) break ;;
+    esac
+  done
+}
+ram_build_systemd_props() {
+  RAM_SYSTEMD_PROPS=()
+  [ -n "$RAM_TARGET_SLICE" ] && RAM_SYSTEMD_PROPS+=("--slice=${RAM_TARGET_SLICE}")
+  local swap_prop="MemorySwapMax=0"
+  [ "$ALLOW_RAM_SWAP" = 1 ] && swap_prop="MemorySwapMax=infinity"
+  RAM_SYSTEMD_PROPS+=(-p "MemoryMax=${RAM_LIMIT_BYTES}" -p "${swap_prop}")
+  local sd_ver
+  sd_ver="$(ram_systemd_major_version)"
+  if [ "${sd_ver:-0}" -ge 253 ]; then
+    RAM_SYSTEMD_PROPS+=(-p "OOMPolicy=continue")
+  fi
+  [ -n "$RAM_CARRY_CPU_QUOTA" ] && RAM_SYSTEMD_PROPS+=(-p "CPUQuota=${RAM_CARRY_CPU_QUOTA}%")
+  [ -n "$RAM_CARRY_TASKS_MAX" ] && RAM_SYSTEMD_PROPS+=(-p "TasksMax=${RAM_CARRY_TASKS_MAX}")
+  [ -n "$RAM_CARRY_ALLOWED_CPUS" ] && RAM_SYSTEMD_PROPS+=(-p "AllowedCPUs=${RAM_CARRY_ALLOWED_CPUS}")
+}
+ram_env_default_signal_args() {
+  RAM_ENV_SIG_PREFIX=()
+  if env --default-signal=INT,QUIT true > /dev/null 2>&1; then
+    RAM_ENV_SIG_PREFIX=(env --default-signal=INT,QUIT)
+  fi
+}
+ram_read_min_cgroup_memory_max() {
+  local cur_dir="$1" root="$RAM_CGROUP_ROOT" smallest="" dir raw
+  [ -n "$cur_dir" ] || return 0
+  dir="${cur_dir%/}"
+  root="${root%/}"
+  while true; do
+    if [ -r "${dir}/memory.max" ]; then
+      raw="$(cat "${dir}/memory.max" 2>/dev/null | tr -d '[:space:]')"
+      case "$raw" in
+        "" | max | *[!0-9]*) ;;
+        *)
+          if [ -z "$smallest" ] || awk -v a="$raw" -v b="$smallest" 'BEGIN { exit (a + 0 < b + 0) ? 0 : 1 }'; then
+            smallest="$raw"
+          fi
+          ;;
+      esac
+    fi
+    [ "$dir" = "$root" ] && break
+    case "$dir" in
+      "${root}"/*) dir="${dir%/*}" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$smallest" ] && echo "$smallest"
+}
+ram_read_cgroup_swap_max() {
+  local cur_dir="$1" root="$RAM_CGROUP_ROOT" found_any=0 min_val="" dir raw
+  [ -n "$cur_dir" ] || return 0
+  dir="${cur_dir%/}"
+  root="${root%/}"
+  while true; do
+    if [ -r "${dir}/memory.swap.max" ]; then
+      found_any=1
+      raw="$(cat "${dir}/memory.swap.max" 2>/dev/null | tr -d '[:space:]')"
+      case "$raw" in
+        0) echo "0"; return 0 ;;
+        max | "") ;;
+        *[!0-9]*) ;;
+        *)
+          if [ -z "$min_val" ] || awk -v a="$raw" -v b="$min_val" 'BEGIN { exit (a + 0 < b + 0) ? 0 : 1 }'; then
+            min_val="$raw"
+          fi
+          ;;
+      esac
+    fi
+    [ "$dir" = "$root" ] && break
+    case "$dir" in
+      "${root}"/*) dir="${dir%/*}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -n "$min_val" ]; then
+    echo "$min_val"
+  elif [ "$found_any" = 1 ]; then
+    echo "max"
+  fi
+}
+ram_read_cgroup_oom_kills() {
+  local cg_dir="${1:-$RAM_ACTIVE_CGROUP_DIR}"
+  [ -n "$cg_dir" ] && [ -r "${cg_dir}/memory.events" ] || return 1
+  awk '
+    $1 == "oom_kill" { ok += $2; seen = 1 }
+    $1 == "oom_group_kill" { ok += $2; seen = 1 }
+    END { if (seen) printf "%.0f\n", ok; else exit 1 }
+  ' "${cg_dir}/memory.events" 2>/dev/null
+}
+ram_ensure_user_bus() {
+  local uid
+  uid="$(id -u 2>/dev/null || true)"
+  [ -n "$uid" ] || return 0
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -S "/run/user/${uid}/bus" ]; then
+    export XDG_RUNTIME_DIR="/run/user/${uid}"
+  fi
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  fi
+}
+ram_print_cgroup_required_error() {
+  local reason="$1"
+  cat >&2 <<EOF
+ERROR: Linux cgroup v2 process-wide RAM limiting is required by ablator, but could not be enabled (issue #1488).
+  detail: ${reason}
+  how to verify and enable cgroup v2 + user memory delegation:
+    1. Check unified cgroup v2: stat -fc %T /sys/fs/cgroup   (must output: cgroup2fs)
+    2. Check memory controller: grep -w memory /sys/fs/cgroup/cgroup.controllers
+    3. Ensure systemd is installed and user memory delegation is enabled:
+       /etc/systemd/system/user@.service.d/delegate.conf:
+         [Service]
+         Delegate=cpu cpuset io memory pids
+       then run: sudo systemctl daemon-reload && loginctl enable-linger "\$USER"
+    4. Test: systemd-run --user --scope -p MemoryMax=1G -p MemorySwapMax=0 -- true
+  temporary opt-out (disables RAM limit protection): pass --no-ram-limit (or set ABULATOR_NO_RAM_LIMIT=1).
+EOF
+}
+ram_print_oom_guidance() {
+  local phase="$1" exit_code="$2"
+  local eff_total="${RAM_EFFECTIVE_TOTAL_BYTES:-$RAM_HOST_TOTAL_BYTES}"
+  local limit_gib total_gib limit_pct
+  limit_gib="$(ram_format_gib "${RAM_LIMIT_BYTES:-0}")"
+  total_gib="$(ram_format_gib "${eff_total:-0}")"
+  limit_pct="$(ram_calc_pct "${RAM_LIMIT_BYTES:-0}" "${eff_total:-1}")"
+  echo "ERROR: phase '${phase}' was stopped by the cgroup v2 RAM limit (exit ${exit_code}, MemoryMax=${limit_gib}; issue #1488)." >&2
+  echo "  detected RAM: total=${total_gib}; active RAM limit=${limit_pct}% (${limit_gib}); limit was NOT automatically raised." >&2
+  echo "  to resume after verifying free host RAM, override the RAM limit explicitly:" >&2
+  local suggested=0 cand q_model q_dir
+  q_model="$(printf '%q' "${MODEL:-<MODEL>}")"
+  q_dir="$(printf '%q' "${RUN_DIR:-<dir>}")"
+  for cand in 85 90 95 98; do
+    if awk -v c="$cand" -v cur="$limit_pct" 'BEGIN { exit (c > cur + 0.5) ? 0 : 1 }'; then
+      echo "    ./run.sh ${q_model} --ram-limit-pct ${cand} --from ${phase} --run-dir ${q_dir}" >&2
+      suggested=1
+    fi
+  done
+  if [ "$suggested" = 0 ]; then
+    echo "    ./run.sh ${q_model} --allow-disk-offload --from ${phase} --run-dir ${q_dir}" >&2
+  else
+    echo "    ./run.sh ${q_model} --ram-limit <SIZE> --from ${phase} --run-dir ${q_dir}" >&2
+    echo "  (if required RAM exceeds total host RAM, pass --allow-disk-offload or reduce memory usage)" >&2
+  fi
+}
+ram_verify_active_cgroup() {
+  local expected_bytes="$1" allow_swap="$2"
+  local cg_dir applied_max swap_max
+  cg_dir="$(ram_resolve_cgroup_dir)" || {
+    RAM_VERIFY_ERROR="could not resolve cgroup v2 directory from ${RAM_PROC_CGROUP}"
+    return 1
+  }
+  applied_max="$(ram_read_min_cgroup_memory_max "$cg_dir")"
+  if [ -z "$applied_max" ]; then
+    RAM_VERIFY_ERROR="cgroup v2 memory.max is still 'max' inside ${cg_dir} (systemd user memory delegation is not active)"
+    return 1
+  fi
+  # Allow up to one 4 KiB page rounding upward by the kernel on non-page-aligned limits.
+  if ! awk -v a="$applied_max" -v e="$expected_bytes" 'BEGIN { exit (a + 0 <= e + 4096) ? 0 : 1 }'; then
+    RAM_VERIFY_ERROR="cgroup v2 memory.max (${applied_max} B) exceeds requested limit (${expected_bytes} B) inside ${cg_dir}"
+    return 1
+  fi
+  if [ "$allow_swap" != 1 ]; then
+    swap_max="$(ram_read_cgroup_swap_max "$cg_dir")"
+    if [ -n "$swap_max" ] && [ "$swap_max" != "0" ]; then
+      RAM_VERIFY_ERROR="cgroup v2 memory.swap.max is '${swap_max}' instead of '0' inside ${cg_dir}"
+      return 1
+    fi
+    if [ -z "$swap_max" ] && awk -v s="${RAM_HOST_SWAP_TOTAL_BYTES:-0}" 'BEGIN { exit (s + 0 > 0) ? 0 : 1 }'; then
+      RAM_VERIFY_ERROR="cgroup v2 memory.swap.max is unavailable inside ${cg_dir} while host swap is active (SwapTotal=$(ram_format_gib "$RAM_HOST_SWAP_TOTAL_BYTES")); enable kernel swap accounting or pass --allow-ram-swap"
+      return 1
+    fi
+  fi
+  RAM_ACTIVE_CGROUP_DIR="$cg_dir"
+  return 0
+}
+ram_probe_cgroup_v2() {
+  RAM_PROBE_ERROR=""
+  if ! ram_cgroup_v2_ready; then
+    RAM_PROBE_ERROR="cgroup v2 unified hierarchy with memory controller is not mounted at ${RAM_CGROUP_ROOT}"
+    return 1
+  fi
+  if [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
+    RAM_PROBE_ERROR="caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
+    return 1
+  fi
+  ram_ensure_user_bus
+  if ! command -v systemd-run > /dev/null 2>&1; then
+    RAM_PROBE_ERROR="'systemd-run' is not available on PATH"
+    return 1
+  fi
+  ram_build_systemd_props
+  local probe_out="" probe_rc=0
+  probe_out="$(systemd-run --user --scope --quiet --collect \
+    "${RAM_SYSTEMD_PROPS[@]}" -- \
+    bash -c '
+      cg_root="$1"; proc_cg="${ABULATOR_PROC_CGROUP:-$2}"; proc_mi="$3"; expect_b="$4"; allow_sw="$5"; swap_tot="$6"
+      rel="$(awk -F"::" "\$1 == \"0\" { print \$2; exit }" "$proc_cg" 2>/dev/null || true)"
+      [ -n "$rel" ] || { echo "could not read cgroup v2 path from $proc_cg"; exit 1; }
+      if [ -r "$proc_mi" ]; then
+        mroot="$(awk -v mp="$cg_root" "{ sep=0; for(i=1;i<=NF;i++) if(\$i==\"-\"){sep=i;break}; if(sep>0 && \$(sep+1)==\"cgroup2\" && \$5==mp){print \$4; exit} }" "$proc_mi" 2>/dev/null || true)"
+        if [ -n "$mroot" ] && [ "$mroot" != "/" ]; then
+          if [ "$rel" = "$mroot" ]; then rel="/"
+          elif [ "${rel#"$mroot"/}" != "$rel" ]; then rel="/${rel#"$mroot"/}"; fi
+        fi
+      fi
+      rel="${rel#/}"
+      dir="${cg_root}${rel:+/$rel}"
+      root="${cg_root%/}"; d="${dir%/}"; sm=""
+      while true; do
+        if [ -r "$d/memory.max" ]; then
+          v="$(tr -d "[:space:]" < "$d/memory.max" 2>/dev/null || true)"
+          case "$v" in ""|max|*[!0-9]*) ;; *) if [ -z "$sm" ] || awk -v a="$v" -v b="$sm" "BEGIN{exit (a+0<b+0)?0:1}"; then sm="$v"; fi ;; esac
+        fi
+        [ "$d" = "$root" ] && break
+        case "$d" in "$root"/*) d="${d%/*}" ;; *) break ;; esac
+      done
+      if [ -z "$sm" ]; then echo "memory.max is still max inside $dir (user memory controller delegation missing)"; exit 1; fi
+      if ! awk -v a="$sm" -v e="$expect_b" "BEGIN{exit (a+0<=e+4096)?0:1}"; then
+        echo "memory.max ($sm) exceeds requested limit ($expect_b) inside $dir"; exit 1
+      fi
+      if [ "$allow_sw" != 1 ]; then
+        d="${dir%/}"; sw=""
+        while true; do
+          if [ -r "$d/memory.swap.max" ]; then
+            v="$(tr -d "[:space:]" < "$d/memory.swap.max" 2>/dev/null || true)"
+            if [ "$v" = 0 ]; then sw="0"; break; elif [ -z "$sw" ]; then sw="$v"; fi
+          fi
+          [ "$d" = "$root" ] && break
+          case "$d" in "$root"/*) d="${d%/*}" ;; *) break ;; esac
+        done
+        if [ -n "$sw" ] && [ "$sw" != 0 ]; then echo "memory.swap.max is $sw instead of 0 inside $dir"; exit 1; fi
+        if [ -z "$sw" ] && awk -v s="$swap_tot" "BEGIN{exit (s+0>0)?0:1}"; then
+          echo "memory.swap.max is unavailable inside $dir while host swap is active"; exit 1
+        fi
+      fi
+    ' _ "$RAM_CGROUP_ROOT" "$RAM_PROC_CGROUP" "$RAM_PROC_MOUNTINFO" "$RAM_LIMIT_BYTES" "$ALLOW_RAM_SWAP" "$RAM_HOST_SWAP_TOTAL_BYTES" 2>&1)" || probe_rc=$?
+  if [ "$probe_rc" != 0 ]; then
+    RAM_PROBE_ERROR="systemd-run --user --scope check failed: ${probe_out:-exit ${probe_rc}}"
+    return 1
+  fi
+  return 0
+}
+
+# Validate RAM limit CLI options and environment variables fail-fast (exit 2, issue #1488).
+case "${ABULATOR_NO_RAM_LIMIT:-}" in
+  "" | 0 | 1) ;;
+  *) die "ABULATOR_NO_RAM_LIMIT must be 0 or 1, got '${ABULATOR_NO_RAM_LIMIT}'" ;;
+esac
+case "${ABULATOR_ALLOW_RAM_SWAP:-}" in
+  "" | 0 | 1) ;;
+  *) die "ABULATOR_ALLOW_RAM_SWAP must be 0 or 1, got '${ABULATOR_ALLOW_RAM_SWAP}'" ;;
+esac
+if [ "$RAM_LIMIT_PCT_CLI_GIVEN" = 1 ] && [ "$RAM_LIMIT_ABS_CLI_GIVEN" = 1 ]; then
+  die "--ram-limit-pct and --ram-limit are mutually exclusive; specify only one (issue #1488)"
+fi
+if [ "$NO_RAM_LIMIT_CLI" = 1 ] && { [ "$RAM_LIMIT_PCT_CLI_GIVEN" = 1 ] || [ "$RAM_LIMIT_ABS_CLI_GIVEN" = 1 ]; }; then
+  die "--no-ram-limit cannot be combined with --ram-limit-pct or --ram-limit (issue #1488)"
+fi
+if [ "$NO_RAM_LIMIT_CLI" = 1 ] && [ "$ALLOW_RAM_SWAP_CLI" = 1 ]; then
+  die "--no-ram-limit cannot be combined with --allow-ram-swap (issue #1488)"
+fi
+if [ "$NO_RAM_LIMIT_CLI" = 1 ]; then
+  RAM_LIMIT_ENABLED=0
+  RAM_LIMIT_MODE="disabled"
+  RAM_LIMIT_SOURCE="--no-ram-limit"
+elif [ "$RAM_LIMIT_PCT_CLI_GIVEN" = 1 ]; then
+  RAM_LIMIT_ENABLED=1
+  RAM_LIMIT_MODE="pct"
+  RAM_LIMIT_PCT_VAL="$RAM_LIMIT_PCT_CLI"
+elif [ "$RAM_LIMIT_ABS_CLI_GIVEN" = 1 ]; then
+  RAM_LIMIT_ENABLED=1
+  RAM_LIMIT_MODE="abs"
+  RAM_LIMIT_ABS_VAL="$RAM_LIMIT_ABS_CLI"
+else
+  _env_ram_pct="${ABULATOR_RAM_LIMIT_PCT:-}"
+  _env_ram_abs="${ABULATOR_RAM_LIMIT:-}"
+  _env_no_ram="${ABULATOR_NO_RAM_LIMIT:-}"
+  if [ "$_env_no_ram" = 1 ]; then
+    if [ -n "$_env_ram_pct" ] || [ -n "$_env_ram_abs" ]; then
+      die "ABULATOR_NO_RAM_LIMIT=1 cannot be combined with ABULATOR_RAM_LIMIT_PCT or ABULATOR_RAM_LIMIT (issue #1488)"
+    fi
+    RAM_LIMIT_ENABLED=0
+    RAM_LIMIT_MODE="disabled"
+    RAM_LIMIT_SOURCE="ABULATOR_NO_RAM_LIMIT=1"
+  elif [ -n "$_env_ram_pct" ] && [ -n "$_env_ram_abs" ]; then
+    die "ABULATOR_RAM_LIMIT_PCT and ABULATOR_RAM_LIMIT are mutually exclusive; specify only one (issue #1488)"
+  elif [ -n "$_env_ram_pct" ]; then
+    RAM_LIMIT_ENABLED=1
+    RAM_LIMIT_MODE="pct"
+    RAM_LIMIT_PCT_VAL="$_env_ram_pct"
+  elif [ -n "$_env_ram_abs" ]; then
+    RAM_LIMIT_ENABLED=1
+    RAM_LIMIT_MODE="abs"
+    RAM_LIMIT_ABS_VAL="$_env_ram_abs"
+  else
+    RAM_LIMIT_ENABLED=1
+    RAM_LIMIT_MODE="default"
+    RAM_LIMIT_PCT_VAL="$RAM_LIMIT_DEFAULT_PCT"
+  fi
+fi
+if [ "$RAM_LIMIT_ENABLED" = 0 ]; then
+  ALLOW_RAM_SWAP=0
+elif [ "$ALLOW_RAM_SWAP_CLI" = 1 ] || [ "${ABULATOR_ALLOW_RAM_SWAP:-}" = 1 ]; then
+  ALLOW_RAM_SWAP=1
+else
+  ALLOW_RAM_SWAP=0
+fi
+if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
+  if [ "$RAM_LIMIT_MODE" = "pct" ] || [ "$RAM_LIMIT_MODE" = "default" ]; then
+    _norm_pct="$(validate_ram_pct "$RAM_LIMIT_PCT_VAL")" \
+      || die "--ram-limit-pct must be a number between 10 and 98 (inclusive), got '${RAM_LIMIT_PCT_VAL}' (issue #1488)"
+    RAM_LIMIT_PCT_VAL="$_norm_pct"
+    RAM_LIMIT_SOURCE="${RAM_LIMIT_MODE}:${RAM_LIMIT_PCT_VAL}%"
+  elif [ "$RAM_LIMIT_MODE" = "abs" ]; then
+    _req_abs_bytes="$(parse_ram_size_bytes "$RAM_LIMIT_ABS_VAL")" \
+      || die "--ram-limit must be a positive memory size (e.g. 40G, 55GiB, 4096MiB), got '${RAM_LIMIT_ABS_VAL}' (issue #1488)"
+    if awk -v b="$_req_abs_bytes" 'BEGIN { exit (b + 0 < 1048576) ? 0 : 1 }'; then
+      die "--ram-limit must be at least 1MiB, got '${RAM_LIMIT_ABS_VAL}' (issue #1488)"
+    fi
+    RAM_LIMIT_REQ_ABS_BYTES="$_req_abs_bytes"
+    RAM_LIMIT_SOURCE="abs:${RAM_LIMIT_ABS_VAL}"
+  fi
 fi
 
 # --only names a set, so it cannot be combined with a range (issue #102).
@@ -984,6 +1559,190 @@ if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="$(generate_default_run_di
 if [ -n "$RUN_DIR" ] && [ "${RUN_DIR:0:1}" != "/" ]; then RUN_DIR="$REPO_DIR/$RUN_DIR"; fi
 if [ "$OUT_GIVEN" = 0 ] && [ -n "$RUN_DIR" ]; then OUT="${RUN_DIR}/reports"; fi
 
+# RAM detection and cgroup v2 hard limit enforcement at run.sh startup (issue #1488).
+if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
+  if [ "${ABULATOR_RAM_LIMIT_WRAPPED:-}" = 1 ] \
+      && [ "${ABULATOR_RAM_LIMIT_WRAP_PPID:-}" = "$PPID" ] \
+      && [ -n "${ABULATOR_RAM_LIMIT_BYTES:-}" ]; then
+    RAM_IS_WRAPPED=1
+    RAM_HOST_TOTAL_BYTES="${ABULATOR_RAM_TOTAL_BYTES:-}"
+    RAM_EFFECTIVE_TOTAL_BYTES="${ABULATOR_RAM_EFFECTIVE_TOTAL_BYTES:-$RAM_HOST_TOTAL_BYTES}"
+    RAM_PARENT_CGROUP_MAX_BYTES="${ABULATOR_RAM_PARENT_CGROUP_MAX_BYTES:-}"
+    RAM_LIMIT_BYTES="${ABULATOR_RAM_LIMIT_BYTES}"
+    RAM_LIMIT_CLAMPED_BY_PARENT="${ABULATOR_RAM_CLAMPED_BY_PARENT:-0}"
+    RAM_LIMIT_SOURCE="${ABULATOR_RAM_LIMIT_SOURCE:-$RAM_LIMIT_SOURCE}"
+    if ram_read_meminfo; then
+      # Refresh live MemAvailable & SwapTotal while keeping pre-wrap MemTotal.
+      [ -n "${ABULATOR_RAM_TOTAL_BYTES:-}" ] && RAM_HOST_TOTAL_BYTES="${ABULATOR_RAM_TOTAL_BYTES}"
+    fi
+    RAM_VERIFY_ERROR=""
+    if ! ram_verify_active_cgroup "$RAM_LIMIT_BYTES" "$ALLOW_RAM_SWAP"; then
+      if [ -n "${ABULATOR_RAM_WRAP_MARKER:-}" ] && [ -w "${ABULATOR_RAM_WRAP_MARKER}" ]; then
+        printf 'verify_failed\n' > "${ABULATOR_RAM_WRAP_MARKER}" 2>/dev/null || true
+      fi
+      ram_print_cgroup_required_error "${RAM_VERIFY_ERROR:-could not verify cgroup v2 memory.max after wrap}"
+      exit 1
+    fi
+    if [ -n "${ABULATOR_RAM_WRAP_MARKER:-}" ] && [ -w "${ABULATOR_RAM_WRAP_MARKER}" ]; then
+      printf 'started\n' > "${ABULATOR_RAM_WRAP_MARKER}" 2>/dev/null || true
+    fi
+  else
+    if ! ram_read_meminfo; then
+      ram_print_cgroup_required_error "could not read MemTotal from ${RAM_PROC_MEMINFO} (Linux /proc/meminfo is required)"
+      exit 1
+    fi
+    _cur_cg_dir=""
+    if ram_cgroup_v2_ready; then
+      _cur_cg_dir="$(ram_resolve_cgroup_dir 2>/dev/null || true)"
+      if [ -n "$_cur_cg_dir" ]; then
+        RAM_PARENT_CGROUP_MAX_BYTES="$(ram_read_min_cgroup_memory_max "$_cur_cg_dir")"
+      fi
+    fi
+    RAM_EFFECTIVE_TOTAL_BYTES="$RAM_HOST_TOTAL_BYTES"
+    if [ -n "$RAM_PARENT_CGROUP_MAX_BYTES" ] \
+        && awk -v p="$RAM_PARENT_CGROUP_MAX_BYTES" -v h="$RAM_HOST_TOTAL_BYTES" 'BEGIN { exit (p + 0 > 0 && p + 0 < h + 0) ? 0 : 1 }'; then
+      RAM_EFFECTIVE_TOTAL_BYTES="$RAM_PARENT_CGROUP_MAX_BYTES"
+    fi
+    if [ "$RAM_LIMIT_MODE" = "abs" ]; then
+      if awk -v req="$RAM_LIMIT_REQ_ABS_BYTES" -v host="$RAM_HOST_TOTAL_BYTES" 'BEGIN { exit (req + 0 > host + 0) ? 0 : 1 }'; then
+        die "--ram-limit ${RAM_LIMIT_ABS_VAL} ($(ram_format_gib "$RAM_LIMIT_REQ_ABS_BYTES")) exceeds host MemTotal ($(ram_format_gib "$RAM_HOST_TOTAL_BYTES")) (issue #1488)"
+      fi
+      if [ -n "$RAM_PARENT_CGROUP_MAX_BYTES" ] \
+          && awk -v req="$RAM_LIMIT_REQ_ABS_BYTES" -v p="$RAM_PARENT_CGROUP_MAX_BYTES" 'BEGIN { exit (req + 0 > p + 0) ? 0 : 1 }'; then
+        RAM_LIMIT_BYTES="$(awk -v b="$RAM_PARENT_CGROUP_MAX_BYTES" 'BEGIN { v = int(b / 4096) * 4096; printf "%.0f\n", (v > 0 ? v : b) }')"
+        RAM_LIMIT_CLAMPED_BY_PARENT=1
+      else
+        RAM_LIMIT_BYTES="$(awk -v b="$RAM_LIMIT_REQ_ABS_BYTES" 'BEGIN { v = int(b / 4096) * 4096; printf "%.0f\n", (v > 0 ? v : b) }')"
+      fi
+    else
+      RAM_LIMIT_BYTES="$(awk -v tot="$RAM_EFFECTIVE_TOTAL_BYTES" -v pct="$RAM_LIMIT_PCT_VAL" 'BEGIN { b = int((tot * pct / 100.0) / 4096.0) * 4096; printf "%.0f\n", (b > 0 ? b : 4096) }')"
+    fi
+
+    # If the caller's existing cgroup v2 hierarchy ALREADY enforces memory.max <= target and swap=0 (e.g. an outer
+    # systemd-run scope/service or container cgroup matching --ram-limit), stay in-place instead of moving to a
+    # sibling scope (Codex P1, Claude P1 #2). Always preserve the requested limit (e.g. 85% of parent cgroup,
+    # reserving 15% headroom; Codex R4 P1).
+    if ram_cgroup_v2_ready && ram_verify_active_cgroup "$RAM_LIMIT_BYTES" "$ALLOW_RAM_SWAP"; then
+      RAM_IN_PLACE=1
+    else
+      RAM_ACTIVE_CGROUP_DIR=""
+      if ram_cgroup_v2_ready; then
+        ram_inspect_caller_cgroup
+      fi
+    fi
+
+    # Real runs (non-check-only, non-dry-run) re-execute inside a cgroup v2 scope under systemd-run --user --scope
+    # when not already enforced in-place, keeping a thin parent supervisor in the original cgroup so SIGTERM/SIGINT
+    # propagate cleanly even from a systemd service (issue #1488).
+    if [ "$RAM_IN_PLACE" != 1 ] && [ "$CHECK_ONLY" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+      if ! ram_cgroup_v2_ready; then
+        ram_print_cgroup_required_error "cgroup v2 unified hierarchy with memory controller is not available at ${RAM_CGROUP_ROOT}"
+        exit 1
+      fi
+      if [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
+        ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
+        exit 1
+      fi
+      ram_ensure_user_bus
+      if ! command -v systemd-run > /dev/null 2>&1; then
+        ram_print_cgroup_required_error "'systemd-run' is not installed or not on PATH"
+        exit 1
+      fi
+      ram_build_systemd_props
+      ram_env_default_signal_args
+      _ram_scope_unit="ablator-ram-$$-$(date +%s 2>/dev/null || echo 0)-${RANDOM}.scope"
+      _ram_wrap_marker="$(mktemp)" || die "could not create temporary status file for RAM limit wrapper"
+      _ram_child_pid=""
+      _ram_parent_signal=""
+      _ram_parent_cleanup() {
+        rm -f "${_ram_wrap_marker:-}"
+      }
+      _ram_parent_forward() {
+        local sig="$1"
+        _ram_parent_signal="$sig"
+        # Forward every signal (including repeated Ctrl-C, SIGHUP, SIGQUIT) to the wrapped inner run.sh without
+        # disarming the trap, and only fall back to systemctl kill when inner run.sh is no longer alive so Python
+        # does not receive duplicate SIGINTs (Claude R2 P2 #2 & #3).
+        if [ -n "$_ram_child_pid" ] && kill -0 "$_ram_child_pid" 2>/dev/null; then
+          kill -"$sig" "$_ram_child_pid" 2>/dev/null || true
+        elif command -v systemctl > /dev/null 2>&1; then
+          systemctl --user kill --kill-who=all -s "$sig" "$_ram_scope_unit" 2>/dev/null || true
+        fi
+      }
+      trap '_ram_parent_cleanup' EXIT
+      trap '_ram_parent_forward TERM' TERM
+      trap '_ram_parent_forward INT' INT
+      trap '_ram_parent_forward HUP' HUP
+      trap '_ram_parent_forward QUIT' QUIT
+
+      # Preserve resolved default RUN_DIR across re-exec so outer and inner never diverge (Claude P2 #6).
+      _ram_reexec_args=("${ORIGINAL_ARGS[@]}")
+      if [ "$RUN_DIR_GIVEN" = 0 ] && [ -n "$RUN_DIR" ]; then
+        _ram_reexec_args+=(--run-dir "$RUN_DIR")
+      fi
+
+      # Launch in its own process group (set -m) with stdin from /dev/null (avoiding SIGTTIN on TTY) and default
+      # SIGINT/SIGQUIT restored so Ctrl-C works reliably inside the wrapped scope (Claude P1 #1, R2 P2 #6).
+      set -m
+      ABULATOR_RAM_LIMIT_WRAPPED=1 \
+      ABULATOR_RAM_LIMIT_WRAP_PPID="$$" \
+      ABULATOR_RAM_WRAP_MARKER="$_ram_wrap_marker" \
+      ABULATOR_RAM_LIMIT_BYTES="$RAM_LIMIT_BYTES" \
+      ABULATOR_RAM_LIMIT_SOURCE="$RAM_LIMIT_SOURCE" \
+      ABULATOR_RAM_TOTAL_BYTES="$RAM_HOST_TOTAL_BYTES" \
+      ABULATOR_RAM_EFFECTIVE_TOTAL_BYTES="$RAM_EFFECTIVE_TOTAL_BYTES" \
+      ABULATOR_RAM_PARENT_CGROUP_MAX_BYTES="$RAM_PARENT_CGROUP_MAX_BYTES" \
+      ABULATOR_RAM_CLAMPED_BY_PARENT="$RAM_LIMIT_CLAMPED_BY_PARENT" \
+      ABULATOR_RAM_SWAP_ALLOWED="$ALLOW_RAM_SWAP" \
+      ABULATOR_RAM_SCOPE_UNIT="$_ram_scope_unit" \
+      systemd-run --user --scope --quiet --collect \
+        --unit="$_ram_scope_unit" \
+        "${RAM_SYSTEMD_PROPS[@]}" \
+        -- "${RAM_ENV_SIG_PREFIX[@]}" bash "$SCRIPT_PATH" "${_ram_reexec_args[@]}" < /dev/null &
+      _ram_child_pid=$!
+      set +m
+
+      _ram_child_rc=0
+      while true; do
+        wait "$_ram_child_pid" && { _ram_child_rc=0; break; } || _ram_child_rc=$?
+        if kill -0 "$_ram_child_pid" 2>/dev/null; then
+          continue
+        fi
+        break
+      done
+
+      _ram_marker_state="$(cat "$_ram_wrap_marker" 2>/dev/null || true)"
+      if [ -z "$_ram_marker_state" ] && [ "$_ram_child_rc" != 0 ] && [ -z "$_ram_parent_signal" ]; then
+        ram_print_cgroup_required_error "systemd-run --user --scope failed to start (exit ${_ram_child_rc})"
+        exit 1
+      fi
+      if [ "$_ram_child_rc" = 137 ] && [ -z "$_ram_parent_signal" ]; then
+        case "$_ram_marker_state" in
+          started | phase:*)
+            _oom_phase="${_ram_marker_state#phase:}"
+            [ "$_oom_phase" = "started" ] && _oom_phase="${SELECTED[0]:-setup}"
+            ram_print_oom_guidance "$_oom_phase" 137
+            exit 1
+            ;;
+        esac
+      fi
+      exit "$_ram_child_rc"
+    fi
+  fi
+  export ABULATOR_RAM_LIMIT_BYTES="$RAM_LIMIT_BYTES"
+  export ABULATOR_RAM_LIMIT_SOURCE="$RAM_LIMIT_SOURCE"
+  export ABULATOR_RAM_TOTAL_BYTES="$RAM_HOST_TOTAL_BYTES"
+  export ABULATOR_RAM_EFFECTIVE_TOTAL_BYTES="$RAM_EFFECTIVE_TOTAL_BYTES"
+  export ABULATOR_RAM_PARENT_CGROUP_MAX_BYTES="$RAM_PARENT_CGROUP_MAX_BYTES"
+  export ABULATOR_RAM_SWAP_ALLOWED="$ALLOW_RAM_SWAP"
+else
+  # Read host memory purely for informational environment check display when --no-ram-limit is set.
+  ram_read_meminfo || true
+  unset ABULATOR_RAM_LIMIT_BYTES ABULATOR_RAM_TOTAL_BYTES ABULATOR_RAM_EFFECTIVE_TOTAL_BYTES \
+        ABULATOR_RAM_PARENT_CGROUP_MAX_BYTES ABULATOR_RAM_SWAP_ALLOWED
+  export ABULATOR_RAM_LIMIT_SOURCE="$RAM_LIMIT_SOURCE"
+fi
+
 echo "== phases: ${SELECTED[*]} =="
 # The allocator setting the phases run under (issue #1348): the environment's own value when it names one.
 if [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ]; then
@@ -1030,6 +1789,71 @@ record_present() {
 echo "== environment check =="
 FAILED=0
 py=""
+if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
+  _ram_total_gib="$(ram_format_gib "$RAM_HOST_TOTAL_BYTES")"
+  _ram_avail_gib="$(ram_format_gib "${RAM_HOST_AVAIL_BYTES:-0}")"
+  _ram_eff_gib="$(ram_format_gib "$RAM_EFFECTIVE_TOTAL_BYTES")"
+  _ram_lim_gib="$(ram_format_gib "$RAM_LIMIT_BYTES")"
+  _ram_eff_pct="$(ram_calc_pct "$RAM_LIMIT_BYTES" "$RAM_EFFECTIVE_TOTAL_BYTES")"
+  _ram_parent_note=""
+  if [ -n "$RAM_PARENT_CGROUP_MAX_BYTES" ]; then
+    _ram_parent_note=", parent cgroup memory.max $(ram_format_gib "$RAM_PARENT_CGROUP_MAX_BYTES"), effective total ${_ram_eff_gib}"
+  fi
+  echo "ram: MemTotal ${_ram_total_gib}, MemAvailable ${_ram_avail_gib}${_ram_parent_note}"
+  if [ "$ALLOW_RAM_SWAP" = 1 ]; then
+    echo "ram limit: ${_ram_eff_pct}% (${_ram_lim_gib}, ${RAM_LIMIT_BYTES} B; source=${RAM_LIMIT_SOURCE}, MemorySwapMax=infinity)"
+    echo "WARNING: Swap is enabled (--allow-ram-swap). Swap space behaves equivalently to disk offload and may significantly slow down execution." >&2
+  else
+    echo "ram limit: ${_ram_eff_pct}% (${_ram_lim_gib}, ${RAM_LIMIT_BYTES} B; source=${RAM_LIMIT_SOURCE}, MemorySwapMax=0)"
+  fi
+  if [ "$RAM_LIMIT_CLAMPED_BY_PARENT" = 1 ]; then
+    echo "warning: requested --ram-limit (${RAM_LIMIT_ABS_VAL}) exceeds parent cgroup memory.max ($(ram_format_gib "$RAM_PARENT_CGROUP_MAX_BYTES")); clamped to ${_ram_lim_gib}"
+  fi
+  if [ -n "${RAM_HOST_AVAIL_BYTES:-}" ] && [ "${RAM_HOST_AVAIL_BYTES:-0}" != 0 ] \
+      && awk -v lim="$RAM_LIMIT_BYTES" -v av="$RAM_HOST_AVAIL_BYTES" 'BEGIN { exit (lim + 0 > av + 0) ? 0 : 1 }'; then
+    echo "warning: RAM limit (${_ram_lim_gib}) exceeds current MemAvailable (${_ram_avail_gib}); other processes are already using host RAM"
+  fi
+  if awk -v lim="$RAM_LIMIT_BYTES" -v tot="$RAM_EFFECTIVE_TOTAL_BYTES" 'BEGIN { exit (lim * 100.0 > tot * 90.0) ? 0 : 1 }'; then
+    echo "warning: RAM limit (${_ram_eff_pct}%, ${_ram_lim_gib}) exceeds 90% of effective total RAM (${_ram_eff_gib}); leaving limited headroom for the OS"
+  fi
+  if [ "$RAM_IS_WRAPPED" = 1 ]; then
+    echo "cgroup v2 RAM limit: enforced (${RAM_ACTIVE_CGROUP_DIR})"
+    if command -v loginctl > /dev/null 2>&1; then
+      _linger_val="$(loginctl show-user "${USER:-$(id -un 2>/dev/null || true)}" -p Linger --value 2>/dev/null || true)"
+      if [ "$_linger_val" = "no" ]; then
+        echo "warning: systemd user Linger=no; runs started in tmux/screen/nohup may be terminated when your login session ends — run 'loginctl enable-linger \"\$USER\"' to persist after logout" >&2
+      fi
+    fi
+  elif [ "$RAM_IN_PLACE" = 1 ]; then
+    echo "cgroup v2 RAM limit: enforced in-place (${RAM_ACTIVE_CGROUP_DIR})"
+  elif [ "$DRY_RUN" = 1 ]; then
+    # --dry-run performs no side effects (never invokes systemd-run); report static readiness only (Claude P2 #10).
+    if ! ram_cgroup_v2_ready; then
+      ram_print_cgroup_required_error "cgroup v2 unified hierarchy with memory controller is not mounted at ${RAM_CGROUP_ROOT}"
+      FAILED=1
+    elif [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
+      ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
+      FAILED=1
+    elif ! command -v systemd-run > /dev/null 2>&1; then
+      ram_print_cgroup_required_error "'systemd-run' is not installed or not on PATH"
+      FAILED=1
+    else
+      echo "cgroup v2 RAM limit: ready (dry-run; systemd-run probe skipped)"
+    fi
+  else
+    if ram_probe_cgroup_v2; then
+      echo "cgroup v2 RAM limit: available (systemd-run --user --scope)"
+    else
+      ram_print_cgroup_required_error "${RAM_PROBE_ERROR:-cgroup v2 memory limiting unavailable}"
+      FAILED=1
+    fi
+  fi
+else
+  if [ -n "$RAM_HOST_TOTAL_BYTES" ]; then
+    echo "ram: MemTotal $(ram_format_gib "$RAM_HOST_TOTAL_BYTES"), MemAvailable $(ram_format_gib "${RAM_HOST_AVAIL_BYTES:-0}")"
+  fi
+  echo "ram limit: disabled (${RAM_LIMIT_SOURCE})"
+fi
 # The uv installer puts uv in ~/.local/bin (or ~/.cargo/bin for an older one) and adds that to PATH only in an
 # interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
 # check fails, and the one used is named (issue #618).
@@ -1502,6 +2326,14 @@ vendor_cmd=(uv run --no-sync ablator vendor)
 
 echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
+  if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
+    if [ "$RAM_IN_PLACE" = 1 ]; then
+      echo "would enforce RAM limit: in-place (${RAM_ACTIVE_CGROUP_DIR})"
+    else
+      ram_build_systemd_props
+      echo "would enforce RAM limit: systemd-run --user --scope --quiet --collect ${RAM_SYSTEMD_PROPS[*]} -- ..."
+    fi
+  fi
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
   echo "would run: $([ "$SETUP_BASE" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
@@ -2010,20 +2842,47 @@ declare -a RESULTS DURATIONS
 # offload. A call that named the memory itself (--max-memory, or an offload variable in the environment) or passed
 # --no-offload-fallback loads as it names, and a 75 there is a failed phase.
 EXIT_CUDA_OOM=75
+EXIT_RAM_LIMIT_EXCEEDED=76
 FALLBACK_ARMED=0
 FALLBACK_ON=0
 FALLBACK_MAX_MEMORY=""
 FALLBACK_REASON=""
 FALLBACK_STATE_FILE=""
+ACTIVE_PHASE_PID=""
+INTERRUPTED_SIGNAL=""
+_cleanup_runner() {
+  rm -f "${FALLBACK_STATE_FILE:-}"
+}
+_exit_for_signal() {
+  case "${1:-TERM}" in
+    HUP) exit 129 ;;
+    INT) exit 130 ;;
+    QUIT) exit 131 ;;
+    *) exit 143 ;;
+  esac
+}
+_forward_runner_signal() {
+  local sig="$1"
+  INTERRUPTED_SIGNAL="$sig"
+  # Keep traps armed so repeated Ctrl-C, SIGHUP, and SIGQUIT continue forwarding to the active process group
+  # without orphaning phase processes or sending duplicate signals to the process-group leader (Claude R2 P2 #2, R3).
+  if [ -n "${ACTIVE_PHASE_PID:-}" ] && kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
+    kill -"$sig" -- -"$ACTIVE_PHASE_PID" 2>/dev/null || kill -"$sig" "$ACTIVE_PHASE_PID" 2>/dev/null || true
+  fi
+}
 if [ "$OFFLOAD_FALLBACK" = 1 ] && [ -z "$MAX_MEMORY" ] && [ -z "${ABULATOR_MAX_MEMORY:-}" ] \
     && [ -z "${ABULATOR_EXPERT_OFFLOAD:-}" ] && [ -z "${ABULATOR_PIN_OFFLOADED:-}" ] \
     && [ -z "${ABULATOR_GPU_ONLY:-}" ]; then
   FALLBACK_ARMED=1
   if [ "$DRY_RUN" != 1 ]; then
     FALLBACK_STATE_FILE="$(mktemp)"
-    trap 'rm -f "${FALLBACK_STATE_FILE:-}"' EXIT
   fi
 fi
+trap '_cleanup_runner' EXIT
+trap '_forward_runner_signal TERM' TERM
+trap '_forward_runner_signal INT' INT
+trap '_forward_runner_signal HUP' HUP
+trap '_forward_runner_signal QUIT' QUIT
 if [ "${#SELECTED[@]}" -gt 0 ]; then
   if [ "$FALLBACK_ARMED" = 1 ]; then
     echo "offload fallback: armed (each phase loads the whole model on the GPU first; on CUDA out of memory it runs again with the offload on)"
@@ -2032,8 +2891,15 @@ if [ "${#SELECTED[@]}" -gt 0 ]; then
   fi
 fi
 run_phase_command() {
+  local _cur_phase="${1:-}"
+  [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
+  ram_env_default_signal_args
+  set -m
   (
     cd "$REPO_DIR" || exit 1
+    # Keep internal wrapper coordination variables out of phase subprocess environments.
+    unset ABULATOR_RAM_LIMIT_WRAPPED ABULATOR_RAM_LIMIT_WRAP_PPID ABULATOR_RAM_WRAP_MARKER \
+          ABULATOR_RAM_SCOPE_UNIT ABULATOR_RAM_CLAMPED_BY_PARENT
     if [ "$FALLBACK_ON" = 1 ]; then
       export ABULATOR_MAX_MEMORY="$FALLBACK_MAX_MEMORY" ABULATOR_EXPERT_OFFLOAD=pinned ABULATOR_PIN_OFFLOADED=1
       export ABULATOR_OFFLOAD_FALLBACK="$FALLBACK_REASON"
@@ -2051,17 +2917,83 @@ run_phase_command() {
     elif [ "${ABULATOR_ALLOW_DISK_OFFLOAD:-}" != 1 ]; then
       export ABULATOR_NO_DISK_OFFLOAD=1
     fi
+    [ -n "$_cur_phase" ] && export ABULATOR_CURRENT_PHASE="$_cur_phase"
+    [ -n "$RUN_DIR" ] && export ABULATOR_CURRENT_RUN_DIR="$RUN_DIR"
     # The allocator setting the long runs read (issue #1348), unless the environment already names one.
     [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
     # Flush progress lines promptly when piped or redirected (issue #1355), unless the environment already names one.
     [ -n "${PYTHONUNBUFFERED+x}" ] || export PYTHONUNBUFFERED=1
-    "${CMD[@]}"
-  )
+    exec "${RAM_ENV_SIG_PREFIX[@]}" "${CMD[@]}"
+  ) < /dev/null &
+  ACTIVE_PHASE_PID=$!
+  set +m
+  [ -n "$INTERRUPTED_SIGNAL" ] && _forward_runner_signal "$INTERRUPTED_SIGNAL"
+  local _rc=0
+  while true; do
+    wait "$ACTIVE_PHASE_PID" && { _rc=0; break; } || _rc=$?
+    if kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
+      continue
+    fi
+    break
+  done
+  ACTIVE_PHASE_PID=""
+  return "$_rc"
 }
 turn_the_offload_on() {
   local phase="$1"
-  FALLBACK_MAX_MEMORY="$(cd "$REPO_DIR" && uv run --no-sync python -m ablator.cuda_oom)" || return 1
-  [ -n "$FALLBACK_MAX_MEMORY" ] || return 1
+  [ -n "$INTERRUPTED_SIGNAL" ] && return 130
+  local -a oom_cmd=(uv run --no-sync python -m ablator.cuda_oom)
+  [ -n "$MODEL" ] && oom_cmd+=(--model "$MODEL")
+  oom_cmd+=(--phase "$phase")
+  [ -n "$RUN_DIR" ] && oom_cmd+=(--run-dir "$RUN_DIR")
+  resolve_phase_devices "$phase"
+  [ -n "$EFFECTIVE_DEVICE" ] && oom_cmd+=(--device "$EFFECTIVE_DEVICE")
+  # Forward the phase's selected --revision so the weight estimator reads the right checkpoint revision (Codex R2 P2).
+  local _rev=""
+  if extra_flag_value "$phase" --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    _rev="$EXTRA_FLAG_VAL"
+  elif extra_flag_value provenance --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    _rev="$EXTRA_FLAG_VAL"
+  fi
+  [ -n "$_rev" ] && oom_cmd+=(--revision "$_rev")
+  [ "$TRUST_REMOTE_CODE" = 1 ] && oom_cmd+=(--trust-remote-code)
+  local _oom_out_file _oom_rc=0
+  _oom_out_file="$(mktemp)" || return 1
+  # Run asynchronously in a tracked process group so SIGINT/SIGTERM/SIGHUP immediately cancel the estimator (Codex R2 P2).
+  ram_env_default_signal_args
+  set -m
+  (
+    cd "$REPO_DIR" || exit 1
+    unset ABULATOR_RAM_LIMIT_WRAPPED ABULATOR_RAM_LIMIT_WRAP_PPID ABULATOR_RAM_WRAP_MARKER \
+          ABULATOR_RAM_SCOPE_UNIT ABULATOR_RAM_CLAMPED_BY_PARENT
+    if [ "$ALLOW_DISK_OFFLOAD" = 1 ]; then
+      export ABULATOR_ALLOW_DISK_OFFLOAD=1
+      unset ABULATOR_NO_DISK_OFFLOAD
+    elif [ "${ABULATOR_ALLOW_DISK_OFFLOAD:-}" != 1 ]; then
+      export ABULATOR_NO_DISK_OFFLOAD=1
+    fi
+    exec "${RAM_ENV_SIG_PREFIX[@]}" "${oom_cmd[@]}"
+  ) < /dev/null > "$_oom_out_file" &
+  ACTIVE_PHASE_PID=$!
+  set +m
+  [ -n "$INTERRUPTED_SIGNAL" ] && _forward_runner_signal "$INTERRUPTED_SIGNAL"
+  while true; do
+    wait "$ACTIVE_PHASE_PID" && { _oom_rc=0; break; } || _oom_rc=$?
+    if kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
+      continue
+    fi
+    break
+  done
+  ACTIVE_PHASE_PID=""
+  FALLBACK_MAX_MEMORY="$(cat "$_oom_out_file" 2>/dev/null || true)"
+  rm -f "$_oom_out_file"
+  if [ -n "$INTERRUPTED_SIGNAL" ]; then
+    return 130
+  fi
+  if [ "$_oom_rc" = "$EXIT_RAM_LIMIT_EXCEEDED" ]; then
+    return "$EXIT_RAM_LIMIT_EXCEEDED"
+  fi
+  [ "$_oom_rc" = 0 ] && [ -n "$FALLBACK_MAX_MEMORY" ] || return 1
   FALLBACK_REASON="${phase} ran out of GPU memory with the whole model on the GPU, so run.sh turned the offload on"
   FALLBACK_ON=1
   echo "== offload fallback: ${phase} ran out of GPU memory; running it again with ABULATOR_EXPERT_OFFLOAD=pinned," \
@@ -2086,6 +3018,7 @@ save_env_snapshot() {
   fi
 }
 for phase in "${SELECTED[@]}"; do
+  [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
   if [ "$STOPPED" = 1 ]; then
     RESULTS+=("skipped")
     DURATIONS+=("0s")
@@ -2094,6 +3027,7 @@ for phase in "${SELECTED[@]}"; do
   # Ensure env.txt exists and is copied into <out>/env.txt before publish uploads reports/ (issue #1385).
   if [ "$phase" = publish ]; then
     save_env_snapshot
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
   fi
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
@@ -2111,8 +3045,18 @@ for phase in "${SELECTED[@]}"; do
     continue
   fi
   start="$(monotonic_now)"
-  run_phase_command
+  if [ -n "${ABULATOR_RAM_WRAP_MARKER:-}" ] && [ -w "${ABULATOR_RAM_WRAP_MARKER}" ]; then
+    printf 'phase:%s\n' "$phase" > "${ABULATOR_RAM_WRAP_MARKER}" 2>/dev/null || true
+  fi
+  _oom_kills_before=""
+  if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ -n "$RAM_ACTIVE_CGROUP_DIR" ]; then
+    _oom_kills_before="$(ram_read_cgroup_oom_kills "$RAM_ACTIVE_CGROUP_DIR" 2>/dev/null || true)"
+  fi
+  run_phase_command "$phase"
   code=$?
+  if [ -n "$INTERRUPTED_SIGNAL" ]; then
+    _exit_for_signal "$INTERRUPTED_SIGNAL"
+  fi
   # A phase that could not restart from the start (such as extract after --generation-server-release) may have turned
   # the offload on in-process; carry that state to later phases and the summary (PR #1352 codex and agy review round 14).
   if [ -n "$FALLBACK_STATE_FILE" ] && [ -s "$FALLBACK_STATE_FILE" ]; then
@@ -2124,17 +3068,68 @@ for phase in "${SELECTED[@]}"; do
       FALLBACK_ON=1
     fi
   fi
-  if [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$FALLBACK_ARMED" = 1 ] && [ "$FALLBACK_ON" = 0 ]; then
-    if turn_the_offload_on "$phase"; then
-      run_phase_command
+  _phase_cgroup_oom=0
+  if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ "$code" != 0 ] && [ -z "$INTERRUPTED_SIGNAL" ]; then
+    _oom_kills_after=""
+    if [ -n "$RAM_ACTIVE_CGROUP_DIR" ]; then
+      _oom_kills_after="$(ram_read_cgroup_oom_kills "$RAM_ACTIVE_CGROUP_DIR" 2>/dev/null || true)"
+    fi
+    if [ -n "$_oom_kills_before" ] && [ -n "$_oom_kills_after" ]; then
+      if awk -v a="$_oom_kills_after" -v b="$_oom_kills_before" 'BEGIN { exit (a + 0 > b + 0) ? 0 : 1 }'; then
+        _phase_cgroup_oom=1
+      fi
+    elif [ "$code" = 137 ]; then
+      _phase_cgroup_oom=1
+    fi
+  fi
+  if [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$FALLBACK_ARMED" = 1 ] && [ "$FALLBACK_ON" = 0 ]; then
+    _offload_rc=0
+    turn_the_offload_on "$phase" || _offload_rc=$?
+    if [ -n "$INTERRUPTED_SIGNAL" ]; then
+      _exit_for_signal "$INTERRUPTED_SIGNAL"
+    fi
+    if [ "$_offload_rc" = 0 ]; then
+      _oom_kills_before=""
+      if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ -n "$RAM_ACTIVE_CGROUP_DIR" ]; then
+        _oom_kills_before="$(ram_read_cgroup_oom_kills "$RAM_ACTIVE_CGROUP_DIR" 2>/dev/null || true)"
+      fi
+      run_phase_command "$phase"
       code=$?
+      if [ -n "$INTERRUPTED_SIGNAL" ]; then
+        _exit_for_signal "$INTERRUPTED_SIGNAL"
+      fi
+      if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ "$code" != 0 ] && [ -z "$INTERRUPTED_SIGNAL" ]; then
+        _oom_kills_after=""
+        if [ -n "$RAM_ACTIVE_CGROUP_DIR" ]; then
+          _oom_kills_after="$(ram_read_cgroup_oom_kills "$RAM_ACTIVE_CGROUP_DIR" 2>/dev/null || true)"
+        fi
+        if [ -n "$_oom_kills_before" ] && [ -n "$_oom_kills_after" ]; then
+          if awk -v a="$_oom_kills_after" -v b="$_oom_kills_before" 'BEGIN { exit (a + 0 > b + 0) ? 0 : 1 }'; then
+            _phase_cgroup_oom=1
+          fi
+        elif [ "$code" = 137 ]; then
+          _phase_cgroup_oom=1
+        fi
+      fi
+    elif [ "$_offload_rc" = "$EXIT_RAM_LIMIT_EXCEEDED" ]; then
+      code="$EXIT_RAM_LIMIT_EXCEEDED"
     else
       echo "offload fallback: the weight budget for the retry could not be read, so ${phase} is not run again." >&2
     fi
   fi
   DURATIONS+=("$(awk -v a="$start" -v b="$(monotonic_now)" 'BEGIN { printf "%.3fs", b - a }')")
   if [ "$code" != 0 ]; then
-    RESULTS+=("failed with code ${code}")
+    if [ "$_phase_cgroup_oom" = 1 ]; then
+      ram_print_oom_guidance "$phase" "$code"
+      if [ -n "${ABULATOR_RAM_WRAP_MARKER:-}" ] && [ -w "${ABULATOR_RAM_WRAP_MARKER}" ]; then
+        printf 'oom_handled\n' > "${ABULATOR_RAM_WRAP_MARKER}" 2>/dev/null || true
+      fi
+      RESULTS+=("failed with code ${code} (RAM limit / cgroup OOM)")
+    elif [ "$code" = "$EXIT_RAM_LIMIT_EXCEEDED" ]; then
+      RESULTS+=("failed with code ${code} (RAM limit exceeded; safety stop)")
+    else
+      RESULTS+=("failed with code ${code}")
+    fi
     break
   fi
   RESULTS+=("ok")
@@ -2143,6 +3138,7 @@ for phase in "${SELECTED[@]}"; do
     _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     if [ "$_mm_redetect_rc" != 0 ]; then
       RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-provenance multi-mode re-detection)"
       break
@@ -2160,6 +3156,7 @@ for phase in "${SELECTED[@]}"; do
     _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}|${MM_PASS_REASONING_EFFORT}|${MM_PASS_CHAT_TEMPLATE_KWARGS}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     if [ "$_mm_redetect_rc" != 0 ]; then
       RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-${phase} multi-mode sync)"
       break
@@ -2172,6 +3169,7 @@ for phase in "${SELECTED[@]}"; do
   if [ "$phase" = eval ]; then
     EVAL_DECISION="$(read_eval_decision)"
     decision_status=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     # 10 is a criterion that did not pass; any other status but 0 is a reader that could not decide, which is
     # named apart so it is not reported as a failed eval (issue #733, PR #813 review round 1).
     case "$decision_status" in
@@ -2206,6 +3204,15 @@ for i in "${!SELECTED[@]}"; do
   echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})${dev_info:+ ${dev_info}}"
 done
 echo "  run dir: ${RUN_DIR}"
+if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
+  _sum_ram_pct="$(ram_calc_pct "$RAM_LIMIT_BYTES" "$RAM_EFFECTIVE_TOTAL_BYTES")"
+  _sum_ram_gib="$(ram_format_gib "$RAM_LIMIT_BYTES")"
+  _sum_swap_label="MemorySwapMax=0"
+  [ "$ALLOW_RAM_SWAP" = 1 ] && _sum_swap_label="swap allowed (--allow-ram-swap)"
+  echo "  ram limit: ${_sum_ram_pct}% (${_sum_ram_gib}, ${RAM_LIMIT_SOURCE}, ${_sum_swap_label})"
+else
+  echo "  ram limit: disabled (${RAM_LIMIT_SOURCE})"
+fi
 if [ -n "$MM_DETECTED_TYPE" ]; then
   echo "  multi-mode: type=${MM_DETECTED_TYPE}${MM_FAMILY:+ (family=${MM_FAMILY})}, modes=${MM_ACTIVE_MODES_LABEL}, budgets=${MM_BUDGETS_LABEL}"
 fi

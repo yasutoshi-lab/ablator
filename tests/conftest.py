@@ -20,6 +20,9 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 # Keep the test suite offline by default so synthetic/real Hub repo IDs never hit huggingface.co or pollute the
 # host HF cache during unit tests (tests exercising remote fetch explicitly unset this via monkeypatch; #1445).
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# Keep unrelated run.sh unit tests decoupled from host systemd-run / cgroup v2 user delegation (CI runners and
+# minimal-PATH tests); RAM-limit tests explicitly clear ABULATOR_NO_RAM_LIMIT to exercise enforcement (#1488).
+os.environ.setdefault("ABULATOR_NO_RAM_LIMIT", "1")
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
