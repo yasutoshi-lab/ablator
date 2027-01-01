@@ -5,6 +5,9 @@ CPU only, on the tiny fixture model.
 """
 from __future__ import annotations
 
+import inspect
+
+import pytest
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -340,138 +343,154 @@ def _make_fixed_input_tok(inputs: dict[str, torch.Tensor], eos_token_id: int = 2
     return _FixedTok()
 
 
-def test_mamba_falcon_mamba_dory_compaction_matches_generate_without_warnings():
-    """issue #1495: Mamba, Mamba2, FalconMamba, and Dory accept `cache` (not `past_key_values`), and Mamba-family
-    models require `attention_mask=None` on decode steps. Active-row compaction must pass `cache` + model-prepared
-    decode inputs, shrink active batches on early EOS, emit zero FutureWarnings, and match `model.generate`."""
-    import warnings
+def _require_transformers_classes(*names: str):
+    import transformers
 
-    from transformers import (
-        DoryConfig,
-        DoryForCausalLM,
-        FalconMambaConfig,
-        FalconMambaForCausalLM,
-        Mamba2Config,
-        Mamba2ForCausalLM,
-        MambaConfig,
-        MambaForCausalLM,
-    )
+    resolved = []
+    missing = []
+    for name in names:
+        try:
+            cls = getattr(transformers, name)
+        except (AttributeError, ImportError):
+            cls = None
+        if cls is None:
+            missing.append(name)
+        else:
+            resolved.append(cls)
+    if missing:
+        pytest.skip(f"{', '.join(missing)} unavailable in transformers {transformers.__version__}")
+    return tuple(resolved)
 
-    inputs = {
-        "input_ids": torch.tensor([[0, 0, 5, 6], [7, 8, 9, 10], [0, 11, 12, 13]], dtype=torch.long),
-        "attention_mask": torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.long),
-    }
 
+def _has_transformers_5_pifg() -> bool:
+    from transformers.generation.utils import GenerationMixin
+
+    return "next_sequence_length" in inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters
+
+
+def _build_cache_arch_model(arch: str):
     def _scaled(m, factor: float):
         with torch.no_grad():
             for p in m.parameters():
                 p.mul_(factor)
         return m.eval()
 
-    torch.manual_seed(101)
-    mamba = _scaled(
-        MambaForCausalLM(MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
-                                     conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
-        3.0,
-    )
-    torch.manual_seed(102)
-    mamba2 = Mamba2ForCausalLM(Mamba2Config(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
-                                            num_heads=4, head_dim=16, n_groups=1, conv_kernel=4, expand=2,
-                                            chunk_size=8, pad_token_id=0, eos_token_id=2)).eval()
-    torch.manual_seed(103)
-    falcon_mamba = _scaled(
-        FalconMambaForCausalLM(FalconMambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
-                                                 conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
-        3.0,
-    )
-    torch.manual_seed(104)
-    dory = DoryForCausalLM(DoryConfig(
-        vocab_size=64, hidden_size=32, intermediate_size=64,
-        num_hidden_layers=3, n_input_layers=1, n_recurrent_layers=1, n_output_layers=1, n_recurrent_loops=2,
-        layer_types=["full_attention", "sliding_attention", "full_attention"],
-        num_attention_heads=4, num_key_value_heads=2, head_dim=8, sliding_window=8,
-        pad_token_id=0, eos_token_id=2,
-    )).eval()
+    if arch == "mamba":
+        cfg_cls, model_cls = _require_transformers_classes("MambaConfig", "MambaForCausalLM")
+        torch.manual_seed(101)
+        m = _scaled(
+            model_cls(cfg_cls(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                              conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
+            3.0,
+        )
+        return m, True
+    if arch == "mamba2":
+        cfg_cls, model_cls = _require_transformers_classes("Mamba2Config", "Mamba2ForCausalLM")
+        torch.manual_seed(102)
+        m = model_cls(cfg_cls(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                              num_heads=4, head_dim=16, n_groups=1, conv_kernel=4, expand=2,
+                              chunk_size=8, pad_token_id=0, eos_token_id=2)).eval()
+        return m, True
+    if arch == "falcon_mamba":
+        cfg_cls, model_cls = _require_transformers_classes("FalconMambaConfig", "FalconMambaForCausalLM")
+        torch.manual_seed(103)
+        m = _scaled(
+            model_cls(cfg_cls(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                              conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
+            3.0,
+        )
+        return m, True
+    if arch == "dory":
+        cfg_cls, model_cls = _require_transformers_classes("DoryConfig", "DoryForCausalLM")
+        torch.manual_seed(104)
+        m = model_cls(cfg_cls(
+            vocab_size=64, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=3, n_input_layers=1, n_recurrent_layers=1, n_output_layers=1, n_recurrent_loops=2,
+            layer_types=["full_attention", "sliding_attention", "full_attention"],
+            num_attention_heads=4, num_key_value_heads=2, head_dim=8, sliding_window=8,
+            pad_token_id=0, eos_token_id=2,
+        )).eval()
+        return m, False
+    raise AssertionError(f"unknown arch {arch!r}")
 
+
+@pytest.mark.parametrize("arch", ["mamba", "mamba2", "falcon_mamba", "dory"])
+def test_mamba_falcon_mamba_dory_compaction_matches_generate_without_warnings(arch: str):
+    """issue #1495: Mamba, Mamba2, FalconMamba, and Dory accept `cache` (not `past_key_values`), and Mamba-family
+    models require `attention_mask=None` on decode steps. Active-row compaction must pass `cache` + model-prepared
+    decode inputs, shrink active batches on early EOS, emit zero FutureWarnings, and match `model.generate`."""
+    import warnings
+
+    model, expect_null_decode_mask = _build_cache_arch_model(arch)
+    inputs = {
+        "input_ids": torch.tensor([[0, 0, 5, 6], [7, 8, 9, 10], [0, 11, 12, 13]], dtype=torch.long),
+        "attention_mask": torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.long),
+    }
     tok = _make_fixed_input_tok(inputs, eos_token_id=2, pad_token_id=0)
-    specs = [
-        ("Mamba", mamba, True),
-        ("Mamba2", mamba2, True),
-        ("FalconMamba", falcon_mamba, True),
-        ("Dory", dory, False),
-    ]
+    plain = model.generate(**inputs, max_new_tokens=6, do_sample=False, pad_token_id=0)[:, 4:]
 
-    for name, model, expect_null_decode_mask in specs:
-        plain = model.generate(**inputs, max_new_tokens=6, do_sample=False, pad_token_id=0)[:, 4:]
+    # 1) End-to-end generate_batches(compact=True) matches model.generate bit-for-bit with zero FutureWarnings.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FutureWarning)
+        via_batches = next(iter(generate_batches(model, tok, ["p0", "p1", "p2"], max_new_tokens=6, batch_size=3,
+                                                 device="cpu", pad_token_id=0, compact=True))).generated
+    future_warns = [str(w.message) for w in caught if issubclass(w.category, FutureWarning)]
+    assert future_warns == [], f"{arch} emitted FutureWarning: {future_warns}"
+    assert torch.equal(via_batches, plain), f"{arch} generate_batches(compact=True) diverged from model.generate"
 
-        # 1) End-to-end generate_batches(compact=True) matches model.generate bit-for-bit with zero FutureWarnings.
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", FutureWarning)
-            via_batches = next(iter(generate_batches(model, tok, ["p0", "p1", "p2"], max_new_tokens=6, batch_size=3,
-                                                     device="cpu", pad_token_id=0, compact=True))).generated
-        future_warns = [str(w.message) for w in caught if issubclass(w.category, FutureWarning)]
-        assert future_warns == [], f"{name} emitted FutureWarning: {future_warns}"
-        assert torch.equal(via_batches, plain), f"{name} generate_batches(compact=True) diverged from model.generate"
+    # 2) Early EOS on row 0 compacts the batch on transformers 5.x (passing `cache`, never `past_key_values`,
+    #    and setting `attention_mask=None` on decode for Mamba-family models) and fails closed cleanly on 4.x.
+    early_eos = int(plain[0, 0].item())
+    seen_batches: list[int] = []
+    decode_kwargs: list[dict] = []
+    orig_forward = model.forward
 
-        # 2) Early EOS on row 0 compacts the batch, passes `cache` (never `past_key_values`), and for Mamba-family
-        #    models sets `attention_mask=None` on every decode step.
-        early_eos = int(plain[0, 0].item())
-        seen_batches: list[int] = []
-        decode_kwargs: list[dict] = []
-        orig_forward = model.forward
+    def spy_forward(*args, _orig=orig_forward, _seen=seen_batches, _dkw=decode_kwargs, **kwargs):
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        if ids is not None:
+            _seen.append(int(ids.shape[0]))
+        if len(_seen) > 1:
+            _dkw.append(dict(kwargs))
+        return _orig(*args, **kwargs)
 
-        def spy_forward(*args, _orig=orig_forward, _seen=seen_batches, _dkw=decode_kwargs, **kwargs):
-            ids = kwargs.get("input_ids", args[0] if args else None)
-            if ids is not None:
-                _seen.append(int(ids.shape[0]))
-            if len(_seen) > 1:
-                _dkw.append(dict(kwargs))
-            return _orig(*args, **kwargs)
+    model.forward = spy_forward
+    try:
+        compacted = _greedy_generate_compacted(model, inputs, max_new_tokens=6,
+                                               eos_ids={2, early_eos}, pad_token_id=0)
+    finally:
+        model.forward = orig_forward
 
-        model.forward = spy_forward
-        try:
-            compacted = _greedy_generate_compacted(model, inputs, max_new_tokens=6,
-                                                   eos_ids={2, early_eos}, pad_token_id=0)
-        finally:
-            model.forward = orig_forward
+    if not _has_transformers_5_pifg():
+        assert compacted is None, arch
+        return
 
-        assert compacted is not None, name
-        assert seen_batches[0] == 3 and any(b < 3 for b in seen_batches[1:]), f"{name} did not compact: {seen_batches}"
-        assert decode_kwargs, name
-        for dkw in decode_kwargs:
-            assert "cache" in dkw and dkw["cache"] is not None, f"{name} missing cache kwarg"
-            assert "past_key_values" not in dkw, f"{name} passed deprecated past_key_values"
-            if expect_null_decode_mask:
-                assert dkw.get("attention_mask") is None, f"{name} passed non-None decode attention_mask"
-        assert int(compacted[0, 0].item()) == early_eos, name
-        assert all(t == 0 for t in compacted[0, 1:].tolist()), name
-        width = int(compacted.shape[1])
-        for row in (1, 2):
-            if early_eos not in plain[row, :width].tolist():
-                assert torch.equal(compacted[row], plain[row, :width]), f"{name} row {row} mismatch"
+    assert compacted is not None, arch
+    assert seen_batches[0] == 3 and any(b < 3 for b in seen_batches[1:]), f"{arch} did not compact: {seen_batches}"
+    assert decode_kwargs, arch
+    for dkw in decode_kwargs:
+        assert "cache" in dkw and dkw["cache"] is not None, f"{arch} missing cache kwarg"
+        assert "past_key_values" not in dkw, f"{arch} passed deprecated past_key_values"
+        if expect_null_decode_mask:
+            assert dkw.get("attention_mask") is None, f"{arch} passed non-None decode attention_mask"
+    assert int(compacted[0, 0].item()) == early_eos, arch
+    assert all(t == 0 for t in compacted[0, 1:].tolist()), arch
+    width = int(compacted.shape[1])
+    for row in (1, 2):
+        if early_eos not in plain[row, :width].tolist():
+            assert torch.equal(compacted[row], plain[row, :width]), f"{arch} row {row} mismatch"
 
 
-def test_xlstm_and_incompatible_generation_hooks_fall_back_safely():
-    """issue #1495: xLSTM's non-compactable xLSTMCache and models with incompatible custom generation hooks
-    fall back cleanly to `model.generate` instead of silently corrupting decode."""
-    from types import SimpleNamespace
+def test_xlstm_non_compactable_cache_falls_back_and_honors_row_stop():
+    """issue #1495: xLSTM's non-compactable xLSTMCache falls back cleanly when row_stop_fn=None while still
+    matching `model.generate` via `generate_batches(compact=True)` and honoring `row_stop_fn`."""
+    from ablator.generation import _can_compact_cache, _extract_output_cache
 
-    from transformers import (
-        LlamaConfig,
-        LlamaForCausalLM,
-        xLSTMConfig,
-        xLSTMForCausalLM,
-    )
-
-    from ablator.generation import _can_compact_cache
-
+    xLSTMConfig, xLSTMForCausalLM = _require_transformers_classes("xLSTMConfig", "xLSTMForCausalLM")
     inputs = {
         "input_ids": torch.tensor([[0, 0, 5, 6], [7, 8, 9, 10], [0, 11, 12, 13]], dtype=torch.long),
         "attention_mask": torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.long),
     }
 
-    # 1) Real tiny xLSTM: xLSTMCache is non-compactable -> fallback when row_stop_fn=None, exact match via
-    #    generate_batches(compact=True) AND exact match when row_stop_fn is active.
     torch.manual_seed(105)
     x_cfg = xLSTMConfig(
         vocab_size=64, hidden_size=64, embedding_dim=64, num_hidden_layers=2, num_blocks=2,
@@ -484,18 +503,27 @@ def test_xlstm_and_incompatible_generation_hooks_fall_back_safely():
             p.mul_(2.0)
     plain_xlstm = xlstm.generate(**inputs, max_new_tokens=6, do_sample=False, pad_token_id=0)[:, 4:]
     probe = xlstm(input_ids=inputs["input_ids"], use_cache=True)
-    assert _can_compact_cache(probe.cache, batch_size=3) is False
+    probe_cache, _ = _extract_output_cache(probe)
+    assert _can_compact_cache(probe_cache, batch_size=3) is False
     assert _greedy_generate_compacted(xlstm, inputs, max_new_tokens=6, eos_ids={2}, pad_token_id=0) is None
 
     tok = _make_fixed_input_tok(inputs, eos_token_id=2, pad_token_id=0)
     via_batches = next(iter(generate_batches(xlstm, tok, ["p0", "p1", "p2"], max_new_tokens=6, batch_size=3,
                                              device="cpu", pad_token_id=0, compact=True))).generated
     assert torch.equal(via_batches, plain_xlstm)
-    with_stopper = _greedy_generate_compacted(xlstm, inputs, max_new_tokens=6, eos_ids={2}, pad_token_id=0,
-                                              row_stop_fn=lambda row, ids: False, row_stop_interval=4)
-    assert with_stopper is not None and torch.equal(with_stopper, plain_xlstm)
+    if _has_transformers_5_pifg():
+        with_stopper = _greedy_generate_compacted(xlstm, inputs, max_new_tokens=6, eos_ids={2}, pad_token_id=0,
+                                                  row_stop_fn=lambda row, ids: False, row_stop_interval=4)
+        assert with_stopper is not None and torch.equal(with_stopper, plain_xlstm)
 
-    # 2) Incompatible custom GenerationMixin hooks fail closed (return None) instead of corrupting decode.
+
+def test_incompatible_generation_hooks_and_cache_only_stub():
+    """issue #1495: models with incompatible custom GenerationMixin hooks fail closed (return None), while
+    non-HF cache-only callables receive `cache` instead of `past_key_values`."""
+    from types import SimpleNamespace
+
+    from transformers import LlamaConfig, LlamaForCausalLM
+
     base_cfg = LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
                            num_attention_heads=2, num_key_value_heads=2, pad_token_id=0, eos_token_id=2)
 
@@ -524,7 +552,7 @@ def test_xlstm_and_incompatible_generation_hooks_fall_back_safely():
     assert _greedy_generate_compacted(_DroppedCachePifgModel(base_cfg).eval(), small_inputs,
                                       max_new_tokens=4, eos_ids={2}, pad_token_id=0) is None
 
-    # 3) Non-HF cache-only callable (accepting `cache` + `**kwargs`, ignoring `past_key_values`) receives `cache`.
+    # Non-HF cache-only callable (accepting `cache` + `**kwargs`, ignoring `past_key_values`) receives `cache`.
     class _CacheOnlyStub:
         def __init__(self):
             self.decode_caches = []

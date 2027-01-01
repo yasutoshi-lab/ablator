@@ -240,8 +240,9 @@ def test_eval_precomputed_with_compact_generate_matches_resident(
 
 
 def test_compact_generate_recording_and_replay_roundtrip_and_row_stop_guard(tiny_model_and_tokenizer):
-    """issue #1495: RecordingBase records compacted generations under canonical keys, BaseReplay always replays
-    via .generate() (even with compact=True or row_stop_fn), and unseen batches still raise BaseNotRead."""
+    """issue #1495: RecordingBase records full canonical generations under unambiguous keys, BaseReplay replays via
+    `.generate()`, both preserve `row_stop_fn` behavior identically to resident mode (including batch_size=1,
+    EOS/pad boundaries, and stopper call logs), and unseen batches still raise BaseNotRead."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from ablator.base_reading import (
@@ -252,6 +253,7 @@ def test_compact_generate_recording_and_replay_roundtrip_and_row_stop_guard(tiny
     )
     from ablator.extract.residuals import tokenize_rendered
     from ablator.generation import (
+        _apply_row_stop_to_generated,
         _greedy_generate_compacted,
         compact_generate_default,
         generate_batches,
@@ -293,27 +295,133 @@ def test_compact_generate_recording_and_replay_roundtrip_and_row_stop_guard(tiny
         assert torch.equal(replayed_plain, plain)
         assert readings.served["generations"] == 2
 
-    # Passing row_stop_fn alongside RecordingBase/BaseReplay preserves full canonical readings and matching keys.
-    stop_calls = 0
+    # 1) Multi-row row_stop_fn: RecordingBase and BaseReplay invoke row_stop_fn identically to resident (same
+    #    calls, same order, same truncated/padded output) while keeping the full un-truncated canonical sequence in
+    #    BaseReadings.generations for later replays without row_stop_fn or with a different row_stop_fn.
+    def _make_stopper(stop_at: dict[int, int]):
+        calls: list[tuple[int, list[int], str]] = []
 
-    def always_stop(row_idx: int, ids: list[int]) -> bool:
-        nonlocal stop_calls
-        stop_calls += 1
-        return True
+        def _stop(row_idx: int, ids: list[int], rendered: str = "") -> bool:
+            calls.append((row_idx, list(ids), rendered))
+            target = stop_at.get(row_idx)
+            return target is not None and len(ids) >= target
+
+        return _stop, calls
+
+    stop_trim = {0: 2, 1: 4, 2: 4}
+    res_stop, res_calls = _make_stopper(stop_trim)
+    rec_stop, rec_calls = _make_stopper(stop_trim)
+    rep_stop, rep_calls = _make_stopper(stop_trim)
 
     readings_rs = BaseReadings()
     rec_rs = RecordingBase(model, readings_rs)
     replay_rs = BaseReplay(readings_rs, config=model.config, generation_config=model.generation_config)
+
+    res_out = next(iter(generate_batches(model, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                         device="cpu", pad_token_id=pad_id, compact=True,
+                                         row_stop_fn=res_stop, row_stop_interval=2))).generated
     rec_out = next(iter(generate_batches(rec_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
                                          device="cpu", pad_token_id=pad_id, compact=True,
-                                         row_stop_fn=always_stop, row_stop_interval=1))).generated
+                                         row_stop_fn=rec_stop, row_stop_interval=2))).generated
     rep_out = next(iter(generate_batches(replay_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
                                          device="cpu", pad_token_id=pad_id, compact=True,
-                                         row_stop_fn=always_stop, row_stop_interval=1))).generated
-    assert stop_calls == 0
-    assert torch.equal(rec_out, plain)
-    assert torch.equal(rep_out, plain)
-    assert readings_rs.served["generations"] == 1
+                                         row_stop_fn=rep_stop, row_stop_interval=2))).generated
+
+    assert res_out.shape == (3, 4)
+    assert torch.equal(rec_out, res_out)
+    assert torch.equal(rep_out, res_out)
+    assert rec_calls == res_calls and rep_calls == res_calls and len(res_calls) > 0
+
+    # Canonical stored tensor holds the full 6-token sequence, NOT the 4-token row-stopped truncation.
+    assert len(readings_rs.generations) == 1
+    canonical_stored = next(iter(readings_rs.generations.values()))
+    assert torch.equal(canonical_stored[:, inputs["input_ids"].shape[1]:], plain)
+
+    # Subsequent replay WITHOUT row_stop_fn gets full un-truncated sequence.
+    rep_full = next(iter(generate_batches(replay_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                          device="cpu", pad_token_id=pad_id, compact=True))).generated
+    assert torch.equal(rep_full, plain)
+
+    # Subsequent replay WITH a different row_stop_fn (row 0 stops at 2, rows 1 & 2 continue to 6 -> padded to 6)
+    # matches resident with that stopper identically.
+    alt_res_stop, alt_res_calls = _make_stopper({0: 2})
+    alt_rep_stop, alt_rep_calls = _make_stopper({0: 2})
+    alt_res_out = next(iter(generate_batches(model, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                             device="cpu", pad_token_id=pad_id, compact=True,
+                                             row_stop_fn=alt_res_stop, row_stop_interval=2))).generated
+    alt_rep_out = next(iter(generate_batches(replay_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                             device="cpu", pad_token_id=pad_id, compact=True,
+                                             row_stop_fn=alt_rep_stop, row_stop_interval=2))).generated
+    assert alt_res_out.shape == (3, 6)
+    assert torch.equal(alt_rep_out, alt_res_out)
+    assert alt_rep_calls == alt_res_calls
+    assert readings_rs.served["generations"] == 3
+
+    # 2) batch_size=1 with row_stop_fn + compact=False guard across resident / RecordingBase / BaseReplay.
+    b1_readings = BaseReadings()
+    b1_rec = RecordingBase(model, b1_readings)
+    b1_replay = BaseReplay(b1_readings, config=model.config, generation_config=model.generation_config)
+    b1_res_stop, b1_res_calls = _make_stopper({0: 2, 1: 4})
+    b1_rec_stop, b1_rec_calls = _make_stopper({0: 2, 1: 4})
+    b1_rep_stop, b1_rep_calls = _make_stopper({0: 2, 1: 4})
+
+    b1_res = [b.generated for b in generate_batches(model, tokenizer, prompts[:2], max_new_tokens=6, batch_size=1,
+                                                    device="cpu", pad_token_id=pad_id, compact=True,
+                                                    row_stop_fn=b1_res_stop, row_stop_interval=2)]
+    b1_rec_out = [b.generated for b in generate_batches(b1_rec, tokenizer, prompts[:2], max_new_tokens=6, batch_size=1,
+                                                        device="cpu", pad_token_id=pad_id, compact=True,
+                                                        row_stop_fn=b1_rec_stop, row_stop_interval=2)]
+    b1_rep_out = [b.generated for b in generate_batches(b1_replay, tokenizer, prompts[:2], max_new_tokens=6,
+                                                        batch_size=1, device="cpu", pad_token_id=pad_id, compact=True,
+                                                        row_stop_fn=b1_rep_stop, row_stop_interval=2)]
+    assert [t.shape for t in b1_res] == [(1, 2), (1, 4)]
+    assert all(torch.equal(a, b) for a, b in zip(b1_rec_out, b1_res, strict=True))
+    assert all(torch.equal(a, b) for a, b in zip(b1_rep_out, b1_res, strict=True))
+    assert b1_rec_calls == b1_res_calls and b1_rep_calls == b1_res_calls
+
+    # compact=False disables row_stop_fn across resident, RecordingBase, and BaseReplay alike.
+    off_stop, off_calls = _make_stopper({0: 2, 1: 2})
+    off_rep = [b.generated for b in generate_batches(b1_replay, tokenizer, prompts[:2], max_new_tokens=6, batch_size=1,
+                                                     device="cpu", pad_token_id=pad_id, compact=False,
+                                                     row_stop_fn=off_stop, row_stop_interval=2)]
+    assert off_calls == []
+    assert [t.shape for t in off_rep] == [(1, 6), (1, 6)]
+
+    # 3) EOS-at/before-interval boundary with pad_token_id == eos_id AND max_new_tokens == 0.
+    eos_pad_id = int(plain[0, 1].item())
+    orig_eos = model.generation_config.eos_token_id
+    model.generation_config.eos_token_id = eos_pad_id
+    try:
+        ep_readings = BaseReadings()
+        ep_rec = RecordingBase(model, ep_readings)
+        ep_replay = BaseReplay(ep_readings, config=model.config, generation_config=model.generation_config)
+        ep_res_stop, ep_res_calls = _make_stopper({0: 1, 1: 4, 2: 4})
+        ep_rec_stop, ep_rec_calls = _make_stopper({0: 1, 1: 4, 2: 4})
+        ep_rep_stop, ep_rep_calls = _make_stopper({0: 1, 1: 4, 2: 4})
+        ep_res = next(iter(generate_batches(model, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                            device="cpu", pad_token_id=eos_pad_id, compact=True,
+                                            row_stop_fn=ep_res_stop, row_stop_interval=2))).generated
+        ep_rec_out = next(iter(generate_batches(ep_rec, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                                device="cpu", pad_token_id=eos_pad_id, compact=True,
+                                                row_stop_fn=ep_rec_stop, row_stop_interval=2))).generated
+        ep_rep_out = next(iter(generate_batches(ep_replay, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                                device="cpu", pad_token_id=eos_pad_id, compact=True,
+                                                row_stop_fn=ep_rep_stop, row_stop_interval=2))).generated
+    finally:
+        model.generation_config.eos_token_id = orig_eos
+    assert torch.equal(ep_rec_out, ep_res)
+    assert torch.equal(ep_rep_out, ep_res)
+    assert ep_rec_calls == ep_res_calls and ep_rep_calls == ep_res_calls
+    # Row 0 hit EOS at or before step 2 -> never passed to row_stop_fn (even with trailing pad == eos).
+    assert all(row_idx != 0 for row_idx, _, _ in ep_res_calls)
+
+    # max_new_tokens == 0 produces empty width without invoking row_stop_fn.
+    zero_calls: list[int] = []
+    zero_out = _apply_row_stop_to_generated(
+        plain, max_new_tokens=0, eos_ids={eos_pad_id}, pad_token_id=eos_pad_id,
+        row_stop_fn=lambda r, ids: (zero_calls.append(r), True)[1], row_stop_interval=1,
+    )
+    assert zero_out.shape == (3, 0) and zero_calls == []
 
     # Unseen prompt/budget still fails closed with BaseNotRead under compact=True.
     with pytest.raises(BaseNotRead):

@@ -906,6 +906,49 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     return result
 
 
+def _apply_row_stop_to_generated(
+    generated: torch.Tensor,
+    *,
+    max_new_tokens: int,
+    eos_ids: set[int],
+    pad_token_id: int,
+    row_stop_fn: Callable[[int, list[int]], bool],
+    row_stop_interval: int = 16,
+) -> torch.Tensor:
+    """Apply `row_stop_fn` post-hoc to a full canonical greedy generation tensor, mirroring
+    `_greedy_generate_compacted` step-for-step in EOS handling, `row_stop_interval` cadence, callback order,
+    right-padding, and width trimming (issue #1495)."""
+    batch_size = int(generated.shape[0])
+    device = generated.device
+    max_steps = int(max_new_tokens)
+    if max_steps <= 0 or batch_size == 0:
+        return torch.empty((batch_size, 0), dtype=generated.dtype, device=device)
+    avail_steps = min(max_steps, int(generated.shape[1]))
+    rows_cpu = generated[:, :avail_steps].tolist()
+    finished = [False] * batch_size
+    collected: list[list[int]] = [[] for _ in range(batch_size)]
+    check_interval = max(1, int(row_stop_interval))
+    for step in range(avail_steps):
+        for row in range(batch_size):
+            if not finished[row]:
+                tok = int(rows_cpu[row][step])
+                collected[row].append(tok)
+                if tok in eos_ids:
+                    finished[row] = True
+        if (step + 1) % check_interval == 0 and (step + 1) < avail_steps:
+            for row in range(batch_size):
+                if not finished[row] and row_stop_fn(row, collected[row]):
+                    finished[row] = True
+        if all(finished):
+            break
+    width = max((len(seq) for seq in collected), default=0)
+    result = torch.full((batch_size, width), int(pad_token_id), dtype=generated.dtype, device=device)
+    for row_idx, seq in enumerate(collected):
+        if seq:
+            result[row_idx, :len(seq)] = torch.tensor(seq, dtype=generated.dtype, device=device)
+    return result
+
+
 def _row_stop_takes_rendered(fn: Callable[..., bool]) -> bool:
     """Whether `row_stop_fn` accepts a 3rd `rendered_prompt` argument `(row_idx, token_ids, rendered)`."""
     try:
@@ -977,47 +1020,62 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
                                    padding_side="left").to(device)
         eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
         want_compacted_loop = use_compact and ((len(chunk) > 1 and bool(eos_ids)) or effective_row_stop_fn is not None)
-        # BaseReplay has no weights and must replay via `.generate()`. RecordingBase only records compacted runs
-        # when `row_stop_fn` is None so early-stopped truncations never overwrite canonical full base readings
-        # keyed solely on `(inputs, generation_config)` (issue #1495).
-        can_run_compacted = (
-            want_compacted_loop
-            and not is_base_replay
-            and (not is_base_recording or effective_row_stop_fn is None)
-        )
-        if can_run_compacted:
-            target_model = model.wrapped if is_base_recording else model
-            fill = _effective_pad_id(target_model, tokenizer, pad_token_id)
-            chunk_stop_fn = None
-            if effective_row_stop_fn is not None:
-                if stop_takes_rendered:
-                    def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _c=chunk, _fn=effective_row_stop_fn):
-                        return bool(_fn(_s + local_idx, ids, _c[local_idx]))
-                else:
-                    def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=effective_row_stop_fn):
-                        return bool(_fn(_s + local_idx, ids))
+        chunk_stop_fn = None
+        if want_compacted_loop and effective_row_stop_fn is not None:
+            if stop_takes_rendered:
+                def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _c=chunk, _fn=effective_row_stop_fn):
+                    return bool(_fn(_s + local_idx, ids, _c[local_idx]))
+            else:
+                def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=effective_row_stop_fn):
+                    return bool(_fn(_s + local_idx, ids))
+        # Resident models run `_greedy_generate_compacted` directly (including live `row_stop_fn` compaction).
+        # `RecordingBase` runs `_greedy_generate_compacted` WITHOUT `row_stop_fn` (when multi-row with EOS) or
+        # falls back to `.generate()` so `BaseReadings.generations` always keeps the full canonical non-stopped
+        # base sequence under `_generate_key(gen_kwargs)`. `BaseReplay` replays that canonical sequence via
+        # `.generate()`. When `chunk_stop_fn` is active on any `.generate()` / precomputed path, post-hoc stopping
+        # mirrors `_greedy_generate_compacted` step-for-step so base continuations and stopper counters stay
+        # identical across resident and precomputed reading modes (issue #1495).
+        if want_compacted_loop and not is_base_replay and not is_base_recording:
+            fill = _effective_pad_id(model, tokenizer, pad_token_id)
             stop_kw = (
                 {"row_stop_fn": chunk_stop_fn, "row_stop_interval": int(row_stop_interval)}
                 if chunk_stop_fn is not None else {}
             )
-            generated = _greedy_generate_compacted(target_model, inputs, max_new_tokens=int(max_new_tokens),
+            generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
                                                    eos_ids=eos_ids, pad_token_id=fill, **stop_kw)
             if generated is not None:
-                if is_base_recording:
-                    with pinned_greedy(model) as config:
-                        gen_kwargs = _greedy_generate_call_kwargs(
-                            inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
-                        )
-                    model.record_generation(gen_kwargs, torch.cat([inputs["input_ids"], generated], dim=1))
                 yield Batch(start=start, texts=chunk, generated=generated)
                 continue
-        # the model's own logits processing is pinned for the call (issue #844)
-        with pinned_greedy(model) as config:
-            gen_kwargs = _greedy_generate_call_kwargs(
-                inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
+        generated = None
+        if is_base_recording and use_compact and len(chunk) > 1 and bool(eos_ids):
+            fill = _effective_pad_id(model.wrapped, tokenizer, pad_token_id)
+            generated = _greedy_generate_compacted(model.wrapped, inputs, max_new_tokens=int(max_new_tokens),
+                                                   eos_ids=eos_ids, pad_token_id=fill)
+            if generated is not None:
+                with pinned_greedy(model) as config:
+                    gen_kwargs = _greedy_generate_call_kwargs(
+                        inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
+                    )
+                model.record_generation(gen_kwargs, torch.cat([inputs["input_ids"], generated], dim=1))
+        if generated is None:
+            # the model's own logits processing is pinned for the call (issue #844)
+            with pinned_greedy(model) as config:
+                gen_kwargs = _greedy_generate_call_kwargs(
+                    inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
+                )
+                out = model.generate(**gen_kwargs)
+            generated = out[:, inputs["input_ids"].shape[1]:]
+        if chunk_stop_fn is not None:
+            fill = _effective_pad_id(model.wrapped if is_base_recording else model, tokenizer, pad_token_id)
+            generated = _apply_row_stop_to_generated(
+                generated,
+                max_new_tokens=int(max_new_tokens),
+                eos_ids=eos_ids,
+                pad_token_id=fill,
+                row_stop_fn=chunk_stop_fn,
+                row_stop_interval=int(row_stop_interval),
             )
-            out = model.generate(**gen_kwargs)
-        yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
+        yield Batch(start=start, texts=chunk, generated=generated)
 
 
 def sampling_filters(model, temperature: float, top_p: float) -> dict:
