@@ -189,12 +189,13 @@ _URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
     "cookie",
 })
 _URL_QUERY_PAIR_RE = re.compile(r"([?&])([^=&\s#\"'<>]+)=([^&\s#\"'<>]+)")
+_URL_FRAGMENT_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>`#]+)#([^\s\"'<>`]*)")
 _REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
 _JUDGE_SECRET_KEY_RE = re.compile(
-    r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|pass(?:phrase|code)|"
+    r"(?:^key$|api[_-]?key|apikey|secret|passw(?:or)?d|pass(?:phrase|code)|"
     r"(?:^|[_-])pass[_-](?:word|phrase|code)|"
     r"(?:^|[_-])pwd(?:$|[_-])|(?:^|[_-])pass$|"
     r"^(?:auth|api|db|user|proxy|judge|client|basic|http|https|smtp|redis|mongo|pg|sql)(?:pwd|pass)$|"
@@ -204,7 +205,7 @@ _JUDGE_SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_TOKEN_KEY_RE = re.compile(
-    r"^(?:pad|eos|bos|unk|sep|cls|mask)[_-]token$",
+    r"^(?:(?:pad|eos|bos|unk|sep|cls|mask)[_-]token|token[_-]?type)$",
     re.IGNORECASE,
 )
 
@@ -535,6 +536,14 @@ def _secret_field_contains_short_secret(text: str, secret: str) -> bool:
     return False
 
 
+def _strip_url_fragment(match: re.Match[str]) -> str:
+    """Drop `#fragment` from a URL in free-form text while preserving trailing sentence/wrapper punctuation."""
+    frag = match.group(2)
+    stripped = frag.rstrip(".,;:)]}")
+    trailing = frag[len(stripped):]
+    return f"{match.group(1)}{trailing}"
+
+
 def sanitize_secret_text(
     text: str,
     *,
@@ -546,6 +555,7 @@ def sanitize_secret_text(
     long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
         environ=environ, extra_secrets=extra_secrets,
     )
+    out = _URL_FRAGMENT_RE.sub(_strip_url_fragment, out)
     for secret in long_secrets:
         out = out.replace(secret, "[REDACTED_API_KEY]")
     out = _HTTP_URL_CREDENTIALS_RE.sub(r"\1", out)
@@ -570,6 +580,8 @@ def assert_no_secrets_in_record(
     extra_secrets: Sequence[str] = (),
 ) -> None:
     """Fail fast if any provider API key, URL credential, or token-like secret appears anywhere inside a record."""
+    from urllib.parse import unquote, unquote_plus
+
     long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
         environ=environ, extra_secrets=extra_secrets,
     )
@@ -611,6 +623,33 @@ def assert_no_secrets_in_record(
                     raise RuntimeError(
                         f"REFUSED to write record: URL query credentials detected in field {loc} (issue #1504)"
                     )
+        for match in _URL_FRAGMENT_RE.finditer(text):
+            frag = match.group(2).rstrip(".,;:)]}")
+            if not frag:
+                continue
+            if contextual_secrets and (
+                frag in contextual_secrets
+                or any(unquote(frag) == s or unquote_plus(frag) == s for s in contextual_secrets)
+            ):
+                raise RuntimeError(
+                    f"REFUSED to write record: URL fragment credentials detected in field {loc} (issue #1504)"
+                )
+            frag_pairs_src = frag.split("?", 1)[-1]
+            for raw_pair in re.split(r"[&;]", frag_pairs_src):
+                if "=" not in raw_pair:
+                    continue
+                raw_k, raw_v = raw_pair.split("=", 1)
+                val = raw_v.strip()
+                norm_k = unquote_plus(raw_k).strip().lower()
+                if (
+                    val
+                    and norm_k not in ("token_type", "expires_in", "scope")
+                    and _is_secret_url_query_key(raw_k)
+                    and not _REDACTED_PLACEHOLDER_RE.fullmatch(val)
+                ):
+                    raise RuntimeError(
+                        f"REFUSED to write record: URL fragment credentials detected in field {loc} (issue #1504)"
+                    )
 
 
 def sanitize_url_without_credentials(url: str) -> str:
@@ -644,7 +683,7 @@ def sanitize_url_preserving_non_secret_query(url: str) -> str:
 
 
 def extract_url_credentials(url: str | None) -> list[str]:
-    """Extract secret substrings (userinfo, password, credential query values) from a URL (#1504)."""
+    """Extract secret substrings (userinfo, password, credential query values, fragments) from a URL (#1504)."""
     from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
     raw = str(url or "").strip()
@@ -657,6 +696,10 @@ def extract_url_credentials(url: str | None) -> list[str]:
         stripped = candidate.strip()
         if stripped and not _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
             found.append(candidate)
+            if stripped.lower().startswith("bearer "):
+                tok = stripped[7:].strip()
+                if tok and not _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+                    found.append(tok)
 
     if "@" in parts.netloc:
         userinfo = parts.netloc.rsplit("@", 1)[0]
@@ -677,6 +720,21 @@ def extract_url_credentials(url: str | None) -> list[str]:
         for qk, qv in parse_qsl(parts.query, keep_blank_values=False):
             if _is_secret_url_query_key(qk):
                 _add(qv)
+    if parts.fragment:
+        for candidate in (parts.fragment, unquote(parts.fragment), unquote_plus(parts.fragment)):
+            _add(candidate)
+        frag_pairs_src = parts.fragment.split("?", 1)[-1]
+        for raw_pair in re.split(r"[&;]", frag_pairs_src):
+            if not raw_pair or "=" not in raw_pair:
+                continue
+            raw_k, raw_v = raw_pair.split("=", 1)
+            if not raw_k.strip() or not raw_v or not raw_v.strip("="):
+                continue
+            norm_k = unquote_plus(raw_k).strip().lower()
+            if norm_k in ("token_type", "expires_in", "scope") and not _SECRET_VALUE_RE.search(raw_v):
+                continue
+            for candidate in (raw_v, unquote(raw_v), unquote_plus(raw_v)):
+                _add(candidate)
     return list(dict.fromkeys(found))
 
 

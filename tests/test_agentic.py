@@ -1210,13 +1210,14 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
 
     stamp = "2026-12-22__12-00-00"
     api_key_secret = "agent-live-key-987654"
+    plain_key_secret = "plain-agent-key-55555"
     hdr_token_secret = "hdr-bearer-secret-4321"
     proxy_pw_secret = "prx77"
     proxy_q_secret = "qk88"
     live_proxy = f"https://puser:{proxy_pw_secret}@proxy.example.test/v1?api-version=2024-10-01&api_key={proxy_q_secret}"
     safe_proxy = "https://proxy.example.test/v1?api-version=2024-10-01"
     live_headers_str = json.dumps({"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"})
-    leaked_tokens = (api_key_secret, hdr_token_secret, proxy_pw_secret, proxy_q_secret, "puser:")
+    leaked_tokens = (api_key_secret, plain_key_secret, hdr_token_secret, proxy_pw_secret, proxy_q_secret, "puser:")
 
     monkeypatch.setattr(
         cap_mod,
@@ -1235,6 +1236,8 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
                     k, _, v = cmd[i + 1].partition("=")
                     parsed_kw[k] = cap_mod.harbor_kwarg_value(v)
             assert parsed_kw["api_key"] == api_key_secret
+            assert parsed_kw["key"] == plain_key_secret
+            assert parsed_kw["cache_key"] == "cache-v1"
             assert parsed_kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
             assert parsed_kw["proxy_url"] == live_proxy
             assert parsed_kw["temperature"] == 0.0
@@ -1304,7 +1307,10 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
                 cmd,
                 2,
                 stdout="",
-                stderr=f"resume error: rejected {api_key_secret} and {hdr_token_secret} and {proxy_pw_secret}",
+                stderr=(
+                    f"resume error: rejected {api_key_secret}, {plain_key_secret}, "
+                    f"{hdr_token_secret} and {proxy_pw_secret}"
+                ),
             )
         (job_dir / "task_0__trial1" / "result.json").write_text(
             json.dumps({
@@ -1338,6 +1344,8 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
         "--endpoint", "http://127.0.0.1:8000/v1",
         "--n-concurrent", "4",
         "--agent-kwarg", f"api_key={api_key_secret}",
+        "--agent-kwarg", f"key={plain_key_secret}",
+        "--agent-kwarg", "cache_key=cache-v1",
         "--agent-kwarg", f"headers={live_headers_str}",
         "--agent-kwarg", f"proxy_url={live_proxy}",
         "--agent-kwarg", "temperature=0.0",
@@ -1360,6 +1368,8 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
         t0_kw = json.loads((job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))["agent"]["kwargs"]
         for kw in (job_kw, t0_kw):
             assert kw["api_key"] == "[REDACTED]"
+            assert kw["key"] == "[REDACTED]"
+            assert kw["cache_key"] == "cache-v1"
             assert kw["headers"] == {"Authorization": "[REDACTED]", "X-Org": "[REDACTED]"}
             assert kw["proxy_url"] == safe_proxy
             assert kw["temperature"] == 0.0
@@ -1373,6 +1383,8 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
     scrubbed_job_cfg = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))
     live_kw_map = {
         "api_key": api_key_secret,
+        "key": plain_key_secret,
+        "cache_key": "cache-v1",
         "headers": live_headers_str,
         "proxy_url": live_proxy,
         "temperature": "0.0",
@@ -1395,6 +1407,8 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
     obs = state["observed"]
     for kw in (obs["job_kwargs"], obs["trial_kwargs"]):
         assert kw["api_key"] == api_key_secret
+        assert kw["key"] == plain_key_secret
+        assert kw["cache_key"] == "cache-v1"
         assert kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
         assert kw["proxy_url"] == live_proxy
         assert kw["temperature"] == 0.0
@@ -1474,6 +1488,48 @@ def test_agentic_failure_redacts_short_credentials_without_mangling_prose(monkey
     assert "token tk9900" in err_text
     assert "matrix x9 scale" in err_text
     assert "http://127.0.0.1:8000/v1" in err_text
+
+    # Issue #1504 round 7: URL fragment credentials echoed in harness errors are stripped in raised errors & failure events.
+    from ablator.evaluate import capability as cap_mod
+
+    frag_ep = "https://host/v1#frag-secret-99"
+    frag_stderr = f"connection failed for {frag_ep} (echoed frag-secret-99)"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=frag_stderr),
+    )
+    with pytest.raises(RuntimeError) as frag_exc:
+        cap_mod.run_agentic(
+            "evalscope",
+            frag_ep,
+            tmp_path / "frag_out",
+            tasks=["ifbench"],
+            model_name="fixture",
+            server={"model_id": "fixture", "args": [], "model": "fixture", "revision": None, "model_path": None},
+            run=lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=frag_stderr),
+        )
+    assert "frag-secret-99" not in str(frag_exc.value)
+    assert "https://host/v1" in str(frag_exc.value)
+
+    rc_frag = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "ifbench",
+        "--endpoint", frag_ep,
+    ])
+    assert rc_frag == 1
+    frag_io = capsys.readouterr()
+    frag_manifest = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    frag_event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert frag_event["status"] == "error"
+    for blob in (frag_event["details"]["error"], frag_io.err, frag_manifest):
+        assert "frag-secret-99" not in blob
+    assert "https://host/v1" in frag_event["details"]["error"]
 
 
 @pytest.mark.parametrize(

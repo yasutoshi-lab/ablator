@@ -402,3 +402,144 @@ def test_short_url_credentials_redacted_without_false_positives_and_agent_kwarg_
     assert json.loads(kw_flags[2].split("=", 1)[1]) == {"Authorization": "[REDACTED]", "X-Org": "[REDACTED]"}
     assert kw_flags[3] == "proxy_url=https://proxy.test/v1"
     assert kw_flags[4] == "temperature=0.0"
+
+
+def test_url_fragment_credentials_extracted_stripped_and_guarded():
+    """Issue #1504 round 7: URL fragment credentials are extracted, stripped in free-form text, and rejected by record guard."""
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_secret_text,
+    )
+
+    plain_url = "https://host/v1#frag-secret-1234"
+    oauth_url = "https://host/v1#access_token=fragtok99&token_type=bearer"
+    encoded_url = "https://host/v1#frag%2Denc+tok"
+    short_url = "https://host/v1#x9"
+
+    plain_secrets = extract_url_credentials(plain_url)
+    assert "frag-secret-1234" in plain_secrets
+
+    oauth_secrets = extract_url_credentials(oauth_url)
+    assert "access_token=fragtok99&token_type=bearer" in oauth_secrets
+    assert "fragtok99" in oauth_secrets
+    assert "bearer" not in oauth_secrets
+
+    encoded_secrets = extract_url_credentials(encoded_url)
+    for expected in ("frag%2Denc+tok", "frag-enc+tok", "frag-enc tok"):
+        assert expected in encoded_secrets
+
+    short_secrets = extract_url_credentials(short_url)
+    assert "x9" in short_secrets
+
+    # sanitize_secret_text strips URL fragments even without extra_secrets, preserves trailing punctuation & issue refs.
+    raw_err = (
+        f"request failed ({plain_url}), retry [{oauth_url}]; "
+        f"bearer auth rejected frag-secret-1234 and fragtok99 (issue #1504)."
+    )
+    redacted_no_extras = sanitize_secret_text(raw_err)
+    assert "(https://host/v1)," in redacted_no_extras
+    assert "[https://host/v1];" in redacted_no_extras
+    assert "#frag-secret-1234" not in redacted_no_extras
+    assert "#access_token=fragtok99" not in redacted_no_extras
+    assert "(issue #1504)." in redacted_no_extras
+
+    all_extras = [*plain_secrets, *oauth_secrets]
+    redacted_full = sanitize_secret_text(raw_err, extra_secrets=all_extras)
+    assert "frag-secret-1234" not in redacted_full
+    assert "fragtok99" not in redacted_full
+    assert "bearer auth rejected" in redacted_full
+    assert "(issue #1504)." in redacted_full
+    assert_no_secrets_in_record({"error": redacted_full}, extra_secrets=all_extras)
+
+    # Record guard rejects unredacted fragment credentials (including short #x9 with extras and OAuth fragment without).
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"error": f"failed calling {plain_url}"}, extra_secrets=plain_secrets)
+    with pytest.raises(RuntimeError, match="URL fragment credentials detected"):
+        assert_no_secrets_in_record({"error": f"failed calling {short_url}"}, extra_secrets=short_secrets)
+    with pytest.raises(RuntimeError, match="URL fragment credentials detected"):
+        assert_no_secrets_in_record({"error": f"failed calling {oauth_url}"})
+
+    # Benign documentation anchors without secret pairs are not rejected when no matching extra_secrets exist.
+    assert_no_secrets_in_record({"note": "see https://docs.example.com/guide#overview (issue #1504)"})
+
+
+def test_standalone_key_field_masked_without_benign_compound_key_false_positives():
+    """Issue #1504 round 7: standalone `key` field is masked in judge configs and --agent-kwarg, while benign *_key stay intact."""
+    import json
+
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+    )
+
+    judge_cfg = {
+        "model_id": "judge-m",
+        "key": "my-private-credential",
+        "KEY": "upper-private-credential",
+        "cache_key": "cache-abc",
+        "sort_key": "score",
+        "primary_key": "pk-1",
+        "chat_template_key": "default",
+        "nested": {"Key": "x9", "echo": "leaked my-private-credential"},
+    }
+
+    extracted = extract_secret_values_from_judge(judge_cfg)
+    for secret in ("my-private-credential", "upper-private-credential", "x9"):
+        assert secret in extracted
+    for benign in ("cache-abc", "score", "pk-1", "default"):
+        assert benign not in extracted
+
+    sanitized = sanitize_judge_record(judge_cfg, extra_secrets=extracted)
+    assert sanitized["key"] == "[REDACTED]"
+    assert sanitized["KEY"] == "[REDACTED]"
+    assert sanitized["nested"]["Key"] == "[REDACTED]"
+    assert "my-private-credential" not in sanitized["nested"]["echo"]
+    assert sanitized["cache_key"] == "cache-abc"
+    assert sanitized["sort_key"] == "score"
+    assert sanitized["primary_key"] == "pk-1"
+    assert sanitized["chat_template_key"] == "default"
+    assert_no_secrets_in_record(sanitized, extra_secrets=extracted)
+
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"key": "my-private-credential"}, extra_secrets=extracted)
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"key": "x9"}, extra_secrets=extracted)
+
+    # Judge JSON flag and --agent-kwarg mask standalone key while preserving benign *_key entries.
+    ns_judge = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "evalscope",
+        "--judge", json.dumps(judge_cfg),
+    ])
+    judge_flags = reproduce_mod.call_flags(ns_judge)
+    parsed_judge = json.loads(judge_flags["judge"])
+    assert parsed_judge["key"] == "[REDACTED]"
+    assert parsed_judge["KEY"] == "[REDACTED]"
+    assert parsed_judge["cache_key"] == "cache-abc"
+    assert parsed_judge["sort_key"] == "score"
+    assert "my-private-credential" not in yaml.safe_dump(judge_flags)
+
+    ns_harbor = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "harbor",
+        "--agent-kwarg", "key=my-private-credential",
+        "--agent-kwarg", "cache_key=cache-abc",
+        "--agent-kwarg", "sort_key=score",
+    ])
+    harbor_flags = reproduce_mod.call_flags(ns_harbor)
+    assert harbor_flags["agent_kwarg"] == [
+        "key=[REDACTED]",
+        "cache_key=cache-abc",
+        "sort_key=score",
+    ]
+    assert "my-private-credential" not in yaml.safe_dump(harbor_flags)
