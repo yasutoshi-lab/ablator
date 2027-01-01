@@ -23157,9 +23157,27 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         reference = reference_on_items(reference, heldout, len(recheck_prompts))
         # Remove stale `.gguf` and `gguf_recheck.json` files from any earlier export so a failed or partial rerun
         # can never certify or publish weights/rechecks left over from a previous edit (PR #1386 codex review).
+        if gguf_dir.is_symlink():
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "export-gguf",
+                status="error",
+                arm=getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm"),
+                call_flags=reproduce_mod.call_flags(args),
+                levels=levels,
+                measured=[],
+                unmeasured=list(levels),
+                recheck=gguf_dir.name,
+                hashes={},
+                source_bf16_digest=publish.saved_digest(manifest),
+                reason=f"refusing to write GGUF export into symlink directory {gguf_dir}",
+            )
+            print(f"REFUSED: {gguf_dir} is a symlink; refusing to write GGUF export through a symlink (issue #1503)")
+            return 1
         if gguf_dir.is_dir():
             for stale_gguf in sorted(gguf_dir.iterdir()):
-                if stale_gguf.is_file() and (
+                if (stale_gguf.is_file() or stale_gguf.is_symlink()) and (
                     stale_gguf.suffix.lower() == ".gguf" or stale_gguf.name == "gguf_recheck.json"
                 ):
                     stale_gguf.unlink(missing_ok=True)
@@ -23185,15 +23203,30 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
             if isinstance(name, str) and name.lower().endswith(".gguf")
         ]
         gguf_hashes: dict[str, str] = {}
-        if gguf_dir.is_dir():
+        if gguf_dir.is_dir() and not gguf_dir.is_symlink():
             for name in produced_names:
                 p = gguf_dir / name
-                if p.is_file() and p.stat().st_size > 0:
+                if p.is_file() and not p.is_symlink() and p.stat().st_size > 0:
                     gguf_hashes[name] = publish.hash_file(p)
+        expected_files = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
+        conversion_ok = (
+            all(name in gguf_hashes for name in expected_files)
+            and not results.get("failed_levels")
+            and results.get("ok") is not False
+        )
         recheck_file = gguf_dir / "gguf_recheck.json"
-        recheck_sha256 = publish.hash_file(recheck_file) if recheck_file.is_file() else None
-        extra_gguf_details = {"recheck_sha256": recheck_sha256} if recheck_sha256 is not None else {}
+        recheck_sha256 = (
+            publish.hash_file(recheck_file)
+            if recheck_file.is_file() and not recheck_file.is_symlink()
+            else None
+        )
+        extra_gguf_details: dict[str, object] = {}
+        if recheck_sha256 is not None:
+            extra_gguf_details["recheck_sha256"] = recheck_sha256
+        if results.get("failed_levels"):
+            extra_gguf_details["failed_levels"] = results["failed_levels"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
+                                  status=("ok" if conversion_ok else "error"),
                                   arm=getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm"),
                                   call_flags=reproduce_mod.call_flags(args),
                                   levels=levels, measured=results["levels_measured"],
@@ -23201,6 +23234,23 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                   hashes=gguf_hashes,
                                   source_bf16_digest=publish.saved_digest(manifest),
                                   **extra_gguf_details)
+        if not conversion_ok:
+            failed_levels = results.get("failed_levels")
+            printed_error = False
+            if isinstance(failed_levels, dict) and failed_levels:
+                for lvl, err_reason in failed_levels.items():
+                    print(f"FAILED ({lvl}): {err_reason}", file=sys.stderr)
+                printed_error = True
+            missing = [name for name in expected_files if name not in gguf_hashes]
+            if missing:
+                print(
+                    f"ERROR: GGUF conversion incomplete in {gguf_dir}; missing expected file(s): {', '.join(missing)}",
+                    file=sys.stderr,
+                )
+                printed_error = True
+            if not printed_error:
+                print(f"ERROR: GGUF conversion failed in {gguf_dir}", file=sys.stderr)
+            return 1
         print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
     elif args.quant_levels:
         # Levels named but no stage to make them: they stay in the record as unmeasured. A record that names
@@ -23297,14 +23347,20 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
 
     default_gguf_dir = run_dir / "artifacts-gguf"
     gguf_dir = Path(args.out) if getattr(args, "out", None) else default_gguf_dir
+    if gguf_dir.is_symlink():
+        print(f"REFUSED: output directory {gguf_dir} is a symlink; choose a non-symlink directory (issue #1503)",
+              file=sys.stderr)
+        return 2
     if gguf_dir.resolve() == artifacts_dir.resolve():
         print(f"INPUT ERROR: --out must be distinct from {artifacts_dir}", file=sys.stderr)
         return 2
     is_default_gguf_dir = gguf_dir.resolve() == default_gguf_dir.resolve()
+    event_name = "export-gguf" if is_default_gguf_dir else "convert-gguf"
+    event_arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
 
     if is_default_gguf_dir and gguf_dir.is_dir():
         for stale_gguf in sorted(gguf_dir.iterdir()):
-            if stale_gguf.is_file() and (
+            if (stale_gguf.is_file() or stale_gguf.is_symlink()) and (
                 stale_gguf.suffix.lower() == ".gguf" or stale_gguf.name == "gguf_recheck.json"
             ):
                 stale_gguf.unlink(missing_ok=True)
@@ -23338,11 +23394,26 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
                 imatrix=imatrix,
             )
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                event_name,
+                status="error",
+                arm=event_arm,
+                call_flags=reproduce_mod.call_flags(args),
+                out=str(gguf_dir),
+                levels=levels,
+                measured=[],
+                unmeasured=list(levels),
+                recheck=gguf_dir.name if is_default_gguf_dir else None,
+                hashes={},
+                source_bf16_digest=publish.saved_digest(manifest),
+                outtype=outtype,
+                reason=str(exc),
+            )
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         expected_files = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
-        produced_set = set(results.get("produced_files") or [])
-        conversion_ok = all(name in produced_set for name in expected_files)
     else:
         reason = (
             "recheck skipped (--skip-recheck)"
@@ -23362,12 +23433,29 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
                 recheck_skip_reason=reason,
             )
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                event_name,
+                status="error",
+                arm=event_arm,
+                call_flags=reproduce_mod.call_flags(args),
+                out=str(gguf_dir),
+                levels=levels,
+                measured=[],
+                unmeasured=list(levels),
+                recheck=gguf_dir.name if is_default_gguf_dir else None,
+                hashes={},
+                source_bf16_digest=publish.saved_digest(manifest),
+                outtype=outtype,
+                reason=str(exc),
+            )
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         if is_default_gguf_dir:
             with open(gguf_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
                 json.dump(results, f, ensure_ascii=False, indent=2)
-        conversion_ok = bool(results.get("ok"))
+        expected_files = [f"model-{outtype.lower()}.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
 
     produced_names = [
         Path(str(name)).name
@@ -23375,23 +23463,42 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
         if isinstance(name, str) and name.lower().endswith(".gguf")
     ]
     gguf_hashes: dict[str, str] = {}
-    if gguf_dir.is_dir():
+    if gguf_dir.is_dir() and not gguf_dir.is_symlink():
         for name in produced_names:
             p = gguf_dir / name
-            if p.is_file() and p.stat().st_size > 0:
+            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0:
                 gguf_hashes[name] = publish.hash_file(p)
+    produced_set = set(produced_names)
+    if run_recheck:
+        conversion_ok = (
+            all(name in produced_set and name in gguf_hashes for name in expected_files)
+            and not results.get("failed_levels")
+            and results.get("ok") is not False
+        )
+    else:
+        conversion_ok = (
+            bool(results.get("ok"))
+            and not results.get("failed_levels")
+            and all(name in gguf_hashes for name in expected_files)
+        )
     recheck_file = gguf_dir / "gguf_recheck.json"
-    recheck_sha256 = publish.hash_file(recheck_file) if recheck_file.is_file() else None
+    recheck_sha256 = (
+        publish.hash_file(recheck_file)
+        if recheck_file.is_file() and not recheck_file.is_symlink()
+        else None
+    )
     unmeasured = [lvl for lvl in levels if (results.get("levels") or {}).get(lvl, {}).get("status") == "unmeasured"]
-    extra_gguf_details: dict[str, Any] = {"outtype": outtype}
+    extra_gguf_details: dict[str, object] = {"outtype": outtype}
     if recheck_sha256 is not None:
         extra_gguf_details["recheck_sha256"] = recheck_sha256
-    event_name = "export-gguf" if is_default_gguf_dir else "convert-gguf"
+    if results.get("failed_levels"):
+        extra_gguf_details["failed_levels"] = results["failed_levels"]
     manifest_mod.append_event(
         run_dir,
         manifest,
         event_name,
-        arm=getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm"),
+        status=("ok" if conversion_ok else "error"),
+        arm=event_arm,
         call_flags=reproduce_mod.call_flags(args),
         out=str(gguf_dir),
         levels=levels,
@@ -23404,6 +23511,9 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
     )
     for name, digest in sorted(gguf_hashes.items()):
         print(f"wrote {gguf_dir / name} (sha256={digest})")
+    if results.get("failed_levels"):
+        for lvl, err_reason in results["failed_levels"].items():
+            print(f"FAILED ({lvl}): {err_reason}", file=sys.stderr)
     if is_default_gguf_dir and conversion_ok:
         print(f"GGUF artifacts ready in {gguf_dir}. To upload optionally: ablator publish --run-dir {run_dir} --gguf")
     return 0 if conversion_ok else 1

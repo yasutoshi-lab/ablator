@@ -494,6 +494,7 @@ def test_a_repo_the_run_could_not_list_is_named_as_not_read(tmp_path):
     artifacts.mkdir()
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
     # The hub holds a public repo, so the record names the visibility the hub answered, not the one asked for.
     api = FakeApi(private=False, commit="abc123", listed=None)
     assert publish.list_repo("org/derived", api) == []
@@ -504,7 +505,7 @@ def test_a_repo_the_run_could_not_list_is_named_as_not_read(tmp_path):
     assert result["hub"]["visibility_asked"] == "public"
     assert result["hub"]["visibility_read_from_the_hub"] == "public"
     assert result["hub"]["same_visibility"] is True
-    assert sorted(result["uploaded"]) == handed("config.json")
+    assert sorted(result["uploaded"]) == handed("config.json", "model.safetensors")
     assert result["sha256"][publish.REPO_CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
     assert result["sha256"]["config.json"] == publish.hash_file(config)
 
@@ -516,6 +517,7 @@ def test_a_repo_the_hub_holds_as_public_is_refused_before_the_first_upload(tmp_p
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
     api = FakeApi(private=False)
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(api, False), existing=None)
@@ -535,6 +537,7 @@ def test_the_files_the_hub_took_before_a_failure_are_kept(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
 
     class HalfApi(FakeApi):
         def upload_file(self, path_or_fileobj=None, path_in_repo=None, repo_id=None):
@@ -558,6 +561,7 @@ def test_the_hub_is_asked_for_the_visibility_the_call_named(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
 
     quiet = FakeApi(private=True)
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
@@ -585,6 +589,7 @@ def test_an_upload_the_hub_answered_nothing_to_is_not_reported_as_written(tmp_pa
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
     api = FakeApi(raises=OSError("the credentials cannot write the repo"))
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(api, False), existing=None)
@@ -593,7 +598,7 @@ def test_an_upload_the_hub_answered_nothing_to_is_not_reported_as_written(tmp_pa
     assert result["uploaded"] == []
     # The card was written on disk, so the record names which side the hub took.
     assert (tmp_path / publish.CARD_NAME).exists()
-    assert result["files_written_by_this_call"] == handed("config.json")
+    assert result["files_written_by_this_call"] == handed("config.json", "model.safetensors")
 
     partial = FakeApi(takes=["config.json"])
     took = publish.upload(tmp_path, "org/derived3", public=False, manifest=manifest(),
@@ -607,6 +612,7 @@ def test_the_commit_is_the_hubs_answer_not_a_value_this_call_assumed(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
     answered = FakeApi(commit=None)
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(answered, False), existing=None)
@@ -806,6 +812,7 @@ def test_a_refused_visibility_names_the_reason_the_command_reads(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
     api = FakeApi(private=False)
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(api, False), existing=None)
@@ -1411,9 +1418,9 @@ def test_auto_private_skips_safely_when_default_repo_already_has_content(tmp_pat
     assert ev3["status"] == "skipped" and ev3["details"]["hub"]["unauthorized"] is True
 
 
-def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_path, monkeypatch):
-    """PR #1386 codex review round 6 [P1]: failed/partial GGUF re-export clears stale `.gguf` files and never
-    certifies leftover weights from an earlier export."""
+def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_path, monkeypatch, capsys):
+    """PR #1386 codex review round 6 [P1] & issue #1503: failed/partial GGUF re-export clears stale `.gguf` files,
+    never certifies leftover weights from an earlier export, and returns nonzero on incomplete conversion."""
     from ablator import export as export_mod
     from ablator.artifacts import artifact_hashes
 
@@ -1444,9 +1451,12 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
         "export", "--model", "LiquidAI/LFM2.5-8B-A1B", "--run-dir", str(tmp_path),
         "--gguf", "--quant-levels", "Q4_K_M",
     ])
-    assert cli.cmd_export(args) == 0
+    assert cli.cmd_export(args) == 1
+    err1 = capsys.readouterr().err
+    assert "model-f16.gguf" in err1 and "model-q4_k_m.gguf" in err1
     ev = manifest_mod.load(tmp_path)["events"][-1]
     assert ev["event"] == "export-gguf"
+    assert ev["status"] == "error"
     assert ev["details"]["hashes"] == {}
     assert not stale.exists()
     assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is False
@@ -1464,7 +1474,9 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
 
     monkeypatch.setattr(export_mod, "export_and_recheck", _quantized_but_unmeasured)
     assert cli.cmd_export(args) == 0
+    capsys.readouterr()
     ev2 = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev2["status"] == "ok"
     assert (gguf_dir / "model-f16.gguf").is_file() and (gguf_dir / "model-q4_k_m.gguf").is_file()
     assert set(ev2["details"]["hashes"]) == {"model-f16.gguf", "model-q4_k_m.gguf"}
     assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is True
@@ -1480,8 +1492,11 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
         }
 
     monkeypatch.setattr(export_mod, "export_and_recheck", _partial_failed_quant)
-    assert cli.cmd_export(args) == 0
+    assert cli.cmd_export(args) == 1
+    err3 = capsys.readouterr().err
+    assert "model-q4_k_m.gguf" in err3
     ev3 = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev3["status"] == "error"
     assert set(ev3["details"]["hashes"]) == {"model-f16.gguf"}
     assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is False
 
@@ -1756,6 +1771,15 @@ def test_publish_cli_accepts_run_dir_without_model_and_matches_run_sh(tmp_path, 
 
     # 1. Verify the exact `[7] publish` command emitted by `run.sh --dry-run` parses cleanly with `cli.build_parser()`.
     rdir = records_dir(tmp_path)
+    proc_default = run_sh("--dry-run", MODEL, "--only", "publish", "--run-dir", rdir)
+    assert proc_default.returncode == 0, proc_default.stdout + proc_default.stderr
+    parsed_default = cli.build_parser().parse_args(shlex.split(commands(proc_default)["publish"].split("ablator ", 1)[1]))
+    assert parsed_default.fn is cli.cmd_publish
+    assert parsed_default.model is None
+    assert parsed_default.run_dir == rdir
+    assert parsed_default.auto_private is True
+
+    # Explicit `--repo` in `--publish-args` keeps strict gates instead of injecting `--auto-private` (issue #1503).
     proc = run_sh("--dry-run", MODEL, "--only", "publish", "--run-dir", rdir,
                   "--publish-args", "--repo someone/Custom-Repo")
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1766,7 +1790,7 @@ def test_publish_cli_accepts_run_dir_without_model_and_matches_run_sh(tmp_path, 
     assert parsed.fn is cli.cmd_publish
     assert parsed.model is None
     assert parsed.run_dir == rdir
-    assert parsed.auto_private is True
+    assert parsed.auto_private is False
     assert parsed.repo == "someone/Custom-Repo"
 
     # 2. Backward compatibility: explicitly passing `--model` is still accepted.
@@ -1804,3 +1828,274 @@ def test_publish_cli_accepts_run_dir_without_model_and_matches_run_sh(tmp_path, 
     assert pub_ev["event"] == "publish"
     assert pub_ev["status"] == "ok"
     assert pub_ev["details"]["repo"] == "someone/Qwen2.5-0.5B-Instruct-Abliterated"
+
+
+def test_artifact_check_fails_closed_on_stale_edit_and_failed_write(tmp_path, monkeypatch):
+    """Issue #1503: artifact_check (BF16 and GGUF, including under --auto-private) rejects stale artifacts
+    after a subsequent unsaved edit and rejects artifacts after a failed save/export write."""
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
+    hashes = artifact_hashes(artifacts)
+    bf16_digest = content_digest(hashes)
+
+    base_events = [
+        {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "main", "alpha_attn": 0.5}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"arm": "main", "hashes": hashes}},
+    ]
+    m_ok = manifest({"refusal_target": 0.05, "arm": "main"}, events=list(base_events))
+    m_ok["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    assert publish.artifact_check(tmp_path, m_ok)["passed"] is True
+
+    # A `not applied` edit changes no weights and must keep the artifact valid.
+    m_not_applied = {**m_ok, "events": [*base_events, {"event": "edit", "status": "not applied", "time": "t3", "details": {}}]}
+    assert publish.artifact_check(tmp_path, m_not_applied)["passed"] is True
+
+    # 1. Subsequent applied edit without `--save` makes artifacts/ stale -> refused even under --auto-private.
+    m_stale = {
+        **m_ok,
+        "edit": {"refusal_target": 0.05, "arm": "main", "alpha_attn": 0.9},
+        "events": [*base_events, {"event": "edit", "status": "ok", "time": "t3", "details": {"arm": "main", "alpha_attn": 0.9}}],
+    }
+    chk_stale = publish.artifact_check(tmp_path, m_stale)
+    assert chk_stale["passed"] is False and chk_stale["stale_artifact"] is True and chk_stale["could_not_read"] is False
+    assert publish.gates(tmp_path, m_stale, relaxed_private=True)["passed"] is False
+
+    write_manifest(tmp_path, m_stale)
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    assert cli.cmd_publish(argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)) == 1
+    assert manifest_mod.load(tmp_path)["events"][-1]["status"] == "refused"
+
+    # 2. Subsequent failed save/export write (measured partial sizes/hashes) -> refused even under --auto-private.
+    m_failed = {
+        **m_ok,
+        "events": [
+            *base_events,
+            {"event": "export", "status": "error", "time": "t3", "details": {"sizes": {"model.safetensors": 0}}},
+        ],
+    }
+    chk_failed = publish.artifact_check(tmp_path, m_failed)
+    assert chk_failed["passed"] is False and chk_failed["could_not_read"] is False
+    assert chk_failed["failed_write"]["event"] == "export"
+    assert publish.gates(tmp_path, m_failed, relaxed_private=True)["passed"] is False
+
+    write_manifest(tmp_path, m_failed)
+    assert cli.cmd_publish(argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)) == 1
+    assert manifest_mod.load(tmp_path)["events"][-1]["status"] == "refused"
+
+    # 3. GGUF artifact_check also fails closed on stale/failed BF16 even when artifacts/ is absent on disk.
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    q4 = gguf_dir / "model-q4_k_m.gguf"
+    q4.write_bytes(b"gguf-q4")
+    gguf_hashes = {"model-q4_k_m.gguf": publish.hash_file(q4)}
+    for child in list(artifacts.iterdir()):
+        child.unlink()
+    artifacts.rmdir()
+
+    m_gguf_stale_source = {
+        **m_ok,
+        "events": [
+            *base_events,
+            {"event": "edit", "status": "ok", "time": "t3", "details": {"arm": "main", "alpha_attn": 0.9}},
+            {"event": "export-gguf", "status": "ok", "time": "t4",
+             "details": {"arm": "main", "hashes": gguf_hashes, "source_bf16_digest": bf16_digest}},
+        ],
+    }
+    assert publish.artifact_check(tmp_path, m_gguf_stale_source, gguf=True)["passed"] is False
+
+    m_gguf_failed_bf16 = {
+        **m_ok,
+        "events": [
+            *base_events,
+            {"event": "export-gguf", "status": "ok", "time": "t3",
+             "details": {"arm": "main", "hashes": gguf_hashes, "source_bf16_digest": bf16_digest}},
+            {"event": "save", "status": "error", "time": "t4", "details": {"sizes": {"model.safetensors": 0}}},
+        ],
+    }
+    assert publish.artifact_check(tmp_path, m_gguf_failed_bf16, gguf=True)["passed"] is False
+
+
+def test_gguf_symlink_rejected_and_zero_weight_upload_refused(tmp_path):
+    """Issue #1503: symlinked .gguf files/dirs fail closed in artifact_check and upload, and upload() never
+    publishes a 0-weight repository regardless of whether weight files were previously present."""
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    # 1. Symlinked `.gguf` file matching recorded hash must be rejected by artifact_check(gguf=True) and upload().
+    external = tmp_path / "external.gguf"
+    external.write_bytes(b"external-gguf-payload")
+    ext_hash = publish.hash_file(external)
+
+    run_dir = tmp_path / "sym_run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
+    bf16_hashes = artifact_hashes(artifacts)
+    bf16_digest = content_digest(bf16_hashes)
+
+    gguf_dir = run_dir / "artifacts-gguf"
+    gguf_dir.mkdir()
+    (gguf_dir / "model-q4_k_m.gguf").symlink_to(external)
+
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": bf16_hashes}},
+        {"event": "export-gguf", "status": "ok", "time": "t3",
+         "details": {"hashes": {"model-q4_k_m.gguf": ext_hash}, "source_bf16_digest": bf16_digest}},
+    ])
+    write_manifest(run_dir, m)
+
+    chk = publish.artifact_check(run_dir, m, gguf=True)
+    assert chk["passed"] is False
+    assert chk["could_not_read"] is False
+    assert chk["unsafe_symlinks"] == ["model-q4_k_m.gguf"]
+    assert "model-q4_k_m.gguf" in chk["read_as"]
+
+    api = FakeApi()
+    res_sym = publish.upload(run_dir, "org/m-Abliterated-GGUF", public=False, manifest=m,
+                             hub=hub_for(api, False), existing=[], gguf=True)
+    assert res_sym["refused"] is True
+    assert api.took == []
+
+    # 2. Symlinked `artifacts-gguf` root directory must also fail closed before walking.
+    real_gguf = tmp_path / "real_gguf"
+    real_gguf.mkdir()
+    (real_gguf / "model-q4_k_m.gguf").write_bytes(b"external-gguf-payload")
+    sym_root_run = tmp_path / "sym_root_run"
+    sym_root_run.mkdir()
+    (sym_root_run / "artifacts-gguf").symlink_to(real_gguf)
+    write_manifest(sym_root_run, m)
+    chk_root = publish.artifact_check(sym_root_run, m, gguf=True)
+    assert chk_root["passed"] is False and chk_root["unsafe_symlinks"] == ["artifacts-gguf"]
+    res_root = publish.upload(sym_root_run, "org/m-Abliterated-GGUF", public=False, manifest=m,
+                              hub=hub_for(FakeApi(), False), existing=[], gguf=True)
+    assert res_root["refused"] is True
+
+    # 3. Fallback `.gguf` symlink inside `artifacts/` must also fail closed.
+    fb_run = tmp_path / "fb_sym_run"
+    fb_art = fb_run / "artifacts"
+    fb_art.mkdir(parents=True)
+    (fb_art / "model-q4_k_m.gguf").symlink_to(external)
+    m_fb = manifest(events=[
+        {"event": "save", "status": "ok", "time": "t1", "details": {"hashes": {"model-q4_k_m.gguf": ext_hash}}},
+    ])
+    chk_fb = publish.artifact_check(fb_run, m_fb, gguf=True)
+    assert chk_fb["passed"] is False and chk_fb["unsafe_symlinks"] == ["model-q4_k_m.gguf"]
+
+    # 4. Unconditional 0-weight refusal in upload(): artifacts/ with config.json only (had_weights=False).
+    empty_w_run = tmp_path / "zero_weights"
+    (empty_w_run / "artifacts").mkdir(parents=True)
+    (empty_w_run / "artifacts" / "config.json").write_text("{}", encoding="utf-8")
+    write_manifest(empty_w_run, manifest())
+    api_zero = FakeApi()
+    res_zero = publish.upload(empty_w_run, "org/m-Abliterated", public=False, manifest=manifest(),
+                              hub=hub_for(api_zero, False), existing=[])
+    assert res_zero["refused"] is True
+    assert "0-weight" in res_zero["reason"]
+    assert api_zero.took == []
+
+
+def test_convert_gguf_failure_records_error_status_and_blocks_gguf_publish(tmp_path, monkeypatch):
+    """Issue #1503: failed convert-gguf records status='error', is ignored by reproduce.export_gguf_replay_info,
+    and blocks publish --gguf even if an earlier export-gguf succeeded."""
+    from ablator import export as export_mod
+    from ablator import reproduce as reproduce_mod
+    from ablator.artifacts import artifact_hashes
+
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    run_dir = tmp_path / "run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-run-weights")
+    bf16_hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": bf16_hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(run_dir, m)
+
+    def _fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(f"gguf-{outtype}".encode())
+        return out_file
+
+    def _failing_quantize(src, out, level, llama_cpp, *, imatrix=None):
+        raise RuntimeError(f"quantization failed for {level}")
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", _fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", _failing_quantize)
+
+    # 1. Standalone failed `convert-gguf --skip-recheck`: returns 1, records status="error", reproduce returns None.
+    args_fail = cli.build_parser().parse_args([
+        "convert-gguf", "--run-dir", str(run_dir), "--quant-levels", "Q4_K_M",
+        "--skip-recheck", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_fail) == 1
+    loaded = manifest_mod.load(run_dir)
+    ev_fail = loaded["events"][-1]
+    assert ev_fail["event"] == "export-gguf"
+    assert ev_fail["status"] == "error"
+    assert "Q4_K_M" in ev_fail["details"]["failed_levels"]
+    assert reproduce_mod.export_gguf_replay_info(loaded) is None
+    assert publish.artifact_check(run_dir, loaded, gguf=True)["passed"] is False
+
+    # 2. Succeed once, then fail a subsequent convert-gguf: publish --gguf must NOT fall back to older ok event.
+    monkeypatch.setattr(
+        export_mod,
+        "quantize",
+        lambda src, out, level, llama_cpp, *, imatrix=None: (out.write_bytes(f"gguf-{level}".encode()), out)[1],
+    )
+    assert cli.cmd_convert_gguf(args_fail) == 0
+    loaded_ok = manifest_mod.load(run_dir)
+    assert loaded_ok["events"][-1]["status"] == "ok"
+    assert publish.artifact_check(run_dir, loaded_ok, gguf=True)["passed"] is True
+
+    # Snapshot the valid GGUF files from the ok run, then run a failing convert-gguf and restore files to verify
+    # publish still refuses solely based on the trailing status="error" export-gguf event.
+    gguf_dir = run_dir / "artifacts-gguf"
+    saved_q4 = (gguf_dir / "model-q4_k_m.gguf").read_bytes()
+    monkeypatch.setattr(export_mod, "quantize", _failing_quantize)
+    assert cli.cmd_convert_gguf(args_fail) == 1
+    (gguf_dir / "model-q4_k_m.gguf").write_bytes(saved_q4)
+
+    loaded_after_fail = manifest_mod.load(run_dir)
+    assert loaded_after_fail["events"][-1]["status"] == "error"
+    chk_after = publish.artifact_check(run_dir, loaded_after_fail, gguf=True)
+    assert chk_after["passed"] is False and chk_after["could_not_read"] is False
+    assert "failed" in chk_after["read_as"]
+    assert publish.gguf_recheck_gate(run_dir, loaded_after_fail)["passed"] is False
+    assert publish.gates(run_dir, loaded_after_fail, relaxed_private=True, gguf=True)["passed"] is False
+
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    pub_args = argparse.Namespace(run_dir=str(run_dir), repo=None, public=False, auto_private=True, gguf=True, arm=None)
+    assert cli.cmd_publish(pub_args) == 1
+    assert manifest_mod.load(run_dir)["events"][-1]["status"] == "refused"
+
+    # 3. `convert-gguf` with recheck enabled (`export_and_recheck` partial failure) also returns 1 & status="error".
+    def _partial_recheck(art_dir, g_dir, prompts, **kwargs):
+        g_dir.mkdir(parents=True, exist_ok=True)
+        (g_dir / "model-f16.gguf").write_bytes(b"gguf-f16")
+        return {"levels": {"Q4_K_M": {"status": "unmeasured"}}, "levels_measured": [], "produced_files": ["model-f16.gguf"]}
+
+    monkeypatch.setattr(export_mod, "export_and_recheck", _partial_recheck)
+    args_recheck_fail = cli.build_parser().parse_args([
+        "convert-gguf", "--run-dir", str(run_dir), "--quant-levels", "Q4_K_M", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_recheck_fail) == 1
+    ev_recheck_fail = manifest_mod.load(run_dir)["events"][-1]
+    assert ev_recheck_fail["event"] == "export-gguf" and ev_recheck_fail["status"] == "error"

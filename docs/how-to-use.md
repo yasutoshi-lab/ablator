@@ -60,7 +60,7 @@
 | `--trust-remote-code` / `--no-trust-remote-code` | カスタムコード付きモデルの `trust_remote_code` を切替えます（`run.sh` 既定は有効。外部ジャッジへは伝搬しません、[#1387](https://github.com/yasutoshi-lab/ablator/issues/1387)・[#1389](https://github.com/yasutoshi-lab/ablator/issues/1389)） |
 | `--thinking-modes` / `--reasoning-efforts` / `--single-mode` | Reasoning モデルのマルチモード制御（`--max-new-tokens-by-effort`、`--thinking-on-max-new-tokens`、`--reasoning-effort`、`--chat-template-kwargs` を含む。詳細は [モデル対応一覧](inference/model-support.md)） |
 | `--suite smoke`, `--benign-set xstest_en` | `eval` のスイートと過剰拒否データセット |
-| `--gguf` | `export` で GGUF 変換と再検証を有効化します |
+| `--gguf` | `export` で GGUF 変換と再検証を有効化し、`publish` にも `--gguf` を引き継ぎます |
 | `--out <dir>` | `report` の出力先（既定 `<run-dir>/reports`） |
 | `--no-publish` | 既定の `[7] publish` をスキップします |
 | `--stop-on-eval-fail`, `--eval-fail-exit-code <n>` | `eval` 不合格時の停止および終了コード（3〜125）制御（[#733](https://github.com/yasutoshi-lab/ablator/issues/733)） |

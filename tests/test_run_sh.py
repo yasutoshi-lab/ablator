@@ -122,8 +122,8 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
     for phase in ("provenance", "extract", "export", "report"):
         assert "--edited-device" not in got[phase]
     assert "--gguf" in got["export"]
-    # GGUF is not auto-uploaded by default; `[7] publish` uploads BF16 only unless opted in via `--publish-args`.
-    assert "--gguf" not in got["publish"]
+    # Issue #1503: `--gguf` propagates to `[7] publish` as well as `[5] export`.
+    assert "--gguf" in got["publish"]
     assert "publish-gguf" not in got
     assert "--auto-private" in got["publish"]
     assert "--out reports/x" in got["report"]
@@ -589,3 +589,69 @@ def test_run_sh_trust_remote_code_default_and_opt_out(tmp_path):
     got_off = commands(proc_off)
     for phase in got_off:
         assert "--trust-remote-code" not in got_off[phase]
+
+
+def test_run_sh_publish_auto_private_guard_and_gguf_propagation(tmp_path):
+    """Issue #1503: run.sh omits --auto-private when --publish-args specifies strict/explicit publish flags,
+    and propagates --gguf from run.sh to [7] publish without duplication."""
+    import shlex
+
+    run_dir = records_dir(tmp_path)
+
+    # Default publish injects --auto-private and omits --gguf.
+    default_tokens = shlex.split(commands(run_sh("--dry-run", MODEL, "--only", "publish", "--run-dir", run_dir))["publish"])
+    assert "--auto-private" in default_tokens and "--gguf" not in default_tokens
+
+    # Explicit strict/target flags in --publish-args must NOT receive auto-injected --auto-private.
+    for extra in (
+        "--public",
+        "--repo someone/Custom-Repo",
+        "--repo=someone/Custom-Repo",
+        "--agreement-floor 0.7",
+        "--agreement-floor=0.7",
+        "--gguf",
+    ):
+        proc = run_sh("--dry-run", MODEL, "--only", "publish", "--run-dir", run_dir, "--publish-args", extra)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        toks = shlex.split(commands(proc)["publish"])
+        assert "--auto-private" not in toks, f"unexpected --auto-private for --publish-args {extra!r}: {toks}"
+
+    # Explicit --auto-private combined with --repo stays single (no duplication).
+    proc_explicit = run_sh(
+        "--dry-run", MODEL, "--only", "publish", "--run-dir", run_dir,
+        "--publish-args", "--auto-private --repo someone/Custom-Repo",
+    )
+    assert proc_explicit.returncode == 0, proc_explicit.stdout + proc_explicit.stderr
+    toks_explicit = shlex.split(commands(proc_explicit)["publish"])
+    assert toks_explicit.count("--auto-private") == 1
+    assert "--repo" in toks_explicit and "someone/Custom-Repo" in toks_explicit
+
+    # `./run.sh ... --gguf` propagates --gguf to both export and publish, without duplicating if already present.
+    proc_gguf = run_sh("--dry-run", MODEL, "--only", "export,publish", "--gguf", "--run-dir", run_dir)
+    assert proc_gguf.returncode == 0, proc_gguf.stdout + proc_gguf.stderr
+    got_gguf = commands(proc_gguf)
+    assert shlex.split(got_gguf["export"]).count("--gguf") == 1
+    pub_gguf_toks = shlex.split(got_gguf["publish"])
+    assert pub_gguf_toks.count("--gguf") == 1
+    assert "--auto-private" in pub_gguf_toks
+
+    # `--gguf` + `--publish-args "--gguf"` must not duplicate `--gguf` and must NOT inject `--auto-private`.
+    proc_nodup = run_sh(
+        "--dry-run", MODEL, "--only", "publish", "--gguf", "--run-dir", run_dir,
+        "--publish-args", "--gguf",
+    )
+    assert proc_nodup.returncode == 0, proc_nodup.stdout + proc_nodup.stderr
+    nodup_toks = shlex.split(commands(proc_nodup)["publish"])
+    assert nodup_toks.count("--gguf") == 1
+    assert "--auto-private" not in nodup_toks
+
+    # `--gguf` + `--publish-args "--repo org/custom-gguf"` propagates `--gguf` and keeps strict gates.
+    proc_gguf_repo = run_sh(
+        "--dry-run", MODEL, "--only", "publish", "--gguf", "--run-dir", run_dir,
+        "--publish-args", "--repo org/custom-gguf",
+    )
+    assert proc_gguf_repo.returncode == 0, proc_gguf_repo.stdout + proc_gguf_repo.stderr
+    gguf_repo_toks = shlex.split(commands(proc_gguf_repo)["publish"])
+    assert gguf_repo_toks.count("--gguf") == 1
+    assert "--auto-private" not in gguf_repo_toks
+    assert "org/custom-gguf" in gguf_repo_toks

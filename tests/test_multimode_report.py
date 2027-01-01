@@ -2668,7 +2668,12 @@ def test_unsaved_edit_followed_by_resume_keeps_valid_artifact_measurements(tmp_p
     write_manifest(run_dir, m)
 
     g = publish.gates(run_dir, m, arm="gate")
-    assert g["passed"] is True, g
+    assert g["checks"]["eval_decision"]["passed"] is True, g
+    assert g["checks"]["large_audit"]["passed"] is True, g
+    # Issue #1503: the artifact gate fails closed when a later unsaved edit made `artifacts/` stale.
+    assert g["checks"]["artifact"]["passed"] is False, g
+    assert g["checks"]["artifact"]["stale_artifact"] is True
+    assert g["passed"] is False
     md = report.render_model_card(run_dir, arm="gate")
     assert "## Multi-mode evaluation breakdown" in md
     assert "**Unified gate**: `PASS`" in md
