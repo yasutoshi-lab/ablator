@@ -1156,6 +1156,39 @@ def test_verify_vllm_record_verifies_launch_parameters_only_max_model_len_agains
 
     parsed = serve.verify_vllm_record_fields(base_data, recorded, path="vllm.json")
     assert parsed["expected_max_model_len"] == 1024
+    assert parsed["require_max_model_len"] is True
+
+    # Live server omitting max_model_len (or reporting None) must fail closed when only launch_parameters supplies it.
+    for unconfirmed_entry in (
+        {"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B"},
+        {"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": None},
+    ):
+        with pytest.raises(ValueError, match="did not report max_model_len"):
+            serve.verify_vllm_record(
+                base_data,
+                recorded,
+                path="vllm.json",
+                endpoint="http://127.0.0.1:8000/v1",
+                fetch_models=lambda _ep, entry=unconfirmed_entry: [entry],
+            )
+
+    # Corroborated --max-model-len in server_args does not require live max_model_len when omitted.
+    recorded_with_flag = [*recorded, "--max-model-len", "1024"]
+    parsed_with_flag = serve.verify_vllm_record_fields(
+        {**base_data, "server_args": shlex.join(recorded_with_flag)},
+        recorded_with_flag,
+        path="vllm.json",
+    )
+    assert parsed_with_flag["require_max_model_len"] is False
+    verified_flag = serve.verify_vllm_record(
+        {**base_data, "server_args": shlex.join(recorded_with_flag)},
+        recorded_with_flag,
+        path="vllm.json",
+        endpoint="http://127.0.0.1:8000/v1",
+        fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B"}],
+    )
+    assert verified_flag is not None
+    assert verified_flag["id"] == "Qwen/Qwen4-27B"
 
     # Live server reporting higher max_model_len=4096 must fail verification (cannot silently suppress QSA warning).
     with pytest.raises(ValueError, match="max_model_len=4096"):

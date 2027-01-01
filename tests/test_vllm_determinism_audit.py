@@ -1126,6 +1126,17 @@ def test_read_server_record_preserves_launch_parameters_for_agentic_qsa_audit(tm
         "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_lp_stale_low),
     ]) == 1
 
+    # Omitting max_model_len from live /v1/models must also fail closed for launch_parameters-only records.
+    monkeypatch.setattr(
+        cli,
+        "live_server_model_entries",
+        lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B"}],
+    )
+    assert cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_lp_stale_low),
+    ]) == 1
+
     # Once live server matches launch_parameters.max_model_len=2052, it succeeds and records QSA risk
     monkeypatch.setattr(
         cli,

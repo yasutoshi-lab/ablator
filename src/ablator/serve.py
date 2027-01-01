@@ -2219,6 +2219,7 @@ def verify_vllm_models(
     expected_revision: str | None = None,
     is_local: bool | None = None,
     expected_max_model_len: int | None = None,
+    require_max_model_len: bool = False,
     endpoint: str = "",
     source_label: str = "the server record",
 ) -> dict[str, Any]:
@@ -2269,22 +2270,30 @@ def verify_vllm_models(
                 f"but {source_label} names local weights with no git revision"
             )
 
-    if expected_max_model_len is not None and matched.get("max_model_len") is not None:
-        if isinstance(matched["max_model_len"], bool):
-            raise ValueError(
-                f"the server{where} reported non-integer max_model_len {matched['max_model_len']!r}"
-            )
-        try:
-            live_max_len = int(matched["max_model_len"])
-        except (TypeError, ValueError):
-            raise ValueError(
-                f"the server{where} reported non-integer max_model_len {matched['max_model_len']!r}"
-            ) from None
-        if live_max_len != int(expected_max_model_len):
-            raise ValueError(
-                f"the server{where} reports max_model_len={live_max_len}, "
-                f"not the max_model_len={expected_max_model_len} {source_label} names"
-            )
+    if expected_max_model_len is not None:
+        live_max_len_raw = matched.get("max_model_len")
+        if live_max_len_raw is None:
+            if require_max_model_len:
+                raise ValueError(
+                    f"the server{where} did not report max_model_len on /v1/models, "
+                    f"so max_model_len={expected_max_model_len} from {source_label} could not be confirmed"
+                )
+        else:
+            if isinstance(live_max_len_raw, bool):
+                raise ValueError(
+                    f"the server{where} reported non-integer max_model_len {live_max_len_raw!r}"
+                )
+            try:
+                live_max_len = int(live_max_len_raw)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"the server{where} reported non-integer max_model_len {live_max_len_raw!r}"
+                ) from None
+            if live_max_len != int(expected_max_model_len):
+                raise ValueError(
+                    f"the server{where} reports max_model_len={live_max_len}, "
+                    f"not the max_model_len={expected_max_model_len} {source_label} names"
+                )
 
     if matched.get("quantization") not in (None, "", False):
         raise ValueError(
@@ -3563,6 +3572,7 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
         )
 
     expected_max_len: int | None = None
+    require_max_model_len = False
     if recorded_max_len_raw is not None:
         try:
             expected_max_len = int(recorded_max_len_raw)
@@ -3586,6 +3596,7 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
                 )
             if expected_max_len is None:
                 expected_max_len = lp_max_len
+                require_max_model_len = True
 
     expected_model = record_model or source_repo or recorded_model_flag
     expected_id = recorded_served or record_served or expected_model
@@ -3616,6 +3627,7 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
         "expected_revision": expected_git_rev,
         "is_local": is_local,
         "expected_max_model_len": expected_max_len,
+        "require_max_model_len": require_max_model_len,
     }
 
 
@@ -3638,6 +3650,7 @@ def verify_vllm_live(
         expected_revision=parsed.get("expected_revision"),
         is_local=parsed.get("is_local"),
         expected_max_model_len=parsed.get("expected_max_model_len"),
+        require_max_model_len=bool(parsed.get("require_max_model_len", False)),
         endpoint=endpoint,
         source_label=path,
     )
