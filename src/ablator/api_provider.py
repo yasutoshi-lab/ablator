@@ -186,6 +186,7 @@ _URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
     "cookie",
 })
 _URL_QUERY_PAIR_RE = re.compile(r"([?&])([^=&\s#\"'<>]+)=([^&\s#\"'<>]+)")
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
@@ -378,7 +379,9 @@ def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
 
 def _is_secret_url_query_key(key: str) -> bool:
     """Return True when a URL query parameter name indicates a credential or secret value."""
-    raw = str(key or "").strip()
+    from urllib.parse import unquote_plus
+
+    raw = unquote_plus(str(key or "")).strip()
     if not raw:
         return False
     split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
@@ -449,6 +452,13 @@ def assert_no_secrets_in_record(
             raise RuntimeError(
                 f"REFUSED to write record: URL credentials detected in field {loc} (issue #1504)"
             )
+        for match in _URL_QUERY_PAIR_RE.finditer(text):
+            if _is_secret_url_query_key(match.group(2)):
+                val = match.group(3).rstrip(".,;:)}")
+                if val and not _REDACTED_PLACEHOLDER_RE.fullmatch(val):
+                    raise RuntimeError(
+                        f"REFUSED to write record: URL query credentials detected in field {loc} (issue #1504)"
+                    )
 
 
 def sanitize_url_without_credentials(url: str) -> str:
@@ -461,9 +471,29 @@ def sanitize_url_without_credentials(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
 
 
+def sanitize_url_preserving_non_secret_query(url: str) -> str:
+    """Strip userinfo, fragment, and secret query params from a URL while preserving non-secret query params (#1504)."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    raw = str(url or "").strip()
+    parts = urlsplit(raw)
+    if not parts.scheme:
+        return raw
+    clean_netloc = parts.netloc.rsplit("@", 1)[-1]
+    if not parts.query:
+        return urlunsplit((parts.scheme, clean_netloc, parts.path, "", ""))
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not _is_secret_url_query_key(k) and not _SECRET_VALUE_RE.search(v)
+    ]
+    clean_query = urlencode(sorted(kept), doseq=False) if kept else ""
+    return urlunsplit((parts.scheme, clean_netloc, parts.path, clean_query, ""))
+
+
 def extract_url_credentials(url: str | None) -> list[str]:
     """Extract non-trivial secret substrings (userinfo, password, credential query values) from a URL."""
-    from urllib.parse import parse_qsl, unquote, urlsplit
+    from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
     raw = str(url or "").strip()
     if not raw or "://" not in raw:
@@ -472,15 +502,23 @@ def extract_url_credentials(url: str | None) -> list[str]:
     found: list[str] = []
     if "@" in parts.netloc:
         userinfo = parts.netloc.rsplit("@", 1)[0]
-        if len(userinfo) >= 8:
-            found.append(userinfo)
+        for candidate in (userinfo, unquote(userinfo)):
+            if len(candidate) >= 8:
+                found.append(candidate)
         if parts.password:
-            if len(parts.password) >= 8:
-                found.append(parts.password)
-            decoded_pw = unquote(parts.password)
-            if decoded_pw != parts.password and len(decoded_pw) >= 8:
-                found.append(decoded_pw)
+            for candidate in (parts.password, unquote(parts.password)):
+                if len(candidate) >= 8:
+                    found.append(candidate)
     if parts.query:
+        for raw_pair in parts.query.split("&"):
+            if not raw_pair or "=" not in raw_pair:
+                continue
+            raw_k, raw_v = raw_pair.split("=", 1)
+            if not raw_v or not _is_secret_url_query_key(raw_k):
+                continue
+            for candidate in (raw_v, unquote(raw_v), unquote_plus(raw_v)):
+                if len(candidate) >= 8:
+                    found.append(candidate)
         for qk, qv in parse_qsl(parts.query, keep_blank_values=False):
             if _is_secret_url_query_key(qk) and len(qv) >= 8:
                 found.append(qv)
@@ -531,41 +569,78 @@ def sanitize_judge_record(
     judge: Any,
     *,
     environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+    preserve_non_secret_query: bool = False,
 ) -> Any:
-    """Return a copy of a judge configuration with all credentials, secret fields, headers, and URL secrets masked."""
+    """Return a copy of a judge/config structure with all credentials, secret fields, headers, and URL secrets masked."""
     if judge is None:
         return None
     if isinstance(judge, Mapping):
-        out: dict[str, Any] = {}
+        out: dict[Any, Any] = {}
         for k, v in judge.items():
             key_str = str(k)
+            out_key: Any = sanitize_secret_text(k, environ=environ, extra_secrets=extra_secrets) if isinstance(k, str) else k
             if _HEADERS_KEY_RE.search(key_str):
                 if isinstance(v, Mapping):
-                    out[key_str] = {
-                        sanitize_secret_text(str(hk), environ=environ): (
-                            "[REDACTED]" if hv not in (None, "") else hv
-                        )
+                    out[out_key] = {
+                        (
+                            sanitize_secret_text(hk, environ=environ, extra_secrets=extra_secrets)
+                            if isinstance(hk, str)
+                            else hk
+                        ): ("[REDACTED]" if hv not in (None, "") else hv)
                         for hk, hv in v.items()
                     }
                 elif v not in (None, "", False):
-                    out[key_str] = "[REDACTED]"
+                    out[out_key] = "[REDACTED]"
                 else:
-                    out[key_str] = v
+                    out[out_key] = v
             elif _JUDGE_SECRET_KEY_RE.search(key_str) and not _SAFE_TOKEN_KEY_RE.match(key_str):
                 if v is None or isinstance(v, bool) or v == "":
-                    out[key_str] = v
+                    out[out_key] = v
                 else:
-                    out[key_str] = "[REDACTED]"
+                    out[out_key] = "[REDACTED]"
             else:
-                out[key_str] = sanitize_judge_record(v, environ=environ)
+                out[out_key] = sanitize_judge_record(
+                    v,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=preserve_non_secret_query,
+                )
         return out
     if isinstance(judge, (list, tuple)):
-        return [sanitize_judge_record(item, environ=environ) for item in judge]
+        return [
+            sanitize_judge_record(
+                item,
+                environ=environ,
+                extra_secrets=extra_secrets,
+                preserve_non_secret_query=preserve_non_secret_query,
+            )
+            for item in judge
+        ]
     if isinstance(judge, str):
         stripped = judge.strip()
         if _FULL_URL_RE.match(stripped):
-            return sanitize_secret_text(sanitize_url_without_credentials(stripped), environ=environ)
-        return sanitize_secret_text(judge, environ=environ)
+            cleaned_url = (
+                sanitize_url_preserving_non_secret_query(stripped)
+                if preserve_non_secret_query
+                else sanitize_url_without_credentials(stripped)
+            )
+            return sanitize_secret_text(cleaned_url, environ=environ, extra_secrets=extra_secrets)
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                scrubbed_parsed = sanitize_judge_record(
+                    parsed,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=preserve_non_secret_query,
+                )
+                if scrubbed_parsed != parsed:
+                    return json.dumps(scrubbed_parsed, ensure_ascii=False)
+        return sanitize_secret_text(judge, environ=environ, extra_secrets=extra_secrets)
     return judge
 
 

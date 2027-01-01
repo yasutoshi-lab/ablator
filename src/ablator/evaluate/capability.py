@@ -1927,9 +1927,13 @@ def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: d
                            agent_kwargs: dict[str, Any] | None,
                            eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    from ..api_provider import sanitize_url_without_credentials
+    from ..api_provider import sanitize_url_preserving_non_secret_query
 
-    safe_endpoint = sanitize_url_without_credentials(model_endpoint) if isinstance(model_endpoint, str) else model_endpoint
+    safe_endpoint = (
+        sanitize_url_preserving_non_secret_query(model_endpoint)
+        if isinstance(model_endpoint, str)
+        else model_endpoint
+    )
     out: dict[str, Any] = {"endpoint": safe_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
                            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
                            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
@@ -1970,11 +1974,19 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
-    from ..api_provider import sanitize_url_without_credentials
+    from ..api_provider import sanitize_url_preserving_non_secret_query
 
     job_base_url = job_agent.get("base_url")
-    safe_job_url = sanitize_url_without_credentials(job_base_url) if isinstance(job_base_url, str) else job_base_url
-    safe_call_url = sanitize_url_without_credentials(model_endpoint) if isinstance(model_endpoint, str) else model_endpoint
+    safe_job_url = (
+        sanitize_url_preserving_non_secret_query(job_base_url)
+        if isinstance(job_base_url, str)
+        else job_base_url
+    )
+    safe_call_url = (
+        sanitize_url_preserving_non_secret_query(model_endpoint)
+        if isinstance(model_endpoint, str)
+        else model_endpoint
+    )
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
         ("dataset", dataset.get("name") if len(datasets) == 1 else [d.get("name") for d in datasets],
@@ -2254,6 +2266,164 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.scrub.{os.urandom(4).hex()}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _scrub_retained_config_file(
+    path: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> bool:
+    """Scrub credentials in-place from one retained JSON/YAML harness artifact file (#1504)."""
+    from ..api_provider import sanitize_judge_record, sanitize_secret_text
+
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            cleaned_text = sanitize_secret_text(raw_text, environ=environ, extra_secrets=extra_secrets)
+            if cleaned_text != raw_text:
+                _atomic_write_text(path, cleaned_text)
+                return True
+            return False
+        scrubbed = sanitize_judge_record(
+            data,
+            environ=environ,
+            extra_secrets=extra_secrets,
+            preserve_non_secret_query=True,
+        )
+        if scrubbed != data:
+            _atomic_write_text(path, json.dumps(scrubbed, ensure_ascii=False, indent=2))
+            return True
+        return False
+    if suffix in (".yaml", ".yml"):
+        try:
+            data = yaml.safe_load(raw_text)
+        except yaml.YAMLError:
+            cleaned_text = sanitize_secret_text(raw_text, environ=environ, extra_secrets=extra_secrets)
+            if cleaned_text != raw_text:
+                _atomic_write_text(path, cleaned_text)
+                return True
+            return False
+        scrubbed = sanitize_judge_record(
+            data,
+            environ=environ,
+            extra_secrets=extra_secrets,
+            preserve_non_secret_query=True,
+        )
+        if scrubbed != data:
+            _atomic_write_text(
+                path,
+                yaml.safe_dump(scrubbed, sort_keys=False, allow_unicode=True),
+            )
+            return True
+        return False
+    return False
+
+
+def _scrub_retained_harness_configs(
+    root_dir: Path,
+    *,
+    runner: str,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504)."""
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return
+    root_resolved = root.resolve()
+
+    def _is_within_root(candidate: Path) -> bool:
+        if candidate.is_symlink():
+            return False
+        try:
+            return candidate.resolve().is_relative_to(root_resolved)
+        except OSError:
+            return False
+
+    targets: list[Path] = []
+    if runner == "harbor":
+        top_cfg = root / "config.json"
+        if top_cfg.is_file() and _is_within_root(top_cfg):
+            targets.append(top_cfg)
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            if not child.is_dir() or not _is_within_root(child):
+                continue
+            if not (STAMP_RE.match(child.name) or (child / "config.json").is_file()):
+                continue
+            for name in ("config.json", "result.json"):
+                p = child / name
+                if p.is_file() and _is_within_root(p):
+                    targets.append(p)
+            try:
+                grandchildren = sorted(child.iterdir())
+            except OSError:
+                grandchildren = []
+            for trial_dir in grandchildren:
+                if not trial_dir.is_dir() or not _is_within_root(trial_dir):
+                    continue
+                for name in ("config.json", "result.json"):
+                    p = trial_dir / name
+                    if p.is_file() and _is_within_root(p):
+                        targets.append(p)
+    elif runner == "evalscope":
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            current, depth = stack.pop()
+            configs_dir = current / "configs"
+            if configs_dir.is_dir() and _is_within_root(configs_dir):
+                try:
+                    cfg_files = sorted(configs_dir.iterdir())
+                except OSError:
+                    cfg_files = []
+                for cfg in cfg_files:
+                    if (
+                        cfg.is_file()
+                        and cfg.suffix.lower() in (".yaml", ".yml", ".json")
+                        and _is_within_root(cfg)
+                    ):
+                        targets.append(cfg)
+            if depth >= 3:
+                continue
+            try:
+                subdirs = sorted(current.iterdir())
+            except OSError:
+                subdirs = []
+            for sub in subdirs:
+                if not sub.is_dir() or not _is_within_root(sub) or sub.name == "configs":
+                    continue
+                if (
+                    STAMP_RE.match(sub.name)
+                    or sub.name.startswith("repeat_")
+                    or sub.name.startswith("repeats_")
+                    or sub.name.startswith(".evalscope-repeats-")
+                ):
+                    stack.append((sub, depth + 1))
+
+    for target in targets:
+        _scrub_retained_config_file(target, environ=environ, extra_secrets=extra_secrets)
 
 
 def run_agentic(
@@ -2724,7 +2894,7 @@ def run_agentic(
     judge_secrets = extract_secret_values_from_judge(judge)
     endpoint_secrets = extract_url_credentials(model_endpoint)
     extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets]))
-    persisted_judge = sanitize_judge_record(judge)
+    persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
     safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
 
     if provider is not None:
@@ -2794,6 +2964,13 @@ def run_agentic(
                         "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
                         "evalscope or Harbor into the environment first."
                     )
+                finally:
+                    _scrub_retained_harness_configs(
+                        repeat_work_dir,
+                        runner=runner,
+                        environ=launch_env,
+                        extra_secrets=extra_secrets,
+                    )
                 per_repeat_elapsed.append(time.monotonic() - rep_started)
                 if rep_proc.returncode != 0:
                     safe_stderr = sanitize_secret_text(
@@ -2847,6 +3024,13 @@ def run_agentic(
                 if session:
                     harbor_session_end(out_dir, session, time.monotonic() - started,
                                        proc.returncode if proc is not None else "interrupted")
+                if runner in ("harbor", "evalscope"):
+                    _scrub_retained_harness_configs(
+                        out_dir,
+                        runner=runner,
+                        environ=launch_env,
+                        extra_secrets=extra_secrets,
+                    )
             if proc.returncode != 0:
                 safe_stderr = sanitize_secret_text(
                     (getattr(proc, "stderr", "") or "")[-4000:],

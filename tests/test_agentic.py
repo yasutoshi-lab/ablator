@@ -623,3 +623,257 @@ def test_cmd_agentic_non_secret_query_param_matching_model_name_succeeds(monkeyp
     latest = json.loads((run_dir / "agentic" / "base" / "agentic_evalscope.json").read_text(encoding="utf-8"))
     assert latest["model_id"] == "gpt-4o-2024-10-01"
     assert latest["model_endpoint"] == "https://example.openai.azure.com/v1"
+
+
+def test_harbor_resume_preserves_non_secret_query_and_scrubs_retained_harness_configs(
+    monkeypatch, tmp_path, capsys,
+):
+    """Issue #1504 round 2: Harbor resume compares non-secret query params (e.g. api-version) while ignoring
+    credentials, and retained Harbor/EvalScope config files are scrubbed on disk across success and error paths."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    # 1. Harbor resume detects non-secret query param mismatch while ignoring credentials and query order.
+    base_cfg = {
+        "n_samples": 1,
+        "n_concurrent_trials": 4,
+        "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+        "environment": {"type": "docker"},
+        "agents": [{
+            "name": "terminus-2",
+            "model_name": "fixture",
+            "base_url": "https://u:p@example.openai.azure.com/v1?region=eastus&api-version=2024-10-01&api_key=sk-1",
+            "model_api_format": cap_mod.HARBOR_API_FORMAT,
+            "kwargs": {},
+        }],
+    }
+    common_kw = {
+        "model_name": "fixture",
+        "agent": {"name": "terminus-2"},
+        "environment": {"type": "docker"},
+        "n_attempts": 1,
+        "n_concurrent": 4,
+        "agent_kwargs": {},
+        "drawn": None,
+    }
+    assert cap_mod.harbor_resume_mismatches(
+        base_cfg,
+        model_endpoint="https://example.openai.azure.com/v1?api-version=2024-10-01&region=eastus",
+        **common_kw,
+    ) == []
+    mismatches = cap_mod.harbor_resume_mismatches(
+        base_cfg,
+        model_endpoint="https://example.openai.azure.com/v1?api-version=2025-01-01&region=eastus",
+        **common_kw,
+    )
+    assert len(mismatches) == 1 and "endpoint:" in mismatches[0]
+    assert "2024-10-01" in mismatches[0] and "2025-01-01" in mismatches[0]
+    assert "sk-1" not in mismatches[0] and "u:p" not in mismatches[0]
+
+    cond_a = cap_mod.harbor_call_conditions(
+        "https://u:p@example.openai.azure.com/v1?api-version=2024-10-01&api%5Fkey=secret%2Dvalue",
+        "fixture", {"name": "terminus-2"}, {"type": "docker"}, 1, 4, {},
+    )
+    cond_b = cap_mod.harbor_call_conditions(
+        "https://example.openai.azure.com/v1?api-version=2024-10-01",
+        "fixture", {"name": "terminus-2"}, {"type": "docker"}, 1, 4, {},
+    )
+    cond_c = cap_mod.harbor_call_conditions(
+        "https://example.openai.azure.com/v1?api-version=2025-01-01",
+        "fixture", {"name": "terminus-2"}, {"type": "docker"}, 1, 4, {},
+    )
+    assert cond_a == cond_b and cond_a["endpoint"] == "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    assert cond_a != cond_c
+
+    # 2. Retained Harbor config.json and EvalScope configs/task_config.yaml are scrubbed on BOTH success and error.
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  long_context:\n    enabled: true\n    judge_model: default-judge\n    max_context: 8192\n"
+        "  agent_environment:\n    enabled: true\n    agent: terminus-2\n    environment: docker\n    trials_per_task: 1\n",
+        encoding="utf-8",
+    )
+
+    live_ep = (
+        "https://alice:epsecret123@example.openai.azure.com/v1"
+        "?api-version=2024-10-01&api%5Fkey=secret%2Dvalue"
+    )
+    judge_json = json.dumps({
+        "models": [{
+            "model_id": "judge-m",
+            "api_url": "https://juser:jpass12345@127.0.0.1:9000/v1?api%5Fkey=judge%2Dsecret",
+            "api_key": "judge-raw-key-12345678",
+        }]
+    })
+    mode = {"harbor_rc": 0, "evalscope_rc": 0}
+    hb_stamp = {"name": "2026-12-20__10-00-00"}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "harbor":
+            jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+            job = jobs / hb_stamp["name"]
+            job.mkdir(parents=True, exist_ok=True)
+            model_id = cmd[cmd.index("--model") + 1]
+            base_url = cmd[cmd.index("--base-url") + 1]
+            (job / "config.json").write_text(
+                json.dumps({
+                    "job_name": job.name,
+                    "n_samples": 1,
+                    "n_concurrent_trials": 4,
+                    "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                    "environment": {"type": "docker"},
+                    "agents": [{
+                        "name": "terminus-2",
+                        "model_name": model_id,
+                        "base_url": base_url,
+                        "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                        "kwargs": {},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            trial_dir = job / "task_0__trial1"
+            trial_dir.mkdir(parents=True, exist_ok=True)
+            (trial_dir / "config.json").write_text(
+                json.dumps({"agent": {"name": "terminus-2", "base_url": base_url}}),
+                encoding="utf-8",
+            )
+            if mode["harbor_rc"] != 0:
+                return subprocess.CompletedProcess(
+                    cmd, mode["harbor_rc"], stdout="", stderr=f"harbor failed calling {base_url}"
+                )
+            (job / "result.json").write_text(
+                json.dumps({"n_total_trials": 1, "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"mean": 0.5}]}}}}),
+                encoding="utf-8",
+            )
+            (trial_dir / "result.json").write_text(
+                json.dumps({
+                    "trial_name": "task_0__trial1",
+                    "task_name": "task_0",
+                    "config": {"agent": {"base_url": base_url}},
+                    "verifier_result": {"rewards": {"reward": 1.0}},
+                    "exception_info": None,
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "evalscope":
+            work = Path(cmd[cmd.index("--work-dir") + 1])
+            run_sub = work / "20261220_100000" if mode["evalscope_rc"] == 0 else work
+            model_id = cmd[cmd.index("--model") + 1]
+            api_url = cmd[cmd.index("--api-url") + 1]
+            raw_judge = json.loads(cmd[cmd.index("--judge") + 1])
+            (run_sub / "configs").mkdir(parents=True, exist_ok=True)
+            cfg_payload = {
+                "api_url": api_url,
+                "eval_type": "openai_api",
+                "judge": raw_judge,
+                "judge_model_args": {
+                    "api_url": raw_judge["models"][0]["api_url"],
+                    "api_key": raw_judge["models"][0]["api_key"],
+                },
+            }
+            (run_sub / "configs" / "task_config.yaml").write_text(
+                yaml.safe_dump(cfg_payload),
+                encoding="utf-8",
+            )
+            (run_sub / "configs" / "task_config.json").write_text(
+                json.dumps(cfg_payload),
+                encoding="utf-8",
+            )
+            if mode["evalscope_rc"] != 0:
+                return subprocess.CompletedProcess(
+                    cmd, mode["evalscope_rc"], stdout="", stderr=f"evalscope failed calling {api_url}"
+                )
+            rep_dir = run_sub / "reports" / model_id
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / "aa_lcr.json").write_text(
+                json.dumps({"score": 0.80, "metrics": [{"name": "acc", "score": 0.80}]}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cap_mod, "run_letting_harbor_stop", fake_run)
+    monkeypatch.setattr(cap_mod, "command_version", lambda name: {"version": "1.0.0", "command": name, "read_from": "test"})
+
+    leaked_tokens = (
+        "alice:epsecret123",
+        "epsecret123",
+        "secret%2Dvalue",
+        "secret-value",
+        "juser:jpass12345",
+        "jpass12345",
+        "judge%2Dsecret",
+        "judge-secret",
+        "judge-raw-key-12345678",
+    )
+
+    # 2a. Harbor success: config.json, trial config.json, trial result.json scrubbed while preserving api-version!
+    rc_hb_ok = main([
+        "agentic", "--model", "fixture", "--run-dir", str(run_dir), "--config-root", str(cfg_root),
+        "--runner", "harbor", "--side", "base", "--tasks", "terminal_bench", "--endpoint", live_ep,
+    ])
+    assert rc_hb_ok == 0
+    hb_job_dir = run_dir / "agentic" / "base" / "harbor" / "2026-12-20__10-00-00"
+    hb_cfg_text = (hb_job_dir / "config.json").read_text(encoding="utf-8")
+    hb_trial_cfg_text = (hb_job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8")
+    hb_trial_res_text = (hb_job_dir / "task_0__trial1" / "result.json").read_text(encoding="utf-8")
+    for blob in (hb_cfg_text, hb_trial_cfg_text, hb_trial_res_text):
+        for tok in leaked_tokens:
+            assert tok not in blob
+    hb_cfg_loaded = json.loads(hb_cfg_text)
+    assert hb_cfg_loaded["agents"][0]["base_url"] == "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    # Scrubbed config.json keeps harbor_resume_mismatches passing for same api-version and rejecting different one.
+    assert cap_mod.harbor_resume_mismatches(hb_cfg_loaded, model_endpoint=live_ep, **common_kw) == []
+    assert cap_mod.harbor_resume_mismatches(
+        hb_cfg_loaded,
+        model_endpoint="https://example.openai.azure.com/v1?api-version=2025-01-01",
+        **common_kw,
+    )
+
+    # 2b. Harbor error: config.json written before non-zero exit is STILL scrubbed, and error text redacts encoded secret!
+    mode["harbor_rc"] = 2
+    hb_stamp["name"] = "2026-12-20__10-05-00"
+    rc_hb_err = main([
+        "agentic", "--model", "fixture", "--run-dir", str(run_dir), "--config-root", str(cfg_root),
+        "--runner", "harbor", "--side", "base", "--tasks", "terminal_bench", "--endpoint", live_ep,
+    ])
+    assert rc_hb_err == 1
+    hb_err_out = capsys.readouterr()
+    hb_err_cfg_text = (run_dir / "agentic" / "base" / "harbor" / "2026-12-20__10-05-00" / "config.json").read_text(encoding="utf-8")
+    manifest_text = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    for blob in (hb_err_cfg_text, manifest_text, hb_err_out.err, hb_err_out.out):
+        for tok in leaked_tokens:
+            assert tok not in blob
+    assert json.loads(hb_err_cfg_text)["agents"][0]["base_url"] == "https://example.openai.azure.com/v1?api-version=2024-10-01"
+
+    # 2c. EvalScope success (timestamped) AND error (direct): configs/task_config.{yaml,json} scrub secrets on disk.
+    for rc_mode, expected_rc in ((0, 0), (1, 1)):
+        mode["evalscope_rc"] = rc_mode
+        rc_es = main([
+            "agentic", "--model", "fixture", "--run-dir", str(run_dir), "--config-root", str(cfg_root),
+            "--runner", "evalscope", "--side", "base", "--tasks", "aa_lcr",
+            "--endpoint", live_ep, "--judge", judge_json,
+        ])
+        assert rc_es == expected_rc
+        es_io = capsys.readouterr()
+        es_base = run_dir / "agentic" / "base" / "evalscope"
+        es_run_sub = es_base / "20261220_100000" if rc_mode == 0 else es_base
+        task_cfg_text = (es_run_sub / "configs" / "task_config.yaml").read_text(encoding="utf-8")
+        task_cfg_json_text = (es_run_sub / "configs" / "task_config.json").read_text(encoding="utf-8")
+        manifest_text = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+        for blob in (task_cfg_text, task_cfg_json_text, manifest_text, es_io.err, es_io.out):
+            for tok in leaked_tokens:
+                assert tok not in blob
+        for loaded in (yaml.safe_load(task_cfg_text), json.loads(task_cfg_json_text)):
+            assert loaded["api_url"] == "https://example.openai.azure.com/v1?api-version=2024-10-01"
+            assert loaded["eval_type"] == "openai_api"
+            assert loaded["judge"]["models"][0]["api_key"] == "[REDACTED]"
+            assert loaded["judge_model_args"]["api_key"] == "[REDACTED]"

@@ -197,3 +197,48 @@ def test_extract_url_credentials_ignores_non_secret_query_params_and_keeps_secre
     assert "api-version=2024-10-01" in sanitized_err
     for secret in extracted:
         assert secret not in sanitized_err
+
+
+def test_percent_encoded_query_credentials_extracted_redacted_and_asserted():
+    """Issue #1504 round 2: percent-encoded query keys/values are classified, redacted, and rejected by record guard."""
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_secret_text,
+        sanitize_url_preserving_non_secret_query,
+    )
+
+    encoded_url = (
+        "https://example.openai.azure.com/v1"
+        "?api-version=2024-10-01&api%5Fkey=secret%2Dvalue&access%2Dtoken=tok+space%21"
+    )
+    extracted = extract_url_credentials(encoded_url)
+    for expected in ("secret%2Dvalue", "secret-value", "tok+space%21", "tok+space!", "tok space!"):
+        assert expected in extracted
+    assert "2024-10-01" not in extracted
+
+    # Redaction works both WITH and WITHOUT extra_secrets, preserving non-secret api-version.
+    for extras in ((), extracted):
+        redacted = sanitize_secret_text(f"subprocess failed calling {encoded_url}", extra_secrets=extras)
+        assert "secret%2Dvalue" not in redacted
+        assert "secret-value" not in redacted
+        assert "tok+space%21" not in redacted
+        assert "api-version=2024-10-01" in redacted
+        assert "api%5Fkey=[REDACTED]" in redacted
+        assert_no_secrets_in_record({"error": redacted}, extra_secrets=extras)
+
+    # Even without extra_secrets, assert_no_secrets_in_record rejects unredacted raw/encoded secret query params.
+    with pytest.raises(RuntimeError, match="URL query credentials detected"):
+        assert_no_secrets_in_record({"error": f"failed calling {encoded_url}"})
+    with pytest.raises(RuntimeError, match="URL query credentials detected"):
+        assert_no_secrets_in_record({"error": "GET /v1?api%5Fkey=short"})
+
+    # Preserving non-secret query params drops userinfo/fragment/secret params in canonical sorted order.
+    preserved = sanitize_url_preserving_non_secret_query(
+        "https://alice:pw123456@example.openai.azure.com/v1"
+        "?region=eastus&api%5Fkey=secret%2Dvalue&api-version=2024-10-01#frag"
+    )
+    assert preserved == "https://example.openai.azure.com/v1?api-version=2024-10-01&region=eastus"
+    assert sanitize_url_preserving_non_secret_query("http://u:p@127.0.0.1:8000/v1?api_key=sk-1") == "http://127.0.0.1:8000/v1"

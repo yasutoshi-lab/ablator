@@ -24027,12 +24027,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         else:
             judge_url = live_judge_api_url if live_judge_api_url else live_endpoint
             judge = {"models": [{"model_id": judge_model, "api_url": judge_url}]}
-    persisted_judge = sanitize_judge_record(judge)
     record_extra_secrets = list(dict.fromkeys([
         *extract_url_credentials(endpoint_arg),
         *extract_url_credentials(judge_api_url_arg),
         *extract_secret_values_from_judge(judge),
     ]))
+    persisted_judge = sanitize_judge_record(judge, extra_secrets=record_extra_secrets)
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -24670,7 +24670,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if harness_record.is_file():
         payload = json.loads(harness_record.read_text(encoding="utf-8"))
         if "judge" in payload:
-            payload["judge"] = sanitize_judge_record(payload["judge"], environ=provider_env)
+            payload["judge"] = sanitize_judge_record(
+                payload["judge"], environ=provider_env, extra_secrets=record_extra_secrets
+            )
         if isinstance(payload.get("model_endpoint"), str):
             payload["model_endpoint"] = sanitize_url_without_credentials(payload["model_endpoint"])
         payload.update(record_id=record_id, side=side)
