@@ -29598,6 +29598,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
     )
     from .evaluate.screening import (
         evaluate_bfcl_pair,
+        normalize_bfcl_endpoint_for_comparison,
         parse_bfcl_endpoints,
         parse_bfcl_models,
         resolve_suite_execution_plan,
@@ -29751,9 +29752,10 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
                 getattr(args, "bfcl_models", None),
                 candidate_ids=[d.name for d in cand_dirs],
             )
-            norm_base_ep = safe_bfcl_base_endpoint.rstrip("/")
-            for cid, safe_ep in safe_bfcl_endpoints_map.items():
-                if safe_ep.rstrip("/") == norm_base_ep:
+            norm_base_ep = normalize_bfcl_endpoint_for_comparison(bfcl_base_endpoint)
+            for cid, ep in bfcl_endpoints_map.items():
+                if normalize_bfcl_endpoint_for_comparison(ep) == norm_base_ep:
+                    safe_ep = safe_bfcl_endpoints_map[cid]
                     raise ValueError(
                         f"--bfcl-endpoints assigns candidate {cid!r} the same endpoint {safe_ep!r} as "
                         "--bfcl-base-endpoint; base and edited servers must be distinct (issue #915)"

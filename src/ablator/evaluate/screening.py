@@ -446,6 +446,19 @@ def _stage1_skip_reason(stage1_summary: Mapping[str, Any]) -> str:
     return f"stage1_gate_not_passed: verdict={verdict}{detail}"
 
 
+def normalize_bfcl_endpoint_for_comparison(url: str) -> str:
+    """Normalize a BFCL endpoint URL for distinctness comparisons while preserving non-secret query params (#1504)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from ..api_provider import sanitize_url_preserving_non_secret_query
+
+    cleaned = sanitize_url_preserving_non_secret_query(url)
+    parts = urlsplit(cleaned)
+    if not parts.scheme:
+        return cleaned.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+
 def parse_bfcl_endpoints(
     raw_endpoints: str | None,
     *,
@@ -519,7 +532,7 @@ def parse_bfcl_endpoints(
     seen_urls: dict[str, str] = {}
     for cid in cids:
         safe_url = sanitize_url_without_credentials(mapping[cid])
-        norm_url = safe_url.rstrip("/")
+        norm_url = normalize_bfcl_endpoint_for_comparison(mapping[cid])
         if norm_url in seen_urls:
             raise ValueError(
                 f"--bfcl-endpoints assigns the same server URL {safe_url!r} to both "
