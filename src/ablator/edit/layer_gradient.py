@@ -605,8 +605,13 @@ def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_devi
     active_resume = resume_state
     if isinstance(active_resume, dict) and active_resume.get("batch_size") is not None:
         resumed_bs = max(int(active_resume["batch_size"]), 1)
-        bs = min(bs, resumed_bs)
-        halvings = [dict(h) for h in (active_resume.get("halvings") or []) if isinstance(h, dict)]
+        if bs < resumed_bs:
+            # Caller resumed with a strictly smaller batch size (e.g. run.sh batch-size shrink fallback #1492);
+            # changing batch_size alters padding and gradients, so restart cleanly from step 0 at the smaller batch.
+            active_resume = None
+        else:
+            bs = min(bs, resumed_bs)
+            halvings = [dict(h) for h in (active_resume.get("halvings") or []) if isinstance(h, dict)]
     while True:
         free()
         error = None

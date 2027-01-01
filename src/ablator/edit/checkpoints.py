@@ -786,6 +786,117 @@ class EditCheckpointStore:
         payload = envelope["payload"]
         return payload if isinstance(payload, dict) else None
 
+    @staticmethod
+    def _payload_has_incompatible_trial_batch_size(payload: Any, allowed: set[int]) -> bool:
+        """True when a checkpoint payload records any trial generated at a batch size outside `allowed` (#1056)."""
+        stack: list[Any] = [payload]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                tg = node.get("trial_generation")
+                if isinstance(tg, dict):
+                    bs = tg.get("batch_size")
+                    if isinstance(bs, int) and not isinstance(bs, bool) and bs > 0 and bs not in allowed:
+                        return True
+                for val in node.values():
+                    if isinstance(val, (dict, list)):
+                        stack.append(val)
+            elif isinstance(node, list):
+                for item in node:
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+        return False
+
+    def clear_post_phase1_checkpoints(self) -> list[str]:
+        """Clear all post-Phase-1 phase and progress checkpoints while preserving Phase `"1"` (base_reading)."""
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return []
+        removed: list[str] = []
+        phases = state.setdefault("phases", {})
+        for phase_id in list(phases.keys()):
+            if phase_id == "1":
+                continue
+            meta = phases.pop(phase_id, None)
+            removed.append(str(phase_id))
+            if isinstance(meta, dict) and meta.get("file"):
+                p = self.root / str(meta["file"])
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        state["completed_phases"] = [p for p in (state.get("completed_phases") or []) if p == "1"]
+        in_prog = state.setdefault("in_progress", {})
+        for prog_key in list(in_prog.keys()):
+            meta = in_prog.pop(prog_key, None)
+            removed.append(f"progress:{prog_key}")
+            if isinstance(meta, dict) and meta.get("file"):
+                p = self.root / str(meta["file"])
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        if not removed:
+            return []
+        state["completed"] = False
+        state["latest_phase"] = "1" if "1" in phases else None
+        if "1" in phases and isinstance(phases["1"], dict):
+            state["latest_weights_dir"] = phases["1"].get("weights_dir")
+        else:
+            state["latest_weights_dir"] = None
+        state["updated_at"] = _utc_now()
+        atomic_write_json(self.state_path, state)
+        return removed
+
+    def prune_trial_checkpoints_for_batch_size(self, max_batch_size: int) -> list[str]:
+        """Clear post-Phase-1 trial checkpoints when any saved trial violates #1056 batch-size consistency.
+
+        Preserves Phase `"1"` (base_reading) so resuming after a `run.sh` batch-size shrink fallback (#1492) does not
+        re-run expensive base readings while guaranteeing all saved trials satisfy `--reuse-trials-from` (#1056).
+        """
+        cur_bs = int(max_batch_size)
+        if cur_bs < 1:
+            return []
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return []
+        allowed = {b for b in (cur_bs, *(cur_bs >> k for k in range(1, 12))) if b >= 1}
+
+        incompatible = False
+        for phase_id, meta in (state.get("phases") or {}).items():
+            if phase_id == "1" or not isinstance(meta, dict) or not meta.get("file"):
+                continue
+            path = self.root / str(meta["file"])
+            if not path.is_file():
+                continue
+            try:
+                env = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(env.get("payload"), allowed):
+                incompatible = True
+                break
+        if not incompatible:
+            for prog_key, meta in (state.get("in_progress") or {}).items():
+                if not isinstance(meta, dict) or not meta.get("file"):
+                    continue
+                path = self.root / str(meta["file"])
+                if not path.is_file():
+                    continue
+                try:
+                    env = read_json(path)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(env.get("payload"), allowed):
+                    incompatible = True
+                    break
+        if not incompatible:
+            return []
+
+        return self.clear_post_phase1_checkpoints()
+
     def save_progress_tensors(
         self,
         progress_key: str,

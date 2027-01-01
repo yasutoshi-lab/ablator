@@ -32,17 +32,17 @@
 
 ### GPU メモリ不足で自動切替が発生する・再試行後も失敗する
 
-`run.sh` は既定で最初にモデル全体を GPU のみに載せ、CUDA OOM（終了コード `75`）が発生すると `ABULATOR_EXPERT_OFFLOAD=pinned`、`ABULATOR_PIN_OFFLOADED=1`、および各 GPU 容量の 6 割（`FALLBACK_GPU_FRACTION=0.6`）を上限とする `ABULATOR_MAX_MEMORY` で対象ステップを自動再試行します。
+`run.sh` は既定で最初にモデル全体を GPU のみに載せ、CUDA OOM（終了コード `75`）が発生すると `ABULATOR_EXPERT_OFFLOAD=pinned`、`ABULATOR_PIN_OFFLOADED=1`、および各 GPU 容量の 6 割（`FALLBACK_GPU_FRACTION=0.6`）を上限とする `ABULATOR_MAX_MEMORY` で対象ステップを自動再試行します。さらに `extract` / `edit` / `eval` でオフロード有効下でも終了コード `75` が発生した場合は、実効 `--batch-size` を最小 `1` まで半減しながら自動再試行します（`--batch-size auto` / `0` は半減対象外、#1492）。
 
-再試行後も OOM になる場合は、次を順に試してください。
+`--batch-size 1` まで縮小しても OOM になる場合や、`provenance` / `export` で再試行後も OOM になる場合は、次を順に試してください。
 
 - `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` を `0.4` や `0.5` に下げ、活性化と KV キャッシュ用の空き VRAM を増やす。
-- `--max-memory '{"0": "16GiB", "cpu": "64GiB"}'` で GPU と CPU の上限を明示する（指定すると自動切替は無効化されます）。
-- `--batch-size` を下げる（`run.sh` の `edit` 既定値は `64`）。
+- `--max-memory '{"0": "16GiB", "cpu": "64GiB"}'` で GPU と CPU の上限を明示する（指定するとオフロード自動切替とバッチサイズ段階縮小は無効化されます）。
+- `--batch-size`（`edit` 既定 `64`）や `--extract-args` / `--eval-args` の `--batch-size`（既定 `8`）を最初から小さく指定する。
 - 複数 GPU 環境では `--device cuda:0 --edited-device cuda:1` で編集前後のモデルを分離配置する。
 - 大規模モデルの書き出しで OOM になる場合は、`[5] export` で `--streaming`（シャード単位書き出し）を使用する。
 
-自動切替を無効にしたい場合は `--no-offload-fallback` を指定します。詳細は [BF16 固定とオフロード自動切替](inference/bf16-offload-fallback.md) を参照してください。
+自動切替およびバッチサイズ縮小を無効にしたい場合は `--no-offload-fallback` を指定します。詳細は [BF16 固定とオフロード自動切替](inference/bf16-offload-fallback.md) を参照してください。
 
 ### `DiskOffloadNotAllowed`（ディスクオフロード拒否）で停止する
 

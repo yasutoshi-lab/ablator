@@ -6019,6 +6019,7 @@ class StrengthSearch:
                 "scored_stop": dict(ms["scored_stop"]) if isinstance(ms.get("scored_stop"), dict) else None,
             }
         return {
+            "batch_size": int(self.batch_size),
             "base_quality_ref": dict(self._base_quality_ref) if isinstance(self._base_quality_ref, dict) else None,
             "quality_batch_cache": quality_cache_entries,
             "base_deg_rate": self._base_deg_rate,
@@ -6138,6 +6139,143 @@ class StrengthSearch:
                 base_readings.by_mode.update(
                     {str(k): dict(v) for k, v in data["base_readings_by_mode"].items() if isinstance(v, dict)}
                 )
+
+    @staticmethod
+    def phase1_capability_batch_size_mismatch_for(data: dict[str, Any] | None, cur_batch_size: int) -> bool:
+        """True when a Phase 1 payload holds capability baselines measured at a different batch_size (Codex R2 P1)."""
+        if not isinstance(data, dict):
+            return False
+        cur_bs = int(cur_batch_size)
+        recorded_bs = data.get("batch_size")
+        has_cap_data = (
+            data.get("capability_scores") is not None
+            or data.get("capability_refs") is not None
+            or any(
+                isinstance(ms, dict) and (ms.get("capability_scores") is not None or ms.get("capability_refs") is not None)
+                for ms in (data.get("mode_base_state") or {}).values()
+            )
+            or any(
+                isinstance(e, dict) and isinstance(e.get("key"), list) and e["key"] and e["key"][0] == "capability_scores"
+                for e in (data.get("base_readings_values") or [])
+            )
+        )
+        if not has_cap_data:
+            return False
+        if isinstance(recorded_bs, int) and not isinstance(recorded_bs, bool):
+            if recorded_bs != cur_bs:
+                return True
+        else:
+            # Legacy checkpoint without top-level `batch_size`: infer from recorded capability_scores keys when
+            # present; if none exist (e.g. legacy resident checkpoint), treat unknown batch_size as mismatched so
+            # capability baselines are safely recomputed at `cur_bs` (Codex R3 P2).
+            cap_keys = [
+                entry["key"]
+                for entry in (data.get("base_readings_values") or [])
+                if isinstance(entry, dict)
+                and isinstance(entry.get("key"), list)
+                and entry["key"]
+                and entry["key"][0] == "capability_scores"
+                and len(entry["key"]) in (5, 6)
+            ]
+            if not cap_keys:
+                return True
+            cur_repr = repr(cur_bs)
+            if any(k[4] != cur_repr for k in cap_keys):
+                return True
+        cur_repr = repr(cur_bs)
+        for entry in (data.get("base_readings_values") or []):
+            if isinstance(entry, dict) and isinstance(entry.get("key"), list):
+                key_l = entry["key"]
+                if key_l and key_l[0] == "capability_scores" and len(key_l) in (5, 6) and key_l[4] != cur_repr:
+                    return True
+        return False
+
+    def phase1_capability_batch_size_mismatch(self, data: dict[str, Any] | None) -> bool:
+        """True when a Phase 1 checkpoint holds capability baselines measured at a different batch_size (Codex R2 P1)."""
+        if self.capability is None:
+            return False
+        return self.phase1_capability_batch_size_mismatch_for(data, int(self.batch_size))
+
+    def recompute_phase1_capability_baselines(
+        self,
+        base: Any,
+        *,
+        base_readings: Any = None,
+    ) -> dict[str, Any]:
+        """Recompute Phase 1 capability baselines at `self.batch_size` before releasing the base model (Codex R2 P1).
+
+        Avoids comparing edited capability NLLs against base scores measured under a different batch size/padding.
+        """
+        from ..generation import compact_generate_default
+
+        if base_readings is not None and hasattr(base_readings, "values"):
+            for k in [k for k in base_readings.values if k and k[0] == "capability_scores"]:
+                base_readings.values.pop(k, None)
+        self.base_model = base
+        with torch.no_grad(), compact_generate_default(True):
+            if self._is_multimode():
+                for m_spec in self._multimode_modes():
+                    with self._mode_context_scope(m_spec):
+                        full_m = int(self.max_new_tokens)
+                        budgets = [full_m]
+                        if self.two_stage() and self.explore_budget != full_m:
+                            budgets.insert(0, int(self.explore_budget))
+                        for budget in budgets:
+                            self.max_new_tokens = budget
+                            self._capability_refs, self._capability_scores = None, None
+                            self._base_capability_nll = None
+                            self._scored_stop = {}
+                            if self.capability is not None:
+                                self._capability_values()
+                        self.max_new_tokens = full_m
+            else:
+                full = int(self.max_new_tokens)
+                budgets = [full]
+                if self.two_stage() and self.explore_budget != full:
+                    budgets.insert(0, int(self.explore_budget))
+                for budget in budgets:
+                    self.max_new_tokens = budget
+                    self._capability_refs, self._capability_scores = None, None
+                    self._base_capability_nll = None
+                    self._scored_stop = {}
+                    if self.capability is not None:
+                        self._capability_values()
+                self.max_new_tokens = full
+        return self.export_phase1_state(base_readings=base_readings)
+
+    @staticmethod
+    def strip_phase1_capability_baselines(data: dict[str, Any]) -> dict[str, Any]:
+        """Clear stale capability baselines from a resident Phase 1 payload so the live base recomputes them."""
+        cleaned = dict(data)
+        cleaned["capability_refs"] = None
+        cleaned["capability_scores"] = None
+        cleaned["base_capability_nll"] = None
+        cleaned["scored_stop"] = None
+        if isinstance(cleaned.get("base_readings_values"), list):
+            cleaned["base_readings_values"] = [
+                e
+                for e in cleaned["base_readings_values"]
+                if not (
+                    isinstance(e, dict)
+                    and isinstance(e.get("key"), list)
+                    and e["key"]
+                    and e["key"][0] == "capability_scores"
+                )
+            ]
+        if isinstance(cleaned.get("mode_base_state"), dict):
+            new_modes: dict[str, Any] = {}
+            for m_name, ms in cleaned["mode_base_state"].items():
+                if isinstance(ms, dict):
+                    ms_copy = dict(ms)
+                    ms_copy["capability_refs"] = None
+                    ms_copy["capability_scores"] = None
+                    ms_copy["base_capability_nll"] = None
+                    ms_copy["scored_stop"] = None
+                    new_modes[m_name] = ms_copy
+                else:
+                    new_modes[m_name] = ms
+            cleaned["mode_base_state"] = new_modes
+        return cleaned
 
     def _base_reference_nll(self) -> float | None:
         """The base model's own NLL on its reference continuations, computed once.
@@ -10438,8 +10576,22 @@ class StrengthSearch:
                     tid = gprog.get("trial_id")
                     return None if tid is None else self._find_trial_by_id(tid)
                 if gprog.get("completed") and isinstance(gprog.get("fit_result"), dict):
-                    completed_fit = dict(gprog["fit_result"])
-                    completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
+                    _asked_lg = getattr(self, "layer_gradient_batch_size", None)
+                    _cur_lg_bs = max(
+                        int(_asked_lg if _asked_lg is not None else (getattr(self, "batch_size", 8) or 8)),
+                        1,
+                    )
+                    _saved_fit = gprog["fit_result"]
+                    _saved_fit_bs = _saved_fit.get("batch_size")
+                    # Reject a completed fit whose effective batch_size exceeds the current batch budget
+                    # (e.g. after run.sh batch-size shrink fallback #1492; Codex R4 P2).
+                    if not (
+                        isinstance(_saved_fit_bs, int)
+                        and not isinstance(_saved_fit_bs, bool)
+                        and _saved_fit_bs > _cur_lg_bs
+                    ):
+                        completed_fit = dict(_saved_fit)
+                        completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
                 elif int(gprog.get("next_step", 0)) > 0:
                     cp_saved = gprog.get("c_probe_state")
                     baseline_ok = (not bool(self.layer_gradient_c_probe)) or (

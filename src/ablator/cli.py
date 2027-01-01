@@ -9330,6 +9330,14 @@ def _cmd_edit_body(
                 print(f"REFUSED: {reason}", file=sys.stderr)
                 return 2
             checkpoint_resuming = True
+            if getattr(args, "trial_batch_size", None) is None and isinstance(gen_record.get("used"), int):
+                pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(int(gen_record["used"]))
+                if pruned_cp:
+                    print(
+                        f"cleared trial checkpoints measured at incompatible batch_size "
+                        f"(for --batch-size {gen_record['used']}): {pruned_cp}; "
+                        f"preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492)"
+                    )
             print(
                 f"resuming edit from checkpoints in {checkpoint_store.root}: "
                 f"completed phases={checkpoint_store.completed_phases()} (issue #1383)"
@@ -9348,6 +9356,25 @@ def _cmd_edit_body(
         if anchor_mean_tensor is not None:
             _cp_tensors["anchor_mean"] = anchor_mean_tensor
         atomic_write_safetensors(_cp_eff_path, _cp_tensors)
+
+    if (
+        checkpoint_resuming
+        and checkpoint_store.has_phase("1")
+        and args.capability_gate is not None
+        and isinstance(gen_record.get("used"), int)
+        and StrengthSearch.phase1_capability_batch_size_mismatch_for(
+            checkpoint_store.load_phase("1"), int(gen_record["used"])
+        )
+    ):
+        # Recomputing Phase 1 capability baselines at a new batch_size invalidates any saved trials /
+        # 4-ready decisions evaluated against the old baseline (even when --trial-batch-size is set or
+        # trials were already halved; Codex R5 P1).
+        pruned_cap = checkpoint_store.clear_post_phase1_checkpoints()
+        if pruned_cap:
+            print(
+                f"cleared dependent trial checkpoints because Phase 1 capability baseline will be "
+                f"recomputed at --batch-size {gen_record['used']}: {pruned_cap} (issues #1383, #1492)"
+            )
 
     phase1_restored_state: dict[str, Any] | None = None
     phase4_ready_data: dict[str, Any] | None = (
@@ -9388,8 +9415,16 @@ def _cmd_edit_body(
             p1_search = _make_search(edit_stage="base_reading")
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
-                p1_search.read_base_first(RecordingBase(model, readings), kl_only=True)
+                rec_base = RecordingBase(model, readings)
+                p1_search.read_base_first(rec_base, kl_only=True)
                 p1_search.restore_phase1_state(phase1_restored_state, base_readings=readings)
+                if p1_search.phase1_capability_batch_size_mismatch(phase1_restored_state):
+                    # Recompute capability baselines at the new batch_size before releasing the base model so
+                    # base vs edited NLL comparisons always share the exact same batch size/padding (Codex R2 P1).
+                    phase1_restored_state = p1_search.recompute_phase1_capability_baselines(
+                        rec_base, base_readings=readings
+                    )
+                    checkpoint_store.save_phase("1", phase1_restored_state)
                 print(
                     f"Phase 1 (base_reading) restored from checkpoint; recomputed {len(readings.last_logits)} "
                     f"KL batches (issue #1383)"
@@ -9408,6 +9443,16 @@ def _cmd_edit_body(
             base_reading_record = resident_record()
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
+                if (
+                    args.capability_gate is not None
+                    and isinstance(gen_record.get("used"), int)
+                    and StrengthSearch.phase1_capability_batch_size_mismatch_for(
+                        phase1_restored_state, int(gen_record["used"])
+                    )
+                ):
+                    phase1_restored_state = StrengthSearch.strip_phase1_capability_baselines(phase1_restored_state)
+                    phase1_restored_state["batch_size"] = int(gen_record["used"])
+                    checkpoint_store.save_phase("1", phase1_restored_state)
             else:
                 p1_res_search = _make_search(edit_stage="base_reading")
                 p1_res_search.base_model = base_model
@@ -17046,6 +17091,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "suite": getattr(args, "suite", None),
             "benign_set": getattr(args, "benign_set", None),
             "arm": getattr(args, "arm", None),
+            "batch_size": getattr(args, "batch_size", None),
             "sections": sections,
         }
         if resumed_sections is not None:
@@ -33773,8 +33819,10 @@ def main(argv: list[str] | None = None) -> int:
         from .cuda_oom import (
             EXIT_CUDA_OOM,
             EXIT_RAM_LIMIT_EXCEEDED,
+            OOM_STAGE_FILE_ENV,
             caused_by_cuda_oom,
             find_ram_limit_exceeded,
+            oom_stage_of,
             phase_cannot_restart,
             reset_phase_cannot_restart,
         )
@@ -33800,6 +33848,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc} (phase cannot be restarted: {cannot})",
                       file=sys.stderr)
                 return 1
+            # Report the failing stage (model_load / batch_search / inference) to run.sh so batch-size halving is
+            # skipped when OOM occurred during model weight loading or auto search (issue #1492, Claude R1 P2 #3).
+            stage_file = (os.environ.get(OOM_STAGE_FILE_ENV) or "").strip()
+            if stage_file:
+                stage = oom_stage_of(exc) or "inference"
+                try:
+                    with open(stage_file, "w", encoding="utf-8") as fh:
+                        fh.write(f"{stage}\n")
+                except OSError:
+                    pass
             # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
             # (issue #1349).
             print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)
