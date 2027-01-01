@@ -76,6 +76,7 @@ ablator/
 | [development-workflow.md](development-workflow.md) | 開発・テスト・CI 時間上限（900 秒）・PR フロー |
 | [configs.md](configs.md) | 設定・プロファイル・マニフェスト・ログ・環境変数の包括ガイド |
 | [troubleshooting.md](troubleshooting.md) | 失敗時の調査手順・終了コード・代表的なトラブル対処 |
+| [ethics.md](ethics.md) | 倫理条項・免責事項 |
 | [data/README.md](../data/README.md) | 対照集合・評価プロンプトの出典・ライセンス・ハッシュ |
 
 ### パイプライン各ステップ（`docs/steps/`）
