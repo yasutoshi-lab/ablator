@@ -2704,13 +2704,23 @@ def run_agentic(
                 seen_top.add(candidate)
                 dirs_found.append(candidate)
         return dirs_found
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
+    judge_secrets = extract_secret_values_from_judge(judge)
+    persisted_judge = sanitize_judge_record(judge)
+    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
+
     if provider is not None:
         from ..api_provider import (
-            assert_no_secrets_in_record,
             classify_api_failures,
             evalscope_uses_judge,
             extract_response_model_id,
-            sanitize_secret_text,
         )
 
         if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
@@ -2775,8 +2785,12 @@ def run_agentic(
                     )
                 per_repeat_elapsed.append(time.monotonic() - rep_started)
                 if rep_proc.returncode != 0:
+                    safe_stderr = sanitize_secret_text(
+                        (getattr(rep_proc, "stderr", "") or "")[-4000:],
+                        environ=launch_env,
+                        extra_secrets=judge_secrets,
+                    )
                     if provider is not None:
-                        safe_stderr = sanitize_secret_text((getattr(rep_proc, "stderr", "") or "")[-4000:], environ=launch_env)
                         api_fail = classify_api_failures(
                             stderr=getattr(rep_proc, "stderr", "") or "",
                             stdout=getattr(rep_proc, "stdout", "") or "",
@@ -2789,8 +2803,7 @@ def run_agentic(
                             )
                         raise RuntimeError(f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}")
                     raise RuntimeError(
-                        f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n"
-                        f"{(getattr(rep_proc, 'stderr', '') or '')[-4000:]}"
+                        f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}"
                     )
                 rep_run_dir = resolve_run_dir(repeat_work_dir, repeat_applied_layout)["run_dir"]
                 rep_eval_type = evalscope_eval_type(rep_run_dir)
@@ -2824,8 +2837,12 @@ def run_agentic(
                     harbor_session_end(out_dir, session, time.monotonic() - started,
                                        proc.returncode if proc is not None else "interrupted")
             if proc.returncode != 0:
+                safe_stderr = sanitize_secret_text(
+                    (getattr(proc, "stderr", "") or "")[-4000:],
+                    environ=launch_env,
+                    extra_secrets=judge_secrets,
+                )
                 if provider is not None:
-                    safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=launch_env)
                     api_fail = classify_api_failures(
                         stderr=getattr(proc, "stderr", "") or "",
                         stdout=getattr(proc, "stdout", "") or "",
@@ -2837,7 +2854,7 @@ def run_agentic(
                             f"exit {proc.returncode}):\n{safe_stderr}"
                         )
                     raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
-                raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+                raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
 
         elapsed = time.monotonic() - started
         sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
@@ -2847,7 +2864,7 @@ def run_agentic(
             elapsed_read = sessions["elapsed_seconds_total"]
         else:
             elapsed_read = elapsed
-        result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
+        result: dict[str, Any] = {"runner": runner, "model_endpoint": safe_model_endpoint, "tasks": tasks or [],
                                   # A job whose earlier call did not record its time took an unknown time; this call's
                                   # own is named apart rather than as the job's (review round 1).
                                   "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
@@ -2895,8 +2912,8 @@ def run_agentic(
                 "model_handed": ({"model": model_name, "api_format": (api_format or HARBOR_API_FORMAT),
                                   "provider_mapping": "skipped"}
                                  if runner == "harbor" and model_name else None),
-                "judge": judge,
-                "judge_version": judge_version(judge),
+                "judge": persisted_judge,
+                "judge_version": judge_version(persisted_judge),
                 "sandbox": sandbox,
                 "dataset_args": dataset_args,
                 "seed": seed,
@@ -3190,6 +3207,7 @@ def run_agentic(
                 result["vllm_determinism"] = inspect_vllm_cli_args(srv_args)
         if eval_profile is not None:
             result["eval_profile"] = copy.deepcopy(eval_profile)
+        assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=judge_secrets)
 
         # Promote staged repeat outputs ONLY after every repeat and every validation check has passed, so a failed
         # or interrupted run never displaces or corrupts existing evidence (issue #920).

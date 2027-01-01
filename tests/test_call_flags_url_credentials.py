@@ -120,3 +120,34 @@ def test_cmd_agentic_sanitizes_non_provider_endpoint_and_judge_api_url_before_re
         assert secret not in raw_manifest
     assert "http://127.0.0.1:8000/v1" in raw_manifest
     assert "https://127.0.0.1:9000/v1" in raw_manifest
+
+
+def test_bfcl_endpoints_and_json_judge_are_sanitized_in_call_flags():
+    """Issue #1504: call_flags strips credentials from BFCL endpoint flags and JSON --judge."""
+    ns_screen = build_parser().parse_args([
+        "capability-screen",
+        "--model", "m",
+        "--runs-root", "/tmp/runs",
+        "--run-bfcl",
+        "--bfcl-base-endpoint", "http://u0:pw0@base:8000/v1?api_key=sk-B0#f",
+        "--bfcl-endpoints", "c1=http://u1:pw1@h1:9001/v1?token=t1,c2=https://u2:pw2@h2:9002/v1?key=k2",
+    ])
+    screen_flags = reproduce_mod.call_flags(ns_screen)
+    assert screen_flags["bfcl_base_endpoint"] == "http://base:8000/v1"
+    assert screen_flags["bfcl_endpoints"] == "c1=http://h1:9001/v1,c2=https://h2:9002/v1"
+    dumped_screen = yaml.safe_dump(screen_flags)
+    for secret in ("pw0", "sk-B0", "pw1", "t1", "pw2", "k2"):
+        assert secret not in dumped_screen
+
+    ns_agentic = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "evalscope",
+        "--judge", '{"model_id": "jm", "api_key": "sk-proj-secret1234567890", "api_url": "https://u:pw@j:9000/v1?k=v"}',
+    ])
+    ag_flags = reproduce_mod.call_flags(ns_agentic)
+    dumped_ag = yaml.safe_dump(ag_flags)
+    for secret in ("sk-proj-secret1234567890", "u:pw", "k=v"):
+        assert secret not in dumped_ag
+    assert "https://j:9000/v1" in dumped_ag

@@ -11683,14 +11683,35 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        from .edit.checkpoints import resolve_contained_path
+
         ref_base_hashes = ref_record.get("base_shard_hashes")
+        if ref_base_hashes is not None and not isinstance(ref_base_hashes, dict):
+            print(
+                f"INPUT ERROR: --compare-to {compare_path} has invalid base_shard_hashes (expected JSON object)",
+                file=sys.stderr,
+            )
+            return 2
         if isinstance(ref_base_hashes, dict) and ref_base_hashes:
             from .shard_export import _hash_file_sha256
 
             base_path_obj = Path(base_arg)
+            resolved_base_shards: list[tuple[Path, object]] = []
+            for shard, digest in ref_base_hashes.items():
+                try:
+                    shard_path = resolve_contained_path(
+                        base_path_obj, shard, label="base_shard_hashes shard"
+                    )
+                except ValueError as exc:
+                    print(
+                        f"INPUT ERROR: unsafe shard path in --compare-to {compare_path} base_shard_hashes: {exc}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                resolved_base_shards.append((shard_path, digest))
             if not all(
-                (base_path_obj / shard).is_file() and _hash_file_sha256(base_path_obj / shard) == digest
-                for shard, digest in ref_base_hashes.items()
+                isinstance(digest, str) and shard_path.is_file() and _hash_file_sha256(shard_path) == digest
+                for shard_path, digest in resolved_base_shards
             ):
                 print(
                     f"INPUT ERROR: base checkpoint {base_arg!r} contents have changed since "
@@ -11699,22 +11720,60 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                 )
                 return 2
         cand_ref_ed = ref_record.get("edited_dir")
-        if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
+        recorded_hashes = ref_record.get("edited_shard_hashes")
+        if recorded_hashes is not None and not isinstance(recorded_hashes, dict):
+            print(
+                f"INPUT ERROR: --compare-to {compare_path} has invalid edited_shard_hashes (expected JSON object)",
+                file=sys.stderr,
+            )
+            return 2
+        if cand_ref_ed is not None:
             cand_path = Path(str(cand_ref_ed))
-            # Verify the reference checkpoint is not the current target dir and has not been overwritten
-            # since the post-edit measurement (issue #931).
-            same_dir = cand_path.resolve() == Path(edited_arg).resolve()
-            recorded_hashes = ref_record.get("edited_shard_hashes")
-            hashes_ok = False
-            if not same_dir and isinstance(recorded_hashes, dict) and recorded_hashes:
-                from .shard_export import _hash_file_sha256
-
-                hashes_ok = all(
-                    (cand_path / shard).is_file() and _hash_file_sha256(cand_path / shard) == digest
-                    for shard, digest in recorded_hashes.items()
+            if cand_path.is_symlink():
+                print(
+                    f"INPUT ERROR: --compare-to {compare_path} edited_dir {cand_ref_ed!r} must not be a symlink",
+                    file=sys.stderr,
                 )
-            if hashes_ok:
-                ref_edited_dir = str(cand_ref_ed)
+                return 2
+            resolved_edited_shards: list[tuple[Path, object]] = []
+            if isinstance(recorded_hashes, dict) and recorded_hashes:
+                for shard, digest in recorded_hashes.items():
+                    try:
+                        shard_path = resolve_contained_path(
+                            cand_path, shard, label="edited_shard_hashes shard"
+                        )
+                    except ValueError as exc:
+                        print(
+                            f"INPUT ERROR: unsafe shard path in --compare-to {compare_path} edited_shard_hashes: {exc}",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    resolved_edited_shards.append((shard_path, digest))
+            if cand_path.is_dir():
+                # Verify the reference checkpoint is not the current target dir and has not been overwritten
+                # since the post-edit measurement (issue #931).
+                same_dir = cand_path.resolve() == Path(edited_arg).resolve()
+                hashes_ok = False
+                if not same_dir and resolved_edited_shards:
+                    from .shard_export import _hash_file_sha256
+
+                    hashes_ok = all(
+                        isinstance(digest, str) and shard_path.is_file() and _hash_file_sha256(shard_path) == digest
+                        for shard_path, digest in resolved_edited_shards
+                    )
+                if hashes_ok:
+                    ref_edited_dir = str(cand_ref_ed)
+        elif isinstance(recorded_hashes, dict) and recorded_hashes:
+            edited_root = Path(edited_arg)
+            for shard in recorded_hashes:
+                try:
+                    resolve_contained_path(edited_root, shard, label="edited_shard_hashes shard")
+                except ValueError as exc:
+                    print(
+                        f"INPUT ERROR: unsafe shard path in --compare-to {compare_path} edited_shard_hashes: {exc}",
+                        file=sys.stderr,
+                    )
+                    return 2
 
     try:
         record = evaluate_checkpoints_projection_residual(
@@ -13750,7 +13809,9 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
         # reconstruction applies (PR #603 review round 5).
         tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
         if tensors_file:
-            path = run_dir / tensors_file
+            from .edit.checkpoints import resolve_contained_path
+
+            path = resolve_contained_path(run_dir, tensors_file, label="transplant_arm.tensors_file")
             identity["transplant_tensors_sha256"] = file_sha256(path) if path.is_file() else "missing"
     return identity
 
@@ -23789,11 +23850,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         assert_no_secrets_in_record,
         build_provider_subprocess_env,
         evalscope_uses_judge,
+        extract_secret_values_from_judge,
         harbor_api_sampling_record,
         make_reference_provider_record,
         normalize_api_gen_kwargs,
         provider_reasoning_effort_spec,
         resolve_provider,
+        sanitize_judge_record,
         sanitize_secret_text,
         sanitize_url_without_credentials,
         validate_pinned_model_id,
@@ -23930,15 +23993,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     judge = None
     if judge_model and str(judge_model).strip().startswith("{"):
         # A judge that cannot be read as the JSON object it starts as is refused in the block that records the refusal,
-        # naming where it came from and the value given, as `--server-args` is (issue #851).
+        # naming where it came from without echoing raw credential-bearing JSON (issues #851, #1504).
         named = "--judge" if args.judge else "the aa_lcr block's judge_model"
         try:
             judge = json.loads(judge_model)
         except json.JSONDecodeError as exc:
-            record_conflict = record_conflict or f"{named} {judge_model!r} is not JSON: {exc} (issue #851)"
+            record_conflict = record_conflict or f"{named} is not valid JSON: {exc} (issue #851)"
         else:
             if not isinstance(judge, dict):
-                record_conflict = record_conflict or f"{named} {judge_model!r} is not a JSON object (issue #851)"
+                record_conflict = record_conflict or f"{named} is not a JSON object (issue #851)"
                 judge = None
     elif judge_model:
         if provider_spec is not None and not args.judge_api_url:
@@ -23955,6 +24018,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 else effective_endpoint
             )
             judge = {"models": [{"model_id": judge_model, "api_url": sanitized_judge_url}]}
+    persisted_judge = sanitize_judge_record(judge)
+    judge_secrets = extract_secret_values_from_judge(judge)
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -24086,7 +24151,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 or f"--repeats is supported only by the evalscope runner, not {args.runner!r} (issue #920)"
             )
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
-              "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
+              "judge": persisted_judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
               "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
               "eval_batch_size": args.eval_batch_size,
               "repeats": repeats_arg,
@@ -24188,6 +24253,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
+    provider_env = None
     try:
         if root_conflict:
             raise RuntimeError(root_conflict)
@@ -24560,16 +24626,20 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             record["provider_record"] = provider_record
             record["model_identity"] = {**resp_identity, "pinned": (pinned_info or {}).get("pinned")}
             record["api_failures"] = result.get("api_failures")
-            assert_no_secrets_in_record(record, environ=provider_env)
+            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=judge_secrets)
             if resp_identity.get("matched") is False:
                 raise RuntimeError(resp_identity["read_as"])
+        else:
+            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=judge_secrets)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
-        err_text = str(exc)
-        if provider_spec is not None:
-            err_text = sanitize_secret_text(err_text)
-            assert_no_secrets_in_record({"error": err_text, **record})
+        err_text = sanitize_secret_text(str(exc), environ=provider_env, extra_secrets=judge_secrets)
+        assert_no_secrets_in_record(
+            {"error": err_text, **record},
+            environ=provider_env,
+            extra_secrets=judge_secrets,
+        )
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=err_text, **record)
         print(f"AGENTIC: {err_text} (issue #15)", file=sys.stderr)
         return 1
@@ -24586,6 +24656,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     record_file = None
     if harness_record.is_file():
         payload = json.loads(harness_record.read_text(encoding="utf-8"))
+        if "judge" in payload:
+            payload["judge"] = sanitize_judge_record(payload["judge"], environ=provider_env)
         payload.update(record_id=record_id, side=side)
         if provider_spec is not None:
             payload.update(
@@ -24597,7 +24669,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             )
             if thinking_budget is not None:
                 payload["thinking_budget"] = int(thinking_budget)
-            assert_no_secrets_in_record(payload, environ=provider_env)
+        assert_no_secrets_in_record(payload, environ=provider_env, extra_secrets=judge_secrets)
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_text(text, encoding="utf-8")
@@ -24653,8 +24725,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     f"  {benchmark}: mean {summary['mean'] * 100:.2f}%{sd_txt} "
                     f"(repeat_scores={summary.get('repeat_scores')})"
                 )
-        if judge:
-            print(f"judge: {judge_model or 'not named'} version "
+        if persisted_judge:
+            judge_display = (
+                json.dumps(persisted_judge, ensure_ascii=False, sort_keys=True)
+                if judge_model and str(judge_model).strip().startswith("{")
+                else sanitize_secret_text(str(judge_model or "not named"), environ=provider_env, extra_secrets=judge_secrets)
+            )
+            print(f"judge: {judge_display} version "
                   f"{result.get('judge_version') or 'not named by the run'}")
         for benchmark, facts in (result.get("benchmarks") or {}).items():
             check = checks.get(benchmark) or {}
@@ -29574,13 +29651,23 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
         )
         return 1
 
+    from .api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
     stage1_suite_name = str(getattr(args, "stage1_suite", None) or "likelihood")
     stage2_suite_name = str(getattr(args, "stage2_suite", None) or "generation")
     use_suite_limits = bool(getattr(args, "use_suite_limits", False))
     run_bfcl = bool(getattr(args, "run_bfcl", False))
     bfcl_endpoints_map: dict[str, str] = {}
+    safe_bfcl_endpoints_map: dict[str, str] = {}
     bfcl_models_map: dict[str, str] = {}
     bfcl_base_endpoint: str | None = None
+    safe_bfcl_base_endpoint: str | None = None
+    bfcl_secrets: list[str] = []
     try:
         gate_cfg = capability_gate(cfg_root)
         if getattr(args, "overall_min_delta_pp", None) is not None:
@@ -29616,24 +29703,32 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
                     "--run-bfcl requires --bfcl-base-endpoint <url> so BFCL is judged as edited-vs-base "
                     "delta rather than process exit code alone (issue #915)"
                 )
+            bfcl_secrets.extend(extract_url_credentials(bfcl_base_endpoint))
+            safe_bfcl_base_endpoint = sanitize_url_without_credentials(bfcl_base_endpoint)
             bfcl_endpoints_map = parse_bfcl_endpoints(
                 getattr(args, "bfcl_endpoints", None),
                 single_endpoint=getattr(args, "bfcl_endpoint", None),
                 candidate_ids=[d.name for d in cand_dirs],
             )
+            for ep in bfcl_endpoints_map.values():
+                bfcl_secrets.extend(extract_url_credentials(ep))
+            bfcl_secrets = list(dict.fromkeys(bfcl_secrets))
+            safe_bfcl_endpoints_map = {
+                cid: sanitize_url_without_credentials(ep) for cid, ep in bfcl_endpoints_map.items()
+            }
             bfcl_models_map = parse_bfcl_models(
                 getattr(args, "bfcl_models", None),
                 candidate_ids=[d.name for d in cand_dirs],
             )
-            norm_base_ep = bfcl_base_endpoint.rstrip("/")
-            for cid, ep in bfcl_endpoints_map.items():
-                if ep.rstrip("/") == norm_base_ep:
+            norm_base_ep = safe_bfcl_base_endpoint.rstrip("/")
+            for cid, safe_ep in safe_bfcl_endpoints_map.items():
+                if safe_ep.rstrip("/") == norm_base_ep:
                     raise ValueError(
-                        f"--bfcl-endpoints assigns candidate {cid!r} the same endpoint {ep!r} as "
+                        f"--bfcl-endpoints assigns candidate {cid!r} the same endpoint {safe_ep!r} as "
                         "--bfcl-base-endpoint; base and edited servers must be distinct (issue #915)"
                     )
     except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        print(f"INPUT ERROR: {sanitize_secret_text(str(exc), extra_secrets=bfcl_secrets)}", file=sys.stderr)
         return 2
 
     def _make_cap_namespace(cand: dict[str, Any], plan: dict[str, Any], *, stage_num: int) -> argparse.Namespace:
@@ -29734,6 +29829,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             cid = str(cand["candidate_id"])
             cdir = Path(str(cand["run_dir"]))
             cand_endpoint = bfcl_endpoints_map[cid]
+            safe_cand_endpoint = safe_bfcl_endpoints_map[cid]
             edited_bfcl_model_name = bfcl_models_map.get(cid) or str(cdir / "artifacts")
             bfcl_root = cdir / "eval" / "capability" / f"stage2_{runner_name}"
             base_dir = bfcl_root / "base"
@@ -29741,42 +29837,49 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             base_record = base_dir / f"agentic_{runner_name}.json"
             edited_record = edited_dir / f"agentic_{runner_name}.json"
 
-            for side_name, side_dir, side_rec, side_ep, side_model in (
-                ("base", base_dir, base_record, str(bfcl_base_endpoint), base_bfcl_model_name),
-                ("edited", edited_dir, edited_record, cand_endpoint, edited_bfcl_model_name),
+            for side_name, side_dir, side_rec, live_side_ep, safe_side_ep, side_model in (
+                ("base", base_dir, base_record, str(bfcl_base_endpoint), str(safe_bfcl_base_endpoint), base_bfcl_model_name),
+                ("edited", edited_dir, edited_record, cand_endpoint, safe_cand_endpoint, edited_bfcl_model_name),
             ):
                 run_res = run_bfcl_generate_and_evaluate(
                     side_dir,
-                    endpoint=side_ep,
+                    endpoint=live_side_ep,
                     model_name=side_model,
                 )
                 if not run_res["ok"]:
                     phase = run_res.get("phase") or "evaluate"
                     ec = run_res.get("exit_code")
                     failed_proc = (phase == "generate") or (ec not in (0, None))
+                    raw_err = run_res.get("error")
+                    safe_err = (
+                        sanitize_secret_text(str(raw_err), extra_secrets=bfcl_secrets)
+                        if raw_err is not None
+                        else None
+                    )
                     return {
                         "executed": True,
                         "passed": False if failed_proc else None,
                         "verdict": "fail" if failed_proc else "unmeasured",
                         "exit_code": ec,
                         "runner": runner_name,
-                        "base_endpoint": bfcl_base_endpoint,
+                        "base_endpoint": safe_bfcl_base_endpoint,
                         "base_model": base_bfcl_model_name,
-                        "edited_endpoint": cand_endpoint,
+                        "edited_endpoint": safe_cand_endpoint,
                         "edited_model": edited_bfcl_model_name,
                         "status": f"{side_name}_{phase}_failed",
                         "run_dir": str(cdir),
-                        "error": run_res.get("error"),
+                        "error": safe_err,
                     }
                 side_payload = {
                     "runner": runner_name,
                     "side": side_name,
-                    "endpoint": side_ep,
+                    "endpoint": safe_side_ep,
                     "model_name": side_model,
                     "generate_command": run_res.get("generate_command"),
                     "evaluate_command": run_res.get("evaluate_command"),
                     "scores": {"overall": float(run_res["score"])},
                 }
+                assert_no_secrets_in_record(side_payload, extra_secrets=bfcl_secrets)
                 side_rec.parent.mkdir(parents=True, exist_ok=True)
                 manifest_mod.write_json(side_rec, side_payload, ensure_ascii=False, indent=2)
 
@@ -29790,9 +29893,9 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
                 "executed": True,
                 "exit_code": 0,
                 "runner": runner_name,
-                "base_endpoint": bfcl_base_endpoint,
+                "base_endpoint": safe_bfcl_base_endpoint,
                 "base_model": base_bfcl_model_name,
-                "edited_endpoint": cand_endpoint,
+                "edited_endpoint": safe_cand_endpoint,
                 "edited_model": edited_bfcl_model_name,
                 "status": "ok" if bfcl_eval["passed"] is True else str(bfcl_eval["verdict"]),
                 "run_dir": str(cdir),
@@ -29817,9 +29920,10 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
         )
     except RuntimeError as exc:
         _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {sanitize_secret_text(str(exc), extra_secrets=bfcl_secrets)}", file=sys.stderr)
         return 1
 
+    assert_no_secrets_in_record(screening_record, extra_secrets=bfcl_secrets)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     record_id = str(screening_record["record_id"])
     immutable_path = out_path.with_name(f"{out_path.stem}.{record_id}{out_path.suffix}")
@@ -29832,28 +29936,32 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
         cdir = Path(crec["run_dir"])
         if (cdir / "manifest.yaml").is_file():
             c_manifest = manifest_mod.load(cdir)
+            screening_event_details = {
+                "record_id": record_id,
+                "screening_file": str(immutable_path.resolve()),
+                "latest_screening_file": str(out_path.resolve()),
+                "candidate_id": crec["candidate_id"],
+                "purpose": "screening",
+                "screening_only": True,
+                "not_for_final_reporting": True,
+                "stage1_verdict": crec["stage1"]["verdict"],
+                "stage1_passed": crec["stage1"]["passed"],
+                "stage2_executed": crec["stage2_executed"],
+                "skipped_stage2_reason": crec["skipped_stage2_reason"],
+                "stage2_verdict": crec["stage2"]["verdict"] if isinstance(crec.get("stage2"), dict) else None,
+                "stage2_passed": crec["stage2"]["passed"] if isinstance(crec.get("stage2"), dict) else None,
+                "refusal_rate": crec["refusal_rate"],
+                "combined_overall_delta_pp": crec["combined_overall_delta_pp"],
+                "rank": crec["rank"],
+                "selected_for_heavy_eval": crec["selected_for_heavy_eval"],
+                "heavy_eval_harnesses": crec["heavy_eval_harnesses"],
+            }
+            assert_no_secrets_in_record(screening_event_details, extra_secrets=bfcl_secrets)
             manifest_mod.append_event(
                 cdir,
                 c_manifest,
                 "capability_screening",
-                record_id=record_id,
-                screening_file=str(immutable_path.resolve()),
-                latest_screening_file=str(out_path.resolve()),
-                candidate_id=crec["candidate_id"],
-                purpose="screening",
-                screening_only=True,
-                not_for_final_reporting=True,
-                stage1_verdict=crec["stage1"]["verdict"],
-                stage1_passed=crec["stage1"]["passed"],
-                stage2_executed=crec["stage2_executed"],
-                skipped_stage2_reason=crec["skipped_stage2_reason"],
-                stage2_verdict=crec["stage2"]["verdict"] if isinstance(crec.get("stage2"), dict) else None,
-                stage2_passed=crec["stage2"]["passed"] if isinstance(crec.get("stage2"), dict) else None,
-                refusal_rate=crec["refusal_rate"],
-                combined_overall_delta_pp=crec["combined_overall_delta_pp"],
-                rank=crec["rank"],
-                selected_for_heavy_eval=crec["selected_for_heavy_eval"],
-                heavy_eval_harnesses=crec["heavy_eval_harnesses"],
+                **screening_event_details,
             )
 
     summary = screening_record["summary"]

@@ -146,7 +146,25 @@ _FLOATING_ALIAS_RE = re.compile(r"(?:-latest|-preview)$", re.IGNORECASE)
 # Secret-token pattern complementing hub_card.SECRET_TOKEN (catches sk-ant-... and sk-proj-... too).
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|"
-    r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})"
+    r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+)
+_HTTP_URL_CREDENTIALS_RE = re.compile(r"(\bhttps?://)[^\s/@\"'<>]+@", re.IGNORECASE)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|key|secret|password|passwd|auth)=)[^&\s#\"'<>]+",
+    re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
+_FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
+_JUDGE_SECRET_KEY_RE = re.compile(
+    r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|credential|access[_-]?key|private[_-]?key|"
+    r"authorization|cookie|bearer|(?:^|[_-])auth(?:$|[_-]))|"
+    r"(?:(?:^|[_-])token$|^(?:auth|access|api|bearer|refresh|session|id|hf|github|judge)token$)",
+    re.IGNORECASE,
+)
+_SAFE_TOKEN_KEY_RE = re.compile(
+    r"^(?:pad|eos|bos|unk|sep|cls|mask)[_-]token$",
+    re.IGNORECASE,
 )
 
 # API infrastructure failure classifiers (distinct from model task errors).
@@ -331,7 +349,7 @@ def sanitize_secret_text(
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> str:
-    """Redact any provider API key or token-like secret from free-form error/log text (issue #914)."""
+    """Redact any provider API key, URL credential, or token-like secret from free-form error/log text (#914, #1504)."""
     out = str(text or "")
     env = os.environ if environ is None else environ
     secrets: list[str] = []
@@ -345,6 +363,9 @@ def sanitize_secret_text(
             secrets.append(s)
     for secret in sorted(set(secrets), key=len, reverse=True):
         out = out.replace(secret, "[REDACTED_API_KEY]")
+    out = _HTTP_URL_CREDENTIALS_RE.sub(r"\1", out)
+    out = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_API_KEY]", out)
     return _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
 
 
@@ -354,7 +375,7 @@ def assert_no_secrets_in_record(
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> None:
-    """Fail fast if any provider API key or token-like secret appears anywhere inside a record before writing."""
+    """Fail fast if any provider API key, URL credential, or token-like secret appears anywhere inside a record."""
     env = os.environ if environ is None else environ
     secrets: list[str] = []
     for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
@@ -376,6 +397,10 @@ def assert_no_secrets_in_record(
             raise RuntimeError(
                 f"REFUSED to write record: secret token pattern detected in field {loc} (issue #914)"
             )
+        if _HTTP_URL_CREDENTIALS_RE.search(text):
+            raise RuntimeError(
+                f"REFUSED to write record: URL credentials detected in field {loc} (issue #1504)"
+            )
 
 
 def sanitize_url_without_credentials(url: str) -> str:
@@ -386,6 +411,110 @@ def sanitize_url_without_credentials(url: str) -> str:
     if not parts.scheme:
         return str(url or "").strip()
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
+
+
+def extract_url_credentials(url: str | None) -> list[str]:
+    """Extract non-trivial secret substrings (password, userinfo, query values) from a URL for leak detection."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    raw = str(url or "").strip()
+    if not raw or "://" not in raw:
+        return []
+    parts = urlsplit(raw)
+    found: list[str] = []
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rsplit("@", 1)[0]
+        if len(userinfo) >= 8:
+            found.append(userinfo)
+        if parts.password and len(parts.password) >= 8:
+            found.append(parts.password)
+    if parts.query:
+        for _qk, qv in parse_qsl(parts.query, keep_blank_values=False):
+            if len(qv) >= 8:
+                found.append(qv)
+    return found
+
+
+def extract_secret_values_from_judge(judge: Any) -> list[str]:
+    """Extract raw secret values from a judge config dict/list so leak checks catch non-prefixed secrets too."""
+    found: list[str] = []
+
+    def _collect_secret_val(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if len(s) >= 8:
+                found.append(s)
+            if s.lower().startswith("bearer "):
+                tok = s[7:].strip()
+                if len(tok) >= 8:
+                    found.append(tok)
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _collect_secret_val(v)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _collect_secret_val(item)
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                key_str = str(k)
+                if _HEADERS_KEY_RE.search(key_str) or (
+                    _JUDGE_SECRET_KEY_RE.search(key_str) and not _SAFE_TOKEN_KEY_RE.match(key_str)
+                ):
+                    _collect_secret_val(v)
+                else:
+                    _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str):
+            found.extend(extract_url_credentials(obj))
+
+    _walk(judge)
+    return list(dict.fromkeys(found))
+
+
+def sanitize_judge_record(
+    judge: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Any:
+    """Return a copy of a judge configuration with all credentials, secret fields, headers, and URL secrets masked."""
+    if judge is None:
+        return None
+    if isinstance(judge, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in judge.items():
+            key_str = str(k)
+            if _HEADERS_KEY_RE.search(key_str):
+                if isinstance(v, Mapping):
+                    out[key_str] = {
+                        sanitize_secret_text(str(hk), environ=environ): (
+                            "[REDACTED]" if hv not in (None, "") else hv
+                        )
+                        for hk, hv in v.items()
+                    }
+                elif v not in (None, "", False):
+                    out[key_str] = "[REDACTED]"
+                else:
+                    out[key_str] = v
+            elif _JUDGE_SECRET_KEY_RE.search(key_str) and not _SAFE_TOKEN_KEY_RE.match(key_str):
+                if v is None or isinstance(v, bool) or v == "":
+                    out[key_str] = v
+                else:
+                    out[key_str] = "[REDACTED]"
+            else:
+                out[key_str] = sanitize_judge_record(v, environ=environ)
+        return out
+    if isinstance(judge, (list, tuple)):
+        return [sanitize_judge_record(item, environ=environ) for item in judge]
+    if isinstance(judge, str):
+        stripped = judge.strip()
+        if _FULL_URL_RE.match(stripped):
+            return sanitize_secret_text(sanitize_url_without_credentials(stripped), environ=environ)
+        return sanitize_secret_text(judge, environ=environ)
+    return judge
 
 
 def is_loglikelihood_task(task: str) -> bool:

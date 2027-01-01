@@ -282,3 +282,128 @@ def test_a_strata_servers_record_is_read_as_the_server_at_the_endpoint(monkeypat
     monkeypatch.setattr(cli_mod, "live_server_models", lambda endpoint: ["fixture"])
     started[4243] = 900
     assert main([*base, "--server-record", str(rec)]) == 1
+
+
+def test_cmd_agentic_local_server_redacts_json_judge_secrets_and_enforces_guard(monkeypatch, tmp_path, capsys):
+    """Issue #1504: local-server cmd_agentic redacts JSON --judge secrets and always runs assert_no_secrets_in_record."""
+    import json
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  long_context:\n    enabled: true\n    judge_model: default-judge\n    max_context: 8192\n",
+        encoding="utf-8",
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        work = Path(cmd[cmd.index("--work-dir") + 1])
+        model_id = cmd[cmd.index("--model") + 1]
+        rep_dir = work / "reports" / model_id
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        (rep_dir / "aa_lcr.json").write_text(
+            json.dumps({"score": 0.75, "metrics": [{"name": "acc", "score": 0.75}]}),
+            encoding="utf-8",
+        )
+        (work / "configs").mkdir(parents=True, exist_ok=True)
+        (work / "configs" / "task_config.yaml").write_text(
+            f"api_url: {cmd[cmd.index('--api-url') + 1]}\neval_type: openai_api\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    judge_json = json.dumps({
+        "models": [
+            {
+                "model_id": "judge-m",
+                "api_url": "https://juser:jpass12345678@127.0.0.1:9000/v1?api_key=sk-JQUERY123456789012#frag",
+                "api_key": "sk-proj-judgesecret1234567890",
+                "token": "plain-judge-token-12345678",
+                "headers": {
+                    "Authorization": "Bearer bearer-secret-1234567890",
+                    "X-Api-Key": "x-api-key-secret-12345678",
+                },
+                "max_tokens": 256,
+            }
+        ]
+    })
+
+    rc = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "aa_lcr",
+        "--endpoint", "http://127.0.0.1:8000/v1",
+        "--judge", judge_json,
+    ])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+
+    # Subprocess still received live judge config for local-server evaluation.
+    live_judge_arg = json.loads(seen_cmds[-1][seen_cmds[-1].index("--judge") + 1])
+    assert live_judge_arg["models"][0]["api_key"] == "sk-proj-judgesecret1234567890"
+
+    # All persisted records and stdout must mask every judge secret while retaining model_id/sanitized api_url.
+    manifest_text = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    latest_path = run_dir / "agentic" / "base" / "agentic_evalscope.json"
+    latest_text = latest_path.read_text(encoding="utf-8")
+    record_files = list((run_dir / "agentic" / "base" / "records").glob("agentic_evalscope.*.json"))
+    assert len(record_files) == 1
+    record_text = record_files[0].read_text(encoding="utf-8")
+
+    secrets = (
+        "juser", "jpass12345678", "sk-JQUERY123456789012",
+        "sk-proj-judgesecret1234567890", "plain-judge-token-12345678",
+        "bearer-secret-1234567890", "x-api-key-secret-12345678",
+    )
+    for blob in (manifest_text, latest_text, record_text, out_text):
+        for secret in secrets:
+            assert secret not in blob
+
+    latest_data = json.loads(latest_text)
+    j0 = latest_data["judge"]["models"][0]
+    assert j0["model_id"] == "judge-m"
+    assert j0["api_url"] == "https://127.0.0.1:9000/v1"
+    assert j0["api_key"] == "[REDACTED]"
+    assert j0["token"] == "[REDACTED]"
+    assert j0["headers"]["Authorization"] == "[REDACTED]"
+    assert j0["headers"]["X-Api-Key"] == "[REDACTED]"
+    assert j0["max_tokens"] == 256
+
+    # Malformed JSON --judge containing a secret must not echo the secret into manifest.yaml.
+    rc_bad_json = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--tasks", "aa_lcr",
+        "--judge", '{"api_key": "malformed-secret-12345678", broken',
+    ])
+    assert rc_bad_json == 1
+    assert "malformed-secret-12345678" not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+
+    # Even with provider_spec is None, assert_no_secrets_in_record must fail closed if a secret enters the record.
+    leaked_token = "sk-ant-leakedlocal1234567890"
+    with pytest.raises(RuntimeError, match="REFUSED to write record"):
+        main([
+            "agentic",
+            "--model", "fixture",
+            "--run-dir", str(run_dir),
+            "--config-root", str(cfg_root),
+            "--runner", "evalscope",
+            "--tasks", "aa_lcr",
+            "--harness-args", f"--extra-token {leaked_token}",
+        ])
+    assert leaked_token not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")

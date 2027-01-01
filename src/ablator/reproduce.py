@@ -12,6 +12,7 @@ read twice.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -329,8 +330,15 @@ def _plain(value: Any) -> Any:
 
 
 # Flags that carry a URL a call can write credentials into. The record keeps the scheme, host, port and path, and
-# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259).
-URL_FLAGS = frozenset({"generation_server", "trial_generation_server", "endpoint", "judge_api_url"})
+# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259, #1504).
+URL_FLAGS = frozenset({
+    "generation_server",
+    "trial_generation_server",
+    "endpoint",
+    "judge_api_url",
+    "bfcl_base_endpoint",
+    "bfcl_endpoint",
+})
 
 
 def without_credentials(url: Any) -> Any:
@@ -343,10 +351,65 @@ def without_credentials(url: Any) -> Any:
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
 
 
+def _sanitize_bfcl_endpoints_flag(value: Any) -> Any:
+    """Strip credentials from every URL inside a `--bfcl-endpoints` JSON or `cand=url,...` string."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    text = value.strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            from .api_provider import sanitize_secret_text
+
+            return sanitize_secret_text(value)
+        if isinstance(parsed, dict):
+            return json.dumps(
+                {str(k): without_credentials(v) for k, v in parsed.items()},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        return value
+    cleaned: list[str] = []
+    for item in text.split(","):
+        part = item.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cleaned.append(f"{k.strip()}={without_credentials(v.strip())}")
+        elif part:
+            cleaned.append(str(without_credentials(part)))
+    return ",".join(cleaned)
+
+
+def _sanitize_judge_flag(value: Any) -> Any:
+    """Mask secrets in a JSON `--judge` flag value before recording in `call_flags`."""
+    if not isinstance(value, str) or not value.strip().startswith("{"):
+        return value
+    from .api_provider import sanitize_judge_record, sanitize_secret_text
+
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return sanitize_secret_text(value)
+    if isinstance(parsed, dict):
+        return json.dumps(sanitize_judge_record(parsed), ensure_ascii=False, sort_keys=True)
+    return value
+
+
+def _sanitize_flag_value(name: str, value: Any) -> Any:
+    if name in URL_FLAGS:
+        return without_credentials(value)
+    if name == "bfcl_endpoints":
+        return _sanitize_bfcl_endpoints_flag(value)
+    if name == "judge":
+        return _sanitize_judge_flag(value)
+    return value
+
+
 def call_flags(args: Any) -> dict[str, Any]:
     """The flags this call parsed, as a reproduction reads them back (issue #473). A URL is kept without the
     credentials a call can write into it (issue #969)."""
-    return {name: _plain(without_credentials(value) if name in URL_FLAGS else value)
+    return {name: _plain(_sanitize_flag_value(name, value))
             for name, value in sorted(vars(args).items())
             if name not in NOT_CONDITIONS and not callable(value)}
 

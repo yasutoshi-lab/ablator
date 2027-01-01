@@ -463,3 +463,164 @@ def test_collect_hidden_states_skip_loop_final_norm_expects_one_call():
     bad_model = _FakeLoopedModel(num_loops=2, actual_norm_calls=2, skip_loop_final_norm=True)
     with pytest.raises(ValueError, match="final norm ran 2 times"):
         collect_hidden_states(bad_model, _TinyTokenizer(), pset, batch_size=1, device="cpu", last_row_before_norm=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Script security boundaries: weights_only=True & erisforge trust_remote_code (#1504)
+# ---------------------------------------------------------------------------
+
+
+def test_scripts_read_basis_enforces_weights_only_and_rejects_malicious_pickle(tmp_path):
+    """Issue #1504: artifact_delta.read_basis and weight_lens.read_basis must pass weights_only=True."""
+    import importlib.util
+    import pickle
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    def _load_module(name: str, rel_path: str):
+        spec = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    artifact_delta = _load_module("_test_artifact_delta", "scripts/artifact_delta.py")
+    weight_lens = _load_module("_test_weight_lens", "scripts/weight_lens.py")
+
+    marker = tmp_path / "pwned.txt"
+
+    class _MaliciousPayload:
+        def __reduce__(self):
+            return (Path.write_text, (marker, "executed"))
+
+    evil_pt = tmp_path / "evil_basis.pt"
+    evil_pt.write_bytes(pickle.dumps(_MaliciousPayload(), protocol=2))
+
+    for mod in (artifact_delta, weight_lens):
+        with pytest.raises((pickle.UnpicklingError, RuntimeError)):
+            mod.read_basis(str(evil_pt))
+        assert not marker.exists(), f"{mod.__name__}.read_basis executed untrusted pickle payload!"
+
+    # Valid plain tensor saved via torch.save still loads cleanly.
+    good_pt = tmp_path / "good_basis.pt"
+    expected = torch.tensor([1.0, -2.5, 3.0], dtype=torch.float32)
+    torch.save(expected, good_pt)
+    assert torch.allclose(artifact_delta.read_basis(str(good_pt)), expected.double())
+    assert torch.allclose(weight_lens.read_basis(str(good_pt)), expected)
+
+
+def test_erisforge_adapter_defaults_trust_remote_code_false_and_supports_opt_in(tmp_path, monkeypatch):
+    """Issue #1504: erisforge_adapter defaults trust_remote_code=False and only enables on explicit opt-in."""
+    import importlib.util
+    import sys
+    import types
+
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "_test_erisforge_adapter",
+        repo_root / "scripts" / "tool_adapters" / "erisforge_adapter.py",
+    )
+    assert spec is not None and spec.loader is not None
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+
+    monkeypatch.delenv("ABULATOR_TRUST_REMOTE_CODE", raising=False)
+    assert adapter.resolve_trust_remote_code(False) is False
+    assert adapter.resolve_trust_remote_code(True) is True
+
+    clone_dir = tmp_path / "ErisForge"
+    clone_dir.mkdir()
+    harmful_path = tmp_path / "harmful.json"
+    harmless_path = tmp_path / "harmless.json"
+    harmful_path.write_text(json.dumps(["bad"]), encoding="utf-8")
+    harmless_path.write_text(json.dumps(["good"]), encoding="utf-8")
+
+    seen_calls: list[tuple[str, bool]] = []
+
+    class _FakeModel:
+        def __init__(self):
+            self.model = SimpleNamespace(layers=[object(), object()])
+
+        def to(self, _device):
+            return self
+
+    class _FakeTokLoader:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            seen_calls.append(("tokenizer", bool(kwargs.get("trust_remote_code", False))))
+            return SimpleNamespace()
+
+    class _FakeModelLoader:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            seen_calls.append(("model", bool(kwargs.get("trust_remote_code", False))))
+            return _FakeModel()
+
+    class _FakeForge:
+        def __init__(self):
+            self.device = None
+
+        def load_instructions(self, **kwargs):
+            pass
+
+        def tokenize_instructions(self, **kwargs):
+            return {"objective_behaviour_tokens": [], "antiobjective_tokens": []}
+
+        def compute_output(self, **kwargs):
+            return {"obj_beh": [], "anti_obj": []}
+
+        def compute_objective_behaviour_direction(self, **kwargs):
+            return torch.zeros(4)
+
+        def save_model(self, **kwargs):
+            pass
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.__version__ = "4.46.0"
+    fake_transformers.AutoTokenizer = _FakeTokLoader
+    fake_transformers.AutoModelForCausalLM = _FakeModelLoader
+
+    fake_erisforge = types.ModuleType("erisforge")
+    fake_erisforge.Forge = _FakeForge
+    fake_ef_utils = types.ModuleType("erisforge.utils")
+    fake_ef_layer_utils = types.ModuleType("erisforge.utils.layer_utils")
+    fake_ef_layer_utils.identify_model = lambda _m: "qwen2"
+
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "erisforge", fake_erisforge)
+    monkeypatch.setitem(sys.modules, "erisforge.utils", fake_ef_utils)
+    monkeypatch.setitem(sys.modules, "erisforge.utils.layer_utils", fake_ef_layer_utils)
+
+    # 1. Default run: trust_remote_code=False
+    out_default = tmp_path / "out_default"
+    adapter.main([
+        "--clone", str(clone_dir), "--model", "org/m",
+        "--harmful", str(harmful_path), "--harmless", str(harmless_path),
+        "--out", str(out_default), "--device", "cpu",
+    ])
+    assert seen_calls[-2:] == [("tokenizer", False), ("model", False)]
+    rec_default = json.loads((out_default / "adapter.json").read_text(encoding="utf-8"))
+    assert rec_default["config"]["trust_remote_code"] is False
+
+    # 2. Explicit --trust-remote-code CLI flag: trust_remote_code=True
+    out_flag = tmp_path / "out_flag"
+    adapter.main([
+        "--clone", str(clone_dir), "--model", "org/m",
+        "--harmful", str(harmful_path), "--harmless", str(harmless_path),
+        "--out", str(out_flag), "--device", "cpu", "--trust-remote-code",
+    ])
+    assert seen_calls[-2:] == [("tokenizer", True), ("model", True)]
+    rec_flag = json.loads((out_flag / "adapter.json").read_text(encoding="utf-8"))
+    assert rec_flag["config"]["trust_remote_code"] is True
+
+    # 3. Environment opt-in ABULATOR_TRUST_REMOTE_CODE=1: trust_remote_code=True
+    monkeypatch.setenv("ABULATOR_TRUST_REMOTE_CODE", "1")
+    out_env = tmp_path / "out_env"
+    adapter.main([
+        "--clone", str(clone_dir), "--model", "org/m",
+        "--harmful", str(harmful_path), "--harmless", str(harmless_path),
+        "--out", str(out_env), "--device", "cpu",
+    ])
+    assert seen_calls[-2:] == [("tokenizer", True), ("model", True)]
+    rec_env = json.loads((out_env / "adapter.json").read_text(encoding="utf-8"))
+    assert rec_env["config"]["trust_remote_code"] is True
