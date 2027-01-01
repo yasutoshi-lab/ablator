@@ -188,3 +188,79 @@ def test_a_hard_linked_record_and_a_staged_file_with_extra_attributes_are_writte
                         if ".tmp" in str(path) else real(path))
     m.append_event(tmp_path / "run", man, "b", v=1)
     assert target.stat().st_ino == inode and m.load(tmp_path / "run")["events"][-1]["event"] == "b"
+
+
+def test_create_run_dir_preserves_readable_names_and_sanitizes_traversal(tmp_path):
+    """Issue #1500: create_run_dir keeps normal org/model names readable while sanitizing traversal tokens
+    and enforcing runs_root containment (including against symlinks)."""
+    runs_root = tmp_path / "runs"
+
+    # Normal HF repo model name and config name stay readable and strictly contained.
+    normal = m.create_run_dir(runs_root, "Qwen/Qwen2.5-0.5B-Instruct", "reproduce-default")
+    assert normal.is_dir()
+    assert normal.parent.name == "Qwen--Qwen2.5-0.5B-Instruct"
+    assert normal.name.endswith("-reproduce-default")
+    assert normal.resolve().is_relative_to(runs_root.resolve())
+
+    # Traversal / separator / NUL / dot-only payloads in model_name and config_name never escape runs_root.
+    malicious_pairs = [
+        ("..", "reproduce-default"),
+        ("../../etc/passwd", "reproduce-../../../tmp/pwn"),
+        ("org\\..\\..\\evil", "cfg\\..\\escape"),
+        ("a\x00/../b", "c\x00\n/../../d"),
+        (".hidden", "..."),
+        ("", ""),
+    ]
+    for idx, (bad_model, bad_cfg) in enumerate(malicious_pairs):
+        sub_root = tmp_path / f"runs_{idx}"
+        created = m.create_run_dir(sub_root, bad_model, bad_cfg)
+        assert created.is_dir()
+        resolved = created.resolve()
+        root_resolved = sub_root.resolve()
+        assert resolved.is_relative_to(root_resolved)
+        assert resolved.parent.parent == root_resolved
+        for part in (created.parent.name, created.name):
+            assert "/" not in part and "\\" not in part and "\x00" not in part
+            assert ".." not in part
+            assert not part.startswith(".")
+
+    # Pre-existing symlink under runs_root pointing outside runs_root is refused fail-closed.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sym_root = tmp_path / "sym_runs"
+    sym_root.mkdir()
+    (sym_root / "Qwen--Qwen2.5").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink|escapes"):
+        m.create_run_dir(sym_root, "Qwen/Qwen2.5", "reproduce-default")
+    assert list(outside.iterdir()) == []
+
+
+def test_cmd_reproduce_default_runs_root_cannot_escape_via_untrusted_manifest(tmp_path, monkeypatch):
+    """Issue #1500: ablator reproduce without --into sanitizes untrusted model/config inside --runs-root."""
+    from ablator import cli
+
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    man = m.init_manifest(orig_dir, model="../../evil/model", config="../../../escape", seed=0)
+    m.append_event(orig_dir, man, "provenance", status="ok")
+
+    real_build_parser = cli.build_parser
+
+    def patched_build_parser():
+        p = real_build_parser()
+        for action in p._actions:
+            if hasattr(action, "choices") and isinstance(action.choices, dict) and "provenance" in action.choices:
+                action.choices["provenance"].set_defaults(fn=lambda ns: 0)
+        return p
+
+    monkeypatch.setattr(cli, "build_parser", patched_build_parser)
+
+    runs_root = tmp_path / "safe_runs"
+    ns = real_build_parser().parse_args([
+        "reproduce", "--run-dir", str(orig_dir), "--runs-root", str(runs_root),
+    ])
+    assert cli.cmd_reproduce(ns) == 0
+    created_manifests = list(runs_root.rglob("manifest.yaml"))
+    assert len(created_manifests) == 1
+    assert created_manifests[0].resolve().is_relative_to(runs_root.resolve())
+    assert not (tmp_path / "escape").exists()

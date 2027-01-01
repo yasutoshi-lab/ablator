@@ -27,9 +27,10 @@
 
 `ablator reproduce --run-dir <dir>` は、`PIPELINE_STEPS`（`provenance`, `extract`, `edit`, `eval`, `export`）のうち元ランが実行したステップのみを新しい実行ディレクトリへ再実行し、元ランとの差分を比較します。
 
-- 上書き防止: `--into` に元の `--run-dir` や既存 `manifest.yaml` を含むディレクトリを指定した場合は拒否します。
+- 上書き防止と出力先境界: `--into` に元の `--run-dir` や既存 `manifest.yaml` を含むディレクトリを指定した場合は拒否します。`--into` を省略して `--runs-root` 配下に自動作成する場合も、`create_run_dir` がマニフェスト由来のモデル名・設定名を単一パス要素へサニタイズし、`runs_root` 外へのトラバーサルやシンボリックリンク経由の脱出を拒否します。
 - 入力と測定値の分離: 各ステップの `call_flags` から実行時の引数条件を復元し、探索結果などの測定値（`MEASURED_NAMES`）は入力として復元しません。復元不能な古い記録や現行ルールで再現できない設定（`rule_this_code_cannot_read`）は暗黙の既定値へ落とさず停止します。
-- ホスト依存コマンドの非復元: `NAMED_BY_THE_REPRODUCING_CALL`（`generation_server`, `generation_server_release`, `trial_generation_server` 等）はマニフェストから復元しません。他者が作成したマニフェストに含まれるシェルコマンドが再実行時に自動起動されるのを防ぐためです。また、`call_flags` 記録時には `without_credentials` が URL 内の認証情報・クエリ・フラグメントを除去します。
+- ホスト依存・実行系フラグの非復元: `NAMED_BY_THE_REPRODUCING_CALL`（`trust_remote_code`, `llama_cpp`, `generation_server*`, `trial_generation_server*`, `trial_adapter_dir` 等）および非条件の書き込み・キャッシュ系フラグ（`out`, `from_checkpoint`, `reuse_trials_from` 等）はマニフェストから復元しません。未信頼のマニフェスト経由でカスタムコード実行・外部バイナリ起動・シェルコマンド実行・任意パスへの書き込みが発生するのを防ぐためです。また、`call_flags` 記録時には `without_credentials` が URL 内の認証情報・クエリ・フラグメントを除去します。
+- 決定論監査とサーバーの併用拒否: `deterministic_audit` が有効なステップ（記録由来または `--deterministic-audit` 指定）と `--generation-server` / `--trial-generation-server` の併用は、`main` と同様にフェイルクローズで拒否します。
 
 ### 差分比較と `--strict` モード
 
@@ -53,6 +54,9 @@
 | `--strict [same\|names_only]` | 一致環境下で数値または成果物ハッシュに差分がある場合に終了コード `10` で失敗させます |
 | `--model` / `--data-root` / `--device` / `--suite` | 呼び出し側から補う実行条件を指定します |
 | `--generation-server*` | 再実行時のみ明示使用する生成サーバー設定を指定します（元記録からは引き継ぎません） |
+| `--trust-remote-code` | 再実行時のみ対象モデルの `trust_remote_code=True` を明示許可します（元記録からは復元しません） |
+| `--llama-cpp <dir>` | 再実行時の GGUF 変換に使用するローカル `llama.cpp` パスを指定します（元記録からは復元しません） |
+| `--deterministic-audit` | 再実行ステップでローカル固定幅生成の決定論監査を有効化します（生成サーバーとは併用不可） |
 
 ## 対応ソースファイル
 
