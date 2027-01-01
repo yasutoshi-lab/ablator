@@ -11278,9 +11278,15 @@ def format_statistical_declaration_section(
         f"target_differences=`{json.dumps(targets, sort_keys=True)}`, "
         f"equivalence_margins=`{json.dumps(margins, sort_keys=True)}`"
     )
-    if families:
-        fam_txt = ", ".join(f"`{k}` ({len(v)}: {', '.join(v)})" for k, v in sorted(families.items()))
-        lines.append(f"- **Test families**: {fam_txt}")
+    if isinstance(families, Mapping) and families:
+        fam_parts: list[str] = []
+        for k, v in sorted(families.items(), key=lambda kv: str(kv[0])):
+            if isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                members = [str(m) for m in v]
+                fam_parts.append(f"`{k}` ({len(members)}: {', '.join(members)})")
+            else:
+                fam_parts.append(f"`{k}` ({v!r})")
+        lines.append(f"- **Test families**: {', '.join(fam_parts)}")
     lines.append(f"- **Equivalence margin note**: {margin_note}")
 
     prereg_rows = summary.get("preregistered_comparisons") or []

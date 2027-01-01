@@ -17054,22 +17054,29 @@ def _resolve_and_pin_statistical_declaration(
         load_pinned_declaration,
         merge_declaration_overrides,
         pin_or_verify_declaration,
+        validate_statistical_declaration,
     )
 
     has_overrides = _has_preregistration_overrides(args)
     existing = load_pinned_declaration(run_dir, manifest)
+    existing_decl: dict[str, Any] | None = None
+    if existing is not None:
+        for cand_key in ("declaration", "preregistered_declaration"):
+            cand = existing.get(cand_key)
+            if isinstance(cand, dict):
+                try:
+                    existing_decl = validate_statistical_declaration(cand)
+                    break
+                except ValueError:
+                    continue
 
-    if existing is not None and not has_overrides and isinstance(existing.get("declaration"), dict):
+    if existing is not None and not has_overrides and existing_decl is not None:
         # Honor already-pinned declaration when no explicit override flags were supplied.
-        decl = existing["declaration"]
+        decl = existing_decl
         source = existing.get("source") or "pinned"
     else:
         cfg_root = getattr(args, "config_root", None)
-        base_decl = (
-            existing["declaration"]
-            if existing is not None and isinstance(existing.get("declaration"), dict)
-            else load_cfg_decl(cfg_root)
-        )
+        base_decl = existing_decl if existing_decl is not None else load_cfg_decl(cfg_root)
         decl = merge_declaration_overrides(
             base_decl,
             config_file=getattr(args, "preregister_config", None),
