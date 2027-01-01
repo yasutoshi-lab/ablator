@@ -71,7 +71,12 @@ from .data import (
     normalized_prompt,
     split_contrast_and_eval,
 )
-from .edit.acquire import ACQUISITIONS, acquire
+from .edit.acquire import (
+    ACQUISITIONS,
+    acquire,
+    acquisition_needs_replay,
+    replay_direction_acquisition,
+)
 from .edit import scorers
 from .edit.kernel import KERNELS, excluded_layers, kernel_weights
 from .edit.kernel import kernel_weights as make_kernel, shape_reading
@@ -1158,6 +1163,7 @@ def _persist_edit_projection_state(
     anchor_mean: torch.Tensor | None,
     *,
     orthogonalized_in_edit: bool = False,
+    direction_acquisition_applied: bool | None = None,
 ) -> tuple[str | None, str | None]:
     """Persist effective direction (for orthogonalized mode) and anchor_mean (for mean_anchored mode)
     under `run_dir/edit/` so eval reconstruction and merged export replay the exact edit (issue #1257)."""
@@ -1169,7 +1175,12 @@ def _persist_edit_projection_state(
     if projection_mode == "orthogonalized" and orthogonalized_in_edit:
         edit_dir.mkdir(parents=True, exist_ok=True)
         eff_rel = "edit/effective_direction.safetensors"
-        save_file({"direction": direction.detach().cpu().contiguous()}, str(run_dir / eff_rel))
+        eff_meta = (
+            {"direction_acquisition_applied": ("true" if direction_acquisition_applied else "false")}
+            if direction_acquisition_applied is not None
+            else None
+        )
+        save_file({"direction": direction.detach().cpu().contiguous()}, str(run_dir / eff_rel), metadata=eff_meta)
     if projection_mode == "mean_anchored" and anchor_mean is not None:
         edit_dir.mkdir(parents=True, exist_ok=True)
         anchor_rel = "edit/anchor_mean.safetensors"
@@ -1239,6 +1250,64 @@ def _load_edit_projection_state(
         return direction, projection_mode, anchor_mean, anchor_provenance, projection_reproduced
 
     return direction, "origin", None, anchor_provenance, True
+
+
+def _effective_direction_file_state(
+    run_dir: Path,
+    edit_cfg: dict | None,
+) -> tuple[bool, bool | None]:
+    """Return `(loaded_from_effective, acquisition_applied_meta)` for `edit_cfg` (issue #1497)."""
+    cfg = edit_cfg if isinstance(edit_cfg, dict) else {}
+    proj_mode = str(cfg.get("projection_mode") or "origin")
+    eff_rel = cfg.get("effective_direction_file")
+    if proj_mode != "orthogonalized" or not eff_rel:
+        return False, None
+    eff_path = run_dir / eff_rel
+    if not eff_path.is_file():
+        return False, None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(eff_path), framework="pt") as sf:
+            if "direction" not in set(sf.keys()):
+                return False, None
+            meta = sf.metadata() or {}
+    except Exception:  # noqa: BLE001
+        return False, None
+    flag = meta.get("direction_acquisition_applied")
+    if flag == "true":
+        return True, True
+    if flag == "false":
+        return True, False
+    return True, None
+
+
+def _replay_edit_direction(
+    direction: torch.Tensor,
+    run_dir: Path | None,
+    edit_cfg: dict | None,
+    *,
+    allow_per_layer: bool = False,
+) -> tuple[torch.Tensor, int, bool, str | None]:
+    """Replay recorded `direction_acquisition` on a loaded direction tensor (issue #1497).
+
+    Returns `(acquired_direction, post_acq_rows, acquisition_reproduced, error_reason)`.
+    `post_acq_rows` is captured AFTER acquisition replay and BEFORE any rank slicing.
+    """
+    from_eff, eff_applied = (
+        _effective_direction_file_state(run_dir, edit_cfg)
+        if run_dir is not None
+        else (False, None)
+    )
+    acquired, ok, reason = replay_direction_acquisition(
+        direction,
+        edit_cfg,
+        allow_per_layer=allow_per_layer,
+        from_effective_file=from_eff,
+        effective_acquisition_applied=eff_applied,
+    )
+    post_acq_rows = int(acquired.shape[0]) if acquired.dim() == 2 else 1
+    return acquired, post_acq_rows, ok, reason
 
 
 def _aggregate_staged_anchor_bias(
@@ -1331,13 +1400,18 @@ def _resolve_eos_effective_direction(run_dir: Path, edit_cfg: dict[str, Any] | N
     """Load the effective post-edit direction rows actually applied by the edit (issue #1414).
 
     Uses ``_load_edit_projection_state`` (honoring ``edit/effective_direction.safetensors`` for
-    orthogonalized edits) and slices 2D bases to the active edited rows via ``_rows_read_from``
-    (plus any recorded taxonomy stages) so unused basis rows or disclaimer rows do not skew EOS alignment.
+    orthogonalized edits), replays ``direction_acquisition`` (issue #1497), and slices 2D bases
+    to the active edited rows via ``_rows_read_from`` (plus any recorded taxonomy stages) so unused
+    basis rows or disclaimer rows do not skew EOS alignment.
     """
     cfg = edit_cfg if isinstance(edit_cfg, dict) else {}
     eff_dir, *_ = _load_edit_projection_state(run_dir, cfg)
+    eff_dir, stored_rows, acq_ok, acq_reason = _replay_edit_direction(
+        eff_dir, run_dir, cfg, allow_per_layer=False
+    )
+    if not acq_ok:
+        raise ValueError(f"cannot replay direction_acquisition for EOS diagnostic: {acq_reason}")
     if eff_dir.dim() == 2:
-        stored_rows = int(eff_dir.shape[0])
         tax_stages = cfg.get("taxonomy_stages")
         if isinstance(tax_stages, list) and tax_stages:
             active_indices: list[int] = []
@@ -10265,6 +10339,7 @@ def _cmd_edit_body(
         direction,
         anchor_mean_tensor,
         orthogonalized_in_edit=orthogonalized_in_edit,
+        direction_acquisition_applied=(acquisition_record is not None),
     )
 
     from .extract.mhc import gated_residual_hc_record
@@ -11911,37 +11986,22 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        direction, _, acq_ok, acq_reason = _replay_edit_direction(
+            direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
+        )
+        if not acq_ok:
+            print(
+                f"INPUT ERROR: cannot replay manifest edit.direction_acquisition: {acq_reason}; "
+                "pass an explicit --direction with the acquired tensor instead (issue #1497)",
+                file=sys.stderr,
+            )
+            return 2
         rec_acq = edit_cfg.get("direction_acquisition")
         acq_name = (
             (rec_acq.get("mode") or rec_acq.get("acquisition"))
             if isinstance(rec_acq, dict)
-            else rec_acq
+            else None
         )
-        if acq_name == "single_layer":
-            read_spec = rec_acq.get("read") if isinstance(rec_acq, dict) else None
-            if isinstance(read_spec, list) and read_spec:
-                if direction.dim() != 2 or any(int(r) < 0 or int(r) >= direction.shape[0] for r in read_spec):
-                    print(
-                        f"INPUT ERROR: direction_acquisition.read ({read_spec}) is incompatible with stored "
-                        f"direction shape {tuple(direction.shape)}",
-                        file=sys.stderr,
-                    )
-                    return 2
-                direction = direction[[int(r) for r in read_spec]]
-            elif read_spec not in (None, "every row"):
-                print(
-                    f"INPUT ERROR: unsupported single_layer direction_acquisition.read={read_spec!r}; "
-                    "pass an explicit --direction instead",
-                    file=sys.stderr,
-                )
-                return 2
-        elif acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
-            print(
-                f"INPUT ERROR: recorded edit used direction_acquisition={acq_name!r}, which transforms the "
-                "stored direction tensor; pass an explicit --direction with the acquired tensor instead",
-                file=sys.stderr,
-            )
-            return 2
         if (edit_cfg.get("router_arm") or {}).get("layers") or (edit_cfg.get("transplant_arm") or {}).get("layers"):
             print(
                 "INPUT ERROR: recorded edit includes router_arm / transplant_arm interventions, which cannot "
@@ -11977,11 +12037,18 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             return 2
         if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
             rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif acq_name in ("per_layer", "momentum"):
+            print(
+                f"INPUT ERROR: manifest edit.direction_acquisition mode={acq_name!r} requires "
+                "edit.rows_by_layer, which is missing; pass an explicit --direction instead (issue #1497)",
+                file=sys.stderr,
+            )
+            return 2
         elif edit_cfg.get("rank") is not None and direction.dim() == 2:
             rec_rank = int(edit_cfg["rank"])
             if rec_rank < 1 or rec_rank > direction.shape[0]:
                 print(
-                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with acquired direction "
                     f"shape {tuple(direction.shape)}",
                     file=sys.stderr,
                 )
@@ -12311,13 +12378,36 @@ def cmd_component_core(args: argparse.Namespace) -> int:
 
     rows_by_layer: dict[int, int] | None = None
     if args.direction is None and edit_cfg:
+        direction, _, acq_ok, acq_reason = _replay_edit_direction(
+            direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
+        )
+        if not acq_ok:
+            print(
+                f"INPUT ERROR: cannot replay manifest edit.direction_acquisition: {acq_reason}; "
+                "pass an explicit --direction with the acquired tensor instead (issue #1497)",
+                file=sys.stderr,
+            )
+            return 2
+        rec_acq = edit_cfg.get("direction_acquisition")
+        rec_acq_mode = (
+            (rec_acq.get("mode") or rec_acq.get("acquisition"))
+            if isinstance(rec_acq, dict)
+            else None
+        )
         if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
             rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif rec_acq_mode in ("per_layer", "momentum"):
+            print(
+                f"INPUT ERROR: manifest edit.direction_acquisition mode={rec_acq_mode!r} requires "
+                "edit.rows_by_layer, which is missing; pass an explicit --direction instead (issue #1497)",
+                file=sys.stderr,
+            )
+            return 2
         elif edit_cfg.get("rank") is not None and direction.dim() == 2:
             rec_rank = int(edit_cfg["rank"])
             if rec_rank < 1 or rec_rank > direction.shape[0]:
                 print(
-                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with acquired direction "
                     f"shape {tuple(direction.shape)}",
                     file=sys.stderr,
                 )
@@ -12707,58 +12797,38 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     # Reconstruct the direction acquisition, rank, and per-layer row mapping recorded by the run.
     per_layer = bool(args.per_layer)
     rows_by_layer: dict[int, int] | None = None
-    if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
-        rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
-        per_layer = True
-
-    acq = edit_cfg.get("direction_acquisition")
-    if isinstance(acq, dict) and direction.dim() == 2:
-        acq_mode = acq.get("mode")
-        is_per_layer_stack = num_layers > 0 and direction.shape[0] >= num_layers + 1
-        if acq_mode in ("per_layer", "momentum"):
+    if args.direction is None and edit_cfg:
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
             per_layer = True
-            if rows_by_layer is None and all_layers:
-                rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
-            if acq_mode == "momentum" and is_per_layer_stack:
-                from .edit.acquire import DEFAULT_MOMENTUM_BETA, acquire
-
-                rebuilt, _ = acquire(
-                    direction,
-                    "momentum",
-                    layer_count=num_layers,
-                    stored_as="per_layer_stack",
-                    beta=float(acq.get("beta", DEFAULT_MOMENTUM_BETA)),
+        acq = edit_cfg.get("direction_acquisition")
+        acq_mode = (
+            (acq.get("mode") or acq.get("acquisition"))
+            if isinstance(acq, dict)
+            else None
+        )
+        if not bool(args.per_layer) or acq_mode in ("per_layer", "momentum"):
+            is_per_layer_stack = direction.dim() == 2 and num_layers > 0 and direction.shape[0] >= num_layers + 1
+            direction, _, acq_ok, acq_reason = _replay_edit_direction(
+                direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
+            )
+            if not acq_ok:
+                print(
+                    f"INPUT ERROR: cannot replay manifest edit.direction_acquisition: {acq_reason}; "
+                    "pass an explicit --direction with the acquired tensor instead (issue #1497)",
+                    file=sys.stderr,
                 )
-                if rebuilt is not None:
-                    direction = rebuilt
-        elif not per_layer and is_per_layer_stack and acq_mode in ("single_layer", "interpolated", "mean", "indexed"):
-            read_rows = acq.get("read")
-            if acq_mode == "single_layer" and isinstance(read_rows, list) and len(read_rows) == 1:
-                row_idx = int(read_rows[0])
-                if 0 <= row_idx < direction.shape[0]:
-                    direction = direction[row_idx : row_idx + 1]
-            else:
-                from .edit.acquire import acquire
-
-                acq_index = acq.get("index")
-                if acq_index is None:
-                    acq_index = acq.get("position")
-                rebuilt, _ = acquire(
-                    direction,
-                    str(acq_mode),
-                    layer=acq.get("layer"),
-                    index=float(acq_index) if acq_index is not None else None,
-                    layer_count=num_layers,
-                    stored_as="per_layer_stack",
-                )
-                if rebuilt is not None:
-                    direction = rebuilt
+                return 2
+            if acq_mode in ("per_layer", "momentum"):
+                per_layer = True
+                if rows_by_layer is None and all_layers:
+                    rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
 
     if per_layer and rows_by_layer is None and all_layers:
         is_per_layer_stack = direction.dim() == 2 and direction.shape[0] == num_layers + 1
         rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
 
-    recorded_rank = edit_cfg.get("rank")
+    recorded_rank = edit_cfg.get("rank") if (args.direction is None and edit_cfg) else None
     if (
         not per_layer
         and isinstance(recorded_rank, int)
@@ -15047,6 +15117,20 @@ def _load_eval_edited_model_once(
             eval_anchor_provenance,
             eval_projection_reproduced,
         ) = _load_edit_projection_state(run_dir, edit_cfg)
+        direction, eval_stored_rows, eval_acq_reproduced, eval_acq_reason = _replay_edit_direction(
+            direction, run_dir, edit_cfg, allow_per_layer=False
+        )
+        if not eval_acq_reproduced:
+            reason = (
+                f"the eval reconstruction cannot replay direction_acquisition: {eval_acq_reason} (issue #1497)"
+            )
+            manifest_mod.append_event(
+                run_dir, manifest, "eval", status="error", arm=args.arm,
+                reason=reason, reproduced_recorded_edit=False, loaded_by_this_call=True,
+                read_from=str(load_revision),
+            )
+            print(f"REFUSED: {reason}")
+            return None, 1
         direction = direction.to(real_device(edited_model))
         if eval_anchor_mean is not None:
             eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
@@ -15089,10 +15173,10 @@ def _load_eval_edited_model_once(
                     **_post_norm_kwargs_from_edit_cfg(edit_cfg),
                 )
         else:
-            if direction.dim() == 2:
-                direction = direction[: edit_cfg.get("rank", direction.shape[0])]
+            applied_rows, _ = _rows_read_from(edit_cfg, eval_stored_rows)
+            applied_direction = direction[:applied_rows] if direction.dim() == 2 else direction
             _afe(
-                edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                edited_model, applied_direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                 modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
                 input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
@@ -15110,7 +15194,7 @@ def _load_eval_edited_model_once(
         reconstructed = reproduced_recorded_edit(
             edit_cfg,
             manifest.get("provenance", {}),
-            direction.shape[0] if direction.dim() == 2 else 1,
+            eval_stored_rows,
             loaded,
             manifest.get("events", []),
             path="reconstruction",
@@ -15128,6 +15212,7 @@ def _load_eval_edited_model_once(
                 else None
             ),
             projection_reproduced=eval_projection_reproduced,
+            acquisition_reproduced=eval_acq_reproduced,
         )
         if replayed_transplant.get("not_replayed"):
             manifest_mod.append_event(
@@ -18223,6 +18308,20 @@ def _cmd_eval_body(
                     eval_anchor_provenance,
                     eval_projection_reproduced,
                 ) = _load_edit_projection_state(run_dir, edit_cfg)
+                direction, eval_stored_rows, eval_acq_reproduced, eval_acq_reason = _replay_edit_direction(
+                    direction, run_dir, edit_cfg, allow_per_layer=False
+                )
+                if not eval_acq_reproduced:
+                    reason = (
+                        f"the eval reconstruction cannot replay direction_acquisition: {eval_acq_reason} (issue #1497)"
+                    )
+                    manifest_mod.append_event(
+                        run_dir, manifest, "eval", status="error", arm=args.arm,
+                        reason=reason, reproduced_recorded_edit=False, loaded_by_this_call=True,
+                        read_from=str(load_revision),
+                    )
+                    print(f"REFUSED: {reason}")
+                    return 1
                 direction = direction.to(real_device(edited_model))
                 if eval_anchor_mean is not None:
                     eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
@@ -18271,9 +18370,9 @@ def _cmd_eval_body(
                              anchor_provenance=eval_anchor_provenance,
                              **_post_norm_kwargs_from_edit_cfg(edit_cfg))
                 else:
-                    if direction.dim() == 2:
-                        direction = direction[: edit_cfg.get("rank", direction.shape[0])]
-                    _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                    applied_rows, _ = _rows_read_from(edit_cfg, eval_stored_rows)
+                    applied_direction = direction[:applied_rows] if direction.dim() == 2 else direction
+                    _afe(edited_model, applied_direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                          modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
                          # A layer the record names as excluded was not read by the run, so this replay writes no
                          # strength on it (issue #140's rule, issue #144 review round 12).
@@ -18299,7 +18398,7 @@ def _cmd_eval_body(
                 # the model it measures (issue #136, review round 4).
                 arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
                 reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
-                                                         direction.shape[0] if direction.dim() == 2 else 1,
+                                                         eval_stored_rows,
                                                          loaded, manifest.get("events", []), path="reconstruction",
                                                          fused_not_written=fused_not_read_e,
                                                          biases_reached=biases_in_reach(
@@ -18312,7 +18411,8 @@ def _cmd_eval_body(
                                                                            not replayed_transplant.get("not_replayed"))
                                                          if any(entry.get("blended") for entry in arm_layers.values())
                                                          else None,
-                                                         projection_reproduced=eval_projection_reproduced)
+                                                         projection_reproduced=eval_projection_reproduced,
+                                                         acquisition_reproduced=eval_acq_reproduced)
                 if replayed_transplant.get("not_replayed"):
                     manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
                                               reason="the record names a tensor the transplant wrote that this model "
@@ -20303,7 +20403,15 @@ def _cmd_eval_body(
         else:
             row_reading_layers = (f"the layers the kernel covers, which include the layer the direction was read "
                                   f"at ({int(layer)})")
-        rows = _load_direction(run_dir).to(real_device(base_model))
+        rows = _load_direction(run_dir)
+        rows, _, clamp_acq_ok, clamp_acq_reason = _replay_edit_direction(
+            rows, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=False
+        )
+        if not clamp_acq_ok:
+            raise SystemExit(
+                f"the clamp reading cannot replay direction_acquisition: {clamp_acq_reason} (issue #1497)"
+            )
+        rows = rows.to(real_device(base_model))
         # Which rows this reading projects onto, and the side that put them.
         row_reading = {"rows_read": ("the whole stored basis, so the component is read on each row"
                                      if rows.dim() == 2 else "the single row the run stored"),
@@ -20945,11 +21053,11 @@ def _cmd_eval_body(
                     }
                     _ed_rec = _eos_edit_record(manifest, args.arm, artifacts.exists())
                     _ed_cfg = dict(_ed_rec) if isinstance(_ed_rec, dict) else {}
-                    # Supplement projection_mode / effective_direction_file / taxonomy_stages from manifest["edit"]
-                    # when --arm matches (edit_record() returns the arm event details which omit these fields; #1414).
+                    # Supplement projection_mode / effective_direction_file / taxonomy_stages / direction_acquisition
+                    # from manifest["edit"] when --arm matches (edit_record() returns arm event details which omit these; #1414, #1497).
                     _m_edit = manifest.get("edit")
                     if isinstance(_m_edit, dict) and (args.arm is None or _m_edit.get("arm") in (None, args.arm)):
-                        for _ek in ("projection_mode", "effective_direction_file", "taxonomy_stages"):
+                        for _ek in ("projection_mode", "effective_direction_file", "taxonomy_stages", "direction_acquisition", "rows_by_layer"):
                             if _ed_cfg.get(_ek) is None and _m_edit.get(_ek) is not None:
                                 _ed_cfg[_ek] = _m_edit[_ek]
                     _a_attn = float(_ed_cfg.get("alpha_attn") or 0.0)
@@ -21418,7 +21526,8 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
                              fused_not_written: dict | None = None, biases_reached=None,
                              router_arm_written: bool | None = None,
                              transplant_written: bool | None = None,
-                             projection_reproduced: bool | None = None) -> bool:
+                             projection_reproduced: bool | None = None,
+                             acquisition_reproduced: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -21457,6 +21566,17 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # the stored rows as one basis on every layer, so the weights it writes are not the record's (PR #786 review
     # round 2).
     if (edit_cfg or {}).get("rows_by_layer"):
+        return False
+    # Per-layer and momentum acquisitions require per-layer row indexing (rows_by_layer), which no export/eval
+    # replay path applies; non-identity acquisitions (single_layer stack slice, interpolated mix, malformed/unknown
+    # records) must be explicitly replayed or fail closed (issue #1497).
+    acq_cfg = (edit_cfg or {}).get("direction_acquisition")
+    if isinstance(acq_cfg, dict) and (acq_cfg.get("mode") or acq_cfg.get("acquisition")) in ("per_layer", "momentum"):
+        return False
+    if acquisition_needs_replay(edit_cfg):
+        if path not in ("reconstruction", "adapter") or acquisition_reproduced is not True:
+            return False
+    elif acquisition_reproduced is False:
         return False
     # Non-origin projection modes (`mean_anchored` / `orthogonalized`) require persisted projection state and
     # reconstruction support; shard/adapter/export paths or callers that did not reproduce them fail closed
@@ -21498,8 +21618,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
         # cannot be read as the whole set either path applies.
         if stages:
             return True
-        applied = list(range(min(edit_cfg.get("rank") or stored_rows, stored_rows)))
-        if edit_cfg.get("rank_trials") is None and edit_cfg.get("rank") not in (None, stored_rows):
+        rank = edit_cfg.get("rank")
+        if rank is not None and (isinstance(rank, bool) or not isinstance(rank, int) or rank < 1 or rank > stored_rows):
+            return False
+        applied = list(range(min(rank or stored_rows, stored_rows)))
+        if edit_cfg.get("rank_trials") is None and rank not in (None, stored_rows):
             return False
         return recorded_rows in (None, applied)
     if stages or edit_cfg.get("energy_at_choice_stage"):
@@ -21600,7 +21723,20 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
               "nothing put, not as zero (issue #209)")
         return False
     direction = _load_direction(run_dir)
-    stored_rows = direction.shape[0] if direction.dim() == 2 else 1
+    direction, stored_rows, shard_acq_reproduced, shard_acq_reason = _replay_edit_direction(
+        direction, run_dir, edit_cfg, allow_per_layer=False
+    )
+    # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
+    # hub cache snapshot, or the local sentinel. A dict without a base cannot match any record, so every streaming
+    # export was read as not reproducing its edit (issue #376).
+    loaded = {"loaded_by_this_call": False, "read_from": str(base), **shard_dir_identity(args.model, edit_cfg, manifest.get("provenance", {}))}
+    if not shard_acq_reproduced:
+        reason = f"the shard export path cannot replay direction_acquisition: {shard_acq_reason} (issue #1497)"
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", **loaded, reproduced_recorded_edit=False,
+                                  reason=reason)
+        print(f"REFUSED: {reason}")
+        return False
     kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
 
     # A layer the record names as excluded was not read by the run, so the shard path puts no strength there, the
@@ -21634,12 +21770,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                    by_layer(edit_cfg.get("alpha_attn"), "attn"), by_layer(edit_cfg.get("alpha_mlp"), "mlp"),
                    by_layer(edit_cfg.get("alpha_in")))]
     attn_alphas, mlp_alphas = passes[0][1], passes[0][2]
-    # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
-    # hub cache snapshot, or the local sentinel. A dict without a base cannot match any record, so every streaming
-    # export was read as not reproducing its edit (issue #376).
-    loaded = {"loaded_by_this_call": False, "read_from": str(base), **shard_dir_identity(args.model, edit_cfg, manifest.get("provenance", {}))}
     if not reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
-                                    manifest.get("events", []), path="reconstruction"):
+                                    manifest.get("events", []), path="reconstruction",
+                                    acquisition_reproduced=shard_acq_reproduced):
         # A write that is not the recorded edit is not put where the readers take the edited model from, so
         # nothing is written and the event names why, as on the merged path (issue #376, issue #289).
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
@@ -21798,7 +21931,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         # The tensors this path put back, not the tensors the record named: a name no shard carried is not the edit
         # the record describes (issue #136, review round 3).
         transplant_written=(bool(info.get("transplant_written")) and not info.get("transplant_skipped")
-                            and not info.get("transplant_not_put_back")) if recorded_transplant else None)
+                            and not info.get("transplant_not_put_back")) if recorded_transplant else None,
+        acquisition_reproduced=shard_acq_reproduced)
     if not reproduced and not arm_incomplete:
         # What the write found (a bias the record left as stored) makes it a different edit. The dir held nothing
         # before this call (checked in `cmd_export`), so it is removed rather than left for the readers to take as
@@ -21895,10 +22029,20 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         print(f"REFUSED: {reason}")
         return 1
 
+    direction = _load_direction(run_dir)
+    direction, stored_rows, adapter_acq_reproduced, adapter_acq_reason = _replay_edit_direction(
+        direction, run_dir, edit_cfg, allow_per_layer=False
+    )
+    if not adapter_acq_reproduced:
+        reason = f"the adapter export path cannot replay direction_acquisition: {adapter_acq_reason} (issue #1497)"
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, reason=reason)
+        print(f"REFUSED: {reason}")
+        return 1
+
     loaded, load_revision = pinned_commit(edit_cfg, manifest.get("provenance", {}), args.model, args.revision)
     model, _ = load_model_and_tokenizer(args.model, load_revision, device="cpu")
-    direction = _load_direction(run_dir)
-    stored_rows = direction.shape[0] if direction.dim() == 2 else 1
     layers, layers_named_by = layer_count_from(model.config)
     if layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -21970,7 +22114,8 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   router_arm_written=False,
                                   # A pair is a low-rank delta on the projection, so it cannot hold a tensor the
                                   # transplant mixed toward the mean either (issue #467).
-                                  transplant_written=False),
+                                  transplant_written=False,
+                                  acquisition_reproduced=adapter_acq_reproduced),
                               # The expert tensors the transplant blended are named as not in the adapter, the way
                               # the router rows are (issue #467).
                               transplant_tensors_not_in_adapter={
@@ -22518,6 +22663,9 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
             export_anchor_provenance,
             export_projection_reproduced,
         ) = _load_edit_projection_state(run_dir, edit_cfg)
+        direction, stored_rows, export_acq_reproduced, export_acq_reason = _replay_edit_direction(
+            direction, run_dir, edit_cfg, allow_per_layer=False
+        )
         num_layers = layer_count_from(model.config)[0]
         if num_layers is None:
             raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -22537,7 +22685,6 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         # reproduction, and on what (issue #132, PR #167 review round 5). Every stage's strength counts.
         attn_alphas_e, mlp_alphas_e = _strengths_by_side(edit_cfg, kernel)
         not_read = fused_not_read(modules, mlp_alphas_e)
-        stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         # The export applies the edit the record describes, the way the evaluation's reconstruction does: each
         # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on
         # the whole stored basis wrote a different edit into `artifacts/`, and eval, capability and heal read that
@@ -22548,16 +22695,22 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                               biases_reached=biases_in_reach(model, modules, attn_alphas_e,
                                                                              mlp_alphas_e,
                                                                              hidden=_direction_width(direction)),
-                                              projection_reproduced=export_projection_reproduced)
+                                              projection_reproduced=export_projection_reproduced,
+                                              acquisition_reproduced=export_acq_reproduced)
         if not reproduced:
             # A write that is not the recorded edit is not put where the readers take the edited model from, so
             # nothing is written and the event names why (issue #289).
+            refusal_reason = (
+                f"the export cannot replay direction_acquisition: {export_acq_reason} (issue #1497)"
+                if not export_acq_reproduced
+                else "this call cannot apply the edit the record describes, so it wrote "
+                     "no artifact: eval, capability and heal read `artifacts/` as the "
+                     "edited model"
+            )
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
                                       arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, fused_not_read=not_read, **loaded,
-                                      reason="this call cannot apply the edit the record describes, so it wrote "
-                                             "no artifact: eval, capability and heal read `artifacts/` as the "
-                                             "edited model")
+                                      reason=refusal_reason)
             print(f"REFUSED: the export cannot reproduce the recorded edit, so nothing was written to {out} "
                   "(issue #289)")
             return 1
@@ -22617,7 +22770,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                 edit_cfg, provenance, stored_rows, loaded, manifest.get("events", []), path="reconstruction",
                 transplant_written=bool(replayed_transplant.get("replayed"))
                 and not replayed_transplant.get("not_replayed"),
-                projection_reproduced=export_projection_reproduced):
+                projection_reproduced=export_projection_reproduced,
+                acquisition_reproduced=export_acq_reproduced):
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
                                       arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, transplant_arm_replayed=replayed_transplant,

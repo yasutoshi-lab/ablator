@@ -187,6 +187,378 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
     }
 
 
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int(value)
+
+
+def _strict_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _parse_row_key(key: Any) -> int | None:
+    if isinstance(key, bool):
+        return None
+    if isinstance(key, int):
+        return int(key)
+    if isinstance(key, str) and key.isascii() and key.isdigit():
+        parsed = int(key)
+        if str(parsed) == key:
+            return parsed
+    return None
+
+
+def acquisition_needs_replay(edit_cfg: Mapping[str, Any] | None) -> bool:
+    """Return True when `edit_cfg` records a non-identity `direction_acquisition` (issue #1497).
+
+    Legacy manifests without `direction_acquisition`, the default fallback record written when
+    `--direction-mode` was omitted (`{"mode": "single_layer", ...}` with no `read` key), and
+    no-op `single_layer` acquisitions on non-stack directions (`read == "every row"`) return False.
+    Any row-selecting, interpolating, per-layer, momentum, failed (`read: None` / `not_read`),
+    unknown, or malformed `direction_acquisition` record returns True so callers fail closed
+    unless acquisition replay explicitly succeeds.
+    """
+    if not isinstance(edit_cfg, Mapping):
+        return False
+    acq = edit_cfg.get("direction_acquisition")
+    if acq is None:
+        return False
+    if not isinstance(acq, Mapping):
+        return True
+    if not acq:
+        return False
+    if "not_read" in acq:
+        return True
+    mode = acq.get("mode")
+    if mode is None and "acquisition" in acq:
+        mode = acq.get("acquisition")
+    has_read = "read" in acq
+    read = acq.get("read")
+    has_weights = acq.get("weights") is not None
+
+    if mode == "single_layer":
+        if has_weights:
+            return True
+        if not has_read:
+            return False
+        return read != "every row"
+
+    if mode in (None, "stored", "identity", "none"):
+        if has_weights:
+            return True
+        return bool(has_read and read != "every row")
+
+    return True
+
+
+def replay_direction_acquisition(
+    direction: torch.Tensor,
+    edit_cfg: Mapping[str, Any] | None,
+    *,
+    allow_per_layer: bool = False,
+    from_effective_file: bool = False,
+    effective_acquisition_applied: bool | None = None,
+) -> tuple[torch.Tensor, bool, str | None]:
+    """Reconstruct the effective direction tensor recorded in `edit_cfg["direction_acquisition"]` (issue #1497).
+
+    Returns `(acquired_direction, ok, error_reason)`.
+    Fails closed (`ok=False`) on unknown, malformed, out-of-range, row-0 (embedding row), or
+    unsupported (e.g. `per_layer` / `momentum` when `allow_per_layer=False`) acquisition records.
+    When `from_effective_file=True` (loaded from `edit/effective_direction.safetensors`), avoids
+    double-applying acquisition onto a tensor that `cmd_edit` already persisted post-acquisition.
+    """
+    if not acquisition_needs_replay(edit_cfg):
+        return direction, True, None
+
+    acq = edit_cfg.get("direction_acquisition") if isinstance(edit_cfg, Mapping) else None
+    if not isinstance(acq, Mapping):
+        return direction, False, f"malformed direction_acquisition: expected mapping, got {type(acq).__name__}"
+    if "not_read" in acq:
+        return direction, False, f"direction_acquisition recorded not_read: {acq.get('not_read')}"
+
+    mode = acq.get("mode")
+    if mode is None and "acquisition" in acq:
+        mode = acq.get("acquisition")
+    if not isinstance(mode, str) or not mode:
+        return direction, False, f"malformed direction_acquisition.mode: {mode!r}"
+
+    raw_stack_rows = acq.get("rows_in_the_stack")
+    stack_rows: int | None = None
+    if raw_stack_rows is not None:
+        stack_rows = _strict_int(raw_stack_rows)
+        if stack_rows is None or stack_rows < 1:
+            return direction, False, f"malformed direction_acquisition.rows_in_the_stack: {raw_stack_rows!r}"
+
+    if mode == "single_layer":
+        if acq.get("weights") is not None:
+            return direction, False, "malformed single_layer direction_acquisition: unexpected weights field"
+        read_spec = acq.get("read")
+        if not isinstance(read_spec, (list, tuple)) or len(read_spec) != 1:
+            return direction, False, f"malformed single_layer direction_acquisition.read: {read_spec!r}"
+        row = _strict_int(read_spec[0])
+        if row is None or row < 1:
+            return (
+                direction,
+                False,
+                (
+                    f"invalid single_layer direction_acquisition.read={read_spec!r}: row must be >= 1 "
+                    "(row 0 is the embedding row)"
+                ),
+            )
+        if stack_rows is not None and row >= stack_rows:
+            return (
+                direction,
+                False,
+                (
+                    f"single_layer direction_acquisition.read={read_spec!r} out of bounds for "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        if from_effective_file and effective_acquisition_applied is True:
+            if direction.dim() != 2 or int(direction.shape[0]) != 1:
+                return (
+                    direction,
+                    False,
+                    (
+                        "effective_direction_file marked acquisition_applied=true for single_layer, "
+                        f"expected shape (1, H), got {tuple(direction.shape)}"
+                    ),
+                )
+            return direction, True, None
+        if (
+            from_effective_file
+            and effective_acquisition_applied is None
+            and direction.dim() == 2
+            and int(direction.shape[0]) == 1
+            and (stack_rows is None or stack_rows > 1)
+        ):
+            # Legacy pre-#1497 orthogonalized effective_direction.safetensors saved post-acquisition.
+            return direction, True, None
+        if direction.dim() != 2:
+            return (
+                direction,
+                False,
+                f"single_layer direction_acquisition requires a 2D stack tensor, got shape {tuple(direction.shape)}",
+            )
+        if stack_rows is not None and int(direction.shape[0]) != stack_rows:
+            return (
+                direction,
+                False,
+                (
+                    f"stored direction has {int(direction.shape[0])} rows, but direction_acquisition recorded "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        if row >= int(direction.shape[0]):
+            return (
+                direction,
+                False,
+                (
+                    f"single_layer direction_acquisition.read={read_spec!r} out of range for tensor with "
+                    f"{int(direction.shape[0])} rows"
+                ),
+            )
+        return direction[row : row + 1], True, None
+
+    if mode == "interpolated":
+        read_spec = acq.get("read")
+        if not isinstance(read_spec, (list, tuple)) or len(read_spec) not in (1, 2):
+            return direction, False, f"malformed interpolated direction_acquisition.read: {read_spec!r}"
+        read_rows: list[int] = []
+        for item in read_spec:
+            r = _strict_int(item)
+            if r is None or r < 1:
+                return (
+                    direction,
+                    False,
+                    (
+                        f"invalid interpolated direction_acquisition.read={read_spec!r}: every row must be >= 1 "
+                        "(row 0 is the embedding row)"
+                    ),
+                )
+            read_rows.append(r)
+        if len(set(read_rows)) != len(read_rows):
+            return (
+                direction,
+                False,
+                f"malformed interpolated direction_acquisition.read={read_spec!r}: duplicate row indices",
+            )
+        if stack_rows is not None and any(r >= stack_rows for r in read_rows):
+            return (
+                direction,
+                False,
+                (
+                    f"interpolated direction_acquisition.read={read_spec!r} out of bounds for "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        weights_spec = acq.get("weights")
+        if not isinstance(weights_spec, Mapping) or len(weights_spec) != len(read_rows):
+            return direction, False, f"malformed interpolated direction_acquisition.weights: {weights_spec!r}"
+        parsed_weights: dict[int, float] = {}
+        for raw_k, raw_w in weights_spec.items():
+            rk = _parse_row_key(raw_k)
+            if rk is None or rk in parsed_weights:
+                return direction, False, f"malformed interpolated weight key: {raw_k!r}"
+            wv = _strict_finite_float(raw_w)
+            if wv is None or wv < 0.0 or wv > 1.0:
+                return direction, False, f"malformed interpolated weight value for row {rk}: {raw_w!r}"
+            parsed_weights[rk] = wv
+        if set(parsed_weights.keys()) != set(read_rows):
+            return (
+                direction,
+                False,
+                (
+                    f"interpolated direction_acquisition.weights keys {sorted(parsed_weights.keys())} do not match "
+                    f"read rows {read_rows}"
+                ),
+            )
+        if not math.isclose(sum(parsed_weights.values()), 1.0, rel_tol=0.0, abs_tol=1e-6):
+            return (
+                direction,
+                False,
+                f"interpolated direction_acquisition.weights must sum to 1.0, got {sum(parsed_weights.values())!r}",
+            )
+        if from_effective_file and effective_acquisition_applied is True:
+            if direction.dim() != 1:
+                return (
+                    direction,
+                    False,
+                    (
+                        "effective_direction_file marked acquisition_applied=true for interpolated, "
+                        f"expected 1D tensor, got shape {tuple(direction.shape)}"
+                    ),
+                )
+            return direction, True, None
+        if from_effective_file and effective_acquisition_applied is None and direction.dim() == 1:
+            # Legacy pre-#1497 orthogonalized effective_direction.safetensors saved post-acquisition.
+            return direction, True, None
+        if direction.dim() != 2:
+            return (
+                direction,
+                False,
+                f"interpolated direction_acquisition requires a 2D stack tensor, got shape {tuple(direction.shape)}",
+            )
+        if stack_rows is not None and int(direction.shape[0]) != stack_rows:
+            return (
+                direction,
+                False,
+                (
+                    f"stored direction has {int(direction.shape[0])} rows, but direction_acquisition recorded "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        if any(r >= int(direction.shape[0]) for r in read_rows):
+            return (
+                direction,
+                False,
+                (
+                    f"interpolated direction_acquisition.read={read_spec!r} out of range for tensor with "
+                    f"{int(direction.shape[0])} rows"
+                ),
+            )
+        if len(read_rows) == 1:
+            return direction[read_rows[0]], True, None
+        low, high = read_rows[0], read_rows[1]
+        return parsed_weights[low] * direction[low] + parsed_weights[high] * direction[high], True, None
+
+    if mode == "per_layer":
+        if not allow_per_layer:
+            return (
+                direction,
+                False,
+                (
+                    "direction_acquisition mode 'per_layer' requires per-layer row indexing (rows_by_layer), "
+                    "which this replay path does not support"
+                ),
+            )
+        if acq.get("read") != "every row":
+            return direction, False, f"malformed per_layer direction_acquisition.read: {acq.get('read')!r}"
+        if direction.dim() != 2 or int(direction.shape[0]) < 2:
+            return (
+                direction,
+                False,
+                (
+                    "per_layer direction_acquisition requires a 2D stack with >= 2 rows, got shape "
+                    f"{tuple(direction.shape)}"
+                ),
+            )
+        if stack_rows is not None and int(direction.shape[0]) != stack_rows:
+            return (
+                direction,
+                False,
+                (
+                    f"stored direction has {int(direction.shape[0])} rows, but direction_acquisition recorded "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        return direction, True, None
+
+    if mode == "momentum":
+        if not allow_per_layer:
+            return (
+                direction,
+                False,
+                (
+                    "direction_acquisition mode 'momentum' requires per-layer row indexing (rows_by_layer), "
+                    "which this replay path does not support"
+                ),
+            )
+        if acq.get("read") != "every row":
+            return direction, False, f"malformed momentum direction_acquisition.read: {acq.get('read')!r}"
+        if direction.dim() != 2 or int(direction.shape[0]) < 2:
+            return (
+                direction,
+                False,
+                (
+                    "momentum direction_acquisition requires a 2D stack with >= 2 rows, got shape "
+                    f"{tuple(direction.shape)}"
+                ),
+            )
+        if stack_rows is not None and int(direction.shape[0]) != stack_rows:
+            return (
+                direction,
+                False,
+                (
+                    f"stored direction has {int(direction.shape[0])} rows, but direction_acquisition recorded "
+                    f"rows_in_the_stack={stack_rows}"
+                ),
+            )
+        raw_beta = acq.get("beta", DEFAULT_MOMENTUM_BETA)
+        try:
+            beta_f = _validate_momentum_beta(raw_beta)
+        except ValueError as exc:
+            return direction, False, f"malformed momentum direction_acquisition.beta: {exc}"
+        raw_renorm = acq.get("renormalize", True)
+        if not isinstance(raw_renorm, bool):
+            return direction, False, f"malformed momentum direction_acquisition.renormalize: {raw_renorm!r}"
+        if from_effective_file and effective_acquisition_applied is True:
+            return direction, True, None
+        if from_effective_file and effective_acquisition_applied is None:
+            return (
+                direction,
+                False,
+                "cannot determine whether legacy effective_direction_file already has momentum acquisition applied",
+            )
+        rows = int(direction.shape[0])
+        accumulated = momentum_directions(
+            {k: direction[k + 1] for k in range(rows - 1)},
+            beta=beta_f,
+            renormalize=raw_renorm,
+        )
+        out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+        out = direction.to(out_dtype).clone()
+        for k, vec in accumulated.items():
+            out[k + 1] = vec
+        return out, True, None
+
+    return direction, False, f"unsupported direction_acquisition mode {mode!r} for replay"
+
+
 def iterative_hard_negative_refinement(
     extract_fn: Callable[[Sequence[int]], torch.Tensor],
     evaluate_refusals_fn: Callable[[torch.Tensor, Sequence[int]], Sequence[int]],
