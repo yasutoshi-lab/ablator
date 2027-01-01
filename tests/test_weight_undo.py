@@ -298,3 +298,71 @@ def test_a_weight_read_in_many_blocks_is_put_back_bit_for_bit(monkeypatch, side)
     assert undo.summary()["writes_held_as_bits"] == 1, undo.summary()
     undo.restore()
     assert torch.equal(target, old)
+
+
+def test_strength_search_save_restore_and_trial_generate_oom_release_offload(monkeypatch):
+    """Issue #1501: StrengthSearch._save wires model into WeightUndo, and _restore / _trial_generate OOM paths
+    always invoke release_after_failed_forward(self.model)."""
+    from ablator import expert_offload, generation
+    from ablator.edit.search import StrengthSearch
+
+    model = _stub()
+    s = object.__new__(StrengthSearch)
+    s.model = model
+    s.tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
+    s.trial_server = None
+    s.trial_batch = "all"
+    s._trial_batch_fit = None
+    s._trial_batch_halvings = []
+    s._trial_batch_used = None
+    s.max_new_tokens = 4
+    s._snapshot = None
+    s._maybe_populate_hot_experts = lambda: None
+
+    # 1) _save passes model=self.model to WeightUndo.
+    s._save()
+    assert s._snapshot is not None
+    assert s._snapshot._model is model
+
+    # 2) _restore calls release_after_failed_forward(model) before snapshot.restore().
+    order: list[str] = []
+    monkeypatch.setattr(
+        expert_offload,
+        "release_after_failed_forward",
+        lambda m: (order.append(f"release:{m is model}"), {"modules_offloaded": 0, "prefetches_dropped": 0})[1],
+    )
+    orig_restore = s._snapshot.restore
+    monkeypatch.setattr(s._snapshot, "restore", lambda: (order.append("restore"), orig_restore())[1])
+    s._restore()
+    assert order == ["release:True", "restore"]
+
+    # 3) _trial_generate calls release_after_failed_forward on OOM during batch halving AND on size==1 re-raise.
+    release_calls: list[bool] = []
+    monkeypatch.setattr(
+        expert_offload,
+        "release_after_failed_forward",
+        lambda m: (release_calls.append(m is model), {"modules_offloaded": 1, "prefetches_dropped": 1})[1],
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def _oom_then_ok(m, tok, prompts, *, batch_size, **kw):
+        if batch_size > 1:
+            raise torch.cuda.OutOfMemoryError("simulated OOM")
+        return SimpleNamespace(responses=["ok"] * len(prompts))
+
+    monkeypatch.setattr(generation, "generate_responses", _oom_then_ok)
+    out = s._trial_generate(["p1", "p2"])
+    assert out == ["ok", "ok"]
+    assert release_calls == [True]
+    assert s._trial_batch_fit == 1
+
+    # At size == 1, OOM still releases offloaded weights before re-raising.
+    release_calls.clear()
+    monkeypatch.setattr(
+        generation,
+        "generate_responses",
+        lambda *a, **k: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("OOM at batch=1")),
+    )
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        s._trial_generate(["p1"])
+    assert release_calls == [True]

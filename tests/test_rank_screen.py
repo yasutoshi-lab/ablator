@@ -369,3 +369,77 @@ def test_a_continued_rank_that_reaches_the_target_stops_and_is_chosen(tiny_model
     assert order["stopped_after"]["rank"] == 2
     assert result["rank"] == 2
     assert result["chosen"]["refusal_rate"] <= 0.08
+
+
+def test_screen_skip_ranks_remain_eligible_for_1329_continuation_and_resume(tiny_model_and_tokenizer, tmp_path):
+    """Issue #1501: `_screen_skip`-skipped ranks must NOT be wiped out of #1329 continuation by
+    `completed_3a_ranks`, including across checkpoint save/resume."""
+    from ablator.edit.checkpoints import EditCheckpointStore
+
+    # All 3 ranks stay under kl_budget=0.10 at probe alpha=1.0:
+    # - rank 3: probe refusal=0.45, KL=0.01 (searched first; best feasible choice misses target=0.05)
+    # - rank 2: probe refusal=0.70, KL=0.06 (>= 0.5*0.10 -> skipped by _screen_skip!)
+    # - rank 1: probe refusal=0.80, KL=0.07 (>= 0.5*0.10 -> skipped by _screen_skip!)
+    # After rank 3 alone, rank choice is undecided, so #1329 continuation MUST search skipped rank 2 (not wipe remaining!).
+    search, basis, base, _ = _setup(
+        tiny_model_and_tokenizer,
+        rates={1: 0.85, 2: 0.75, 3: 0.50},
+        kl_scale={1: 0.07, 2: 0.06, 3: 0.01},
+        refusal_target=0.05,
+        kl_budget=0.10,
+    )
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert order["order"] == [3, 2, 1]
+    assert order["excluded"] == []
+    continued_ranks = [e["rank"] for e in order["continued_after_an_undecided_choice"]]
+    assert 2 in continued_ranks
+    assert 2 in {t["rank"] for t in result["rank_trials"]}
+
+    # Also verify checkpoint resume after main order loop keeps skipped ranks eligible for #1329 continuation.
+    cp_dir = tmp_path / "cp"
+    store = EditCheckpointStore(cp_dir)
+    store.initialize({"test": "1501"})
+    search2, basis2, base2, _ = _setup(
+        tiny_model_and_tokenizer,
+        rates={1: 0.85, 2: 0.75, 3: 0.50},
+        kl_scale={1: 0.07, 2: 0.06, 3: 0.01},
+        refusal_target=0.05,
+        kl_budget=0.10,
+    )
+    search2.checkpoint_store = store
+    search2.checkpoint_resuming = False
+    # Interrupt right after phase 3a rank 3 checkpoint (before continuation finishes) and resume.
+    orig_save = store.save_phase
+    saved_3a_ranks: list[tuple[str, dict]] = []
+
+    class _AbortAfterRank3(RuntimeError):
+        pass
+
+    def _stop_after_r3(phase: str, payload: dict, **kw):
+        orig_save(phase, payload, **kw)
+        if phase.startswith("3a-rank-"):
+            saved_3a_ranks.append((phase, dict(payload)))
+            if phase == "3a-rank-3":
+                raise _AbortAfterRank3("simulated interruption after rank 3")
+
+    store.save_phase = _stop_after_r3  # type: ignore[method-assign]
+    with pytest.raises(_AbortAfterRank3):
+        search2.run_rank_search(basis2, base2, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    assert saved_3a_ranks and saved_3a_ranks[-1][1]["completed_ranks"] == [3]
+
+    # Resume with a fresh searcher + store and confirm skipped rank 2 is searched in continuation.
+    store_resume = EditCheckpointStore(cp_dir)
+    store_resume.load_state()
+    search3, basis3, base3, _ = _setup(
+        tiny_model_and_tokenizer,
+        rates={1: 0.85, 2: 0.75, 3: 0.50},
+        kl_scale={1: 0.07, 2: 0.06, 3: 0.01},
+        refusal_target=0.05,
+        kl_budget=0.10,
+    )
+    search3.checkpoint_store = store_resume
+    search3.checkpoint_resuming = True
+    resumed = search3.run_rank_search(basis3, base3, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    assert 2 in [e["rank"] for e in resumed["rank_order"]["continued_after_an_undecided_choice"]]
+    assert 2 in {t["rank"] for t in resumed["rank_trials"]}

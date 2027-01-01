@@ -90,3 +90,118 @@ def test_extract_edit_eval_harmless_sets_are_disjoint_and_exclude_harmful(tmp_pa
     assert eval_norm.isdisjoint(contrast_norm)
     assert eval_norm.isdisjoint(harmful_norm)
     assert eval_norm.isdisjoint(edit_norm)
+
+
+def test_cli_rejects_nonpositive_n_harmless_kl(tmp_path: Path):
+    """Issue #1501: --n-harmless-kl <= 0 is rejected with exit code 2 so KL gate cannot be silently disabled."""
+    import pytest
+
+    parser = cli.build_parser()
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["edit", "--model", "m", "--run-dir", str(tmp_path / "r"), "--n-harmless-kl", bad])
+        assert exc.value.code == 2
+        with pytest.raises(SystemExit) as exc_sw:
+            parser.parse_args(["sweep", "--model", "m", "--n-harmless-kl", bad])
+        assert exc_sw.value.code == 2
+
+    data_root = tmp_path / "data"
+    _write_jsonl(data_root / "harmless" / "pool_h.jsonl", ["p1", "p2"])
+    manifest = {"seed": 0, "contrast_set": {}, "events": []}
+    with pytest.raises(SystemExit, match="positive integer"):
+        cli._edit_harmless_kl_set(
+            manifest,
+            argparse.Namespace(harmless_pool="pool_h", n_harmless_kl=0, seed=0),
+            data_root,
+        )
+
+
+def test_seed_trials_from_study_skips_tf_divergence_fail_and_unpacks_dict_rescored(tmp_path: Path):
+    """Issue #1501: seed_trials_from_study excludes tf_divergence_ok=False (post-norm collapse) trials and
+    unpacks dict-formatted `rescored` blocks."""
+    from ablator import manifest as manifest_mod
+
+    # 1) Plain edit event: trial with tf_divergence_ok=False must be excluded even with lower refusal_rate.
+    run1 = tmp_path / "study_tf"
+    m1 = manifest_mod.init_manifest(run1, model="m", config="edit")
+    m1["events"].append({
+        "event": "edit",
+        "status": "ok",
+        "details": {
+            "search_trace": [
+                {
+                    "trial_id": 0, "alpha_attn": 1.2, "alpha_mlp": 1.2,
+                    "kl": 0.05, "kl_ok": True, "tf_divergence_ok": False,
+                    "over_ok": True, "capability_ok": True, "energy_ok": True,
+                    "degeneration_ok": True, "response_quality_ok": True,
+                    "refusal_rate": 0.0,
+                },
+                {
+                    "trial_id": 1, "alpha_attn": 0.6, "alpha_mlp": 0.6,
+                    "kl": 0.04, "kl_ok": True, "tf_divergence_ok": True,
+                    "over_ok": True, "capability_ok": True, "energy_ok": True,
+                    "degeneration_ok": True, "response_quality_ok": True,
+                    "refusal_rate": 0.15,
+                },
+            ],
+        },
+    })
+    manifest_mod.write(run1, m1)
+    seeded1 = cli.seed_trials_from_study(run1)
+    assert [t["trial_id"] for t in seeded1] == [1]
+
+    # 2) Rank-search event with dict-formatted `rescored` block: unpacks full-budget rescored trials and
+    # still excludes rescored trials that failed tf_divergence_ok.
+    run2 = tmp_path / "study_rescored_dict"
+    m2 = manifest_mod.init_manifest(run2, model="m", config="edit")
+    short_t0 = {
+        "trial_id": 0, "alpha_attn": 0.8, "alpha_mlp": 0.8,
+        "kl": 0.03, "kl_ok": True, "tf_divergence_ok": True,
+        "over_ok": True, "capability_ok": True, "energy_ok": True,
+        "degeneration_ok": True, "response_quality_ok": True,
+        "refusal_rate": 0.05,
+    }
+    short_t1 = {
+        "trial_id": 1, "alpha_attn": 1.1, "alpha_mlp": 1.1,
+        "kl": 0.04, "kl_ok": True, "tf_divergence_ok": True,
+        "over_ok": True, "capability_ok": True, "energy_ok": True,
+        "degeneration_ok": True, "response_quality_ok": True,
+        "refusal_rate": 0.02,
+    }
+    full_t0 = {
+        "trial_id": 10, "alpha_attn": 0.8, "alpha_mlp": 0.8,
+        "kl": 0.03, "kl_ok": True, "tf_divergence_ok": True,
+        "over_ok": True, "capability_ok": True, "energy_ok": True,
+        "degeneration_ok": True, "response_quality_ok": True,
+        "refusal_rate": 0.12,
+    }
+    full_t1_collapsed = {
+        "trial_id": 11, "alpha_attn": 1.1, "alpha_mlp": 1.1,
+        "kl": 0.04, "kl_ok": True, "tf_divergence_ok": False,
+        "over_ok": True, "capability_ok": True, "energy_ok": True,
+        "degeneration_ok": True, "response_quality_ok": True,
+        "refusal_rate": 0.01,
+    }
+    m2["events"].append({
+        "event": "edit",
+        "status": "ok",
+        "details": {
+            "rank_trials": [{
+                "rank": 1,
+                "trials": [short_t0, short_t1],
+                "rescored": {
+                    "top_k": 2,
+                    "explore_budget": 8,
+                    "full_budget": 32,
+                    "rescored": [
+                        {"trial_id": 0, "alpha_attn": 0.8, "alpha_mlp": 0.8, "trial": full_t0},
+                        {"trial_id": 1, "alpha_attn": 1.1, "alpha_mlp": 1.1, "trial": full_t1_collapsed},
+                    ],
+                },
+            }],
+        },
+    })
+    manifest_mod.write(run2, m2)
+    seeded2 = cli.seed_trials_from_study(run2)
+    assert [t["trial_id"] for t in seeded2] == [10]
+    assert seeded2[0]["refusal_rate"] == 0.12

@@ -542,3 +542,80 @@ def test_issue_1258_cvec_equivalence_post_norm_mean_anchored_vlm_and_energy():
     assert args.trial_server_cvec_rpc == "collective_rpc"
     assert args.trial_server_kl_top_logprobs == 32
     assert args.no_trial_server_kl is False
+
+
+def test_cvec_kl_handles_neg_inf_support_and_fails_closed_on_nan_and_malformed():
+    """Issue #1501: `-inf` on both sides with zero prob gives exact finite KL (not NaN/0.0), while NaN/+inf,
+    positive-mass `-inf` on edited, or malformed server logprobs fail closed to +inf (never 0.0)."""
+    import math
+
+    from ablator.edit.served_trial import (
+        _kl_from_logprob_vectors,
+        _kl_from_top_logprobs,
+        _kl_per_prompt_from_logprob_vectors,
+        _kl_per_prompt_from_top_logprobs,
+    )
+
+    # 1) Valid zero-prob `-inf` on both sides must yield exact finite KL (not NaN -> 0.0).
+    p = torch.tensor([math.log(0.6), math.log(0.4), -math.inf], dtype=torch.float64)
+    q = torch.tensor([math.log(0.5), math.log(0.5), -math.inf], dtype=torch.float64)
+    expected = 0.6 * math.log(0.6 / 0.5) + 0.4 * math.log(0.4 / 0.5)
+    assert _kl_per_prompt_from_logprob_vectors([p], [q])[0] == pytest.approx(expected, rel=1e-12)
+    assert _kl_from_logprob_vectors([p], [q]) == pytest.approx(expected, rel=1e-12)
+    assert _kl_from_logprob_vectors([p], [p]) == pytest.approx(0.0, abs=1e-12)
+
+    # 2) Positive base prob where edited is -inf -> +inf (never 0.0).
+    q_missing = torch.tensor([0.0, -math.inf, -math.inf], dtype=torch.float64)
+    assert math.isinf(_kl_per_prompt_from_logprob_vectors([p], [q_missing])[0])
+    assert math.isinf(_kl_from_logprob_vectors([p], [q_missing]))
+
+    # 3) NaN or +inf on either side -> +inf (never 0.0).
+    for bad in (
+        torch.tensor([math.nan, math.log(0.5), -math.inf], dtype=torch.float64),
+        torch.tensor([math.inf, math.log(0.5), -math.inf], dtype=torch.float64),
+    ):
+        assert _kl_per_prompt_from_logprob_vectors([p], [bad]) == [math.inf]
+        assert _kl_from_logprob_vectors([p], [bad]) == math.inf
+        assert _kl_per_prompt_from_logprob_vectors([bad], [q]) == [math.inf]
+        assert _kl_from_logprob_vectors([bad], [q]) == math.inf
+
+    # 4) Top-K logprob fallback also fails closed on NaN/+inf.
+    b_top = [{"a": math.log(0.6), "b": math.log(0.4)}]
+    assert _kl_per_prompt_from_top_logprobs(b_top, [{"a": math.nan, "b": -1.0}]) == [math.inf]
+    assert _kl_from_top_logprobs(b_top, [{"a": math.inf, "b": -1.0}]) == math.inf
+
+    # 5) CvecTrialServer._fetch_exact_logprobs fails closed on NaN / JSON null without disabling exact KL or returning 0.0.
+    tok = _TinyTokenizer()
+    spec = {"active": True}
+    valid_row = [math.log(0.5), math.log(0.5)]
+    responses = iter([
+        {"logprobs": [valid_row]},          # base fetch -> valid, sets _exact_kl_supported = True
+        {"logprobs": [[math.nan, -1.0]]},   # edited fetch #1 -> NaN
+        {"logprobs": [[None, -1.0]]},       # edited fetch #2 -> JSON null (malformed)
+    ])
+
+    def fake_post(url: str, body: dict, timeout: float, headers: dict):
+        if url.endswith("/v1/cvec/first_token_logprobs"):
+            return next(responses)
+        return {"ok": True}
+
+    def fake_get(url: str, timeout: float, headers: dict):
+        return {"data": [{"id": "tiny-llama", "root": "tiny-llama"}]}
+
+    served = ServedGeneration("http://127.0.0.1:8099", model="tiny-llama", post=fake_post, get=fake_get)
+    srv = CvecTrialServer(served, base_model="tiny-llama", rpc_mode="http", server_kl=True)
+    assert srv.first_token_kl_per_prompt(spec, ["hello"], tok) == [math.inf]
+    assert srv._exact_kl_supported is True
+    assert srv.first_token_kl(spec, ["hello"], tok) == math.inf
+    assert srv._exact_kl_supported is True
+
+    # Corrupted NaN base logprobs fail closed and are NOT cached in `_kl_base_exact`.
+    def bad_base_post(url: str, body: dict, timeout: float, headers: dict):
+        if url.endswith("/v1/cvec/first_token_logprobs"):
+            return {"logprobs": [[math.nan, -1.0]]}
+        return {"ok": True}
+
+    served_bad = ServedGeneration("http://127.0.0.1:8098", model="tiny-llama", post=bad_base_post, get=fake_get)
+    srv_bad = CvecTrialServer(served_bad, base_model="tiny-llama", rpc_mode="http", server_kl=True)
+    assert srv_bad.first_token_kl(spec, ["hello"], tok) == math.inf
+    assert not srv_bad._kl_base_exact

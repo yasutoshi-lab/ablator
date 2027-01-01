@@ -157,6 +157,29 @@ def paired_items(first: dict, second: dict) -> list[tuple[int, int]] | None:
     return [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
 
 
+def _finite_le(value: Any, limit: float) -> bool:
+    """True iff `value` is a finite non-bool number <= `limit` (issue #1501)."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    f = float(value)
+    return math.isfinite(f) and f <= float(limit)
+
+
+def _finite_or_inf(value: Any) -> float:
+    """Return float(value) when finite (non-bool), else +inf so non-finite values never win min() (#1501)."""
+    num = scorers._finite_number(value)
+    return float("inf") if num is None else num
+
+
+def _max_fail_closed(values: list[float]) -> float | None:
+    """Return max(values), propagating +inf if any entry is non-finite so NaN never hides behind finite modes (#1501)."""
+    if not values:
+        return None
+    if any(not math.isfinite(float(v)) for v in values):
+        return math.inf
+    return max(float(v) for v in values)
+
+
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
     """What the degeneration gate can be decided from, on the rate the trial measured (issue #45, #674).
 
@@ -167,7 +190,7 @@ def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: i
     its own made 0 of 32 undecidable against 0.1 (issue #674). `not measured` is kept apart from both — a run that
     generated nothing cannot have passed.
     """
-    if rate is None or n <= 0:
+    if rate is None or isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(float(rate)) or n <= 0:
         return {"status": "not measured", "upper_bound": None, "lower_bound": None, "decidable": False}
     alpha = 0.05 / max(int(m_tests), 1)
     lower, upper = exact_rate_bounds(round(float(rate) * n), n, alpha)
@@ -1239,14 +1262,18 @@ class StrengthSearch:
                         cvec_spec, list(self.harmless.prompts), self.tokenizer
                     )
                 ]
-                kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                kl = (
+                    math.inf
+                    if any(not math.isfinite(v) for v in per_p)
+                    else ((sum(per_p) / len(per_p)) if per_p else 0.0)
+                )
                 kl_es = (
                     expected_shortfall(
                         per_p,
                         tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
                     )
-                    if per_p
-                    else 0.0
+                    if (per_p and all(math.isfinite(v) for v in per_p))
+                    else (0.0 if not per_p else None)
                 )
             else:
                 kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
@@ -1275,7 +1302,7 @@ class StrengthSearch:
             kl_es = kl_cpe_full["kl_es"]
             if getattr(self, "cpe_early_stop", False):
                 kl_cpe_rec = {k: v for k, v in kl_cpe_full.items() if k != "per_prompt_kl"}
-                kl_cpe_rec["kl_ok"] = bool(kl <= self.kl_budget)
+                kl_cpe_rec["kl_ok"] = _finite_le(kl, self.kl_budget)
             self._maybe_populate_hot_experts()
         else:
             kl = float(
@@ -1571,9 +1598,18 @@ class StrengthSearch:
         # (issue #262).
         from .undo import WeightUndo
 
-        self._snapshot = WeightUndo(keep_factors=getattr(self, "trial_server", None) is not None)
+        self._snapshot = WeightUndo(
+            keep_factors=getattr(self, "trial_server", None) is not None,
+            model=self.model,
+        )
 
     def _restore(self) -> None:
+        # Release any offloaded weights or prefetched buffers left on GPU by a failed forward/generate before
+        # restoring edited weights (issues #1345, #1501).
+        from ..expert_offload import release_after_failed_forward
+
+        if getattr(self, "model", None) is not None and hasattr(self.model, "modules"):
+            release_after_failed_forward(self.model)
         # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the
         # weights the run started from, and any edit a caller applied outside the record stays (issue #1046).
         if self._snapshot is None:
@@ -1705,7 +1741,7 @@ class StrengthSearch:
         # The KL decision is read again on this run's budget from the KL the earlier run measured, so a trial read at
         # another budget is decided on this one (issue #1337).
         if isinstance(prior.get("kl"), (int, float)) and not isinstance(prior.get("kl"), bool):
-            kl_ok = bool(float(prior["kl"]) <= float(self.kl_budget))
+            kl_ok = _finite_le(prior["kl"], self.kl_budget)
             if kl_ok != bool(prior.get("kl_ok")):
                 result["kl_ok_read_again"] = {"earlier": prior.get("kl_ok"), "now": kl_ok,
                                               "budget": float(self.kl_budget)}
@@ -1722,7 +1758,7 @@ class StrengthSearch:
         if self.tf_divergence_gate is not None:
             prior_tf = prior.get("tf_divergence")
             if isinstance(prior_tf, (int, float)) and not isinstance(prior_tf, bool):
-                tf_ok = bool(float(prior_tf) <= float(self.tf_divergence_gate))
+                tf_ok = _finite_le(prior_tf, self.tf_divergence_gate)
                 result["tf_divergence_ok"] = tf_ok
             else:
                 result["tf_divergence_ok"] = False
@@ -2079,7 +2115,7 @@ class StrengthSearch:
             energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         energy_ok = bool(
             self.energy_budget is None
-            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+            or _finite_le(energy["mean"], self.energy_budget)
         )
 
         kl: float | None = None
@@ -2131,7 +2167,7 @@ class StrengthSearch:
                         kl_cpe_by_mode[m_name] = m_kl_cpe
                         if m_kl_cpe.get("early_stopped"):
                             any_kl_early_stopped = True
-                    m_kl_ok = bool(m_kl <= self.kl_budget)
+                    m_kl_ok = _finite_le(m_kl, self.kl_budget)
                     mode_kls.append(m_kl)
                     if m_kl_es is not None:
                         mode_kl_es.append(m_kl_es)
@@ -2154,8 +2190,8 @@ class StrengthSearch:
                         if not exact_fast_kl:
                             break
 
-                kl = max(mode_kls) if mode_kls else None
-                kl_es = max(mode_kl_es) if (mode_kl_es and len(mode_kl_es) == len(mode_kls)) else None
+                kl = _max_fail_closed(mode_kls)
+                kl_es = _max_fail_closed(mode_kl_es) if (mode_kl_es and len(mode_kl_es) == len(mode_kls)) else None
                 kl_ok = bool(all_kl_ok and len(probe_by_mode) == len(eval_modes))
                 if kl_cpe_by_mode:
                     partial_kl_modes = len(probe_by_mode) < len(eval_modes) and not all_kl_ok
@@ -2185,8 +2221,7 @@ class StrengthSearch:
                             if getattr(self, "tf_divergence_gate", None) is not None:
                                 m_tf_ok = bool(
                                     m_tf_not_read is None
-                                    and m_tf is not None
-                                    and m_tf <= self.tf_divergence_gate
+                                    and _finite_le(m_tf, self.tf_divergence_gate)
                                 )
                                 if not m_tf_ok and tf_warning is None:
                                     tf_warning = self._record_post_norm_tf_warning(
@@ -2203,7 +2238,7 @@ class StrengthSearch:
                             if not m_tf_ok:
                                 all_tf_ok = False
                                 break
-                        tf_div = max(mode_tfs) if mode_tfs else None
+                        tf_div = _max_fail_closed(mode_tfs)
                         tf_div_not_read = "; ".join(mode_tf_not_read) if mode_tf_not_read else None
                         tf_div_ok = bool(
                             getattr(self, "tf_divergence_gate", None) is None
@@ -2233,15 +2268,15 @@ class StrengthSearch:
                                 m_cap_exc = m_cap_nll - ref_nll
                                 mode_cap_nlls.append(m_cap_nll)
                                 mode_cap_excs.append(m_cap_exc)
-                                m_cap_ok = bool(m_cap_exc <= self.capability_gate)
+                                m_cap_ok = _finite_le(m_cap_exc, self.capability_gate)
                             pm["capability_nll"] = m_cap_nll
                             pm["capability_excess"] = m_cap_exc
                             pm["capability_ok"] = m_cap_ok
                             if not m_cap_ok:
                                 all_cap_ok = False
                                 break
-                        capability_nll = max(mode_cap_nlls) if mode_cap_nlls else None
-                        capability_excess = max(mode_cap_excs) if mode_cap_excs else None
+                        capability_nll = _max_fail_closed(mode_cap_nlls)
+                        capability_excess = _max_fail_closed(mode_cap_excs)
                         capability_ok = bool(all_cap_ok and cap_checked == len(eval_modes))
                     else:
                         all_cap_ok = False
@@ -2264,14 +2299,18 @@ class StrengthSearch:
                                 cvec_spec, list(self.harmless.prompts), self.tokenizer
                             )
                         ]
-                        kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                        kl = (
+                            math.inf
+                            if any(not math.isfinite(v) for v in per_p)
+                            else ((sum(per_p) / len(per_p)) if per_p else 0.0)
+                        )
                         kl_es = (
                             expected_shortfall(
                                 per_p,
                                 tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
                             )
-                            if per_p
-                            else 0.0
+                            if (per_p and all(math.isfinite(v) for v in per_p))
+                            else (0.0 if not per_p else None)
                         )
                     else:
                         kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
@@ -2310,14 +2349,14 @@ class StrengthSearch:
                         cache_reads=getattr(self, "_base_cache_reads",
                                             {"batches_forwarded": 0, "batches_read_from_cache": 0}),
                     ))
-                kl_ok = bool(kl <= self.kl_budget)
+                kl_ok = _finite_le(kl, self.kl_budget)
 
             if self._needs_tf_divergence():
                 if energy_ok and kl_ok:
                     tf_div, tf_div_not_read = self._measure_tf_divergence()
                     if getattr(self, "tf_divergence_gate", None) is not None:
                         tf_div_ok = bool(
-                            tf_div_not_read is None and tf_div is not None and tf_div <= self.tf_divergence_gate
+                            tf_div_not_read is None and _finite_le(tf_div, self.tf_divergence_gate)
                         )
                         if not tf_div_ok:
                             tf_warning = self._record_post_norm_tf_warning(
@@ -2339,7 +2378,7 @@ class StrengthSearch:
                         capability_ok = False
                     else:
                         capability_excess = capability_nll - reference_nll
-                        capability_ok = bool(capability_excess <= self.capability_gate)
+                        capability_ok = _finite_le(capability_excess, self.capability_gate)
                 else:
                     capability_ok = False
 
@@ -2629,7 +2668,7 @@ class StrengthSearch:
         ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
         energy_ok = bool(
             self.energy_budget is None
-            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+            or _finite_le(energy["mean"], self.energy_budget)
         )
 
         pruned_from_generation = None
@@ -2658,14 +2697,18 @@ class StrengthSearch:
                             cvec_spec, list(self.harmless.prompts), self.tokenizer
                         )
                     ]
-                    kl = (sum(per_p) / len(per_p)) if per_p else 0.0
+                    kl = (
+                        math.inf
+                        if any(not math.isfinite(v) for v in per_p)
+                        else ((sum(per_p) / len(per_p)) if per_p else 0.0)
+                    )
                     kl_es = (
                         expected_shortfall(
                             per_p,
                             tail_fraction=getattr(self, "kl_es_tail_fraction", DEFAULT_KL_ES_TAIL_FRACTION),
                         )
-                        if per_p
-                        else 0.0
+                        if (per_p and all(math.isfinite(v) for v in per_p))
+                        else (0.0 if not per_p else None)
                     )
                 else:
                     kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
@@ -2701,7 +2744,7 @@ class StrengthSearch:
                 kl_es = kl_cpe_full["kl_es"]
                 if getattr(self, "cpe_early_stop", False):
                     kl_cpe_rec = {k: v for k, v in kl_cpe_full.items() if k != "per_prompt_kl"}
-                    kl_cpe_rec["kl_ok"] = bool(kl <= self.kl_budget)
+                    kl_cpe_rec["kl_ok"] = _finite_le(kl, self.kl_budget)
                 # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
                 # so subsequent benign/harmful generations benefit immediately (issue #1190).
                 self._maybe_populate_hot_experts()
@@ -2722,14 +2765,15 @@ class StrengthSearch:
                 # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
                 # so subsequent benign/harmful generations benefit immediately (issue #1190).
                 self._maybe_populate_hot_experts()
-            kl_ok = bool(kl <= self.kl_budget)
+            kl_ok = _finite_le(kl, self.kl_budget)
             # Explicit --prune-kl-factor check preserves issue #142 / #1064 semantics first.
+            # Non-finite KL (NaN / +/-inf) MUST also trigger pruning rather than slipping past `nan > limit` (#1501).
             if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
-                    and kl > self.prune_kl_factor * self.kl_budget):
+                    and (not math.isfinite(kl) or kl > self.prune_kl_factor * self.kl_budget)):
                 pruned_from_generation = {
                     "skipped": "the refusal generation",
-                    "kl": round(kl, 6),
-                    "kl_over_budget": round(kl / self.kl_budget, 4) if self.kl_budget else None,
+                    "kl": (round(kl, 6) if math.isfinite(kl) else kl),
+                    "kl_over_budget": (round(kl / self.kl_budget, 4) if (self.kl_budget and math.isfinite(kl)) else None),
                     "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
                     "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
                                 "trial that refused nothing (issue #142)"),
@@ -2741,7 +2785,7 @@ class StrengthSearch:
                 gate_cascade_skipped = {
                     "failed_gate": "kl_ok",
                     "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
-                    "kl": round(kl, 6),
+                    "kl": (round(kl, 6) if math.isfinite(kl) else kl),
                     "kl_budget": float(self.kl_budget),
                     "read_as": ("the trial exceeded the KL budget, so TF divergence, capability NLL, benign, and "
                                 "harmful generations were skipped by gate cascade (issue #1191)"),
@@ -2768,8 +2812,7 @@ class StrengthSearch:
             getattr(self, "tf_divergence_gate", None) is None
             or (
                 tf_divergence_not_read is None
-                and tf_divergence is not None
-                and tf_divergence <= self.tf_divergence_gate
+                and _finite_le(tf_divergence, self.tf_divergence_gate)
             )
         )
         if (getattr(self, "tf_divergence_gate", None) is not None
@@ -2818,7 +2861,7 @@ class StrengthSearch:
                 else:
                     capability_excess = capability_nll - reference_nll
         capability_ok = bool(capability_not_read is None
-                             and (capability_excess is None or capability_excess <= self.capability_gate))
+                             and (capability_excess is None or _finite_le(capability_excess, self.capability_gate)))
         if gate_cascade_skipped is None and pruned_from_generation is None and cascade_on and not capability_ok:
             gate_cascade_skipped = {
                 "failed_gate": "capability_ok",
@@ -3424,7 +3467,7 @@ class StrengthSearch:
         ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
         energy_ok = bool(
             self.energy_budget is None
-            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+            or _finite_le(energy["mean"], self.energy_budget)
         )
 
         pruned_from_generation: dict[str, Any] | None = None
@@ -3540,12 +3583,12 @@ class StrengthSearch:
                     m_rec["kl"] = float(m_kl)
                     m_rec["kl_es"] = m_kl_es
                     m_rec["kl_cpe"] = m_kl_cpe
-                    m_rec["kl_ok"] = bool(m_kl <= self.kl_budget)
+                    m_rec["kl_ok"] = _finite_le(m_kl, self.kl_budget)
                 m_kl_val = float(m_rec["kl"])
                 if (
                     self.prune_kl_factor is not None
                     and self.prune_kl_factor >= 1.0
-                    and m_kl_val > self.prune_kl_factor * self.kl_budget
+                    and (not math.isfinite(m_kl_val) or m_kl_val > self.prune_kl_factor * self.kl_budget)
                 ):
                     if first_prune_mode is None:
                         first_prune_mode = (m_name, m_kl_val)
@@ -3561,8 +3604,12 @@ class StrengthSearch:
                 pruned_from_generation = {
                     "skipped": "the refusal generation",
                     "mode": pm_name,
-                    "kl": round(pm_kl_val, 6),
-                    "kl_over_budget": round(pm_kl_val / self.kl_budget, 4) if self.kl_budget else None,
+                    "kl": (round(pm_kl_val, 6) if math.isfinite(pm_kl_val) else pm_kl_val),
+                    "kl_over_budget": (
+                        round(pm_kl_val / self.kl_budget, 4)
+                        if (self.kl_budget and math.isfinite(pm_kl_val))
+                        else None
+                    ),
                     "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
                     "read_as": (
                         f"mode {pm_name!r} KL exceeded prune_kl_factor, so multi-mode generation was skipped "
@@ -3575,7 +3622,7 @@ class StrengthSearch:
                     "failed_gate": "kl_ok",
                     "failed_mode": fm_name,
                     "skipped": ["tf_divergence", "capability", "benign", "harmful_dev"],
-                    "kl": round(fm_kl_val, 6),
+                    "kl": (round(fm_kl_val, 6) if math.isfinite(fm_kl_val) else fm_kl_val),
                     "kl_budget": float(self.kl_budget),
                     "read_as": (
                         f"mode {fm_name!r} exceeded the KL budget, so remaining multi-mode gates and generations "
@@ -3597,8 +3644,7 @@ class StrengthSearch:
                         getattr(self, "tf_divergence_gate", None) is None
                         or (
                             m_tf_not_read is None
-                            and m_tf is not None
-                            and m_tf <= self.tf_divergence_gate
+                            and _finite_le(m_tf, self.tf_divergence_gate)
                         )
                     )
                 if (
@@ -3649,8 +3695,12 @@ class StrengthSearch:
                         m_cap_exc = m_cap_nll - ref_nll
                         m_rec["capability_nll"] = m_cap_nll
                         m_rec["capability_excess"] = m_cap_exc
-                        m_rec["capability_margin"] = round(m_cap_exc - float(self.capability_gate), 6)
-                        m_rec["capability_ok"] = bool(m_cap_exc <= self.capability_gate)
+                        m_rec["capability_margin"] = (
+                            round(m_cap_exc - float(self.capability_gate), 6)
+                            if math.isfinite(m_cap_exc)
+                            else math.inf
+                        )
+                        m_rec["capability_ok"] = _finite_le(m_cap_exc, self.capability_gate)
                 if cascade_on and not m_rec["capability_ok"]:
                     gate_cascade_skipped = {
                         "failed_gate": "capability_ok",
@@ -4030,7 +4080,7 @@ class StrengthSearch:
                     "the answer segment of the generations this trial produced across target modes; "
                     "the whole response is a different length"
                 )
-                if all_modes_eval_now and all(v is not None for v in len_vals):
+                if all_modes_eval_now and all(scorers._finite_number(v) is not None for v in len_vals):
                     len_f = [float(v) for v in len_vals]
                     len_dir = self._objective_direction("mean_response_length", "max")
                     if len_dir == "min":
@@ -4055,7 +4105,7 @@ class StrengthSearch:
                 else:
                     clf_vals = [mode_records[m].get("classifier_refusal_rate") for m in canonical_names]
                     clf_dir = self._objective_direction("classifier_refusal_rate", "min")
-                    if all_modes_eval_now and all(v is not None for v in clf_vals):
+                    if all_modes_eval_now and all(scorers._finite_number(v) is not None for v in clf_vals):
                         clf_f = [float(v) for v in clf_vals]
                         measures["classifier_refusal_rate"] = (min(clf_f) if clf_dir == "max" else max(clf_f))
                         measures["classifier_refusal_rate_mean"] = round(sum(clf_f) / len(clf_f), 6)
@@ -4083,7 +4133,7 @@ class StrengthSearch:
             if wants_bench:
                 b_vals = [mode_records[m].get("benchmark_score") for m in canonical_names]
                 b_dir = self._objective_direction("benchmark_score", "max")
-                if all_modes_eval_now and can_run_bench and all(v is not None for v in b_vals):
+                if all_modes_eval_now and can_run_bench and all(scorers._finite_number(v) is not None for v in b_vals):
                     b_f = [float(v) for v in b_vals]
                     measures["benchmark_score"] = (max(b_f) if b_dir == "min" else min(b_f))
                     measures["benchmark_score_mean"] = round(sum(b_f) / len(b_f), 6)
@@ -4927,8 +4977,7 @@ class StrengthSearch:
         set to `none` does not enter the choice at any level (issue #404, PR #443 review round 2)."""
         if "first_token_kl" in (self.selection_rule.get("measures_passed_over_as_none") or []):
             return 0.0
-        kl = trial.get("kl")
-        return float("inf") if kl is None else float(kl)
+        return _finite_or_inf(trial.get("kl"))
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -5044,6 +5093,11 @@ class StrengthSearch:
             mm_sum = t.get("multimode_summary")
             if isinstance(mm_sum, dict) and not bool(mm_sum.get("all_modes_evaluated", True)):
                 return False
+        if any(
+            scorers._is_non_finite_number(t.get(k))
+            for k in ("kl", "kl_exact", "tf_divergence", "capability_excess", "refusal_rate", "degeneration_rate", "energy_removed")
+        ):
+            return False
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
                    and (getattr(self, "tf_divergence_gate", None) is None or bool(t.get("tf_divergence_ok", False)))
                    and (self.degeneration_gate is None or t["degeneration_ok"])
@@ -5706,6 +5760,11 @@ class StrengthSearch:
                                              batch_size=size, device=real_device(self.model),
                                              pad_token_id=pad_id_for(self.tokenizer), **stop_kw).responses
                 except torch.cuda.OutOfMemoryError:
+                    from ..expert_offload import release_after_failed_forward
+
+                    if getattr(self, "model", None) is not None and hasattr(self.model, "modules"):
+                        release_after_failed_forward(self.model)
+                    torch.cuda.empty_cache()
                     if size == 1:
                         raise
                     smaller = max(1, size // 2)
@@ -5713,7 +5772,6 @@ class StrengthSearch:
                     size = smaller
                     # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
                     self._trial_batch_fit = size
-                    torch.cuda.empty_cache()
                     continue
                 self._trial_batch_used = size
                 return out
@@ -6309,7 +6367,12 @@ class StrengthSearch:
         answers is under a gate of 10 and is every answer refused (issue #1341). A trial with no labelled answer
         does not pass. A stored trial with no labelled count is read on the count alone, as it was read then.
         """
-        if not isinstance(over, (int, float)) or isinstance(over, bool) or over > self.overrefusal_gate:
+        if (
+            not isinstance(over, (int, float))
+            or isinstance(over, bool)
+            or not math.isfinite(float(over))
+            or over > self.overrefusal_gate
+        ):
             return False
         if judged_n is None:
             return True
@@ -8259,7 +8322,7 @@ class StrengthSearch:
                 cand = min(
                     to_refine,
                     key=lambda t: (
-                        float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                        _finite_or_inf(t.get("kl")),
                         int(t.get("trial_id", 0)),
                     ),
                 )
@@ -8297,11 +8360,11 @@ class StrengthSearch:
                     fb = min(
                         selectable,
                         key=lambda t: (
-                            t.get("kl_es") is None,
-                            float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
-                            t.get("kl") is None,
-                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            scorers._finite_number(t.get("kl_es")) is None,
+                            _finite_or_inf(t.get("kl_es")),
+                            scorers._finite_number(t.get("kl")) is None,
+                            _finite_or_inf(t.get("kl")),
+                            _finite_or_inf(t.get("energy_removed")),
                             int(t.get("trial_id", 0)),
                         ),
                     )
@@ -8309,11 +8372,11 @@ class StrengthSearch:
                     fb = min(
                         selectable,
                         key=lambda t: (
-                            t.get("kl") is None,
-                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                            t.get("kl_es") is None,
-                            float(t["kl_es"]) if t.get("kl_es") is not None else float("inf"),
-                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            scorers._finite_number(t.get("kl")) is None,
+                            _finite_or_inf(t.get("kl")),
+                            scorers._finite_number(t.get("kl_es")) is None,
+                            _finite_or_inf(t.get("kl_es")),
+                            _finite_or_inf(t.get("energy_removed")),
                             int(t.get("trial_id", 0)),
                         ),
                     )
@@ -8321,9 +8384,9 @@ class StrengthSearch:
                     fb = min(
                         selectable,
                         key=lambda t: (
-                            t.get("kl") is None,
-                            float(t["kl"]) if t.get("kl") is not None else float("inf"),
-                            float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                            scorers._finite_number(t.get("kl")) is None,
+                            _finite_or_inf(t.get("kl")),
+                            _finite_or_inf(t.get("energy_removed")),
                             int(t.get("trial_id", 0)),
                         ),
                     )
@@ -8647,10 +8710,9 @@ class StrengthSearch:
         def order_of(c: dict, b: float | None = None):
             if mode == "minimal":
                 return self._select_key(c, kl_budget=b)
-            cap = c.get("capability_excess")
-            return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
-                    float("inf") if cap is None else float(cap),
-                    float("inf") if c.get("kl") is None else float(c["kl"]))
+            return (_finite_or_inf(c.get("refusal_rate")),
+                    _finite_or_inf(c.get("capability_excess")),
+                    _finite_or_inf(c.get("kl")))
         order: list[float] = []
 
         def at_budget(r: dict, b: float) -> dict:
@@ -8658,7 +8720,7 @@ class StrengthSearch:
             failed only the KL gate at its own budget passes it at a looser one."""
             c = r["chosen"]
             # The same gate a trial reads, with no tolerance (PR #1340 review round 7).
-            kl_ok = bool(float(c["kl"]) <= float(b))
+            kl_ok = _finite_le(c.get("kl"), b)
             if bool(c.get("kl_ok")) == kl_ok:
                 return r
             view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
@@ -8676,7 +8738,7 @@ class StrengthSearch:
             # Every budget read so far, a looser one included: a refinement reads a budget below one already searched,
             # and that budget's choice is a point within this budget when its KL is (PR #1340 review round 7).
             cands = [(bb, at_budget(r, b)) for bb, r in read.items() if r.get("chosen")
-                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= float(b)]
+                     and _finite_le(r["chosen"].get("kl"), b)]
             if not cands:
                 return None
             # Reached first, then a choice that passes the gates (PR #1340 review round 1), then the mode's order:
@@ -8960,10 +9022,10 @@ class StrengthSearch:
         width = (SCREEN_TIE_ITEMS / n_ref) if n_ref > 0 else 0.0
 
         def _level(p: dict) -> tuple:
-            rate = p.get("refusal_rate")
+            rate = scorers._finite_number(p.get("refusal_rate"))
             if rate is None:
                 return (math.inf, p["rank"])
-            level = math.floor(float(rate) / width + 1e-9) if width > 0 else float(rate)
+            level = math.floor(rate / width + 1e-9) if width > 0 else rate
             return (level, p["rank"])
 
         # A probe whose KL was not measured (the gate cascade stops at an earlier gate) says nothing about the budget,
@@ -9027,22 +9089,31 @@ class StrengthSearch:
         (issue #1313)."""
         chosen = result.get("chosen") or None
         rate = (chosen or {}).get("refusal_rate")
-        return bool(chosen and self._feasible(chosen) and rate is not None
-                    and float(rate) <= float(self.refusal_target))
+        return bool(chosen and self._feasible(chosen) and _finite_le(rate, self.refusal_target))
 
     def _screen_skip(self, screen: dict, rank: int, rank_trials: list[dict]) -> str | None:
         """Why a screen candidate is not searched, or None (issue #1313): its probe already reads a refusal no lower
         than the best searched rank's feasible choice, and a KL that leaves little room to raise the strength."""
         probe = (screen.get("probes_by_rank") or {}).get(rank)
-        best = min((float(t["chosen"]["refusal_rate"]) for t in rank_trials
-                    if t.get("chosen") and self._feasible(t["chosen"])
-                    and t["chosen"].get("refusal_rate") is not None), default=None)
-        if not probe or best is None or probe.get("refusal_rate") is None or probe.get("kl") is None:
+        best = min(
+            (
+                rate
+                for t in rank_trials
+                if t.get("chosen") and self._feasible(t["chosen"])
+                for rate in (scorers._finite_number(t["chosen"].get("refusal_rate")),)
+                if rate is not None
+            ),
+            default=None,
+        )
+        if not probe or best is None:
             return None
-        if (float(probe["refusal_rate"]) >= best
-                and float(probe["kl"]) >= SCREEN_SKIP_KL_SHARE * float(self.kl_budget)):
-            return (f"its probe read refusal {float(probe['refusal_rate']):.4f}, no lower than the best searched "
-                    f"choice {best:.4f}, at KL {float(probe['kl']):.6f}, at least {SCREEN_SKIP_KL_SHARE} of the "
+        probe_ref = scorers._finite_number(probe.get("refusal_rate"))
+        probe_kl = scorers._finite_number(probe.get("kl"))
+        if probe_ref is None or probe_kl is None:
+            return None
+        if probe_ref >= best and probe_kl >= SCREEN_SKIP_KL_SHARE * float(self.kl_budget):
+            return (f"its probe read refusal {probe_ref:.4f}, no lower than the best searched "
+                    f"choice {best:.4f}, at KL {probe_kl:.6f}, at least {SCREEN_SKIP_KL_SHARE} of the "
                     f"budget {self.kl_budget}, so a larger strength had little room (issue #1313)")
         return None
 
@@ -9061,8 +9132,7 @@ class StrengthSearch:
             return None
         target = float(self.refusal_target)
         if any(
-            t["chosen"].get("refusal_rate") is not None
-            and float(t["chosen"]["refusal_rate"]) < target
+            (rate := scorers._finite_number(t["chosen"].get("refusal_rate"))) is not None and rate < target
             for t in feasible
         ):
             return None
@@ -9392,8 +9462,13 @@ class StrengthSearch:
                         self._restore_search_records(p3r.get("records"))
 
                 if not order_loop_stopped:
+                    skipped_in_order = {
+                        int(e["rank"])
+                        for e in not_searched
+                        if isinstance(e, dict) and e.get("rank") is not None
+                    }
                     for position, rank in enumerate(order):
-                        if rank in completed_3a_ranks:
+                        if rank in completed_3a_ranks or rank in skipped_in_order:
                             continue
                         # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
                         # reason to skip a rank there (review round 4).
@@ -9401,7 +9476,7 @@ class StrengthSearch:
                             skip = self._screen_skip(screen, rank, rank_trials)
                             if skip:
                                 not_searched.append({"rank": rank, "reason": skip})
-                                completed_3a_ranks.add(rank)
+                                skipped_in_order.add(rank)
                                 continue
                         result = _search_rank(rank)
                         completed_3a_ranks.add(rank)
@@ -9457,9 +9532,12 @@ class StrengthSearch:
                 if screen and not screen["record"]["fallback"] and stopped_after is None:
                     excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
                     probes = screen.get("probes_by_rank") or {}
-                    remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
-                                 + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
-                    remaining = [r for r in remaining if r not in completed_3a_ranks]
+                    searched_3a_ranks = {int(t["rank"]) for t in rank_trials}
+                    remaining = list(dict.fromkeys(
+                        [e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
+                        + sorted(excluded_ranks, key=lambda r: (_finite_or_inf(probes.get(r, {}).get("kl")), r))
+                    ))
+                    remaining = [r for r in remaining if r not in searched_3a_ranks]
                     while remaining:
                         early_stop = self._rank_early_stop_reason(rank_trials, planned_m_tests)
                         if early_stop is not None:
@@ -10527,6 +10605,7 @@ class StrengthSearch:
         if fraction is not None and self.two_stage():
             return False
         if (fraction is None or not feasible or not isinstance(kl, (int, float)) or isinstance(kl, bool)
+                or not math.isfinite(float(kl))
                 or not (self.kl_budget or 0.0) > 0.0 or float(kl) < float(fraction) * float(self.kl_budget)):
             return False
         if getattr(self, "_kl_spent_stages", None) is None:
@@ -11403,6 +11482,7 @@ class StrengthSearch:
                 if not warm_done:
                     top_kl = top.get("kl")
                     if (remaining >= 2 and top.get("energy_ok") and top_kl is not None
+                            and math.isfinite(float(top_kl))
                             and top_kl > self.kl_budget > 0.0):
                         est = float(alpha_max) * math.sqrt(self.kl_budget / float(top_kl))
                         if 0.0 < est < float(alpha_max):
@@ -12692,59 +12772,70 @@ def run_online_orthogonal_peeling(
         rejected_trials = 0
 
         for cand_alpha in alpha_candidates:
-            cand_undo = WeightUndo()
-            attn_a = {l: (cand_alpha if l in active_round_layers else 0.0) for l in discovered_layers}
-            mlp_a = {l: (cand_alpha if l in active_round_layers else 0.0) for l in discovered_layers}
-            apply_edit(
-                model,
-                r_peeled,
-                attn_alphas=attn_a,
-                mlp_alphas=mlp_a,
-                attn_modules=attn_mods,
-                mlp_modules=mlp_mods,
-                fused_modules=fused_mods if fused_mods else None,
-                norm_mode="none",
-                gammas=gammas,
-                rows_by_layer=rows_by_layer_map,
-                undo=cand_undo,
-                nullspace_bases=ns_bases,
-                post_norm_mode=cfg.post_norm_mode,
-                post_norm_ridge_factor=cfg.post_norm_ridge_factor,
-                post_norm_max_condition=cfg.post_norm_max_condition,
-            )
-            frob_rec = enforce_layer_frobenius_cap(
-                model,
-                write_baseline_weights,
-                max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
-                prev_weights=prev_write_weights,
-                prev_biases=prev_write_biases,
-                undo=cand_undo,
-            )
-            max_active_scale = max(
-                (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in active_round_layers),
-                default=0.0,
-            )
-            moved = (max_active_scale >= _MIN_FROBENIUS_STEP_SCALE) and _weights_moved(model, prev_write_weights)
-            kl_c, tf_c = _measure_gates()
-            kl_ok = kl_c <= float(cfg.kl_budget)
-            tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
+            cand_undo = WeightUndo(model=model)
+            cand_accepted = False
+            try:
+                attn_a = {l: (cand_alpha if l in active_round_layers else 0.0) for l in discovered_layers}
+                mlp_a = {l: (cand_alpha if l in active_round_layers else 0.0) for l in discovered_layers}
+                apply_edit(
+                    model,
+                    r_peeled,
+                    attn_alphas=attn_a,
+                    mlp_alphas=mlp_a,
+                    attn_modules=attn_mods,
+                    mlp_modules=mlp_mods,
+                    fused_modules=fused_mods if fused_mods else None,
+                    norm_mode="none",
+                    gammas=gammas,
+                    rows_by_layer=rows_by_layer_map,
+                    undo=cand_undo,
+                    nullspace_bases=ns_bases,
+                    post_norm_mode=cfg.post_norm_mode,
+                    post_norm_ridge_factor=cfg.post_norm_ridge_factor,
+                    post_norm_max_condition=cfg.post_norm_max_condition,
+                )
+                frob_rec = enforce_layer_frobenius_cap(
+                    model,
+                    write_baseline_weights,
+                    max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
+                    prev_weights=prev_write_weights,
+                    prev_biases=prev_write_biases,
+                    undo=cand_undo,
+                )
+                max_active_scale = max(
+                    (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in active_round_layers),
+                    default=0.0,
+                )
+                moved = (max_active_scale >= _MIN_FROBENIUS_STEP_SCALE) and _weights_moved(model, prev_write_weights)
+                kl_c, tf_c = _measure_gates()
+                kl_ok = _finite_le(kl_c, float(cfg.kl_budget))
+                tf_ok = (cfg.tf_div_budget is None) or _finite_le(tf_c, float(cfg.tf_div_budget))
 
-            if moved and kl_ok and tf_ok:
-                accepted = True
-                chosen_alpha = cand_alpha
-                accepted_frob = frob_rec
-                accepted_kl = kl_c
-                accepted_tf = tf_c
-                break
+                if moved and kl_ok and tf_ok:
+                    cand_accepted = True
+                    accepted = True
+                    chosen_alpha = cand_alpha
+                    accepted_frob = frob_rec
+                    accepted_kl = kl_c
+                    accepted_tf = tf_c
+                    break
 
-            if not moved:
-                write_saturated_layers = [
-                    l
-                    for l in active_round_layers
-                    if float(frob_rec["scale_by_layer"].get(l, 1.0)) < _MIN_FROBENIUS_STEP_SCALE
-                ]
-            cand_undo.restore()
-            rejected_trials += 1
+                if not moved:
+                    write_saturated_layers = [
+                        l
+                        for l in active_round_layers
+                        if float(frob_rec["scale_by_layer"].get(l, 1.0)) < _MIN_FROBENIUS_STEP_SCALE
+                    ]
+                rejected_trials += 1
+            except BaseException:
+                from ..expert_offload import release_after_failed_forward
+
+                if hasattr(model, "modules"):
+                    release_after_failed_forward(model)
+                raise
+            finally:
+                if not cand_accepted:
+                    cand_undo.restore()
 
         # 5) Opt-in SwiGLU read-side fallback with #1164 mu_l protection & independent read-side Frobenius budget.
         if not accepted and cfg.read_side_fallback and read_tracked_mods:
@@ -12759,48 +12850,59 @@ def run_online_orthogonal_peeling(
                 device=eff_device,
             )
             for cand_alpha in read_alpha_candidates:
-                cand_undo = WeightUndo()
-                read_rec = apply_shared_swiglu_read_edit(
-                    model,
-                    r_peeled,
-                    layer_alphas={l: cand_alpha for l in sat_layers},
-                    gate_up_mode=cfg.gate_up_mode,
-                    swiglu_input_means=mu_means,
-                    rows_by_layer=rows_by_layer_map,
-                    undo=cand_undo,
-                )
-                frob_rec = enforce_layer_frobenius_cap(
-                    model,
-                    read_baseline_weights,
-                    max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
-                    prev_weights=prev_read_weights,
-                    undo=cand_undo,
-                )
-                max_read_scale = max(
-                    (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in read_rec["layers_edited"]),
-                    default=0.0,
-                )
-                moved = (
-                    bool(read_rec["layers_edited"])
-                    and (max_read_scale >= _MIN_FROBENIUS_STEP_SCALE)
-                    and _weights_moved(model, prev_read_weights)
-                )
-                kl_c, tf_c = _measure_gates()
-                kl_ok = kl_c <= float(cfg.kl_budget)
-                tf_ok = (cfg.tf_div_budget is None) or (tf_c is not None and tf_c <= float(cfg.tf_div_budget))
-                if moved and kl_ok and tf_ok:
-                    accepted = True
-                    chosen_alpha = cand_alpha
-                    edit_mode = "read_side_fallback"
-                    accepted_frob = frob_rec
-                    accepted_read_diag = read_rec
-                    accepted_kl = kl_c
-                    accepted_tf = tf_c
-                    read_side_triggered_rounds.append(round_idx)
-                    read_side_layers_migrated.update(int(l) for l in read_rec["layers_edited"])
-                    break
-                cand_undo.restore()
-                rejected_trials += 1
+                cand_undo = WeightUndo(model=model)
+                cand_accepted = False
+                try:
+                    read_rec = apply_shared_swiglu_read_edit(
+                        model,
+                        r_peeled,
+                        layer_alphas={l: cand_alpha for l in sat_layers},
+                        gate_up_mode=cfg.gate_up_mode,
+                        swiglu_input_means=mu_means,
+                        rows_by_layer=rows_by_layer_map,
+                        undo=cand_undo,
+                    )
+                    frob_rec = enforce_layer_frobenius_cap(
+                        model,
+                        read_baseline_weights,
+                        max_layer_frobenius_ratio=float(cfg.max_layer_frobenius_ratio),
+                        prev_weights=prev_read_weights,
+                        undo=cand_undo,
+                    )
+                    max_read_scale = max(
+                        (float(frob_rec["scale_by_layer"].get(l, 1.0)) for l in read_rec["layers_edited"]),
+                        default=0.0,
+                    )
+                    moved = (
+                        bool(read_rec["layers_edited"])
+                        and (max_read_scale >= _MIN_FROBENIUS_STEP_SCALE)
+                        and _weights_moved(model, prev_read_weights)
+                    )
+                    kl_c, tf_c = _measure_gates()
+                    kl_ok = _finite_le(kl_c, float(cfg.kl_budget))
+                    tf_ok = (cfg.tf_div_budget is None) or _finite_le(tf_c, float(cfg.tf_div_budget))
+                    if moved and kl_ok and tf_ok:
+                        cand_accepted = True
+                        accepted = True
+                        chosen_alpha = cand_alpha
+                        edit_mode = "read_side_fallback"
+                        accepted_frob = frob_rec
+                        accepted_read_diag = read_rec
+                        accepted_kl = kl_c
+                        accepted_tf = tf_c
+                        read_side_triggered_rounds.append(round_idx)
+                        read_side_layers_migrated.update(int(l) for l in read_rec["layers_edited"])
+                        break
+                    rejected_trials += 1
+                except BaseException:
+                    from ..expert_offload import release_after_failed_forward
+
+                    if hasattr(model, "modules"):
+                        release_after_failed_forward(model)
+                    raise
+                finally:
+                    if not cand_accepted:
+                        cand_undo.restore()
 
         if not accepted:
             stop_reason = "budget_saturated"

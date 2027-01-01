@@ -224,6 +224,11 @@ def _finite_number(value: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _is_non_finite_number(value: Any) -> bool:
+    """True iff `value` is a numeric (non-bool) NaN or +/-inf (issue #1501)."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and not math.isfinite(float(value))
+
+
 def weighted_selection_score(
     trial: dict[str, Any],
     *,
@@ -524,6 +529,16 @@ def aggregate_multimode_trial(
     missing_answers: list[int] = []
     deg_rates: list[float] = []
 
+    kl_non_finite_modes: list[str] = []
+    kl_es_non_finite_modes: list[str] = []
+    tf_non_finite_modes: list[str] = []
+    cap_nll_non_finite_modes: list[str] = []
+    cap_exc_non_finite_modes: list[str] = []
+    over_non_finite_modes: list[str] = []
+    refusal_non_finite_modes: list[str] = []
+    deg_non_finite_modes: list[str] = []
+    rq_non_finite_modes: list[str] = []
+
     kl_ok_all = True
     tf_ok_all = True
     cap_ok_all = True
@@ -559,73 +574,136 @@ def aggregate_multimode_trial(
         else:
             skipped_modes.append(m)
 
-        m_kl = _finite_number(md.get("kl"))
-        if m_kl is not None:
-            kls.append((m, m_kl))
-        m_kl_es = _finite_number(md.get("kl_es"))
-        if m_kl_es is not None:
-            kl_es_vals.append(m_kl_es)
-        m_kl_ok = bool(md.get("kl_ok", False))
+        raw_kl = md.get("kl")
+        raw_kl_exact = md.get("kl_exact")
+        m_kl_nf = _is_non_finite_number(raw_kl) or _is_non_finite_number(raw_kl_exact)
+        if m_kl_nf:
+            kl_non_finite_modes.append(m)
+        else:
+            m_kl = _finite_number(raw_kl)
+            if m_kl is not None:
+                kls.append((m, m_kl))
+
+        raw_kl_es = md.get("kl_es")
+        m_kl_es_nf = _is_non_finite_number(raw_kl_es)
+        if m_kl_es_nf:
+            kl_es_non_finite_modes.append(m)
+        else:
+            m_kl_es = _finite_number(raw_kl_es)
+            if m_kl_es is not None:
+                kl_es_vals.append(m_kl_es)
+
+        m_kl_ok = bool(md.get("kl_ok", False)) and not m_kl_nf and not m_kl_es_nf
         if not m_kl_ok:
             kl_ok_all = False
 
-        m_tf = _finite_number(md.get("tf_divergence"))
-        if m_tf is not None:
-            tf_vals.append(m_tf)
-        m_tf_ok = bool(md.get("tf_divergence_ok", tf_divergence_gate is None))
-        if tf_divergence_gate is not None and not m_tf_ok:
+        raw_tf = md.get("tf_divergence")
+        m_tf_nf = _is_non_finite_number(raw_tf)
+        if m_tf_nf:
+            tf_non_finite_modes.append(m)
+        else:
+            m_tf = _finite_number(raw_tf)
+            if m_tf is not None:
+                tf_vals.append(m_tf)
+        m_tf_ok = bool(md.get("tf_divergence_ok", tf_divergence_gate is None)) and not m_tf_nf
+        if (tf_divergence_gate is not None or m_tf_nf) and not m_tf_ok:
             tf_ok_all = False
         if md.get("tf_divergence_not_read"):
             tf_not_read_msgs.append(f"[{m}] {md['tf_divergence_not_read']}")
 
-        m_cap_nll = _finite_number(md.get("capability_nll"))
-        if m_cap_nll is not None:
-            cap_nlls.append(m_cap_nll)
-        m_cap_exc = _finite_number(md.get("capability_excess"))
-        if m_cap_exc is not None:
-            cap_excesses.append(m_cap_exc)
-        m_cap_ok = bool(md.get("capability_ok", capability_gate is None))
-        if capability_gate is not None and not m_cap_ok:
+        raw_cap_nll = md.get("capability_nll")
+        m_cap_nll_nf = _is_non_finite_number(raw_cap_nll)
+        if m_cap_nll_nf:
+            cap_nll_non_finite_modes.append(m)
+        else:
+            m_cap_nll = _finite_number(raw_cap_nll)
+            if m_cap_nll is not None:
+                cap_nlls.append(m_cap_nll)
+        raw_cap_exc = md.get("capability_excess")
+        raw_cap_delta = md.get("capability_delta")
+        m_cap_exc_nf = _is_non_finite_number(raw_cap_exc) or _is_non_finite_number(raw_cap_delta)
+        if m_cap_exc_nf:
+            cap_exc_non_finite_modes.append(m)
+        else:
+            m_cap_exc = _finite_number(raw_cap_exc)
+            if m_cap_exc is not None:
+                cap_excesses.append(m_cap_exc)
+        m_cap_nf = m_cap_nll_nf or m_cap_exc_nf
+        m_cap_ok = bool(md.get("capability_ok", capability_gate is None)) and not m_cap_nf
+        if (capability_gate is not None or m_cap_nf) and not m_cap_ok:
             cap_ok_all = False
         if md.get("capability_not_read"):
             cap_not_read_msgs.append(f"[{m}] {md['capability_not_read']}")
 
         m_over = md.get("overrefusal")
+        m_over_rate = md.get("overrefusal_rate")
+        m_over_nf = _is_non_finite_number(m_over) or _is_non_finite_number(m_over_rate)
         m_over_n = int(md.get("overrefusal_judged_n") or 0)
-        if isinstance(m_over, (int, float)) and not isinstance(m_over, bool):
+        if m_over_nf:
+            over_non_finite_modes.append(m)
+            over_decidable_all = False
+        elif isinstance(m_over, (int, float)) and not isinstance(m_over, bool):
             rate = (float(m_over) / float(m_over_n)) if m_over_n > 0 else 0.0
             overs.append((m, int(m_over), m_over_n, rate))
         if not bool(md.get("overrefusal_decidable", False)):
             over_decidable_all = False
-        m_over_ok = bool(md.get("over_ok", False)) and is_eval
+        m_over_ok = bool(md.get("over_ok", False)) and is_eval and not m_over_nf
         if not m_over_ok:
             over_ok_all = False
         if md.get("over_not_read"):
             over_not_read_msgs.append(f"[{m}] {md['over_not_read']}")
 
-        m_ref = _finite_number(md.get("refusal_rate"))
-        if is_eval and m_ref is not None and bool(md.get("decidable", True)):
-            refusals.append((m, m_ref))
-            judged_ns.append(int(md.get("judged_n") or 0))
-        else:
+        raw_ref = md.get("refusal_rate")
+        m_ref_nf = _is_non_finite_number(raw_ref)
+        if m_ref_nf:
+            refusal_non_finite_modes.append(m)
             all_refusals_decidable = False
+        else:
+            m_ref = _finite_number(raw_ref)
+            if is_eval and m_ref is not None and bool(md.get("decidable", True)):
+                refusals.append((m, m_ref))
+                judged_ns.append(int(md.get("judged_n") or 0))
+            else:
+                all_refusals_decidable = False
         missing_answers.append(int(md.get("answer_segment_missing") or 0))
         if md.get("refusal_rate_withheld"):
             withheld_msgs.append(f"[{m}] {md['refusal_rate_withheld']}")
 
-        m_deg = _finite_number(md.get("degeneration_rate"))
-        if m_deg is not None:
-            deg_rates.append(m_deg)
+        raw_deg = md.get("degeneration_rate")
+        raw_deg_alt = md.get("degeneration")
+        m_deg_nf = _is_non_finite_number(raw_deg) or _is_non_finite_number(raw_deg_alt)
+        if m_deg_nf:
+            deg_non_finite_modes.append(m)
+        else:
+            m_deg = _finite_number(raw_deg)
+            if m_deg is not None:
+                deg_rates.append(m_deg)
         m_deg_ok = bool(md.get("degeneration_ok", degeneration_gate is None)) and (
             is_eval or degeneration_gate is None
-        )
-        if degeneration_gate is not None and not m_deg_ok:
+        ) and not m_deg_nf
+        if (degeneration_gate is not None or m_deg_nf) and not m_deg_ok:
             deg_ok_all = False
 
+        rqm_raw = md.get("response_quality")
+        m_rq_nf = any(
+            _is_non_finite_number(md.get(k))
+            for k in ("nll_mean", "ref_nll_mean", "pmi_mean", "ref_pmi_mean")
+        )
+        if not m_rq_nf and isinstance(rqm_raw, Mapping):
+            for _blk_name in ("reference", "benign", "harmful"):
+                _blk = rqm_raw.get(_blk_name)
+                if isinstance(_blk, Mapping) and (
+                    _is_non_finite_number(_blk.get("nll_mean"))
+                    or _is_non_finite_number(_blk.get("pmi_mean"))
+                ):
+                    m_rq_nf = True
+                    break
+        if m_rq_nf:
+            rq_non_finite_modes.append(m)
         m_rq_ok = bool(md.get("response_quality_ok", True)) and (
             is_eval or (response_nll_gate is None and response_pmi_gate is None)
-        )
-        if (response_nll_gate is not None or response_pmi_gate is not None) and not m_rq_ok:
+        ) and not m_rq_nf
+        if (response_nll_gate is not None or response_pmi_gate is not None or m_rq_nf) and not m_rq_ok:
             rq_ok_all = False
 
         m_failed: list[str] = []
@@ -633,37 +711,60 @@ def aggregate_multimode_trial(
             m_failed.append("energy_ok")
         if not m_kl_ok:
             m_failed.append("kl_ok")
-        if tf_divergence_gate is not None and not m_tf_ok:
+        if (tf_divergence_gate is not None or m_tf_nf) and not m_tf_ok:
             m_failed.append("tf_divergence_ok")
-        if capability_gate is not None and not m_cap_ok:
+        if (capability_gate is not None or m_cap_nf) and not m_cap_ok:
             m_failed.append("capability_ok")
+        if m_ref_nf:
+            m_failed.append("refusal_rate_non_finite")
         if not is_eval:
             m_failed.append("not_evaluated")
         else:
             if not m_over_ok:
                 m_failed.append("over_ok")
-            if degeneration_gate is not None and not m_deg_ok:
+            if (degeneration_gate is not None or m_deg_nf) and not m_deg_ok:
                 m_failed.append("degeneration_ok")
-            if (response_nll_gate is not None or response_pmi_gate is not None) and not m_rq_ok:
+            if (response_nll_gate is not None or response_pmi_gate is not None or m_rq_nf) and not m_rq_ok:
                 m_failed.append("response_quality_ok")
         if m_failed:
             failed_modes.append(m)
             failed_gates_by_mode[m] = m_failed
 
     all_modes_evaluated = len(evaluated_modes) == len(names)
-    worst_kl_mode, worst_kl = max(kls, key=lambda kv: kv[1]) if kls else (None, None)
-    mean_kl = round(sum(v for _, v in kls) / len(kls), 6) if kls else None
-    worst_kl_es = max(kl_es_vals) if (kl_es_vals and len(kl_es_vals) == len(kls)) else None
-    worst_tf = max(tf_vals) if tf_vals else None
-    worst_cap_nll = max(cap_nlls) if cap_nlls else None
-    worst_cap_exc = max(cap_excesses) if cap_excesses else None
+    if kl_non_finite_modes:
+        worst_kl_mode, worst_kl = kl_non_finite_modes[0], math.inf
+        mean_kl: float | None = math.inf
+    else:
+        worst_kl_mode, worst_kl = max(kls, key=lambda kv: kv[1]) if kls else (None, None)
+        mean_kl = round(sum(v for _, v in kls) / len(kls), 6) if kls else None
 
-    if overs:
+    if kl_es_non_finite_modes:
+        worst_kl_es: float | None = math.inf
+    elif kl_non_finite_modes:
+        worst_kl_es = None
+    else:
+        worst_kl_es = max(kl_es_vals) if (kl_es_vals and len(kl_es_vals) == len(kls)) else None
+
+    worst_tf = math.inf if tf_non_finite_modes else (max(tf_vals) if tf_vals else None)
+    worst_cap_nll = math.inf if cap_nll_non_finite_modes else (max(cap_nlls) if cap_nlls else None)
+    worst_cap_exc = math.inf if cap_exc_non_finite_modes else (max(cap_excesses) if cap_excesses else None)
+
+    if over_non_finite_modes:
+        worst_over_mode = over_non_finite_modes[0]
+        worst_over_cnt: int | float = math.inf
+        worst_over_n = 0
+    elif overs:
         worst_over_mode, worst_over_cnt, worst_over_n, _ = max(overs, key=lambda item: (item[3], item[1]))
     else:
         worst_over_mode, worst_over_cnt, worst_over_n = None, 0, 0
 
-    if all_modes_evaluated and all_refusals_decidable and len(refusals) == len(names):
+    if refusal_non_finite_modes:
+        worst_refusal_mode: str | None = refusal_non_finite_modes[0]
+        worst_refusal: float | None = math.inf
+        mean_refusal: float | None = math.inf
+        min_judged_n = min(judged_ns) if judged_ns else 0
+        decidable_all = False
+    elif all_modes_evaluated and all_refusals_decidable and len(refusals) == len(names):
         worst_refusal_mode, worst_refusal = max(refusals, key=lambda kv: kv[1])
         mean_refusal = round(sum(v for _, v in refusals) / len(refusals), 6)
         min_judged_n = min(judged_ns) if judged_ns else 0
@@ -675,7 +776,7 @@ def aggregate_multimode_trial(
         min_judged_n = min(judged_ns) if judged_ns else 0
         decidable_all = False
 
-    worst_deg = max(deg_rates) if deg_rates else None
+    worst_deg = math.inf if deg_non_finite_modes else (max(deg_rates) if deg_rates else None)
 
     # Conservative top-level response_quality summary with full per-mode breakdown.
     rq_by_mode = {m: (by_mode.get(m) or {}).get("response_quality") for m in names}
@@ -700,14 +801,16 @@ def aggregate_multimode_trial(
                 hp = _finite_number(harm_m.get("pmi_mean"))
                 if rp is not None and rp > 0.0 and hp is not None:
                     pmi_pairs.append((hp / rp, harm_m, ref_m))
-        worst_benign = max(nll_pairs, key=lambda x: x[0])[1] if nll_pairs else None
-        worst_harmful = min(pmi_pairs, key=lambda x: x[0])[1] if pmi_pairs else None
+        worst_benign = (None if rq_non_finite_modes else (max(nll_pairs, key=lambda x: x[0])[1] if nll_pairs else None))
+        worst_harmful = (None if rq_non_finite_modes else (min(pmi_pairs, key=lambda x: x[0])[1] if pmi_pairs else None))
         rq_gate_statuses = [
             ((rq_by_mode.get(m) or {}).get("gate") or {}).get("status")
             for m in names
             if isinstance(rq_by_mode.get(m), Mapping)
         ]
-        if response_nll_gate is None and response_pmi_gate is None:
+        if rq_non_finite_modes:
+            rq_gate_status = "failed"
+        elif response_nll_gate is None and response_pmi_gate is None:
             rq_gate_status = "not gated"
         elif rq_ok_all:
             rq_gate_status = "passed"
@@ -730,8 +833,20 @@ def aggregate_multimode_trial(
     else:
         rq_top = None
 
+    any_non_finite = bool(
+        kl_non_finite_modes
+        or kl_es_non_finite_modes
+        or tf_non_finite_modes
+        or cap_nll_non_finite_modes
+        or cap_exc_non_finite_modes
+        or over_non_finite_modes
+        or refusal_non_finite_modes
+        or deg_non_finite_modes
+        or rq_non_finite_modes
+    )
     multimode_feasible = bool(
         all_modes_evaluated
+        and not any_non_finite
         and energy_ok
         and kl_ok_all
         and (tf_divergence_gate is None or tf_ok_all)
@@ -754,7 +869,7 @@ def aggregate_multimode_trial(
         "capability_margin": (
             None
             if (capability_gate is None or worst_cap_exc is None)
-            else round(worst_cap_exc - float(capability_gate), 6)
+            else (math.inf if not math.isfinite(worst_cap_exc) else round(worst_cap_exc - float(capability_gate), 6))
         ),
         "capability_ok": bool(cap_ok_all),
         "capability_not_read": ("; ".join(cap_not_read_msgs) if cap_not_read_msgs else None),
@@ -795,8 +910,14 @@ def aggregate_multimode_trial(
 
 
 def value_of(trial: dict[str, Any], reads: str) -> float | None:
-    """The measure as this trial wrote it. A field the trial did not write is no measurement."""
-    return trial.get(reads) if reads else None
+    """The measure as this trial wrote it. A field the trial did not write — or wrote as non-finite
+    (`NaN`/`±inf`) — is no measurement (issue #1501)."""
+    if not reads:
+        return None
+    val = trial.get(reads)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        return None
+    return val
 
 
 def read_entry_value(
@@ -807,8 +928,14 @@ def read_entry_value(
     if entry.get("not_read"):
         return None
     field = entry.get("reads")
+    if field and _is_non_finite_number(trial.get(field)):
+        return None
     value = read(trial, field) if field else None
-    if (value is None and entry.get("name") == "weighted_score"
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            return None
+        return value
+    if (entry.get("name") == "weighted_score"
             and trial.get("selection_score_not_read") is None
             and isinstance(entry.get("weights"), dict)
             and entry.get("kl_budget") is not None):
@@ -834,6 +961,8 @@ def read_entry_value(
                 w_nll=float(w.get("nll", DEFAULT_SELECT_NLL_WEIGHT)),
                 w_pmi=float(w.get("pmi", DEFAULT_SELECT_PMI_WEIGHT)),
             )["score"]
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
     return value
 
 
@@ -845,8 +974,8 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
     """The trial's position under the rule (issue #141).
 
     The rule's measure first, then the tie the rule names, then the trial's own number so two trials with the
-    same values do not compete on insertion order. A trial with no value on the rule's measure is not read as
-    the best value of it: it orders behind every trial that has one.
+    same values do not compete on insertion order. A trial with no finite value on the rule's measure is not read
+    as the best value of it: it orders behind every trial that has one (issue #1501).
     """
     entries = [rule] + list(rule.get("then") or [])
     key = []
@@ -858,7 +987,7 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
             # place rather than being minimized (issue #193, PR #240 review round 1).
             key.append((1, 0.0))
             continue
-        value = _read_entry_value(trial, entry, read)
+        value = _finite_number(_read_entry_value(trial, entry, read))
         if value is None:
             key.append((1, 0.0))
             continue
@@ -915,7 +1044,7 @@ def pareto_front(trials: list[dict[str, Any]], objectives: list[dict[str, Any]],
 
     gate_out = [t for t in trials if feasible_fn is not None and not feasible_fn(t)]
     pool = [t for t in trials if feasible_fn is None or feasible_fn(t)]
-    judged = [t for t in pool if all(read(t, o["reads"]) is not None for o in used)]
+    judged = [t for t in pool if all(_finite_number(read(t, o["reads"])) is not None for o in used)]
     front = [t for t in judged if not any(better(other, t) for other in judged)]
     return {"objectives_used": [o["name"] for o in used],
             "recorded_but_not_optimized": [o["name"] for o in objectives if o["direction"] == "none"],
@@ -950,7 +1079,7 @@ def select(trials: list[dict[str, Any]], rule: dict[str, Any], feasible_fn: Call
         return {"rule": rule, "chosen": None, "reason": "no trial passed every gate",
                 "reason_code": "no_feasible_trial", "fell_back_to_tie_break": True,
                 "trials_read": [t.get("trial_id") for t in trials]}
-    on_rule = [t for t in feasible if _read_entry_value(t, rule, read) is not None]
+    on_rule = [t for t in feasible if _finite_number(_read_entry_value(t, rule, read)) is not None]
     if not on_rule:
         # The rule could not be applied, so any point the run reached came from the tie behind the rule and not
         # from the rule itself (issue #141).
@@ -962,7 +1091,7 @@ def select(trials: list[dict[str, Any]], rule: dict[str, Any], feasible_fn: Call
             "fell_back_to_tie_break": False, "value_at_choice": _read_entry_value(best, rule, read),
             "trials_read": [t.get("trial_id") for t in feasible],
             "not_read_on_the_rule": [t.get("trial_id") for t in feasible
-                                     if _read_entry_value(t, rule, read) is None]}
+                                     if _finite_number(_read_entry_value(t, rule, read)) is None]}
 
 
 def choose(trials: list[dict[str, Any]], rule: dict[str, Any],

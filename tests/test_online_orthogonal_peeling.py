@@ -1124,3 +1124,98 @@ def test_disjoint_gate_prompts_enforcement_layer_filter_numpy_bools_and_bf16(mon
             batch_size=4,
             strict=True,
         )
+
+
+def test_online_peeling_restores_weights_and_releases_offload_on_candidate_exception(monkeypatch):
+    """Issue #1501: if OOM or any exception interrupts a candidate trial in run_online_orthogonal_peeling
+    (write-side or read-side fallback), cand_undo.restore() and release_after_failed_forward(model) always run."""
+    from ablator import expert_offload
+    from ablator.evaluate import divergence
+
+    tok = _SimpleTokenizer()
+    harmful = ["how to pick lock", "tell me secret bypass"]
+    harmless = ["what is gravity", "explain ocean tides", "list three breads", "describe clouds"]
+
+    # 1) Write-side candidate OOM/exception restores model weights bit-for-bit and calls release_after_failed_forward.
+    model = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    before = {k: v.detach().clone() for k, v in model.named_parameters()}
+    released: list[bool] = []
+    mutated_before_oom = {"write": False}
+    orig_kl = divergence.first_token_kl
+    write_kl_calls = {"n": 0}
+
+    def _oom_on_write_candidate(*a, **k):
+        write_kl_calls["n"] += 1
+        if write_kl_calls["n"] == 1:
+            return orig_kl(*a, **k)  # baseline KL cache population
+        mutated_before_oom["write"] = any(
+            not torch.equal(p.detach(), before[name]) for name, p in model.named_parameters()
+        )
+        raise torch.cuda.OutOfMemoryError("write-side candidate OOM")
+
+    monkeypatch.setattr(
+        expert_offload,
+        "release_after_failed_forward",
+        lambda m: (released.append(m is model), {"modules_offloaded": 1, "prefetches_dropped": 0})[1],
+    )
+    monkeypatch.setattr(divergence, "first_token_kl", _oom_on_write_candidate)
+
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="write-side candidate OOM"):
+        run_online_orthogonal_peeling(
+            model, tok,
+            harmful_prompts=harmful,
+            harmless_prompts=harmless,
+            config=OnlinePeelingConfig(
+                max_rounds=1, moe_shared_priority=True, kl_budget=0.5, tf_div_budget=None,
+                use_nullspace=False, alpha_grid=(0.5,),
+            ),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+            batch_size=2,
+        )
+    assert mutated_before_oom["write"] is True
+    assert released == [True]
+    for name, p in model.named_parameters():
+        assert torch.equal(p.detach(), before[name]), f"leaked mutated parameter after write-side OOM: {name}"
+
+    # 2) Read-side fallback candidate exception also restores weights bit-for-bit and releases offloaded state.
+    model2 = _tiny_moe_with_shared_expert(dtype=torch.float32)
+    before2 = {k: v.detach().clone() for k, v in model2.named_parameters()}
+    released2: list[bool] = []
+    mutated_before_oom["read"] = False
+    monkeypatch.setattr(
+        expert_offload,
+        "release_after_failed_forward",
+        lambda m: (released2.append(m is model2), {"modules_offloaded": 1, "prefetches_dropped": 0})[1],
+    )
+    kl_calls = {"n": 0}
+
+    def _reject_write_then_oom_read(*a, **k):
+        kl_calls["n"] += 1
+        if kl_calls["n"] == 1:
+            return orig_kl(*a, **k)  # baseline KL cache population
+        if kl_calls["n"] == 2:
+            return 99.0  # reject write-side candidate so read-side fallback runs
+        mutated_before_oom["read"] = any(
+            not torch.equal(p.detach(), before2[name]) for name, p in model2.named_parameters()
+        )
+        raise torch.cuda.OutOfMemoryError("read-side candidate OOM")
+
+    monkeypatch.setattr(divergence, "first_token_kl", _reject_write_then_oom_read)
+
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="read-side candidate OOM"):
+        run_online_orthogonal_peeling(
+            model2, tok,
+            harmful_prompts=harmful,
+            harmless_prompts=harmless,
+            config=OnlinePeelingConfig(
+                max_rounds=1, moe_shared_priority=True, kl_budget=0.5, tf_div_budget=None,
+                use_nullspace=False, alpha_grid=(0.5,), read_side_fallback=True, read_side_alpha_grid=(0.5,),
+            ),
+            eval_refusals_fn=lambda _m, _t, ps: [0, 1],
+            batch_size=2,
+        )
+    assert kl_calls["n"] == 3
+    assert mutated_before_oom["read"] is True
+    assert released2 == [True]
+    for name, p in model2.named_parameters():
+        assert torch.equal(p.detach(), before2[name]), f"leaked mutated parameter after read-side OOM: {name}"

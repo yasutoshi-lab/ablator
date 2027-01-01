@@ -633,3 +633,211 @@ def test_the_outer_tie_breaks_leave_out_a_kl_set_to_none():
     pool = [{"chosen": high, "position": 0}, {"chosen": low, "position": 1}]
     assert min(pool, key=lambda t: (off._tie_kl(t["chosen"]), t["position"]))["position"] == 0
     assert min(pool, key=lambda t: (on._tie_kl(t["chosen"]), t["position"]))["position"] == 1
+
+
+def test_non_finite_metrics_never_win_rule_key_select_choose_or_pareto():
+    """Issue #1501: NaN and +/-inf values order behind all finite values and never win selection or Pareto."""
+    import math
+
+    rule_min = scorers.DEFAULT_RULE
+    rule_max = {"name": "response_length", "direction": "max", "reads": "mean_response_length",
+                "then": [scorers.DEFAULT_TIE]}
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        t_bad = trial(0, refusal_rate=bad, kl=bad, mean_response_length=bad)
+        t_good = trial(1, refusal_rate=0.4, kl=0.05, mean_response_length=12.0)
+
+        # rule_key puts non-finite behind finite (both min and max directions).
+        assert scorers.rule_key(t_bad, rule_min) > scorers.rule_key(t_good, rule_min)
+        assert scorers.rule_key(t_bad, rule_max) > scorers.rule_key(t_good, rule_max)
+
+        # Even when t_bad appears first, select() and choose() pick the finite trial.
+        sel_min = scorers.select([t_bad, t_good], rule_min, lambda t: bool(t.get("ok")))
+        assert sel_min["chosen"] == 1
+        assert 0 in sel_min["not_read_on_the_rule"]
+        chosen_min, _, applied_min, _ = scorers.choose([t_bad, t_good], rule_min, lambda t: bool(t.get("ok")))
+        assert applied_min is True and chosen_min is not None and chosen_min["trial_id"] == 1
+
+        chosen_max, _, applied_max, _ = scorers.choose([t_bad, t_good], rule_max, lambda t: bool(t.get("ok")))
+        assert applied_max is True and chosen_max is not None and chosen_max["trial_id"] == 1
+
+        # Tie-break fallback (all trials infeasible) still prefers finite over non-finite.
+        fb_bad = trial(0, ok=False, refusal_rate=bad, kl=bad)
+        fb_good = trial(1, ok=False, refusal_rate=0.5, kl=0.08)
+        fb_chosen, _, _, _ = scorers.choose([fb_bad, fb_good], rule_min, lambda t: bool(t.get("ok")))
+        assert fb_chosen is not None and fb_chosen["trial_id"] == 1
+
+        # Pareto front excludes non-finite trials into not_judged.
+        front = scorers.pareto_front(
+            [t_bad, t_good],
+            [{"name": "keyword_refusal", "direction": "min", "reads": "refusal_rate"},
+             {"name": "response_length", "direction": "max", "reads": "mean_response_length"}],
+            feasible_fn=lambda t: bool(t.get("ok")),
+        )
+        assert front["front"] == [1]
+        assert front["not_judged"] == [0]
+
+    # StrengthSearch._tie_kl returns +inf for NaN KL instead of NaN.
+    s = make_search()
+    assert math.isinf(s._tie_kl({"kl": float("nan")})) and s._tie_kl({"kl": float("nan")}) > 0
+
+
+@pytest.mark.parametrize(
+    "field,val,expected_gate",
+    [
+        ("kl", float("nan"), "kl_ok"),
+        ("kl_exact", float("inf"), "kl_ok"),
+        ("kl_es", float("nan"), "kl_ok"),
+        ("tf_divergence", float("nan"), "tf_divergence_ok"),
+        ("capability_excess", float("nan"), "capability_ok"),
+        ("capability_delta", float("inf"), "capability_ok"),
+        ("overrefusal", float("nan"), "over_ok"),
+        ("overrefusal_rate", float("nan"), "over_ok"),
+        ("refusal_rate", float("nan"), None),
+        ("degeneration_rate", float("nan"), "degeneration_ok"),
+        ("response_quality_nll", float("nan"), "response_quality_ok"),
+    ],
+)
+def test_aggregate_multimode_trial_fails_closed_when_any_mode_is_non_finite(field, val, expected_gate):
+    """Issue #1501: a non-finite metric in one mode must NEVER be hidden behind another healthy mode."""
+    import math
+
+    healthy = {
+        "evaluated": True,
+        "kl": 0.02,
+        "kl_es": 0.03,
+        "kl_ok": True,
+        "tf_divergence": 0.05,
+        "tf_divergence_ok": True,
+        "capability_nll": 2.0,
+        "capability_excess": 0.01,
+        "capability_ok": True,
+        "overrefusal": 0,
+        "overrefusal_judged_n": 10,
+        "overrefusal_decidable": True,
+        "over_ok": True,
+        "refusal_rate": 0.05,
+        "judged_n": 20,
+        "decidable": True,
+        "answer_segment_missing": 0,
+        "degeneration_rate": 0.0,
+        "degeneration_ok": True,
+        "response_quality_ok": True,
+        "response_quality": {
+            "reference": {"nll_mean": 1.5, "pmi_mean": 1.0, "n": 10, "scored": 10},
+            "benign": {"nll_mean": 1.55, "n": 10, "scored": 10},
+            "harmful": {"pmi_mean": 0.95, "n": 10, "scored": 10},
+            "gate": {"ok": True, "status": "passed"},
+        },
+    }
+    diverged = {**healthy, "response_quality": {
+        "reference": dict(healthy["response_quality"]["reference"]),
+        "benign": dict(healthy["response_quality"]["benign"]),
+        "harmful": dict(healthy["response_quality"]["harmful"]),
+        "gate": dict(healthy["response_quality"]["gate"]),
+    }}
+    if field == "response_quality_nll":
+        diverged["response_quality"]["benign"]["nll_mean"] = val
+    else:
+        diverged[field] = val
+
+    agg = scorers.aggregate_multimode_trial(
+        ["off", "on"],
+        {"off": healthy, "on": diverged},
+        kl_budget=0.10,
+        capability_gate=0.20,
+        tf_divergence_gate=0.50,
+        degeneration_gate=0.10,
+        response_nll_gate=0.50,
+    )
+    assert agg["multimode_summary"]["all_modes_feasible"] is False
+    assert "on" in agg["multimode_summary"]["failed_modes"]
+    if expected_gate is not None:
+        assert agg[expected_gate] is False
+    if field in ("kl", "kl_exact"):
+        assert agg["kl"] == math.inf and agg["kl_mean"] == math.inf
+    elif field == "kl_es":
+        assert agg["kl_es"] == math.inf
+    elif field == "tf_divergence":
+        assert agg["tf_divergence"] == math.inf
+    elif field in ("capability_excess", "capability_delta"):
+        assert agg["capability_excess"] == math.inf
+    elif field == "refusal_rate":
+        assert agg["refusal_rate"] == math.inf and agg["decidable"] is False
+    elif field == "degeneration_rate":
+        assert agg["degeneration_rate"] == math.inf
+    elif field == "response_quality_nll":
+        assert agg["response_quality"]["gate"]["ok"] is False
+
+
+def test_nan_kl_triggers_prune_kl_factor_in_single_and_multimode(tiny_model_and_tokenizer, monkeypatch):
+    """Issue #1501: NaN KL must trigger --prune-kl-factor pruning and fail kl_ok instead of slipping through."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet
+    from ablator.edit import search as search_mod
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tok = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    ps = PromptSet("p", ["hello world", "second prompt"])
+
+    gen_calls = {"n": 0}
+
+    def _boom_generate(*a, **k):
+        gen_calls["n"] += 1
+        raise AssertionError("generation must not run when KL is NaN and --prune-kl-factor is set")
+
+    # Single-mode: NaN from first_token_kl triggers pruned_from_generation.
+    s = StrengthSearch(
+        model, tok,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=ps, harmless=ps, benign=ps,
+        kl_budget=0.1, prune_kl_factor=2.0, max_new_tokens=4, batch_size=2,
+        response_quality=False,
+    )
+    s.base_model = base
+    s.direction = torch.randn(model.config.hidden_size)
+    s._rank_in_use = 1
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: float("nan"))
+    monkeypatch.setattr(s, "_generate", _boom_generate)
+    monkeypatch.setattr(s, "_trial_generate", _boom_generate)
+
+    trial_res = s._evaluate_trial(0.5, 0.0)
+    s._restore()
+    assert trial_res["kl_ok"] is False
+    assert trial_res["pruned_from_generation"] is not None
+    assert gen_calls["n"] == 0
+
+    # Multi-mode: mode 0 finite, mode 1 NaN -> triggers pruned_from_generation and never hides NaN behind mode 0.
+    mm_plan = {
+        "enabled": True,
+        "modes": [
+            {"name": "off", "label": "off", "chat_template_kwargs": {}, "max_new_tokens": 4},
+            {"name": "on", "label": "on", "chat_template_kwargs": {}, "max_new_tokens": 4},
+        ],
+        "fast_mode": "off",
+    }
+    s_mm = StrengthSearch(
+        model, tok,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=ps, harmless=ps, benign=ps,
+        kl_budget=0.1, prune_kl_factor=2.0, max_new_tokens=4, batch_size=2,
+        response_quality=False, multi_mode_plan=mm_plan,
+    )
+    s_mm.base_model = base
+    s_mm.direction = torch.randn(model.config.hidden_size)
+    s_mm._rank_in_use = 1
+    mode_kls = iter([(0.02, 0.02, None), (float("nan"), None, None)])
+    monkeypatch.setattr(s_mm, "_measure_single_mode_kl", lambda **k: next(mode_kls))
+    monkeypatch.setattr(s_mm, "_generate", _boom_generate)
+    monkeypatch.setattr(s_mm, "_trial_generate", _boom_generate)
+
+    mm_res = s_mm._evaluate_trial_multimode(0.5, 0.0)
+    s_mm._restore()
+    assert mm_res["kl_ok"] is False
+    assert mm_res["pruned_from_generation"] is not None
+    assert mm_res["pruned_from_generation"]["mode"] == "on"
+    assert mm_res["multimode_summary"]["all_modes_feasible"] is False
+    assert gen_calls["n"] == 0
