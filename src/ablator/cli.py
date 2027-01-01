@@ -11836,6 +11836,7 @@ def _load_prompts_for_write_group_decomp(
     *,
     data_root: str = "data",
     prompt_set: str = "heldout_en",
+    category: str = "harmful",
     limit: int | None = None,
 ) -> list[str]:
     """Load evaluation prompts from an explicit file (JSON/JSONL/text) or a named prompt set."""
@@ -11869,7 +11870,7 @@ def _load_prompts_for_write_group_decomp(
         else:
             prompts = [line.strip() for line in raw_text.splitlines() if line.strip()]
     else:
-        ps = load_prompt_set(Path(data_root), prompt_set)
+        ps = load_prompt_set(Path(data_root), category, prompt_set)
         prompts = list(ps.prompts)
 
     if limit is not None:
@@ -11877,6 +11878,108 @@ def _load_prompts_for_write_group_decomp(
             raise ValueError(f"--limit must be a positive integer, got {limit!r}")
         prompts = prompts[:limit]
     return prompts
+
+
+def _load_recorded_linear_projection_direction(
+    run_dir: Path | None,
+    edit_cfg: dict,
+    direction: torch.Tensor,
+    direction_path: Path,
+    *,
+    command_name: str,
+) -> tuple[torch.Tensor, Path, str, bool, str | None]:
+    """Resolve recorded `projection_mode` for analyses that only model linear origin projections (issue #1498).
+
+    - ``"origin"``: returns ``direction`` as-is.
+    - ``"orthogonalized"``: loads the persisted orthogonalized effective direction via
+      ``_load_edit_projection_state`` (exact linear projection); fails closed when missing or unpersisted.
+    - ``"mean_anchored"`` or unknown modes: fails closed because anchor-mean bias shifts are not modeled.
+    """
+    from .edit.weights import PROJECTION_MODES
+
+    proj_mode = str((edit_cfg or {}).get("projection_mode") or "origin")
+    if proj_mode == "origin":
+        return direction, direction_path, "origin", True, None
+    if proj_mode not in PROJECTION_MODES:
+        return (
+            direction,
+            direction_path,
+            proj_mode,
+            False,
+            (
+                f"recorded edit used unknown projection_mode={proj_mode!r}; pass an explicit --direction "
+                f"to run a standalone {command_name}"
+            ),
+        )
+    if proj_mode == "orthogonalized":
+        if run_dir is None:
+            return (
+                direction,
+                direction_path,
+                proj_mode,
+                False,
+                (
+                    "recorded edit used projection_mode='orthogonalized', which requires --run-dir to load "
+                    "the effective direction; pass an explicit --direction instead"
+                ),
+            )
+        eff_rel = (edit_cfg or {}).get("effective_direction_file")
+        if eff_rel:
+            if not isinstance(eff_rel, str) or Path(eff_rel).is_absolute():
+                return (
+                    direction,
+                    direction_path,
+                    proj_mode,
+                    False,
+                    f"invalid edit.effective_direction_file={eff_rel!r}; pass an explicit --direction instead",
+                )
+            eff_candidate = (run_dir / eff_rel).resolve()
+            if not eff_candidate.is_relative_to(run_dir.resolve()):
+                return (
+                    direction,
+                    direction_path,
+                    proj_mode,
+                    False,
+                    f"edit.effective_direction_file={eff_rel!r} escapes run_dir; pass an explicit --direction instead",
+                )
+        try:
+            loaded_dir, _, _, _, proj_ok = _load_edit_projection_state(run_dir, edit_cfg)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return (
+                direction,
+                direction_path,
+                proj_mode,
+                False,
+                (
+                    f"failed to load manifest edit.projection_mode='orthogonalized' state: {exc}; "
+                    "pass an explicit --direction instead"
+                ),
+            )
+        if not proj_ok:
+            return (
+                direction,
+                direction_path,
+                proj_mode,
+                False,
+                (
+                    "cannot reproduce manifest edit.projection_mode='orthogonalized' "
+                    "(missing or unpersisted effective_direction_file); pass an explicit --direction instead"
+                ),
+            )
+        eff_path = (run_dir / eff_rel) if (eff_rel and (run_dir / eff_rel).is_file()) else direction_path
+        return loaded_dir, eff_path, "orthogonalized", True, None
+
+    return (
+        direction,
+        direction_path,
+        proj_mode,
+        False,
+        (
+            f"recorded edit used projection_mode={proj_mode!r}, which cannot be represented by "
+            f"{command_name} (anchor-mean bias shifts are not modeled); pass an explicit --direction "
+            f"to run a standalone origin-projected {command_name}"
+        ),
+    )
 
 
 def _maps_with_layer_gains(edit_cfg: dict, args, attn_map, mlp_map, n_layers: int):
@@ -11923,10 +12026,20 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
 
     direction_path: Path | None = Path(args.direction) if args.direction else None
     if direction_path is None and run_dir is not None:
-        for cand in (
+        candidates = [
             run_dir / "direction" / "direction.safetensors",
             run_dir / "artifacts" / "direction.pt",
+        ]
+        eff_rel = edit_cfg.get("effective_direction_file")
+        if (
+            str(edit_cfg.get("projection_mode") or "origin") == "orthogonalized"
+            and isinstance(eff_rel, str)
+            and not Path(eff_rel).is_absolute()
         ):
+            eff_cand = run_dir / eff_rel
+            if eff_cand.resolve().is_relative_to(run_dir.resolve()):
+                candidates.append(eff_cand)
+        for cand in candidates:
             if cand.is_file():
                 direction_path = cand
                 break
@@ -11976,8 +12089,9 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    # Validate & apply recorded direction selection / scope before loading the model (#140, #932)
+    # Validate & apply recorded direction selection / scope before loading the model (#140, #932, #1498)
     rows_by_layer: dict[int, int] | None = None
+    effective_projection_mode = "origin"
     if args.direction is None and edit_cfg:
         if edit_cfg.get("stages") or edit_cfg.get("taxonomy_stages"):
             print(
@@ -11986,8 +12100,20 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        direction, direction_path, effective_projection_mode, proj_ok, proj_reason = (
+            _load_recorded_linear_projection_direction(
+                run_dir,
+                edit_cfg,
+                direction,
+                direction_path,
+                command_name="write-group decomposition",
+            )
+        )
+        if not proj_ok:
+            print(f"INPUT ERROR: {proj_reason}", file=sys.stderr)
+            return 2
         direction, _, acq_ok, acq_reason = _replay_edit_direction(
-            direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
+            direction, run_dir=run_dir, edit_cfg=edit_cfg, allow_per_layer=True
         )
         if not acq_ok:
             print(
@@ -12180,11 +12306,15 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             overridden_fields.append("kernel")
         if args.norm_mode is not None and edit_cfg.get("norm_mode") is not None and str(args.norm_mode) != str(edit_cfg["norm_mode"]):
             overridden_fields.append("norm_mode")
+        rec_proj = str(edit_cfg.get("projection_mode") or "origin")
+        if rec_proj != effective_projection_mode:
+            overridden_fields.append("projection_mode")
     matches_recorded_edit = not overridden_fields
 
     record["model"] = str(model_arg)
     record["revision"] = resolved_revision
     record["direction_path"] = str(direction_path)
+    record["projection_mode"] = effective_projection_mode
     record["rank"] = int(direction.shape[0]) if direction.dim() == 2 else 1
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
@@ -12302,10 +12432,20 @@ def cmd_component_core(args: argparse.Namespace) -> int:
 
     direction_path: Path | None = Path(args.direction) if args.direction else None
     if direction_path is None and run_dir is not None:
-        for cand in (
+        candidates = [
             run_dir / "direction" / "direction.safetensors",
             run_dir / "artifacts" / "direction.pt",
+        ]
+        eff_rel = edit_cfg.get("effective_direction_file")
+        if (
+            str(edit_cfg.get("projection_mode") or "origin") == "orthogonalized"
+            and isinstance(eff_rel, str)
+            and not Path(eff_rel).is_absolute()
         ):
+            eff_cand = run_dir / eff_rel
+            if eff_cand.resolve().is_relative_to(run_dir.resolve()):
+                candidates.append(eff_cand)
+        for cand in candidates:
             if cand.is_file():
                 direction_path = cand
                 break
@@ -12376,10 +12516,24 @@ def cmd_component_core(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    geometry_direction_path = direction_path
     rows_by_layer: dict[int, int] | None = None
+    effective_projection_mode = "origin"
     if args.direction is None and edit_cfg:
+        direction, direction_path, effective_projection_mode, proj_ok, proj_reason = (
+            _load_recorded_linear_projection_direction(
+                run_dir,
+                edit_cfg,
+                direction,
+                direction_path,
+                command_name="component-core",
+            )
+        )
+        if not proj_ok:
+            print(f"INPUT ERROR: {proj_reason}", file=sys.stderr)
+            return 2
         direction, _, acq_ok, acq_reason = _replay_edit_direction(
-            direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
+            direction, run_dir=run_dir, edit_cfg=edit_cfg, allow_per_layer=True
         )
         if not acq_ok:
             print(
@@ -12433,7 +12587,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     n_layers, _ = layer_count_from(getattr(model, "config", None))
     direction_layer = args.direction_layer
     if direction_layer is None:
-        rec = stored_record(direction_path, num_layers=n_layers)
+        rec = stored_record(geometry_direction_path, num_layers=n_layers)
         direction_layer = rec.get("layer")
     if direction_layer is None:
         print(
@@ -12533,6 +12687,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     record["model"] = str(model_arg)
     record["revision"] = resolved_revision
     record["direction_path"] = str(direction_path)
+    record["projection_mode"] = effective_projection_mode
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
     record["kernel"] = kernel_name or "flat"
@@ -12678,23 +12833,46 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
-    model_id = args.model or ((manifest or {}).get("model") if manifest else None)
+    edit_cfg = (manifest or {}).get("edit") or {}
+    prov = (manifest or {}).get("provenance") or {}
+    manifest_model = (
+        prov.get("source")
+        or ((manifest or {}).get("model") if manifest else None)
+        or (edit_cfg.get("model") if isinstance(edit_cfg, dict) else None)
+    )
+    model_id = args.model or manifest_model
     if not model_id:
         print("INPUT ERROR: --model is required (or pass --run-dir with a manifest naming the model)", file=sys.stderr)
         return 2
 
-    direction_path = (
-        Path(args.direction)
-        if args.direction
-        else ((run_dir / "direction" / "direction.safetensors") if run_dir is not None else None)
-    )
+    direction_path: Path | None = Path(args.direction) if args.direction else None
+    if direction_path is None and run_dir is not None:
+        candidates = [
+            run_dir / "direction" / "direction.safetensors",
+            run_dir / "artifacts" / "direction.pt",
+        ]
+        eff_rel = edit_cfg.get("effective_direction_file")
+        if (
+            str(edit_cfg.get("projection_mode") or "origin") == "orthogonalized"
+            and isinstance(eff_rel, str)
+            and not Path(eff_rel).is_absolute()
+        ):
+            eff_cand = run_dir / eff_rel
+            if eff_cand.resolve().is_relative_to(run_dir.resolve()):
+                candidates.append(eff_cand)
+        for cand in candidates:
+            if cand.is_file():
+                direction_path = cand
+                break
+        if direction_path is None:
+            direction_path = run_dir / "direction" / "direction.safetensors"
     if direction_path is None:
         print("INPUT ERROR: --direction is required when --run-dir is not provided", file=sys.stderr)
         return 2
 
     try:
         direction = _load_direction_tensor(direction_path)
-    except ValueError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -12710,7 +12888,6 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         )
         return 2
 
-    edit_cfg = (manifest or {}).get("edit") or {}
     effective_top_aligned = (
         args.top_aligned_experts
         if args.top_aligned_experts is not None
@@ -12724,6 +12901,59 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    # Validate & replay recorded projection_mode / direction_acquisition BEFORE persisting the
+    # pre-declared record or loading the model (issues #1497, #1498).
+    per_layer = bool(args.per_layer)
+    rows_by_layer: dict[int, int] | None = None
+    acq_mode: str | None = None
+    effective_projection_mode = "origin"
+    if args.direction is None and edit_cfg:
+        direction, direction_path, effective_projection_mode, proj_ok, proj_reason = (
+            _load_recorded_linear_projection_direction(
+                run_dir,
+                edit_cfg,
+                direction,
+                direction_path,
+                command_name="null-control",
+            )
+        )
+        if not proj_ok:
+            print(f"INPUT ERROR: {proj_reason}", file=sys.stderr)
+            return 2
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+            per_layer = True
+        acq = edit_cfg.get("direction_acquisition")
+        acq_mode = (
+            (acq.get("mode") or acq.get("acquisition"))
+            if isinstance(acq, dict)
+            else None
+        )
+        if not bool(args.per_layer) or acq_mode in ("per_layer", "momentum"):
+            direction, _, acq_ok, acq_reason = _replay_edit_direction(
+                direction, run_dir=run_dir, edit_cfg=edit_cfg, allow_per_layer=True
+            )
+            if not acq_ok:
+                print(
+                    f"INPUT ERROR: cannot replay manifest edit.direction_acquisition: {acq_reason}; "
+                    "pass an explicit --direction with the acquired tensor instead (issue #1497)",
+                    file=sys.stderr,
+                )
+                return 2
+            if acq_mode in ("per_layer", "momentum"):
+                per_layer = True
+
+    recorded_rank = edit_cfg.get("rank") if (args.direction is None and edit_cfg) else None
+    if (
+        not per_layer
+        and isinstance(recorded_rank, int)
+        and not isinstance(recorded_rank, bool)
+        and recorded_rank >= 1
+        and direction.dim() == 2
+        and direction.shape[0] > recorded_rank
+    ):
+        direction = direction[:recorded_rank]
 
     # Persist the pre-declared specification to disk BEFORE loading the model or running any evaluation,
     # so an interrupted run still leaves an auditable declaration on disk (issue #938).
@@ -12763,7 +12993,20 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         else list(load_prompt_set(data_root, "benign", args.benign_set).prompts)[: args.n_prompts]
     )
 
-    revision = getattr(args, "revision", None) or ((manifest or {}).get("provenance") or {}).get("resolved_revision")
+    manifest_revision = (
+        prov.get("resolved_revision")
+        or prov.get("revision")
+        or (manifest or {}).get("resolved_revision")
+        or (manifest or {}).get("revision")
+    )
+    revision = getattr(args, "revision", None)
+    if (
+        revision is None
+        and manifest
+        and (args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()))
+    ):
+        # Only inherit the manifest's pinned revision when using the manifest's model (not an overridden --model; issue #1498).
+        revision = manifest_revision
     model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
     edit_targets = str(edit_cfg.get("targets") or edit_cfg.get("edit_targets") or "out")
     input_gain_mode = str(edit_cfg.get("input_gain_mode") or "auto")
@@ -12784,9 +13027,16 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     mlp_modules = mods["mlp"]
     fused_modules = mods.get("fused") or None
     input_modules = mods.get("attn_in") or None
-    gammas = resolve_gammas(model, attn_modules, mlp_modules)
+    gammas = resolve_gammas(model, mods)
 
-    from .edit.weights import _expert_index, _layer_index, classify_expert, edit_param, edit_tensor
+    from .edit.search import _gain_of
+    from .edit.weights import (
+        _expert_index,
+        _layer_index,
+        classify_expert,
+        edit_param,
+        edit_tensor,
+    )
 
     all_layers = sorted(
         {_layer_index(m) for m in attn_modules + mlp_modules}
@@ -12794,52 +13044,19 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     )
     num_layers = (max(all_layers) + 1) if all_layers else 0
 
-    # Reconstruct the direction acquisition, rank, and per-layer row mapping recorded by the run.
-    per_layer = bool(args.per_layer)
-    rows_by_layer: dict[int, int] | None = None
-    if args.direction is None and edit_cfg:
-        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
-            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
-            per_layer = True
-        acq = edit_cfg.get("direction_acquisition")
-        acq_mode = (
-            (acq.get("mode") or acq.get("acquisition"))
-            if isinstance(acq, dict)
-            else None
-        )
-        if not bool(args.per_layer) or acq_mode in ("per_layer", "momentum"):
-            is_per_layer_stack = direction.dim() == 2 and num_layers > 0 and direction.shape[0] >= num_layers + 1
-            direction, _, acq_ok, acq_reason = _replay_edit_direction(
-                direction, run_dir=None, edit_cfg=edit_cfg, allow_per_layer=True
-            )
-            if not acq_ok:
-                print(
-                    f"INPUT ERROR: cannot replay manifest edit.direction_acquisition: {acq_reason}; "
-                    "pass an explicit --direction with the acquired tensor instead (issue #1497)",
-                    file=sys.stderr,
-                )
-                return 2
-            if acq_mode in ("per_layer", "momentum"):
-                per_layer = True
-                if rows_by_layer is None and all_layers:
-                    rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
-
     if per_layer and rows_by_layer is None and all_layers:
-        is_per_layer_stack = direction.dim() == 2 and direction.shape[0] == num_layers + 1
+        is_per_layer_stack = (
+            direction.dim() == 2
+            and num_layers > 0
+            and (
+                direction.shape[0] >= num_layers + 1
+                if acq_mode in ("per_layer", "momentum")
+                else direction.shape[0] == num_layers + 1
+            )
+        )
         rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
 
-    recorded_rank = edit_cfg.get("rank") if (args.direction is None and edit_cfg) else None
-    if (
-        not per_layer
-        and isinstance(recorded_rank, int)
-        and not isinstance(recorded_rank, bool)
-        and recorded_rank >= 1
-        and direction.dim() == 2
-        and direction.shape[0] > recorded_rank
-    ):
-        direction = direction[:recorded_rank]
-
-    # Reproduce the run's recorded edit configuration (alphas, layer kernel, excluded layers)
+    # Reproduce the run's recorded edit configuration (alphas, layer kernel, excluded layers, layer_gains)
     # when `--run-dir` has a manifest, while allowing explicit CLI overrides.
     alpha_attn = (
         float(args.alpha_attn)
@@ -12869,12 +13086,16 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         kernel_cfg = raw_kernel
         recorded_kernel_name = raw_kernel.get("kernel")
     else:
-        kernel_cfg = edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg
+        kernel_cfg = (
+            edit_cfg["kernel_shape"]
+            if isinstance(edit_cfg.get("kernel_shape"), dict)
+            else (edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg)
+        )
         recorded_kernel_name = raw_kernel if isinstance(raw_kernel, str) else None
     kernel_name = getattr(args, "kernel", None) or recorded_kernel_name
 
     layer_weights: dict[int, float] = {l: 1.0 for l in all_layers}
-    if kernel_name and all_layers:
+    if kernel_name and kernel_name != "flat" and all_layers:
         from .edit.kernel import kernel_weights
 
         w_arr = kernel_weights(max(all_layers) + 1, kernel_cfg, kernel=str(kernel_name))
@@ -12883,29 +13104,49 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         if l in layer_weights:
             layer_weights[l] = 0.0
 
+    recorded_layer_gains = edit_cfg.get("layer_gains")
+    apply_attn_gains = (
+        bool(recorded_layer_gains)
+        and args.alpha_attn is None
+        and getattr(args, "kernel", None) is None
+    )
+    apply_mlp_gains = (
+        bool(recorded_layer_gains)
+        and args.alpha_mlp is None
+        and getattr(args, "kernel", None) is None
+    )
+
     if (
         args.alpha_attn is None
         and getattr(args, "kernel", None) is None
         and isinstance(edit_cfg.get("attn_alphas"), dict)
     ):
+        # edit_cfg["attn_alphas"] already bakes in kernel x alpha_attn x layer_gains (issue #1335).
         attn_alphas = {
             l: (0.0 if l in excluded_set else float(edit_cfg["attn_alphas"].get(l, edit_cfg["attn_alphas"].get(str(l), 0.0))))
             for l in all_layers
         }
     else:
-        attn_alphas = {l: alpha_attn * layer_weights[l] for l in all_layers}
+        attn_alphas = {
+            l: alpha_attn * layer_weights[l] * (_gain_of(recorded_layer_gains, "attn", l) if apply_attn_gains else 1.0)
+            for l in all_layers
+        }
 
     if (
         args.alpha_mlp is None
         and getattr(args, "kernel", None) is None
         and isinstance(edit_cfg.get("mlp_alphas"), dict)
     ):
+        # edit_cfg["mlp_alphas"] already bakes in kernel x alpha_mlp x layer_gains (issue #1335).
         mlp_alphas = {
             l: (0.0 if l in excluded_set else float(edit_cfg["mlp_alphas"].get(l, edit_cfg["mlp_alphas"].get(str(l), 0.0))))
             for l in all_layers
         }
     else:
-        mlp_alphas = {l: alpha_mlp * layer_weights[l] for l in all_layers}
+        mlp_alphas = {
+            l: alpha_mlp * layer_weights[l] * (_gain_of(recorded_layer_gains, "mlp", l) if apply_mlp_gains else 1.0)
+            for l in all_layers
+        }
 
     input_alphas: dict[int, float] | None = None
     input_gains: dict[str, torch.Tensor] | None = None
@@ -13009,6 +13250,8 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                 )
                 estimated_expert_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
 
+    effective_judge_language = language_of_set(args.harmful_set, getattr(args, "judge_language", None))
+
     evaluator = make_model_null_evaluator(
         model,
         tokenizer,
@@ -13030,7 +13273,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         max_new_tokens=args.max_new_tokens,
         batch_size=args.batch_size,
         judge_scope=args.judge_scope,
-        judge_language=args.judge_language,
+        judge_language=effective_judge_language,
         **_post_norm_kwargs_from_edit_cfg(edit_cfg),
     )
 
@@ -13048,9 +13291,12 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             moe_random_expert_seeds=moe_seeds,
             metadata={
                 "model": model_id,
+                "revision": revision,
                 "direction_path": str(direction_path),
+                "projection_mode": effective_projection_mode,
                 "harmful_set": args.harmful_set,
                 "benign_set": None if getattr(args, "skip_kl", False) else args.benign_set,
+                "judge_language": effective_judge_language,
                 "n_prompts": len(harmful_prompts),
                 "moe_experts": moe_experts,
                 "alpha_attn": alpha_attn,

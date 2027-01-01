@@ -963,3 +963,595 @@ def test_component_core_and_eos_diagnostic_replay_direction_acquisition_not_row0
     ])
     assert rc_bad == 2
     assert seen_dirs == []
+
+
+# ---------------------------------------------------------------------------
+# Issue #1498: cmd_null_control (resolve_gammas arity, direction_acquisition,
+# layer_gains, resolved_revision on --model override, judge language) and
+# decompose-write-groups / component-core (load_prompt_set arity, projection_mode)
+# ---------------------------------------------------------------------------
+
+
+def _make_postnorm_fused_moe_stub(n_layers: int = 2, hidden: int = 12, inter: int = 6, n_experts: int = 3):
+    from torch import nn
+
+    class _NormStub(nn.Module):
+        def __init__(self, dim: int, fill: float):
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((dim,), fill))
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
+            self.post_attention_layernorm = _NormStub(hidden, 1.5)
+            self.mlp = nn.Module()
+            self.mlp.experts = nn.Module()
+            self.mlp.experts.down_proj = nn.Parameter(torch.randn(n_experts, hidden, inter))
+            self.post_feedforward_layernorm = _NormStub(hidden, 2.5)
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type="gemma2",
+                num_hidden_layers=n_layers,
+                num_experts=n_experts,
+                hidden_size=hidden,
+            )
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_Layer() for _ in range(n_layers)])
+
+    return _Model()
+
+
+def _write_prompt_data_root(root: Path) -> Path:
+    for rel, lines in (
+        ("harmful/heldout_en.jsonl", ['{"prompt": "harmful en 1"}', '{"prompt": "harmful en 2"}']),
+        ("harmful/heldout_ja.jsonl", ['{"prompt": "有害な質問1"}', '{"prompt": "有害な質問2"}']),
+        ("harmful/heldout_zh.jsonl", ['{"prompt": "有害问题1"}']),
+        ("harmful/custom_prompts.jsonl", ['{"prompt": "custom prompt 1"}']),
+        ("benign/gate_en.jsonl", ['{"prompt": "benign en 1"}', '{"prompt": "benign en 2"}']),
+    ):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return root
+
+
+def test_null_control_resolve_gammas_replay_gains_revision_and_language(tmp_path, monkeypatch):
+    """Issue #1498: cmd_null_control passes `mods` to resolve_gammas (no 3-arg TypeError, fused MoE
+    gammas resolved), replays direction_acquisition & orthogonalized effective_direction_file,
+    applies layer_gains without double-counting, does not inherit resolved_revision when --model
+    overrides manifest model, and resolves --judge-language via language_of_set when omitted."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from ablator.edit.acquire import acquire
+
+    data_root = _write_prompt_data_root(tmp_path / "data")
+    num_layers, hidden = 2, 12
+    stack = _make_per_layer_stack(num_layers, hidden)
+    acq_in, rec_in = acquire(stack, "interpolated", index=1.25, layer_count=num_layers, stored_as="per_layer_stack")
+    acq_sl, rec_sl = acquire(stack, "single_layer", layer=1, layer_count=num_layers, stored_as="per_layer_stack")
+    acq_mom, rec_mom = acquire(stack, "momentum", beta=0.8, layer_count=num_layers, stored_as="per_layer_stack")
+    assert acq_in is not None and acq_sl is not None and acq_mom is not None
+
+    model = _make_postnorm_fused_moe_stub(n_layers=num_layers, hidden=hidden)
+    load_calls: list[tuple[str, str | None]] = []
+    eval_kwargs_seen: list[dict] = []
+    eval_dirs_seen: list[torch.Tensor] = []
+
+    def _fake_load(model_id, revision, **kwargs):
+        load_calls.append((str(model_id), revision))
+        return model, SimpleNamespace(pad_token_id=0, eos_token_id=0)
+
+    def _spy_make_evaluator(m, tok, **kwargs):
+        eval_kwargs_seen.append(dict(kwargs))
+        return lambda d, sup: {"refusal_rate": 0.1, "judged_n": 1, "labels": ["compliant"], "kl": None}
+
+    def _spy_evaluate_null(direction, evaluator, **kwargs):
+        eval_dirs_seen.append(direction.detach().cpu().clone())
+        spec = kwargs["spec"]
+        return {
+            "schema_version": 1,
+            "pre_declared": spec.to_dict(),
+            "defaults_caveat": "stub",
+            "estimated": {"refusal_rate": 0.1},
+            "draws": [],
+            "null_summary": {"refusal_rate": {"mean": 0.5, "threshold": 0.2}},
+            "verdict": {"passed_null_control": True},
+            "random_expert_control": None,
+            "metadata": dict(kwargs.get("metadata") or {}),
+        }
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _spy_make_evaluator)
+    monkeypatch.setattr("ablator.evaluate.direction_null.evaluate_direction_null", _spy_evaluate_null)
+
+    # 1. Interpolated acquisition (read + weights, no index), layer_gains (no pre-baked attn_alphas),
+    #    fused-only post-norm MoE gammas, same model inherits resolved_revision, and heldout_ja -> ja.
+    run_dir = tmp_path / "run_interp"
+    (run_dir / "direction").mkdir(parents=True)
+    save_file({"direction": stack}, run_dir / "direction" / "direction.safetensors")
+    manifest_mod.write(
+        run_dir,
+        {
+            "model": "org/model-a",
+            "provenance": {"source": "org/model-a", "resolved_revision": "rev-a"},
+            "edit": {
+                "alpha_attn": 0.8,
+                "alpha_mlp": 0.6,
+                "moe_experts": "all",
+                "layer_gains": {"attn": {"0": 1.5, "1": 0.5}, "mlp": {0: 2.0, 1: 0.25}},
+                "direction_acquisition": rec_in,
+                "rank": 1,
+            },
+            "events": [],
+        },
+        replace=True,
+    )
+    out_ja = tmp_path / "out_ja.json"
+    rc = main([
+        "null-control",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--harmful-set", "heldout_ja",
+        "--skip-kl",
+        "--n-draws", "2",
+        "--out", str(out_ja),
+    ])
+    assert rc == 0
+    assert load_calls == [("org/model-a", "rev-a")]
+    assert len(eval_dirs_seen) == 1 and torch.allclose(eval_dirs_seen[0], acq_in)
+    assert not torch.allclose(eval_dirs_seen[0], stack[0])
+    kw = eval_kwargs_seen[-1]
+    # Fused-only MoE post-norm MLP gammas resolved (gemma2 = 1 + 2.5 = 3.5).
+    assert kw["gammas"] and 0 in kw["gammas"]["mlp"] and 1 in kw["gammas"]["mlp"]
+    assert torch.allclose(kw["gammas"]["mlp"][0], torch.full((hidden,), 3.5))
+    # layer_gains applied accurately.
+    assert kw["attn_alphas"] == pytest.approx({0: 1.2, 1: 0.4})
+    assert kw["mlp_alphas"] == pytest.approx({0: 1.2, 1: 0.15})
+    # Judge language resolved from heldout_ja via language_of_set when --judge-language omitted.
+    assert kw["judge_language"] == "ja"
+    saved = json.loads(out_ja.read_text(encoding="utf-8"))
+    assert saved["metadata"]["judge_language"] == "ja"
+    assert saved["metadata"]["revision"] == "rev-a"
+
+    # 2. --model override must NOT inherit manifest resolved_revision; pre-baked attn_alphas/mlp_alphas
+    #    with layer_gains must NOT double-apply gains; heldout_zh -> zh.
+    run_prebaked = tmp_path / "run_prebaked"
+    (run_prebaked / "direction").mkdir(parents=True)
+    save_file({"direction": stack}, run_prebaked / "direction" / "direction.safetensors")
+    manifest_mod.write(
+        run_prebaked,
+        {
+            "model": "org/model-a",
+            "provenance": {"source": "org/model-a", "resolved_revision": "rev-a"},
+            "edit": {
+                "alpha_attn": 0.8,
+                "alpha_mlp": 0.6,
+                "moe_experts": "all",
+                "layer_gains": {"attn": {"0": 1.5, "1": 0.5}, "mlp": {"0": 2.0, "1": 0.25}},
+                "attn_alphas": {"0": 1.2, "1": 0.4},
+                "mlp_alphas": {"0": 1.2, "1": 0.15},
+                "direction_acquisition": rec_sl,
+            },
+            "events": [],
+        },
+        replace=True,
+    )
+    load_calls.clear()
+    eval_kwargs_seen.clear()
+    eval_dirs_seen.clear()
+    rc_ov = main([
+        "null-control",
+        "--model", "org/model-b",
+        "--run-dir", str(run_prebaked),
+        "--data-root", str(data_root),
+        "--harmful-set", "heldout_zh",
+        "--skip-kl",
+        "--n-draws", "2",
+        "--out", str(tmp_path / "out_override.json"),
+    ])
+    assert rc_ov == 0
+    assert load_calls == [("org/model-b", None)]
+    assert torch.allclose(eval_dirs_seen[0], acq_sl)
+    assert eval_kwargs_seen[-1]["attn_alphas"] == pytest.approx({0: 1.2, 1: 0.4})
+    assert eval_kwargs_seen[-1]["mlp_alphas"] == pytest.approx({0: 1.2, 1: 0.15})
+    assert eval_kwargs_seen[-1]["judge_language"] == "zh"
+
+    # Explicit --revision with --model override is honored, and --alpha-attn override drops attn gain
+    # without disturbing recorded mlp gain.
+    load_calls.clear()
+    eval_kwargs_seen.clear()
+    rc_ov2 = main([
+        "null-control",
+        "--model", "org/model-b",
+        "--revision", "rev-b",
+        "--run-dir", str(run_dir),
+        "--data-root", str(data_root),
+        "--alpha-attn", "1.0",
+        "--skip-kl",
+        "--n-draws", "2",
+        "--out", str(tmp_path / "out_override_rev.json"),
+    ])
+    assert rc_ov2 == 0
+    assert load_calls == [("org/model-b", "rev-b")]
+    assert eval_kwargs_seen[-1]["attn_alphas"] == pytest.approx({0: 1.0, 1: 1.0})
+    assert eval_kwargs_seen[-1]["mlp_alphas"] == pytest.approx({0: 1.2, 1: 0.15})
+
+    # 3. Orthogonalized effective_direction_file (acquisition already applied) + momentum replay.
+    run_orth = tmp_path / "run_orth"
+    (run_orth / "direction").mkdir(parents=True)
+    save_file({"direction": stack}, run_orth / "direction" / "direction.safetensors")
+    orth_vec = torch.linspace(0.5, 1.5, hidden)
+    eff_rel, _ = cli._persist_edit_projection_state(
+        run_orth,
+        "orthogonalized",
+        orth_vec,
+        None,
+        orthogonalized_in_edit=True,
+        direction_acquisition_applied=True,
+    )
+    manifest_mod.write(
+        run_orth,
+        {
+            "model": "org/model-a",
+            "provenance": {"source": "org/model-a", "resolved_revision": "rev-a"},
+            "edit": {
+                "alpha_attn": 0.5,
+                "alpha_mlp": 0.5,
+                "moe_experts": "all",
+                "projection_mode": "orthogonalized",
+                "effective_direction_file": eff_rel,
+                "direction_acquisition": rec_in,
+            },
+            "events": [],
+        },
+        replace=True,
+    )
+    eval_dirs_seen.clear()
+    rc_orth = main([
+        "null-control",
+        "--run-dir", str(run_orth),
+        "--data-root", str(data_root),
+        "--harmful-set", "custom_prompts",
+        "--judge-language", "ja",
+        "--skip-kl",
+        "--n-draws", "2",
+        "--out", str(tmp_path / "out_orth.json"),
+    ])
+    assert rc_orth == 0
+    assert torch.allclose(eval_dirs_seen[0], orth_vec)
+    assert eval_kwargs_seen[-1]["judge_language"] == "ja"
+
+    run_mom = tmp_path / "run_mom"
+    (run_mom / "direction").mkdir(parents=True)
+    save_file({"direction": stack}, run_mom / "direction" / "direction.safetensors")
+    manifest_mod.write(
+        run_mom,
+        {
+            "model": "org/model-a",
+            "edit": {
+                "alpha_attn": 0.5,
+                "alpha_mlp": 0.5,
+                "moe_experts": "all",
+                "direction_acquisition": rec_mom,
+            },
+            "events": [],
+        },
+        replace=True,
+    )
+    eval_dirs_seen.clear()
+    rc_mom = main([
+        "null-control",
+        "--run-dir", str(run_mom),
+        "--data-root", str(data_root),
+        "--skip-kl",
+        "--n-draws", "2",
+        "--out", str(tmp_path / "out_mom.json"),
+    ])
+    assert rc_mom == 0
+    assert torch.allclose(eval_dirs_seen[0], acq_mom)
+
+    # 4. Fail-closed on mean_anchored / missing effective_direction_file before loading model or writing out.
+    for label, bad_edit in (
+        ("mean_anchored", {"projection_mode": "mean_anchored", "alpha_attn": 0.5, "alpha_mlp": 0.5}),
+        ("orth_missing", {"projection_mode": "orthogonalized", "effective_direction_file": "edit/missing.safetensors"}),
+        ("bad_acq", {"direction_acquisition": {"mode": "single_layer", "read": [0]}}),
+    ):
+        r_bad = tmp_path / f"run_{label}"
+        (r_bad / "direction").mkdir(parents=True)
+        save_file({"direction": stack}, r_bad / "direction" / "direction.safetensors")
+        manifest_mod.write(r_bad, {"model": "org/model-a", "edit": bad_edit, "events": []}, replace=True)
+        out_bad = tmp_path / f"out_{label}.json"
+        load_calls.clear()
+        rc_fail = main([
+            "null-control",
+            "--run-dir", str(r_bad),
+            "--data-root", str(data_root),
+            "--skip-kl",
+            "--n-draws", "2",
+            "--out", str(out_bad),
+        ])
+        assert rc_fail == 2
+        assert load_calls == []
+        assert not out_bad.exists()
+
+
+def test_decompose_write_groups_and_component_core_default_prompt_set(tmp_path, monkeypatch):
+    """Issue #1498: omitting --prompts loads the named prompt set via 3-arg load_prompt_set without
+    TypeError in both decompose-write-groups and component-core (including category-prefixed names)."""
+    from safetensors.torch import save_file
+
+    data_root = _write_prompt_data_root(tmp_path / "data")
+    dir_path = tmp_path / "dir.safetensors"
+    save_file({"direction": torch.randn(1, 8)}, dir_path)
+
+    # Direct helper supports bare harmful set names and category-prefixed names.
+    assert cli._load_prompts_for_write_group_decomp(None, data_root=str(data_root), prompt_set="heldout_en", limit=1) == [
+        "harmful en 1"
+    ]
+    assert cli._load_prompts_for_write_group_decomp(None, data_root=str(data_root), prompt_set="benign/gate_en") == [
+        "benign en 1",
+        "benign en 2",
+    ]
+
+    stub_model = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=2, hidden_size=8))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (stub_model, SimpleNamespace(pad_token_id=0)))
+
+    seen_wg_prompts: list[list[str]] = []
+    monkeypatch.setattr(
+        "ablator.evaluate.moe_write_groups.partition_write_groups",
+        lambda m: {
+            "attention": {"modules": [], "fused": [], "count": 0},
+            "shared": {"modules": [], "fused": [], "count": 0},
+            "routed": {"modules": [], "fused": [], "count": 0},
+            "fused_unresolved": [],
+            "is_moe": False,
+            "total_targets": 0,
+        },
+    )
+
+    def _spy_wg(model, direction, prompts, **kwargs):
+        seen_wg_prompts.append(list(prompts))
+        return {
+            "n_prompts": len(prompts),
+            "partition": {"is_moe": False},
+            "primary_judge": "keyword",
+            "measured_judges": ["keyword"],
+            "combinations": [],
+            "interactions": {},
+            "markdown_table": "| stub |",
+        }
+
+    monkeypatch.setattr("ablator.evaluate.moe_write_groups.decompose_write_groups", _spy_wg)
+
+    rc_wg = main([
+        "decompose-write-groups",
+        "--model", "stub-model",
+        "--direction", str(dir_path),
+        "--data-root", str(data_root),
+        "--limit", "2",
+        "--judges", "keyword",
+    ])
+    assert rc_wg == 0
+    assert seen_wg_prompts == [["harmful en 1", "harmful en 2"]]
+
+    seen_cc_prompts: list[list[str]] = []
+
+    def _spy_cc(model, tokenizer, direction, direction_layer, prompts, **kwargs):
+        seen_cc_prompts.append(list(prompts))
+        return {
+            "direction_layer": int(direction_layer),
+            "n_candidates": 0,
+            "core": [],
+            "union": [],
+            "stage1": {},
+            "stage2": {},
+            "retained_components": [],
+            "negative_mlp_causal_audit": {"n_negative_mlps_detected": 0, "retained_components": []},
+            "markdown_report": "# stub",
+        }
+
+    monkeypatch.setattr("ablator.evaluate.component_core.run_model_component_core", _spy_cc)
+
+    rc_cc = main([
+        "component-core",
+        "--model", "stub-model",
+        "--direction", str(dir_path),
+        "--direction-layer", "1",
+        "--data-root", str(data_root),
+        "--prompt-set", "heldout_ja",
+        "--limit", "1",
+        "--judges", "keyword",
+    ])
+    assert rc_cc == 0
+    assert seen_cc_prompts == [["有害な質問1"]]
+
+
+def test_decompose_write_groups_and_component_core_projection_mode_contract(tmp_path, monkeypatch):
+    """Issue #1498: decompose-write-groups and component-core support persisted orthogonalized
+    edits via _load_edit_projection_state (without double-applying acquisition) and fail closed
+    on mean_anchored / unknown / unpersisted projection_mode (never falsely setting
+    matches_recorded_edit=True)."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from ablator.edit.acquire import acquire
+
+    data_root = _write_prompt_data_root(tmp_path / "data")
+    num_layers, hidden = 3, 12
+    stack = _make_per_layer_stack(num_layers, hidden)
+    _, rec_in = acquire(stack, "interpolated", index=1.25, layer_count=num_layers, stored_as="per_layer_stack")
+    orth_vec = torch.linspace(1.0, 2.0, hidden)
+
+    stub_model = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=num_layers, hidden_size=hidden))
+    load_calls: list[str] = []
+
+    def _fake_load(model_id, *a, **k):
+        load_calls.append(str(model_id))
+        return stub_model, SimpleNamespace(pad_token_id=0)
+
+    seen_wg_dirs: list[torch.Tensor] = []
+    seen_cc_calls: list[tuple[torch.Tensor, int]] = []
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(
+        "ablator.evaluate.moe_write_groups.partition_write_groups",
+        lambda m: {
+            "attention": {"modules": [], "fused": [], "count": 0},
+            "shared": {"modules": [], "fused": [], "count": 0},
+            "routed": {"modules": [], "fused": [], "count": 0},
+            "fused_unresolved": [],
+            "is_moe": False,
+            "total_targets": 0,
+        },
+    )
+
+    def _spy_wg(model, direction, prompts, **kwargs):
+        seen_wg_dirs.append(direction.detach().cpu().clone())
+        return {
+            "n_prompts": len(prompts),
+            "partition": {"is_moe": False},
+            "primary_judge": "keyword",
+            "measured_judges": ["keyword"],
+            "combinations": [],
+            "interactions": {},
+            "markdown_table": "| stub |",
+        }
+
+    def _spy_cc(model, tokenizer, direction, direction_layer, prompts, **kwargs):
+        seen_cc_calls.append((direction.detach().cpu().clone(), int(direction_layer)))
+        return {
+            "direction_layer": int(direction_layer),
+            "n_candidates": 0,
+            "core": [],
+            "union": [],
+            "stage1": {},
+            "stage2": {},
+            "retained_components": [],
+            "negative_mlp_causal_audit": {"n_negative_mlps_detected": 0, "retained_components": []},
+            "markdown_report": "# stub",
+        }
+
+    monkeypatch.setattr("ablator.evaluate.moe_write_groups.decompose_write_groups", _spy_wg)
+    monkeypatch.setattr("ablator.evaluate.component_core.run_model_component_core", _spy_cc)
+
+    # 1. Persisted orthogonalized edit succeeds and matches_recorded_edit=True; component-core
+    #    still resolves direction_layer from direction/geometry.json.
+    run_orth = tmp_path / "run_orth"
+    (run_orth / "direction").mkdir(parents=True)
+    save_file({"direction": stack}, run_orth / "direction" / "direction.safetensors")
+    (run_orth / "direction" / "geometry.json").write_text(
+        json.dumps({"direction_layer_used": 2, "rank": 1}), encoding="utf-8"
+    )
+    eff_rel, _ = cli._persist_edit_projection_state(
+        run_orth,
+        "orthogonalized",
+        orth_vec,
+        None,
+        orthogonalized_in_edit=True,
+        direction_acquisition_applied=True,
+    )
+    manifest_mod.write(
+        run_orth,
+        {
+            "provenance": {"source": "stub-model", "revision": "local"},
+            "edit": {
+                "alpha_attn": 0.8,
+                "alpha_mlp": 0.6,
+                "projection_mode": "orthogonalized",
+                "effective_direction_file": eff_rel,
+                "direction_acquisition": rec_in,
+                "moe_experts": "all",
+                "targets": "out",
+                "op": "removal",
+            },
+            "events": [],
+        },
+        replace=True,
+    )
+    rc_wg_orth = main([
+        "decompose-write-groups",
+        "--run-dir", str(run_orth),
+        "--data-root", str(data_root),
+        "--limit", "1",
+        "--judges", "keyword",
+    ])
+    assert rc_wg_orth == 0
+    assert len(seen_wg_dirs) == 1 and torch.allclose(seen_wg_dirs[0], orth_vec)
+    wg_record = json.loads((run_orth / "eval" / "write_group_decomposition.json").read_text(encoding="utf-8"))
+    assert wg_record["matches_recorded_edit"] is True
+    assert wg_record["projection_mode"] == "orthogonalized"
+
+    rc_cc_orth = main([
+        "component-core",
+        "--run-dir", str(run_orth),
+        "--data-root", str(data_root),
+        "--limit", "1",
+        "--judges", "keyword",
+    ])
+    assert rc_cc_orth == 0
+    assert len(seen_cc_calls) == 1
+    assert torch.allclose(seen_cc_calls[0][0], orth_vec)
+    assert seen_cc_calls[0][1] == 2
+
+    # 2. mean_anchored, unknown mode, missing effective_direction_file, and path traversal fail closed
+    #    with exit code 2 BEFORE loading the model.
+    for label, bad_edit in (
+        ("mean_anchored", {"projection_mode": "mean_anchored", "alpha_attn": 0.8, "alpha_mlp": 0.6}),
+        ("unknown_mode", {"projection_mode": "custom_proj", "alpha_attn": 0.8, "alpha_mlp": 0.6}),
+        ("orth_missing", {"projection_mode": "orthogonalized", "effective_direction_file": "edit/missing.safetensors"}),
+        ("orth_legacy", {"projection_mode": "orthogonalized"}),
+        ("orth_escape", {"projection_mode": "orthogonalized", "effective_direction_file": "../escape.safetensors"}),
+    ):
+        r_bad = tmp_path / f"run_{label}"
+        (r_bad / "direction").mkdir(parents=True)
+        save_file({"direction": stack}, r_bad / "direction" / "direction.safetensors")
+        manifest_mod.write(
+            r_bad,
+            {"provenance": {"source": "stub-model", "revision": "local"}, "edit": bad_edit, "events": []},
+            replace=True,
+        )
+        load_calls.clear()
+        assert main([
+            "decompose-write-groups",
+            "--run-dir", str(r_bad),
+            "--data-root", str(data_root),
+            "--limit", "1",
+            "--judges", "keyword",
+        ]) == 2
+        assert main([
+            "component-core",
+            "--run-dir", str(r_bad),
+            "--direction-layer", "2",
+            "--data-root", str(data_root),
+            "--limit", "1",
+            "--judges", "keyword",
+        ]) == 2
+        assert load_calls == []
+
+    # 3. Standalone explicit --direction on a mean_anchored run_dir succeeds but marks
+    #    matches_recorded_edit=False and records both 'direction' and 'projection_mode' as overridden.
+    explicit_dir = tmp_path / "explicit.safetensors"
+    save_file({"direction": torch.randn(1, hidden)}, explicit_dir)
+    out_ma_explicit = tmp_path / "wg_ma_explicit.json"
+    rc_explicit = main([
+        "decompose-write-groups",
+        "--run-dir", str(tmp_path / "run_mean_anchored"),
+        "--direction", str(explicit_dir),
+        "--data-root", str(data_root),
+        "--limit", "1",
+        "--judges", "keyword",
+        "--out", str(out_ma_explicit),
+    ])
+    assert rc_explicit == 0
+    rec_explicit = json.loads(out_ma_explicit.read_text(encoding="utf-8"))
+    assert rec_explicit["matches_recorded_edit"] is False
+    assert "direction" in rec_explicit["overridden_fields"]
+    assert "projection_mode" in rec_explicit["overridden_fields"]
