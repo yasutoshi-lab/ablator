@@ -46,13 +46,13 @@
 
 ## Setup
 
-You need [`uv`](https://docs.astral.sh/uv/).
+You need [`uv`](https://docs.astral.sh/uv/) and Linux **cgroup v2** with user memory controller delegation (`systemd-run --user --scope`). If cgroup v2 is not installed or enabled on your host, install and enable it before running `run.sh` (pass `--no-ram-limit` only as a temporary opt-out).
 
 ```bash
 ./run.sh --setup-only
 ```
 
-Adding `--setup dev` also installs the developer dependencies, such as the ones for tests and graph output.
+Adding `--setup dev` also installs the developer dependencies, such as the ones for tests and graph output. By default, `run.sh` enforces 85% of total device RAM (`MemorySwapMax=0`) across all phases and subprocesses (configurable via `--ram-limit-pct`, `--ram-limit`, `--allow-ram-swap`, or `--no-ram-limit`).
 
 ## Usage
 

@@ -33750,12 +33750,25 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        from .cuda_oom import (EXIT_CUDA_OOM, caused_by_cuda_oom, phase_cannot_restart, reset_phase_cannot_restart)
+        from .cuda_oom import (
+            EXIT_CUDA_OOM,
+            EXIT_RAM_LIMIT_EXCEEDED,
+            caused_by_cuda_oom,
+            find_ram_limit_exceeded,
+            phase_cannot_restart,
+            reset_phase_cannot_restart,
+        )
 
         reset_phase_cannot_restart()
         try:
             return args.fn(args)
-        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
+        except Exception as exc:  # noqa: BLE001 - only RAM limit safety stops or CUDA OOM become exit codes
+            # RAM limit safety stop takes precedence over CUDA OOM (even if raised during an in-process OOM handler),
+            # so run.sh never retries or auto-raises the RAM limit (issue #1488).
+            ram_exc = find_ram_limit_exceeded(exc)
+            if ram_exc is not None:
+                print(str(ram_exc), file=sys.stderr)
+                return EXIT_RAM_LIMIT_EXCEEDED
             # The failure that ended the phase is read with what it was raised from, so a catch that wraps an out of
             # memory still reads as one, and one absorbed earlier does not (PR #1352 codex review round 5).
             if not caused_by_cuda_oom(exc):

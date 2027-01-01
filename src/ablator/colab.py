@@ -818,6 +818,8 @@ _RUN_SH_VALUE_FLAGS: frozenset[str] = frozenset(
         "--chat-template-kwargs",
         "--reasoning-effort",
         "--max-memory",
+        "--ram-limit-pct",
+        "--ram-limit",
         "--suite",
         "--benign-set",
         "--out",

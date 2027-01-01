@@ -908,6 +908,85 @@ def _auto_model_loader_for_path(
     return auto_cls, loader_name
 
 
+def _check_ram_limit_before_load(
+    source: Path | str,
+    *,
+    auto_cls: Any,
+    config: Any,
+    device: Any,
+    cap: dict[Any, Any] | None,
+    ple_plan: dict[str, Any] | None,
+    dtype: torch.dtype,
+    gpu_only: bool,
+    revision: str | None = None,
+    trust_remote_code: bool | None = None,
+) -> None:
+    """Pre-check estimated CPU-offloaded weights + working buffer against `ABULATOR_RAM_LIMIT_BYTES` (issue #1488).
+
+    Runs before `from_pretrained` allocates model tensors so an offload that cannot fit inside the active RAM limit
+    stops safely (`RamLimitExceeded` -> exit 76) instead of being OOM-killed or auto-raising the limit.
+    """
+    if gpu_only:
+        return
+    from .cuda_oom import (
+        _INFERRED_MAPS,
+        check_offload_ram_budget,
+        disk_offload_allowed,
+        estimate_model_weight_bytes,
+        ram_limit_bytes,
+    )
+
+    if ram_limit_bytes() is None or disk_offload_allowed():
+        return
+
+    dev_str = "" if isinstance(device, dict) else str(device)
+    if dev_str == "mps" or dev_str.startswith("mps:"):
+        return
+
+    is_cpu_target = dev_str == "cpu"
+    is_inferred = dev_str in _INFERRED_MAPS
+    has_cpu_in_dict = isinstance(device, dict) and any(str(v) == "cpu" for v in device.values())
+    has_ple_cpu = isinstance(ple_plan, dict) and ple_plan.get("placement") == "cpu_ram"
+    # Single explicit CUDA device without offload fallback or PLE CPU placement loads exclusively onto GPU.
+    if not (is_cpu_target or is_inferred or has_cpu_in_dict or has_ple_cpu):
+        return
+
+    if isinstance(ple_plan, dict) and ple_plan.get("bytes") and ple_plan.get("non_ple_bytes") is not None:
+        model_bytes: int | None = int(ple_plan["bytes"]) + int(ple_plan["non_ple_bytes"])
+        gpu_budget_bytes = sum(int(v) for v in (ple_plan.get("gpu_budgets") or {}).values())
+    else:
+        model_bytes = estimate_model_weight_bytes(
+            source,
+            config=config,
+            auto_cls=auto_cls,
+            dtype=dtype,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+        )
+        if model_bytes is None or model_bytes <= 0:
+            return
+        if is_cpu_target:
+            gpu_budget_bytes = 0
+        elif cap and any(isinstance(k, int) for k in cap):
+            gpu_budget_bytes = sum(int(_memory_bytes(v)) for k, v in cap.items() if isinstance(k, int))
+        elif torch.cuda.is_available():
+            gpu_budget_bytes = 0
+            for idx in range(torch.cuda.device_count()):
+                free, total = torch.cuda.mem_get_info(idx)
+                gpu_budget_bytes += int(max(free - total // 20, 0))
+        else:
+            gpu_budget_bytes = 0
+
+    cpu_budget_bytes = int(_memory_bytes(cap["cpu"])) if (cap and "cpu" in cap) else None
+    check_offload_ram_budget(
+        model_bytes=model_bytes,
+        gpu_budget_bytes=gpu_budget_bytes,
+        cpu_budget_bytes=cpu_budget_bytes,
+        phase=(os.environ.get("ABULATOR_CURRENT_PHASE") or "").strip() or None,
+        run_dir=(os.environ.get("ABULATOR_CURRENT_RUN_DIR") or "").strip() or None,
+    )
+
+
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
                         max_memory: dict[Any, Any] | None = None,
                         trust_remote_code: bool | None = None) -> tuple[Any, dict[Any, Any] | None]:
@@ -947,6 +1026,17 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
         device, cap, ple_plan = _plan_no_placement_device_map(
             auto_cls, artifact_cfg, device, cap, dtype=dtype, gpu_only=gpu_only
         )
+    _check_ram_limit_before_load(
+        artifact,
+        auto_cls=auto_cls,
+        config=artifact_cfg,
+        device=device,
+        cap=cap,
+        ple_plan=ple_plan,
+        dtype=dtype,
+        gpu_only=gpu_only,
+        trust_remote_code=trust_remote_code,
+    )
     kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
     kwargs.update(_trust_remote_code_kwargs(trust_remote_code))
     if cap and not isinstance(device, dict):
@@ -1564,6 +1654,18 @@ def load_model_and_tokenizer(
     auto_cls, loader_name = _auto_model_loader_for_config(config)
     device, cap, ple_plan = _plan_no_placement_device_map(
         auto_cls, config, device, cap, dtype=dtype, gpu_only=gpu_only
+    )
+    _check_ram_limit_before_load(
+        source,
+        auto_cls=auto_cls,
+        config=config,
+        device=device,
+        cap=cap,
+        ple_plan=ple_plan,
+        dtype=dtype,
+        gpu_only=gpu_only,
+        revision=revision,
+        trust_remote_code=trust_remote_code,
     )
     kwargs: dict[str, Any] = {"device_map": device}
     kwargs.update(trc_kwargs)

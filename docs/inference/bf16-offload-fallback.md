@@ -43,6 +43,7 @@ flowchart LR
 3. 再試行では `ABULATOR_EXPERT_OFFLOAD=pinned`、`ABULATOR_PIN_OFFLOADED=1`、`ABULATOR_OFFLOAD_FALLBACK` を設定して同一フェーズを実行します。再試行時、`plan_load` は単一カード指定（`cuda` / `cuda:N`）を当該カードと CPU のみを使用する `device_map="auto"` へ変換し、以降のフェーズもこのオフロード設定を引き継ぎます。
 4. 外部生成サーバの停止後など先頭からやり直せない区間では、`mark_phase_cannot_restart` により終了コード `75` の送出を抑止し、`run_with_in_process_offload_retry` がプロセス内でフレームを解放してオフロードへ切り替えたうえで、`ABULATOR_OFFLOAD_FALLBACK_STATE_FILE` を介して後続フェーズへ状態を引き継ぎます。
 5. ディスクオフロードは既定で禁止（`ABULATOR_NO_DISK_OFFLOAD=1`）されており、GPU と CPU の合計容量を超える場合は `DiskOffloadNotAllowed` で fail-closed 停止します。
+6. `run.sh` は起動時に `min(MemTotal, 親 cgroup の memory.max)` の 85% を cgroup v2 ハード上限（`MemoryMax` + `MemorySwapMax=0`）として全フェーズ・全子プロセスへ適用します（#1488）。オフロード時の必要 RAM が上限を超える見込みの場合、上限を自動で引き上げず終了コード `76`（`EXIT_RAM_LIMIT_EXCEEDED`）で安全停止し、`--ram-limit-pct` / `--ram-limit` による再実行手順を案内します。
 
 ## 主要オプション・設定
 
@@ -54,6 +55,8 @@ flowchart LR
 | `--max-memory <json>` | `run.sh` | `ABULATOR_MAX_MEMORY` として渡します（例: `'{"0": "40GiB", "cpu": "120GiB"}'`）。指定時は OOM 自動切替が無効になります。 |
 | `--no-offload-fallback` | `run.sh` | GPU 専用初回試行および終了コード 75 による自動オフロード再試行を無効化します。 |
 | `--allow-disk-offload` | `run.sh` | `ABULATOR_ALLOW_DISK_OFFLOAD=1` を有効にし、GPU + CPU 超過時のディスクオフロードを許可します（読み込みごとに一時ディレクトリを作成し終了時に削除）。 |
+| `--ram-limit-pct <N>` / `--ram-limit <SIZE>` | `run.sh` | cgroup v2 ハード RAM 上限（既定 `85%`、`MemorySwapMax=0`）を割合（`10`〜`98`）または絶対値で上書きします（排他、#1488）。 |
+| `--allow-ram-swap` / `--no-ram-limit` | `run.sh` | スワップ許可（英文警告付き）または RAM 上限強制の無効化を指定します（#1488）。 |
 | `ABULATOR_PIN_OFFLOADED` | 環境変数 | `1` で CPU オフロード重みをページロックします（`0` または未設定で無効、それ以外はエラー）。 |
 | `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` | 環境変数 | 自動切替時の GPU 重み予算比率を指定します（`(0, 1]`、既定 `0.6`）。 |
 | `ABULATOR_OFFLOAD_FOLDER` | 環境変数 | ディスクオフロード許可時の一時ディレクトリ配置先ベースパスを指定します。 |
