@@ -2268,10 +2268,20 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
     tmp = path.with_name(f".{path.name}.scrub.{os.urandom(4).hex()}")
     try:
-        tmp.write_text(content, encoding="utf-8")
+        if mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(content)
+        else:
+            tmp.write_text(content, encoding="utf-8")
         tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -2424,6 +2434,162 @@ def _scrub_retained_harness_configs(
 
     for target in targets:
         _scrub_retained_config_file(target, environ=environ, extra_secrets=extra_secrets)
+
+
+def _restore_harbor_resume_endpoint_credentials(
+    root_dir: Path,
+    job_dir: Path,
+    *,
+    model_endpoint: str,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> list[Path]:
+    """Temporarily restore live endpoint credentials in retained Harbor job/trial config.json files for resume (#1504).
+
+    Callers MUST invoke this inside a ``try ... finally`` block that runs ``_scrub_retained_harness_configs`` so
+    credentials are always removed from disk after ``harbor jobs resume`` exits or fails.
+    """
+    from ..api_provider import (
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_preserving_non_secret_query,
+        sanitize_url_without_credentials,
+    )
+
+    live_endpoint = str(model_endpoint or "").strip()
+    if not live_endpoint:
+        return []
+    sanitized_preserved = sanitize_url_preserving_non_secret_query(live_endpoint)
+    sanitized_no_query = sanitize_url_without_credentials(live_endpoint)
+    scrubbed_preserved = sanitize_judge_record(
+        live_endpoint,
+        environ=environ,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    endpoint_secrets = extract_url_credentials(live_endpoint)
+    if (
+        live_endpoint == sanitized_preserved
+        and live_endpoint == scrubbed_preserved
+        and not endpoint_secrets
+    ):
+        return []
+
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    root_resolved = root.resolve()
+
+    def _is_within(candidate: Path, base_resolved: Path) -> bool:
+        if candidate.is_symlink():
+            return False
+        try:
+            return candidate.resolve().is_relative_to(base_resolved)
+        except OSError:
+            return False
+
+    job = Path(job_dir)
+    if not job.is_dir() or not _is_within(job, root_resolved):
+        return []
+    job_resolved = job.resolve()
+    if job_resolved.parent != root_resolved:
+        return []
+
+    scrubbed_no_query = sanitize_secret_text(
+        sanitized_no_query,
+        environ=environ,
+        extra_secrets=extra_secrets,
+    )
+    sanitized_targets = {
+        val
+        for val in (sanitized_preserved, scrubbed_preserved, sanitized_no_query, scrubbed_no_query)
+        if isinstance(val, str) and val
+    }
+
+    def _matches_endpoint(val: Any) -> bool:
+        if not isinstance(val, str):
+            return False
+        stripped = val.strip()
+        if not stripped or stripped == live_endpoint:
+            return False
+        if stripped in sanitized_targets:
+            return True
+        if "://" in stripped and sanitized_preserved:
+            return sanitize_url_preserving_non_secret_query(stripped) == sanitized_preserved
+        return False
+
+    def _restore_in_kwargs(node: Any) -> bool:
+        changed = False
+        if isinstance(node, dict):
+            for key, val in list(node.items()):
+                if key == "base_url" and _matches_endpoint(val):
+                    node[key] = live_endpoint
+                    changed = True
+                elif isinstance(val, (dict, list)) and _restore_in_kwargs(val):
+                    changed = True
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)) and _restore_in_kwargs(item):
+                    changed = True
+        return changed
+
+    def _restore_in_agent(agent_cfg: Any) -> bool:
+        if not isinstance(agent_cfg, dict):
+            return False
+        changed = False
+        if "base_url" in agent_cfg and _matches_endpoint(agent_cfg["base_url"]):
+            agent_cfg["base_url"] = live_endpoint
+            changed = True
+        if "kwargs" in agent_cfg and isinstance(agent_cfg["kwargs"], (dict, list)) and _restore_in_kwargs(agent_cfg["kwargs"]):
+            changed = True
+        return changed
+
+    def _restore_in_config(cfg: Any) -> bool:
+        if not isinstance(cfg, dict):
+            return False
+        changed = False
+        agents = cfg.get("agents")
+        if isinstance(agents, list):
+            for item in agents:
+                if _restore_in_agent(item):
+                    changed = True
+        if _restore_in_agent(cfg.get("agent")):
+            changed = True
+        if "kwargs" in cfg and isinstance(cfg["kwargs"], (dict, list)) and _restore_in_kwargs(cfg["kwargs"]):
+            changed = True
+        return changed
+
+    targets: list[Path] = []
+    job_cfg = job / "config.json"
+    if job_cfg.is_file() and _is_within(job_cfg, job_resolved):
+        targets.append(job_cfg)
+    try:
+        children = sorted(job.iterdir())
+    except OSError:
+        children = []
+    for trial_dir in children:
+        if not trial_dir.is_dir() or not _is_within(trial_dir, job_resolved):
+            continue
+        trial_cfg = trial_dir / "config.json"
+        if trial_cfg.is_file() and _is_within(trial_cfg, job_resolved):
+            targets.append(trial_cfg)
+
+    restored: list[Path] = []
+    for target in targets:
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if _restore_in_config(data):
+            _atomic_write_text(
+                target,
+                json.dumps(data, ensure_ascii=False, indent=2),
+                mode=0o600,
+            )
+            restored.append(target)
+    return restored
 
 
 def run_agentic(
@@ -2581,6 +2747,7 @@ def run_agentic(
         sample = {"fractions": dict(sorted(shares.items())), "seed": seed,
                   "read_as": ("a share of each benchmark named: the rate is a reading of the subset drawn, not of the "
                               "benchmark, and is not compared with a run over all of it")}
+    resume_job: Path | None = None
     if runner == "bfcl":
         cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
         if tasks:
@@ -2698,6 +2865,7 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
+            resume_job = job
             # The limits a resumed job runs under are its first call's, already in its config, so a reason that does
             # not go with them is refused before the remaining trials run (PR #913 review round 4, issue #912).
             problem = timeout_problem(harbor_timeouts(_read_json(job / "config.json")), timeout_reason)
@@ -3009,28 +3177,54 @@ def run_agentic(
             proc = repeat_procs[-1]
             repeat_resolution = {"run_dir": repeat_staging_dir, "chosen_from": chosen_from, "other_runs": other_runs}
         else:
+            launched_harness = False
             try:
-                proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": launch_env} if launch_env else {}))
-            except FileNotFoundError:
-                if session:
-                    harbor_session_drop(out_dir, session)
-                    session = None
-                raise RuntimeError(
-                    f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-                    "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
-                    "evalscope or Harbor into the environment first."
-                )
-            finally:
-                if session:
-                    harbor_session_end(out_dir, session, time.monotonic() - started,
-                                       proc.returncode if proc is not None else "interrupted")
-                if runner in ("harbor", "evalscope"):
-                    _scrub_retained_harness_configs(
+                if runner == "harbor" and resume and resume_job is not None:
+                    _restore_harbor_resume_endpoint_credentials(
                         out_dir,
-                        runner=runner,
+                        resume_job,
+                        model_endpoint=model_endpoint,
                         environ=launch_env,
                         extra_secrets=extra_secrets,
                     )
+                launched_harness = True
+                try:
+                    proc = launch(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        **({"env": launch_env} if launch_env else {}),
+                    )
+                except FileNotFoundError:
+                    if session:
+                        harbor_session_drop(out_dir, session)
+                        session = None
+                    raise RuntimeError(
+                        f"Runner '{runner}' is not installed. Agentic harnesses run as external "
+                        "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
+                        "evalscope or Harbor into the environment first."
+                    )
+            finally:
+                try:
+                    if session:
+                        if not launched_harness:
+                            harbor_session_drop(out_dir, session)
+                        else:
+                            harbor_session_end(
+                                out_dir,
+                                session,
+                                time.monotonic() - started,
+                                proc.returncode if proc is not None else "interrupted",
+                            )
+                finally:
+                    if runner in ("harbor", "evalscope"):
+                        _scrub_retained_harness_configs(
+                            out_dir,
+                            runner=runner,
+                            environ=launch_env,
+                            extra_secrets=extra_secrets,
+                        )
             if proc.returncode != 0:
                 safe_stderr = sanitize_secret_text(
                     (getattr(proc, "stderr", "") or "")[-4000:],

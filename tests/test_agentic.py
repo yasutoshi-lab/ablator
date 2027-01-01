@@ -877,3 +877,271 @@ def test_harbor_resume_preserves_non_secret_query_and_scrubs_retained_harness_co
             assert loaded["eval_type"] == "openai_api"
             assert loaded["judge"]["models"][0]["api_key"] == "[REDACTED]"
             assert loaded["judge_model_args"]["api_key"] == "[REDACTED]"
+
+
+def test_harbor_resume_restores_live_endpoint_credentials_and_rescrubs_on_exit(
+    monkeypatch, tmp_path,
+):
+    """Issue #1504 round 3: Harbor --resume temporarily restores live endpoint credentials into
+    retained job/trial configs for `harbor jobs resume` and always re-scrubs them on exit or error."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    out_dir = tmp_path / "harbor_out"
+    live_ep = (
+        "https://alice:epsecret123@example.openai.azure.com/v1"
+        "?api-version=2024-10-01&api%5Fkey=secret%2Dvalue"
+    )
+    sanitized_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    unrelated_ep = "https://unrelated.example.com/v1"
+    leaked_tokens = (
+        "alice:epsecret123",
+        "epsecret123",
+        "secret%2Dvalue",
+        "secret-value",
+    )
+    stamp = "2026-12-21__11-00-00"
+    server = {"model_id": "fixture", "args": [], "model": "fixture", "revision": None, "model_path": None}
+    common_kw = {
+        "tasks": ["terminal_bench"],
+        "model_name": "fixture",
+        "agent": {"name": "terminus-2"},
+        "environment": {"type": "docker"},
+        "n_attempts": 1,
+        "n_concurrent": 4,
+        "agent_kwargs": {},
+        "server": server,
+    }
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "0.28.0", "command": name, "read_from": "test"},
+    )
+
+    resume_state: dict[str, object] = {"mode": "ok", "observed": {}}
+
+    def fake_harbor(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "run"]:
+            jobs_dir = Path(cmd[cmd.index("--jobs-dir") + 1])
+            base_url = cmd[cmd.index("--base-url") + 1]
+            assert base_url == live_ep
+            job_dir = jobs_dir / stamp
+            job_dir.mkdir(parents=True, exist_ok=True)
+            (job_dir / "config.json").write_text(
+                json.dumps({
+                    "job_name": stamp,
+                    "n_samples": 1,
+                    "n_concurrent_trials": 4,
+                    "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                    "environment": {"type": "docker"},
+                    "agents": [{
+                        "name": "terminus-2",
+                        "model_name": "fixture",
+                        "base_url": base_url,
+                        "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                        "kwargs": {},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            t0 = job_dir / "task_0__trial1"
+            t0.mkdir(parents=True, exist_ok=True)
+            (t0 / "config.json").write_text(
+                json.dumps({
+                    "agent": {
+                        "name": "terminus-2",
+                        "base_url": base_url,
+                        "kwargs": {
+                            "base_url": base_url,
+                            "nested": {"base_url": unrelated_ep},
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (t0 / "result.json").write_text(
+                json.dumps({
+                    "trial_name": "task_0__trial1",
+                    "task_name": "task_0",
+                    "config": {"agent": {"base_url": base_url}},
+                    "verifier_result": None,
+                    "exception_info": {"exception_type": "CancelledError"},
+                    "reward_valid": False,
+                }),
+                encoding="utf-8",
+            )
+            t1 = job_dir / "task_1__trial1"
+            t1.mkdir(parents=True, exist_ok=True)
+            (t1 / "config.json").write_text(
+                json.dumps({"agent": {"name": "terminus-2", "base_url": unrelated_ep}}),
+                encoding="utf-8",
+            )
+            (job_dir / "result.json").write_text(
+                json.dumps({"n_total_trials": 1, "stats": {"evals": {}}}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        assert cmd[:4] == ["harbor", "jobs", "resume", "-p"]
+        job_dir = Path(cmd[4])
+        if resume_state["mode"] == "missing":
+            raise FileNotFoundError("harbor")
+
+        job_cfg_live = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))
+        t0_cfg_live = json.loads((job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))
+        t1_cfg_live = json.loads((job_dir / "task_1__trial1" / "config.json").read_text(encoding="utf-8"))
+        sessions_during = (out_dir / "harbor_sessions.json").read_text(encoding="utf-8")
+        resume_state["observed"] = {
+            "job_base_url": job_cfg_live["agents"][0]["base_url"],
+            "job_cfg_mode": (job_dir / "config.json").stat().st_mode & 0o077,
+            "t0_base_url": t0_cfg_live["agent"]["base_url"],
+            "t0_kwarg_base_url": t0_cfg_live["agent"]["kwargs"]["base_url"],
+            "t0_nested_unrelated": t0_cfg_live["agent"]["kwargs"]["nested"]["base_url"],
+            "t1_unrelated": t1_cfg_live["agent"]["base_url"],
+            "sessions_during": sessions_during,
+        }
+        if resume_state["mode"] == "fail":
+            return subprocess.CompletedProcess(
+                cmd, 2, stdout="", stderr=f"resume failed calling {job_cfg_live['agents'][0]['base_url']}",
+            )
+        # Simulate Harbor completing the retried trial using the live URL from config.json.
+        (job_dir / "task_0__trial1" / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_0__trial1",
+                "task_name": "task_0",
+                "config": {"agent": {"base_url": job_cfg_live["agents"][0]["base_url"]}},
+                "verifier_result": {"rewards": {"reward": 1}},
+                "exception_info": None,
+                "reward_valid": True,
+            }),
+            encoding="utf-8",
+        )
+        (job_dir / "result.json").write_text(
+            json.dumps({
+                "n_total_trials": 1,
+                "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"mean": 1.0}]}}},
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _assert_disk_clean(job_dir: Path, result_obj: dict | None = None) -> None:
+        blobs = [
+            (job_dir / "config.json").read_text(encoding="utf-8"),
+            (job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"),
+            (job_dir / "task_0__trial1" / "result.json").read_text(encoding="utf-8"),
+            (out_dir / "harbor_sessions.json").read_text(encoding="utf-8"),
+            (out_dir / "agentic_harbor.json").read_text(encoding="utf-8"),
+        ]
+        if result_obj is not None:
+            blobs.append(json.dumps(result_obj))
+        for blob in blobs:
+            assert "api%5Fkey" not in blob
+            for tok in leaked_tokens:
+                assert tok not in blob
+        job_cfg = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))
+        t0_cfg = json.loads((job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))
+        assert job_cfg["agents"][0]["base_url"] == sanitized_ep
+        assert t0_cfg["agent"]["base_url"] == sanitized_ep
+        assert t0_cfg["agent"]["kwargs"]["base_url"] == sanitized_ep
+        assert t0_cfg["agent"]["kwargs"]["nested"]["base_url"] == unrelated_ep
+
+    # Step 1: initial run scrubs retained job/trial configs while preserving non-secret api-version.
+    res1 = cap_mod.run_agentic("harbor", live_ep, out_dir, resume=False, run=fake_harbor, **common_kw)
+    job_dir = out_dir / stamp
+    _assert_disk_clean(job_dir, res1)
+
+    # Plant external symlinks inside the job dir to verify symlink containment on restore.
+    ext_dir = tmp_path / "outside_trial"
+    ext_dir.mkdir()
+    ext_cfg = ext_dir / "config.json"
+    ext_cfg.write_text(json.dumps({"agent": {"base_url": sanitized_ep}}), encoding="utf-8")
+    (job_dir / "symlink_trial").symlink_to(ext_dir)
+    sym_trial = job_dir / "task_sym__trial1"
+    sym_trial.mkdir()
+    (sym_trial / "config.json").symlink_to(ext_cfg)
+
+    # Step 2: --resume restores live credentials for Harbor, ignores unrelated URLs & symlinks, and re-scrubs on exit.
+    res2 = cap_mod.run_agentic("harbor", live_ep, out_dir, resume=True, run=fake_harbor, **common_kw)
+    obs = resume_state["observed"]
+    assert res2["resumed"] is True
+    assert obs["job_base_url"] == live_ep
+    assert obs["job_cfg_mode"] == 0
+    assert obs["t0_base_url"] == live_ep
+    assert obs["t0_kwarg_base_url"] == live_ep
+    assert obs["t0_nested_unrelated"] == unrelated_ep
+    assert obs["t1_unrelated"] == unrelated_ep
+    for tok in leaked_tokens:
+        assert tok not in obs["sessions_during"]
+    assert json.loads(ext_cfg.read_text(encoding="utf-8"))["agent"]["base_url"] == sanitized_ep
+    _assert_disk_clean(job_dir, res2)
+
+    # Step 3a: --resume non-zero exit still re-scrubs all configs and redacts stderr.
+    resume_state["mode"] = "fail"
+    with pytest.raises(RuntimeError) as exc_fail:
+        cap_mod.run_agentic("harbor", live_ep, out_dir, resume=True, run=fake_harbor, **common_kw)
+    for tok in leaked_tokens:
+        assert tok not in str(exc_fail.value)
+    assert resume_state["observed"]["job_base_url"] == live_ep
+    _assert_disk_clean(job_dir)
+
+    # Step 3b: --resume raising FileNotFoundError still re-scrubs restored configs on disk.
+    resume_state["mode"] = "missing"
+    with pytest.raises(RuntimeError, match="not installed"):
+        cap_mod.run_agentic("harbor", live_ep, out_dir, resume=True, run=fake_harbor, **common_kw)
+    _assert_disk_clean(job_dir)
+
+    # Step 3c: mid-restore OSError drops the unlaunched session and still re-scrubs the already-restored job config.
+    sessions_before = json.loads((out_dir / "harbor_sessions.json").read_text(encoding="utf-8"))
+    real_atomic_write = cap_mod._atomic_write_text
+    restore_writes = {"count": 0}
+
+    def fail_second_restore_write(path: Path, content: str, *, mode: int | None = None) -> None:
+        if mode is not None:
+            restore_writes["count"] += 1
+            if restore_writes["count"] == 2:
+                raise OSError("simulated disk error mid-restore")
+        real_atomic_write(path, content, mode=mode)
+
+    monkeypatch.setattr(cap_mod, "_atomic_write_text", fail_second_restore_write)
+    resume_state["mode"] = "ok"
+    with pytest.raises(OSError, match="mid-restore"):
+        cap_mod.run_agentic("harbor", live_ep, out_dir, resume=True, run=fake_harbor, **common_kw)
+    monkeypatch.setattr(cap_mod, "_atomic_write_text", real_atomic_write)
+    assert json.loads((out_dir / "harbor_sessions.json").read_text(encoding="utf-8")) == sessions_before
+    _assert_disk_clean(job_dir)
+
+    # Step 3d: short credentials (<8 chars) & no-query scrubbed configs restore cleanly without touching mismatched URLs.
+    short_ep = "https://u:p@example.openai.azure.com/v1?api-version=2024-10-01&api_key=sk1"
+    short_root = tmp_path / "short_harbor"
+    short_job = short_root / stamp
+    short_job.mkdir(parents=True)
+    (short_job / "config.json").write_text(
+        json.dumps({
+            "agents": [{
+                "name": "terminus-2",
+                "base_url": "https://example.openai.azure.com/v1",
+                "kwargs": {
+                    "base_url": sanitized_ep,
+                    "other": {"base_url": "https://example.openai.azure.com/v1?api-version=2025-01-01"},
+                },
+            }],
+        }),
+        encoding="utf-8",
+    )
+    restored = cap_mod._restore_harbor_resume_endpoint_credentials(
+        short_root, short_job, model_endpoint=short_ep,
+    )
+    assert restored == [short_job / "config.json"]
+    reloaded = json.loads((short_job / "config.json").read_text(encoding="utf-8"))
+    assert reloaded["agents"][0]["base_url"] == short_ep
+    assert reloaded["agents"][0]["kwargs"]["base_url"] == short_ep
+    assert reloaded["agents"][0]["kwargs"]["other"]["base_url"] == (
+        "https://example.openai.azure.com/v1?api-version=2025-01-01"
+    )
+    cap_mod._scrub_retained_harness_configs(short_root, runner="harbor")
+    scrubbed_short = json.loads((short_job / "config.json").read_text(encoding="utf-8"))
+    assert scrubbed_short["agents"][0]["base_url"] == sanitized_ep
+    assert scrubbed_short["agents"][0]["kwargs"]["base_url"] == sanitized_ep
