@@ -1062,7 +1062,7 @@ def _check_ram_limit_before_load(
         else:
             gpu_budget_bytes = 0
             is_offload_load = False
-        cpu_budget_bytes = int(_memory_bytes(cap["cpu"])) if (cap and "cpu" in cap) else None
+        cpu_budget_bytes = int(_memory_bytes(cap["cpu"])) if (not is_cpu_target and cap and "cpu" in cap) else None
 
     check_offload_ram_budget(
         model_bytes=model_bytes,

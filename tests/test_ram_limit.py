@@ -599,6 +599,20 @@ def test_preload_ram_limit_check_blocks_cpu_and_explicit_cpu_device_map(monkeypa
         provenance.load_model_and_tokenizer(str(tiny_model_and_tokenizer), device="cpu")
     assert called == []
 
+    # Explicit device="cpu" ignores cap["cpu"] placement budgets when the model fits within RAM limit (Codex R5 P2).
+    monkeypatch.setattr(cuda_oom, "estimate_model_weight_bytes", lambda *a, **kw: 4 * GIB)
+    provenance._check_ram_limit_before_load(
+        tiny_model_and_tokenizer,
+        auto_cls=provenance.AutoModelForCausalLM,
+        config=None,
+        device="cpu",
+        cap={"cpu": 1 * GIB},
+        ple_plan=None,
+        dtype=torch.bfloat16,
+        gpu_only=False,
+    )
+    monkeypatch.setattr(cuda_oom, "estimate_model_weight_bytes", lambda *a, **kw: 20 * GIB)
+
     # Explicit CPU-only device_map dict on a CUDA host must NOT subtract unreferenced GPU free memory (Codex P2).
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
