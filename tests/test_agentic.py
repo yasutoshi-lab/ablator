@@ -407,3 +407,219 @@ def test_cmd_agentic_local_server_redacts_json_judge_secrets_and_enforces_guard(
             "--harness-args", f"--extra-token {leaked_token}",
         ])
     assert leaked_token not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+
+
+def test_cmd_agentic_credential_endpoint_live_harness_sanitized_records_and_clean_failure(
+    monkeypatch, tmp_path, capsys,
+):
+    """Issue #1504: credential-bearing --endpoint reaches the live harness, strips credentials in all records,
+    and records harness failures cleanly without re-raising in the exception handler."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  long_context:\n    enabled: true\n    judge_model: default-judge\n    max_context: 8192\n"
+        "  agent_environment:\n    enabled: true\n    agent: terminus-2\n    environment: docker\n    trials_per_task: 1\n",
+        encoding="utf-8",
+    )
+
+    live_ep = "http://user:pass@127.0.0.1:8000/v1?api_key=sk-ep-secret"
+    safe_ep = "http://127.0.0.1:8000/v1"
+    seen_cmds: list[list[str]] = []
+    mode = {"evalscope": "ok"}
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd[0] == "evalscope":
+            if mode["evalscope"] == "fail":
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr=f"connection error talking to {live_ep} (token sk-ep-secret)"
+                )
+            work = Path(cmd[cmd.index("--work-dir") + 1])
+            model_id = cmd[cmd.index("--model") + 1]
+            rep_dir = work / "reports" / model_id
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / "aa_lcr.json").write_text(
+                json.dumps({"score": 0.80, "metrics": [{"name": "acc", "score": 0.80}]}),
+                encoding="utf-8",
+            )
+            (work / "configs").mkdir(parents=True, exist_ok=True)
+            ev_type = "mock" if mode["evalscope"] == "wrong_backend" else "openai_api"
+            (work / "configs" / "task_config.yaml").write_text(
+                f"api_url: {cmd[cmd.index('--api-url') + 1]}\neval_type: {ev_type}\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "harbor":
+            jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+            job = jobs / "2026-12-20__10-00-00"
+            job.mkdir(parents=True, exist_ok=True)
+            model_id = cmd[cmd.index("--model") + 1]
+            (job / "config.json").write_text(
+                json.dumps({"job_name": job.name, "agents": [{"name": "terminus-2", "model_name": model_id, "base_url": live_ep}]}),
+                encoding="utf-8",
+            )
+            (job / "result.json").write_text(
+                json.dumps({"n_total_trials": 1, "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"mean": 0.5}]}}}}),
+                encoding="utf-8",
+            )
+            trial_dir = job / "task_0__trial1"
+            trial_dir.mkdir(parents=True, exist_ok=True)
+            (trial_dir / "result.json").write_text(
+                json.dumps({
+                    "trial_name": "task_0__trial1",
+                    "task_name": "task_0",
+                    "verifier_result": {"rewards": {"reward": 1.0}},
+                    "exception_info": None,
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cap_mod, "run_letting_harbor_stop", fake_run)
+    monkeypatch.setattr(cap_mod, "command_version", lambda name: {"version": "1.0.0", "command": name, "read_from": "test"})
+
+    # 1. evalscope success: live endpoint reaches harness, sanitized endpoint persisted everywhere.
+    rc_es = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "aa_lcr",
+        "--endpoint", live_ep,
+    ])
+    assert rc_es == 0
+    es_out = capsys.readouterr().out
+    assert seen_cmds[-1][seen_cmds[-1].index("--api-url") + 1] == live_ep
+    live_judge = json.loads(seen_cmds[-1][seen_cmds[-1].index("--judge") + 1])
+    assert live_judge["models"][0]["api_url"] == live_ep
+
+    es_latest = run_dir / "agentic" / "base" / "agentic_evalscope.json"
+    es_records = list((run_dir / "agentic" / "base" / "records").glob("agentic_evalscope.*.json"))
+    assert len(es_records) == 1
+    assert json.loads(es_latest.read_text(encoding="utf-8"))["model_endpoint"] == safe_ep
+    assert json.loads(es_latest.read_text(encoding="utf-8"))["judge"]["models"][0]["api_url"] == safe_ep
+    es_ev = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert es_ev["status"] == "ok" and es_ev["details"]["endpoint"] == safe_ep
+    for blob in (
+        (run_dir / "manifest.yaml").read_text(encoding="utf-8"),
+        es_latest.read_text(encoding="utf-8"),
+        es_records[0].read_text(encoding="utf-8"),
+        es_out,
+    ):
+        assert "user:pass" not in blob and "sk-ep-secret" not in blob
+
+    # 2. harbor success: live --base-url reaches harbor; harbor_sessions.json, record, and manifest strip credentials.
+    rc_hb = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "harbor",
+        "--side", "base",
+        "--tasks", "terminal_bench",
+        "--endpoint", live_ep,
+    ])
+    assert rc_hb == 0
+    hb_out = capsys.readouterr().out
+    assert seen_cmds[-1][seen_cmds[-1].index("--base-url") + 1] == live_ep
+    hb_latest = run_dir / "agentic" / "base" / "agentic_harbor.json"
+    hb_sessions = run_dir / "agentic" / "base" / "harbor" / "harbor_sessions.json"
+    assert json.loads(hb_latest.read_text(encoding="utf-8"))["model_endpoint"] == safe_ep
+    for blob in (
+        (run_dir / "manifest.yaml").read_text(encoding="utf-8"),
+        hb_latest.read_text(encoding="utf-8"),
+        hb_sessions.read_text(encoding="utf-8"),
+        hb_out,
+    ):
+        assert "user:pass" not in blob and "sk-ep-secret" not in blob
+
+    # 3. Harness failures (non-zero exit echoing credentials AND wrong-backend error) record cleanly without re-raising.
+    for fail_mode in ("fail", "wrong_backend"):
+        mode["evalscope"] = fail_mode
+        rc_fail = main([
+            "agentic",
+            "--model", "fixture",
+            "--run-dir", str(run_dir),
+            "--config-root", str(cfg_root),
+            "--runner", "evalscope",
+            "--side", "base",
+            "--tasks", "aa_lcr",
+            "--endpoint", live_ep,
+        ])
+        assert rc_fail == 1
+        captured = capsys.readouterr()
+        err_ev = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+        assert err_ev["status"] == "error"
+        assert err_ev["details"]["endpoint"] == safe_ep
+        for blob in ((run_dir / "manifest.yaml").read_text(encoding="utf-8"), captured.err, captured.out):
+            assert "user:pass" not in blob and "sk-ep-secret" not in blob
+
+
+def test_cmd_agentic_non_secret_query_param_matching_model_name_succeeds(monkeypatch, tmp_path):
+    """Issue #1504: non-secret URL query params like api-version=2024-10-01 must not trigger false-positive secret checks."""
+    import json
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="gpt-4o-2024-10-01", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  instruction_following:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    live_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        work = Path(cmd[cmd.index("--work-dir") + 1])
+        model_id = cmd[cmd.index("--model") + 1]
+        rep_dir = work / "reports" / model_id
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        (rep_dir / "ifbench.json").write_text(
+            json.dumps({"score": 0.9, "metrics": [{"name": "prompt_level_strict", "score": 0.9}]}),
+            encoding="utf-8",
+        )
+        (work / "configs").mkdir(parents=True, exist_ok=True)
+        (work / "configs" / "task_config.yaml").write_text(
+            f"api_url: {cmd[cmd.index('--api-url') + 1]}\neval_type: openai_api\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rc = main([
+        "agentic",
+        "--model", "gpt-4o-2024-10-01",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "ifbench",
+        "--endpoint", live_ep,
+    ])
+    assert rc == 0
+    assert seen_cmds[-1][seen_cmds[-1].index("--api-url") + 1] == live_ep
+    ev = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert ev["status"] == "ok"
+    assert ev["details"]["model"] == "gpt-4o-2024-10-01"
+    assert ev["details"]["endpoint"] == "https://example.openai.azure.com/v1"
+    latest = json.loads((run_dir / "agentic" / "base" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert latest["model_id"] == "gpt-4o-2024-10-01"
+    assert latest["model_endpoint"] == "https://example.openai.azure.com/v1"

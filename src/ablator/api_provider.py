@@ -149,10 +149,43 @@ _SECRET_VALUE_RE = re.compile(
     r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
 )
 _HTTP_URL_CREDENTIALS_RE = re.compile(r"(\bhttps?://)[^\s/@\"'<>]+@", re.IGNORECASE)
-_URL_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|key|secret|password|passwd|auth)=)[^&\s#\"'<>]+",
-    re.IGNORECASE,
-)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
+    "key",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secretkey",
+    "token",
+    "apitoken",
+    "authtoken",
+    "accesstoken",
+    "bearertoken",
+    "refreshtoken",
+    "sessiontoken",
+    "idtoken",
+    "sastoken",
+    "secret",
+    "apisecret",
+    "clientsecret",
+    "appsecret",
+    "pass",
+    "passwd",
+    "password",
+    "pwd",
+    "auth",
+    "authorization",
+    "bearer",
+    "sig",
+    "signature",
+    "credential",
+    "credentials",
+    "jwt",
+    "session",
+    "sessionid",
+    "cookie",
+})
+_URL_QUERY_PAIR_RE = re.compile(r"([?&])([^=&\s#\"'<>]+)=([^&\s#\"'<>]+)")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
@@ -343,6 +376,18 @@ def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
     return found
 
 
+def _is_secret_url_query_key(key: str) -> bool:
+    """Return True when a URL query parameter name indicates a credential or secret value."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
+    if _SAFE_TOKEN_KEY_RE.match(raw) or _SAFE_TOKEN_KEY_RE.match(split_camel):
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", split_camel) if tok]
+    return any(tok in _URL_QUERY_SECRET_TOKENS for tok in tokens)
+
+
 def sanitize_secret_text(
     text: str,
     *,
@@ -364,7 +409,10 @@ def sanitize_secret_text(
     for secret in sorted(set(secrets), key=len, reverse=True):
         out = out.replace(secret, "[REDACTED_API_KEY]")
     out = _HTTP_URL_CREDENTIALS_RE.sub(r"\1", out)
-    out = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _URL_QUERY_PAIR_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}=[REDACTED]" if _is_secret_url_query_key(m.group(2)) else m.group(0),
+        out,
+    )
     out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_API_KEY]", out)
     return _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
 
@@ -414,8 +462,8 @@ def sanitize_url_without_credentials(url: str) -> str:
 
 
 def extract_url_credentials(url: str | None) -> list[str]:
-    """Extract non-trivial secret substrings (password, userinfo, query values) from a URL for leak detection."""
-    from urllib.parse import parse_qsl, urlsplit
+    """Extract non-trivial secret substrings (userinfo, password, credential query values) from a URL."""
+    from urllib.parse import parse_qsl, unquote, urlsplit
 
     raw = str(url or "").strip()
     if not raw or "://" not in raw:
@@ -426,13 +474,17 @@ def extract_url_credentials(url: str | None) -> list[str]:
         userinfo = parts.netloc.rsplit("@", 1)[0]
         if len(userinfo) >= 8:
             found.append(userinfo)
-        if parts.password and len(parts.password) >= 8:
-            found.append(parts.password)
+        if parts.password:
+            if len(parts.password) >= 8:
+                found.append(parts.password)
+            decoded_pw = unquote(parts.password)
+            if decoded_pw != parts.password and len(decoded_pw) >= 8:
+                found.append(decoded_pw)
     if parts.query:
-        for _qk, qv in parse_qsl(parts.query, keep_blank_values=False):
-            if len(qv) >= 8:
+        for qk, qv in parse_qsl(parts.query, keep_blank_values=False):
+            if _is_secret_url_query_key(qk) and len(qv) >= 8:
                 found.append(qv)
-    return found
+    return list(dict.fromkeys(found))
 
 
 def extract_secret_values_from_judge(judge: Any) -> list[str]:

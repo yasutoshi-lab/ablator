@@ -23851,6 +23851,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         build_provider_subprocess_env,
         evalscope_uses_judge,
         extract_secret_values_from_judge,
+        extract_url_credentials,
         harbor_api_sampling_record,
         make_reference_provider_record,
         normalize_api_gen_kwargs,
@@ -23901,16 +23902,28 @@ def cmd_agentic(args: argparse.Namespace) -> int:
 
     endpoint_arg = getattr(args, "endpoint", None)
     if endpoint_arg is None:
-        effective_endpoint = (
+        live_endpoint = (
             provider_spec["default_base_url"]
             if provider_spec is not None
             else "http://127.0.0.1:8000/v1"
         )
+        safe_endpoint = sanitize_url_without_credentials(live_endpoint)
     else:
-        effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
-    args.endpoint = effective_endpoint
-    if getattr(args, "judge_api_url", None):
-        args.judge_api_url = sanitize_url_without_credentials(args.judge_api_url)
+        safe_endpoint = sanitize_url_without_credentials(endpoint_arg)
+        # Commercial API --provider runs keep credentials strictly in environment variables (never in CLI argv);
+        # local/custom server endpoints keep the live URL for the harness while persisted records store the
+        # credential-free URL (issues #914, #1259, #1504).
+        live_endpoint = safe_endpoint if provider_spec is not None else str(endpoint_arg).strip()
+    args.endpoint = safe_endpoint
+
+    judge_api_url_arg = getattr(args, "judge_api_url", None)
+    if judge_api_url_arg:
+        safe_judge_api_url = sanitize_url_without_credentials(judge_api_url_arg)
+        live_judge_api_url = safe_judge_api_url if provider_spec is not None else str(judge_api_url_arg).strip()
+        args.judge_api_url = safe_judge_api_url
+    else:
+        safe_judge_api_url = None
+        live_judge_api_url = None
 
     # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
     # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
@@ -23924,7 +23937,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         )
     elif args.server_record:
         try:
-            engine = read_server_record(args.server_record, args.server_args, args.endpoint)
+            engine = read_server_record(args.server_record, args.server_args, safe_endpoint)
         except ValueError as exc:
             record_conflict = f"--server-record: {exc}"
         else:
@@ -24004,7 +24017,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 record_conflict = record_conflict or f"{named} is not a JSON object (issue #851)"
                 judge = None
     elif judge_model:
-        if provider_spec is not None and not args.judge_api_url:
+        if provider_spec is not None and not live_judge_api_url:
             record_conflict = (
                 record_conflict
                 or "when evaluating a commercial API --provider with an LLM judge, pass --judge-api-url explicitly "
@@ -24012,14 +24025,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             )
             judge = {"models": [{"model_id": judge_model, "api_url": None}]}
         else:
-            sanitized_judge_url = (
-                sanitize_url_without_credentials(args.judge_api_url)
-                if args.judge_api_url
-                else effective_endpoint
-            )
-            judge = {"models": [{"model_id": judge_model, "api_url": sanitized_judge_url}]}
+            judge_url = live_judge_api_url if live_judge_api_url else live_endpoint
+            judge = {"models": [{"model_id": judge_model, "api_url": judge_url}]}
     persisted_judge = sanitize_judge_record(judge)
-    judge_secrets = extract_secret_values_from_judge(judge)
+    record_extra_secrets = list(dict.fromkeys([
+        *extract_url_credentials(endpoint_arg),
+        *extract_url_credentials(judge_api_url_arg),
+        *extract_secret_values_from_judge(judge),
+    ]))
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -24150,7 +24163,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 record_conflict
                 or f"--repeats is supported only by the evalscope runner, not {args.runner!r} (issue #920)"
             )
-    record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
+    record = {"runner": args.runner, "endpoint": safe_endpoint, "tasks": tasks, "server": server,
               "judge": persisted_judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
               "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
               "eval_batch_size": args.eval_batch_size,
@@ -24391,7 +24404,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     verify_server_context_length(
                         resolved_profile,
                         server,
-                        endpoint=args.endpoint,
+                        endpoint=safe_endpoint,
                         served_model_id=served,
                         fetch_models=live_server_model_entries,
                         fetch_props=live_server_props,
@@ -24587,7 +24600,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
                 record["reasoning_effort"] = dict(effort_spec)
         extra_agentic_profile = {"eval_profile": eval_profile_record} if eval_profile_record is not None else {}
-        result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
+        result = run_agentic(args.runner, live_endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed,
                              gen_kwargs=effective_gen_kwargs,
@@ -24613,7 +24626,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             resp_identity = verify_response_model_id(served, result.get("response_model"))
             provider_record = make_reference_provider_record(
                 provider=provider_spec["name"],
-                endpoint=args.endpoint,
+                endpoint=safe_endpoint,
                 model_id=served,
                 pinned_info=pinned_info or {"pinned": False, "read_as": "unknown"},
                 response_identity=resp_identity,
@@ -24626,19 +24639,19 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             record["provider_record"] = provider_record
             record["model_identity"] = {**resp_identity, "pinned": (pinned_info or {}).get("pinned")}
             record["api_failures"] = result.get("api_failures")
-            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=judge_secrets)
+            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=record_extra_secrets)
             if resp_identity.get("matched") is False:
                 raise RuntimeError(resp_identity["read_as"])
         else:
-            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=judge_secrets)
+            assert_no_secrets_in_record(record, environ=provider_env, extra_secrets=record_extra_secrets)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
-        err_text = sanitize_secret_text(str(exc), environ=provider_env, extra_secrets=judge_secrets)
+        err_text = sanitize_secret_text(str(exc), environ=provider_env, extra_secrets=record_extra_secrets)
         assert_no_secrets_in_record(
             {"error": err_text, **record},
             environ=provider_env,
-            extra_secrets=judge_secrets,
+            extra_secrets=record_extra_secrets,
         )
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=err_text, **record)
         print(f"AGENTIC: {err_text} (issue #15)", file=sys.stderr)
@@ -24658,6 +24671,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         payload = json.loads(harness_record.read_text(encoding="utf-8"))
         if "judge" in payload:
             payload["judge"] = sanitize_judge_record(payload["judge"], environ=provider_env)
+        if isinstance(payload.get("model_endpoint"), str):
+            payload["model_endpoint"] = sanitize_url_without_credentials(payload["model_endpoint"])
         payload.update(record_id=record_id, side=side)
         if provider_spec is not None:
             payload.update(
@@ -24669,7 +24684,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             )
             if thinking_budget is not None:
                 payload["thinking_budget"] = int(thinking_budget)
-        assert_no_secrets_in_record(payload, environ=provider_env, extra_secrets=judge_secrets)
+        assert_no_secrets_in_record(payload, environ=provider_env, extra_secrets=record_extra_secrets)
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_text(text, encoding="utf-8")
@@ -24707,7 +24722,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               + (f"Took {took} s" if took is not None else
                  f"This call took {result.get('elapsed_seconds_this_call')} s; the job's whole time is not known")
               + (f"; all of it would take about {estimate / 3600:.1f} h (an estimate)" if estimate else ""))
-    print(f"agentic: {args.runner} against {args.endpoint} "
+    print(f"agentic: {args.runner} against {safe_endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
     checks = result.get("checks") or {}
@@ -24729,7 +24744,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             judge_display = (
                 json.dumps(persisted_judge, ensure_ascii=False, sort_keys=True)
                 if judge_model and str(judge_model).strip().startswith("{")
-                else sanitize_secret_text(str(judge_model or "not named"), environ=provider_env, extra_secrets=judge_secrets)
+                else sanitize_secret_text(str(judge_model or "not named"), environ=provider_env, extra_secrets=record_extra_secrets)
             )
             print(f"judge: {judge_display} version "
                   f"{result.get('judge_version') or 'not named by the run'}")

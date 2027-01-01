@@ -1927,7 +1927,10 @@ def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: d
                            agent_kwargs: dict[str, Any] | None,
                            eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    out: dict[str, Any] = {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+    from ..api_provider import sanitize_url_without_credentials
+
+    safe_endpoint = sanitize_url_without_credentials(model_endpoint) if isinstance(model_endpoint, str) else model_endpoint
+    out: dict[str, Any] = {"endpoint": safe_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
                            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
                            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
     if eval_profile is not None:
@@ -1967,6 +1970,11 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
+    from ..api_provider import sanitize_url_without_credentials
+
+    job_base_url = job_agent.get("base_url")
+    safe_job_url = sanitize_url_without_credentials(job_base_url) if isinstance(job_base_url, str) else job_base_url
+    safe_call_url = sanitize_url_without_credentials(model_endpoint) if isinstance(model_endpoint, str) else model_endpoint
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
         ("dataset", dataset.get("name") if len(datasets) == 1 else [d.get("name") for d in datasets],
@@ -1980,7 +1988,7 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
         ("tasks excluded", dataset.get("exclude_task_names") or None, None),
         ("tasks counted", dataset.get("n_tasks"), None),
         ("model", job_agent.get("model_name"), model_name),
-        ("endpoint", job_agent.get("base_url"), model_endpoint),
+        ("endpoint", safe_job_url, safe_call_url),
         ("agent kwargs", job_agent.get("kwargs") or {},
          {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
     ]
@@ -2707,12 +2715,15 @@ def run_agentic(
     from ..api_provider import (
         assert_no_secrets_in_record,
         extract_secret_values_from_judge,
+        extract_url_credentials,
         sanitize_judge_record,
         sanitize_secret_text,
         sanitize_url_without_credentials,
     )
 
     judge_secrets = extract_secret_values_from_judge(judge)
+    endpoint_secrets = extract_url_credentials(model_endpoint)
+    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets]))
     persisted_judge = sanitize_judge_record(judge)
     safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
 
@@ -2788,7 +2799,7 @@ def run_agentic(
                     safe_stderr = sanitize_secret_text(
                         (getattr(rep_proc, "stderr", "") or "")[-4000:],
                         environ=launch_env,
-                        extra_secrets=judge_secrets,
+                        extra_secrets=extra_secrets,
                     )
                     if provider is not None:
                         api_fail = classify_api_failures(
@@ -2810,7 +2821,7 @@ def run_agentic(
                 if rep_eval_type is not None and rep_eval_type != EVALSCOPE_EVAL_TYPE:
                     raise RuntimeError(
                         f"evalscope repeat {rep_idx}/{repeats} answered through "
-                        f"{rep_eval_type or 'a backend its config does not name'}, not the server at {model_endpoint} "
+                        f"{rep_eval_type or 'a backend its config does not name'}, not the server at {safe_model_endpoint} "
                         f"({EVALSCOPE_EVAL_TYPE}), so the run measured no model and nothing is recorded "
                         "(issues #667, #920)"
                     )
@@ -2840,7 +2851,7 @@ def run_agentic(
                 safe_stderr = sanitize_secret_text(
                     (getattr(proc, "stderr", "") or "")[-4000:],
                     environ=launch_env,
-                    extra_secrets=judge_secrets,
+                    extra_secrets=extra_secrets,
                 )
                 if provider is not None:
                     api_fail = classify_api_failures(
@@ -2996,7 +3007,7 @@ def run_agentic(
                     if answered_through is not None and answered_through != EVALSCOPE_EVAL_TYPE:
                         raise RuntimeError(
                             f"evalscope answered through {answered_through or 'a backend its config does not name'}, not "
-                            f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
+                            f"the server at {safe_model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
                             "nothing is recorded (issue #667)")
                     result["answered_through"] = answered_through
                 if effective_ct_kwargs is not None:
@@ -3195,7 +3206,7 @@ def run_agentic(
                 )
             if len(resp_models) == 1:
                 result["response_model"] = next(iter(resp_models))
-            assert_no_secrets_in_record(result, environ=launch_env)
+            assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=extra_secrets)
             if api_fail["all_failed"]:
                 raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
         elif isinstance(server, dict):
@@ -3207,7 +3218,7 @@ def run_agentic(
                 result["vllm_determinism"] = inspect_vllm_cli_args(srv_args)
         if eval_profile is not None:
             result["eval_profile"] = copy.deepcopy(eval_profile)
-        assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=judge_secrets)
+        assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=extra_secrets)
 
         # Promote staged repeat outputs ONLY after every repeat and every validation check has passed, so a failed
         # or interrupted run never displaces or corrupts existing evidence (issue #920).

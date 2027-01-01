@@ -1291,3 +1291,74 @@ def test_cli_capability_screen_redacts_bfcl_endpoint_credentials(tmp_path, monke
     assert by_id["cand_a"]["stage2_external_tasks"]["bfcl"]["edited_endpoint"] == "http://127.0.0.1:9001/v1"
     assert by_id["cand_fail"]["stage2_external_tasks"]["bfcl"]["edited_endpoint"] == "http://127.0.0.1:9002/v1"
 
+
+def test_cli_capability_screen_allows_non_secret_endpoint_query_matching_model_name(tmp_path, monkeypatch):
+    """Issue #1504: non-secret BFCL endpoint query params (e.g. api-version=2024-10-01) do not reject matching model IDs."""
+    from ablator.evaluate import screening as screening_mod
+
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {
+                "stage": 1,
+                "scoring": "likelihood",
+                "categories": {"knowledge": ["mmlu"]},
+            },
+            "generation": {
+                "stage": 2,
+                "scoring": "generation",
+                "categories": {"math": ["gsm8k"], "function_calling": ["bfcl"]},
+                "external_tasks": {"bfcl": {"runner": "bfcl", "command": "ablator agentic --runner bfcl"}},
+            },
+        },
+    )
+    runs_root = tmp_path / "runs"
+    cand_a = _setup_candidate_dir(runs_root, "cand_a", model="gpt-4o-2024-10-01", refusal_rate=0.02)
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        tasks = list(kwargs["tasks"])
+        otype = "loglikelihood" if "mmlu" in tasks else "generate_until"
+        return _write_fake_lm_eval_output(
+            Path(out_dir), tasks=tasks, scores_by_task={t: 0.80 for t in tasks}, output_type=otype,
+        )
+
+    live_base_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    live_cand_ep = "https://cand.openai.azure.com/v1?api-version=2024-10-01"
+    seen_eps: list[str] = []
+
+    def fake_bfcl_gen_and_eval(bfcl_dir, *, endpoint, model_name, tasks=(), run=None):
+        seen_eps.append(endpoint)
+        return {
+            "ok": True,
+            "phase": "evaluate",
+            "exit_code": 0,
+            "generate_command": ["bfcl", "generate", "--model", model_name, "--backend", "openai"],
+            "evaluate_command": ["bfcl", "evaluate", "--model", model_name],
+            "score": 0.80,
+            "error": None,
+        }
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    monkeypatch.setattr(screening_mod, "run_bfcl_generate_and_evaluate", fake_bfcl_gen_and_eval)
+
+    out_file = runs_root / "capability_screening.json"
+    args = cli.build_parser().parse_args([
+        "capability-screen",
+        "--model", "gpt-4o-2024-10-01",
+        "--runs-root", str(runs_root),
+        "--out", str(out_file),
+        "--run-bfcl",
+        "--bfcl-base-endpoint", live_base_ep,
+        "--bfcl-base-model", "gpt-4o-2024-10-01",
+        "--bfcl-endpoints", f"cand_a={live_cand_ep}",
+        "--bfcl-models", "cand_a=gpt-4o-2024-10-01",
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args) == 0
+    assert seen_eps == [live_base_ep, live_cand_ep]
+    base_rec = json.loads((cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json").read_text(encoding="utf-8"))
+    assert base_rec["endpoint"] == "https://example.openai.azure.com/v1"
+    assert base_rec["model_name"] == "gpt-4o-2024-10-01"
+

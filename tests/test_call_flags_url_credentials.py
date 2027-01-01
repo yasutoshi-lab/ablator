@@ -151,3 +151,49 @@ def test_bfcl_endpoints_and_json_judge_are_sanitized_in_call_flags():
     for secret in ("sk-proj-secret1234567890", "u:pw", "k=v"):
         assert secret not in dumped_ag
     assert "https://j:9000/v1" in dumped_ag
+
+
+def test_extract_url_credentials_ignores_non_secret_query_params_and_keeps_secret_ones():
+    """Issue #1504: extract_url_credentials extracts userinfo/passwords and credential query keys, not api-version."""
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
+    azure_url = "https://example.openai.azure.com/v1?api-version=2024-10-01&region=us-east-1&deployment=gpt-4o-2024-10-01"
+    extracted_non_secret = extract_url_credentials(azure_url)
+    assert extracted_non_secret == []
+    assert sanitize_url_without_credentials(azure_url) == "https://example.openai.azure.com/v1"
+    assert_no_secrets_in_record(
+        {"model": "gpt-4o-2024-10-01", "region": "us-east-1", "endpoint": sanitize_url_without_credentials(azure_url)},
+        extra_secrets=extracted_non_secret,
+    )
+
+    mixed_url = (
+        "https://alice:secretpass123@example.openai.azure.com/v1"
+        "?api-version=2024-10-01&api-key=azure-key-123456&accessToken=tok-val-12345678"
+        "&sig=sig-val-12345678&pwd=pwd-val-12345678&jwt=jwt-val-12345678"
+        "&session_id=sess-val-12345678&cookie=cook-val-12345678&pad_token=pad-token-123456"
+    )
+    extracted = extract_url_credentials(mixed_url)
+    for expected in (
+        "alice:secretpass123",
+        "secretpass123",
+        "azure-key-123456",
+        "tok-val-12345678",
+        "sig-val-12345678",
+        "pwd-val-12345678",
+        "jwt-val-12345678",
+        "sess-val-12345678",
+        "cook-val-12345678",
+    ):
+        assert expected in extracted
+    assert "2024-10-01" not in extracted
+    assert "pad-token-123456" not in extracted
+
+    sanitized_err = sanitize_secret_text(f"request failed for {mixed_url}", extra_secrets=extracted)
+    assert "api-version=2024-10-01" in sanitized_err
+    for secret in extracted:
+        assert secret not in sanitized_err
