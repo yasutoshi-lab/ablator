@@ -93,7 +93,6 @@ class BaseReadings:
     last_logits: dict[tuple, torch.Tensor] = field(default_factory=dict)
     values: dict[tuple, Any] = field(default_factory=dict)
     by_mode: dict[str, dict[str, Any]] = field(default_factory=dict)
-    source_batch_sizes: dict[str, int] = field(default_factory=dict)
     served: dict[str, int] = field(default_factory=lambda: {"generations": 0, "last_logits": 0, "values": 0})
     device: str | None = None
     released: bool = False
@@ -111,8 +110,7 @@ class BaseReadings:
                          "values": len(self.values)},
                 "served": dict(self.served), "base_released_before_the_edited_side": self.released,
                 **({"base_reused_in_place": True} if self.reused_in_place else {}),
-                **({"by_mode": dict(self.by_mode)} if self.by_mode else {}),
-                **({"restored_source_batch_sizes": dict(self.source_batch_sizes)} if self.source_batch_sizes else {})}
+                **({"by_mode": dict(self.by_mode)} if self.by_mode else {})}
 
 
 def resident_record() -> dict[str, Any]:

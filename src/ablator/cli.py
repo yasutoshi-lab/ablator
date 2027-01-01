@@ -9334,8 +9334,9 @@ def _cmd_edit_body(
                 pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(int(gen_record["used"]))
                 if pruned_cp:
                     print(
-                        f"cleared trial checkpoints measured at incompatible batch_size (> {gen_record['used']}): "
-                        f"{pruned_cp}; preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492)"
+                        f"cleared trial checkpoints measured at incompatible batch_size "
+                        f"(for --batch-size {gen_record['used']}): {pruned_cp}; "
+                        f"preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492)"
                     )
             print(
                 f"resuming edit from checkpoints in {checkpoint_store.root}: "
@@ -9395,8 +9396,16 @@ def _cmd_edit_body(
             p1_search = _make_search(edit_stage="base_reading")
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
-                p1_search.read_base_first(RecordingBase(model, readings), kl_only=True)
+                rec_base = RecordingBase(model, readings)
+                p1_search.read_base_first(rec_base, kl_only=True)
                 p1_search.restore_phase1_state(phase1_restored_state, base_readings=readings)
+                if p1_search.phase1_capability_batch_size_mismatch(phase1_restored_state):
+                    # Recompute capability baselines at the new batch_size before releasing the base model so
+                    # base vs edited NLL comparisons always share the exact same batch size/padding (Codex R2 P1).
+                    phase1_restored_state = p1_search.recompute_phase1_capability_baselines(
+                        rec_base, base_readings=readings
+                    )
+                    checkpoint_store.save_phase("1", phase1_restored_state)
                 print(
                     f"Phase 1 (base_reading) restored from checkpoint; recomputed {len(readings.last_logits)} "
                     f"KL batches (issue #1383)"
@@ -9415,6 +9424,9 @@ def _cmd_edit_body(
             base_reading_record = resident_record()
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
+                p1_res_check = _make_search(edit_stage="base_reading")
+                if p1_res_check.phase1_capability_batch_size_mismatch(phase1_restored_state):
+                    phase1_restored_state = p1_res_check.strip_phase1_capability_baselines(phase1_restored_state)
             else:
                 p1_res_search = _make_search(edit_stage="base_reading")
                 p1_res_search.base_model = base_model

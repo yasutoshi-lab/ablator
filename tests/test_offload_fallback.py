@@ -1138,26 +1138,73 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     assert store.load_progress("3a-stage-1") is None
     assert store.completed_phases() == ["1"]
 
-    # Phase 1 restore aliases capability_scores across 64 -> 32 and records original measurement batch size
-    # transparently in BaseReadings.record() (Claude R1 P2 #2).
+    # Phase 1 restore detects capability baseline batch_size mismatch (64 -> 32) and recomputes capability
+    # baselines at the new batch_size instead of aliasing mismatched batch padding (Codex R2 P1).
     prompts = ["p1", "p2"]
     k64 = prompts_key("capability_scores", prompts, 128, 64)
     k32 = prompts_key("capability_scores", prompts, 128, 32)
+    old_p1 = {
+        "batch_size": 64,
+        "capability_refs": [[1, 2], [3, 4]],
+        "capability_scores": [[1.5, 4], [2.0, 5]],
+        "base_readings_values": [{"key": list(k64), "value": [[[1.5, 4], [2.0, 5]], {"eos": 2}]}],
+    }
     readings = BaseReadings()
-    search_stub = types.SimpleNamespace(
-        batch_size=32, max_new_tokens=128, model=None, base_model=None,
-        benign=types.SimpleNamespace(prompts=[]),
-        _quality_reader=lambda: None,
-        _multimode_modes=lambda: [],
-    )
-    StrengthSearch.restore_phase1_state(
-        search_stub,
-        {"base_readings_values": [{"key": list(k64), "value": [[[1.5, 4], [2.0, 5]], {"eos": 2}]}]},
-        base_readings=readings,
-    )
+    recomputed_at: list[int] = []
+
+    class _CapSearchStub:
+        batch_size = 32
+        max_new_tokens = 128
+        explore_budget = None
+        capability = types.SimpleNamespace(prompts=prompts)
+        model = None
+        base_model = None
+        tokenizer = None
+        benign = types.SimpleNamespace(prompts=[])
+        _base_quality_ref = None
+        _base_deg_rate = None
+        _capability_refs = None
+        _capability_scores = None
+        _base_capability_nll = None
+        _scored_stop: dict = {}
+
+        def _quality_reader(self):
+            return None
+
+        def _is_multimode(self):
+            return False
+
+        def _multimode_modes(self):
+            return []
+
+        def two_stage(self):
+            return False
+
+        def _capability_values(self):
+            recomputed_at.append(self.batch_size)
+            self._capability_refs = [[9, 10], [11, 12]]
+            self._capability_scores = [(1.25, 4), (1.75, 5)]
+            self._scored_stop = {"eos": 2}
+            self.base_model.keep_value(k32, (self._capability_scores, dict(self._scored_stop)))
+            return self._capability_scores
+
+    _CapSearchStub.restore_phase1_state = StrengthSearch.restore_phase1_state
+    _CapSearchStub.export_phase1_state = StrengthSearch.export_phase1_state
+    _CapSearchStub.phase1_capability_batch_size_mismatch = StrengthSearch.phase1_capability_batch_size_mismatch
+    _CapSearchStub.recompute_phase1_capability_baselines = StrengthSearch.recompute_phase1_capability_baselines
+    stub = _CapSearchStub()
+    stub.restore_phase1_state(old_p1, base_readings=readings)
+    assert stub.phase1_capability_batch_size_mismatch(old_p1) is True
+    rec_base = types.SimpleNamespace(keep_value=lambda key, val: readings.values.__setitem__(key, val))
+    updated_p1 = stub.recompute_phase1_capability_baselines(rec_base, base_readings=readings)
+    assert recomputed_at == [32]
+    assert k64 not in readings.values
     scores, stop = BaseReplay(readings).value(k32)
-    assert scores == [(1.5, 4), (2.0, 5)] and stop == {"eos": 2}
-    assert readings.record()["restored_source_batch_sizes"] == {"capability_scores": 64}
+    assert scores == [(1.25, 4), (1.75, 5)] and stop == {"eos": 2}
+    assert updated_p1["batch_size"] == 32
+    assert stub.phase1_capability_batch_size_mismatch(updated_p1) is False
+    stripped = StrengthSearch.strip_phase1_capability_baselines(old_p1)
+    assert stripped["capability_scores"] is None and stripped["capability_refs"] is None
 
     # 4. #1384 fit_layer_gains_halving discards incompatible saved batch_size=64 resume_state when called at 32.
     seen_calls = []
