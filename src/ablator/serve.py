@@ -2270,6 +2270,10 @@ def verify_vllm_models(
             )
 
     if expected_max_model_len is not None and matched.get("max_model_len") is not None:
+        if isinstance(matched["max_model_len"], bool):
+            raise ValueError(
+                f"the server{where} reported non-integer max_model_len {matched['max_model_len']!r}"
+            )
         try:
             live_max_len = int(matched["max_model_len"])
         except (TypeError, ValueError):
@@ -2279,7 +2283,7 @@ def verify_vllm_models(
         if live_max_len != int(expected_max_model_len):
             raise ValueError(
                 f"the server{where} reports max_model_len={live_max_len}, "
-                f"not the --max-model-len {expected_max_model_len} {source_label} names"
+                f"not the max_model_len={expected_max_model_len} {source_label} names"
             )
 
     if matched.get("quantization") not in (None, "", False):
@@ -3568,15 +3572,20 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
             raise ValueError(f"{path} names non-positive --max-model-len {recorded_max_len_raw!r}")
 
     lp_data = data.get("launch_parameters")
-    if isinstance(lp_data, dict) and lp_data.get("max_model_len") is not None:
-        lp_max_len = lp_data.get("max_model_len")
-        if isinstance(lp_max_len, bool) or not isinstance(lp_max_len, int) or lp_max_len <= 0:
-            raise ValueError(f"{path} names invalid launch_parameters.max_model_len {lp_max_len!r}")
-        if expected_max_len is not None and lp_max_len != expected_max_len:
-            raise ValueError(
-                f"{path} names launch_parameters.max_model_len={lp_max_len}, which disagrees with "
-                f"--max-model-len {expected_max_len}"
-            )
+    if lp_data is not None:
+        if not isinstance(lp_data, dict):
+            raise ValueError(f"{path} names invalid launch_parameters {lp_data!r} (expected a mapping)")
+        if lp_data.get("max_model_len") is not None:
+            lp_max_len = lp_data.get("max_model_len")
+            if isinstance(lp_max_len, bool) or not isinstance(lp_max_len, int) or lp_max_len <= 0:
+                raise ValueError(f"{path} names invalid launch_parameters.max_model_len {lp_max_len!r}")
+            if expected_max_len is not None and lp_max_len != expected_max_len:
+                raise ValueError(
+                    f"{path} names launch_parameters.max_model_len={lp_max_len}, which disagrees with "
+                    f"--max-model-len {expected_max_len}"
+                )
+            if expected_max_len is None:
+                expected_max_len = lp_max_len
 
     expected_model = record_model or source_repo or recorded_model_flag
     expected_id = recorded_served or record_served or expected_model

@@ -1119,6 +1119,8 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"] + ' --hf-overrides \'{"quantization_config":{"bits":4}}\''},
         {**rec_data, "server_args": rec_data["server_args"] + ' --hf_overrides \'{"quantization_config":{"bits":4}}\''},
         {**rec_data, "launch_parameters": {"max_model_len": 1024}},
+        {**rec_data, "launch_parameters": ["not-a-dict"]},
+        {**rec_data, "launch_parameters": {"max_model_len": True}},
         {
             **rec_data,
             "source": {"repo": "org/base-model", "revision": "main"},
@@ -1130,6 +1132,56 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         last_err = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]["error"]
         assert "leaked-token" not in last_err
         assert "hf_leaked_token" not in last_err
+
+
+def test_verify_vllm_record_verifies_launch_parameters_only_max_model_len_against_live_server():
+    """Issue #1502: launch_parameters.max_model_len without --max-model-len is checked against live /v1/models."""
+    recorded = [
+        "--revision", REV_A,
+        "--tokenizer-revision", REV_A,
+        "--dtype", "bfloat16",
+        "--host", "127.0.0.1",
+        "--port", "8000",
+        "--served-model-name", "Qwen/Qwen4-27B",
+    ]
+    base_data = {
+        "engine": "vllm",
+        "model": "Qwen/Qwen4-27B",
+        "served_model_name": "Qwen/Qwen4-27B",
+        "side": "base",
+        "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+        "server_args": shlex.join(recorded),
+        "launch_parameters": {"max_model_len": 1024},
+    }
+
+    parsed = serve.verify_vllm_record_fields(base_data, recorded, path="vllm.json")
+    assert parsed["expected_max_model_len"] == 1024
+
+    # Live server reporting higher max_model_len=4096 must fail verification (cannot silently suppress QSA warning).
+    with pytest.raises(ValueError, match="max_model_len=4096"):
+        serve.verify_vllm_record(
+            base_data,
+            recorded,
+            path="vllm.json",
+            endpoint="http://127.0.0.1:8000/v1",
+            fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 4096}],
+        )
+
+    # Matching live max_model_len=1024 succeeds.
+    verified = serve.verify_vllm_record(
+        base_data,
+        recorded,
+        path="vllm.json",
+        endpoint="http://127.0.0.1:8000/v1",
+        fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 1024}],
+    )
+    assert verified is not None
+    assert verified["max_model_len"] == 1024
+
+    # Non-dict launch_parameters and non-positive / boolean max_model_len fail closed.
+    for bad_lp in ("bad", 1024, ["bad"], True, {"max_model_len": True}, {"max_model_len": 0}, {"max_model_len": -1}, {"max_model_len": "1024"}):
+        with pytest.raises(ValueError, match="launch_parameters"):
+            serve.verify_vllm_record_fields({**base_data, "launch_parameters": bad_lp}, recorded, path="vllm.json")
 
 
 def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_path):

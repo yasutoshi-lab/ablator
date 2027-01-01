@@ -1077,7 +1077,7 @@ def test_read_server_record_preserves_launch_parameters_for_agentic_qsa_audit(tm
     assert qsa["nondeterministic_risk"] is True
     assert qsa["warning"] is not None
 
-    # Also verify launch_parameters-only max_model_len (when server_args omits --max-model-len) is preserved
+    # Also verify launch_parameters-only max_model_len (when server_args omits --max-model-len) is verified against live server
     rec_lp_only = tmp_path / "vllm_qsa_lp_only.json"
     rec_lp_only.write_text(
         json.dumps({
@@ -1095,6 +1095,42 @@ def test_read_server_record_preserves_launch_parameters_for_agentic_qsa_audit(tm
             "launch_parameters": {"max_model_len": 2052},
         }),
         encoding="utf-8",
+    )
+    # Live server still reports 4096 != launch_parameters.max_model_len=2052 -> refused fail-closed
+    assert cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_lp_only),
+    ]) == 1
+
+    # Stale low launch_parameters.max_model_len=1024 against live 4096 must also be refused (cannot suppress QSA warning)
+    rec_lp_stale_low = tmp_path / "vllm_qsa_lp_stale_low.json"
+    rec_lp_stale_low.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "version": "0.35.0",
+            "model": "Qwen/Qwen4-27B",
+            "served_model_name": "Qwen/Qwen4-27B",
+            "side": "base",
+            "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+            "process": {"pid": 4242, "start_ticks": 777},
+            "server_args": (
+                f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+                "--host 127.0.0.1 --port 8000 --served-model-name Qwen/Qwen4-27B"
+            ),
+            "launch_parameters": {"max_model_len": 1024},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_lp_stale_low),
+    ]) == 1
+
+    # Once live server matches launch_parameters.max_model_len=2052, it succeeds and records QSA risk
+    monkeypatch.setattr(
+        cli,
+        "live_server_model_entries",
+        lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 2052}],
     )
     assert cli.main([
         "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
