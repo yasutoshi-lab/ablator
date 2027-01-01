@@ -9,6 +9,8 @@ halved) never reaches here.
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -168,6 +170,60 @@ def _host_mem_total_bytes(meminfo: str = "/proc/meminfo") -> int | None:
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _host_swap_free_bytes(meminfo: str = "/proc/meminfo") -> int | None:
+    try:
+        with open(meminfo, encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("SwapFree:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _cgroup_swap_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup") -> int | None:
+    """Smallest finite swap allowance left on the cgroup v2 hierarchy, or None when swap is unbounded ('max')."""
+    try:
+        with open(proc_cgroup, encoding="ascii") as fh:
+            rel = next((ln.strip().split("::", 1)[1] for ln in fh if ln.startswith("0::")), None)
+    except OSError:
+        return None
+    if rel is None:
+        return None
+    parts = [p for p in rel.split("/") if p]
+    smallest = None
+    for depth in range(len(parts), -1, -1):
+        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        try:
+            with open(base + "/memory.swap.max", encoding="ascii") as fh:
+                cap = fh.read().strip()
+            if cap == "max":
+                continue
+            cap_int = int(cap)
+            if cap_int <= 0:
+                return 0
+            with open(base + "/memory.swap.current", encoding="ascii") as fh:
+                used = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        left = max(cap_int - used, 0)
+        smallest = left if smallest is None else min(smallest, left)
+    return smallest
+
+
+def _available_swap_bytes() -> int:
+    """Usable swap headroom bounded by host SwapFree and any finite cgroup v2 memory.swap.max (Codex R7 P2)."""
+    host_swap = _host_swap_free_bytes()
+    cg_swap = _cgroup_swap_bytes_left()
+    if host_swap is None and cg_swap is None:
+        return 0
+    if host_swap is None:
+        return max(0, int(cg_swap or 0))
+    if cg_swap is None:
+        return max(0, int(host_swap))
+    return max(0, min(int(host_swap), int(cg_swap)))
 
 
 def ram_limit_info() -> dict[str, object]:
@@ -366,11 +422,13 @@ def check_offload_ram_budget(
     phase: str | None = None,
     run_dir: str | None = None,
     allow_disk_offload: bool | None = None,
+    allow_swap: bool | None = None,
+    swap_free_bytes: int | None = None,
 ) -> dict[str, object]:
     """Verify offloaded weights + working buffer fit inside the active RAM limit without auto-raising (issue #1488).
 
-    Raises `RamLimitExceeded` when the offload would overflow the active RAM limit or spill past the RAM-bounded
-    CPU budget while disk offload is disabled.
+    Raises `RamLimitExceeded` when the offload would overflow the active RAM limit (plus available swap when
+    `--allow-ram-swap` is enabled) or spill past the RAM-bounded CPU budget while disk offload is disabled.
     """
     info = ram_limit_info()
     eff_limit = limit_bytes if limit_bytes is not None else info["limit_bytes"]
@@ -381,6 +439,11 @@ def check_offload_ram_budget(
         return {"checked": False, "reason": "disk_offload_allowed"}
     if model_bytes <= 0:
         return {"checked": False, "reason": "unknown_model_bytes"}
+
+    swap_ok = bool(info["swap_allowed"]) if allow_swap is None else bool(allow_swap)
+    swap_headroom = (
+        max(0, int(swap_free_bytes)) if swap_free_bytes is not None else _available_swap_bytes()
+    ) if swap_ok else 0
 
     gpu_budget = max(0, int(gpu_budget_bytes))
     forced_cpu = max(0, min(int(forced_cpu_bytes), int(model_bytes)))
@@ -411,14 +474,21 @@ def check_offload_ram_budget(
     eff_total = effective_total_bytes if effective_total_bytes is not None else info["effective_total_bytes"]
     host_total = total_ram_bytes if total_ram_bytes is not None else info["total_bytes"]
 
-    exceeds_limit = required_bytes > eff_limit
+    effective_capacity = eff_limit + swap_headroom
+    exceeds_limit = required_bytes > effective_capacity
     exceeds_cpu_budget = cpu_budget_bytes is not None and offload_weight_bytes > max(0, int(cpu_budget_bytes))
     if exceeds_limit or exceeds_cpu_budget:
         if exceeds_limit:
-            reason = (
-                f"offloaded weights + working buffer ({_fmt_gib(required_bytes)}) exceed active RAM limit "
-                f"({_fmt_gib(eff_limit)})"
-            )
+            if swap_headroom > 0:
+                reason = (
+                    f"offloaded weights + working buffer ({_fmt_gib(required_bytes)}) exceed active RAM limit "
+                    f"+ available swap ({_fmt_gib(eff_limit)} + {_fmt_gib(swap_headroom)} = {_fmt_gib(effective_capacity)})"
+                )
+            else:
+                reason = (
+                    f"offloaded weights + working buffer ({_fmt_gib(required_bytes)}) exceed active RAM limit "
+                    f"({_fmt_gib(eff_limit)})"
+                )
         else:
             reason = (
                 f"offloaded weights ({_fmt_gib(offload_weight_bytes)}) exceed CPU offload weight budget "
@@ -569,16 +639,20 @@ def estimate_model_weight_bytes(
                     idx_data = None
 
             # 2a. Parse safetensors JSON headers directly (exact numel * target elem_size, independent of disk dtype).
+            #     Do NOT call resolve() on the shard itself because HF cache snapshots symlink into ../../blobs/
+            #     (Claude R7 P2); reject path separators / traversal components directly instead.
             shard_paths: list[Path] = []
-            resolved_root = src_path.resolve()
             weight_map = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
             if isinstance(weight_map, dict) and weight_map:
                 names = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and v})
                 cand_paths: list[Path] = []
                 all_present = True
                 for name in names:
-                    p = (src_path / name).resolve()
-                    if p.parent == resolved_root and p.is_file():
+                    if Path(name).name != name or name in {".", ".."}:
+                        all_present = False
+                        break
+                    p = src_path / name
+                    if p.is_file():
                         cand_paths.append(p)
                     else:
                         all_present = False
@@ -1016,6 +1090,8 @@ def _host_bytes_free() -> int | None:
     for left in (_cgroup_bytes_left(), _cgroup_v1_bytes_left(), ram_limit_bytes()):
         if left is not None:
             free = left if free is None else min(free, left)
+    if free is not None and ram_limit_info()["swap_allowed"] is True:
+        free += _available_swap_bytes()
     return free
 
 

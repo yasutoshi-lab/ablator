@@ -759,6 +759,49 @@ def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
     hdr = json.dumps({"w": {"dtype": "F32", "shape": [1024, 1024], "data_offsets": [0, 4 * 1024 * 1024]}}).encode()
     (fp32_st_dir / "model.safetensors").write_bytes(_struct.pack("<Q", len(hdr)) + hdr)
     assert cuda_oom.estimate_model_weight_bytes(fp32_st_dir, dtype=torch.bfloat16) == 2 * 1024 * 1024
+
+    # HF cache snapshot layout with symlinked shards into ../../blobs/ must still resolve headers (Claude R7 P2).
+    blobs_dir = tmp_path / "hf_cache" / "blobs"
+    snap_dir = tmp_path / "hf_cache" / "snapshots" / "rev1"
+    blobs_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    blob_file = blobs_dir / "deadbeef"
+    blob_file.write_bytes(_struct.pack("<Q", len(hdr)) + hdr)
+    (snap_dir / "model-00001-of-00001.safetensors").symlink_to(blob_file)
+    (snap_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 4 * 1024 * 1024}, "weight_map": {"w": "model-00001-of-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert cuda_oom.estimate_model_weight_bytes(snap_dir, dtype=torch.bfloat16) == 2 * 1024 * 1024
+
+    # --allow-ram-swap accounts for available swap headroom in preflight checks and host CPU budget (Codex R7 P2).
+    swap_ok = cuda_oom.check_offload_ram_budget(
+        model_bytes=50 * GIB,
+        gpu_budget_bytes=0,
+        limit_bytes=40 * GIB,
+        total_ram_bytes=48 * GIB,
+        effective_total_bytes=48 * GIB,
+        current_cgroup_used=0,
+        is_offload=False,
+        allow_disk_offload=False,
+        allow_swap=True,
+        swap_free_bytes=20 * GIB,
+    )
+    assert swap_ok["fits"] is True
+    with pytest.raises(cuda_oom.RamLimitExceeded) as exc_swap:
+        cuda_oom.check_offload_ram_budget(
+            model_bytes=70 * GIB,
+            gpu_budget_bytes=0,
+            limit_bytes=40 * GIB,
+            total_ram_bytes=48 * GIB,
+            effective_total_bytes=48 * GIB,
+            current_cgroup_used=0,
+            is_offload=False,
+            allow_disk_offload=False,
+            allow_swap=True,
+            swap_free_bytes=20 * GIB,
+        )
+    assert "available swap" in str(exc_swap.value)
     cli_env = _clean_ram_env()
     cli_env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
     cli_env[cuda_oom.RAM_LIMIT_BYTES_ENV] = str(40 * GIB)
