@@ -1171,8 +1171,8 @@ def test_scrub_retained_config_preserves_file_permissions(tmp_path: Path, file_m
 
     old_umask = os.umask(0o022)
     try:
-        assert cap_mod._scrub_retained_config_file(json_cfg) is True
-        assert cap_mod._scrub_retained_config_file(yaml_cfg) is True
+        assert cap_mod._scrub_retained_config_file(json_cfg) == "scrubbed"
+        assert cap_mod._scrub_retained_config_file(yaml_cfg) == "scrubbed"
     finally:
         os.umask(old_umask)
 
@@ -1474,3 +1474,183 @@ def test_agentic_failure_redacts_short_credentials_without_mangling_prose(monkey
     assert "token tk9900" in err_text
     assert "matrix x9 scale" in err_text
     assert "http://127.0.0.1:8000/v1" in err_text
+
+
+@pytest.mark.parametrize(
+    ("runner", "rel_path", "payload"),
+    [
+        (
+            "harbor",
+            "2026-12-23__09-00-00/config.json",
+            b'{"agents": [{"kwargs": {"api_key": "custom-secret"}}',
+        ),
+        (
+            "evalscope",
+            "20261223_090000/configs/task_config.yaml",
+            b"api_key: custom-secret\n  broken: [\n",
+        ),
+        (
+            "evalscope",
+            "20261223_090000/configs/task_config.yaml",
+            b"api_key:custom-secret\n",
+        ),
+        (
+            "evalscope",
+            "20261223_090000/configs/task_config.json",
+            b'\xff\xfe{"api_key": "custom-secret"}',
+        ),
+    ],
+)
+def test_scrub_retained_harness_configs_removes_malformed_or_non_utf8_files(
+    tmp_path: Path, runner: str, rel_path: str, payload: bytes,
+):
+    """Issue #1504 round 6: malformed, non-structured, or non-UTF-8 retained harness configs are
+    unlinked immediately rather than retained with unscrubbed credentials."""
+    from ablator.evaluate import capability as cap_mod
+
+    target = tmp_path / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+
+    removed = cap_mod._scrub_retained_harness_configs(tmp_path, runner=runner)
+    assert removed == [target]
+    assert not target.exists()
+
+
+def test_scrub_retained_config_file_fails_closed_on_unreadable_file(tmp_path: Path):
+    """Issue #1504 round 6: an unreadable retained config file is removed rather than silently kept."""
+    import os
+
+    from ablator.evaluate import capability as cap_mod
+
+    if os.geteuid() == 0:
+        pytest.skip("chmod 000 remains readable under root")
+
+    target = tmp_path / "config.json"
+    target.write_text('{"api_key": "custom-secret"}', encoding="utf-8")
+    os.chmod(target, 0o000)
+    try:
+        removed = cap_mod._scrub_retained_harness_configs(tmp_path, runner="harbor")
+        assert removed == [target]
+        assert not target.exists()
+    finally:
+        if target.exists():
+            os.chmod(target, 0o600)
+
+
+def test_run_agentic_fails_closed_on_malformed_retained_configs(monkeypatch, tmp_path: Path):
+    """Issue #1504 round 6: run_agentic removes malformed retained Harbor/EvalScope configs on both
+    zero and non-zero exits, fails closed on exit 0, and propagates original errors on non-zero exits."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "1.0.0", "command": name, "read_from": "test"},
+    )
+
+    secret = "custom-secret"
+    server = {"model_id": "fixture", "args": [], "model": "fixture", "revision": None, "model_path": None}
+
+    def _assert_no_secret_on_disk(root: Path) -> None:
+        for p in root.rglob("*"):
+            if p.is_file():
+                assert secret.encode("utf-8") not in p.read_bytes()
+
+    # 1. Harbor truncated config.json containing custom-secret: exit 0 fails closed; non-zero propagates original error.
+    for rc in (0, 2):
+        hb_out = tmp_path / f"harbor_rc_{rc}"
+        stamp = "2026-12-23__10-00-00"
+
+        def fake_harbor(cmd, *, _rc=rc, _stamp=stamp, **kwargs):
+            jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+            job = jobs / _stamp
+            job.mkdir(parents=True, exist_ok=True)
+            (job / "config.json").write_text(
+                '{"agents": [{"kwargs": {"api_key": "custom-secret"}}',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(
+                cmd, _rc, stdout="", stderr=("harbor crashed" if _rc != 0 else ""),
+            )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            cap_mod.run_agentic(
+                "harbor",
+                "http://127.0.0.1:8000/v1",
+                hb_out,
+                tasks=["terminal_bench"],
+                model_name="fixture",
+                agent={"name": "terminus-2"},
+                environment={"type": "docker"},
+                n_attempts=1,
+                n_concurrent=1,
+                server=server,
+                run=fake_harbor,
+            )
+        err = str(exc_info.value)
+        assert secret not in err
+        assert not (hb_out / stamp / "config.json").exists()
+        assert not (hb_out / "agentic_harbor.json").exists()
+        _assert_no_secret_on_disk(hb_out)
+        if rc == 0:
+            assert "malformed/unreadable retained config/artifact" in err
+            assert f"{stamp}/config.json" in err
+        else:
+            assert "harbor failed (exit 2)" in err
+            assert "harbor crashed" in err
+
+    # 2. EvalScope single-run (broken YAML and invalid UTF-8 bytes) and --repeats: removes file and fails closed.
+    for case_name, raw_bytes, rc, repeats in (
+        ("broken_yaml_ok", b"api_key: custom-secret\n  broken: [\n", 0, None),
+        ("invalid_utf8_ok", b'\xff\xfeapi_key: "custom-secret"\n', 0, None),
+        ("broken_yaml_err", b"api_key: custom-secret\n  broken: [\n", 1, None),
+        ("repeats_broken_yaml_ok", b"api_key: custom-secret\n  broken: [\n", 0, 2),
+    ):
+        es_out = tmp_path / f"evalscope_{case_name}"
+        call_num = {"n": 0}
+
+        def fake_evalscope(cmd, *, _raw=raw_bytes, _rc=rc, _repeats=repeats, _calls=call_num, **kwargs):
+            _calls["n"] += 1
+            work = Path(cmd[cmd.index("--work-dir") + 1])
+            run_sub = work / "20261223_100000"
+            (run_sub / "configs").mkdir(parents=True, exist_ok=True)
+            cfg_path = run_sub / "configs" / "task_config.yaml"
+            if _repeats is None or _calls["n"] == _repeats:
+                cfg_path.write_bytes(_raw)
+            else:
+                cfg_path.write_text("eval_type: openai_api\n", encoding="utf-8")
+            rep_dir = run_sub / "reports" / "fixture"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / "ifbench.json").write_text(
+                json.dumps({"score": 0.9, "metrics": [{"name": "acc", "score": 0.9}]}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(
+                cmd, _rc, stdout="", stderr=("evalscope crashed" if _rc != 0 else ""),
+            )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            cap_mod.run_agentic(
+                "evalscope",
+                "http://127.0.0.1:8000/v1",
+                es_out,
+                tasks=["ifbench"],
+                model_name="fixture",
+                server=server,
+                repeats=repeats,
+                run=fake_evalscope,
+            )
+        err = str(exc_info.value)
+        assert secret not in err
+        assert not list(es_out.rglob("task_config.yaml"))
+        assert not (es_out / "agentic_evalscope.json").exists()
+        _assert_no_secret_on_disk(es_out)
+        if rc == 0:
+            assert "malformed/unreadable retained config/artifact" in err
+            assert "20261223_100000/configs/task_config.yaml" in err
+        else:
+            assert "evalscope failed (exit 1)" in err
+            assert "evalscope crashed" in err

@@ -23,7 +23,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -2350,31 +2350,95 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> 
         raise
 
 
+def _path_still_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _format_malformed_retained_config_error(
+    runner: str,
+    malformed_paths: Sequence[Path],
+    base_dir: Path,
+    *,
+    repeat_context: str | None = None,
+) -> str:
+    """Build a fail-closed error naming only safe relative paths of malformed retained configs (#1504)."""
+    base_resolved = base_dir.resolve()
+
+    def _safe_rel(p: Path) -> str:
+        try:
+            return p.relative_to(base_dir).as_posix()
+        except ValueError:
+            try:
+                return p.resolve().relative_to(base_resolved).as_posix()
+            except (OSError, ValueError):
+                return p.name
+
+    subject = f"{runner} {repeat_context}" if repeat_context else runner
+    still_present = sorted(_safe_rel(p) for p in malformed_paths if _path_still_exists(p))
+    removed = sorted(_safe_rel(p) for p in malformed_paths if not _path_still_exists(p))
+    if still_present and removed:
+        return (
+            f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+            f"safely scrubbed (removed: {', '.join(removed)}; could not remove: {', '.join(still_present)}) "
+            "(issue #1504)"
+        )
+    if still_present:
+        return (
+            f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+            f"safely scrubbed or removed: {', '.join(still_present)} (issue #1504)"
+        )
+    return (
+        f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+        f"safely scrubbed and were removed: {', '.join(removed)} (issue #1504)"
+    )
+
+
 def _scrub_retained_config_file(
     path: Path,
     *,
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
-) -> bool:
-    """Scrub credentials in-place from one retained JSON/YAML harness artifact file (#1504)."""
-    from ..api_provider import sanitize_judge_record, sanitize_secret_text
+) -> Literal["unchanged", "scrubbed", "removed_malformed", "unscrubbable"]:
+    """Scrub credentials in-place from one retained JSON/YAML harness artifact file (#1504).
 
+    Fails closed when a retained config/artifact cannot be decoded, parsed as structured JSON/YAML,
+    or safely rewritten: unlinks the file immediately so arbitrary credentials cannot persist on disk.
+    """
+    from ..api_provider import sanitize_judge_record
+
+    suffix = path.suffix.lower()
+    if suffix not in (".json", ".yaml", ".yml"):
+        return "unchanged"
     if path.is_symlink() or not path.is_file():
-        return False
+        return "unchanged"
+
+    def _fail_closed_remove() -> Literal["removed_malformed", "unscrubbable"]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return "unscrubbable" if _path_still_exists(path) else "removed_malformed"
+        return "removed_malformed"
+
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    suffix = path.suffix.lower()
+    except FileNotFoundError:
+        return "unchanged"
+    except (UnicodeDecodeError, OSError):
+        return _fail_closed_remove()
+
     if suffix == ".json":
         try:
             data = json.loads(raw_text)
-        except json.JSONDecodeError:
-            cleaned_text = sanitize_secret_text(raw_text, environ=environ, extra_secrets=extra_secrets)
-            if cleaned_text != raw_text:
-                _atomic_write_text(path, cleaned_text)
-                return True
-            return False
+        except (json.JSONDecodeError, RecursionError):
+            return _fail_closed_remove()
+        if not isinstance(data, (dict, list)):
+            return _fail_closed_remove()
         scrubbed = sanitize_judge_record(
             data,
             environ=environ,
@@ -2382,32 +2446,37 @@ def _scrub_retained_config_file(
             preserve_non_secret_query=True,
         )
         if scrubbed != data:
-            _atomic_write_text(path, json.dumps(scrubbed, ensure_ascii=False, indent=2))
-            return True
-        return False
-    if suffix in (".yaml", ".yml"):
+            try:
+                _atomic_write_text(path, json.dumps(scrubbed, ensure_ascii=False, indent=2))
+            except OSError:
+                return _fail_closed_remove()
+            return "scrubbed"
+        return "unchanged"
+
+    if not raw_text.strip():
+        return "unchanged"
+    try:
+        data = yaml.safe_load(raw_text)
+    except (yaml.YAMLError, RecursionError):
+        return _fail_closed_remove()
+    if not isinstance(data, (dict, list)):
+        return _fail_closed_remove()
+    scrubbed = sanitize_judge_record(
+        data,
+        environ=environ,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    if scrubbed != data:
         try:
-            data = yaml.safe_load(raw_text)
-        except yaml.YAMLError:
-            cleaned_text = sanitize_secret_text(raw_text, environ=environ, extra_secrets=extra_secrets)
-            if cleaned_text != raw_text:
-                _atomic_write_text(path, cleaned_text)
-                return True
-            return False
-        scrubbed = sanitize_judge_record(
-            data,
-            environ=environ,
-            extra_secrets=extra_secrets,
-            preserve_non_secret_query=True,
-        )
-        if scrubbed != data:
             _atomic_write_text(
                 path,
                 yaml.safe_dump(scrubbed, sort_keys=False, allow_unicode=True),
             )
-            return True
-        return False
-    return False
+        except (OSError, yaml.YAMLError):
+            return _fail_closed_remove()
+        return "scrubbed"
+    return "unchanged"
 
 
 def _scrub_retained_harness_configs(
@@ -2416,11 +2485,15 @@ def _scrub_retained_harness_configs(
     runner: str,
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
-) -> None:
-    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504)."""
+) -> list[Path]:
+    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504).
+
+    Returns the list of malformed/unreadable artifact paths that failed scrubbing and were removed (or
+    could not be removed) so callers can fail closed.
+    """
     root = Path(root_dir)
     if not root.is_dir() or root.is_symlink():
-        return
+        return []
     root_resolved = root.resolve()
 
     def _is_within_root(candidate: Path) -> bool:
@@ -2433,9 +2506,10 @@ def _scrub_retained_harness_configs(
 
     targets: list[Path] = []
     if runner == "harbor":
-        top_cfg = root / "config.json"
-        if top_cfg.is_file() and _is_within_root(top_cfg):
-            targets.append(top_cfg)
+        for name in ("config.json", "result.json"):
+            top_file = root / name
+            if top_file.is_file() and _is_within_root(top_file):
+                targets.append(top_file)
         try:
             children = sorted(root.iterdir())
         except OSError:
@@ -2494,8 +2568,12 @@ def _scrub_retained_harness_configs(
                 ):
                     stack.append((sub, depth + 1))
 
+    malformed_paths: list[Path] = []
     for target in targets:
-        _scrub_retained_config_file(target, environ=environ, extra_secrets=extra_secrets)
+        status = _scrub_retained_config_file(target, environ=environ, extra_secrets=extra_secrets)
+        if status in ("removed_malformed", "unscrubbable"):
+            malformed_paths.append(target)
+    return malformed_paths
 
 
 def _restore_harbor_resume_endpoint_credentials(
@@ -3273,6 +3351,7 @@ def run_agentic(
                 if provider is not None:
                     assert_no_secrets_in_record(repeat_cmd, environ=launch_env)
                 rep_started = time.monotonic()
+                removed_malformed: list[Path] = []
                 try:
                     rep_proc = launch(
                         repeat_cmd, capture_output=True, text=True, check=False,
@@ -3285,7 +3364,7 @@ def run_agentic(
                         "evalscope or Harbor into the environment first."
                     )
                 finally:
-                    _scrub_retained_harness_configs(
+                    removed_malformed = _scrub_retained_harness_configs(
                         repeat_work_dir,
                         runner=runner,
                         environ=launch_env,
@@ -3313,6 +3392,15 @@ def run_agentic(
                     raise RuntimeError(
                         f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}"
                     )
+                if removed_malformed:
+                    raise RuntimeError(
+                        _format_malformed_retained_config_error(
+                            runner,
+                            removed_malformed,
+                            repeat_work_dir,
+                            repeat_context=f"repeat {rep_idx}/{repeats}",
+                        )
+                    )
                 rep_run_dir = resolve_run_dir(repeat_work_dir, repeat_applied_layout)["run_dir"]
                 rep_eval_type = evalscope_eval_type(rep_run_dir)
                 if rep_eval_type is not None and rep_eval_type != EVALSCOPE_EVAL_TYPE:
@@ -3330,6 +3418,7 @@ def run_agentic(
             repeat_resolution = {"run_dir": repeat_staging_dir, "chosen_from": chosen_from, "other_runs": other_runs}
         else:
             launched_harness = False
+            removed_malformed: list[Path] = []
             try:
                 if runner == "harbor" and resume and resume_job is not None:
                     _restore_harbor_resume_endpoint_credentials(
@@ -3372,7 +3461,7 @@ def run_agentic(
                             )
                 finally:
                     if runner in ("harbor", "evalscope"):
-                        _scrub_retained_harness_configs(
+                        removed_malformed = _scrub_retained_harness_configs(
                             out_dir,
                             runner=runner,
                             environ=launch_env,
@@ -3397,6 +3486,10 @@ def run_agentic(
                         )
                     raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
                 raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
+            if removed_malformed:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error(runner, removed_malformed, out_dir)
+                )
 
         elapsed = time.monotonic() - started
         sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
