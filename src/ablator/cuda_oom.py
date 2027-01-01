@@ -1012,6 +1012,7 @@ def fallback_max_memory() -> dict[str, str]:
 
 def _cli_fallback_main(argv: list[str] | None = None) -> int:
     import argparse
+    import contextlib
     import json
     import sys
 
@@ -1024,43 +1025,46 @@ def _cli_fallback_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args(argv)
 
-    budget = fallback_max_memory()
-    if args.model and ram_limit_bytes() is not None:
-        model_bytes = estimate_model_weight_bytes(
-            args.model,
-            revision=args.revision,
-            trust_remote_code=True if args.trust_remote_code else None,
-        )
-        if model_bytes is not None:
-            from .provenance import _memory_bytes
+    # Keep stdout strictly reserved for the JSON budget so trust_remote_code or library prints cannot corrupt
+    # ABULATOR_MAX_MEMORY (Claude R2 P2 #5).
+    with contextlib.redirect_stdout(sys.stderr):
+        budget = fallback_max_memory()
+        if args.model and ram_limit_bytes() is not None:
+            model_bytes = estimate_model_weight_bytes(
+                args.model,
+                revision=args.revision,
+                trust_remote_code=True if args.trust_remote_code else None,
+            )
+            if model_bytes is not None:
+                from .provenance import _memory_bytes
 
-            dev = (args.device or "").strip()
-            single_idx: int | None = None
-            if dev == "cuda":
-                single_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
-            elif dev.startswith("cuda:"):
+                dev = (args.device or "").strip()
+                single_idx: int | None = None
+                if dev == "cuda":
+                    single_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+                elif dev.startswith("cuda:"):
+                    try:
+                        single_idx = int(dev.split(":", 1)[1])
+                    except ValueError:
+                        single_idx = None
+                if dev == "cpu":
+                    gpu_budget_bytes = 0
+                elif single_idx is not None:
+                    gpu_budget_bytes = int(_memory_bytes(budget[str(single_idx)])) if str(single_idx) in budget else 0
+                else:
+                    gpu_budget_bytes = sum(int(_memory_bytes(v)) for k, v in budget.items() if str(k).isdigit())
+                cpu_budget_bytes = int(_memory_bytes(budget["cpu"])) if "cpu" in budget else None
                 try:
-                    single_idx = int(dev.split(":", 1)[1])
-                except ValueError:
-                    single_idx = None
-            if dev == "cpu":
-                gpu_budget_bytes = 0
-            elif single_idx is not None:
-                gpu_budget_bytes = int(_memory_bytes(budget[str(single_idx)])) if str(single_idx) in budget else 0
-            else:
-                gpu_budget_bytes = sum(int(_memory_bytes(v)) for k, v in budget.items() if str(k).isdigit())
-            cpu_budget_bytes = int(_memory_bytes(budget["cpu"])) if "cpu" in budget else None
-            try:
-                check_offload_ram_budget(
-                    model_bytes=model_bytes,
-                    gpu_budget_bytes=gpu_budget_bytes,
-                    cpu_budget_bytes=cpu_budget_bytes,
-                    phase=args.phase,
-                    run_dir=args.run_dir,
-                )
-            except RamLimitExceeded as exc:
-                print(str(exc), file=sys.stderr)
-                return EXIT_RAM_LIMIT_EXCEEDED
+                    check_offload_ram_budget(
+                        model_bytes=model_bytes,
+                        gpu_budget_bytes=gpu_budget_bytes,
+                        cpu_budget_bytes=cpu_budget_bytes,
+                        phase=args.phase,
+                        run_dir=args.run_dir,
+                    )
+                except RamLimitExceeded as exc:
+                    print(str(exc), file=sys.stderr)
+                    return EXIT_RAM_LIMIT_EXCEEDED
     print(json.dumps(budget))
     return 0
 

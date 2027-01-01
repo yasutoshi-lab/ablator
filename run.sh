@@ -1658,20 +1658,21 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
       }
       _ram_parent_forward() {
         local sig="$1"
-        [ -n "$_ram_parent_signal" ] && return 0
         _ram_parent_signal="$sig"
-        trap - TERM INT
+        # Forward every signal (including repeated Ctrl-C, SIGHUP, SIGQUIT) to the wrapped inner run.sh without
+        # disarming the trap, and only fall back to systemctl kill when inner run.sh is no longer alive so Python
+        # does not receive duplicate SIGINTs (Claude R2 P2 #2 & #3).
         if [ -n "$_ram_child_pid" ] && kill -0 "$_ram_child_pid" 2>/dev/null; then
-          kill -"$sig" -- -"$_ram_child_pid" 2>/dev/null || true
           kill -"$sig" "$_ram_child_pid" 2>/dev/null || true
-        fi
-        if command -v systemctl > /dev/null 2>&1; then
+        elif command -v systemctl > /dev/null 2>&1; then
           systemctl --user kill --kill-who=all -s "$sig" "$_ram_scope_unit" 2>/dev/null || true
         fi
       }
       trap '_ram_parent_cleanup' EXIT
       trap '_ram_parent_forward TERM' TERM
       trap '_ram_parent_forward INT' INT
+      trap '_ram_parent_forward HUP' HUP
+      trap '_ram_parent_forward QUIT' QUIT
 
       # Preserve resolved default RUN_DIR across re-exec so outer and inner never diverge (Claude P2 #6).
       _ram_reexec_args=("${ORIGINAL_ARGS[@]}")
@@ -1679,8 +1680,8 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
         _ram_reexec_args+=(--run-dir "$RUN_DIR")
       fi
 
-      # Launch in its own process group (set -m) with default SIGINT/SIGQUIT restored so Ctrl-C works reliably
-      # inside the wrapped scope and Python receives KeyboardInterrupt (Claude P1 #1).
+      # Launch in its own process group (set -m) with stdin from /dev/null (avoiding SIGTTIN on TTY) and default
+      # SIGINT/SIGQUIT restored so Ctrl-C works reliably inside the wrapped scope (Claude P1 #1, R2 P2 #6).
       set -m
       ABULATOR_RAM_LIMIT_WRAPPED=1 \
       ABULATOR_RAM_LIMIT_WRAP_PPID="$$" \
@@ -1696,7 +1697,7 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
       systemd-run --user --scope --quiet --collect \
         --unit="$_ram_scope_unit" \
         "${RAM_SYSTEMD_PROPS[@]}" \
-        -- "${RAM_ENV_SIG_PREFIX[@]}" bash "$SCRIPT_PATH" "${_ram_reexec_args[@]}" &
+        -- "${RAM_ENV_SIG_PREFIX[@]}" bash "$SCRIPT_PATH" "${_ram_reexec_args[@]}" < /dev/null &
       _ram_child_pid=$!
       set +m
 
@@ -1816,10 +1817,10 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
   fi
   if [ "$RAM_IS_WRAPPED" = 1 ]; then
     echo "cgroup v2 RAM limit: enforced (${RAM_ACTIVE_CGROUP_DIR})"
-    if [ ! -t 0 ] && command -v loginctl > /dev/null 2>&1; then
+    if command -v loginctl > /dev/null 2>&1; then
       _linger_val="$(loginctl show-user "${USER:-$(id -un 2>/dev/null || true)}" -p Linger --value 2>/dev/null || true)"
       if [ "$_linger_val" = "no" ]; then
-        echo "warning: systemd user Linger=no; detached runs (nohup/tmux) may stop when your login session closes — run 'loginctl enable-linger \"\$USER\"' to persist"
+        echo "warning: systemd user Linger=no; runs started in tmux/screen/nohup may be terminated when your login session ends — run 'loginctl enable-linger \"\$USER\"' to persist after logout" >&2
       fi
     fi
   elif [ "$RAM_IN_PLACE" = 1 ]; then
@@ -2851,14 +2852,20 @@ INTERRUPTED_SIGNAL=""
 _cleanup_runner() {
   rm -f "${FALLBACK_STATE_FILE:-}"
 }
+_exit_for_signal() {
+  case "${1:-TERM}" in
+    HUP) exit 129 ;;
+    INT) exit 130 ;;
+    QUIT) exit 131 ;;
+    *) exit 143 ;;
+  esac
+}
 _forward_runner_signal() {
   local sig="$1"
-  [ -n "${INTERRUPTED_SIGNAL:-}" ] && return 0
   INTERRUPTED_SIGNAL="$sig"
-  trap - TERM INT
+  # Keep traps armed so repeated Ctrl-C, SIGHUP, and SIGQUIT continue forwarding to the active process group
+  # without orphaning phase processes (Claude R2 P2 #2).
   if [ -n "${ACTIVE_PHASE_PID:-}" ] && kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
-    # Signal the entire process group of the active phase (reaches uv, python, and grandchildren such as vLLM;
-    # Claude P1 #1 & P2 #14).
     kill -"$sig" -- -"$ACTIVE_PHASE_PID" 2>/dev/null || true
     kill -"$sig" "$ACTIVE_PHASE_PID" 2>/dev/null || true
   fi
@@ -2874,6 +2881,8 @@ fi
 trap '_cleanup_runner' EXIT
 trap '_forward_runner_signal TERM' TERM
 trap '_forward_runner_signal INT' INT
+trap '_forward_runner_signal HUP' HUP
+trap '_forward_runner_signal QUIT' QUIT
 if [ "${#SELECTED[@]}" -gt 0 ]; then
   if [ "$FALLBACK_ARMED" = 1 ]; then
     echo "offload fallback: armed (each phase loads the whole model on the GPU first; on CUDA out of memory it runs again with the offload on)"
@@ -2914,7 +2923,7 @@ run_phase_command() {
     # Flush progress lines promptly when piped or redirected (issue #1355), unless the environment already names one.
     [ -n "${PYTHONUNBUFFERED+x}" ] || export PYTHONUNBUFFERED=1
     exec "${RAM_ENV_SIG_PREFIX[@]}" "${CMD[@]}"
-  ) &
+  ) < /dev/null &
   ACTIVE_PHASE_PID=$!
   set +m
   local _rc=0
@@ -2936,18 +2945,47 @@ turn_the_offload_on() {
   [ -n "$RUN_DIR" ] && oom_cmd+=(--run-dir "$RUN_DIR")
   resolve_phase_devices "$phase"
   [ -n "$EFFECTIVE_DEVICE" ] && oom_cmd+=(--device "$EFFECTIVE_DEVICE")
+  # Forward the phase's selected --revision so the weight estimator reads the right checkpoint revision (Codex R2 P2).
+  local _rev=""
+  if extra_flag_value "$phase" --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    _rev="$EXTRA_FLAG_VAL"
+  elif extra_flag_value provenance --revision && [ -n "$EXTRA_FLAG_VAL" ]; then
+    _rev="$EXTRA_FLAG_VAL"
+  fi
+  [ -n "$_rev" ] && oom_cmd+=(--revision "$_rev")
   [ "$TRUST_REMOTE_CODE" = 1 ] && oom_cmd+=(--trust-remote-code)
-  local _oom_rc=0
-  FALLBACK_MAX_MEMORY="$(
+  local _oom_out_file _oom_rc=0
+  _oom_out_file="$(mktemp)" || return 1
+  # Run asynchronously in a tracked process group so SIGINT/SIGTERM/SIGHUP immediately cancel the estimator (Codex R2 P2).
+  ram_env_default_signal_args
+  set -m
+  (
     cd "$REPO_DIR" || exit 1
+    unset ABULATOR_RAM_LIMIT_WRAPPED ABULATOR_RAM_LIMIT_WRAP_PPID ABULATOR_RAM_WRAP_MARKER \
+          ABULATOR_RAM_SCOPE_UNIT ABULATOR_RAM_CLAMPED_BY_PARENT
     if [ "$ALLOW_DISK_OFFLOAD" = 1 ]; then
       export ABULATOR_ALLOW_DISK_OFFLOAD=1
       unset ABULATOR_NO_DISK_OFFLOAD
     elif [ "${ABULATOR_ALLOW_DISK_OFFLOAD:-}" != 1 ]; then
       export ABULATOR_NO_DISK_OFFLOAD=1
     fi
-    "${oom_cmd[@]}"
-  )" || _oom_rc=$?
+    exec "${RAM_ENV_SIG_PREFIX[@]}" "${oom_cmd[@]}"
+  ) < /dev/null > "$_oom_out_file" &
+  ACTIVE_PHASE_PID=$!
+  set +m
+  while true; do
+    wait "$ACTIVE_PHASE_PID" && { _oom_rc=0; break; } || _oom_rc=$?
+    if kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
+      continue
+    fi
+    break
+  done
+  ACTIVE_PHASE_PID=""
+  FALLBACK_MAX_MEMORY="$(cat "$_oom_out_file" 2>/dev/null || true)"
+  rm -f "$_oom_out_file"
+  if [ -n "$INTERRUPTED_SIGNAL" ]; then
+    return 130
+  fi
   if [ "$_oom_rc" = "$EXIT_RAM_LIMIT_EXCEEDED" ]; then
     return "$EXIT_RAM_LIMIT_EXCEEDED"
   fi
@@ -3011,8 +3049,7 @@ for phase in "${SELECTED[@]}"; do
   run_phase_command "$phase"
   code=$?
   if [ -n "$INTERRUPTED_SIGNAL" ]; then
-    [ "$INTERRUPTED_SIGNAL" = INT ] && exit 130
-    exit 143
+    _exit_for_signal "$INTERRUPTED_SIGNAL"
   fi
   # A phase that could not restart from the start (such as extract after --generation-server-release) may have turned
   # the offload on in-process; carry that state to later phases and the summary (PR #1352 codex and agy review round 14).
@@ -3043,8 +3080,7 @@ for phase in "${SELECTED[@]}"; do
     _offload_rc=0
     turn_the_offload_on "$phase" || _offload_rc=$?
     if [ -n "$INTERRUPTED_SIGNAL" ]; then
-      [ "$INTERRUPTED_SIGNAL" = INT ] && exit 130
-      exit 143
+      _exit_for_signal "$INTERRUPTED_SIGNAL"
     fi
     if [ "$_offload_rc" = 0 ]; then
       _oom_kills_before=""
@@ -3054,8 +3090,7 @@ for phase in "${SELECTED[@]}"; do
       run_phase_command "$phase"
       code=$?
       if [ -n "$INTERRUPTED_SIGNAL" ]; then
-        [ "$INTERRUPTED_SIGNAL" = INT ] && exit 130
-        exit 143
+        _exit_for_signal "$INTERRUPTED_SIGNAL"
       fi
       if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ "$code" != 0 ] && [ -z "$INTERRUPTED_SIGNAL" ]; then
         _oom_kills_after=""

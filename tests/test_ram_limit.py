@@ -585,6 +585,45 @@ def test_preload_ram_limit_check_blocks_cpu_and_explicit_cpu_device_map(monkeypa
             gpu_only=False,
         )
 
+    # Mixed explicit device_map dict: CPU-assigned module bytes exceeding RAM limit must be blocked even when a
+    # referenced GPU has abundant free VRAM (Codex R2 P2).
+    monkeypatch.setattr(provenance, "_estimate_explicit_cpu_map_bytes", lambda *a, **kw: (25 * GIB, 15 * GIB))
+    with pytest.raises(cuda_oom.RamLimitExceeded):
+        provenance._check_ram_limit_before_load(
+            tiny_model_and_tokenizer,
+            auto_cls=provenance.AutoModelForCausalLM,
+            config=object(),
+            device={"model.embed_tokens": 0, "model.layers.0": "cpu"},
+            cap=None,
+            ple_plan=None,
+            dtype=torch.bfloat16,
+            gpu_only=False,
+        )
+
+    # PLE plan must NOT double-subtract ple_bytes from orig_cpu_budget (Claude R2 P2 #4):
+    # 20 GiB CPU budget, 11 GiB PLE, non-PLE fits on GPU -> must pass (limit 25 GiB).
+    monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(25 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_TOTAL_BYTES_ENV, str(32 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_EFFECTIVE_TOTAL_BYTES_ENV, str(32 * GIB))
+    monkeypatch.setattr(cuda_oom, "_cgroup_bytes_left", lambda: 25 * GIB)
+    provenance._check_ram_limit_before_load(
+        tiny_model_and_tokenizer,
+        auto_cls=provenance.AutoModelForCausalLM,
+        config=None,
+        device={"model.layers.0": 0},
+        cap={"cpu": 9 * GIB},  # already reduced by 11 GiB PLE inside _plan_no_placement_device_map
+        ple_plan={
+            "placement": "cpu_ram",
+            "bytes": 11 * GIB,
+            "non_ple_bytes": 10 * GIB,
+            "gpu_budgets": {0: 20 * GIB},
+            "orig_cpu_budget": 20 * GIB,
+            "effective_cpu_budget": 9 * GIB,
+        },
+        dtype=torch.bfloat16,
+        gpu_only=False,
+    )
+
 
 def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
     # 1. Offload fallback python -m ablator.cuda_oom exits 76 -> run.sh stops safely without retrying or raising limit.
@@ -641,6 +680,43 @@ def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
     assert p_cli.returncode == cuda_oom.EXIT_RAM_LIMIT_EXCEEDED, p_cli.stdout + p_cli.stderr
     assert "RAM LIMIT EXCEEDED" in p_cli.stderr
     assert "--allow-disk-offload" in p_cli.stderr
+
+    # 4. cuda_oom._cli_fallback_main redirects noisy estimator prints to stderr so stdout stays pure JSON (Claude R2 P2 #5).
+    noisy_script = (
+        "import ablator.cuda_oom as c, sys\n"
+        "def noisy(*a, **kw):\n"
+        "    print('NOISY_REMOTE_CODE_STDOUT')\n"
+        "    return 1024\n"
+        "c.estimate_model_weight_bytes = noisy\n"
+        "c.fallback_max_memory = lambda: {'cpu': '4096MiB'}\n"
+        "sys.exit(c._cli_fallback_main(['--model', 'fake', '--device', 'cpu']))\n"
+    )
+    p_noisy = subprocess.run(
+        [sys.executable, "-c", noisy_script],
+        capture_output=True, text=True, env=cli_env, check=False,
+    )
+    assert p_noisy.returncode == 0, p_noisy.stdout + p_noisy.stderr
+    assert json.loads(p_noisy.stdout) == {"cpu": "4096MiB"}
+    assert "NOISY_REMOTE_CODE_STDOUT" in p_noisy.stderr
+
+    # 5. run.sh forwards --revision to python -m ablator.cuda_oom and warns unconditionally on Linger=no
+    #    (Codex R2 P2 #1, Claude R2 P1 #1).
+    rev_log = tmp_path / "rev_case" / "oom_args.log"
+    env_rev, _, _, _ = _setup_synthetic_cgroup(
+        tmp_path / "rev_case",
+        uv_phase_snippet='case "$*" in *"ablator edit"*) [ "${ABULATOR_EXPERT_OFFLOAD:-}" = pinned ] || exit 75 ;; esac',
+        oom_cmd_snippet=f'echo "$*" > "{rev_log}"; echo \'{{"0": "28GiB", "cpu": "40GiB"}}\'',
+    )
+    fake_loginctl = tmp_path / "rev_case" / "bin" / "loginctl"
+    fake_loginctl.write_text("#!/bin/sh\necho no\n", encoding="utf-8")
+    fake_loginctl.chmod(0o755)
+    p_rev = _run_sh(
+        MODEL, "--only", "edit", "--run-dir", _records_dir(tmp_path / "rev_case"),
+        "--edit-args", "--revision deadbeef1234", env=env_rev,
+    )
+    assert p_rev.returncode == 0, p_rev.stdout + p_rev.stderr
+    assert "--revision deadbeef1234" in rev_log.read_text(encoding="utf-8")
+    assert "Linger=no" in p_rev.stderr
 
 
 def test_environment_timing_and_colab_ram_limit_integration(monkeypatch):
