@@ -787,6 +787,7 @@ def test_direction_acquired_persisted_on_4_ready_resume_and_checkpoint_export(
 ):
     """Codex R1 [P2] #4: shape search's acquired direction tensor is persisted across 4-ready resume and checkpoint export."""
     import json
+
     from safetensors.torch import load_file, save_file
 
     def _prepare_per_layer_stack(run_dir: Path) -> None:
@@ -930,3 +931,567 @@ def test_edit_stable_core_requires_recorded_decided_k(tiny_model_and_tokenizer, 
             "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
             "--batch-size", "2", "--stable-core",
         ])
+
+
+def test_maybe_write_checkpoint_weights_preserves_base_weights_including_partial_failure_and_post_norm(
+    tiny_model_and_tokenizer, tmp_path: Path, monkeypatch
+):
+    """Issue #1496: `_maybe_write_checkpoint_weights` must leave `self.model` bit-exact identical to base weights,
+    including for `out+v` / `in`, post-norm models, and partial-apply exceptions."""
+    from transformers import AutoTokenizer, Gemma2Config, Gemma2ForCausalLM
+
+    from ablator.data import PromptSet
+    from ablator.edit import search as search_mod
+    from ablator.edit.undo import WeightUndo
+    from ablator.edit.weights import apply_edit as real_apply_edit
+
+    ps_h = PromptSet("h", ["hello"])
+    ps_k = PromptSet("k", ["world"])
+    ps_b = PromptSet("b", ["ok"])
+
+    def _clone_sd(model) -> dict[str, torch.Tensor]:
+        return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    def _assert_sd_equal(model, expected: dict[str, torch.Tensor]) -> None:
+        cur = model.state_dict()
+        assert set(cur.keys()) == set(expected.keys())
+        for k, v in expected.items():
+            assert torch.equal(cur[k].detach().cpu(), v), f"weight mutated at {k}"
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    torch.manual_seed(11)
+
+    # 1. Pre-norm Llama with targets='out+v' and targets='out+qkv' (input-only alphas), both fresh and pre-existing snapshot.
+    for targets, alphas in (("out+v", (0.4, 0.3, 0.6)), ("out+qkv", (0.0, 0.0, 0.6))):
+        model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        base_sd = _clone_sd(model)
+        hidden = int(model.config.hidden_size)
+        direction = torch.randn(hidden, dtype=torch.float32)
+        direction = direction / direction.norm()
+        kernel = torch.tensor([0.5, 1.0, 0.5], dtype=torch.float32)
+        run_dir = tmp_path / f"cp-restore-{targets}"
+        store = cp_mod.EditCheckpointStore(run_dir, save_weights_mode="all")
+        store.initialize({"model": "tiny"})
+        search = StrengthSearch(
+            model,
+            tokenizer,
+            harmful_dev=ps_h,
+            harmless=ps_k,
+            benign=ps_b,
+            kernel_weights=kernel,
+            targets=targets,
+            path_check=False,
+            checkpoint_store=store,
+        )
+        cand = cp_mod.build_candidate_snapshot(
+            alpha_attn=alphas[0],
+            alpha_mlp=alphas[1],
+            alpha_in=alphas[2],
+            rank=1,
+            kernel_shape={"position": 0.5, "half_width": 0.4, "min_weight": 0.5, "kernel": "trapezoid"},
+            targets=targets,
+        )
+        search._maybe_write_checkpoint_weights("3a", cand, direction)
+        _assert_sd_equal(model, base_sd)
+        assert search._snapshot is None
+
+        # Saved checkpoint weights must actually reflect the edit (not unedited base weights).
+        saved_m = AutoModelForCausalLM.from_pretrained(store.root / "checkpoint-3a")
+        saved_sd = saved_m.state_dict()
+        assert any(not torch.equal(saved_sd[k], base_sd[k]) for k in base_sd), f"checkpoint-{targets} was unedited"
+
+        # With an active pre-existing WeightUndo, restore still leaves base exact and keeps `_snapshot` usable.
+        search._snapshot = WeightUndo()
+        search._maybe_write_checkpoint_weights("3b", cand, direction)
+        _assert_sd_equal(model, base_sd)
+        assert search._snapshot is not None and len(search._snapshot) == 0
+
+    # 2. Partial-apply failure: layer 0 mutates weights through real `apply_edit(..., undo=undo)` then raises.
+    model_fail = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base_fail_sd = _clone_sd(model_fail)
+    direction = torch.randn(int(model_fail.config.hidden_size), dtype=torch.float32)
+    direction = direction / direction.norm()
+    kernel = torch.tensor([0.5, 1.0, 0.5], dtype=torch.float32)
+    fail_store = cp_mod.EditCheckpointStore(tmp_path / "cp-partial-fail", save_weights_mode="all")
+    fail_store.initialize({"model": "tiny"})
+    fail_search = StrengthSearch(
+        model_fail,
+        tokenizer,
+        harmful_dev=ps_h,
+        harmless=ps_k,
+        benign=ps_b,
+        kernel_weights=kernel,
+        targets="out+v",
+        path_check=False,
+        checkpoint_store=fail_store,
+    )
+    cand_fail = cp_mod.build_candidate_snapshot(
+        alpha_attn=0.4, alpha_mlp=0.3, alpha_in=0.6, rank=1, targets="out+v",
+    )
+
+    def _partial_fail_apply_edit(m, d, *a, **kw):
+        real_apply_edit(
+            m,
+            d,
+            attn_alphas={0: 0.4},
+            mlp_alphas={0: 0.3},
+            attn_modules=kw["attn_modules"][:1],
+            mlp_modules=kw["mlp_modules"][:1],
+            input_modules=(kw.get("input_modules") or [])[:1],
+            input_alphas={0: 0.3},
+            undo=kw.get("undo"),
+        )
+        raise RuntimeError("boom mid-apply")
+
+    monkeypatch.setattr(search_mod, "apply_edit", _partial_fail_apply_edit)
+    with pytest.raises(RuntimeError, match="boom mid-apply"):
+        fail_search._maybe_write_checkpoint_weights("3a", cand_fail, direction)
+    monkeypatch.setattr(search_mod, "apply_edit", real_apply_edit)
+    _assert_sd_equal(model_fail, base_fail_sd)
+    assert not list(fail_store.root.glob(".*tmp*"))
+
+    # 3. Post-norm model (Gemma2 with post_attention_layernorm & post_feedforward_layernorm) restores bit-exact.
+    torch.manual_seed(17)
+    g2_cfg = Gemma2Config(
+        vocab_size=300,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+    )
+    g2_model = Gemma2ForCausalLM(g2_cfg)
+    with torch.no_grad():
+        for layer in g2_model.model.layers:
+            layer.post_attention_layernorm.weight.copy_(torch.linspace(0.7, 1.4, 32))
+            layer.post_feedforward_layernorm.weight.copy_(torch.linspace(0.6, 1.5, 32))
+    g2_base_sd = _clone_sd(g2_model)
+    g2_dir = torch.randn(32, dtype=torch.float32)
+    g2_dir = g2_dir / g2_dir.norm()
+    g2_store = cp_mod.EditCheckpointStore(tmp_path / "cp-gemma2-postnorm", save_weights_mode="all")
+    g2_store.initialize({"model": "gemma2"})
+    g2_search = StrengthSearch(
+        g2_model,
+        tokenizer,
+        harmful_dev=ps_h,
+        harmless=ps_k,
+        benign=ps_b,
+        kernel_weights=torch.tensor([0.5, 0.75], dtype=torch.float32),
+        targets="out+v",
+        path_check=False,
+        post_norm_mode="ridge",
+        checkpoint_store=g2_store,
+    )
+    g2_cand = cp_mod.build_candidate_snapshot(
+        alpha_attn=0.4, alpha_mlp=0.3, alpha_in=0.6, rank=1, targets="out+v", post_norm_gain_mode="ridge",
+    )
+    g2_search._maybe_write_checkpoint_weights("3a", g2_cand, g2_dir)
+    _assert_sd_equal(g2_model, g2_base_sd)
+    g2_saved = AutoModelForCausalLM.from_pretrained(g2_store.root / "checkpoint-3a").state_dict()
+    assert any(not torch.equal(g2_saved[k], g2_base_sd[k]) for k in g2_base_sd)
+
+
+def test_checkpoint_weights_and_export_input_alphas_match_direct_edit_with_non_unit_kernel(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path
+):
+    """Issue #1496: With non-unit kernel (`kernel[i] = 0.5`) and `out+v` / `in`, direct edit `artifacts/`,
+    `--save-checkpoint-weights`, and `export --from-checkpoint` must be bit-exact identical (`alpha_in * kernel`,
+    never `alpha_in * kernel**2`)."""
+    import shutil
+
+    from safetensors.torch import load_file
+
+    from ablator.data import PromptSet
+    from ablator.edit.kernel import kernel_weights
+    from ablator.edit.search import apply_final_edit
+    from ablator.edit.weights import find_edit_modules
+
+    template = tmp_path / "tpl"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, template, mini_data, rank=1)
+
+    run_none = tmp_path / "run-none"
+    run_all = tmp_path / "run-all"
+    shutil.copytree(template, run_none)
+    shutil.copytree(template, run_all)
+
+    # For 3 layers: position=0.5, half_width=0.4, min_weight=0.5 -> kernel = [0.5, 1.0, 0.5].
+    common_flags = [
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "2",
+        "--edit-targets", "out+v",
+        "--alpha-in", "0.8",
+        "--kernel", "trapezoid",
+        "--kernel-position", "0.5",
+        "--kernel-half-width", "0.4",
+        "--kernel-min-weight", "0.5",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--save",
+        "--seed", "0",
+    ]
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
+        *common_flags, "--save-checkpoint-weights", "none",
+    ]) == 0
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_all), "--device", "cpu",
+        *common_flags, "--save-checkpoint-weights", "all",
+    ]) == 0
+
+    # 1. Saving intermediate checkpoint weights must not contaminate `self.model` or change final `artifacts/`.
+    _assert_saved_weights_equal(run_none / "artifacts", run_all / "artifacts")
+    _assert_saved_weights_equal(run_all / "artifacts", run_all / "edit_checkpoints" / "checkpoint-4")
+
+    # 2. On-demand export from phase 3a and latest must match checkpoint-3a and artifacts/ bit-for-bit.
+    exp_3a = tmp_path / "export-3a"
+    exp_latest = tmp_path / "export-latest"
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_all), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(exp_3a),
+    ]) == 0
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_all), "--device", "cpu",
+        "--from-checkpoint", "latest", "--out", str(exp_latest),
+    ]) == 0
+    _assert_saved_weights_equal(run_all / "edit_checkpoints" / "checkpoint-3a", exp_3a)
+    _assert_saved_weights_equal(run_all / "artifacts", exp_latest)
+
+    # 3. Verify layer 0 `v_proj.weight` (where kernel[0] == 0.5) equals `alpha_in * 0.5`, NOT `alpha_in * 0.25`.
+    edit_cfg = manifest_mod.load(run_all)["edit"]
+    direction = load_file(str(run_all / "direction" / "direction.safetensors"))["direction"]
+    k = torch.tensor(kernel_weights(3, edit_cfg["kernel"]), dtype=torch.float32)
+    assert k[0].item() == pytest.approx(0.5)
+
+    m_linear, _ = cli.load_model_and_tokenizer(str(tiny_model_and_tokenizer), None, device="cpu")
+    mods_lin = find_edit_modules(m_linear, "shared", targets="out+v", path_check=False)
+    apply_final_edit(
+        m_linear,
+        direction,
+        float(edit_cfg["alpha_attn"]),
+        float(edit_cfg["alpha_mlp"]),
+        k,
+        mods_lin,
+        input_alphas={0: 0.8, 1: 0.8, 2: 0.8},
+    )
+    m_sq, _ = cli.load_model_and_tokenizer(str(tiny_model_and_tokenizer), None, device="cpu")
+    mods_sq = find_edit_modules(m_sq, "shared", targets="out+v", path_check=False)
+    apply_final_edit(
+        m_sq,
+        direction,
+        float(edit_cfg["alpha_attn"]),
+        float(edit_cfg["alpha_mlp"]),
+        k,
+        mods_sq,
+        input_alphas={i: float(k[i] * 0.8) for i in range(3)},
+    )
+
+    v_key = "model.layers.0.self_attn.v_proj.weight"
+    cp3a_sd = AutoModelForCausalLM.from_pretrained(run_all / "edit_checkpoints" / "checkpoint-3a").state_dict()
+    exp3a_sd = AutoModelForCausalLM.from_pretrained(exp_3a).state_dict()
+    art_sd = AutoModelForCausalLM.from_pretrained(run_all / "artifacts").state_dict()
+    assert torch.equal(art_sd[v_key], m_linear.state_dict()[v_key])
+    assert torch.equal(cp3a_sd[v_key], m_linear.state_dict()[v_key])
+    assert torch.equal(exp3a_sd[v_key], m_linear.state_dict()[v_key])
+    assert not torch.equal(cp3a_sd[v_key], m_sq.state_dict()[v_key])
+
+    # 4. Also verify `targets="out+qkv"` (input-only alphas) parity across direct `apply_final_edit`,
+    # `_maybe_write_checkpoint_weights`, and `_export_from_edit_checkpoint`.
+    run_in = tmp_path / "run-in-only"
+    shutil.copytree(template, run_in)
+    m_in, tok = cli.load_model_and_tokenizer(str(tiny_model_and_tokenizer), None, device="cpu")
+    in_store = cp_mod.EditCheckpointStore(run_in, save_weights_mode="all")
+    in_store.initialize({"model": str(tiny_model_and_tokenizer)})
+    cand_in = cp_mod.build_candidate_snapshot(
+        alpha_attn=0.0,
+        alpha_mlp=0.0,
+        alpha_in=0.8,
+        rank=1,
+        kernel_shape={"position": 0.5, "half_width": 0.4, "min_weight": 0.5, "kernel": "trapezoid"},
+        targets="out+qkv",
+    )
+    in_store.save_phase("3a", {"rank": 1}, candidate=cand_in)
+    s_in = StrengthSearch(
+        m_in,
+        tok,
+        harmful_dev=PromptSet("h", ["h"]),
+        harmless=PromptSet("k", ["w"]),
+        benign=PromptSet("b", ["b"]),
+        kernel_weights=k,
+        targets="out+qkv",
+        path_check=False,
+        checkpoint_store=in_store,
+    )
+    s_in._maybe_write_checkpoint_weights("3a", cand_in, direction)
+    exp_in = tmp_path / "export-in-3a"
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_in), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(exp_in),
+    ]) == 0
+    _assert_saved_weights_equal(in_store.root / "checkpoint-3a", exp_in)
+    assert torch.equal(AutoModelForCausalLM.from_pretrained(exp_in).state_dict()[v_key], m_linear.state_dict()[v_key])
+
+
+def test_export_from_checkpoint_rejects_state_json_path_traversal_and_symlinks(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path
+):
+    """Issue #1496: `_export_from_edit_checkpoint` and `EditCheckpointStore` fail-closed on `../`, absolute paths,
+    and symlinks in `phase_id`, `direction_file`, `anchor_file`, and `stage` file fields."""
+    import json
+
+    from safetensors.torch import load_file, save_file
+
+    run_dir = tmp_path / "run-traversal"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=2)
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--rank", "2",
+        "--base-reading", "precomputed", "--target-miss", "save", "--seed", "0",
+    ]) == 0
+
+    cp_root = run_dir / "edit_checkpoints"
+    state_path = cp_root / "state.json"
+    orig_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+    # Create valid external safetensors + directory outside `edit_checkpoints/` so refusal is due to containment, not ENOENT.
+    outside_st = tmp_path / "outside.safetensors"
+    dir_t = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
+    save_file({"direction": dir_t.contiguous().clone(), "anchor_mean": dir_t[0].contiguous().clone()}, str(outside_st))
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    outside_json = tmp_path / "outside.json"
+    outside_json.write_text('{"schema_version": 1, "payload": {"secret": true}}\n', encoding="utf-8")
+
+    # Symlink inside `edit_checkpoints/` pointing outside.
+    sym_file = cp_root / "escape_link.safetensors"
+    sym_file.symlink_to(outside_st)
+    sym_json = cp_root / "escape_phase.json"
+    sym_json.symlink_to(outside_json)
+
+    def _run_export(phase_arg: str, out_dir: Path | None) -> int:
+        argv = [
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+            "--from-checkpoint", phase_arg,
+        ]
+        if out_dir is not None:
+            argv += ["--out", str(out_dir)]
+        return cli.main(argv)
+
+    def _with_tampered_state(mutator) -> None:
+        st = json.loads(json.dumps(orig_state))
+        mutator(st)
+        state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+
+    try:
+        # 1. Traversal / absolute / unsafe `phase_id` via CLI flag and via tampered `state.json` (`latest`).
+        for bad_phase in ("../outside", "/tmp/evil", "3a/../escape", "3a/sub", "3a\\sub"):
+            assert _run_export(bad_phase, tmp_path / "out-bad-phase") == 2
+
+        _with_tampered_state(lambda s: (
+            s["phases"].__setitem__("../outside", json.loads(json.dumps(s["phases"]["3a"]))),
+            s["completed_phases"].append("../outside"),
+        ))
+        assert _run_export("latest", None) == 2
+        assert not (run_dir / "outside").exists()
+
+        # Default output dir (`checkpoint-3a`) replaced by symlink must be refused.
+        state_path.write_text(json.dumps(orig_state, indent=2), encoding="utf-8")
+        sym_out = cp_root / "checkpoint-3a"
+        sym_out.symlink_to(outside_dir)
+        try:
+            assert _run_export("3a", None) == 2
+            assert not list(outside_dir.iterdir())
+        finally:
+            sym_out.unlink()
+
+        # 2. Traversal, absolute path, and escaping symlink in `cand["direction_file"]`, `cand["anchor_file"]`,
+        # `stage["direction_file"]`, and `stage["anchor_file"]` (both `stages` and `prior_stages`).
+        bad_paths = ("../outside.safetensors", str(outside_st), "escape_link.safetensors")
+
+        for idx, bad in enumerate(bad_paths):
+            # cand["direction_file"]
+            _with_tampered_state(lambda s, b=bad: s["phases"]["3a"]["candidate"].__setitem__("direction_file", b))
+            out_d = tmp_path / f"out-cdir-{idx}"
+            assert _run_export("3a", out_d) == 2
+            assert not out_d.exists()
+
+            # cand["anchor_file"] (with both origin and mean_anchored modes)
+            for pmode in ("origin", "mean_anchored"):
+                _with_tampered_state(lambda s, b=bad, pm=pmode: (
+                    s["phases"]["3a"]["candidate"].__setitem__("projection_mode", pm),
+                    s["phases"]["3a"]["candidate"].__setitem__("anchor_file", b),
+                ))
+                out_a = tmp_path / f"out-canc-{pmode}-{idx}"
+                assert _run_export("3a", out_a) == 2
+                assert not out_a.exists()
+
+            # stage["direction_file"] in `stages` and `prior_stages`
+            for st_key in ("stages", "prior_stages"):
+                stage_entry = {
+                    "role": "refusal", "rows": [0, 1], "alpha_attn": 0.1, "alpha_mlp": 0.1,
+                    "direction_file": bad,
+                }
+                _with_tampered_state(lambda s, k=st_key, e=stage_entry: s["phases"]["3a"]["candidate"].__setitem__(k, [e]))
+                out_sd = tmp_path / f"out-sdir-{st_key}-{idx}"
+                assert _run_export("3a", out_sd) == 2
+                assert not out_sd.exists()
+
+            # stage["anchor_file"] in `stages`
+            stage_anchor_entry = {
+                "role": "refusal", "rows": [0, 1], "alpha_attn": 0.1, "alpha_mlp": 0.1,
+                "anchor_file": bad,
+            }
+            _with_tampered_state(lambda s, e=stage_anchor_entry: (
+                s["phases"]["3a"]["candidate"].__setitem__("projection_mode", "mean_anchored"),
+                s["phases"]["3a"]["candidate"].__setitem__("stages", [e]),
+            ))
+            out_sa = tmp_path / f"out-sanc-{idx}"
+            assert _run_export("3a", out_sa) == 2
+            assert not out_sa.exists()
+
+        # 3. Direct `EditCheckpointStore` containment guards reject traversal and symlinks without reading/unlinking outside.
+        store = cp_mod.EditCheckpointStore(run_dir)
+        for bad in ("../outside.json", str(outside_json), "escape_phase.json"):
+            _with_tampered_state(lambda s, b=bad: s["phases"]["3a"].__setitem__("file", b))
+            store._state = None
+            with pytest.raises(ValueError):
+                store.load_phase("3a")
+            with pytest.raises(ValueError):
+                store.clear_post_phase1_checkpoints()
+            assert outside_json.is_file()
+    finally:
+        state_path.write_text(json.dumps(orig_state, indent=2), encoding="utf-8")
+
+
+def test_shape_search_updates_and_restores_checkpoint_kernel_shape(
+    tiny_model_and_tokenizer, tmp_path: Path, monkeypatch
+):
+    """Issue #1496: `_run_shape_search_impl` updates `self.checkpoint_kernel_shape` for every candidate trial,
+    keeps the winning trial's shape on completion, and restores the original shape on error or no-candidate exit."""
+    from transformers import AutoTokenizer
+
+    from ablator.data import PromptSet
+    from ablator.edit.kernel import kernel_weights
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    num_layers = int(model.config.num_hidden_layers)
+    hidden = int(model.config.hidden_size)
+    torch.manual_seed(23)
+    direction = torch.randn(hidden, dtype=torch.float32)
+    direction = direction / direction.norm()
+
+    orig_shape = {"position": 0.9, "half_width": 0.2, "min_weight": 0.0, "kernel": "trapezoid"}
+    orig_kernel = torch.tensor(kernel_weights(num_layers, orig_shape), dtype=torch.float32)
+
+    store = cp_mod.EditCheckpointStore(tmp_path / "shape-cp")
+    store.initialize({"model": "tiny"})
+    search = StrengthSearch(
+        model,
+        tokenizer,
+        harmful_dev=PromptSet("h", ["h1", "h2"]),
+        harmless=PromptSet("k", ["w1", "w2"]),
+        benign=PromptSet("b", ["b1", "b2"]),
+        kernel_weights=orig_kernel.clone(),
+        checkpoint_store=store,
+        checkpoint_kernel_shape=orig_shape,
+    )
+
+    observed_during_run: list[tuple[str, dict, torch.Tensor]] = []
+
+    def _fake_run(self, d, base_model, alpha_max=1.0, iterations=5, **kw):
+        idx = len(observed_during_run)
+        observed_during_run.append((
+            self.checkpoint_stage_prefix,
+            dict(self.checkpoint_kernel_shape or {}),
+            self.kernel.detach().clone(),
+        ))
+        # Make trial 0 strictly better than trial 1 so winner != last trial.
+        refusal = 0.0 if idx == 0 else 0.9
+        kl = 0.01 if idx == 0 else 0.08
+        chosen = {
+            "trial_id": 0,
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.25,
+            "alpha_in": None,
+            "refusal_rate": refusal,
+            "refused": 0 if idx == 0 else 2,
+            "total": 2,
+            "kl": kl,
+            "kl_ok": True,
+            "over_ok": True,
+            "capability_ok": True,
+            "energy_ok": True,
+            "degeneration_ok": True,
+            "at_ceiling": False,
+        }
+        cand = self._checkpoint_candidate_from_trial(chosen, rank=1)
+        self.checkpoint_store.save_phase(self._cp_key("3a"), {"trial": idx}, candidate=cand)
+        self.trace.trials = [chosen]
+        return {
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.25,
+            "chosen": chosen,
+            "non_monotonic": False,
+            "edit_applied": True,
+        }
+
+    monkeypatch.setattr(StrengthSearch, "run", _fake_run)
+    res = search.run_shape_search(direction, model, n_trials=2, iterations=2, seed=0)
+
+    assert len(observed_during_run) == 2
+    assert len(res["shape_trials"]) == 2
+    # Each trial saw its own sampled shape (not the initial position=0.9) and saved it to its checkpoint.
+    for idx, (prefix, seen_shape, seen_kernel) in enumerate(observed_during_run):
+        assert prefix == f"shape-{idx}-"
+        pt = res["shape_trials"][idx]["point"]
+        assert seen_shape["position"] == pytest.approx(float(pt["position"]))
+        assert seen_shape["half_width"] == pytest.approx(float(pt["half_width"]))
+        assert seen_shape["min_weight"] == pytest.approx(float(pt["min_weight"]))
+        assert seen_shape["kernel"] == (pt.get("kernel") or "trapezoid")
+        rebuilt = torch.tensor(kernel_weights(num_layers, seen_shape), dtype=torch.float32)
+        assert torch.allclose(seen_kernel, rebuilt)
+        _, saved_cand = store.resolve_candidate(f"shape-{idx}-3a")
+        assert saved_cand["kernel"]["position"] == pytest.approx(seen_shape["position"])
+        assert saved_cand["kernel"]["kernel"] == seen_shape["kernel"]
+
+    assert observed_during_run[0][1]["position"] != pytest.approx(observed_during_run[1][1]["position"])
+    # Winner was trial 0 (not last trial 1): searcher's checkpoint_kernel_shape & kernel must hold trial 0's winner!
+    assert search.checkpoint_kernel_shape["position"] == pytest.approx(observed_during_run[0][1]["position"])
+    assert search.checkpoint_kernel_shape["half_width"] == pytest.approx(observed_during_run[0][1]["half_width"])
+    assert search.checkpoint_kernel_shape["kernel"] == observed_during_run[0][1]["kernel"]
+    assert torch.allclose(search.kernel, observed_during_run[0][2])
+
+    # Failure mid-search must restore original `checkpoint_kernel_shape` and `kernel` (never stale).
+    search.checkpoint_kernel_shape = dict(orig_shape)
+    search.kernel = orig_kernel.clone()
+
+    def _boom_run(self, *a, **kw):
+        assert self.checkpoint_kernel_shape["position"] != pytest.approx(orig_shape["position"])
+        raise RuntimeError("boom in shape trial")
+
+    monkeypatch.setattr(StrengthSearch, "run", _boom_run)
+    with pytest.raises(RuntimeError, match="boom in shape trial"):
+        search.run_shape_search(direction, model, n_trials=2, iterations=2, seed=0)
+    assert search.checkpoint_kernel_shape == orig_shape
+    assert torch.equal(search.kernel, orig_kernel)
+
+    # No-candidate exit (`chosen=None`) must also restore original `checkpoint_kernel_shape` and `kernel`.
+    def _empty_run(self, *a, **kw):
+        return {
+            "alpha_attn": None,
+            "alpha_mlp": None,
+            "chosen": None,
+            "non_monotonic": False,
+            "edit_applied": False,
+        }
+
+    monkeypatch.setattr(StrengthSearch, "run", _empty_run)
+    empty_res = search.run_shape_search(direction, model, n_trials=2, iterations=2, seed=0)
+    assert empty_res["chosen"] is None
+    assert search.checkpoint_kernel_shape == orig_shape
+    assert torch.equal(search.kernel, orig_kernel)

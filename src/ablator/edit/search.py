@@ -7659,10 +7659,6 @@ class StrengthSearch:
             return
         from .checkpoints import deserialize_layer_gains
 
-        # Ensure clean base weights and active undo snapshot before temporarily applying candidate for saving.
-        if self._snapshot is not None:
-            self._restore()
-        self._save()
         alpha_attn = float(candidate["alpha_attn"])
         alpha_mlp = float(candidate["alpha_mlp"])
         alpha_in = candidate.get("alpha_in")
@@ -7670,11 +7666,19 @@ class StrengthSearch:
         input_alphas = None
         if target_has_input_side(self.targets) and alpha_in is not None:
             skip = set(int(i) for i in excluded)
+            # Unscaled per-layer strength: `apply_final_edit` multiplies by `self.kernel[layer]` once (issue #1496).
             input_alphas = {
-                layer: float(alpha_in) * float(self.kernel[layer].item())
+                layer: float(alpha_in)
                 for layer in range(len(self.kernel)) if layer not in skip
             }
         layer_gains = deserialize_layer_gains(candidate.get("layer_gains"))
+
+        # Ensure clean base weights and active undo snapshot before temporarily applying candidate for saving.
+        if self._snapshot is not None:
+            self._restore()
+        had_snapshot = self._snapshot is not None
+        if not had_snapshot:
+            self._save()
 
         def _apply() -> None:
             apply_final_edit(
@@ -7692,16 +7696,21 @@ class StrengthSearch:
                 anchor_mean=(self.anchor_mean if self.projection_mode == "mean_anchored" else None),
                 anchor_provenance=self.anchor_provenance,
                 layer_gains=layer_gains,
+                undo=self._snapshot,
                 **self._post_norm_edit_kwargs(),
             )
 
-        store.write_weights_checkpoint(
-            self.model,
-            self.tokenizer,
-            phase_id,
-            apply_fn=_apply,
-            restore_fn=self._restore,
-        )
+        try:
+            store.write_weights_checkpoint(
+                self.model,
+                self.tokenizer,
+                phase_id,
+                apply_fn=_apply,
+                restore_fn=self._restore,
+            )
+        finally:
+            if not had_snapshot:
+                self._snapshot = None
 
     def _run_impl(
         self,
@@ -9881,6 +9890,13 @@ class StrengthSearch:
         # The direction each trial read, kept apart from the record so a tensor is not written into the manifest
         # (issue #140, review round 1).
         acquired_by_trial: dict[int, torch.Tensor] = {}
+        kernel_shape_by_trial: dict[int, dict[str, Any]] = {}
+        orig_checkpoint_kernel_shape = (
+            dict(self.checkpoint_kernel_shape)
+            if isinstance(getattr(self, "checkpoint_kernel_shape", None), dict)
+            else None
+        )
+        orig_kernel = self.kernel
         categoricals = {"kernel": tuple(k for k in SHAPE_KERNELS if "kernel" not in fixed_values)}
         if acquisitions:
             categoricals["acquisition"] = tuple(a for a in acquisitions if "acquisition" not in fixed_values)
@@ -9981,11 +9997,20 @@ class StrengthSearch:
             self.direction = normalize_direction(acquired)
             self._read_fused_names()
             self.base_model = base_model
-            self.kernel = torch.tensor(make_kernel(
-                self.num_layers,
-                {"position": position, "half_width": float(point.get("half_width", 0.4)),
-                 "min_weight": float(point.get("min_weight", 0.0))},
-                kernel=point.get("kernel") or "trapezoid"), dtype=torch.float32)
+            shape_kernel = point.get("kernel") or "trapezoid"
+            half_width = float(point["half_width"]) if point.get("half_width") is not None else 0.4
+            min_weight = float(point["min_weight"]) if point.get("min_weight") is not None else 0.0
+            trial_shape_reading = shape_reading(
+                shape_kernel,
+                {"position": position, "half_width": half_width, "min_weight": min_weight},
+            )
+            trial_kernel_shape = {
+                "position": position,
+                "half_width": half_width,
+                "min_weight": min_weight,
+                "kernel": shape_kernel,
+                "read_as": trial_shape_reading,
+            }
             # The row each layer reads for this trial: its own row on a per-layer or momentum acquisition,
             # the whole span otherwise (issue #140, issue #1118).
             self.rows_by_layer = ({layer: layer + 1 for layer in range(self.num_layers)}
@@ -9994,27 +10019,38 @@ class StrengthSearch:
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
             prev_cp_prefix = getattr(self, "checkpoint_stage_prefix", "")
+            prev_cp_kernel_shape = (
+                dict(self.checkpoint_kernel_shape)
+                if isinstance(getattr(self, "checkpoint_kernel_shape", None), dict)
+                else None
+            )
+            prev_kernel = self.kernel
             try:
                 self._reuse_base_cache = measured_any
+                self.kernel = torch.tensor(
+                    make_kernel(self.num_layers, trial_kernel_shape, kernel=shape_kernel),
+                    dtype=torch.float32,
+                )
+                self.checkpoint_kernel_shape = dict(trial_kernel_shape)
                 self.checkpoint_stage_prefix = f"{prev_cp_prefix}shape-{trial_number}-"
-                shape_kernel = point.get("kernel") or "trapezoid"
                 with self._progress_scope(context=f"shape {trial_number + 1}/{n_trials} {shape_kernel}", bound=per_shape):
                     result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
                 measured_any = True
             finally:
                 self.checkpoint_stage_prefix = prev_cp_prefix
+                self.checkpoint_kernel_shape = prev_cp_kernel_shape
+                self.kernel = prev_kernel
                 self._reuse_base_cache = False
                 self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
                 "acquisition": acquisition_record,
-                "shape_read_as": shape_reading(point.get("kernel") or "trapezoid",
-                                               {"position": position, "half_width": point.get("half_width"),
-                                                "min_weight": point.get("min_weight")}),
+                "shape_read_as": trial_shape_reading,
                 "rows_by_layer": dict(self.rows_by_layer or {}),
                 "m_tests_decided_on": planned_m_tests,
             }
             acquired_by_trial[trial_number] = acquired
+            kernel_shape_by_trial[trial_number] = trial_kernel_shape
             shape_trials.append({
                 **trial_record,
                 "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
@@ -10113,9 +10149,20 @@ class StrengthSearch:
                                          max(len(pool), planned_m_tests))
         best = decision["picked"]
         self._restore()
-        # The searcher's rows are the winner's, not the last trial's: a caller that reads `rows_by_layer` after the
-        # search reads the rows the chosen point was measured on (issue #503).
+        # The searcher's rows and kernel shape are the winner's, not the last trial's: a caller that reads
+        # `rows_by_layer`, `kernel`, or `checkpoint_kernel_shape` after the search reads the winner's (issue #503, #1496).
         self.rows_by_layer = dict(best.get("rows_by_layer") or {}) or None
+        winner_cp_kernel_shape = kernel_shape_by_trial.get(best["trial_number"])
+        self.checkpoint_kernel_shape = (
+            dict(winner_cp_kernel_shape)
+            if isinstance(winner_cp_kernel_shape, dict)
+            else orig_checkpoint_kernel_shape
+        )
+        self.kernel = (
+            torch.tensor(make_kernel(self.num_layers, winner_cp_kernel_shape), dtype=torch.float32)
+            if isinstance(winner_cp_kernel_shape, dict)
+            else orig_kernel
+        )
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
@@ -11880,7 +11927,8 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
                      layer_gains: dict[str, dict] | None = None,
                      post_norm_mode: str = "ridge",
                      post_norm_ridge_factor: float = 0.1,
-                     post_norm_max_condition: float | None = 100.0) -> dict:
+                     post_norm_max_condition: float | None = 100.0,
+                     undo=None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -11920,6 +11968,7 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
         # record names (issue #508).
         input_gains=gains, input_gain_by_name=block.get("per_module") or {},
+        undo=undo,
         post_norm_mode=post_norm_mode,
         post_norm_ridge_factor=post_norm_ridge_factor,
         post_norm_max_condition=post_norm_max_condition,
