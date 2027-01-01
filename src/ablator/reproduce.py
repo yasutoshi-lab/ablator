@@ -810,24 +810,16 @@ def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
 def _last_event_with_index(
     manifest: dict[str, Any],
     event_names: tuple[str, ...],
-    *,
-    prefer_call_flags: bool = False,
 ) -> tuple[int | None, dict[str, Any] | None]:
-    """The `(index, event)` of the last reading-taking event matching `event_names`, or `(None, None)`."""
-    fallback: tuple[int | None, dict[str, Any] | None] = (None, None)
+    """The `(index, event)` of the chronologically last reading-taking event matching `event_names`, or `(None, None)`."""
     events = manifest.get("events") or []
     for idx in range(len(events) - 1, -1, -1):
         event = events[idx]
         if not isinstance(event, dict):
             continue
         if event.get("event") in event_names and event.get("status") not in NO_READING_STATUSES:
-            details = event.get("details") or {}
-            if prefer_call_flags and CALL_FLAGS not in details:
-                if fallback[1] is None:
-                    fallback = (idx, event)
-                continue
             return idx, event
-    return fallback
+    return None, None
 
 
 def export_gguf_replay_info(manifest: dict[str, Any]) -> dict[str, Any] | None:
@@ -835,11 +827,11 @@ def export_gguf_replay_info(manifest: dict[str, Any]) -> dict[str, Any] | None:
 
     Returns `None` if no valid `export-gguf` event exists or if a newer `export` event superseded it.
     Otherwise returns metadata distinguishing `export --gguf` vs `convert-gguf` events and whether dedicated
-    `convert-gguf` replay is needed (e.g. non-f16 `outtype`, `--no-quantize`, `--skip-recheck`, or adapter export
-    followed by `convert-gguf`).
+    `convert-gguf` replay is needed (any `convert-gguf` conversion, including standalone default-f16 conversions
+    after `edit --save`, or an adapter export followed by `export-gguf`).
     """
-    exp_idx, exp_ev = _last_event_with_index(manifest, ("export",), prefer_call_flags=True)
-    gguf_idx, gguf_ev = _last_event_with_index(manifest, ("export-gguf",), prefer_call_flags=True)
+    exp_idx, exp_ev = _last_event_with_index(manifest, ("export",))
+    gguf_idx, gguf_ev = _last_event_with_index(manifest, ("export-gguf",))
     if gguf_ev is None or (exp_idx is not None and gguf_idx is not None and gguf_idx < exp_idx):
         return None
     gguf_details = gguf_ev.get("details") or {}
@@ -848,7 +840,9 @@ def export_gguf_replay_info(manifest: dict[str, Any]) -> dict[str, Any] | None:
     exp_flags = exp_details.get(CALL_FLAGS) if isinstance(exp_details.get(CALL_FLAGS), dict) else {}
     gguf_ran = gguf_ev.get("status") == "ok"
     from_convert_gguf = (
-        "outtype" in gguf_details
+        gguf_ev.get("command") == "convert-gguf"
+        or gguf_details.get("command") == "convert-gguf"
+        or "outtype" in gguf_details
         or "outtype" in gguf_flags
         or "skip_recheck" in gguf_flags
         or "no_quantize" in gguf_flags
@@ -857,20 +851,12 @@ def export_gguf_replay_info(manifest: dict[str, Any]) -> dict[str, Any] | None:
     outtype = gguf_flags.get("outtype") or gguf_details.get("outtype") or "f16"
     no_quantize = bool(gguf_flags.get("no_quantize", False))
     skip_recheck = bool(gguf_flags.get("skip_recheck", False))
-    imatrix = gguf_flags.get("imatrix")
+    imatrix = gguf_flags.get("imatrix") or gguf_details.get("imatrix")
     exp_format = exp_flags.get("format") or exp_details.get("format")
     needs_convert_gguf_replay = bool(
         gguf_ran
         and (
-            (
-                from_convert_gguf
-                and (
-                    str(outtype).lower() != "f16"
-                    or no_quantize
-                    or skip_recheck
-                    or imatrix is not None
-                )
-            )
+            from_convert_gguf
             or (exp_ev is not None and exp_format == "adapter")
         )
     )
@@ -904,12 +890,12 @@ def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     `export-gguf` when no `export` event exists (issue #1500).
     """
     if step == "export":
-        _, exp_ev = _last_event_with_index(manifest, ("export",), prefer_call_flags=True)
+        _, exp_ev = _last_event_with_index(manifest, ("export",))
         if exp_ev is not None:
             return exp_ev.get("details") or {}
-        _, gguf_ev = _last_event_with_index(manifest, ("export-gguf",), prefer_call_flags=True)
+        _, gguf_ev = _last_event_with_index(manifest, ("export-gguf",))
         return (gguf_ev.get("details") or {}) if gguf_ev is not None else {}
-    _, ev = _last_event_with_index(manifest, (step,), prefer_call_flags=False)
+    _, ev = _last_event_with_index(manifest, (step,))
     return (ev.get("details") or {}) if ev is not None else {}
 
 

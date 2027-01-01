@@ -463,7 +463,8 @@ def test_reproduce_export_and_convert_gguf_replay_preserves_streaming_and_gguf(t
     assert "llama_cpp" not in plan_both["values"]
     assert "out" not in plan_both["values"]
 
-    # 2. Standalone `convert-gguf` (after `edit --save`, no `export` event) still sets gguf=True and levels:
+    # 2. Standalone `convert-gguf` (after `edit --save`, no `export` event) still sets gguf=True and levels
+    #    and requires dedicated convert-gguf replay even with default f16 settings:
     manifest_conv_only = {
         "model": "org/model",
         "events": [
@@ -481,6 +482,12 @@ def test_reproduce_export_and_convert_gguf_replay_preserves_streaming_and_gguf(t
     plan_only = reproduce_mod.resolve(manifest_conv_only, "export", {"model": "org/model"}, export_defaults)
     assert plan_only["values"]["gguf"]["value"] is True
     assert plan_only["values"]["quant_levels"]["value"] == ["Q8_0", "Q4_K_M"]
+    only_info = reproduce_mod.export_gguf_replay_info(manifest_conv_only)
+    assert only_info is not None
+    assert only_info["has_export_event"] is False
+    assert only_info["from_convert_gguf"] is True
+    assert only_info["needs_convert_gguf_replay"] is True
+    assert only_info["outtype"] == "f16"
 
     # 3. Skipped `export-gguf` (`export --quant-levels Q8_0` without `--gguf`) keeps gguf=False:
     ns_skip = cli.build_parser().parse_args([
@@ -660,3 +667,312 @@ def test_cmd_reproduce_refuses_deterministic_audit_with_generation_server(tmp_pa
     with pytest.raises(SystemExit, match="cannot be combined with --generation-server"):
         cli.cmd_reproduce(ns_cli)
     assert not repro_cli_dir.exists()
+
+
+def test_reproduce_standalone_convert_gguf_default_f16_replays_as_conversion_e2e(tmp_path: Path, monkeypatch):
+    """Issue #1500 (Codex P2): standalone `convert-gguf` with default f16 settings after `edit --save`
+    replays via `convert-gguf` (never `export --gguf`), reproduces `artifacts/` via `edit --save`, and
+    runs real `cmd_convert_gguf` verification end-to-end. Also verifies `export --streaming` followed by
+    default-f16 `convert-gguf` replays `export` (gguf=False) then `convert-gguf`."""
+    import json
+
+    from ablator import export as export_mod
+    from ablator import manifest as manifest_mod
+    from ablator.artifacts import save_and_verify
+
+    class _FakeArtifactWriter:
+        def __init__(self, files: dict[str, bytes]):
+            self.files = files
+
+        def save_pretrained(self, out, **kwargs):
+            out_p = Path(out)
+            out_p.mkdir(parents=True, exist_ok=True)
+            for name, content in self.files.items():
+                (out_p / name).write_bytes(content)
+
+    # 1. End-to-end: original run did `edit --save` + standalone `convert-gguf` (default f16, no `export` event).
+    orig_dir = tmp_path / "orig_edit_save_conv"
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    ns_conv_default = cli.build_parser().parse_args(["convert-gguf", "--run-dir", str(orig_dir)])
+    orig_manifest = manifest_mod.init_manifest(orig_dir, model="org/model", config="standalone-conv", seed=0, environment={})
+    manifest_mod.append_event(orig_dir, orig_manifest, "provenance", status="ok")
+    manifest_mod.append_event(orig_dir, orig_manifest, "extract", status="ok", call_flags={"model": "org/model"})
+    manifest_mod.append_event(orig_dir, orig_manifest, "edit", status="ok", arm="test-arm", call_flags={"model": "org/model"})
+    manifest_mod.append_event(
+        orig_dir, orig_manifest, "save", status="ok", arm="test-arm",
+        sizes={"config.json": 2, "model.safetensors": 16},
+        hashes={"config.json": "0" * 64, "model.safetensors": "1" * 64},
+    )
+    manifest_mod.append_event(
+        orig_dir, orig_manifest, "export-gguf", status="ok", arm="test-arm",
+        outtype="f16",
+        levels=["Q8_0", "Q4_K_M"],
+        call_flags=reproduce_mod.call_flags(ns_conv_default),
+    )
+
+    info = reproduce_mod.export_gguf_replay_info(orig_manifest)
+    assert info is not None
+    assert info["has_export_event"] is False
+    assert info["from_convert_gguf"] is True
+    assert info["needs_convert_gguf_replay"] is True
+    assert info["outtype"] == "f16"
+
+    observed_calls: list[tuple[str, dict]] = []
+    recheck_invocations: list[dict] = []
+
+    def fake_export_and_recheck(artifacts_dir, gguf_dir, prompts, *, llama_cpp=None, levels=None, **kwargs):
+        gguf_dir = Path(gguf_dir)
+        gguf_dir.mkdir(parents=True, exist_ok=True)
+        levels_list = list(levels or ["Q8_0", "Q4_K_M"])
+        produced = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels_list)]
+        for fname in produced:
+            (gguf_dir / fname).write_bytes(b"GGUF-DATA")
+        recheck_payload = {
+            "produced_files": produced,
+            "levels_measured": levels_list,
+            "levels": {lvl: {"status": "ok"} for lvl in levels_list},
+        }
+        (gguf_dir / "gguf_recheck.json").write_text(json.dumps(recheck_payload), encoding="utf-8")
+        recheck_invocations.append({
+            "artifacts_dir": str(artifacts_dir),
+            "gguf_dir": str(gguf_dir),
+            "levels": levels_list,
+            "llama_cpp": llama_cpp,
+        })
+        return recheck_payload
+
+    monkeypatch.setattr(export_mod, "export_and_recheck", fake_export_and_recheck)
+
+    real_build_parser = cli.build_parser
+
+    def fake_edit(ns):
+        observed_calls.append(("edit", {"save": ns.save}))
+        out = Path(ns.run_dir)
+        m = manifest_mod.load(out)
+        manifest_mod.append_event(out, m, "edit", status="ok", arm="test-arm", call_flags={"model": ns.model})
+        if ns.save:
+            writer = _FakeArtifactWriter({"config.json": b"{}", "model.safetensors": b"0123456789abcdef"})
+            save_info = save_and_verify(
+                writer, _FakeArtifactWriter({}), out / "artifacts", out, m, event="save", arm="test-arm",
+            )
+            assert save_info["ok"] is True
+        return 0
+
+    def fake_export_should_not_run(ns):
+        observed_calls.append(("export", {"gguf": ns.gguf, "streaming": ns.streaming}))
+        return 0
+
+    def patched_build_parser():
+        p = real_build_parser()
+        for action in p._actions:
+            if hasattr(action, "choices") and isinstance(action.choices, dict) and "convert-gguf" in action.choices:
+                action.choices["provenance"].set_defaults(fn=lambda ns: 0)
+                action.choices["extract"].set_defaults(fn=lambda ns: 0)
+                action.choices["edit"].set_defaults(fn=fake_edit)
+                action.choices["export"].set_defaults(fn=fake_export_should_not_run)
+                # Leave `convert-gguf` bound to the real `cli.cmd_convert_gguf`!
+        return p
+
+    monkeypatch.setattr(cli, "build_parser", patched_build_parser)
+
+    repro_dir = tmp_path / "repro_edit_save_conv"
+    ns_rep = real_build_parser().parse_args([
+        "reproduce", "--run-dir", str(orig_dir), "--into", str(repro_dir), "--llama-cpp", "/trusted/llama",
+    ])
+    assert cli.cmd_reproduce(ns_rep) == 0
+    # `edit` saved `artifacts/`, `cmd_export` was NEVER called, and real `cmd_convert_gguf` converted saved weights.
+    assert observed_calls == [("edit", {"save": True})]
+    assert len(recheck_invocations) == 1
+    assert recheck_invocations[0]["artifacts_dir"] == str(repro_dir / "artifacts")
+    assert recheck_invocations[0]["levels"] == ["Q8_0", "Q4_K_M"]
+    assert recheck_invocations[0]["llama_cpp"] == "/trusted/llama"
+    repro_manifest = manifest_mod.load(repro_dir)
+    repro_event_names = [ev["event"] for ev in repro_manifest["events"]]
+    assert "export" not in repro_event_names
+    assert "save" in repro_event_names
+    assert "export-gguf" in repro_event_names
+    gguf_ev = next(ev for ev in repro_manifest["events"] if ev["event"] == "export-gguf")
+    assert gguf_ev["status"] == "ok"
+    assert gguf_ev["details"]["outtype"] == "f16"
+    assert sorted(gguf_ev["details"]["hashes"]) == ["model-f16.gguf", "model-q4_k_m.gguf", "model-q8_0.gguf"]
+
+    # 2. `export --streaming` followed by default-f16 `convert-gguf` replays BOTH `export` (with gguf=False and
+    #    export's own flags) and `convert-gguf` (with convert-gguf's flags):
+    orig_both_dir = tmp_path / "orig_export_then_conv_f16"
+    orig_both_dir.mkdir(parents=True, exist_ok=True)
+    ns_bf16 = real_build_parser().parse_args([
+        "export", "--model", "org/model", "--run-dir", str(orig_both_dir), "--streaming",
+    ])
+    ns_conv_f16 = real_build_parser().parse_args([
+        "convert-gguf", "--run-dir", str(orig_both_dir),
+        "--quant-levels", "Q4_K_M", "--gguf-n-prompts", "12", "--judge-language", "ja",
+    ])
+    both_manifest = {
+        "model": "org/model",
+        "config": "exp-conv-f16",
+        "seed": 0,
+        "environment": {},
+        "events": [
+            {"event": "export", "status": "ok", "details": {"call_flags": reproduce_mod.call_flags(ns_bf16)}},
+            {
+                "event": "export-gguf",
+                "status": "ok",
+                "details": {
+                    "outtype": "f16",
+                    "levels": ["Q4_K_M"],
+                    "call_flags": reproduce_mod.call_flags(ns_conv_f16),
+                },
+            },
+        ],
+    }
+    (orig_both_dir / "manifest.yaml").write_text(yaml.safe_dump(both_manifest), encoding="utf-8")
+
+    both_calls: list[tuple[str, dict]] = []
+
+    def patched_build_parser_both():
+        p = real_build_parser()
+        for action in p._actions:
+            if hasattr(action, "choices") and isinstance(action.choices, dict) and "convert-gguf" in action.choices:
+                action.choices["provenance"].set_defaults(fn=lambda ns: 0)
+                action.choices["export"].set_defaults(fn=lambda ns: (
+                    both_calls.append(("export", {
+                        "streaming": ns.streaming,
+                        "gguf": ns.gguf,
+                        "quant_levels": ns.quant_levels,
+                        "gguf_n_prompts": ns.gguf_n_prompts,
+                        "judge_language": ns.judge_language,
+                    })),
+                    0,
+                )[1])
+                action.choices["convert-gguf"].set_defaults(fn=lambda ns: (
+                    both_calls.append(("convert-gguf", {
+                        "outtype": ns.outtype,
+                        "no_quantize": ns.no_quantize,
+                        "skip_recheck": ns.skip_recheck,
+                        "quant_levels": ns.quant_levels,
+                        "gguf_n_prompts": ns.gguf_n_prompts,
+                        "judge_language": ns.judge_language,
+                    })),
+                    0,
+                )[1])
+        return p
+
+    monkeypatch.setattr(cli, "build_parser", patched_build_parser_both)
+    repro_both_dir = tmp_path / "repro_export_then_conv_f16"
+    ns_rep_both = real_build_parser().parse_args([
+        "reproduce", "--run-dir", str(orig_both_dir), "--into", str(repro_both_dir),
+    ])
+    assert cli.cmd_reproduce(ns_rep_both) == 0
+    assert both_calls == [
+        ("export", {
+            "streaming": True,
+            "gguf": False,
+            "quant_levels": None,
+            "gguf_n_prompts": 32,
+            "judge_language": None,
+        }),
+        ("convert-gguf", {
+            "outtype": "f16",
+            "no_quantize": False,
+            "skip_recheck": False,
+            "quant_levels": ["Q4_K_M"],
+            "gguf_n_prompts": 12,
+            "judge_language": "ja",
+        }),
+    ]
+
+
+def test_reproduce_export_selects_latest_event_over_older_flagged_event():
+    """Issue #1500 (Codex P2): a newer `export` (or `export-gguf`) event without `call_flags` must not be
+    superseded by an older flagged event, nor allow a stale intermediate `export-gguf` to appear current."""
+    export_defaults = {
+        f: v for f, v in vars(cli.build_parser().parse_args(["export", "--model", "org/model", "--run-dir", "/tmp/x"])).items()
+        if f not in ("fn", "config", "command", "run_dir")
+    }
+
+    ns_old_exp = cli.build_parser().parse_args([
+        "export", "--model", "org/model", "--run-dir", "/tmp/u", "--streaming", "--format", "merged",
+    ])
+    ns_mid_conv = cli.build_parser().parse_args([
+        "convert-gguf", "--run-dir", "/tmp/u", "--quant-levels", "Q4_K_M", "--outtype", "bf16",
+    ])
+
+    # [older export (with call_flags), middle export-gguf (with call_flags), newer export (without call_flags)]
+    manifest_newer_exp = {
+        "model": "org/model",
+        "events": [
+            {
+                "event": "export",
+                "status": "ok",
+                "details": {
+                    "format": "merged",
+                    "tag": "older-export",
+                    "call_flags": reproduce_mod.call_flags(ns_old_exp),
+                },
+            },
+            {
+                "event": "export-gguf",
+                "status": "ok",
+                "details": {
+                    "outtype": "bf16",
+                    "levels": ["Q4_K_M"],
+                    "call_flags": reproduce_mod.call_flags(ns_mid_conv),
+                },
+            },
+            {
+                "event": "export",
+                "status": "ok",
+                "details": {
+                    "format": "adapter",
+                    "tag": "newer-export",
+                },
+            },
+        ],
+    }
+
+    # `last_event` must pick the newer unflagged export, not the older flagged one.
+    latest = reproduce_mod.last_event(manifest_newer_exp, "export")
+    assert latest["tag"] == "newer-export"
+    assert latest["format"] == "adapter"
+
+    # `export_gguf_replay_info` must return None because the newer export supersedes the middle export-gguf.
+    assert reproduce_mod.export_gguf_replay_info(manifest_newer_exp) is None
+
+    # `resolve` must reflect the newer export and must NOT restore stale streaming/gguf/quant_levels.
+    plan = reproduce_mod.resolve(manifest_newer_exp, "export", {"model": "org/model"}, export_defaults)
+    assert plan["values"]["format"]["value"] == "adapter"
+    assert "streaming" not in plan["values"]
+    assert "gguf" not in plan["values"]
+    assert "quant_levels" not in plan["values"]
+
+    # Also verify a newer `export-gguf` without `call_flags` supersedes an older flagged `export-gguf`.
+    manifest_newer_gguf = {
+        "model": "org/model",
+        "events": [
+            {
+                "event": "export-gguf",
+                "status": "ok",
+                "details": {
+                    "outtype": "bf16",
+                    "levels": ["Q4_K_M"],
+                    "call_flags": reproduce_mod.call_flags(ns_mid_conv),
+                },
+            },
+            {
+                "event": "export-gguf",
+                "status": "ok",
+                "details": {
+                    "outtype": "f16",
+                    "levels": ["Q8_0"],
+                },
+            },
+        ],
+    }
+    gguf_info = reproduce_mod.export_gguf_replay_info(manifest_newer_gguf)
+    assert gguf_info is not None
+    assert gguf_info["outtype"] == "f16"
+    assert gguf_info["details"]["levels"] == ["Q8_0"]
+    assert gguf_info["needs_convert_gguf_replay"] is True
+    plan_gguf = reproduce_mod.resolve(manifest_newer_gguf, "export", {"model": "org/model"}, export_defaults)
+    assert plan_gguf["values"]["gguf"]["value"] is True
+    assert plan_gguf["values"]["quant_levels"]["value"] == ["Q8_0"]

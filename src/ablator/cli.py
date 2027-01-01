@@ -30611,8 +30611,21 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                     if step == "export" and gguf_info is not None and gguf_info["needs_convert_gguf_replay"]:
                         code = 0
                         if gguf_info["has_export_event"]:
+                            exp_ns_defaults = parser.parse_args(
+                                ["export", "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)]
+                            )
+                            exp_flags = (
+                                step_details.get(reproduce_mod.CALL_FLAGS)
+                                if isinstance(step_details.get(reproduce_mod.CALL_FLAGS), dict)
+                                else {}
+                            )
                             ns.gguf = False
                             ns.quant_levels = None
+                            for _ef in reproduce_mod.GGUF_EXPORT_FIELDS - {"gguf", "quant_levels"}:
+                                if _ef in exp_flags:
+                                    setattr(ns, _ef, exp_flags[_ef])
+                                elif hasattr(exp_ns_defaults, _ef):
+                                    setattr(ns, _ef, getattr(exp_ns_defaults, _ef))
                             code = ns.fn(ns)
                         if code == 0:
                             gguf_ns = parser.parse_args(["convert-gguf", "--run-dir", str(out_dir)])
