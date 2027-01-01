@@ -802,6 +802,21 @@ def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
             swap_free_bytes=20 * GIB,
         )
     assert "available swap" in str(exc_swap.value)
+
+    # Verify _cgroup_swap_bytes_left hierarchy semantics (max / finite / 0; Claude R8 nit).
+    cg_root = tmp_path / "swap_cg"
+    leaf = cg_root / "parent" / "child"
+    leaf.mkdir(parents=True)
+    proc_cg = tmp_path / "swap_proc_cgroup"
+    proc_cg.write_text("0::/parent/child\n", encoding="utf-8")
+    (cg_root / "parent" / "memory.swap.max").write_text("max\n", encoding="utf-8")
+    (leaf / "memory.swap.max").write_text("max\n", encoding="utf-8")
+    assert cuda_oom._cgroup_swap_bytes_left(str(cg_root), str(proc_cg)) is None
+    (cg_root / "parent" / "memory.swap.max").write_text(f"{10 * GIB}\n", encoding="utf-8")
+    (cg_root / "parent" / "memory.swap.current").write_text(f"{3 * GIB}\n", encoding="utf-8")
+    assert cuda_oom._cgroup_swap_bytes_left(str(cg_root), str(proc_cg)) == 7 * GIB
+    (leaf / "memory.swap.max").write_text("0\n", encoding="utf-8")
+    assert cuda_oom._cgroup_swap_bytes_left(str(cg_root), str(proc_cg)) == 0
     cli_env = _clean_ram_env()
     cli_env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
     cli_env[cuda_oom.RAM_LIMIT_BYTES_ENV] = str(40 * GIB)

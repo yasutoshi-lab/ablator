@@ -547,7 +547,6 @@ def estimate_model_weight_bytes(
 ) -> int | None:
     """Best-effort BF16 parameter footprint estimate without loading weights into RAM (issue #1488)."""
     import json
-    from pathlib import Path
 
     elem_size = int(torch.empty((), dtype=dtype).element_size())
     cfg = config
@@ -1090,8 +1089,6 @@ def _host_bytes_free() -> int | None:
     for left in (_cgroup_bytes_left(), _cgroup_v1_bytes_left(), ram_limit_bytes()):
         if left is not None:
             free = left if free is None else min(free, left)
-    if free is not None and ram_limit_info()["swap_allowed"] is True:
-        free += _available_swap_bytes()
     return free
 
 
@@ -1200,6 +1197,8 @@ def fallback_max_memory() -> dict[str, str]:
         budget[str(index)] = f"{int(weights) // (1 << 20)}MiB"
     host = _host_bytes_free()
     if host is not None:
+        if ram_limit_info()["swap_allowed"] is True:
+            host += _available_swap_bytes()
         # A cgroup with nothing left reads 0, which is a budget, not a measurement that failed: the CPU key stays, so
         # accelerate does not infer a larger host budget than the cgroup allows (PR #1352 codex review round 6). MiB
         # keeps a small allowance from rounding up to a whole GiB.
