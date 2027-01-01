@@ -807,6 +807,49 @@ class EditCheckpointStore:
                         stack.append(item)
         return False
 
+    def clear_post_phase1_checkpoints(self) -> list[str]:
+        """Clear all post-Phase-1 phase and progress checkpoints while preserving Phase `"1"` (base_reading)."""
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return []
+        removed: list[str] = []
+        phases = state.setdefault("phases", {})
+        for phase_id in list(phases.keys()):
+            if phase_id == "1":
+                continue
+            meta = phases.pop(phase_id, None)
+            removed.append(str(phase_id))
+            if isinstance(meta, dict) and meta.get("file"):
+                p = self.root / str(meta["file"])
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        state["completed_phases"] = [p for p in (state.get("completed_phases") or []) if p == "1"]
+        in_prog = state.setdefault("in_progress", {})
+        for prog_key in list(in_prog.keys()):
+            meta = in_prog.pop(prog_key, None)
+            removed.append(f"progress:{prog_key}")
+            if isinstance(meta, dict) and meta.get("file"):
+                p = self.root / str(meta["file"])
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        if not removed:
+            return []
+        state["completed"] = False
+        state["latest_phase"] = "1" if "1" in phases else None
+        if "1" in phases and isinstance(phases["1"], dict):
+            state["latest_weights_dir"] = phases["1"].get("weights_dir")
+        else:
+            state["latest_weights_dir"] = None
+        state["updated_at"] = _utc_now()
+        atomic_write_json(self.state_path, state)
+        return removed
+
     def prune_trial_checkpoints_for_batch_size(self, max_batch_size: int) -> list[str]:
         """Clear post-Phase-1 trial checkpoints when any saved trial violates #1056 batch-size consistency.
 
@@ -852,41 +895,7 @@ class EditCheckpointStore:
         if not incompatible:
             return []
 
-        removed: list[str] = []
-        phases = state.setdefault("phases", {})
-        for phase_id in list(phases.keys()):
-            if phase_id == "1":
-                continue
-            meta = phases.pop(phase_id, None)
-            removed.append(str(phase_id))
-            if isinstance(meta, dict) and meta.get("file"):
-                p = self.root / str(meta["file"])
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-        state["completed_phases"] = [p for p in (state.get("completed_phases") or []) if p == "1"]
-        in_prog = state.setdefault("in_progress", {})
-        for prog_key in list(in_prog.keys()):
-            meta = in_prog.pop(prog_key, None)
-            removed.append(f"progress:{prog_key}")
-            if isinstance(meta, dict) and meta.get("file"):
-                p = self.root / str(meta["file"])
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-        state["completed"] = False
-        state["latest_phase"] = "1" if "1" in phases else None
-        if "1" in phases and isinstance(phases["1"], dict):
-            state["latest_weights_dir"] = phases["1"].get("weights_dir")
-        else:
-            state["latest_weights_dir"] = None
-        state["updated_at"] = _utc_now()
-        atomic_write_json(self.state_path, state)
-        return removed
+        return self.clear_post_phase1_checkpoints()
 
     def save_progress_tensors(
         self,

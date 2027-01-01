@@ -1138,6 +1138,15 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     assert store.load_progress("3a-stage-1") is None
     assert store.completed_phases() == ["1"]
 
+    # clear_post_phase1_checkpoints clears dependent trials/4-ready when Phase 1 capability baseline changes
+    # even if saved trials were already at batch_size <= 32 (Codex R5 P1).
+    store.save_phase("3a", {"trace": {"trials": [{"trial_id": 3, "trial_generation": {"batch_size": 16}}]}})
+    store.save_phase("4-ready", {"chosen": {"trial_id": 3}})
+    assert store.prune_trial_checkpoints_for_batch_size(32) == []
+    cleared = store.clear_post_phase1_checkpoints()
+    assert "3a" in cleared and "4-ready" in cleared
+    assert store.has_phase("1") and not store.has_phase("3a") and not store.has_phase("4-ready")
+
     # Phase 1 restore detects capability baseline batch_size mismatch (64 -> 32) and recomputes capability
     # baselines at the new batch_size instead of aliasing mismatched batch padding (Codex R2 P1).
     prompts = ["p1", "p2"]
@@ -1190,6 +1199,9 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
 
     _CapSearchStub.restore_phase1_state = StrengthSearch.restore_phase1_state
     _CapSearchStub.export_phase1_state = StrengthSearch.export_phase1_state
+    _CapSearchStub.phase1_capability_batch_size_mismatch_for = staticmethod(
+        StrengthSearch.phase1_capability_batch_size_mismatch_for
+    )
     _CapSearchStub.phase1_capability_batch_size_mismatch = StrengthSearch.phase1_capability_batch_size_mismatch
     _CapSearchStub.recompute_phase1_capability_baselines = StrengthSearch.recompute_phase1_capability_baselines
     stub = _CapSearchStub()

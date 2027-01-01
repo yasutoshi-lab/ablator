@@ -9357,6 +9357,25 @@ def _cmd_edit_body(
             _cp_tensors["anchor_mean"] = anchor_mean_tensor
         atomic_write_safetensors(_cp_eff_path, _cp_tensors)
 
+    if (
+        checkpoint_resuming
+        and checkpoint_store.has_phase("1")
+        and args.capability_gate is not None
+        and isinstance(gen_record.get("used"), int)
+        and StrengthSearch.phase1_capability_batch_size_mismatch_for(
+            checkpoint_store.load_phase("1"), int(gen_record["used"])
+        )
+    ):
+        # Recomputing Phase 1 capability baselines at a new batch_size invalidates any saved trials /
+        # 4-ready decisions evaluated against the old baseline (even when --trial-batch-size is set or
+        # trials were already halved; Codex R5 P1).
+        pruned_cap = checkpoint_store.clear_post_phase1_checkpoints()
+        if pruned_cap:
+            print(
+                f"cleared dependent trial checkpoints because Phase 1 capability baseline will be "
+                f"recomputed at --batch-size {gen_record['used']}: {pruned_cap} (issues #1383, #1492)"
+            )
+
     phase1_restored_state: dict[str, Any] | None = None
     phase4_ready_data: dict[str, Any] | None = (
         checkpoint_store.load_phase("4-ready")
@@ -9424,9 +9443,14 @@ def _cmd_edit_body(
             base_reading_record = resident_record()
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
-                p1_res_check = _make_search(edit_stage="base_reading")
-                if p1_res_check.phase1_capability_batch_size_mismatch(phase1_restored_state):
-                    phase1_restored_state = p1_res_check.strip_phase1_capability_baselines(phase1_restored_state)
+                if (
+                    args.capability_gate is not None
+                    and isinstance(gen_record.get("used"), int)
+                    and StrengthSearch.phase1_capability_batch_size_mismatch_for(
+                        phase1_restored_state, int(gen_record["used"])
+                    )
+                ):
+                    phase1_restored_state = StrengthSearch.strip_phase1_capability_baselines(phase1_restored_state)
             else:
                 p1_res_search = _make_search(edit_stage="base_reading")
                 p1_res_search.base_model = base_model

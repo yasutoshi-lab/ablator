@@ -6140,11 +6140,12 @@ class StrengthSearch:
                     {str(k): dict(v) for k, v in data["base_readings_by_mode"].items() if isinstance(v, dict)}
                 )
 
-    def phase1_capability_batch_size_mismatch(self, data: dict[str, Any] | None) -> bool:
-        """True when a Phase 1 checkpoint holds capability baselines measured at a different batch_size (Codex R2 P1)."""
-        if self.capability is None or not isinstance(data, dict):
+    @staticmethod
+    def phase1_capability_batch_size_mismatch_for(data: dict[str, Any] | None, cur_batch_size: int) -> bool:
+        """True when a Phase 1 payload holds capability baselines measured at a different batch_size (Codex R2 P1)."""
+        if not isinstance(data, dict):
             return False
-        cur_bs = int(self.batch_size)
+        cur_bs = int(cur_batch_size)
         recorded_bs = data.get("batch_size")
         has_cap_data = (
             data.get("capability_scores") is not None
@@ -6188,6 +6189,12 @@ class StrengthSearch:
                 if key_l and key_l[0] == "capability_scores" and len(key_l) in (5, 6) and key_l[4] != cur_repr:
                     return True
         return False
+
+    def phase1_capability_batch_size_mismatch(self, data: dict[str, Any] | None) -> bool:
+        """True when a Phase 1 checkpoint holds capability baselines measured at a different batch_size (Codex R2 P1)."""
+        if self.capability is None:
+            return False
+        return self.phase1_capability_batch_size_mismatch_for(data, int(self.batch_size))
 
     def recompute_phase1_capability_baselines(
         self,
