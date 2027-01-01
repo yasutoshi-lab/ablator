@@ -10558,8 +10558,22 @@ class StrengthSearch:
                     tid = gprog.get("trial_id")
                     return None if tid is None else self._find_trial_by_id(tid)
                 if gprog.get("completed") and isinstance(gprog.get("fit_result"), dict):
-                    completed_fit = dict(gprog["fit_result"])
-                    completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
+                    _asked_lg = getattr(self, "layer_gradient_batch_size", None)
+                    _cur_lg_bs = max(
+                        int(_asked_lg if _asked_lg is not None else (getattr(self, "batch_size", 8) or 8)),
+                        1,
+                    )
+                    _saved_fit = gprog["fit_result"]
+                    _saved_fit_bs = _saved_fit.get("batch_size")
+                    # Reject a completed fit whose effective batch_size exceeds the current batch budget
+                    # (e.g. after run.sh batch-size shrink fallback #1492; Codex R4 P2).
+                    if not (
+                        isinstance(_saved_fit_bs, int)
+                        and not isinstance(_saved_fit_bs, bool)
+                        and _saved_fit_bs > _cur_lg_bs
+                    ):
+                        completed_fit = dict(_saved_fit)
+                        completed_fit["gains"] = deserialize_layer_gains(completed_fit.get("gains"))
                 elif int(gprog.get("next_step", 0)) > 0:
                     cp_saved = gprog.get("c_probe_state")
                     baseline_ok = (not bool(self.layer_gradient_c_probe)) or (

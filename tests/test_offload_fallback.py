@@ -1227,3 +1227,44 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     )
     assert seen_calls == [(32, None)]
     assert out["batch_size_asked"] == 32
+
+    # 5. Completed 3c-grad progress checkpoint with batch_size=16 is rejected when resuming with batch_size=8
+    #    (Codex R4 P2).
+    grad_store = EditCheckpointStore(tmp_path / "grad_cp_run")
+    grad_store.initialize({"model": "m", "seed": 0, "rank": 4})
+    grad_store.save_progress(
+        "3c-grad-r1",
+        {
+            "alpha_attn": 1.0, "alpha_mlp": 1.0, "steps": 2, "lr": 0.05, "n_prompts": 16,
+            "c_probe_enabled": False, "completed": True,
+            "fit_result": {"batch_size": 16, "gains": {"attn": {}, "mlp": {}}},
+        },
+    )
+    class _StopAfterFit(RuntimeError):
+        pass
+
+    called_fit_bs: list[int] = []
+
+    def fake_halving(model, tokenizer, *, batch_size, **kw):
+        called_fit_bs.append(batch_size)
+        raise _StopAfterFit()
+
+    monkeypatch.setattr("ablator.edit.layer_gradient.fit_layer_gains_halving", fake_halving)
+    lg_stub = types.SimpleNamespace(
+        layer_gradient_steps=2, layer_gradient_prompts=16, layer_gradient_lr=0.05,
+        layer_gradient_c_probe=False, layer_gradient_c_probe_prompts=None,
+        layer_gradient_c_probe_every=None, layer_gradient_c_probe_max_new_tokens=32,
+        layer_gradient_c_probe_action="reject", layer_gradient_batch_size=None,
+        batch_size=8, targets="out", norm_mode="none", projection_mode="origin",
+        trial_server=None, checkpoint_store=grad_store, checkpoint_resuming=True,
+        _progress_key=lambda k: f"{k}-r1", _is_multimode=lambda: False, two_stage=lambda: False,
+        _snapshot=None, _layer_gradient_read=[], _alpha_max=2.0, _run_number=0, _rank_in_use=1,
+        model=None, tokenizer=None, direction=None, rows_by_layer={}, kernel={}, modules={},
+        moe_experts="all", excluded_set=set(),
+        harmful_dev=types.SimpleNamespace(prompts=["h"] * 16),
+        harmless=types.SimpleNamespace(prompts=["b"] * 16),
+        kl_budget=0.3,
+    )
+    monkeypatch.setattr("ablator.edit.search.real_device", lambda m: "cpu")
+    StrengthSearch._layer_gradient_candidate(lg_stub, 1.0, 1.0, None)
+    assert called_fit_bs == [8]
