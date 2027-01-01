@@ -4327,7 +4327,7 @@ def _cmd_extract_multimode(
                 estimate_model_weight_bytes(
                     args.model,
                     revision=args.revision,
-                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                    trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
@@ -6170,7 +6170,7 @@ def _cmd_extract_body(
                 estimate_model_weight_bytes(
                     args.model,
                     revision=args.revision,
-                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                    trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
@@ -30506,7 +30506,8 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     steps: list[dict] = []
     stopped: str | None = None
     with ExitStack() as repro_stack:
-        repro_stack.enter_context(use_trust_remote_code(bool(getattr(args, "trust_remote_code", False))))
+        if getattr(args, "trust_remote_code", False):
+            repro_stack.enter_context(use_trust_remote_code(True))
         for step in reproduce_mod.PIPELINE_STEPS:
             ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
             # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
@@ -33149,7 +33150,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "server; never restored from the recorded manifest (issues #1403, #1500)")
     p.add_argument("--trust-remote-code", action="store_true", default=False,
                    help="opt in to Hugging Face `trust_remote_code=True` when loading custom-code models during "
-                        "reproduction; never restored from the recorded manifest (issues #1387, #1500)")
+                        "reproduction (off by default; can also be enabled via ABULATOR_TRUST_REMOTE_CODE=1; "
+                        "never restored from the recorded manifest; issues #1387, #1500)")
     p.add_argument("--llama-cpp", default=None,
                    help="path to a local llama.cpp checkout for reproduced GGUF conversion; never restored from the "
                         "recorded manifest (issue #1500)")

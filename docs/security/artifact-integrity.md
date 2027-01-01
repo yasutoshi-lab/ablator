@@ -54,7 +54,7 @@
 | `--strict [same\|names_only]` | 一致環境下で数値または成果物ハッシュに差分がある場合に終了コード `10` で失敗させます |
 | `--model` / `--data-root` / `--device` / `--suite` | 呼び出し側から補う実行条件を指定します |
 | `--generation-server*` | 再実行時のみ明示使用する生成サーバー設定を指定します（元記録からは引き継ぎません） |
-| `--trust-remote-code` | 再実行時のみ対象モデルの `trust_remote_code=True` を明示許可します（元記録からは復元しません） |
+| `--trust-remote-code` | 再実行時のみ対象モデルの `trust_remote_code=True` を明示許可します（`ABULATOR_TRUST_REMOTE_CODE` でも有効化可。元記録からは復元しません） |
 | `--llama-cpp <dir>` | 再実行時の GGUF 変換に使用するローカル `llama.cpp` パスを指定します（元記録からは復元しません） |
 | `--deterministic-audit` | 再実行ステップでローカル固定幅生成の決定論監査を有効化します（生成サーバーとは併用不可） |
 

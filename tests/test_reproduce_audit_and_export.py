@@ -114,8 +114,9 @@ def test_cmd_reproduce_activates_deterministic_audit_mode_per_step(tmp_path: Pat
 
 def test_reproduce_strips_untrusted_host_execution_and_write_flags(tmp_path: Path, monkeypatch):
     """Issue #1500: untrusted manifest flags (trust_remote_code, llama_cpp, out, from_checkpoint,
-    trial_adapter_dir, reuse_trials_from, *_server_record, *_server_audit) must never be restored from manifest,
-    and `--trust-remote-code` / `--llama-cpp` work only when explicitly opted in on `ablator reproduce`."""
+    trial_adapter_dir, reuse_trials_from, *_server_record, *_server_audit) must never be restored from manifest;
+    `--trust-remote-code` / `--llama-cpp` work only when explicitly opted in on `ablator reproduce`, and
+    `ABULATOR_TRUST_REMOTE_CODE=1` remains effective when `--trust-remote-code` is omitted."""
     from ablator import provenance as provenance_mod
 
     orig_dir = tmp_path / "untrusted_orig"
@@ -235,9 +236,10 @@ def test_reproduce_strips_untrusted_host_execution_and_write_flags(tmp_path: Pat
 
     monkeypatch.setattr(cli, "build_parser", patched_build_parser)
 
-    # 1. Without --trust-remote-code / --llama-cpp (even if ABULATOR_TRUST_REMOTE_CODE=1 in env!):
-    #    fail-closed: trust_remote_code is False everywhere and all untrusted host flags stay at defaults.
-    monkeypatch.setenv(provenance_mod.TRUST_REMOTE_CODE_ENV, "1")
+    # 1. Without --trust-remote-code / --llama-cpp and without ABULATOR_TRUST_REMOTE_CODE:
+    #    fail-closed: trust_remote_code is False everywhere (never restored from untrusted manifest)
+    #    and all untrusted host flags stay at defaults.
+    monkeypatch.delenv(provenance_mod.TRUST_REMOTE_CODE_ENV, raising=False)
     repro_safe = tmp_path / "repro_safe"
     ns_safe = real_build_parser().parse_args([
         "reproduce", "--run-dir", str(orig_dir), "--into", str(repro_safe),
@@ -261,7 +263,24 @@ def test_reproduce_strips_untrusted_host_execution_and_write_flags(tmp_path: Pat
     # Legitimate condition flag `--streaming` is still restored!
     assert observed["export"]["streaming"] is True
 
-    # 2. Explicit opt-in on `ablator reproduce --trust-remote-code --llama-cpp /trusted/llama.cpp`:
+    # 2. Environment opt-in (`ABULATOR_TRUST_REMOTE_CODE=1`) without `--trust-remote-code`:
+    #    preserves `trust_remote_code_enabled() is True` inside reproduced steps while still keeping
+    #    untrusted manifest flags stripped and `ns.trust_remote_code` at its default False.
+    monkeypatch.setenv(provenance_mod.TRUST_REMOTE_CODE_ENV, "1")
+    observed.clear()
+    repro_env = tmp_path / "repro_env_opt_in"
+    ns_env = real_build_parser().parse_args([
+        "reproduce", "--run-dir", str(orig_dir), "--into", str(repro_env),
+    ])
+    assert ns_env.trust_remote_code is False
+    assert cli.cmd_reproduce(ns_env) == 0
+    for step in ("provenance", "extract", "edit", "export"):
+        assert observed[step]["trust_remote_code_arg"] is False, step
+        assert observed[step]["trust_remote_code_ctx"] is True, step
+    assert observed["export"]["llama_cpp"] is None
+    assert observed["extract"]["generation_server"] is None
+
+    # 3. Explicit CLI opt-in on `ablator reproduce --trust-remote-code --llama-cpp /trusted/llama.cpp`:
     monkeypatch.delenv(provenance_mod.TRUST_REMOTE_CODE_ENV, raising=False)
     observed.clear()
     repro_opt_in = tmp_path / "repro_opt_in"
