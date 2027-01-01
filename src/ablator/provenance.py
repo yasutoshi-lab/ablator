@@ -1005,7 +1005,9 @@ def _check_ram_limit_before_load(
         cpu_budget_bytes = ple_plan.get("orig_cpu_budget")
     elif isinstance(device, dict):
         # Explicit device_map dict: measure exact bytes of CPU-assigned modules from the map rather than subtracting
-        # all free VRAM of referenced GPUs (Codex R2 P2).
+        # all free VRAM of referenced GPUs (Codex R2 P2). `from_pretrained` does not pass `max_memory` for explicit
+        # dicts, so `cap["cpu"]` is not an enforced placement budget and must not trigger a CPU-budget rejection
+        # (Codex R3 P2).
         has_gpu_target = any(
             (isinstance(t, int) and not isinstance(t, bool))
             or (isinstance(t, str) and (t.strip().lower() == "cuda" or t.strip().lower().startswith("cuda:")))
@@ -1016,6 +1018,9 @@ def _check_ram_limit_before_load(
             model_bytes, forced_cpu_bytes = exact_map
             gpu_budget_bytes = max(0, model_bytes - forced_cpu_bytes)
         else:
+            if has_gpu_target:
+                # Without a concrete skeleton we cannot split mixed GPU/CPU assignments without overcounting GPU weights.
+                return
             model_bytes = estimate_model_weight_bytes(
                 source,
                 config=config,
@@ -1026,10 +1031,10 @@ def _check_ram_limit_before_load(
             )
             if model_bytes is None or model_bytes <= 0:
                 return
-            forced_cpu_bytes = 0 if has_gpu_target else model_bytes
+            forced_cpu_bytes = model_bytes
             gpu_budget_bytes = 0
         is_offload_load = has_gpu_target
-        cpu_budget_bytes = int(_memory_bytes(cap["cpu"])) if (cap and "cpu" in cap) else None
+        cpu_budget_bytes = None
     else:
         forced_cpu_bytes = 0
         model_bytes = estimate_model_weight_bytes(

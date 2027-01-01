@@ -281,8 +281,9 @@ def test_run_sh_default_85pct_parent_clamping_and_env_isolation(tmp_path):
 
 
 def test_run_sh_in_place_enforcement_and_caller_cgroup_escape_guard(tmp_path):
-    # 1. Caller cgroup ALREADY enforces memory.max <= target and memory.swap.max == 0 -> stays in-place (no systemd-run).
-    env_in, sd_in, _, _ = _setup_synthetic_cgroup(
+    # 1. Caller cgroup ALREADY enforces memory.max <= 85% of host MemTotal and memory.swap.max == 0 -> default run.sh
+    #    invocation (no --ram-limit needed) adopts the outer limit in-place without systemd-run (Codex R3 P1).
+    env_in, sd_in, calls_in, _ = _setup_synthetic_cgroup(
         tmp_path / "in_place",
         mem_total_gib=64,
         caller_rel_path="/system.slice/worker.service",
@@ -291,10 +292,11 @@ def test_run_sh_in_place_enforcement_and_caller_cgroup_escape_guard(tmp_path):
         systemd_run_present=False,
     )
     p_in = _run_sh(
-        MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "in_place"), "--ram-limit", "32G", env=env_in
+        MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "in_place"), env=env_in
     )
     assert p_in.returncode == 0, p_in.stdout + p_in.stderr
     assert "enforced in-place" in p_in.stdout
+    assert f"ram_bytes={32 * GIB}|ram_src=in-place(parent-cgroup)|" in calls_in.read_text(encoding="utf-8")
     assert not sd_in.exists()
 
     # 2. Caller is inside a separately memory-limited non-shared service/scope whose limit is looser than target ->
@@ -474,6 +476,34 @@ def test_run_sh_sigint_reaches_phase_and_grandchild_and_default_run_dir_is_prese
         with pytest.raises(ProcessLookupError):
             os.kill(grand_pid, 0)
 
+    # 3. Signal received between phases (during save_env_snapshot before publish) must stop immediately and NOT start
+    #    the next phase (Claude R3 P2).
+    gap_dir = tmp_path / "sig_between"
+    gap_dir.mkdir(parents=True, exist_ok=True)
+    env_pid_f = gap_dir / "env.pid"
+    pub_ran_f = gap_dir / "pub_ran"
+    gap_snippet = (
+        f'case "$*" in '
+        f'*"ablator env"*) echo $$ > "{env_pid_f}"; sleep 1 ;; '
+        f'*"ablator publish"*) touch "{pub_ran_f}" ;; '
+        f'esac'
+    )
+    env_g, _, _, _ = _setup_synthetic_cgroup(gap_dir, uv_phase_snippet=gap_snippet)
+    p_gap = subprocess.Popen(
+        ["bash", str(RUN_SH), MODEL, "--only", "report,publish", "--run-dir", _records_dir(gap_dir), "--no-ram-limit"],
+        cwd=str(PROJECT_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_g,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not env_pid_f.exists():
+        if p_gap.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert env_pid_f.exists(), "save_env_snapshot did not start"
+    p_gap.send_signal(signal.SIGTERM)
+    p_gap.communicate(timeout=5.0)
+    assert p_gap.returncode == 143
+    assert not pub_ran_f.exists()
+
 
 def test_offload_ram_budget_safety_stop_and_guidance(monkeypatch, capsys):
     total = 62 * GIB
@@ -584,6 +614,30 @@ def test_preload_ram_limit_check_blocks_cpu_and_explicit_cpu_device_map(monkeypa
             dtype=torch.bfloat16,
             gpu_only=False,
         )
+
+    # Explicit device_map dict: test real prefix-matching on tiny_cfg AND verify cap["cpu"] is ignored for explicit
+    # dicts when CPU-assigned weights fit inside ABULATOR_RAM_LIMIT_BYTES (Codex R3 P2, Claude R3).
+    from transformers import AutoConfig
+
+    tiny_cfg = AutoConfig.from_pretrained(str(tiny_model_and_tokenizer))
+    tiny_mixed_map = {
+        "model.embed_tokens": 0, "model.layers.0": "cpu", "model.layers.1": 0,
+        "model.layers.2": 0, "model.norm": 0, "lm_head": 0,
+    }
+    total_tiny, cpu_tiny = provenance._estimate_explicit_cpu_map_bytes(
+        provenance.AutoModelForCausalLM, tiny_cfg, tiny_mixed_map, torch.bfloat16
+    )
+    assert 0 < cpu_tiny < total_tiny
+    provenance._check_ram_limit_before_load(
+        tiny_model_and_tokenizer,
+        auto_cls=provenance.AutoModelForCausalLM,
+        config=tiny_cfg,
+        device=tiny_mixed_map,
+        cap={"cpu": 1},  # ignored for explicit dict device_map
+        ple_plan=None,
+        dtype=torch.bfloat16,
+        gpu_only=False,
+    )
 
     # Mixed explicit device_map dict: CPU-assigned module bytes exceeding RAM limit must be blocked even when a
     # referenced GPU has abundant free VRAM (Codex R2 P2).

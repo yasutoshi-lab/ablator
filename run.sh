@@ -1620,8 +1620,17 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
 
     # If the caller's existing cgroup v2 hierarchy ALREADY enforces memory.max <= target and swap=0 (e.g. an outer
     # systemd-run scope/service or container cgroup), stay in-place instead of moving to a sibling scope (Codex P1,
-    # Claude P1 #2).
+    # Claude P1 #2). Under the default 85% mode, an outer cgroup that already enforces memory.max <= 85% of host
+    # MemTotal (and swap=0 when swap is disallowed) is also adopted in-place so documented outer-scope runs work
+    # without escaping (Codex R3 P1).
+    _host_default_85="$(awk -v tot="$RAM_HOST_TOTAL_BYTES" 'BEGIN { b = int((tot * 85.0 / 100.0) / 4096.0) * 4096; printf "%.0f\n", (b > 0 ? b : 4096) }')"
     if ram_cgroup_v2_ready && ram_verify_active_cgroup "$RAM_LIMIT_BYTES" "$ALLOW_RAM_SWAP"; then
+      RAM_IN_PLACE=1
+    elif [ "$RAM_LIMIT_MODE" = "default" ] && [ -n "$RAM_PARENT_CGROUP_MAX_BYTES" ] \
+        && awk -v p="$RAM_PARENT_CGROUP_MAX_BYTES" -v h85="$_host_default_85" 'BEGIN { exit (p + 0 > 0 && p + 0 <= h85 + 4096) ? 0 : 1 }' \
+        && ram_cgroup_v2_ready && ram_verify_active_cgroup "$RAM_PARENT_CGROUP_MAX_BYTES" "$ALLOW_RAM_SWAP"; then
+      RAM_LIMIT_BYTES="$RAM_PARENT_CGROUP_MAX_BYTES"
+      RAM_LIMIT_SOURCE="in-place(parent-cgroup)"
       RAM_IN_PLACE=1
     else
       RAM_ACTIVE_CGROUP_DIR=""
@@ -2864,10 +2873,9 @@ _forward_runner_signal() {
   local sig="$1"
   INTERRUPTED_SIGNAL="$sig"
   # Keep traps armed so repeated Ctrl-C, SIGHUP, and SIGQUIT continue forwarding to the active process group
-  # without orphaning phase processes (Claude R2 P2 #2).
+  # without orphaning phase processes or sending duplicate signals to the process-group leader (Claude R2 P2 #2, R3).
   if [ -n "${ACTIVE_PHASE_PID:-}" ] && kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
-    kill -"$sig" -- -"$ACTIVE_PHASE_PID" 2>/dev/null || true
-    kill -"$sig" "$ACTIVE_PHASE_PID" 2>/dev/null || true
+    kill -"$sig" -- -"$ACTIVE_PHASE_PID" 2>/dev/null || kill -"$sig" "$ACTIVE_PHASE_PID" 2>/dev/null || true
   fi
 }
 if [ "$OFFLOAD_FALLBACK" = 1 ] && [ -z "$MAX_MEMORY" ] && [ -z "${ABULATOR_MAX_MEMORY:-}" ] \
@@ -2892,6 +2900,7 @@ if [ "${#SELECTED[@]}" -gt 0 ]; then
 fi
 run_phase_command() {
   local _cur_phase="${1:-}"
+  [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
   ram_env_default_signal_args
   set -m
   (
@@ -2939,6 +2948,7 @@ run_phase_command() {
 }
 turn_the_offload_on() {
   local phase="$1"
+  [ -n "$INTERRUPTED_SIGNAL" ] && return 130
   local -a oom_cmd=(uv run --no-sync python -m ablator.cuda_oom)
   [ -n "$MODEL" ] && oom_cmd+=(--model "$MODEL")
   oom_cmd+=(--phase "$phase")
@@ -3014,6 +3024,7 @@ save_env_snapshot() {
   fi
 }
 for phase in "${SELECTED[@]}"; do
+  [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
   if [ "$STOPPED" = 1 ]; then
     RESULTS+=("skipped")
     DURATIONS+=("0s")
@@ -3022,6 +3033,7 @@ for phase in "${SELECTED[@]}"; do
   # Ensure env.txt exists and is copied into <out>/env.txt before publish uploads reports/ (issue #1385).
   if [ "$phase" = publish ]; then
     save_env_snapshot
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
   fi
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
@@ -3132,6 +3144,7 @@ for phase in "${SELECTED[@]}"; do
     _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     if [ "$_mm_redetect_rc" != 0 ]; then
       RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-provenance multi-mode re-detection)"
       break
@@ -3149,6 +3162,7 @@ for phase in "${SELECTED[@]}"; do
     _prev_mm_sig="${MM_DETECTED_TYPE}|${MM_MODE_KIND}|${MM_FAMILY}|${MM_CLI_FLAG}|${MM_CLI_VALUE}|${MM_BUDGETS_SPEC}|${MM_PASS_BUDGETS_FLAG}|${MM_PASS_BUDGETS_VALUE}|${MM_PASS_THINKING_ON_BUDGET}|${MM_PASS_REASONING_EFFORT}|${MM_PASS_CHAT_TEMPLATE_KWARGS}"
     _mm_redetect_rc=0
     resolve_multimode soft || _mm_redetect_rc=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     if [ "$_mm_redetect_rc" != 0 ]; then
       RESULTS[$((${#RESULTS[@]} - 1))]="failed with code ${_mm_redetect_rc} (post-${phase} multi-mode sync)"
       break
@@ -3161,6 +3175,7 @@ for phase in "${SELECTED[@]}"; do
   if [ "$phase" = eval ]; then
     EVAL_DECISION="$(read_eval_decision)"
     decision_status=$?
+    [ -n "$INTERRUPTED_SIGNAL" ] && _exit_for_signal "$INTERRUPTED_SIGNAL"
     # 10 is a criterion that did not pass; any other status but 0 is a reader that could not decide, which is
     # named apart so it is not reported as a failed eval (issue #733, PR #813 review round 1).
     case "$decision_status" in
