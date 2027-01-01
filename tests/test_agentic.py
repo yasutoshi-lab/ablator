@@ -11,6 +11,7 @@ reported, not whether BFCL or tau2-bench is installed here.
 
 from __future__ import annotations
 
+import stat
 import subprocess
 from pathlib import Path
 
@@ -1077,6 +1078,7 @@ def test_harbor_resume_restores_live_endpoint_credentials_and_rescrubs_on_exit(
         assert tok not in obs["sessions_during"]
     assert json.loads(ext_cfg.read_text(encoding="utf-8"))["agent"]["base_url"] == sanitized_ep
     _assert_disk_clean(job_dir, res2)
+    assert stat.S_IMODE((job_dir / "config.json").stat().st_mode) == 0o600
 
     # Step 3a: --resume non-zero exit still re-scrubs all configs and redacts stderr.
     resume_state["mode"] = "fail"
@@ -1145,3 +1147,42 @@ def test_harbor_resume_restores_live_endpoint_credentials_and_rescrubs_on_exit(
     scrubbed_short = json.loads((short_job / "config.json").read_text(encoding="utf-8"))
     assert scrubbed_short["agents"][0]["base_url"] == sanitized_ep
     assert scrubbed_short["agents"][0]["kwargs"]["base_url"] == sanitized_ep
+
+
+@pytest.mark.parametrize("file_mode", [0o600, 0o640, 0o400])
+def test_scrub_retained_config_preserves_file_permissions(tmp_path: Path, file_mode: int):
+    """Issue #1504 round 4: scrubbing retained JSON/YAML configs preserves restrictive file permissions."""
+    import json
+    import os
+
+    from ablator.evaluate import capability as cap_mod
+
+    json_cfg = tmp_path / "config.json"
+    yaml_cfg = tmp_path / "task_config.yaml"
+    payload = {
+        "api_url": "https://alice:secretpw123@example.test/v1?api_key=sk-test-12345678",
+        "pwd": "raw-config-pwd-1234",
+        "pass_rate": 0.9,
+    }
+    json_cfg.write_text(json.dumps(payload), encoding="utf-8")
+    yaml_cfg.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    os.chmod(json_cfg, file_mode)
+    os.chmod(yaml_cfg, file_mode)
+
+    old_umask = os.umask(0o022)
+    try:
+        assert cap_mod._scrub_retained_config_file(json_cfg) is True
+        assert cap_mod._scrub_retained_config_file(yaml_cfg) is True
+    finally:
+        os.umask(old_umask)
+
+    for cfg, loader in ((json_cfg, json.loads), (yaml_cfg, yaml.safe_load)):
+        assert stat.S_IMODE(cfg.stat().st_mode) == file_mode
+        raw = cfg.read_text(encoding="utf-8")
+        assert "secretpw123" not in raw
+        assert "sk-test-12345678" not in raw
+        assert "raw-config-pwd-1234" not in raw
+        loaded = loader(raw)
+        assert loaded["api_url"] == "https://example.test/v1"
+        assert loaded["pwd"] == "[REDACTED]"
+        assert loaded["pass_rate"] == 0.9

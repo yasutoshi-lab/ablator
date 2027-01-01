@@ -149,6 +149,7 @@ _SECRET_VALUE_RE = re.compile(
     r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
 )
 _HTTP_URL_CREDENTIALS_RE = re.compile(r"(\bhttps?://)[^\s/@\"'<>]+@", re.IGNORECASE)
+_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
     "key",
@@ -170,6 +171,8 @@ _URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
     "clientsecret",
     "appsecret",
     "pass",
+    "passcode",
+    "passphrase",
     "passwd",
     "password",
     "pwd",
@@ -191,7 +194,11 @@ _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORE
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
 _JUDGE_SECRET_KEY_RE = re.compile(
-    r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|credential|access[_-]?key|private[_-]?key|"
+    r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|pass(?:phrase|code)|"
+    r"(?:^|[_-])pass[_-](?:word|phrase|code)|"
+    r"(?:^|[_-])pwd(?:$|[_-])|(?:^|[_-])pass$|"
+    r"^(?:auth|api|db|user|proxy|judge|client|basic|http|https|smtp|redis|mongo|pg|sql)(?:pwd|pass)$|"
+    r"credential|access[_-]?key|private[_-]?key|"
     r"authorization|cookie|bearer|(?:^|[_-])auth(?:$|[_-]))|"
     r"(?:(?:^|[_-])token$|^(?:auth|access|api|bearer|refresh|session|id|hf|github|judge)token$)",
     re.IGNORECASE,
@@ -377,6 +384,30 @@ def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
     return found
 
 
+def _split_camel_case(text: str) -> str:
+    """Insert underscores at camelCase and acronym boundaries for key-name classification."""
+    return _CAMEL_BOUNDARY_RE.sub(r"\1_\2", _ACRONYM_BOUNDARY_RE.sub(r"\1_\2", text))
+
+
+def _is_headers_key(key: str) -> bool:
+    """Return True when a config key name represents HTTP headers."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    return bool(_HEADERS_KEY_RE.search(raw) or _HEADERS_KEY_RE.search(_split_camel_case(raw)))
+
+
+def _is_judge_secret_key(key: str) -> bool:
+    """Return True when a judge/harness config key name indicates a credential or secret value."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    split_camel = _split_camel_case(raw)
+    if _SAFE_TOKEN_KEY_RE.match(raw) or _SAFE_TOKEN_KEY_RE.match(split_camel):
+        return False
+    return bool(_JUDGE_SECRET_KEY_RE.search(raw) or _JUDGE_SECRET_KEY_RE.search(split_camel))
+
+
 def _is_secret_url_query_key(key: str) -> bool:
     """Return True when a URL query parameter name indicates a credential or secret value."""
     from urllib.parse import unquote_plus
@@ -384,7 +415,7 @@ def _is_secret_url_query_key(key: str) -> bool:
     raw = unquote_plus(str(key or "")).strip()
     if not raw:
         return False
-    split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
+    split_camel = _split_camel_case(raw).lower()
     if _SAFE_TOKEN_KEY_RE.match(raw) or _SAFE_TOKEN_KEY_RE.match(split_camel):
         return False
     tokens = [tok for tok in re.split(r"[^a-z0-9]+", split_camel) if tok]
@@ -549,9 +580,7 @@ def extract_secret_values_from_judge(judge: Any) -> list[str]:
         if isinstance(obj, Mapping):
             for k, v in obj.items():
                 key_str = str(k)
-                if _HEADERS_KEY_RE.search(key_str) or (
-                    _JUDGE_SECRET_KEY_RE.search(key_str) and not _SAFE_TOKEN_KEY_RE.match(key_str)
-                ):
+                if _is_headers_key(key_str) or _is_judge_secret_key(key_str):
                     _collect_secret_val(v)
                 else:
                     _walk(v)
@@ -559,6 +588,15 @@ def extract_secret_values_from_judge(judge: Any) -> list[str]:
             for item in obj:
                 _walk(item)
         elif isinstance(obj, str):
+            stripped = obj.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    _walk(parsed)
+                    return
             found.extend(extract_url_credentials(obj))
 
     _walk(judge)
@@ -580,7 +618,7 @@ def sanitize_judge_record(
         for k, v in judge.items():
             key_str = str(k)
             out_key: Any = sanitize_secret_text(k, environ=environ, extra_secrets=extra_secrets) if isinstance(k, str) else k
-            if _HEADERS_KEY_RE.search(key_str):
+            if _is_headers_key(key_str):
                 if isinstance(v, Mapping):
                     out[out_key] = {
                         (
@@ -594,7 +632,7 @@ def sanitize_judge_record(
                     out[out_key] = "[REDACTED]"
                 else:
                     out[out_key] = v
-            elif _JUDGE_SECRET_KEY_RE.search(key_str) and not _SAFE_TOKEN_KEY_RE.match(key_str):
+            elif _is_judge_secret_key(key_str):
                 if v is None or isinstance(v, bool) or v == "":
                     out[out_key] = v
                 else:

@@ -242,3 +242,84 @@ def test_percent_encoded_query_credentials_extracted_redacted_and_asserted():
     )
     assert preserved == "https://example.openai.azure.com/v1?api-version=2024-10-01&region=eastus"
     assert sanitize_url_preserving_non_secret_query("http://u:p@127.0.0.1:8000/v1?api_key=sk-1") == "http://127.0.0.1:8000/v1"
+
+
+def test_abbreviated_password_fields_masked_in_judge_without_benign_false_positives():
+    """Issue #1504 round 4: abbreviated password keys are extracted/masked while benign pass_* keys stay intact."""
+    import json
+
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+    )
+
+    secret_fields = {
+        "pwd": "raw-pwd-secret-01",
+        "pass": "raw-pass-secret-02",
+        "db_pwd": "raw-db-pwd-secret-03",
+        "user_pwd": "raw-user-pwd-secret-04",
+        "user_pass": "raw-user-pass-secret-05",
+        "proxy_pass": "raw-proxy-pass-secret-06",
+        "proxy-pass": "raw-hyphen-pass-secret-07",
+        "passphrase": "raw-passphrase-secret-08",
+        "passcode": "raw-passcode-secret-09",
+        "userPwd": "raw-camel-pwd-secret-10",
+        "dbPass": "raw-camel-db-pass-11",
+        "apiPass": "raw-camel-api-pass-12",
+    }
+    benign_fields = {
+        "model_id": "judge-model-v1",
+        "pass_rate": 0.85,
+        "pass_at_1": 0.72,
+        "pass_threshold": "majority-threshold",
+        "passed": True,
+        "bypass": "disabled-default",
+        "max_passes": 3,
+        "passRate": "metric-pass-rate",
+        "passAt1": "metric-pass-at-1",
+    }
+    judge_cfg = {
+        **benign_fields,
+        **secret_fields,
+        "nested": {"pwd": "short", "echo": "leak raw-pwd-secret-01 here"},
+    }
+
+    extracted = extract_secret_values_from_judge(judge_cfg)
+    for val in secret_fields.values():
+        assert val in extracted
+    for val in benign_fields.values():
+        if isinstance(val, str):
+            assert val not in extracted
+
+    sanitized = sanitize_judge_record(judge_cfg, extra_secrets=extracted)
+    for key in secret_fields:
+        assert sanitized[key] == "[REDACTED]"
+    assert sanitized["nested"]["pwd"] == "[REDACTED]"
+    assert "raw-pwd-secret-01" not in sanitized["nested"]["echo"]
+    for key, expected in benign_fields.items():
+        assert sanitized[key] == expected
+
+    assert_no_secrets_in_record(sanitized, extra_secrets=extracted)
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"raw": "raw-pass-secret-02"}, extra_secrets=extracted)
+
+    ns = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "evalscope",
+        "--judge", json.dumps(judge_cfg),
+    ])
+    flags = reproduce_mod.call_flags(ns)
+    dumped = yaml.safe_dump(flags)
+    for val in secret_fields.values():
+        assert val not in dumped
+    assert '"short"' not in dumped
+    parsed_flag = json.loads(flags["judge"])
+    for key in secret_fields:
+        assert parsed_flag[key] == "[REDACTED]"
+    for key, expected in benign_fields.items():
+        assert parsed_flag[key] == expected

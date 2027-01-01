@@ -385,14 +385,19 @@ def _sanitize_judge_flag(value: Any) -> Any:
     """Mask secrets in a JSON `--judge` flag value before recording in `call_flags`."""
     if not isinstance(value, str) or not value.strip().startswith("{"):
         return value
-    from .api_provider import sanitize_judge_record, sanitize_secret_text
+    from .api_provider import extract_secret_values_from_judge, sanitize_judge_record, sanitize_secret_text
 
     try:
         parsed = json.loads(value)
     except ValueError:
         return sanitize_secret_text(value)
     if isinstance(parsed, dict):
-        return json.dumps(sanitize_judge_record(parsed), ensure_ascii=False, sort_keys=True)
+        extra_secrets = extract_secret_values_from_judge(parsed)
+        return json.dumps(
+            sanitize_judge_record(parsed, extra_secrets=extra_secrets),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
     return value
 
 

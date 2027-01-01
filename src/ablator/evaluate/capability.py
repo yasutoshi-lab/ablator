@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2269,10 +2270,18 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
 
 
 def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
+    target_mode = mode
+    if target_mode is None:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISLNK(st.st_mode):
+            target_mode = stat.S_IMODE(st.st_mode)
     tmp = path.with_name(f".{path.name}.scrub.{os.urandom(4).hex()}")
     try:
-        if mode is not None:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        if target_mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 fh = os.fdopen(fd, "w", encoding="utf-8")
             except BaseException:
@@ -2280,6 +2289,8 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> 
                 raise
             with fh:
                 fh.write(content)
+                fh.flush()
+                os.fchmod(fh.fileno(), target_mode)
         else:
             tmp.write_text(content, encoding="utf-8")
         tmp.replace(path)
