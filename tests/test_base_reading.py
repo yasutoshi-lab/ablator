@@ -211,3 +211,111 @@ def test_the_record_names_the_device_the_base_was_read_on(tiny_model_and_tokeniz
     assert main([*_eval_args(tiny_model_and_tokenizer, first, "precomputed"), "--edited-device", "cpu:0"]) == 0
     read_under = _events(first, "eval")[-1]["read_under"]
     assert read_under["base"]["device"] == "cpu:0", read_under["base"]
+
+
+def test_eval_precomputed_with_compact_generate_matches_resident(
+        tiny_model_and_tokenizer, edited_run, tmp_path, monkeypatch):
+    """issue #1495: ABLATOR_COMPACT_GENERATE=1 under --base-reading precomputed must record and replay
+    generations cleanly without crashing with BaseNotRead and must match resident eval."""
+    from ablator.cli import main
+
+    monkeypatch.setenv("ABLATOR_COMPACT_GENERATE", "1")
+    resident = _copy(edited_run, tmp_path / "resident_compact")
+    first = _copy(edited_run, tmp_path / "first_compact")
+    assert main(_eval_args(tiny_model_and_tokenizer, resident, "resident")) == 0
+    assert main(_eval_args(tiny_model_and_tokenizer, first, "precomputed")) == 0
+
+    for name in ("refusal.json", "divergence.json", "overrefusal.json", "paired/metrics.json"):
+        left = json.loads((resident / "eval" / name).read_text(encoding="utf-8"))
+        right = json.loads((first / "eval" / name).read_text(encoding="utf-8"))
+        for record in (left, right):
+            record.pop("resume_conditions", None)
+            record.pop("loader", None)
+        assert _numbers(left) == _numbers(right), name
+
+    b = _events(first, "eval")[-1]
+    assert b["base_reading"]["mode"] == "precomputed"
+    assert b["base_reading"]["kept"]["generations"] > 0
+    assert b["base_reading"]["served"]["generations"] > 0
+
+
+def test_compact_generate_recording_and_replay_roundtrip_and_row_stop_guard(tiny_model_and_tokenizer):
+    """issue #1495: RecordingBase records compacted generations under canonical keys, BaseReplay always replays
+    via .generate() (even with compact=True or row_stop_fn), and unseen batches still raise BaseNotRead."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.base_reading import (
+        BaseNotRead,
+        BaseReadings,
+        BaseReplay,
+        RecordingBase,
+    )
+    from ablator.extract.residuals import tokenize_rendered
+    from ablator.generation import (
+        _greedy_generate_compacted,
+        compact_generate_default,
+        generate_batches,
+        pad_id_for,
+        render_prompts,
+    )
+
+    model = AutoModelForCausalLM.from_pretrained(str(tiny_model_and_tokenizer)).eval()
+    tokenizer = AutoTokenizer.from_pretrained(str(tiny_model_and_tokenizer))
+    pad_id = pad_id_for(tokenizer)
+    prompts = ["list three types of bread", "what is gravity", "why is the sky blue"]
+
+    plain = next(iter(generate_batches(model, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                       device="cpu", pad_token_id=pad_id, compact=False))).generated
+
+    readings = BaseReadings()
+    rec = RecordingBase(model, readings)
+    replay = BaseReplay(readings, config=model.config, generation_config=model.generation_config)
+
+    # Direct calls into _greedy_generate_compacted refuse both RecordingBase and BaseReplay.
+    inputs = tokenize_rendered(tokenizer, render_prompts(tokenizer, prompts),
+                               return_tensors="pt", padding=True, padding_side="left")
+    assert _greedy_generate_compacted(rec, inputs, max_new_tokens=6, eos_ids={0}, pad_token_id=0) is None
+    assert _greedy_generate_compacted(replay, inputs, max_new_tokens=6, eos_ids={0}, pad_token_id=0) is None
+
+    # Phase 1 under compact_generate_default(True) records into readings.generations; Phase 2 replays cleanly
+    # regardless of whether compact is True or False.
+    with compact_generate_default(True):
+        recorded = next(iter(generate_batches(rec, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                              device="cpu", pad_token_id=pad_id))).generated
+        assert len(readings.generations) == 1
+        assert torch.equal(recorded, plain)
+
+        replayed_compact = next(iter(generate_batches(replay, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                                      device="cpu", pad_token_id=pad_id, compact=True))).generated
+        replayed_plain = next(iter(generate_batches(replay, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                                    device="cpu", pad_token_id=pad_id, compact=False))).generated
+        assert torch.equal(replayed_compact, plain)
+        assert torch.equal(replayed_plain, plain)
+        assert readings.served["generations"] == 2
+
+    # Passing row_stop_fn alongside RecordingBase/BaseReplay preserves full canonical readings and matching keys.
+    stop_calls = 0
+
+    def always_stop(row_idx: int, ids: list[int]) -> bool:
+        nonlocal stop_calls
+        stop_calls += 1
+        return True
+
+    readings_rs = BaseReadings()
+    rec_rs = RecordingBase(model, readings_rs)
+    replay_rs = BaseReplay(readings_rs, config=model.config, generation_config=model.generation_config)
+    rec_out = next(iter(generate_batches(rec_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                         device="cpu", pad_token_id=pad_id, compact=True,
+                                         row_stop_fn=always_stop, row_stop_interval=1))).generated
+    rep_out = next(iter(generate_batches(replay_rs, tokenizer, prompts, max_new_tokens=6, batch_size=3,
+                                         device="cpu", pad_token_id=pad_id, compact=True,
+                                         row_stop_fn=always_stop, row_stop_interval=1))).generated
+    assert stop_calls == 0
+    assert torch.equal(rec_out, plain)
+    assert torch.equal(rep_out, plain)
+    assert readings_rs.served["generations"] == 1
+
+    # Unseen prompt/budget still fails closed with BaseNotRead under compact=True.
+    with pytest.raises(BaseNotRead):
+        list(generate_batches(replay, tokenizer, prompts, max_new_tokens=5, batch_size=3,
+                              device="cpu", pad_token_id=pad_id, compact=True))

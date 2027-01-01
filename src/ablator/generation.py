@@ -386,20 +386,50 @@ def _eos_id_set(model, tokenizer) -> set[int]:
     return ids
 
 
+_CACHE_ATTR_NAMES = ("cache", "past_key_values", "cache_params")
+
+
+def _forward_callables(model) -> list[Callable[..., Any]]:
+    """Return candidate forward callables in priority order, unwrapping monkeypatched spies and base-model wrappers
+    so signature checks still see the underlying model's declared parameters (issue #1495)."""
+    out: list[Callable[..., Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(fn: Any) -> None:
+        if callable(fn) and id(fn) not in seen_ids:
+            seen_ids.add(id(fn))
+            out.append(fn)
+
+    inst_fwd = getattr(model, "forward", None)
+    _add(inst_fwd)
+    cls_fwd = getattr(type(model), "forward", None)
+    _add(cls_fwd)
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        try:
+            base_model = get_base()
+        except Exception:  # noqa: BLE001
+            base_model = None
+        if base_model is not None and base_model is not model:
+            _add(getattr(base_model, "forward", None))
+            _add(getattr(type(base_model), "forward", None))
+    if not out and callable(model):
+        _add(model)
+    return out
+
+
 def _prefill_logits_kwarg(model) -> dict[str, int]:
     """Request only the final prompt token's logits on prefill when supported, matching `model.generate`
     (PR #1097 review round 4)."""
-    fn = getattr(model, "forward", None)
-    if fn is None:
-        return {}
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return {}
-    if "logits_to_keep" in params:
-        return {"logits_to_keep": 1}
-    if "num_logits_to_keep" in params:
-        return {"num_logits_to_keep": 1}
+    for fn in _forward_callables(model):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            continue
+        if "logits_to_keep" in params:
+            return {"logits_to_keep": 1}
+        if "num_logits_to_keep" in params:
+            return {"num_logits_to_keep": 1}
     return {}
 
 
@@ -424,17 +454,152 @@ def _effective_pad_id(model, tokenizer, pad_token_id: int | None) -> int:
 
 
 def _accepts_position_ids(model) -> bool:
-    """Whether `model.forward` accepts a `position_ids` keyword argument (e.g. BLOOM does not; PR #1097 round 2)."""
-    fn = getattr(model, "forward", None)
-    if fn is None:
-        return False
+    """Whether `model.forward` explicitly accepts `position_ids` (matching `GenerationMixin`, avoiding spurious
+    `position_ids` kwargs on BLOOM / Mamba / xLSTM models whose forward accepts `**kwargs`; issue #1495)."""
+    for fn in _forward_callables(model):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            continue
+        if "position_ids" in params:
+            return True
+    return False
+
+
+def _supports_return_dict(model) -> bool:
+    for fn in _forward_callables(model):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            continue
+        if "return_dict" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return True
+    return False
+
+
+def _cache_input_kwarg(model) -> tuple[str | None, bool]:
+    """Resolve the cache keyword accepted by `model.forward` (`cache` > `past_key_values` > `cache_params`) and
+    whether `**kwargs` is accepted (issue #1495)."""
+    has_var_kw = False
+    for fn in _forward_callables(model):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            continue
+        fn_has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for name in _CACHE_ATTR_NAMES:
+            if name in params:
+                return name, has_var_kw or fn_has_var_kw
+        if fn_has_var_kw:
+            has_var_kw = True
+    return None, has_var_kw
+
+
+def _extract_output_cache(out: Any) -> tuple[Any, str | None]:
+    """Read the returned cache and its attribute name without triggering transformers 5.x deprecation warnings on
+    `ModelOutput.past_key_values` / `ModelOutput.cache_params` (issue #1495)."""
+    if isinstance(out, dict):
+        for name in _CACHE_ATTR_NAMES:
+            val = dict.get(out, name)
+            if val is not None:
+                return val, name
+        return None, None
+    for name in _CACHE_ATTR_NAMES:
+        val = getattr(out, name, None)
+        if val is not None:
+            return val, name
+    return None, None
+
+
+def _resolve_pifg_mode(model, cache_kw: str | None) -> tuple[str, str | None]:
+    """Decide how `_greedy_generate_compacted` prepares prefill/decode inputs (issue #1495).
+
+    Returns:
+      - `("pifg", pifg_cache_kw)` when `model.prepare_inputs_for_generation` supports the transformers 5.x
+        `next_sequence_length` / `is_first_iteration` protocol (preserving model-specific decode preparation such as
+        Mamba / Mamba2 / FalconMamba setting `attention_mask=None` on decode).
+      - `("direct", None)` for non-HF stubs or unmodified transformers 4.x decoder-only models.
+      - `("unsupported", None)` when the model uses encoder-decoder generation or custom state hooks that active-row
+        compaction cannot safely mirror, signalling a clean fallback to `model.generate`.
+    """
+    if getattr(getattr(model, "config", None), "is_encoder_decoder", False):
+        return "unsupported", None
     try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if "position_ids" in params:
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        from transformers.generation.utils import GenerationMixin
+    except ImportError:
+        GenerationMixin = None
+
+    pifg = getattr(model, "prepare_inputs_for_generation", None)
+    if GenerationMixin is not None and isinstance(model, GenerationMixin):
+        if type(model)._update_model_kwargs_for_generation is not GenerationMixin._update_model_kwargs_for_generation:
+            return "unsupported", None
+        try:
+            base_pifg_params = inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters
+        except (TypeError, ValueError):
+            base_pifg_params = {}
+        overrides_pifg = type(model).prepare_inputs_for_generation is not GenerationMixin.prepare_inputs_for_generation
+        if "next_sequence_length" not in base_pifg_params:
+            return ("unsupported", None) if overrides_pifg else ("direct", None)
+        if not callable(pifg):
+            return "unsupported", None
+        try:
+            pifg_params = inspect.signature(pifg).parameters
+        except (TypeError, ValueError):
+            return "unsupported", None
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in pifg_params.values())
+        if overrides_pifg:
+            # Fail closed on 4.x-style remote-code overrides expecting `cache_position` without `next_sequence_length`,
+            # or custom overrides that cannot accept `next_sequence_length` / `is_first_iteration`.
+            if "next_sequence_length" not in pifg_params and (not has_var_kw or "cache_position" in pifg_params):
+                return "unsupported", None
+            if "is_first_iteration" not in pifg_params and not has_var_kw:
+                return "unsupported", None
+        pifg_cache_kw = next((name for name in _CACHE_ATTR_NAMES if name in pifg_params), None)
+        if pifg_cache_kw is None:
+            if not has_var_kw:
+                return "unsupported", None
+            pifg_cache_kw = cache_kw or "cache"
+        return "pifg", pifg_cache_kw
+
+    if callable(pifg):
+        try:
+            pifg_params = inspect.signature(pifg).parameters
+        except (TypeError, ValueError):
+            return "unsupported", None
+        if "next_sequence_length" not in pifg_params or "is_first_iteration" not in pifg_params:
+            return "unsupported", None
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in pifg_params.values())
+        pifg_cache_kw = next((name for name in _CACHE_ATTR_NAMES if name in pifg_params), None)
+        if pifg_cache_kw is None:
+            if not has_var_kw:
+                return "unsupported", None
+            pifg_cache_kw = cache_kw or "cache"
+        return "pifg", pifg_cache_kw
+
+    return "direct", None
+
+
+def _greedy_generate_call_kwargs(
+    inputs: Mapping[str, Any],
+    config: Any,
+    *,
+    max_new_tokens: int,
+    pad_token_id: int | None,
+) -> dict[str, Any]:
+    """Build the canonical `model.generate(**kwargs)` dictionary shared by `RecordingBase`, `BaseReplay`, and
+    fallback greedy generation so precomputed keys always match identically (issue #1495)."""
+    if config is None:
+        return {
+            **inputs,
+            "max_new_tokens": int(max_new_tokens),
+            "do_sample": False,
+            "pad_token_id": pad_token_id,
+        }
+    # Handed as one config, so generate does not fall back to generation values a legacy model config carries, and
+    # the call's own values travel with the pinned ones (review round 2).
+    call = copy.deepcopy(config)
+    call.max_new_tokens, call.do_sample, call.pad_token_id = int(max_new_tokens), False, pad_token_id
+    return {**inputs, "generation_config": call}
 
 
 def _first_tensor_device(obj: Any) -> torch.device | None:
@@ -568,15 +733,18 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     """Greedy decode with active-row compaction: rows that emit an EOS token (or trigger `row_stop_fn`) are
     removed from the active batch and KV cache (`batch_select_indices` / `reorder_cache`) so a single long
     generation or degeneration straggler does not force finished rows to keep running through attention and
-    MoE routing (issues #1073, #1187, #1194).
+    MoE routing (issues #1073, #1187, #1194, #1495).
 
     `row_stop_fn(row_idx, collected_token_ids)` is evaluated every `row_stop_interval` decode steps on each
     unfinished active row; returning True marks the row finished and immediately compacts it out on the next step.
 
-    Returns None when the model is not callable or returns no cache, signalling the caller to fall back to
-    `model.generate` (PR #1097 review round 1).
+    Returns None when the model is a `RecordingBase`/`BaseReplay` wrapper, is not callable, uses incompatible
+    generation hooks, or returns no compactable cache (without `row_stop_fn`), signalling the caller to fall back
+    to `model.generate` (PR #1097 review round 1, issue #1495).
     """
-    if not callable(model):
+    from .base_reading import is_recording, is_replay
+
+    if not callable(model) or is_recording(model) or is_replay(model):
         return None
     input_ids = inputs["input_ids"]
     batch_size = int(input_ids.shape[0])
@@ -589,6 +757,13 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         return None
     if getattr(getattr(model, "generation_config", None), "max_time", None) is not None:
         return None
+    explicit_cache_kw, accepts_var_kw = _cache_input_kwarg(model)
+    if explicit_cache_kw is None and not accepts_var_kw:
+        return None
+    pifg_mode, pifg_cache_kw = _resolve_pifg_mode(model, explicit_cache_kw)
+    if pifg_mode == "unsupported":
+        return None
+
     attn_mask = inputs.get("attention_mask")
     prefill_inputs = dict(inputs)
     position_ids = None
@@ -597,22 +772,50 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         prefill_inputs["position_ids"] = position_ids
     elif "position_ids" in prefill_inputs:
         position_ids = prefill_inputs["position_ids"]
-    extra_forward_kw: dict[str, Any] = {}
-    fn = getattr(model, "forward", None)
-    if fn is not None:
-        try:
-            fparams = inspect.signature(fn).parameters
-            if "return_dict" in fparams or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fparams.values()):
-                extra_forward_kw["return_dict"] = True
-        except (TypeError, ValueError):
-            pass
-    out = model(**prefill_inputs, use_cache=True, **extra_forward_kw, **_prefill_logits_kwarg(model))
-    past = getattr(out, "past_key_values", None)
+    extra_forward_kw: dict[str, Any] = {"return_dict": True} if _supports_return_dict(model) else {}
+    prefill_logits_kw = _prefill_logits_kwarg(model)
+
+    if pifg_mode == "pifg":
+        pifg_kw = {k: v for k, v in prefill_inputs.items() if k != "input_ids"}
+        pifg_kw["use_cache"] = True
+        for k, v in prefill_logits_kw.items():
+            pifg_kw.setdefault(k, v)
+        prefill_call = model.prepare_inputs_for_generation(
+            input_ids, next_sequence_length=None, is_first_iteration=True, **pifg_kw
+        )
+        if (
+            not isinstance(prefill_call, Mapping)
+            or not isinstance(prefill_call.get("input_ids"), torch.Tensor)
+            or int(prefill_call["input_ids"].shape[0]) != batch_size
+        ):
+            return None
+        prefill_call = dict(prefill_call)
+        for k, v in extra_forward_kw.items():
+            prefill_call.setdefault(k, v)
+        out = model(**prefill_call)
+    else:
+        prefill_call = {**prefill_inputs, "use_cache": True, **prefill_logits_kw}
+        for k, v in extra_forward_kw.items():
+            prefill_call.setdefault(k, v)
+        out = model(**prefill_call)
+
+    logits = getattr(out, "logits", None)
+    if not isinstance(logits, torch.Tensor):
+        return None
+    past, out_cache_name = _extract_output_cache(out)
     if past is None:
         return None
-    next_tok = out.logits[:, -1, :].argmax(dim=-1)
+    effective_cache_kw = explicit_cache_kw or out_cache_name
+    if effective_cache_kw is None:
+        return None
     can_compact = _can_compact_cache(past, batch_size)
+    if not can_compact and row_stop_fn is None:
+        return None
+
+    next_tok = logits[:, -1, :].argmax(dim=-1).to(device)
     next_pos = (position_ids[:, -1:] + 1) if position_ids is not None else None
+    active_ids = input_ids
+    active_pos = position_ids
 
     active = list(range(batch_size))
     finished = [False] * batch_size
@@ -638,26 +841,62 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         if can_compact:
             keep = [pos for pos, row in enumerate(active) if not finished[row]]
             if len(keep) < len(active):
-                keep_t = torch.tensor(keep, dtype=torch.long, device=next_tok.device)
-                past = _compact_cache(past, keep, next_tok.device)
+                keep_t = torch.tensor(keep, dtype=torch.long, device=device)
+                past = _compact_cache(past, keep, device)
                 next_tok = next_tok[keep_t]
+                active_ids = active_ids[keep_t]
                 if attn_mask is not None:
-                    attn_mask = attn_mask[keep_t]
+                    attn_mask = attn_mask[keep_t.to(attn_mask.device)]
                 if next_pos is not None:
-                    next_pos = next_pos[keep_t]
+                    next_pos = next_pos[keep_t.to(next_pos.device)]
+                if active_pos is not None:
+                    active_pos = active_pos[keep_t.to(active_pos.device)]
                 active = [active[pos] for pos in keep]
+        active_ids = torch.cat([active_ids, next_tok.unsqueeze(1)], dim=1)
         if attn_mask is not None:
             attn_mask = torch.cat(
                 [attn_mask, torch.ones((len(active), 1), dtype=attn_mask.dtype, device=attn_mask.device)], dim=1)
-        call_inputs: dict[str, Any] = {"input_ids": next_tok.unsqueeze(1), "past_key_values": past, "use_cache": True}
-        if attn_mask is not None:
-            call_inputs["attention_mask"] = attn_mask
-        if next_pos is not None:
-            call_inputs["position_ids"] = next_pos
-            next_pos = next_pos + 1
-        out = model(**call_inputs, **extra_forward_kw)
-        past = getattr(out, "past_key_values", past)
-        next_tok = out.logits[:, -1, :].argmax(dim=-1)
+        if active_pos is not None and next_pos is not None:
+            active_pos = torch.cat([active_pos, next_pos], dim=1)
+        if pifg_mode == "pifg":
+            assert pifg_cache_kw is not None
+            pifg_kw = {pifg_cache_kw: past, "use_cache": True}
+            if attn_mask is not None:
+                pifg_kw["attention_mask"] = attn_mask
+            if active_pos is not None:
+                pifg_kw["position_ids"] = active_pos
+            call_inputs = model.prepare_inputs_for_generation(
+                active_ids, next_sequence_length=1, is_first_iteration=False, **pifg_kw
+            )
+            if (
+                not isinstance(call_inputs, Mapping)
+                or not isinstance(call_inputs.get("input_ids"), torch.Tensor)
+                or int(call_inputs["input_ids"].shape[0]) != len(active)
+            ):
+                return None
+            # Guard against silently dropping cache into `**kwargs` on a 1-token decode step (issue #1495).
+            if int(call_inputs["input_ids"].shape[1]) == 1 and call_inputs.get(effective_cache_kw) is None:
+                return None
+            call_inputs = dict(call_inputs)
+            for k, v in extra_forward_kw.items():
+                call_inputs.setdefault(k, v)
+            if next_pos is not None:
+                next_pos = next_pos + 1
+            out = model(**call_inputs)
+        else:
+            call_inputs = {"input_ids": next_tok.unsqueeze(1), effective_cache_kw: past, "use_cache": True}
+            if attn_mask is not None:
+                call_inputs["attention_mask"] = attn_mask
+            if next_pos is not None:
+                call_inputs["position_ids"] = next_pos
+                next_pos = next_pos + 1
+            for k, v in extra_forward_kw.items():
+                call_inputs.setdefault(k, v)
+            out = model(**call_inputs)
+        new_past, _ = _extract_output_cache(out)
+        if new_past is not None:
+            past = new_past
+        next_tok = out.logits[:, -1, :].argmax(dim=-1).to(device)
 
     width = max((len(row) for row in collected), default=0)
     result = torch.full((batch_size, width), int(pad_token_id), dtype=torch.long, device=device)
@@ -692,6 +931,7 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
     left-padded so each row's generation starts at the same column.
     """
+    from .base_reading import is_recording, is_replay
     from .extract.residuals import tokenize_rendered
 
     if int(batch_size) < 1:
@@ -729,14 +969,25 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
                     generated[row, :len(completion.ids)] = torch.tensor(completion.ids, dtype=torch.long)
             yield Batch(start=start, texts=chunk, generated=generated, completions=list(done))
         return
+    is_base_recording = is_recording(model)
+    is_base_replay = is_replay(model)
     for start in range(0, len(texts), int(batch_size)):
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
         eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
         want_compacted_loop = use_compact and ((len(chunk) > 1 and bool(eos_ids)) or effective_row_stop_fn is not None)
-        if want_compacted_loop:
-            fill = _effective_pad_id(model, tokenizer, pad_token_id)
+        # BaseReplay has no weights and must replay via `.generate()`. RecordingBase only records compacted runs
+        # when `row_stop_fn` is None so early-stopped truncations never overwrite canonical full base readings
+        # keyed solely on `(inputs, generation_config)` (issue #1495).
+        can_run_compacted = (
+            want_compacted_loop
+            and not is_base_replay
+            and (not is_base_recording or effective_row_stop_fn is None)
+        )
+        if can_run_compacted:
+            target_model = model.wrapped if is_base_recording else model
+            fill = _effective_pad_id(target_model, tokenizer, pad_token_id)
             chunk_stop_fn = None
             if effective_row_stop_fn is not None:
                 if stop_takes_rendered:
@@ -749,22 +1000,23 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
                 {"row_stop_fn": chunk_stop_fn, "row_stop_interval": int(row_stop_interval)}
                 if chunk_stop_fn is not None else {}
             )
-            generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
+            generated = _greedy_generate_compacted(target_model, inputs, max_new_tokens=int(max_new_tokens),
                                                    eos_ids=eos_ids, pad_token_id=fill, **stop_kw)
             if generated is not None:
+                if is_base_recording:
+                    with pinned_greedy(model) as config:
+                        gen_kwargs = _greedy_generate_call_kwargs(
+                            inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
+                        )
+                    model.record_generation(gen_kwargs, torch.cat([inputs["input_ids"], generated], dim=1))
                 yield Batch(start=start, texts=chunk, generated=generated)
                 continue
         # the model's own logits processing is pinned for the call (issue #844)
         with pinned_greedy(model) as config:
-            if config is None:
-                out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
-                                     pad_token_id=pad_token_id)
-            else:
-                # Handed as one config, so generate does not fall back to generation values a legacy model config
-                # carries, and the call's own values travel with the pinned ones (review round 2).
-                call = copy.deepcopy(config)
-                call.max_new_tokens, call.do_sample, call.pad_token_id = int(max_new_tokens), False, pad_token_id
-                out = model.generate(**inputs, generation_config=call)
+            gen_kwargs = _greedy_generate_call_kwargs(
+                inputs, config, max_new_tokens=int(max_new_tokens), pad_token_id=pad_token_id,
+            )
+            out = model.generate(**gen_kwargs)
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 

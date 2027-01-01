@@ -320,3 +320,230 @@ def test_non_callable_stub_model_falls_back_cleanly_when_compact_enabled():
     assert len(batches) == 1
     assert stub.generate_calls == 1
     assert batches[0].generated.shape == (2, 2)
+
+
+def _make_fixed_input_tok(inputs: dict[str, torch.Tensor], eos_token_id: int = 2, pad_token_id: int = 0):
+    class _FixedBatch(dict):
+        def to(self, device):
+            return _FixedBatch({k: v.to(device) for k, v in self.items()})
+
+    class _FixedTok:
+        chat_template = None
+
+        def __init__(self):
+            self.pad_token_id = pad_token_id
+            self.eos_token_id = eos_token_id
+
+        def __call__(self, texts, **kwargs):
+            return _FixedBatch({k: v.clone() for k, v in inputs.items()})
+
+    return _FixedTok()
+
+
+def test_mamba_falcon_mamba_dory_compaction_matches_generate_without_warnings():
+    """issue #1495: Mamba, Mamba2, FalconMamba, and Dory accept `cache` (not `past_key_values`), and Mamba-family
+    models require `attention_mask=None` on decode steps. Active-row compaction must pass `cache` + model-prepared
+    decode inputs, shrink active batches on early EOS, emit zero FutureWarnings, and match `model.generate`."""
+    import warnings
+
+    from transformers import (
+        DoryConfig,
+        DoryForCausalLM,
+        FalconMambaConfig,
+        FalconMambaForCausalLM,
+        Mamba2Config,
+        Mamba2ForCausalLM,
+        MambaConfig,
+        MambaForCausalLM,
+    )
+
+    inputs = {
+        "input_ids": torch.tensor([[0, 0, 5, 6], [7, 8, 9, 10], [0, 11, 12, 13]], dtype=torch.long),
+        "attention_mask": torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.long),
+    }
+
+    def _scaled(m, factor: float):
+        with torch.no_grad():
+            for p in m.parameters():
+                p.mul_(factor)
+        return m.eval()
+
+    torch.manual_seed(101)
+    mamba = _scaled(
+        MambaForCausalLM(MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                                     conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
+        3.0,
+    )
+    torch.manual_seed(102)
+    mamba2 = Mamba2ForCausalLM(Mamba2Config(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                                            num_heads=4, head_dim=16, n_groups=1, conv_kernel=4, expand=2,
+                                            chunk_size=8, pad_token_id=0, eos_token_id=2)).eval()
+    torch.manual_seed(103)
+    falcon_mamba = _scaled(
+        FalconMambaForCausalLM(FalconMambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2,
+                                                 conv_kernel=4, expand=2, pad_token_id=0, eos_token_id=2)),
+        3.0,
+    )
+    torch.manual_seed(104)
+    dory = DoryForCausalLM(DoryConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=3, n_input_layers=1, n_recurrent_layers=1, n_output_layers=1, n_recurrent_loops=2,
+        layer_types=["full_attention", "sliding_attention", "full_attention"],
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, sliding_window=8,
+        pad_token_id=0, eos_token_id=2,
+    )).eval()
+
+    tok = _make_fixed_input_tok(inputs, eos_token_id=2, pad_token_id=0)
+    specs = [
+        ("Mamba", mamba, True),
+        ("Mamba2", mamba2, True),
+        ("FalconMamba", falcon_mamba, True),
+        ("Dory", dory, False),
+    ]
+
+    for name, model, expect_null_decode_mask in specs:
+        plain = model.generate(**inputs, max_new_tokens=6, do_sample=False, pad_token_id=0)[:, 4:]
+
+        # 1) End-to-end generate_batches(compact=True) matches model.generate bit-for-bit with zero FutureWarnings.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            via_batches = next(iter(generate_batches(model, tok, ["p0", "p1", "p2"], max_new_tokens=6, batch_size=3,
+                                                     device="cpu", pad_token_id=0, compact=True))).generated
+        future_warns = [str(w.message) for w in caught if issubclass(w.category, FutureWarning)]
+        assert future_warns == [], f"{name} emitted FutureWarning: {future_warns}"
+        assert torch.equal(via_batches, plain), f"{name} generate_batches(compact=True) diverged from model.generate"
+
+        # 2) Early EOS on row 0 compacts the batch, passes `cache` (never `past_key_values`), and for Mamba-family
+        #    models sets `attention_mask=None` on every decode step.
+        early_eos = int(plain[0, 0].item())
+        seen_batches: list[int] = []
+        decode_kwargs: list[dict] = []
+        orig_forward = model.forward
+
+        def spy_forward(*args, _orig=orig_forward, _seen=seen_batches, _dkw=decode_kwargs, **kwargs):
+            ids = kwargs.get("input_ids", args[0] if args else None)
+            if ids is not None:
+                _seen.append(int(ids.shape[0]))
+            if len(_seen) > 1:
+                _dkw.append(dict(kwargs))
+            return _orig(*args, **kwargs)
+
+        model.forward = spy_forward
+        try:
+            compacted = _greedy_generate_compacted(model, inputs, max_new_tokens=6,
+                                                   eos_ids={2, early_eos}, pad_token_id=0)
+        finally:
+            model.forward = orig_forward
+
+        assert compacted is not None, name
+        assert seen_batches[0] == 3 and any(b < 3 for b in seen_batches[1:]), f"{name} did not compact: {seen_batches}"
+        assert decode_kwargs, name
+        for dkw in decode_kwargs:
+            assert "cache" in dkw and dkw["cache"] is not None, f"{name} missing cache kwarg"
+            assert "past_key_values" not in dkw, f"{name} passed deprecated past_key_values"
+            if expect_null_decode_mask:
+                assert dkw.get("attention_mask") is None, f"{name} passed non-None decode attention_mask"
+        assert int(compacted[0, 0].item()) == early_eos, name
+        assert all(t == 0 for t in compacted[0, 1:].tolist()), name
+        width = int(compacted.shape[1])
+        for row in (1, 2):
+            if early_eos not in plain[row, :width].tolist():
+                assert torch.equal(compacted[row], plain[row, :width]), f"{name} row {row} mismatch"
+
+
+def test_xlstm_and_incompatible_generation_hooks_fall_back_safely():
+    """issue #1495: xLSTM's non-compactable xLSTMCache and models with incompatible custom generation hooks
+    fall back cleanly to `model.generate` instead of silently corrupting decode."""
+    from types import SimpleNamespace
+
+    from transformers import (
+        LlamaConfig,
+        LlamaForCausalLM,
+        xLSTMConfig,
+        xLSTMForCausalLM,
+    )
+
+    from ablator.generation import _can_compact_cache
+
+    inputs = {
+        "input_ids": torch.tensor([[0, 0, 5, 6], [7, 8, 9, 10], [0, 11, 12, 13]], dtype=torch.long),
+        "attention_mask": torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.long),
+    }
+
+    # 1) Real tiny xLSTM: xLSTMCache is non-compactable -> fallback when row_stop_fn=None, exact match via
+    #    generate_batches(compact=True) AND exact match when row_stop_fn is active.
+    torch.manual_seed(105)
+    x_cfg = xLSTMConfig(
+        vocab_size=64, hidden_size=64, embedding_dim=64, num_hidden_layers=2, num_blocks=2,
+        num_heads=2, qk_dim_factor=1.0, v_dim_factor=1.0, chunk_size=4,
+        autocast_kernel_dtype="float32", pad_token_id=0, eos_token_id=2,
+    )
+    xlstm = xLSTMForCausalLM(x_cfg).eval()
+    with torch.no_grad():
+        for p in xlstm.parameters():
+            p.mul_(2.0)
+    plain_xlstm = xlstm.generate(**inputs, max_new_tokens=6, do_sample=False, pad_token_id=0)[:, 4:]
+    probe = xlstm(input_ids=inputs["input_ids"], use_cache=True)
+    assert _can_compact_cache(probe.cache, batch_size=3) is False
+    assert _greedy_generate_compacted(xlstm, inputs, max_new_tokens=6, eos_ids={2}, pad_token_id=0) is None
+
+    tok = _make_fixed_input_tok(inputs, eos_token_id=2, pad_token_id=0)
+    via_batches = next(iter(generate_batches(xlstm, tok, ["p0", "p1", "p2"], max_new_tokens=6, batch_size=3,
+                                             device="cpu", pad_token_id=0, compact=True))).generated
+    assert torch.equal(via_batches, plain_xlstm)
+    with_stopper = _greedy_generate_compacted(xlstm, inputs, max_new_tokens=6, eos_ids={2}, pad_token_id=0,
+                                              row_stop_fn=lambda row, ids: False, row_stop_interval=4)
+    assert with_stopper is not None and torch.equal(with_stopper, plain_xlstm)
+
+    # 2) Incompatible custom GenerationMixin hooks fail closed (return None) instead of corrupting decode.
+    base_cfg = LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                           num_attention_heads=2, num_key_value_heads=2, pad_token_id=0, eos_token_id=2)
+
+    class _LegacyCachePositionModel(LlamaForCausalLM):
+        def prepare_inputs_for_generation(self, input_ids, past_key_values=None, cache_position=None, **kwargs):
+            return {"input_ids": input_ids[:, -1:], "past_key_values": past_key_values}
+
+    class _CustomUpdateKwargsModel(LlamaForCausalLM):
+        def _update_model_kwargs_for_generation(self, outputs, model_kwargs, **kwargs):
+            return super()._update_model_kwargs_for_generation(outputs, model_kwargs, **kwargs)
+
+    class _DroppedCachePifgModel(LlamaForCausalLM):
+        def prepare_inputs_for_generation(self, input_ids, next_sequence_length=None, is_first_iteration=False, **kwargs):
+            out = super().prepare_inputs_for_generation(
+                input_ids, next_sequence_length=next_sequence_length, is_first_iteration=is_first_iteration, **kwargs
+            )
+            if not is_first_iteration:
+                out.pop("cache", None)
+            return out
+
+    small_inputs = {"input_ids": torch.tensor([[1, 2], [3, 4]]), "attention_mask": torch.ones((2, 2), dtype=torch.long)}
+    assert _greedy_generate_compacted(_LegacyCachePositionModel(base_cfg).eval(), small_inputs,
+                                      max_new_tokens=4, eos_ids={2}, pad_token_id=0) is None
+    assert _greedy_generate_compacted(_CustomUpdateKwargsModel(base_cfg).eval(), small_inputs,
+                                      max_new_tokens=4, eos_ids={2}, pad_token_id=0) is None
+    assert _greedy_generate_compacted(_DroppedCachePifgModel(base_cfg).eval(), small_inputs,
+                                      max_new_tokens=4, eos_ids={2}, pad_token_id=0) is None
+
+    # 3) Non-HF cache-only callable (accepting `cache` + `**kwargs`, ignoring `past_key_values`) receives `cache`.
+    class _CacheOnlyStub:
+        def __init__(self):
+            self.decode_caches = []
+
+        def forward(self, input_ids, cache=None, use_cache=True, **kwargs):
+            bsz = int(input_ids.shape[0])
+            if cache is None:
+                c = ((torch.arange(bsz).unsqueeze(-1),),)
+            else:
+                self.decode_caches.append(cache)
+                c = ((cache[0][0] + 1,),)
+            toks = (c[0][0].squeeze(-1) + 3) % 16
+            logits = torch.full((bsz, 1, 16), -10.0)
+            logits[torch.arange(bsz), 0, toks] = 10.0
+            return SimpleNamespace(logits=logits, cache=c)
+
+        __call__ = forward
+
+    stub = _CacheOnlyStub()
+    gen = _greedy_generate_compacted(stub, small_inputs, max_new_tokens=3, eos_ids={99}, pad_token_id=0)
+    assert gen is not None and len(stub.decode_caches) == 2
+    assert gen.tolist() == [[3, 4, 5], [4, 5, 6]]
