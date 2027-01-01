@@ -952,9 +952,12 @@ def _check_ram_limit_before_load(
         return
 
     if isinstance(ple_plan, dict) and ple_plan.get("bytes") and ple_plan.get("non_ple_bytes") is not None:
-        model_bytes: int | None = int(ple_plan["bytes"]) + int(ple_plan["non_ple_bytes"])
+        forced_cpu_bytes = int(ple_plan["bytes"])
+        model_bytes: int | None = forced_cpu_bytes + int(ple_plan["non_ple_bytes"])
         gpu_budget_bytes = sum(int(v) for v in (ple_plan.get("gpu_budgets") or {}).values())
+        is_offload_load = True
     else:
+        forced_cpu_bytes = 0
         model_bytes = estimate_model_weight_bytes(
             source,
             config=config,
@@ -967,21 +970,52 @@ def _check_ram_limit_before_load(
             return
         if is_cpu_target:
             gpu_budget_bytes = 0
+            is_offload_load = False
+        elif isinstance(device, dict):
+            # Explicit device_map dict: only count GPUs actually referenced by the map (never subtract unreferenced
+            # GPUs on a CPU-only map; Codex P2).
+            referenced_gpus: set[int] = set()
+            for target in device.values():
+                if isinstance(target, int) and not isinstance(target, bool):
+                    referenced_gpus.add(target)
+                elif isinstance(target, str):
+                    t_low = target.strip().lower()
+                    if t_low == "cuda":
+                        referenced_gpus.add(int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+                    elif t_low.startswith("cuda:"):
+                        try:
+                            referenced_gpus.add(int(t_low.split(":", 1)[1]))
+                        except ValueError:
+                            pass
+            gpu_budget_bytes = 0
+            if referenced_gpus:
+                for idx in sorted(referenced_gpus):
+                    if cap and idx in cap:
+                        gpu_budget_bytes += int(_memory_bytes(cap[idx]))
+                    elif torch.cuda.is_available() and idx < torch.cuda.device_count():
+                        free, total = torch.cuda.mem_get_info(idx)
+                        gpu_budget_bytes += int(max(free - total // 20, 0))
+            is_offload_load = bool(referenced_gpus)
         elif cap and any(isinstance(k, int) for k in cap):
             gpu_budget_bytes = sum(int(_memory_bytes(v)) for k, v in cap.items() if isinstance(k, int))
+            is_offload_load = True
         elif torch.cuda.is_available():
             gpu_budget_bytes = 0
             for idx in range(torch.cuda.device_count()):
                 free, total = torch.cuda.mem_get_info(idx)
                 gpu_budget_bytes += int(max(free - total // 20, 0))
+            is_offload_load = True
         else:
             gpu_budget_bytes = 0
+            is_offload_load = False
 
     cpu_budget_bytes = int(_memory_bytes(cap["cpu"])) if (cap and "cpu" in cap) else None
     check_offload_ram_budget(
         model_bytes=model_bytes,
         gpu_budget_bytes=gpu_budget_bytes,
         cpu_budget_bytes=cpu_budget_bytes,
+        forced_cpu_bytes=forced_cpu_bytes,
+        is_offload=is_offload_load,
         phase=(os.environ.get("ABULATOR_CURRENT_PHASE") or "").strip() or None,
         run_dir=(os.environ.get("ABULATOR_CURRENT_RUN_DIR") or "").strip() or None,
     )

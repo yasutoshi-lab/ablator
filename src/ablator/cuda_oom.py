@@ -148,6 +148,17 @@ def ram_limit_bytes() -> int | None:
     return _parse_positive_int_env(RAM_LIMIT_BYTES_ENV)
 
 
+def _host_mem_available_bytes(meminfo: str = "/proc/meminfo") -> int | None:
+    try:
+        with open(meminfo, encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def _host_mem_total_bytes(meminfo: str = "/proc/meminfo") -> int | None:
     try:
         with open(meminfo, encoding="ascii") as fh:
@@ -222,6 +233,8 @@ def format_ram_limit_guidance(
     phase: str | None = None,
     run_dir: str | None = None,
     reason: str | None = None,
+    mem_available_bytes: int | None = None,
+    cpu_budget_constrained_only: bool = False,
 ) -> tuple[str, bool]:
     """Build actionable user guidance when an offload/load exceeds the configured RAM limit (issue #1488)."""
     import math
@@ -269,7 +282,19 @@ def format_ram_limit_guidance(
         resume_suffix += f" --run-dir {shlex.quote(run_dir)}"
 
     lines.append("  next steps (re-run only after verifying free host RAM):")
-    if exceeds_total or (req_pct is not None and req_pct > 98.0):
+    if cpu_budget_constrained_only and mem_available_bytes is not None and mem_available_bytes < limit_bytes:
+        lines.append(
+            f"    - Current MemAvailable ({_fmt_gib(mem_available_bytes)}) is below the RAM limit "
+            f"({_fmt_gib(limit_bytes)}); other processes are occupying host RAM, so raising --ram-limit-pct alone "
+            "may not free enough CPU offload budget."
+        )
+        lines.append(
+            "    - Free host RAM used by other processes and retry, or allow disk offload explicitly:"
+        )
+        lines.append(
+            f"    - ./run.sh <MODEL> --allow-disk-offload{resume_suffix}"
+        )
+    elif exceeds_total or (req_pct is not None and req_pct > 98.0):
         lines.append(
             "    - Estimated RAM exceeds total available RAM (or >98% safe ceiling)."
         )
@@ -281,8 +306,23 @@ def format_ram_limit_guidance(
         )
     else:
         suggestions: list[str] = []
-        if req_pct is not None:
-            needed_pct = min(98, int(math.ceil(req_pct)) + 1)
+        target_bytes = required_bytes
+        if cpu_budget_constrained_only and offload_weight_bytes > 0:
+            # CPU offload weight budget is FALLBACK_CPU_FRACTION * host_free, so compute the RAM limit needed to
+            # accommodate `offload_weight_bytes` inside that fraction.
+            target_bytes = max(required_bytes, int(math.ceil(offload_weight_bytes / FALLBACK_CPU_FRACTION)))
+        target_pct = (target_bytes * 100.0 / base_total) if base_total else req_pct
+        if target_pct is not None and target_pct > 98.0:
+            lines.append(
+                f"    - CPU offload weight budget ({int(FALLBACK_CPU_FRACTION * 100)}% of RAM limit) requires "
+                f"~{_fmt_gib(target_bytes)} ({target_pct:.1f}% > 98% ceiling)."
+            )
+            lines.append(
+                f"    - To allow disk offload explicitly: ./run.sh <MODEL> --allow-disk-offload{resume_suffix}"
+            )
+            return "\n".join(lines), exceeds_total
+        if target_pct is not None:
+            needed_pct = min(98, int(math.ceil(target_pct)) + 1)
             for cand in (90, 95, needed_pct):
                 if (limit_pct is None or cand > limit_pct) and cand >= needed_pct and cand <= 98:
                     opt = f"--ram-limit-pct {cand}"
@@ -290,7 +330,7 @@ def format_ram_limit_guidance(
                         suggestions.append(opt)
             if not suggestions and needed_pct <= 98:
                 suggestions.append(f"--ram-limit-pct {needed_pct}")
-        needed_gib = max(1, int(math.ceil(required_bytes / (1 << 30))))
+        needed_gib = max(1, int(math.ceil(target_bytes / (1 << 30))))
         if base_total:
             max_gib = int(base_total // (1 << 30))
             if max_gib >= 1:
@@ -320,6 +360,9 @@ def check_offload_ram_budget(
     cgroup_bytes_left: int | None = None,
     current_cgroup_used: int | None = None,
     cpu_budget_bytes: int | None = None,
+    forced_cpu_bytes: int = 0,
+    is_offload: bool = True,
+    mem_available_bytes: int | None = None,
     phase: str | None = None,
     run_dir: str | None = None,
     allow_disk_offload: bool | None = None,
@@ -340,7 +383,9 @@ def check_offload_ram_budget(
         return {"checked": False, "reason": "unknown_model_bytes"}
 
     gpu_budget = max(0, int(gpu_budget_bytes))
-    offload_weight_bytes = max(0, int(model_bytes) - gpu_budget)
+    forced_cpu = max(0, min(int(forced_cpu_bytes), int(model_bytes)))
+    gpu_eligible_bytes = max(0, int(model_bytes) - forced_cpu)
+    offload_weight_bytes = forced_cpu + max(0, gpu_eligible_bytes - gpu_budget)
     if offload_weight_bytes == 0:
         return {
             "checked": True,
@@ -351,7 +396,11 @@ def check_offload_ram_budget(
             "working_buffer_bytes": 0,
         }
 
-    working_buffer_bytes = estimate_offload_working_buffer_bytes(offload_weight_bytes, model_bytes=int(model_bytes))
+    # Pure CPU-resident loads (device="cpu") do not incur GPU<->CPU pinned staging bounce overhead.
+    working_buffer_bytes = (
+        estimate_offload_working_buffer_bytes(offload_weight_bytes, model_bytes=int(model_bytes))
+        if is_offload else 0
+    )
     if current_cgroup_used is not None:
         used_bytes = max(0, int(current_cgroup_used))
     else:
@@ -376,6 +425,7 @@ def check_offload_ram_budget(
                 f"({_fmt_gib(int(cpu_budget_bytes or 0))}) under RAM limit ({_fmt_gib(eff_limit)}), "
                 "which would require disk offload while disk offload is disabled"
             )
+        mem_avail = mem_available_bytes if mem_available_bytes is not None else _host_mem_available_bytes()
         msg, exceeds_total = format_ram_limit_guidance(
             required_bytes=required_bytes,
             limit_bytes=eff_limit,
@@ -388,6 +438,8 @@ def check_offload_ram_budget(
             phase=phase,
             run_dir=run_dir,
             reason=reason,
+            mem_available_bytes=mem_avail,
+            cpu_budget_constrained_only=(exceeds_cpu_budget and not exceeds_limit),
         )
         raise RamLimitExceeded(
             msg,

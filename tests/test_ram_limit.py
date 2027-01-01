@@ -74,17 +74,25 @@ def _setup_synthetic_cgroup(
     *,
     mem_total_gib: int = 64,
     mem_avail_gib: int = 58,
-    parent_max_gib: int | None = None,
+    swap_total_gib: int = 8,
+    parent_slice_max_gib: int | None = None,
+    caller_leaf_max_gib: int | None = None,
+    caller_leaf_swap_max: str | None = "max",
+    caller_leaf_cpu_max: str | None = None,
+    caller_rel_path: str | None = None,
     has_memory_controller: bool = True,
     cgroup_v2_mounted: bool = True,
     apply_memory_max: bool = True,
     apply_swap_max: bool = True,
+    omit_swap_max_file: bool = False,
+    systemd_version: int = 255,
     systemd_run_present: bool = True,
     systemd_run_fails: bool = False,
     uv_phase_snippet: str = "",
     oom_cmd_snippet: str = 'echo \'{"0": "28GiB", "cpu": "40GiB"}\'',
 ) -> tuple[dict[str, str], Path, Path, Path]:
     """Create synthetic /proc/meminfo, cgroup v2 hierarchy, fake uv, and fake systemd-run for deterministic tests."""
+    uid = os.getuid()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     cg_root = tmp_path / "sys_cgroup"
@@ -92,23 +100,35 @@ def _setup_synthetic_cgroup(
     if cgroup_v2_mounted:
         controllers = "cpu io memory pids\n" if has_memory_controller else "cpu io pids\n"
         (cg_root / "cgroup.controllers").write_text(controllers, encoding="utf-8")
-    parent_dir = cg_root / "user.slice" / "parent.scope"
-    parent_dir.mkdir(parents=True, exist_ok=True)
-    (parent_dir / "memory.max").write_text(
-        f"{parent_max_gib * GIB}\n" if parent_max_gib is not None else "max\n", encoding="utf-8"
+
+    # Shared user slice ancestor (mirrors real /user.slice/user-<uid>.slice/session-1.scope).
+    rel = caller_rel_path or f"/user.slice/user-{uid}.slice/session-1.scope"
+    user_slice_dir = cg_root / "user.slice" / f"user-{uid}.slice"
+    user_slice_dir.mkdir(parents=True, exist_ok=True)
+    (user_slice_dir / "memory.max").write_text(
+        f"{parent_slice_max_gib * GIB}\n" if parent_slice_max_gib is not None else "max\n", encoding="utf-8"
     )
-    (parent_dir / "memory.swap.max").write_text("max\n", encoding="utf-8")
-    (parent_dir / "memory.events").write_text("oom 0\noom_kill 0\noom_group_kill 0\n", encoding="utf-8")
+    caller_dir = cg_root / rel.lstrip("/")
+    caller_dir.mkdir(parents=True, exist_ok=True)
+    (caller_dir / "memory.max").write_text(
+        f"{caller_leaf_max_gib * GIB}\n" if caller_leaf_max_gib is not None else "max\n", encoding="utf-8"
+    )
+    if caller_leaf_swap_max is not None and not omit_swap_max_file:
+        (caller_dir / "memory.swap.max").write_text(f"{caller_leaf_swap_max}\n", encoding="utf-8")
+    if caller_leaf_cpu_max is not None:
+        (caller_dir / "cpu.max").write_text(f"{caller_leaf_cpu_max}\n", encoding="utf-8")
+    (caller_dir / "memory.events").write_text("oom 0\noom_kill 0\noom_group_kill 0\n", encoding="utf-8")
 
     proc_meminfo = tmp_path / "proc_meminfo"
     proc_meminfo.write_text(
         f"MemTotal:       {mem_total_gib * 1024 * 1024} kB\n"
         f"MemFree:        {mem_avail_gib * 1024 * 1024} kB\n"
-        f"MemAvailable:   {mem_avail_gib * 1024 * 1024} kB\n",
+        f"MemAvailable:   {mem_avail_gib * 1024 * 1024} kB\n"
+        f"SwapTotal:      {swap_total_gib * 1024 * 1024} kB\n",
         encoding="utf-8",
     )
     proc_cgroup = tmp_path / "proc_cgroup"
-    proc_cgroup.write_text("0::/user.slice/parent.scope\n", encoding="utf-8")
+    proc_cgroup.write_text(f"0::{rel}\n", encoding="utf-8")
     proc_mountinfo = tmp_path / "proc_mountinfo"
     proc_mountinfo.write_text(
         f"29 22 0:26 / {cg_root} rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw\n", encoding="utf-8"
@@ -116,20 +136,27 @@ def _setup_synthetic_cgroup(
 
     systemd_log = tmp_path / "systemd_run.log"
     calls_log = tmp_path / "calls.log"
-    scope_dir = cg_root / "user.slice" / "active.scope"
+    scope_rel = f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/active.scope"
+    scope_dir = cg_root / scope_rel.lstrip("/")
     scope_dir.mkdir(parents=True, exist_ok=True)
     (scope_dir / "memory.events").write_text("oom 0\noom_kill 0\noom_group_kill 0\n", encoding="utf-8")
 
     if systemd_run_present:
         fake_sd = bin_dir / "systemd-run"
         if systemd_run_fails:
-            fake_sd.write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n", encoding="utf-8")
+            fake_sd.write_text(
+                f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'systemd {systemd_version} (test)'; exit 0; fi\n"
+                "echo 'Failed to connect to bus' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
         else:
             apply_mem = "1" if apply_memory_max else "0"
             apply_sw = "1" if apply_swap_max else "0"
+            omit_sw = "1" if omit_swap_max_file else "0"
             fake_sd.write_text(
                 "#!/usr/bin/env bash\n"
                 "set -u\n"
+                f'if [ "${{1:-}}" = "--version" ]; then echo "systemd {systemd_version} (test)"; exit 0; fi\n'
                 f'echo "$*" >> "{systemd_log}"\n'
                 'mem_max="max"\n'
                 'swap_max="max"\n'
@@ -147,17 +174,18 @@ def _setup_synthetic_cgroup(
                 '  esac\n'
                 'done\n'
                 f'if [ "{apply_mem}" = 1 ]; then echo "$mem_max" > "{scope_dir}/memory.max"; else echo "max" > "{scope_dir}/memory.max"; fi\n'
-                f'if [ "{apply_sw}" = 1 ]; then echo "$swap_max" > "{scope_dir}/memory.swap.max"; else echo "max" > "{scope_dir}/memory.swap.max"; fi\n'
+                f'if [ "{omit_sw}" = 1 ]; then rm -f "{scope_dir}/memory.swap.max"; '
+                f'elif [ "{apply_sw}" = 1 ]; then echo "$swap_max" > "{scope_dir}/memory.swap.max"; '
+                f'else echo "max" > "{scope_dir}/memory.swap.max"; fi\n'
                 f'active_cg="{tmp_path}/proc_cgroup_active"\n'
-                'echo "0::/user.slice/active.scope" > "$active_cg"\n'
+                f'echo "0::{scope_rel}" > "$active_cg"\n'
                 'export ABULATOR_PROC_CGROUP="$active_cg"\n'
                 'exec "$@"\n',
                 encoding="utf-8",
             )
         fake_sd.chmod(0o755)
     else:
-        # Build isolated PATH without systemd-run (copy/symlink minimal utilities only).
-        for tool in ("awk", "basename", "bash", "cat", "date", "df", "dirname", "grep", "head",
+        for tool in ("awk", "basename", "bash", "cat", "date", "df", "dirname", "env", "grep", "head",
                      "id", "mkdir", "mktemp", "rm", "seq", "sh", "tr", "uname", "python3"):
             found = shutil.which(tool)
             if found and not (bin_dir / tool).exists():
@@ -173,7 +201,7 @@ def _setup_synthetic_cgroup(
         '  *"python -c"*) exit 0 ;;\n'
         f'  *"python -m ablator.cuda_oom"*) {oom_cmd_snippet} ;;\n'
         '  *"ablator "*)\n'
-        f'    echo "$*|ram_bytes=${{ABULATOR_RAM_LIMIT_BYTES:-}}|ram_src=${{ABULATOR_RAM_LIMIT_SOURCE:-}}|swap=${{ABULATOR_RAM_SWAP_ALLOWED:-}}|phase=${{ABULATOR_CURRENT_PHASE:-}}" >> "{calls_log}"\n'
+        f'    echo "$*|ram_bytes=${{ABULATOR_RAM_LIMIT_BYTES:-}}|ram_src=${{ABULATOR_RAM_LIMIT_SOURCE:-}}|swap=${{ABULATOR_RAM_SWAP_ALLOWED:-}}|phase=${{ABULATOR_CURRENT_PHASE:-}}|wrapped=${{ABULATOR_RAM_LIMIT_WRAPPED:-}}|marker=${{ABULATOR_RAM_WRAP_MARKER:-}}" >> "{calls_log}"\n'
         f'    {uv_phase_snippet}\n'
         '    ;;\n'
         'esac\n'
@@ -202,24 +230,37 @@ def _run_sh(*args: str, env: dict[str, str]) -> subprocess.CompletedProcess:
     )
 
 
-def test_run_sh_default_85pct_and_parent_cgroup_clamping(tmp_path):
-    # Default 85% of 64 GiB = 54.40 GiB (page-aligned), MemorySwapMax=0, env propagated to phases.
-    env, sd_log, calls_log, _ = _setup_synthetic_cgroup(tmp_path, mem_total_gib=64, mem_avail_gib=60)
+def test_run_sh_default_85pct_parent_clamping_and_env_isolation(tmp_path):
+    # Default 85% of 64 GiB = 54.40 GiB (page-aligned), MemorySwapMax=0, OOMPolicy=continue on systemd>=253,
+    # public env vars propagated to phases while internal wrapper vars do NOT leak.
+    env, sd_log, calls_log, _ = _setup_synthetic_cgroup(
+        tmp_path, mem_total_gib=64, mem_avail_gib=60, caller_leaf_cpu_max="400000 100000"
+    )
     proc = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path), env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     expected_85 = (int(64 * GIB * 0.85) // 4096) * 4096
     sd_line = sd_log.read_text(encoding="utf-8").strip()
     assert f"MemoryMax={expected_85}" in sd_line
     assert "MemorySwapMax=0" in sd_line
+    assert "OOMPolicy=continue" in sd_line
+    assert "CPUQuota=400%" in sd_line
     assert "WARNING: Swap is enabled" not in proc.stderr
     calls = calls_log.read_text(encoding="utf-8")
-    assert f"ram_bytes={expected_85}|ram_src=default:85%|swap=0|phase=report" in calls
+    assert f"ram_bytes={expected_85}|ram_src=default:85%|swap=0|phase=report|wrapped=|marker=" in calls
     assert "MemTotal 64.00 GiB, MemAvailable 60.00 GiB" in proc.stdout
     assert "ram limit: 85.0%" in proc.stdout
 
-    # Parent cgroup 32 GiB < host MemTotal 64 GiB -> effective_total = 32 GiB, 85% = 27.20 GiB.
+    # Older systemd (<253, e.g. Ubuntu 22.04 v249) omits OOMPolicy=continue in BOTH probe and wrap (Claude P1 #4).
+    env_old, sd_old, _, _ = _setup_synthetic_cgroup(tmp_path / "old_sd", systemd_version=249)
+    p_chk = _run_sh("--check-only", env=env_old)
+    assert p_chk.returncode == 0, p_chk.stdout + p_chk.stderr
+    p_old = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "old_sd"), env=env_old)
+    assert p_old.returncode == 0, p_old.stdout + p_old.stderr
+    assert "OOMPolicy=" not in sd_old.read_text(encoding="utf-8")
+
+    # Shared parent slice 32 GiB < host MemTotal 64 GiB -> effective_total = 32 GiB, 85% = 27.20 GiB.
     env_p, sd_p, _, _ = _setup_synthetic_cgroup(
-        tmp_path / "parent", mem_total_gib=64, mem_avail_gib=60, parent_max_gib=32
+        tmp_path / "parent", mem_total_gib=64, mem_avail_gib=60, parent_slice_max_gib=32
     )
     proc_p = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "parent"), env=env_p)
     assert proc_p.returncode == 0, proc_p.stdout + proc_p.stderr
@@ -227,9 +268,9 @@ def test_run_sh_default_85pct_and_parent_cgroup_clamping(tmp_path):
     assert f"MemoryMax={expected_p}" in sd_p.read_text(encoding="utf-8")
     assert "parent cgroup memory.max 32.00 GiB" in proc_p.stdout
 
-    # Absolute --ram-limit 48G inside 32 GiB parent cgroup clamps to parent 32 GiB with warning.
+    # Absolute --ram-limit 48G inside 32 GiB parent slice clamps to parent 32 GiB with warning.
     env_c, sd_c, _, _ = _setup_synthetic_cgroup(
-        tmp_path / "clamp", mem_total_gib=64, mem_avail_gib=60, parent_max_gib=32
+        tmp_path / "clamp", mem_total_gib=64, mem_avail_gib=60, parent_slice_max_gib=32
     )
     proc_c = _run_sh(
         MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "clamp"), "--ram-limit", "48G", env=env_c
@@ -237,6 +278,45 @@ def test_run_sh_default_85pct_and_parent_cgroup_clamping(tmp_path):
     assert proc_c.returncode == 0, proc_c.stdout + proc_c.stderr
     assert f"MemoryMax={32 * GIB}" in sd_c.read_text(encoding="utf-8")
     assert "clamped to 32.00 GiB" in proc_c.stdout
+
+
+def test_run_sh_in_place_enforcement_and_caller_cgroup_escape_guard(tmp_path):
+    # 1. Caller cgroup ALREADY enforces memory.max <= target and memory.swap.max == 0 -> stays in-place (no systemd-run).
+    env_in, sd_in, _, _ = _setup_synthetic_cgroup(
+        tmp_path / "in_place",
+        mem_total_gib=64,
+        caller_rel_path="/system.slice/worker.service",
+        caller_leaf_max_gib=32,
+        caller_leaf_swap_max="0",
+        systemd_run_present=False,
+    )
+    p_in = _run_sh(
+        MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "in_place"), "--ram-limit", "32G", env=env_in
+    )
+    assert p_in.returncode == 0, p_in.stdout + p_in.stderr
+    assert "enforced in-place" in p_in.stdout
+    assert not sd_in.exists()
+
+    # 2. Caller is inside a separately memory-limited non-shared service/scope whose limit is looser than target ->
+    #    refuses to escape into a sibling user scope (Codex P1, Claude P1 #2).
+    env_esc, sd_esc, _, _ = _setup_synthetic_cgroup(
+        tmp_path / "escape",
+        mem_total_gib=64,
+        caller_rel_path="/system.slice/worker.service",
+        caller_leaf_max_gib=32,
+        caller_leaf_swap_max="max",
+    )
+    p_esc = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "escape"), env=env_esc)
+    assert p_esc.returncode == 1, p_esc.stdout + p_esc.stderr
+    assert "sibling scope outside it" in p_esc.stderr
+    assert not sd_esc.exists()
+
+    # 3. --dry-run NEVER invokes systemd-run (Claude P2 #10).
+    env_dry, sd_dry, _, _ = _setup_synthetic_cgroup(tmp_path / "dry", mem_total_gib=64)
+    p_dry = _run_sh("--dry-run", MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "dry"), env=env_dry)
+    assert p_dry.returncode == 0, p_dry.stdout + p_dry.stderr
+    assert not sd_dry.exists()
+    assert "would enforce RAM limit:" in p_dry.stdout
 
 
 def test_run_sh_ram_limit_overrides_warnings_and_swap_english_warning(tmp_path):
@@ -310,6 +390,7 @@ def test_run_sh_ram_limit_validation_fails_fast(tmp_path, extra_args, extra_env)
         ({"systemd_run_fails": True}, "systemd-run"),
         ({"apply_memory_max": False}, "memory.max"),
         ({"apply_swap_max": False}, "memory.swap.max"),
+        ({"omit_swap_max_file": True, "swap_total_gib": 8}, "memory.swap.max"),
     ],
 )
 def test_run_sh_fails_closed_when_cgroup_v2_unavailable(tmp_path, kwargs, expected_fragment):
@@ -318,6 +399,9 @@ def test_run_sh_fails_closed_when_cgroup_v2_unavailable(tmp_path, kwargs, expect
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert expected_fragment in proc.stderr
     assert "--no-ram-limit" in proc.stderr
+    # Post-wrap verify failure must NOT print a duplicate "systemd-run --user --scope failed to start" error (Claude P2 #7).
+    if kwargs.get("apply_memory_max") is False or kwargs.get("apply_swap_max") is False:
+        assert "failed to start" not in proc.stderr
 
     # Explicit --no-ram-limit opts out cleanly even when cgroup v2 is unavailable.
     proc_opt_out = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path), "--no-ram-limit", env=env)
@@ -325,8 +409,73 @@ def test_run_sh_fails_closed_when_cgroup_v2_unavailable(tmp_path, kwargs, expect
     assert "ram limit: disabled (--no-ram-limit)" in proc_opt_out.stdout
 
 
+def test_run_sh_sigint_reaches_phase_and_grandchild_and_default_run_dir_is_preserved(tmp_path):
+    # 1. Default RUN_DIR is passed through re-exec so outer and inner agree (Claude P2 #6).
+    env_rd, sd_rd, _, _ = _setup_synthetic_cgroup(tmp_path / "rd", mem_total_gib=64)
+    p_rd = _run_sh(MODEL, "--only", "provenance", env=env_rd)
+    assert p_rd.returncode == 0, p_rd.stdout + p_rd.stderr
+    assert "--run-dir" in sd_rd.read_text(encoding="utf-8")
+
+    # 2. SIGINT (Ctrl-C) reaches Python/phase process AND its grandchild under both wrapped and --no-ram-limit runs
+    #    (Claude P1 #1 & P2 #14).
+    for extra_flags, tag in (([], "wrapped"), (["--no-ram-limit"], "unwrapped")):
+        case_dir = tmp_path / f"sigint_{tag}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        phase_pid_f = case_dir / "phase.pid"
+        grand_pid_f = case_dir / "grand.pid"
+        int_flag = case_dir / "int.flag"
+        grand_py = case_dir / "grand.py"
+        grand_py.write_text(
+            "import os, time\n"
+            f"open({json.dumps(str(grand_pid_f))}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        helper_py = case_dir / "waiter.py"
+        helper_py.write_text(
+            "import os, signal, subprocess, sys, time\n"
+            f"def on_int(s, f): open({json.dumps(str(int_flag))}, 'w').write('got_int'); sys.exit(130)\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            f"open({json.dumps(str(phase_pid_f))}, 'w').write(str(os.getpid()))\n"
+            f"subprocess.Popen([sys.executable, {json.dumps(str(grand_py))}])\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        snippet = f'case "$*" in *"ablator report"*) exec "{sys.executable}" "{helper_py}" ;; esac'
+        env_i, _, _, _ = _setup_synthetic_cgroup(case_dir, uv_phase_snippet=snippet)
+        proc = subprocess.Popen(
+            ["bash", str(RUN_SH), MODEL, "--only", "report", "--run-dir", _records_dir(case_dir), *extra_flags],
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_i,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (phase_pid_f.exists() and grand_pid_f.exists()):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not (phase_pid_f.exists() and grand_pid_f.exists()):
+            out, err = proc.communicate(timeout=2.0)
+            pytest.fail(f"{tag}: child/grandchild did not start (rc={proc.returncode}):\n{out}\n{err}")
+        grand_pid = int(grand_pid_f.read_text(encoding="utf-8").strip())
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=5.0)
+        assert int_flag.exists() and "got_int" in int_flag.read_text(encoding="utf-8"), f"{tag}: SIGINT ignored!"
+        # Grandchild must also have been signalled and reaped.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grand_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        with pytest.raises(ProcessLookupError):
+            os.kill(grand_pid, 0)
+
+
 def test_offload_ram_budget_safety_stop_and_guidance(monkeypatch, capsys):
-    # 62 GiB total, 85% = 52.7 GiB limit; 60 GiB model with 14.4 GiB GPU budget -> ~45.6 GiB offloaded + buffer > 52.7 GiB.
     total = 62 * GIB
     limit = int(total * 0.85)
     monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(limit))
@@ -335,18 +484,15 @@ def test_offload_ram_budget_safety_stop_and_guidance(monkeypatch, capsys):
     monkeypatch.setenv(cuda_oom.RAM_LIMIT_SOURCE_ENV, "default:85%")
     monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
     monkeypatch.setattr(cuda_oom, "_cgroup_bytes_left", lambda: limit)
+    monkeypatch.setattr(cuda_oom, "_host_mem_available_bytes", lambda: 60 * GIB)
 
-    # Fits comfortably when model is 40 GiB with 14 GiB GPU budget (~26 GiB offloaded + ~5.9 GiB buffer < 52.7 GiB).
     ok = cuda_oom.check_offload_ram_budget(model_bytes=40 * GIB, gpu_budget_bytes=14 * GIB)
     assert ok["checked"] is True and ok["fits"] is True
 
     # Exceeds 85% limit (needs ~54.4 GiB < 62 GiB total) -> RamLimitExceeded with --ram-limit-pct override guidance.
     with pytest.raises(cuda_oom.RamLimitExceeded) as exc_info:
         cuda_oom.check_offload_ram_budget(
-            model_bytes=60 * GIB,
-            gpu_budget_bytes=int(14.4 * GIB),
-            phase="edit",
-            run_dir="runs/demo",
+            model_bytes=60 * GIB, gpu_budget_bytes=int(14.4 * GIB), phase="edit", run_dir="runs/demo"
         )
     exc = exc_info.value
     msg = str(exc)
@@ -358,6 +504,28 @@ def test_offload_ram_budget_safety_stop_and_guidance(monkeypatch, capsys):
     assert "--ram-limit-pct 90" in msg
     assert "--from edit" in msg and "--run-dir runs/demo" in msg
     assert exc.exceeds_total_ram is False
+
+    # Forced CPU bytes (e.g. PLE table) are ALWAYS counted in CPU offload even when GPU budget is large (Claude P2 #11).
+    with pytest.raises(cuda_oom.RamLimitExceeded):
+        cuda_oom.check_offload_ram_budget(
+            model_bytes=90 * GIB, gpu_budget_bytes=80 * GIB, forced_cpu_bytes=48 * GIB
+        )
+
+    # Pure CPU-resident load (is_offload=False) does not add GPU-offload staging buffer (Claude P2 #12).
+    cpu_ok = cuda_oom.check_offload_ram_budget(
+        model_bytes=50 * GIB, gpu_budget_bytes=0, is_offload=False
+    )
+    assert cpu_ok["fits"] is True and cpu_ok["working_buffer_bytes"] == 0
+
+    # CPU-budget-only overflow when MemAvailable < limit explains MemAvailable bottleneck (Claude P2 #13).
+    with pytest.raises(cuda_oom.RamLimitExceeded) as exc_avail:
+        cuda_oom.check_offload_ram_budget(
+            model_bytes=40 * GIB,
+            gpu_budget_bytes=14 * GIB,
+            cpu_budget_bytes=20 * GIB,
+            mem_available_bytes=25 * GIB,
+        )
+    assert "MemAvailable" in str(exc_avail.value)
 
     # Exceeds total host RAM (90 GiB model) -> suggests --allow-disk-offload.
     with pytest.raises(cuda_oom.RamLimitExceeded) as exc_big:
@@ -384,7 +552,7 @@ def test_offload_ram_budget_safety_stop_and_guidance(monkeypatch, capsys):
     assert "RAM LIMIT EXCEEDED" in capsys.readouterr().err
 
 
-def test_preload_ram_limit_check_blocks_before_from_pretrained(monkeypatch, tiny_model_and_tokenizer):
+def test_preload_ram_limit_check_blocks_cpu_and_explicit_cpu_device_map(monkeypatch, tiny_model_and_tokenizer):
     from ablator import provenance
 
     monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(10 * GIB))
@@ -396,14 +564,26 @@ def test_preload_ram_limit_check_blocks_before_from_pretrained(monkeypatch, tiny
     monkeypatch.setattr(cuda_oom, "estimate_model_weight_bytes", lambda *a, **kw: 20 * GIB)
 
     called = []
-    monkeypatch.setattr(
-        provenance.AutoModelForCausalLM,
-        "from_pretrained",
-        lambda *a, **kw: called.append(True),
-    )
+    monkeypatch.setattr(provenance.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: called.append(True))
     with pytest.raises(cuda_oom.RamLimitExceeded):
         provenance.load_model_and_tokenizer(str(tiny_model_and_tokenizer), device="cpu")
     assert called == []
+
+    # Explicit CPU-only device_map dict on a CUDA host must NOT subtract unreferenced GPU free memory (Codex P2).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (48 * GIB, 48 * GIB))
+    with pytest.raises(cuda_oom.RamLimitExceeded):
+        provenance._check_ram_limit_before_load(
+            tiny_model_and_tokenizer,
+            auto_cls=provenance.AutoModelForCausalLM,
+            config=None,
+            device={"": "cpu"},
+            cap=None,
+            ple_plan=None,
+            dtype=torch.bfloat16,
+            gpu_only=False,
+        )
 
 
 def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
@@ -421,7 +601,11 @@ def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
     assert len(edit_calls) == 1
 
     # 2. Runtime cgroup OOM-kill increments memory.events oom_kill -> run.sh detects it and prints rerun guidance.
-    oom_scope_dir = tmp_path / "oom_ev" / "sys_cgroup" / "user.slice" / "active.scope"
+    uid = os.getuid()
+    oom_scope_dir = (
+        tmp_path / "oom_ev" / "sys_cgroup" / "user.slice" / f"user-{uid}.slice"
+        / f"user@{uid}.service" / "app.slice" / "active.scope"
+    )
     env_oom, _, calls_oom, _ = _setup_synthetic_cgroup(
         tmp_path / "oom_ev",
         uv_phase_snippet=(
@@ -480,6 +664,16 @@ def test_environment_timing_and_colab_ram_limit_integration(monkeypatch):
     assert colab._extract_flag_value(["--ram-limit-pct", "90", "--only", "edit"], "--only") == "edit"
     assert colab._extract_flag_value(["--ram-limit", "40G", "--from", "eval"], "--from") == "eval"
 
+    # colab remote driver opts out of run.sh systemd-run wrap by default (Claude P1 #3), unless caller sets --ram-limit*.
+    default_script = colab.build_remote_driver_script(
+        model=MODEL, run_rel_dir="runs/m/r1", run_sh_args=(), no_publish=True
+    )
+    assert "--no-ram-limit" in default_script
+    explicit_script = colab.build_remote_driver_script(
+        model=MODEL, run_rel_dir="runs/m/r1", run_sh_args=("--ram-limit-pct", "90"), no_publish=True
+    )
+    assert "--ram-limit-pct 90" in explicit_script and "--no-ram-limit" not in explicit_script
+
 
 def _host_supports_live_systemd_cgroup_v2() -> bool:
     if sys.platform != "linux" or not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
@@ -503,12 +697,11 @@ def _host_supports_live_systemd_cgroup_v2() -> bool:
     return probe.returncode == 0
 
 
-@pytest.mark.skipif(
-    not _host_supports_live_systemd_cgroup_v2(),
-    reason="host does not provide live systemd-run --user --scope cgroup v2 memory delegation",
-)
 def test_live_cgroup_v2_enforcement_oom_detection_and_sigterm_propagation(tmp_path):
     """Live Linux kernel integration: real MemoryMax/MemorySwapMax=0, real OOM-kill detection, and SIGTERM cleanup."""
+    if not _host_supports_live_systemd_cgroup_v2():
+        pytest.skip("host does not provide live systemd-run --user --scope cgroup v2 memory delegation")
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     run_dir = _records_dir(tmp_path)
@@ -529,7 +722,7 @@ def test_live_cgroup_v2_enforcement_oom_detection_and_sigterm_propagation(tmp_pa
         '    cg=$(awk -F:: \'$1=="0"{print $2}\' /proc/self/cgroup)\n'
         f'    echo "$(cat "/sys/fs/cgroup${{cg}}/memory.max")|$(cat "/sys/fs/cgroup${{cg}}/memory.swap.max")" > "{out_log}" ;;\n'
         '  *"ablator edit"*)\n'
-        f'    "{sys_py}" -c "b = bytearray(128 * 1024 * 1024); b[0] = 1"\n'
+        f'    "{sys_py}" -c "b = bytearray(256 * 1024 * 1024); b[0] = 1"\n'
         '    exit $? ;;\n'
         '  *"ablator export"*)\n'
         f'    echo $$ > "{phase_pid_file}"\n'
@@ -544,20 +737,31 @@ def test_live_cgroup_v2_enforcement_oom_detection_and_sigterm_propagation(tmp_pa
     env = _clean_ram_env()
     env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
 
+    # Run inside a fresh unlimited user scope so we test fresh-session wrapping even when pytest itself runs under
+    # run_pytest.sh's MemoryMax=8G leaf scope.
+    def _run_in_clean_scope(*run_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "bash", str(RUN_SH), *run_args],
+            cwd=str(PROJECT_ROOT), capture_output=True, text=True, env=env, check=False,
+        )
+
     # 1. Real MemoryMax + MemorySwapMax=0 verified in kernel cgroupfs.
-    p_ok = _run_sh(MODEL, "--only", "report", "--run-dir", run_dir, "--ram-limit", "1GiB", env=env)
+    p_ok = _run_in_clean_scope(MODEL, "--only", "report", "--run-dir", run_dir, "--ram-limit", "1GiB")
     assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
     assert out_log.read_text(encoding="utf-8").strip() == f"{1 * GIB}|0"
 
-    # 2. Real kernel OOM-kill under 32 MiB limit is detected and reported with guidance.
-    p_oom = _run_sh(MODEL, "--only", "edit", "--run-dir", run_dir, "--ram-limit", "32MiB", env=env)
+    # 2. Real kernel OOM-kill under 128 MiB limit (child allocates 256 MiB -> child killed, run.sh survives) is detected.
+    p_oom = _run_in_clean_scope(MODEL, "--only", "edit", "--run-dir", run_dir, "--ram-limit", "128MiB")
     assert p_oom.returncode == 1, p_oom.stdout + p_oom.stderr
     assert "stopped by the cgroup v2 RAM limit" in p_oom.stderr
     assert "RAM limit / cgroup OOM" in p_oom.stdout
 
     # 3. Real SIGTERM to outer run.sh propagates cleanly into the systemd scope and stops the phase.
     proc = subprocess.Popen(
-        ["bash", str(RUN_SH), MODEL, "--only", "export", "--run-dir", run_dir, "--ram-limit", "1GiB"],
+        [
+            "systemd-run", "--user", "--scope", "--quiet", "--collect", "--",
+            "bash", str(RUN_SH), MODEL, "--only", "export", "--run-dir", run_dir, "--ram-limit", "1GiB",
+        ],
         cwd=str(PROJECT_ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

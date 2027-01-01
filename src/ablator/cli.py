@@ -4232,7 +4232,7 @@ def _cmd_extract_multimode(
             clear_exception_frames(exc)
             _retry_offload = True
         if _retry_offload:
-            from .cuda_oom import turn_offload_on_in_process
+            from .cuda_oom import estimate_model_weight_bytes, ram_limit_bytes, turn_offload_on_in_process
 
             model = None
             h_states_m = l_states_m = al_h_m = al_l_m = None
@@ -4249,7 +4249,17 @@ def _cmd_extract_multimode(
                 "extract ran out of GPU memory after releasing the generation server, "
                 "so extract turned the offload on"
             )
-            budget = turn_offload_on_in_process(reason)
+            est_bytes = (
+                estimate_model_weight_bytes(
+                    args.model,
+                    revision=args.revision,
+                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                )
+                if ram_limit_bytes() is not None else None
+            )
+            budget = turn_offload_on_in_process(
+                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+            )
             print(
                 f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                 f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} =="
@@ -6073,7 +6083,7 @@ def _cmd_extract_body(
             clear_exception_frames(exc)
             _retry_offload = True
         if _retry_offload:
-            from .cuda_oom import turn_offload_on_in_process
+            from .cuda_oom import estimate_model_weight_bytes, ram_limit_bytes, turn_offload_on_in_process
 
             # Drop references to the failed load and any collected tensors after leaving the except block, so GC and
             # empty_cache release VRAM before computing the fallback budget (PR #1352 codex and agy review round 14).
@@ -6082,7 +6092,17 @@ def _cmd_extract_body(
             aligned_h = aligned_l = directions = harmless_means = None
             reason = ("extract ran out of GPU memory after releasing the generation server, "
                       "so extract turned the offload on")
-            budget = turn_offload_on_in_process(reason)
+            est_bytes = (
+                estimate_model_weight_bytes(
+                    args.model,
+                    revision=args.revision,
+                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                )
+                if ram_limit_bytes() is not None else None
+            )
+            budget = turn_offload_on_in_process(
+                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+            )
             print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                   f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
 
