@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import uuid
 from typing import Any, Callable
@@ -110,8 +111,11 @@ def atomic_write_safetensors(path: Path, tensors: dict[str, Any]) -> None:
         raise
 
 
+_SAFE_PHASE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
 def normalize_phase_name(raw: str) -> str:
-    """Normalize user-facing phase names such as `phase-3a`, `phase3a`, `3a`, `3a-rank-2`, `latest`."""
+    """Normalize and validate user-facing phase names such as `phase-3a`, `phase3a`, `3a`, `3a-rank-2`, `latest`."""
     text = str(raw or "").strip().lower().replace("_", "-")
     if not text:
         raise ValueError("checkpoint phase name must be non-empty")
@@ -119,9 +123,53 @@ def normalize_phase_name(raw: str) -> str:
         return "latest"
     if text.startswith("phase-"):
         text = text[len("phase-"):]
+        if text == "latest":
+            raise ValueError(f"invalid checkpoint phase name {raw!r}: 'phase-latest' is reserved")
     elif text.startswith("phase") and len(text) > 5 and text[5].isdigit():
         text = text[5:]
+    if not _SAFE_PHASE_NAME_RE.fullmatch(text):
+        raise ValueError(
+            f"invalid checkpoint phase name {raw!r}: must contain only ASCII alphanumerics and hyphens"
+        )
     return text
+
+
+def resolve_contained_path(
+    root: Path,
+    rel_path: str | Path,
+    *,
+    label: str = "checkpoint path",
+) -> Path:
+    """Resolve a relative path strictly inside `root`, rejecting traversal, absolute paths, and symlinks."""
+    if isinstance(rel_path, Path):
+        raw_str = str(rel_path)
+    elif isinstance(rel_path, str):
+        raw_str = rel_path
+    else:
+        raise ValueError(f"{label} must be a relative path string, got {type(rel_path).__name__}")
+    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError(f"invalid {label}: {raw_str!r}")
+    if "\\" in raw_str or os.path.isabs(raw_str):
+        raise ValueError(f"{label} must be a relative POSIX path inside {root}: {raw_str!r}")
+    rel = Path(raw_str)
+    if rel.is_absolute() or not rel.parts:
+        raise ValueError(f"{label} must be a relative path inside {root}: {raw_str!r}")
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"{label} contains disallowed path traversal component {part!r}: {raw_str!r}")
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise ValueError(f"checkpoint root {root_path} must not be a symlink")
+    cur = root_path
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label} traverses a symlink ({cur}): {raw_str!r}")
+    root_resolved = root_path.resolve()
+    resolved = cur.resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"{label} escapes {root_path}: {raw_str!r}")
+    return cur
 
 
 def deserialize_layer_gains(raw: Any) -> dict[str, dict[int, float]] | None:
@@ -668,6 +716,10 @@ class EditCheckpointStore:
             return []
         return list(state.get("completed_phases") or [])
 
+    def resolve_path(self, rel_path: str | Path, *, label: str = "checkpoint path") -> Path:
+        """Resolve `rel_path` strictly inside `self.root`, rejecting traversal, absolute paths, and symlinks."""
+        return resolve_contained_path(self.root, rel_path, label=label)
+
     def phase_file_path(self, phase_id: str) -> Path:
         norm = normalize_phase_name(phase_id)
         return self.root / f"phase-{norm}.json"
@@ -729,7 +781,7 @@ class EditCheckpointStore:
         meta = (state.get("phases") or {}).get(norm)
         if not isinstance(meta, dict) or not meta.get("file"):
             return None
-        path = self.root / str(meta["file"])
+        path = self.resolve_path(meta["file"], label=f"phase {norm!r} file")
         if not path.is_file():
             raise FileNotFoundError(
                 f"edit checkpoint phase {norm!r} is referenced by {self.state_path} but {path} is missing"
@@ -771,7 +823,7 @@ class EditCheckpointStore:
         meta = (state.get("in_progress") or {}).get(norm)
         if not isinstance(meta, dict) or not meta.get("file"):
             return None
-        path = self.root / str(meta["file"])
+        path = self.resolve_path(meta["file"], label=f"progress {norm!r} file")
         if not path.is_file():
             return None
         envelope = read_json(path)
@@ -820,7 +872,7 @@ class EditCheckpointStore:
             meta = phases.pop(phase_id, None)
             removed.append(str(phase_id))
             if isinstance(meta, dict) and meta.get("file"):
-                p = self.root / str(meta["file"])
+                p = self.resolve_path(meta["file"], label=f"phase {phase_id!r} file")
                 if p.exists():
                     try:
                         p.unlink()
@@ -832,7 +884,7 @@ class EditCheckpointStore:
             meta = in_prog.pop(prog_key, None)
             removed.append(f"progress:{prog_key}")
             if isinstance(meta, dict) and meta.get("file"):
-                p = self.root / str(meta["file"])
+                p = self.resolve_path(meta["file"], label=f"progress {prog_key!r} file")
                 if p.exists():
                     try:
                         p.unlink()
@@ -868,7 +920,7 @@ class EditCheckpointStore:
         for phase_id, meta in (state.get("phases") or {}).items():
             if phase_id == "1" or not isinstance(meta, dict) or not meta.get("file"):
                 continue
-            path = self.root / str(meta["file"])
+            path = self.resolve_path(meta["file"], label=f"phase {phase_id!r} file")
             if not path.is_file():
                 continue
             try:
@@ -882,7 +934,7 @@ class EditCheckpointStore:
             for prog_key, meta in (state.get("in_progress") or {}).items():
                 if not isinstance(meta, dict) or not meta.get("file"):
                     continue
-                path = self.root / str(meta["file"])
+                path = self.resolve_path(meta["file"], label=f"progress {prog_key!r} file")
                 if not path.is_file():
                     continue
                 try:
@@ -930,7 +982,11 @@ class EditCheckpointStore:
     ) -> dict[str, Any] | None:
         """Load intra-phase tensors for `progress_key` (preferring the exact versioned `filename`), or None."""
         norm = normalize_phase_name(progress_key)
-        path = (self.root / str(filename)) if filename else (self.root / f"progress-{norm}.safetensors")
+        path = (
+            self.resolve_path(filename, label=f"progress {norm!r} tensors file")
+            if filename
+            else self.resolve_path(f"progress-{norm}.safetensors", label=f"progress {norm!r} tensors file")
+        )
         if not path.is_file():
             return None
         from safetensors.torch import load_file
@@ -969,9 +1025,14 @@ class EditCheckpointStore:
         norm = normalize_phase_name(phase_arg)
         if norm == "latest":
             for ph in reversed(state.get("completed_phases") or []):
+                if not isinstance(ph, str):
+                    raise ValueError(f"invalid checkpoint phase id {ph!r} in {self.state_path}")
+                safe_ph = normalize_phase_name(ph)
+                if safe_ph == "latest":
+                    raise ValueError(f"invalid checkpoint phase id {ph!r} in {self.state_path}")
                 cand = (phases.get(ph) or {}).get("candidate")
                 if isinstance(cand, dict):
-                    return ph, dict(cand)
+                    return safe_ph, dict(cand)
             raise ValueError(f"no completed checkpoint phase in {self.root} carries a candidate edit")
         if norm not in phases:
             available = ", ".join(state.get("completed_phases") or []) or "none"
@@ -1002,17 +1063,23 @@ class EditCheckpointStore:
 
         norm = normalize_phase_name(phase_id)
         target_name = "checkpoint-latest" if self.save_weights_mode == "latest" else f"checkpoint-{norm}"
-        target_dir = self.root / target_name
+        target_dir = self.resolve_path(target_name, label=f"checkpoint weights dir for phase {norm!r}")
         staging_dir = self.root / f".{target_name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
         backup_dir = self.root / f".{target_name}.old.{os.getpid()}.{uuid.uuid4().hex}"
         self.root.mkdir(parents=True, exist_ok=True)
+        saved_ok = False
         try:
             apply_fn()
             info = save_and_verify(model, tokenizer, staging_dir)
             if not info.get("ok"):
                 raise RuntimeError(f"checkpoint weight verification failed for phase {norm!r}: {info}")
+            saved_ok = True
         finally:
-            restore_fn()
+            try:
+                restore_fn()
+            finally:
+                if not saved_ok and staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
         try:
             if target_dir.exists():
                 os.replace(target_dir, backup_dir)

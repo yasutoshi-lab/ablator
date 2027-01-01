@@ -9517,7 +9517,11 @@ def _cmd_edit_body(
         result = restore_result_types(phase4_ready_data.get("result"))
         acq_rel = phase4_ready_data.get("direction_acquired_file")
         if acq_rel:
-            acq_path = checkpoint_store.root / str(acq_rel)
+            try:
+                acq_path = checkpoint_store.resolve_path(acq_rel, label="direction_acquired_file")
+            except ValueError as exc:
+                print(f"REFUSED: checkpoint 4-ready invalid direction_acquired_file: {exc} (issue #1496)", file=sys.stderr)
+                return 2
             if not acq_path.is_file():
                 reason = (
                     f"checkpoint 4-ready references missing acquired direction file {acq_path}; "
@@ -22030,7 +22034,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         )
         return 2
 
-    from .edit.checkpoints import EditCheckpointStore, deserialize_layer_gains
+    from .edit.checkpoints import EditCheckpointStore, deserialize_layer_gains, resolve_contained_path
     from .edit.search import apply_final_edit as _afe
     from .edit.weights import find_edit_modules, layer_count_from
 
@@ -22041,7 +22045,38 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         print(f"REFUSED: --from-checkpoint: {exc} (issue #1383)", file=sys.stderr)
         return 2
 
-    out = Path(args.out) if getattr(args, "out", None) else (store.root / f"checkpoint-{phase_id}")
+    if getattr(args, "out", None):
+        out = Path(args.out)
+    else:
+        try:
+            out = store.resolve_path(f"checkpoint-{phase_id}", label="checkpoint output directory")
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: {exc} (issue #1496)", file=sys.stderr)
+            return 2
+
+    # Fail-closed validation of all checkpoint-relative file paths recorded in state.json before loading weights (#1496).
+    try:
+        store.resolve_path("effective_direction.safetensors", label="effective_direction.safetensors")
+        if cand.get("direction_file"):
+            store.resolve_path(cand["direction_file"], label="candidate direction_file")
+        if cand.get("anchor_file"):
+            store.resolve_path(cand["anchor_file"], label="candidate anchor_file")
+        for stage_list_key in ("stages", "prior_stages"):
+            raw_stages = cand.get(stage_list_key)
+            if isinstance(raw_stages, list):
+                for idx, st in enumerate(raw_stages):
+                    if not isinstance(st, dict):
+                        continue
+                    if st.get("direction_file"):
+                        store.resolve_path(st["direction_file"], label=f"{stage_list_key}[{idx}].direction_file")
+                    if st.get("anchor_file"):
+                        store.resolve_path(st["anchor_file"], label=f"{stage_list_key}[{idx}].anchor_file")
+        tr_arm = cand.get("transplant_arm")
+        if isinstance(tr_arm, dict) and tr_arm.get("tensors_file"):
+            resolve_contained_path(run_dir, tr_arm["tensors_file"], label="transplant_arm.tensors_file")
+    except ValueError as exc:
+        print(f"REFUSED: --from-checkpoint: unsafe path in checkpoint state: {exc} (issue #1496)", file=sys.stderr)
+        return 2
     out_res = out.resolve()
     protected_targets: list[tuple[str, Path]] = [
         ("run_dir", run_dir.resolve()),
@@ -22135,18 +22170,23 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     from safetensors.torch import load_file as _load_st
 
     direction_file_rel = cand.get("direction_file")
-    if direction_file_rel:
-        direction_path = store.root / str(direction_file_rel)
-        if not direction_path.is_file():
-            print(
-                f"REFUSED: checkpoint {phase_id!r} references missing direction file {direction_path} (issue #1383)",
-                file=sys.stderr,
-            )
-            return 2
-    elif (store.root / "effective_direction.safetensors").is_file():
-        direction_path = store.root / "effective_direction.safetensors"
-    else:
-        direction_path = run_dir / "direction" / "direction.safetensors"
+    try:
+        eff_direction_path = store.resolve_path("effective_direction.safetensors", label="effective_direction.safetensors")
+        if direction_file_rel:
+            direction_path = store.resolve_path(direction_file_rel, label="candidate direction_file")
+            if not direction_path.is_file():
+                print(
+                    f"REFUSED: checkpoint {phase_id!r} references missing direction file {direction_path} (issue #1383)",
+                    file=sys.stderr,
+                )
+                return 2
+        elif eff_direction_path.is_file():
+            direction_path = eff_direction_path
+        else:
+            direction_path = run_dir / "direction" / "direction.safetensors"
+    except ValueError as exc:
+        print(f"REFUSED: --from-checkpoint: unsafe direction path: {exc} (issue #1496)", file=sys.stderr)
+        return 2
     if not direction_path.is_file():
         print(f"REFUSED: direction file not found at {direction_path} (issue #1383)", file=sys.stderr)
         return 2
@@ -22160,9 +22200,15 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     anchor_mean = None
     if proj_mode in ("mean_anchored", "orthogonalized"):
         anchor_candidates: list[Path] = []
-        if cand.get("anchor_file"):
-            anchor_candidates.append(store.root / str(cand["anchor_file"]))
-        anchor_candidates.append(store.root / "effective_direction.safetensors")
+        try:
+            if cand.get("anchor_file"):
+                anchor_candidates.append(store.resolve_path(cand["anchor_file"], label="candidate anchor_file"))
+            anchor_candidates.append(
+                store.resolve_path("effective_direction.safetensors", label="effective_direction.safetensors")
+            )
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: unsafe anchor path: {exc} (issue #1496)", file=sys.stderr)
+            return 2
         anchor_candidates.append(run_dir / "edit" / "anchor_mean.safetensors")
         anchor_candidates.append(run_dir / "direction" / "anchor_mean.safetensors")
         for ap in anchor_candidates:
@@ -22240,8 +22286,9 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     def _build_input_alphas(a_in_val: float | None, excl_layers: list[int]) -> dict[int, float] | None:
         if target_has_input_side(targets) and a_in_val is not None:
             skip_s = set(excl_layers)
+            # Unscaled per-layer strength: `apply_final_edit` multiplies by `kernel[layer]` once (issue #1496).
             return {
-                layer: float(a_in_val) * float(kernel[layer].item())
+                layer: float(a_in_val)
                 for layer in range(num_layers) if layer not in skip_s
             }
         return None
@@ -22256,7 +22303,15 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         st_lg = deserialize_layer_gains(stage.get("layer_gains"))
         st_dir = direction
         if stage.get("direction_file"):
-            st_dir_path = store.root / str(stage["direction_file"])
+            try:
+                st_dir_path = store.resolve_path(stage["direction_file"], label="stage direction_file")
+            except ValueError as exc:
+                print(
+                    f"REFUSED: stage {stage.get('role')!r} in checkpoint {phase_id!r} has unsafe direction_file: "
+                    f"{exc} (issue #1496)",
+                    file=sys.stderr,
+                )
+                return False
             if not st_dir_path.is_file():
                 print(
                     f"REFUSED: stage {stage.get('role')!r} in checkpoint {phase_id!r} references missing "
@@ -22268,6 +22323,38 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         elif st_dir.dim() == 2 and stage.get("rows") is not None and not st_rbl:
             r0, r1 = int(stage["rows"][0]), int(stage["rows"][1])
             st_dir = st_dir[r0:r1]
+        st_anchor = anchor_mean if proj_mode == "mean_anchored" else None
+        if stage.get("anchor_file"):
+            try:
+                st_anchor_path = store.resolve_path(stage["anchor_file"], label="stage anchor_file")
+            except ValueError as exc:
+                print(
+                    f"REFUSED: stage {stage.get('role')!r} in checkpoint {phase_id!r} has unsafe anchor_file: "
+                    f"{exc} (issue #1496)",
+                    file=sys.stderr,
+                )
+                return False
+            if proj_mode == "mean_anchored":
+                if not st_anchor_path.is_file():
+                    print(
+                        f"REFUSED: stage {stage.get('role')!r} in checkpoint {phase_id!r} references missing "
+                        f"anchor file {st_anchor_path} (issue #1496)",
+                        file=sys.stderr,
+                    )
+                    return False
+                st_anchor_tensors = _load_st(str(st_anchor_path))
+                st_anchor = None
+                for key in ("anchor_mean", "harmless_means", "mu_safe"):
+                    if key in st_anchor_tensors:
+                        st_anchor = st_anchor_tensors[key]
+                        break
+                if st_anchor is None:
+                    print(
+                        f"REFUSED: stage {stage.get('role')!r} anchor file {st_anchor_path} missing anchor tensor "
+                        "(issue #1496)",
+                        file=sys.stderr,
+                    )
+                    return False
         _afe(
             model,
             st_dir,
@@ -22280,7 +22367,7 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
             excluded=st_excl,
             rows_by_layer=st_rbl,
             projection_mode=proj_mode,
-            anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
+            anchor_mean=st_anchor,
             layer_gains=st_lg,
             **_post_norm_kwargs_from_edit_cfg(cand, legacy_missing_mode="exact"),
         )
