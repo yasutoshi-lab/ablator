@@ -281,9 +281,9 @@ def test_run_sh_default_85pct_parent_clamping_and_env_isolation(tmp_path):
 
 
 def test_run_sh_in_place_enforcement_and_caller_cgroup_escape_guard(tmp_path):
-    # 1. Caller cgroup ALREADY enforces memory.max <= 85% of host MemTotal and memory.swap.max == 0 -> default run.sh
-    #    invocation (no --ram-limit needed) adopts the outer limit in-place without systemd-run (Codex R3 P1).
-    env_in, sd_in, calls_in, _ = _setup_synthetic_cgroup(
+    # 1. Caller cgroup ALREADY enforces memory.max <= target and memory.swap.max == 0 (explicit --ram-limit 32G
+    #    matching outer 32 GiB scope) -> stays in-place without systemd-run.
+    env_in, sd_in, _, _ = _setup_synthetic_cgroup(
         tmp_path / "in_place",
         mem_total_gib=64,
         caller_rel_path="/system.slice/worker.service",
@@ -292,25 +292,25 @@ def test_run_sh_in_place_enforcement_and_caller_cgroup_escape_guard(tmp_path):
         systemd_run_present=False,
     )
     p_in = _run_sh(
-        MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "in_place"), env=env_in
+        MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "in_place"), "--ram-limit", "32G", env=env_in
     )
     assert p_in.returncode == 0, p_in.stdout + p_in.stderr
     assert "enforced in-place" in p_in.stdout
-    assert f"ram_bytes={32 * GIB}|ram_src=in-place(parent-cgroup)|" in calls_in.read_text(encoding="utf-8")
     assert not sd_in.exists()
 
-    # 2. Caller is inside a separately memory-limited non-shared service/scope whose limit is looser than target ->
-    #    refuses to escape into a sibling user scope (Codex P1, Claude P1 #2).
+    # 2. Default 85% inside a limited non-slice caller cgroup (32 GiB -> target 27.2 GiB < 32 GiB, even with
+    #    swap=0) must NOT silently consume 100% of the parent cgroup or escape to a sibling scope (Codex R4 P1).
     env_esc, sd_esc, _, _ = _setup_synthetic_cgroup(
         tmp_path / "escape",
         mem_total_gib=64,
         caller_rel_path="/system.slice/worker.service",
         caller_leaf_max_gib=32,
-        caller_leaf_swap_max="max",
+        caller_leaf_swap_max="0",
     )
     p_esc = _run_sh(MODEL, "--only", "report", "--run-dir", _records_dir(tmp_path / "escape"), env=env_esc)
     assert p_esc.returncode == 1, p_esc.stdout + p_esc.stderr
     assert "sibling scope outside it" in p_esc.stderr
+    assert f"--ram-limit {32 * GIB}B" in p_esc.stderr
     assert not sd_esc.exists()
 
     # 3. --dry-run NEVER invokes systemd-run (Claude P2 #10).

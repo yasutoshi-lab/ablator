@@ -1239,7 +1239,7 @@ ram_probe_cgroup_v2() {
     return 1
   fi
   if [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
-    RAM_PROBE_ERROR="caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B; systemd-run --user --scope would create a sibling scope outside it. Apply MemoryMax + MemorySwapMax=0 on the outer scope/service (to run in-place), run inside a systemd .slice, or pass --no-ram-limit"
+    RAM_PROBE_ERROR="caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
     return 1
   fi
   ram_ensure_user_bus
@@ -1619,18 +1619,10 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
     fi
 
     # If the caller's existing cgroup v2 hierarchy ALREADY enforces memory.max <= target and swap=0 (e.g. an outer
-    # systemd-run scope/service or container cgroup), stay in-place instead of moving to a sibling scope (Codex P1,
-    # Claude P1 #2). Under the default 85% mode, an outer cgroup that already enforces memory.max <= 85% of host
-    # MemTotal (and swap=0 when swap is disallowed) is also adopted in-place so documented outer-scope runs work
-    # without escaping (Codex R3 P1).
-    _host_default_85="$(awk -v tot="$RAM_HOST_TOTAL_BYTES" 'BEGIN { b = int((tot * 85.0 / 100.0) / 4096.0) * 4096; printf "%.0f\n", (b > 0 ? b : 4096) }')"
+    # systemd-run scope/service or container cgroup matching --ram-limit), stay in-place instead of moving to a
+    # sibling scope (Codex P1, Claude P1 #2). Always preserve the requested limit (e.g. 85% of parent cgroup,
+    # reserving 15% headroom; Codex R4 P1).
     if ram_cgroup_v2_ready && ram_verify_active_cgroup "$RAM_LIMIT_BYTES" "$ALLOW_RAM_SWAP"; then
-      RAM_IN_PLACE=1
-    elif [ "$RAM_LIMIT_MODE" = "default" ] && [ -n "$RAM_PARENT_CGROUP_MAX_BYTES" ] \
-        && awk -v p="$RAM_PARENT_CGROUP_MAX_BYTES" -v h85="$_host_default_85" 'BEGIN { exit (p + 0 > 0 && p + 0 <= h85 + 4096) ? 0 : 1 }' \
-        && ram_cgroup_v2_ready && ram_verify_active_cgroup "$RAM_PARENT_CGROUP_MAX_BYTES" "$ALLOW_RAM_SWAP"; then
-      RAM_LIMIT_BYTES="$RAM_PARENT_CGROUP_MAX_BYTES"
-      RAM_LIMIT_SOURCE="in-place(parent-cgroup)"
       RAM_IN_PLACE=1
     else
       RAM_ACTIVE_CGROUP_DIR=""
@@ -1648,7 +1640,7 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
         exit 1
       fi
       if [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
-        ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B; systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Apply MemoryMax + MemorySwapMax=0 directly on the outer scope/service (so run.sh enforces in-place), run inside a systemd .slice, or pass --no-ram-limit"
+        ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
         exit 1
       fi
       ram_ensure_user_bus
@@ -1840,7 +1832,7 @@ if [ "$RAM_LIMIT_ENABLED" = 1 ]; then
       ram_print_cgroup_required_error "cgroup v2 unified hierarchy with memory controller is not mounted at ${RAM_CGROUP_ROOT}"
       FAILED=1
     elif [ -n "$RAM_ESCAPE_MEMORY_DIR" ]; then
-      ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B; systemd-run --user --scope would create a sibling scope outside it"
+      ram_print_cgroup_required_error "caller cgroup ${RAM_ESCAPE_MEMORY_DIR} enforces memory.max=${RAM_ESCAPE_MEMORY_MAX} B (target is ${RAM_LIMIT_BYTES} B); systemd-run --user --scope would create a sibling scope outside it and escape its aggregate memory limit. Run inside a systemd .slice, pass --ram-limit ${RAM_ESCAPE_MEMORY_MAX}B to adopt the outer limit in-place (when it sets MemorySwapMax=0), or pass --no-ram-limit"
       FAILED=1
     elif ! command -v systemd-run > /dev/null 2>&1; then
       ram_print_cgroup_required_error "'systemd-run' is not installed or not on PATH"
@@ -2935,6 +2927,7 @@ run_phase_command() {
   ) < /dev/null &
   ACTIVE_PHASE_PID=$!
   set +m
+  [ -n "$INTERRUPTED_SIGNAL" ] && _forward_runner_signal "$INTERRUPTED_SIGNAL"
   local _rc=0
   while true; do
     wait "$ACTIVE_PHASE_PID" && { _rc=0; break; } || _rc=$?
@@ -2983,6 +2976,7 @@ turn_the_offload_on() {
   ) < /dev/null > "$_oom_out_file" &
   ACTIVE_PHASE_PID=$!
   set +m
+  [ -n "$INTERRUPTED_SIGNAL" ] && _forward_runner_signal "$INTERRUPTED_SIGNAL"
   while true; do
     wait "$ACTIVE_PHASE_PID" && { _oom_rc=0; break; } || _oom_rc=$?
     if kill -0 "$ACTIVE_PHASE_PID" 2>/dev/null; then
