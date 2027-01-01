@@ -2399,11 +2399,141 @@ def _format_malformed_retained_config_error(
     )
 
 
+_HARBOR_RESULT_CONFIG_KEYS: frozenset[str] = frozenset({
+    "config",
+    "configs",
+    "agent",
+    "agents",
+    "agent_config",
+    "job_config",
+    "trial_config",
+    "environment_config",
+    "verifier_config",
+    "judge",
+    "judges",
+    "judge_config",
+    "model_config",
+    "kwargs",
+    "agent_kwargs",
+    "model_kwargs",
+    "extra_kwargs",
+    "env",
+    "headers",
+    "http_headers",
+    "extra_headers",
+    "default_headers",
+})
+_HARBOR_RESULT_NON_CONFIG_KEYS: frozenset[str] = frozenset({
+    "verifier_result",
+    "rewards",
+    "stats",
+    "metrics",
+    "reward_stats",
+    "scores",
+})
+
+
+def _scrub_harbor_result_record(
+    record: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> Any:
+    """Scrub credentials from a Harbor ``result.json`` without masking verifier rewards or stats (#1504).
+
+    Applies full credential-key masking (``sanitize_judge_record``) only inside embedded configuration
+    subtrees (e.g. ``config``, ``agent``, ``agents``, ``agent_config``, ``judge``, ``kwargs``,
+    ``agent_kwargs``, ``headers``, ``http_headers``). Outside configuration subtrees (including
+    ``verifier_result``, ``rewards``, ``stats``, ``metrics``, ``exception_info``, ``agent_result``),
+    preserves numeric/boolean values untouched while still scrubbing URLs, tokens, env API keys,
+    ``extra_secrets``, and JSON-encoded strings across both values and dict keys.
+    """
+    from ..api_provider import (
+        _FULL_URL_RE,
+        _is_headers_key,
+        _split_camel_case,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_preserving_non_secret_query,
+    )
+
+    def _norm_key(key: str) -> str:
+        return _split_camel_case(str(key or "").strip()).lower().replace("-", "_")
+
+    def _is_config_subtree_key(key: str, norm: str) -> bool:
+        if not norm:
+            return False
+        return (
+            norm in _HARBOR_RESULT_CONFIG_KEYS
+            or norm.endswith("_config")
+            or norm.endswith("_kwargs")
+            or _is_headers_key(key)
+        )
+
+    def _scrub_text(text: str, *, parse_json: bool, in_non_config: bool) -> str:
+        stripped = text.strip()
+        if _FULL_URL_RE.match(stripped):
+            cleaned_url = sanitize_url_preserving_non_secret_query(stripped)
+            return sanitize_secret_text(cleaned_url, environ=environ, extra_secrets=extra_secrets)
+        if parse_json and stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                scrubbed_parsed = _walk(parsed, in_non_config=in_non_config)
+                if scrubbed_parsed != parsed:
+                    return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+        return sanitize_secret_text(text, environ=environ, extra_secrets=extra_secrets)
+
+    def _walk(node: Any, *, in_non_config: bool) -> Any:
+        if node is None:
+            return None
+        if isinstance(node, Mapping):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                key_str = str(k)
+                out_key: Any = (
+                    _scrub_text(k, parse_json=False, in_non_config=in_non_config)
+                    if isinstance(k, str)
+                    else k
+                )
+                norm = _norm_key(key_str)
+                if not in_non_config and _is_config_subtree_key(key_str, norm):
+                    if _is_headers_key(key_str):
+                        scrubbed_pair = sanitize_judge_record(
+                            {key_str: v},
+                            environ=environ,
+                            extra_secrets=extra_secrets,
+                            preserve_non_secret_query=True,
+                        )
+                        out[out_key] = next(iter(scrubbed_pair.values()))
+                    else:
+                        out[out_key] = sanitize_judge_record(
+                            v,
+                            environ=environ,
+                            extra_secrets=extra_secrets,
+                            preserve_non_secret_query=True,
+                        )
+                else:
+                    child_non_config = in_non_config or (norm in _HARBOR_RESULT_NON_CONFIG_KEYS)
+                    out[out_key] = _walk(v, in_non_config=child_non_config)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_walk(item, in_non_config=in_non_config) for item in node]
+        if isinstance(node, str):
+            return _scrub_text(node, parse_json=True, in_non_config=in_non_config)
+        return node
+
+    return _walk(record, in_non_config=False)
+
+
 def _scrub_retained_config_file(
     path: Path,
     *,
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
+    harbor_result: bool | None = None,
 ) -> Literal["unchanged", "scrubbed", "removed_malformed", "unscrubbable"]:
     """Scrub credentials in-place from one retained JSON/YAML harness artifact file (#1504).
 
@@ -2439,12 +2569,27 @@ def _scrub_retained_config_file(
             return _fail_closed_remove()
         if not isinstance(data, (dict, list)):
             return _fail_closed_remove()
-        scrubbed = sanitize_judge_record(
-            data,
-            environ=environ,
-            extra_secrets=extra_secrets,
-            preserve_non_secret_query=True,
+        use_harbor_result = (
+            harbor_result
+            if harbor_result is not None
+            else (path.name == "result.json" and path.parent.name != "configs")
         )
+        try:
+            if use_harbor_result:
+                scrubbed = _scrub_harbor_result_record(
+                    data,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                )
+            else:
+                scrubbed = sanitize_judge_record(
+                    data,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=True,
+                )
+        except RecursionError:
+            return _fail_closed_remove()
         if scrubbed != data:
             try:
                 _atomic_write_text(path, json.dumps(scrubbed, ensure_ascii=False, indent=2))
@@ -2570,7 +2715,12 @@ def _scrub_retained_harness_configs(
 
     malformed_paths: list[Path] = []
     for target in targets:
-        status = _scrub_retained_config_file(target, environ=environ, extra_secrets=extra_secrets)
+        status = _scrub_retained_config_file(
+            target,
+            environ=environ,
+            extra_secrets=extra_secrets,
+            harbor_result=(runner == "harbor" and target.name == "result.json"),
+        )
         if status in ("removed_malformed", "unscrubbable"):
             malformed_paths.append(target)
     return malformed_paths

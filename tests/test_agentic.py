@@ -1799,3 +1799,219 @@ def test_run_agentic_fails_closed_on_malformed_retained_configs(monkeypatch, tmp
         else:
             assert "evalscope failed (exit 1)" in err
             assert "evalscope crashed" in err
+
+
+def test_harbor_result_scrubbing_preserves_pass_rewards_and_scrubs_embedded_credentials(
+    monkeypatch, tmp_path: Path,
+):
+    """Issue #1504 round 10: scrubbing Harbor result.json preserves numeric verifier rewards named
+    `pass` (and job stats/reward_stats) so trial classification and scoring stay intact, while
+    still scrubbing embedded config subtrees, headers, URLs, and credential strings."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "1.0.0", "command": name, "read_from": "test"},
+    )
+
+    live_ep = (
+        "https://alice:epsecret123@example.openai.azure.com/v1"
+        "?api-version=2024-10-01&api_key=secret%2Dvalue"
+    )
+    sanitized_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    agent_kwargs = {"api_key": "kw-secret", "pass": "pw-secret"}
+    stamp = "2026-12-24__10-00-00"
+    out_dir = tmp_path / "harbor_pass_rewards"
+    server = {"model_id": "fixture", "args": [], "model": "fixture", "revision": None, "model_path": None}
+
+    def fake_harbor(cmd, **kwargs):
+        jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+        job = jobs / stamp
+        job.mkdir(parents=True, exist_ok=True)
+        model_id = cmd[cmd.index("--model") + 1]
+        base_url = cmd[cmd.index("--base-url") + 1]
+        (job / "config.json").write_text(
+            json.dumps({
+                "job_name": stamp,
+                "n_samples": 1,
+                "n_concurrent_trials": 2,
+                "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                "environment": {"type": "docker"},
+                "agents": [{
+                    "name": "terminus-2",
+                    "model_name": model_id,
+                    "base_url": base_url,
+                    "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                    "kwargs": dict(agent_kwargs),
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (job / "result.json").write_text(
+            json.dumps({
+                "n_total_trials": 2,
+                "stats": {
+                    "evals": {
+                        "tb": {
+                            "n_trials": 2,
+                            "metrics": [{"pass": 0.5}],
+                            "reward_stats": {
+                                "pass": {
+                                    "1.0": ["task_0__trial1"],
+                                    "0.0": ["task_1__trial1"],
+                                }
+                            },
+                            "exception_stats": {
+                                f"Warning contacting {base_url}": ["task_1__trial1"],
+                            },
+                        }
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        t0 = job / "task_0__trial1"
+        t0.mkdir(parents=True, exist_ok=True)
+        (t0 / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_0__trial1",
+                "task_name": "task_0",
+                "reward_valid": True,
+                "config": {
+                    "agent": {
+                        "name": "terminus-2",
+                        "base_url": base_url,
+                        "kwargs": {
+                            "api_key": "kw-secret",
+                            "pass": "pw-secret",
+                            "headers": {"X-Custom": "hdr-secret"},
+                        },
+                    }
+                },
+                "headers": {"X-Top-Header": "top-hdr-secret"},
+                "agent_info": {
+                    "name": "terminus-2",
+                    "version": "2.1.0",
+                    "endpoint": base_url,
+                },
+                "verifier_result": {"rewards": {"pass": 1}},
+                "exception_info": {
+                    "exception_type": None,
+                    "exception_message": f"retry warning for {base_url} (user alice, kw-secret, pw-secret)",
+                },
+            }),
+            encoding="utf-8",
+        )
+        t1 = job / "task_1__trial1"
+        t1.mkdir(parents=True, exist_ok=True)
+        (t1 / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_1__trial1",
+                "task_name": "task_1",
+                "reward_valid": True,
+                "config": {
+                    "agent": {
+                        "name": "terminus-2",
+                        "base_url": base_url,
+                        "kwargs": {"api_key": "kw-secret", "pass": "pw-secret"},
+                    }
+                },
+                "agent_info": {"name": "terminus-2", "version": "2.1.0"},
+                "verifier_result": {"rewards": {"pass": 0}},
+                "exception_info": {
+                    "exception_type": None,
+                    "exception_message": json.dumps({
+                        "note": base_url,
+                        "verifier_result": {"rewards": {"pass": 0}},
+                    }),
+                },
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    res = cap_mod.run_agentic(
+        "harbor",
+        live_ep,
+        out_dir,
+        tasks=["terminal_bench"],
+        model_name="fixture",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=2,
+        agent_kwargs=agent_kwargs,
+        server=server,
+        run=fake_harbor,
+    )
+
+    job_dir = out_dir / stamp
+    job_res = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+    t0_res = json.loads((job_dir / "task_0__trial1" / "result.json").read_text(encoding="utf-8"))
+    t1_res = json.loads((job_dir / "task_1__trial1" / "result.json").read_text(encoding="utf-8"))
+
+    # 1. Verifier rewards named `pass` and job stats stay numeric/intact so classification & scoring work.
+    assert t0_res["verifier_result"]["rewards"]["pass"] == 1
+    assert type(t0_res["verifier_result"]["rewards"]["pass"]) is int
+    assert t1_res["verifier_result"]["rewards"]["pass"] == 0
+    assert type(t1_res["verifier_result"]["rewards"]["pass"]) is int
+    assert job_res["stats"]["evals"]["tb"]["metrics"] == [{"pass": 0.5}]
+    assert job_res["stats"]["evals"]["tb"]["reward_stats"]["pass"] == {
+        "1.0": ["task_0__trial1"],
+        "0.0": ["task_1__trial1"],
+    }
+
+    trials_by_task = cap_mod.trial_results(out_dir, "terminal_bench")
+    assert trials_by_task["task_0"]["trials"][0]["status"] == "passed"
+    assert trials_by_task["task_0"]["usable"] is True
+    assert trials_by_task["task_0"]["correct"] == 1.0
+    assert trials_by_task["task_1"]["trials"][0]["status"] == "failed"
+    assert trials_by_task["task_1"]["usable"] is True
+    assert trials_by_task["task_1"]["correct"] == 0.0
+    assert res["checks"]["terminal_bench"]["readable"] == 2
+    assert res["checks"]["terminal_bench"]["not_read"] == {}
+    tb_metrics = {m["name"]: m for m in res["scores"]["terminal_bench"]["metrics"]}
+    assert tb_metrics["mean_reward"]["score"] == 0.5
+    assert tb_metrics["mean_reward"]["num"] == 2
+
+    # 2. Embedded config subtrees, headers, URLs, exception_info, and dict keys are still scrubbed.
+    assert t0_res["config"]["agent"]["base_url"] == sanitized_ep
+    assert t0_res["config"]["agent"]["kwargs"]["api_key"] == "[REDACTED]"
+    assert t0_res["config"]["agent"]["kwargs"]["pass"] == "[REDACTED]"
+    assert t0_res["config"]["agent"]["kwargs"]["headers"] == {"X-Custom": "[REDACTED]"}
+    assert t0_res["headers"] == {"X-Top-Header": "[REDACTED]"}
+    assert t0_res["agent_info"]["endpoint"] == sanitized_ep
+    assert json.loads(t1_res["exception_info"]["exception_message"]) == {
+        "note": sanitized_ep,
+        "verifier_result": {"rewards": {"pass": 0}},
+    }
+
+    leaked_tokens = (
+        "alice:epsecret123",
+        "alice",
+        "epsecret123",
+        "secret%2Dvalue",
+        "secret-value",
+        "kw-secret",
+        "pw-secret",
+        "hdr-secret",
+        "top-hdr-secret",
+    )
+    for retained in sorted(out_dir.rglob("*.json")):
+        blob = retained.read_text(encoding="utf-8")
+        for tok in leaked_tokens:
+            assert tok not in blob, f"secret {tok!r} leaked into {retained}"
+
+    # 3. EvalScope configs/result.json (same filename under configs/) still uses full config masking.
+    es_root = tmp_path / "evalscope_cfg_result"
+    es_cfg = es_root / "configs" / "result.json"
+    es_cfg.parent.mkdir(parents=True, exist_ok=True)
+    es_cfg.write_text(json.dumps({"pass": "es-pw-secret", "api_key": "es-key-secret"}), encoding="utf-8")
+    assert cap_mod._scrub_retained_harness_configs(es_root, runner="evalscope") == []
+    assert json.loads(es_cfg.read_text(encoding="utf-8")) == {
+        "pass": "[REDACTED]",
+        "api_key": "[REDACTED]",
+    }
