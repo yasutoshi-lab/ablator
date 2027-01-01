@@ -376,7 +376,7 @@ def _ram_limit_snapshot() -> dict[str, Any]:
 
 
 def _batch_size_fallback_snapshot(step: str) -> dict[str, Any] | None:
-    from .cuda_oom import batch_size_fallback_info
+    from .event_log import batch_size_fallback_info
 
     return batch_size_fallback_info(step)
 

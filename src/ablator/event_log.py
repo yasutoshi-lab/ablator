@@ -480,8 +480,6 @@ class StepEventLogger:
         return self._emit(event, fields)
 
     def _with_batch_fallback_fields(self, fields: dict[str, Any]) -> dict[str, Any]:
-        from .cuda_oom import batch_size_fallback_info
-
         fb = batch_size_fallback_info(self.step)
         if fb is not None:
             fields.setdefault("batch_size_fallback", fb)
@@ -489,9 +487,13 @@ class StepEventLogger:
         return fields
 
     def start(self, **fields: Any) -> dict[str, Any] | None:
+        if not self.enabled or self.path is None:
+            return None
         return self._emit("start", self._with_batch_fallback_fields(dict(fields)))
 
     def done(self, **fields: Any) -> dict[str, Any] | None:
+        if not self.enabled or self.path is None:
+            return None
         return self._emit("done", self._with_batch_fallback_fields(dict(fields)), default_duration_to_elapsed=True)
 
     def refused(self, reason: str | None = None, **fields: Any) -> dict[str, Any] | None:
@@ -500,12 +502,73 @@ class StepEventLogger:
         return self._emit("refused", fields, default_duration_to_elapsed=True)
 
     def error(self, err: BaseException | str | None = None, **fields: Any) -> dict[str, Any] | None:
+        if not self.enabled or self.path is None:
+            return None
         if isinstance(err, BaseException):
             fields.setdefault("error_type", type(err).__name__)
             fields.setdefault("reason", str(err))
         elif err is not None:
             fields.setdefault("reason", str(err))
         return self._emit("error", self._with_batch_fallback_fields(dict(fields)), default_duration_to_elapsed=True)
+
+
+# Internal env vars propagated by run.sh during batch-size shrink fallback (issue #1492).
+# Kept in event_log.py (stdlib-only) so StepEventLogger and timing.py do not pull in torch.
+BATCH_SIZE_FALLBACK_PHASE_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_PHASE"
+BATCH_SIZE_FALLBACK_INITIAL_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_INITIAL"
+BATCH_SIZE_FALLBACK_CURRENT_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_CURRENT"
+BATCH_SIZE_FALLBACK_HISTORY_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_HISTORY"
+BATCH_SIZE_FALLBACK_RETRIES_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_RETRIES"
+
+
+def _parse_pos_int_env(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def batch_size_fallback_info(step: str | None = None) -> dict[str, Any] | None:
+    """Structured batch-size shrink fallback state propagated by `run.sh`, or None when inactive (issue #1492)."""
+    retries = _parse_pos_int_env(BATCH_SIZE_FALLBACK_RETRIES_ENV)
+    if retries is None:
+        return None
+    phase = (os.environ.get(BATCH_SIZE_FALLBACK_PHASE_ENV) or "").strip() or None
+    if step is not None and phase is not None and phase != str(step).strip():
+        return None
+    initial = _parse_pos_int_env(BATCH_SIZE_FALLBACK_INITIAL_ENV)
+    current = _parse_pos_int_env(BATCH_SIZE_FALLBACK_CURRENT_ENV)
+    if initial is None or current is None:
+        return None
+    history_raw = (os.environ.get(BATCH_SIZE_FALLBACK_HISTORY_ENV) or "").strip()
+    history: list[int] = []
+    if history_raw:
+        for tok in history_raw.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                val = int(tok)
+            except ValueError:
+                history = []
+                break
+            if val <= 0:
+                history = []
+                break
+            history.append(val)
+    if not history:
+        history = [initial, current] if initial != current else [current]
+    return {
+        "phase": phase,
+        "initial_batch_size": initial,
+        "final_batch_size": current,
+        "history": history,
+        "retries": retries,
+    }
 
 
 HARDWARE_LOG_STEP = "hardware"

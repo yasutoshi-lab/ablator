@@ -6135,12 +6135,21 @@ class StrengthSearch:
                     val = (scores, dict(raw_stop) if isinstance(raw_stop, dict) else raw_stop)
                 base_readings.values[key_t] = val
                 # Alias capability_scores under the current self.batch_size when resuming after a batch-size shrink
-                # fallback (#1383, #1492) so BaseReplay.value() never fails with BaseNotRead on batch-size change.
+                # fallback (#1383, #1492) so BaseReplay.value() never fails with BaseNotRead on batch-size change,
+                # and record the original base measurement batch size transparently (Claude R1 P2 #2).
                 if key_t and key_t[0] == "capability_scores" and len(key_t) in (5, 6):
                     cur_bs_repr = repr(self.batch_size)
                     if key_t[4] != cur_bs_repr:
                         aliased = key_t[:4] + (cur_bs_repr,) + key_t[5:]
                         base_readings.values.setdefault(aliased, val)
+                        if hasattr(base_readings, "source_batch_sizes"):
+                            try:
+                                orig_bs = int(key_t[4])
+                            except (TypeError, ValueError):
+                                orig_bs = None
+                            if orig_bs is not None and orig_bs > 0:
+                                mode_suffix = f":{key_t[5]}" if len(key_t) == 6 else ""
+                                base_readings.source_batch_sizes[f"capability_scores{mode_suffix}"] = orig_bs
             if isinstance(data.get("base_readings_by_mode"), dict) and hasattr(base_readings, "by_mode"):
                 base_readings.by_mode.update(
                     {str(k): dict(v) for k, v in data["base_readings_by_mode"].items() if isinstance(v, dict)}

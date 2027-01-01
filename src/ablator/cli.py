@@ -9330,6 +9330,13 @@ def _cmd_edit_body(
                 print(f"REFUSED: {reason}", file=sys.stderr)
                 return 2
             checkpoint_resuming = True
+            if getattr(args, "trial_batch_size", None) is None and isinstance(gen_record.get("used"), int):
+                pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(int(gen_record["used"]))
+                if pruned_cp:
+                    print(
+                        f"cleared trial checkpoints measured at incompatible batch_size (> {gen_record['used']}): "
+                        f"{pruned_cp}; preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492)"
+                    )
             print(
                 f"resuming edit from checkpoints in {checkpoint_store.root}: "
                 f"completed phases={checkpoint_store.completed_phases()} (issue #1383)"
@@ -33774,8 +33781,10 @@ def main(argv: list[str] | None = None) -> int:
         from .cuda_oom import (
             EXIT_CUDA_OOM,
             EXIT_RAM_LIMIT_EXCEEDED,
+            OOM_STAGE_FILE_ENV,
             caused_by_cuda_oom,
             find_ram_limit_exceeded,
+            oom_stage_of,
             phase_cannot_restart,
             reset_phase_cannot_restart,
         )
@@ -33801,6 +33810,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc} (phase cannot be restarted: {cannot})",
                       file=sys.stderr)
                 return 1
+            # Report the failing stage (model_load / batch_search / inference) to run.sh so batch-size halving is
+            # skipped when OOM occurred during model weight loading or auto search (issue #1492, Claude R1 P2 #3).
+            stage_file = (os.environ.get(OOM_STAGE_FILE_ENV) or "").strip()
+            if stage_file:
+                stage = oom_stage_of(exc) or "inference"
+                try:
+                    with open(stage_file, "w", encoding="utf-8") as fh:
+                        fh.write(f"{stage}\n")
+                except OSError:
+                    pass
             # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
             # (issue #1349).
             print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)

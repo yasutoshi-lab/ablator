@@ -44,11 +44,20 @@ RAM_ALLOW_SWAP_ENV = "ABULATOR_ALLOW_RAM_SWAP"
 RAM_SWAP_ALLOWED_ENV = "ABULATOR_RAM_SWAP_ALLOWED"
 NO_RAM_LIMIT_ENV = "ABULATOR_NO_RAM_LIMIT"
 # Set by run.sh when a phase retries with a halved --batch-size after CUDA OOM under RAM offload (issue #1492).
-BATCH_SIZE_FALLBACK_PHASE_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_PHASE"
-BATCH_SIZE_FALLBACK_INITIAL_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_INITIAL"
-BATCH_SIZE_FALLBACK_CURRENT_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_CURRENT"
-BATCH_SIZE_FALLBACK_HISTORY_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_HISTORY"
-BATCH_SIZE_FALLBACK_RETRIES_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_RETRIES"
+# Re-exported from event_log.py so torch-free loggers can read them without importing torch.
+from .event_log import (
+    BATCH_SIZE_FALLBACK_CURRENT_ENV,
+    BATCH_SIZE_FALLBACK_HISTORY_ENV,
+    BATCH_SIZE_FALLBACK_INITIAL_ENV,
+    BATCH_SIZE_FALLBACK_PHASE_ENV,
+    BATCH_SIZE_FALLBACK_RETRIES_ENV,
+    batch_size_fallback_info,
+)
+
+# Set by run.sh while fallback is armed: cli.main() writes the OOM stage (`model_load`, `batch_search`, or
+# `inference`) here before exiting with EXIT_CUDA_OOM so run.sh skips pointless --batch-size halving when OOM
+# happened during model loading rather than batched inference (issue #1492, Claude R1 P2 #3).
+OOM_STAGE_FILE_ENV = "ABULATOR_OOM_STAGE_FILE"
 
 # Working buffer overhead added on top of offloaded weights when pre-checking against the RAM limit (issue #1488):
 # accounts for staging buffers, pinned host allocator power-of-2 rounding, and Python/PyTorch host runtime overhead.
@@ -140,43 +149,29 @@ def offload_fallback_reason() -> str | None:
     return (os.environ.get(FALLBACK_ENV) or "").strip() or None
 
 
-def batch_size_fallback_info(step: str | None = None) -> dict[str, Any] | None:
-    """Structured batch-size shrink fallback state propagated by `run.sh`, or None when inactive (issue #1492)."""
-    retries = _parse_positive_int_env(BATCH_SIZE_FALLBACK_RETRIES_ENV)
-    if retries is None:
-        return None
-    phase = (os.environ.get(BATCH_SIZE_FALLBACK_PHASE_ENV) or "").strip() or None
-    if step is not None and phase is not None and phase != str(step).strip():
-        return None
-    initial = _parse_positive_int_env(BATCH_SIZE_FALLBACK_INITIAL_ENV)
-    current = _parse_positive_int_env(BATCH_SIZE_FALLBACK_CURRENT_ENV)
-    if initial is None or current is None:
-        return None
-    history_raw = (os.environ.get(BATCH_SIZE_FALLBACK_HISTORY_ENV) or "").strip()
-    history: list[int] = []
-    if history_raw:
-        for tok in history_raw.split(","):
-            tok = tok.strip()
-            if not tok:
-                continue
-            try:
-                val = int(tok)
-            except ValueError:
-                history = []
-                break
-            if val <= 0:
-                history = []
-                break
-            history.append(val)
-    if not history:
-        history = [initial, current] if initial != current else [current]
-    return {
-        "phase": phase,
-        "initial_batch_size": initial,
-        "final_batch_size": current,
-        "history": history,
-        "retries": retries,
-    }
+def tag_oom_stage(exc: BaseException, stage: str) -> None:
+    """Attach the failing execution stage (`model_load` / `batch_search` / `inference`) to an OOM exception (#1492)."""
+    try:
+        setattr(exc, "_ablator_oom_stage", str(stage))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def oom_stage_of(exc: BaseException | None) -> str | None:
+    """Inspect `exc`'s cause/context chain for a tagged OOM stage (`model_load`, `batch_search`, or None; #1492)."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        tagged = getattr(cur, "_ablator_oom_stage", None)
+        if isinstance(tagged, str) and tagged.strip():
+            return tagged.strip()
+        if isinstance(cur, GpuOnlyLoadDoesNotFit):
+            return "model_load"
+        if isinstance(cur, BatchSearchOutOfMemory):
+            return "batch_search"
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return None
 
 
 def _parse_positive_int_env(name: str) -> int | None:
@@ -1086,6 +1081,10 @@ def load_checked(load, gpu_only: bool):
                 f"the weights did not fit in GPU + CPU memory and would spill to disk ({NO_DISK_OFFLOAD_ENV}=1): "
                 f"{exc}. Pass --allow-disk-offload to run.sh (or set {ALLOW_DISK_OFFLOAD_ENV}=1) to enable disk "
                 f"offload (issue #1353)") from exc
+        raise
+    except Exception as exc:
+        if caused_by_cuda_oom(exc):
+            tag_oom_stage(exc, "model_load")
         raise
     if gpu_only:
         try:

@@ -983,11 +983,57 @@ def test_run_sh_batch_size_shrink_fallback_phases_isolation_and_guards(tmp_path)
         assert len(_calls(logg)) == 2  # GPU-only 75 -> RAM offload guard_code -> stop immediately
         assert "batch-size fallback:" not in pg.stdout
 
+    # 5. Model-load OOM under RAM offload (ABULATOR_OOM_STAGE_FILE=model_load) triggers Stage 1 offload from
+    #    GPU-only, but skips Stage 2+ batch-size halving (independent of --batch-size; Claude R1 P2 #3).
+    cml = tmp_path / "model_load_oom"
+    env_ml, log_ml = _make_uv(
+        cml,
+        '[ -n "${ABULATOR_OOM_STAGE_FILE:-}" ] && echo model_load > "$ABULATOR_OOM_STAGE_FILE"\n'
+        'exit 75',
+    )
+    p_ml = run_sh(MODEL, "--only", "edit", "--run-dir", records_dir(cml), env=env_ml)
+    assert p_ml.returncode == 1
+    assert len(_calls(log_ml)) == 2  # Stage 1 RAM offload runs once; Stage 2 batch halving is skipped
+    assert "during model loading (independent of --batch-size); skipping batch-size halving" in p_ml.stderr
+    assert "batch-size fallback:" not in p_ml.stdout
+
+    # 6. Cgroup OOM-kill increment in memory.events even alongside exit 75 must NOT trigger batch-size halving
+    #    (Claude R1 P2 #4).
+    from tests.test_ram_limit import _setup_synthetic_cgroup
+
+    uid = os.getuid()
+    cg_case = tmp_path / "cgroup_oom_with_75"
+    oom_scope_dir = (
+        cg_case / "sys_cgroup" / "user.slice" / f"user-{uid}.slice"
+        / f"user@{uid}.service" / "app.slice" / "active.scope"
+    )
+    env_cg, _, calls_cg, _ = _setup_synthetic_cgroup(
+        cg_case,
+        uv_phase_snippet=(
+            'case "$*" in *"ablator edit"*)\n'
+            '  if [ "${ABULATOR_EXPERT_OFFLOAD:-}" = pinned ]; then\n'
+            f'    printf "oom 1\\noom_kill 1\\noom_group_kill 0\\n" > "{oom_scope_dir}/memory.events"\n'
+            '  fi\n'
+            '  exit 75 ;;\n'
+            'esac'
+        ),
+        oom_cmd_snippet='echo \'{"0": "28GiB", "cpu": "40GiB"}\'',
+    )
+    p_cg = run_sh(MODEL, "--only", "edit", "--run-dir", records_dir(cg_case), env=env_cg)
+    assert p_cg.returncode == 1
+    edit_cg_calls = [ln for ln in calls_cg.read_text(encoding="utf-8").splitlines() if "ablator edit" in ln]
+    assert len(edit_cg_calls) == 2
+    assert "stopped by the cgroup v2 RAM limit" in p_cg.stderr
+    assert "batch-size fallback:" not in p_cg.stdout
+
 
 def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_path, monkeypatch):
-    """Issue #1492: JSONL logs, StepTimer/manifest timing, and #1383/#1384 edit checkpoints work seamlessly
-    across batch-size halving."""
+    """Issue #1492: torch-free JSONL logs, StepTimer/manifest timing, OOM-stage tagging, and #1383/#1384/#1056
+    edit checkpoint consistency across batch-size halving."""
+    import subprocess
+    import sys
     import types
+    from pathlib import Path
 
     from ablator.base_reading import BaseReadings, BaseReplay, prompts_key
     from ablator.edit.checkpoints import EditCheckpointStore
@@ -996,7 +1042,8 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     from ablator.event_log import StepEventLogger, read_step_events
     from ablator.timing import StepTimer
 
-    # 1. cuda_oom.batch_size_fallback_info, StepTimer (manifest), and StepEventLogger (logs/<step>.jsonl).
+    # 1. cuda_oom.batch_size_fallback_info, StepTimer (manifest), StepEventLogger (logs/<step>.jsonl),
+    #    and torch-free isolation in event_log.py (Claude R1 P2 #6).
     monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_PHASE_ENV, "edit")
     monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_INITIAL_ENV, "64")
     monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_CURRENT_ENV, "16")
@@ -1011,59 +1058,108 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
         "history": [64, 32, 16],
         "retries": 2,
     }
-    # Cross-step isolation: eval does not inherit edit's fallback record.
     assert cuda_oom.batch_size_fallback_info("eval") is None
+
+    # Verify StepEventLogger records batch_size_fallback without importing torch (Claude R1 P2 #6).
+    torch_free_dir = tmp_path / "torch_free_log"
+    torch_free_dir.mkdir()
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    sub = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; from ablator.event_log import StepEventLogger; "
+            f"ev = StepEventLogger({str(torch_free_dir)!r}, 'edit'); "
+            "ev.start(model='m', batch_size='16'); ev.done(status='ok'); "
+            "assert 'torch' not in sys.modules, 'event_log imported torch!'; "
+            "assert 'ablator.cuda_oom' not in sys.modules, 'event_log imported cuda_oom!'",
+        ],
+        env={
+            **__import__("os").environ,
+            "PYTHONPATH": str(src_dir),
+            cuda_oom.BATCH_SIZE_FALLBACK_PHASE_ENV: "edit",
+            cuda_oom.BATCH_SIZE_FALLBACK_INITIAL_ENV: "64",
+            cuda_oom.BATCH_SIZE_FALLBACK_CURRENT_ENV: "16",
+            cuda_oom.BATCH_SIZE_FALLBACK_HISTORY_ENV: "64,32,16",
+            cuda_oom.BATCH_SIZE_FALLBACK_RETRIES_ENV: "2",
+        },
+        capture_output=True, text=True, check=False,
+    )
+    assert sub.returncode == 0, sub.stdout + sub.stderr
+    records = read_step_events(torch_free_dir, "edit")
+    assert len(records) == 2
+    assert records[0]["batch_size_fallback"] == info
+    assert records[1]["batch_size"] == 16 and records[1]["batch_size_fallback"] == info
 
     rec = StepTimer("edit").finish(
         args=types.SimpleNamespace(batch_size="16"),
         gpu_model="x", gpu_count=1, offload_enabled=True,
     )
-    assert rec["batch_size"] == 16
-    assert rec["batch_size_fallback"] == info
+    assert rec["batch_size"] == 16 and rec["batch_size_fallback"] == info
     eval_rec = StepTimer("eval").finish(
         args=types.SimpleNamespace(batch_size="8"),
         gpu_model="x", gpu_count=1, offload_enabled=True,
     )
-    assert eval_rec["batch_size"] == 8
-    assert eval_rec["batch_size_fallback"] is None
+    assert eval_rec["batch_size"] == 8 and eval_rec["batch_size_fallback"] is None
 
-    ev = StepEventLogger(tmp_path, "edit")
-    ev.start(model="m", batch_size="16")
-    ev.done(status="ok")
-    records = read_step_events(tmp_path, "edit")
-    assert len(records) == 2
-    assert records[0]["batch_size_fallback"] == info
-    assert records[1]["batch_size"] == 16
-    assert records[1]["batch_size_fallback"] == info
+    # 2. OOM stage tagging: load_checked marks CUDA OOM as `model_load`, cli.main writes ABULATOR_OOM_STAGE_FILE.
+    stage_file = tmp_path / "oom_stage.txt"
+    monkeypatch.setenv(cuda_oom.OOM_STAGE_FILE_ENV, str(stage_file))
 
-    # 2. #1383 EditCheckpointStore conditions do not conflict when batch_size changes, and restore_phase1_state
-    #    aliases capability_scores keys so BaseReplay never raises BaseNotRead after halving 64 -> 32.
+    def boom_load(args):
+        def _fail_load():
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory during weight load")
+
+        cuda_oom.load_checked(_fail_load, gpu_only=False)
+
+    monkeypatch.setattr(cli, "cmd_report", boom_load)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+    assert stage_file.read_text(encoding="utf-8").strip() == "model_load"
+
+    # 3. #1383/#1056 EditCheckpointStore prunes post-Phase-1 trial checkpoints generated at batch_size=64 when
+    #    resuming at batch_size=32 while preserving Phase 1 base_reading, and keeps compatible (<= 32) checkpoints.
     store = EditCheckpointStore(tmp_path / "cp_run")
-    conds = {"model": "m", "seed": 0, "rank": 4}
-    store.initialize(conds)
-    assert store.validate_conditions(conds) == []
+    store.initialize({"model": "m", "seed": 0, "rank": 4})
+    store.save_phase("1", {"base_deg_rate": 0.05})
+    store.save_phase(
+        "3a",
+        {"trace": {"trials": [{"trial_id": 1, "trial_generation": {"batch_size": 64}}]}},
+    )
+    store.save_progress(
+        "3a-stage-1",
+        {"trace": {"trials": [{"trial_id": 2, "trial_generation": {"batch_size": 64}}]}},
+    )
+    # Resuming at 64 keeps everything.
+    assert store.prune_trial_checkpoints_for_batch_size(64) == []
+    assert store.has_phase("1") and store.has_phase("3a")
+    # Resuming at 32 clears incompatible batch_size=64 trial checkpoints while preserving Phase 1.
+    pruned = store.prune_trial_checkpoints_for_batch_size(32)
+    assert "3a" in pruned and "progress:3a-stage-1" in pruned
+    assert store.has_phase("1") and not store.has_phase("3a")
+    assert store.load_progress("3a-stage-1") is None
+    assert store.completed_phases() == ["1"]
 
+    # Phase 1 restore aliases capability_scores across 64 -> 32 and records original measurement batch size
+    # transparently in BaseReadings.record() (Claude R1 P2 #2).
     prompts = ["p1", "p2"]
     k64 = prompts_key("capability_scores", prompts, 128, 64)
     k32 = prompts_key("capability_scores", prompts, 128, 32)
-    dummy_search = object.__new__(StrengthSearch)
-    dummy_search.batch_size = 32
-    dummy_search.max_new_tokens = 128
-    dummy_search.model = None
-    dummy_search.base_model = None
-    dummy_search.benign = types.SimpleNamespace(prompts=[])
-    dummy_search._quality_reader = lambda: None
-    dummy_search._multimode_modes = lambda: []
     readings = BaseReadings()
-    dummy_search.restore_phase1_state(
+    search_stub = types.SimpleNamespace(
+        batch_size=32, max_new_tokens=128, model=None, base_model=None,
+        benign=types.SimpleNamespace(prompts=[]),
+        _quality_reader=lambda: None,
+        _multimode_modes=lambda: [],
+    )
+    StrengthSearch.restore_phase1_state(
+        search_stub,
         {"base_readings_values": [{"key": list(k64), "value": [[[1.5, 4], [2.0, 5]], {"eos": 2}]}]},
         base_readings=readings,
     )
-    replay = BaseReplay(readings)
-    scores, stop = replay.value(k32)
+    scores, stop = BaseReplay(readings).value(k32)
     assert scores == [(1.5, 4), (2.0, 5)] and stop == {"eos": 2}
+    assert readings.record()["restored_source_batch_sizes"] == {"capability_scores": 64}
 
-    # 3. #1384 fit_layer_gains_halving discards incompatible saved batch_size=64 resume_state when called at 32.
+    # 4. #1384 fit_layer_gains_halving discards incompatible saved batch_size=64 resume_state when called at 32.
     seen_calls = []
 
     def fake_fit(model, tokenizer, *, batch_size, resume_state=None, on_step_checkpoint=None, **kw):

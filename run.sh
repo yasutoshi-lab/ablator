@@ -2855,6 +2855,8 @@ FALLBACK_ON=0
 FALLBACK_MAX_MEMORY=""
 FALLBACK_REASON=""
 FALLBACK_STATE_FILE=""
+OOM_STAGE_FILE=""
+PHASE_OOM_STAGE=""
 PHASE_BS_SHRINKABLE=0
 PHASE_BS_SKIP_REASON=""
 PHASE_BS_INITIAL=""
@@ -2865,7 +2867,7 @@ declare -a BATCH_FALLBACK_SUMMARIES=()
 ACTIVE_PHASE_PID=""
 INTERRUPTED_SIGNAL=""
 _cleanup_runner() {
-  rm -f "${FALLBACK_STATE_FILE:-}"
+  rm -f "${FALLBACK_STATE_FILE:-}" "${OOM_STAGE_FILE:-}"
 }
 _exit_for_signal() {
   case "${1:-TERM}" in
@@ -2890,6 +2892,7 @@ if [ "$OFFLOAD_FALLBACK" = 1 ] && [ -z "$MAX_MEMORY" ] && [ -z "${ABULATOR_MAX_M
   FALLBACK_ARMED=1
   if [ "$DRY_RUN" != 1 ]; then
     FALLBACK_STATE_FILE="$(mktemp)"
+    OOM_STAGE_FILE="$(mktemp)"
   fi
 fi
 trap '_cleanup_runner' EXIT
@@ -3020,6 +3023,11 @@ run_phase_command() {
         export ABULATOR_OFFLOAD_FALLBACK_STATE_FILE="$FALLBACK_STATE_FILE"
       fi
     fi
+    if [ "$FALLBACK_ARMED" = 1 ] && [ -n "$OOM_STAGE_FILE" ]; then
+      export ABULATOR_OOM_STAGE_FILE="$OOM_STAGE_FILE"
+    else
+      unset ABULATOR_OOM_STAGE_FILE
+    fi
     if [ "$PHASE_BS_RETRIES" -gt 0 ] && [ -n "$_cur_phase" ]; then
       export ABULATOR_BATCH_SIZE_FALLBACK_PHASE="$_cur_phase"
       export ABULATOR_BATCH_SIZE_FALLBACK_INITIAL="$PHASE_BS_INITIAL"
@@ -3067,6 +3075,8 @@ run_phase_attempt() {
   local phase="$1"
   local _oom_kills_before="" _oom_kills_after=""
   _phase_cgroup_oom=0
+  PHASE_OOM_STAGE=""
+  [ -n "$OOM_STAGE_FILE" ] && : > "$OOM_STAGE_FILE"
   if [ "$RAM_LIMIT_ENABLED" = 1 ] && [ -n "$RAM_ACTIVE_CGROUP_DIR" ]; then
     _oom_kills_before="$(ram_read_cgroup_oom_kills "$RAM_ACTIVE_CGROUP_DIR" 2>/dev/null || true)"
   fi
@@ -3074,6 +3084,10 @@ run_phase_attempt() {
   code=$?
   if [ -n "$INTERRUPTED_SIGNAL" ]; then
     _exit_for_signal "$INTERRUPTED_SIGNAL"
+  fi
+  if [ -n "$OOM_STAGE_FILE" ] && [ -s "$OOM_STAGE_FILE" ]; then
+    IFS= read -r PHASE_OOM_STAGE < "$OOM_STAGE_FILE" || true
+    PHASE_OOM_STAGE="${PHASE_OOM_STAGE//[$'\r\n ']/}"
   fi
   # A phase that could not restart from the start (such as extract after --generation-server-release) may have turned
   # the offload on in-process; carry that state to later phases and the summary (PR #1352 codex and agy review round 14).
@@ -3126,6 +3140,7 @@ turn_the_offload_on() {
     cd "$REPO_DIR" || exit 1
     unset ABULATOR_RAM_LIMIT_WRAPPED ABULATOR_RAM_LIMIT_WRAP_PPID ABULATOR_RAM_WRAP_MARKER \
           ABULATOR_RAM_SCOPE_UNIT ABULATOR_RAM_CLAMPED_BY_PARENT \
+          ABULATOR_OOM_STAGE_FILE \
           ABULATOR_BATCH_SIZE_FALLBACK_PHASE ABULATOR_BATCH_SIZE_FALLBACK_INITIAL \
           ABULATOR_BATCH_SIZE_FALLBACK_CURRENT ABULATOR_BATCH_SIZE_FALLBACK_HISTORY \
           ABULATOR_BATCH_SIZE_FALLBACK_RETRIES
@@ -3232,9 +3247,14 @@ for phase in "${SELECTED[@]}"; do
   fi
   # Stage 2+ (issue #1492): CUDA OOM while RAM offload is active (enabled in this phase OR carried over from an
   # earlier phase) -> halve effective --batch-size down to 1 for inference phases accepting --batch-size.
+  # Skip halving if OOM occurred during model weight loading or auto batch search (independent of --batch-size; Claude R1 P2 #3).
   if [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$FALLBACK_ARMED" = 1 ] \
       && [ "$FALLBACK_ON" = 1 ] && phase_accepts_batch_size "$phase"; then
-    if [ "$PHASE_BS_SHRINKABLE" != 1 ]; then
+    if [ "$PHASE_OOM_STAGE" = "model_load" ]; then
+      echo "== batch-size fallback: ${phase} ran out of GPU memory during model loading (independent of --batch-size); skipping batch-size halving ==" >&2
+    elif [ "$PHASE_OOM_STAGE" = "batch_search" ]; then
+      echo "== batch-size fallback: ${phase} ran out of GPU memory during automatic batch-size search (already failed at 1); skipping batch-size halving ==" >&2
+    elif [ "$PHASE_BS_SHRINKABLE" != 1 ]; then
       if [ "$PHASE_BS_SKIP_REASON" = "auto" ]; then
         echo "== batch-size fallback: ${phase} uses --batch-size ${PHASE_BS_INITIAL} (automatic search); skipping batch-size halving ==" >&2
       else
@@ -3243,7 +3263,9 @@ for phase in "${SELECTED[@]}"; do
     elif [ "$PHASE_BS_CURRENT" -le 1 ]; then
       echo "== batch-size fallback: ${phase} ran out of GPU memory at --batch-size 1 (minimum reached); stopping ==" >&2
     else
-      while [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$PHASE_BS_CURRENT" -gt 1 ]; do
+      while [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] \
+          && [ "$PHASE_OOM_STAGE" != "model_load" ] && [ "$PHASE_OOM_STAGE" != "batch_search" ] \
+          && [ "$PHASE_BS_CURRENT" -gt 1 ]; do
         _prev_bs="$PHASE_BS_CURRENT"
         _next_bs=$(( PHASE_BS_CURRENT / 2 ))
         [ "$_next_bs" -lt 1 ] && _next_bs=1
@@ -3255,7 +3277,9 @@ for phase in "${SELECTED[@]}"; do
         echo "-- ${PHASE_LABEL[$phase]} ${phase} (batch-size retry ${PHASE_BS_RETRIES}): $(display_line "${CMD[@]}")"
         run_phase_attempt "$phase"
       done
-      if [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$PHASE_BS_CURRENT" -le 1 ]; then
+      if [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$PHASE_OOM_STAGE" = "model_load" ]; then
+        echo "== batch-size fallback: ${phase} ran out of GPU memory during model loading (independent of --batch-size); stopping ==" >&2
+      elif [ "$_phase_cgroup_oom" = 0 ] && [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$PHASE_BS_CURRENT" -le 1 ]; then
         echo "== batch-size fallback: ${phase} still ran out of GPU memory at --batch-size 1 (minimum reached after ${PHASE_BS_RETRIES} retries: ${PHASE_BS_HISTORY//,/->}); stopping ==" >&2
       fi
     fi
