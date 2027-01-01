@@ -575,3 +575,122 @@ def test_incompatible_generation_hooks_and_cache_only_stub():
     gen = _greedy_generate_compacted(stub, small_inputs, max_new_tokens=3, eos_ids={99}, pad_token_id=0)
     assert gen is not None and len(stub.decode_caches) == 2
     assert gen.tolist() == [[3, 4, 5], [4, 5, 6]]
+
+
+@pytest.mark.parametrize(
+    ("drop_after_decode_steps", "row_stop_interval", "takes_rendered"),
+    [
+        (0, 1, True),   # step-0 decode fallback after row_stop_fn ran at interval=1 (3-arg callback)
+        (2, 1, False),  # late decode fallback after multiple steps + compaction (2-arg callback)
+        (2, 2, True),   # late decode fallback with interval > 1
+    ],
+)
+def test_decode_fallback_does_not_replay_stateful_row_stop_fn(
+    drop_after_decode_steps: int,
+    row_stop_interval: int,
+    takes_rendered: bool,
+):
+    """issue #1495: abandoning `_greedy_generate_compacted` mid-decode after invoking `row_stop_fn` must reuse
+    recorded per-chunk decisions during fallback post-processing so stateful stoppers run once per `(row, prefix)`
+    and resident, `RecordingBase`, and `BaseReplay` produce identical outputs and stopper call counts."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from ablator.base_reading import BaseReadings, BaseReplay, RecordingBase
+
+    torch.manual_seed(106)
+    cfg = LlamaConfig(
+        vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, pad_token_id=0, eos_token_id=2,
+    )
+
+    class _DecodeDropCacheModel(LlamaForCausalLM):
+        def __init__(self, config):
+            super().__init__(config)
+            self._decode_step = 0
+            self.dropped_decode_calls = 0
+
+        def prepare_inputs_for_generation(
+            self, input_ids, next_sequence_length=None, is_first_iteration=False, **kwargs
+        ):
+            out = super().prepare_inputs_for_generation(
+                input_ids, next_sequence_length=next_sequence_length, is_first_iteration=is_first_iteration, **kwargs
+            )
+            if is_first_iteration:
+                self._decode_step = 0
+            else:
+                if self._decode_step >= drop_after_decode_steps:
+                    out.pop("cache", None)
+                    self.dropped_decode_calls += 1
+                self._decode_step += 1
+            return out
+
+    model = _DecodeDropCacheModel(cfg).eval()
+    inputs = {
+        "input_ids": torch.tensor([[0, 5, 6], [7, 8, 9], [0, 11, 12]], dtype=torch.long),
+        "attention_mask": torch.tensor([[0, 1, 1], [1, 1, 1], [0, 1, 1]], dtype=torch.long),
+    }
+    tok = _make_fixed_input_tok(inputs, eos_token_id=2, pad_token_id=0)
+    prompts = ["p0", "p1", "p2"]
+
+    def _make_stateful_stopper():
+        calls: list[tuple[int, tuple[int, ...], str | None]] = []
+        counts: dict[int, int] = {0: 0, 1: 0, 2: 0}
+        stop_on_call = {0: 1, 1: 2}
+
+        def _decide(row_idx: int, ids: list[int], rendered: str | None) -> bool:
+            calls.append((row_idx, tuple(ids), rendered))
+            counts[row_idx] += 1
+            target = stop_on_call.get(row_idx)
+            return target is not None and counts[row_idx] >= target
+
+        if takes_rendered:
+            def _stop(row_idx: int, ids: list[int], rendered: str = "") -> bool:
+                return _decide(row_idx, ids, rendered)
+        else:
+            def _stop(row_idx: int, ids: list[int]) -> bool:
+                return _decide(row_idx, ids, None)
+
+        return _stop, calls, counts
+
+    res_stop, res_calls, res_counts = _make_stateful_stopper()
+    rec_stop, rec_calls, rec_counts = _make_stateful_stopper()
+    rep_stop, rep_calls, rep_counts = _make_stateful_stopper()
+
+    res_out = next(iter(generate_batches(
+        model, tok, prompts, max_new_tokens=6, batch_size=3, device="cpu", pad_token_id=0,
+        compact=True, row_stop_fn=res_stop, row_stop_interval=row_stop_interval,
+    ))).generated
+    res_dropped_calls = model.dropped_decode_calls
+
+    readings = BaseReadings()
+    rec = RecordingBase(model, readings)
+    replay = BaseReplay(readings, config=model.config, generation_config=model.generation_config)
+
+    rec_out = next(iter(generate_batches(
+        rec, tok, prompts, max_new_tokens=6, batch_size=3, device="cpu", pad_token_id=0,
+        compact=True, row_stop_fn=rec_stop, row_stop_interval=row_stop_interval,
+    ))).generated
+    rep_out = next(iter(generate_batches(
+        replay, tok, prompts, max_new_tokens=6, batch_size=3, device="cpu", pad_token_id=0,
+        compact=True, row_stop_fn=rep_stop, row_stop_interval=row_stop_interval,
+    ))).generated
+
+    # Every (row, prefix) invokes the stateful stopper exactly once (no duplicate replay on fallback).
+    assert len(res_calls) > 0
+    assert len(res_calls) == len(set(res_calls)), f"duplicate stopper calls detected: {res_calls}"
+    # On transformers 5.x, the compacted decode loop actually reached and tripped the cache-drop fallback
+    # (1 aborted compacted decode call + remaining fallback generate() decode calls).
+    if _has_transformers_5_pifg():
+        expected_generate_drops = 5 - drop_after_decode_steps
+        assert res_dropped_calls == 1 + expected_generate_drops
+
+    # Resident, RecordingBase, and BaseReplay match identically in outputs, call logs, and stateful counters.
+    assert torch.equal(rec_out, res_out)
+    assert torch.equal(rep_out, res_out)
+    assert rec_calls == res_calls and rep_calls == res_calls
+    assert rec_counts == res_counts and rep_counts == res_counts
+    # Stateful stop targets were honored at exact step multiples (not shifted early by double-counting).
+    assert res_out.shape == (3, 6)
+    assert all(t == 0 for t in res_out[0, row_stop_interval:].tolist())
+    assert all(t == 0 for t in res_out[1, 2 * row_stop_interval:].tolist())
+    assert all(t != 0 for t in res_out[2].tolist())

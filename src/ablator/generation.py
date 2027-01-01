@@ -1022,12 +1022,29 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         want_compacted_loop = use_compact and ((len(chunk) > 1 and bool(eos_ids)) or effective_row_stop_fn is not None)
         chunk_stop_fn = None
         if want_compacted_loop and effective_row_stop_fn is not None:
-            if stop_takes_rendered:
-                def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _c=chunk, _fn=effective_row_stop_fn):
-                    return bool(_fn(_s + local_idx, ids, _c[local_idx]))
-            else:
-                def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=effective_row_stop_fn):
-                    return bool(_fn(_s + local_idx, ids))
+            # Memoize per-chunk `(local_idx, prefix)` decisions so that if `_greedy_generate_compacted` abandons
+            # the compacted path mid-decode (e.g. `prepare_inputs_for_generation` drops the cache) after invoking
+            # `row_stop_fn`, post-hoc fallback stopping reuses recorded decisions instead of invoking a stateful
+            # callback twice (issue #1495).
+            stop_decisions: dict[tuple[int, tuple[int, ...]], bool] = {}
+
+            def chunk_stop_fn(
+                local_idx: int,
+                ids: list[int],
+                _s=start,
+                _c=chunk,
+                _fn=effective_row_stop_fn,
+                _takes_rendered=stop_takes_rendered,
+                _memo=stop_decisions,
+            ) -> bool:
+                key = (local_idx, tuple(ids))
+                cached = _memo.get(key)
+                if cached is None:
+                    cached = bool(
+                        _fn(_s + local_idx, ids, _c[local_idx]) if _takes_rendered else _fn(_s + local_idx, ids)
+                    )
+                    _memo[key] = cached
+                return cached
         # Resident models run `_greedy_generate_compacted` directly (including live `row_stop_fn` compaction).
         # `RecordingBase` runs `_greedy_generate_compacted` WITHOUT `row_stop_fn` (when multi-row with EOS) or
         # falls back to `.generate()` so `BaseReadings.generations` always keeps the full canonical non-stopped
