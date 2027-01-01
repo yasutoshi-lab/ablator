@@ -521,8 +521,11 @@ def estimate_model_weight_bytes(
         except Exception:  # noqa: BLE001
             pass
 
-    # 2. Local checkpoint file size fallback (only when unquantized, so FP4 disk sizes do not underestimate BF16).
+    # 2. Local checkpoint metadata fallback (only when unquantized, so FP4 disk sizes do not underestimate BF16,
+    #    and always accounting for on-disk tensor/checkpoint dtype so FP32 files are not counted at 2x BF16 size;
+    #    Codex R6 P2).
     has_quant = False
+    cfg_dict: dict[str, Any] | None = None
     if cfg is not None:
         has_quant = bool(getattr(cfg, "quantization_config", None))
     if not has_quant:
@@ -530,6 +533,16 @@ def estimate_model_weight_bytes(
         cand = Path(str(source))
         if cand.is_dir():
             src_path = cand
+            cfg_file = src_path / "config.json"
+            if cfg_file.is_file():
+                try:
+                    loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cfg_dict = loaded
+                        if cfg_dict.get("quantization_config"):
+                            has_quant = True
+                except (OSError, ValueError, TypeError):
+                    pass
         else:
             try:
                 from .environment import load_model_config_local
@@ -545,22 +558,130 @@ def estimate_model_weight_bytes(
             except Exception:  # noqa: BLE001
                 src_path = None
         if not has_quant and src_path is not None and src_path.is_dir():
+            idx_data: dict[str, Any] | None = None
             idx_path = src_path / "model.safetensors.index.json"
             if idx_path.is_file():
                 try:
-                    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
-                    total_size = (idx_data.get("metadata") or {}).get("total_size")
-                    if isinstance(total_size, (int, float)) and int(total_size) > 0:
-                        return int(total_size)
+                    raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_idx, dict):
+                        idx_data = raw_idx
                 except (OSError, ValueError, TypeError):
-                    pass
-            try:
-                shard_total = sum(p.stat().st_size for p in src_path.glob("*.safetensors") if p.is_file())
-                if shard_total > 0:
-                    return int(shard_total)
-            except OSError:
-                pass
+                    idx_data = None
+
+            # 2a. Parse safetensors JSON headers directly (exact numel * target elem_size, independent of disk dtype).
+            shard_paths: list[Path] = []
+            resolved_root = src_path.resolve()
+            weight_map = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+            if isinstance(weight_map, dict) and weight_map:
+                names = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and v})
+                cand_paths: list[Path] = []
+                all_present = True
+                for name in names:
+                    p = (src_path / name).resolve()
+                    if p.parent == resolved_root and p.is_file():
+                        cand_paths.append(p)
+                    else:
+                        all_present = False
+                        break
+                if all_present and cand_paths:
+                    shard_paths = cand_paths
+            else:
+                shard_paths = sorted(p for p in src_path.glob("*.safetensors") if p.is_file())
+
+            if shard_paths:
+                st_bytes = _safetensors_target_dtype_bytes(shard_paths, elem_size)
+                if st_bytes is not None and st_bytes > 0:
+                    return st_bytes
+
+            # 2b. Index metadata total_size fallback: only apply when the checkpoint's floating dtype is explicitly
+            #     known, scaling by target elem_size / checkpoint elem_size.
+            if isinstance(idx_data, dict):
+                total_size = (idx_data.get("metadata") or {}).get("total_size")
+                src_elem = _config_float_elem_size(cfg, cfg_dict)
+                if isinstance(total_size, (int, float)) and int(total_size) > 0 and src_elem is not None:
+                    scaled = int(round(int(total_size) * (elem_size / src_elem)))
+                    if scaled > 0:
+                        return scaled
     return None
+
+
+def _config_float_elem_size(cfg: Any, cfg_dict: dict[str, Any] | None) -> int | None:
+    """Return byte width for an explicitly declared floating-point checkpoint dtype, or None if unknown."""
+    candidates: list[Any] = []
+    if cfg is not None:
+        candidates.extend([getattr(cfg, "dtype", None), getattr(cfg, "torch_dtype", None)])
+    if isinstance(cfg_dict, dict):
+        candidates.extend([cfg_dict.get("dtype"), cfg_dict.get("torch_dtype")])
+    table = {
+        "bfloat16": 2,
+        "bf16": 2,
+        "float16": 2,
+        "fp16": 2,
+        "float32": 4,
+        "fp32": 4,
+        "float64": 8,
+        "fp64": 8,
+    }
+    for raw in candidates:
+        if raw is None:
+            continue
+        if isinstance(raw, torch.dtype):
+            if raw.is_floating_point:
+                return int(torch.empty((), dtype=raw).element_size())
+            continue
+        name = str(raw).strip().lower()
+        if name.startswith("torch."):
+            name = name[len("torch."):]
+        if name in table:
+            return table[name]
+    return None
+
+
+def _safetensors_target_dtype_bytes(paths: list[Path], elem_size: int) -> int | None:
+    """Compute target-dtype byte footprint from safetensors JSON headers without reading tensor payloads."""
+    import json
+    import math
+    import struct
+
+    float_dtypes = {"F16", "BF16", "F32", "F64"}
+    nonfloat_widths = {
+        "BOOL": 1, "I8": 1, "U8": 1, "I16": 2, "U16": 2, "I32": 4, "U32": 4, "I64": 8, "U64": 8,
+    }
+    max_header_bytes = 64 * 1024 * 1024
+    total = 0
+    for path in paths:
+        try:
+            with path.open("rb") as f:
+                prefix = f.read(8)
+                if len(prefix) != 8:
+                    return None
+                header_len = struct.unpack("<Q", prefix)[0]
+                if header_len <= 0 or header_len > max_header_bytes:
+                    return None
+                header = json.loads(f.read(header_len).decode("utf-8"))
+        except (OSError, ValueError, TypeError, struct.error):
+            return None
+        if not isinstance(header, dict):
+            return None
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            if not isinstance(meta, dict):
+                return None
+            st_dtype = str(meta.get("dtype") or "").upper()
+            shape = meta.get("shape")
+            if not isinstance(shape, list) or any(
+                isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape
+            ):
+                return None
+            numel = math.prod(shape)
+            if st_dtype in float_dtypes:
+                total += numel * elem_size
+            elif st_dtype in nonfloat_widths:
+                total += numel * nonfloat_widths[st_dtype]
+            else:
+                return None
+    return total if total > 0 else None
 
 
 # Set once a phase has made an irreversible external change (such as stopping a generation server): a CUDA out of

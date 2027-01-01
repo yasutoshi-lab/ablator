@@ -731,9 +731,34 @@ def test_run_sh_stops_safely_on_exit_76_and_detects_cgroup_oom_kill(tmp_path):
     # 3. Direct cuda_oom._cli_fallback_main with --model exits 76 when estimated model weights exceed RAM limit.
     fake_model_dir = tmp_path / "big_model"
     fake_model_dir.mkdir()
+    (fake_model_dir / "config.json").write_text(json.dumps({"torch_dtype": "bfloat16"}), encoding="utf-8")
     (fake_model_dir / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": 80 * GIB}, "weight_map": {}}), encoding="utf-8"
     )
+    # Also verify FP32 checkpoint file-size fallback scales by dtype and safetensors headers compute exact BF16 size
+    # without overcounting FP32 files by 2x (Codex R6 P2).
+    fp32_idx_dir = tmp_path / "fp32_idx"
+    fp32_idx_dir.mkdir()
+    (fp32_idx_dir / "config.json").write_text(json.dumps({"torch_dtype": "float32"}), encoding="utf-8")
+    (fp32_idx_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 40 * GIB}, "weight_map": {}}), encoding="utf-8"
+    )
+    assert cuda_oom.estimate_model_weight_bytes(fp32_idx_dir, dtype=torch.bfloat16) == 20 * GIB
+
+    unknown_dtype_dir = tmp_path / "unknown_dtype"
+    unknown_dtype_dir.mkdir()
+    (unknown_dtype_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 40 * GIB}, "weight_map": {}}), encoding="utf-8"
+    )
+    assert cuda_oom.estimate_model_weight_bytes(unknown_dtype_dir, dtype=torch.bfloat16) is None
+
+    import struct as _struct
+
+    fp32_st_dir = tmp_path / "fp32_st"
+    fp32_st_dir.mkdir()
+    hdr = json.dumps({"w": {"dtype": "F32", "shape": [1024, 1024], "data_offsets": [0, 4 * 1024 * 1024]}}).encode()
+    (fp32_st_dir / "model.safetensors").write_bytes(_struct.pack("<Q", len(hdr)) + hdr)
+    assert cuda_oom.estimate_model_weight_bytes(fp32_st_dir, dtype=torch.bfloat16) == 2 * 1024 * 1024
     cli_env = _clean_ram_env()
     cli_env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
     cli_env[cuda_oom.RAM_LIMIT_BYTES_ENV] = str(40 * GIB)
