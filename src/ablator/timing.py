@@ -328,6 +328,9 @@ class StepTimer:
                     model=None, args=args, max_memory=max_memory, device=eff_device
                 )
         gpu_hours = compute_gpu_hours(elapsed, resolved_count)
+        ram_snap = _ram_limit_snapshot()
+        bs_fb = _batch_size_fallback_snapshot(self.step)
+        resolved_batch_size = _resolved_step_batch_size(args, bs_fb)
         out: dict[str, Any] = {
             "started_at": self.started_at,
             "finished_at": finished_at,
@@ -342,11 +345,15 @@ class StepTimer:
             # The weight budget the retry loaded with (ABULATOR_MAX_MEMORY as run.sh exported it); None without one.
             "offload_fallback_max_memory": (os.environ.get("ABULATOR_MAX_MEMORY") or None)
             if _offload_fallback_reason() else None,
+            # Step-down --batch-size fallback history propagated from run.sh (issue #1492); None when inactive.
+            "batch_size_fallback": bs_fb,
             # Process-wide cgroup v2 RAM limit propagated from run.sh (issue #1488); None when unset.
-            "ram_limit_bytes": _ram_limit_snapshot()["limit_bytes"],
-            "ram_limit_source": _ram_limit_snapshot()["source"],
-            "ram_swap_allowed": _ram_limit_snapshot()["swap_allowed"],
+            "ram_limit_bytes": ram_snap["limit_bytes"],
+            "ram_limit_source": ram_snap["source"],
+            "ram_swap_allowed": ram_snap["swap_allowed"],
         }
+        if resolved_batch_size is not None:
+            out["batch_size"] = resolved_batch_size
         if include_gpu_clock_state:
             out["gpu_clock_state"] = capture_gpu_clock_state(
                 clock_device_index,
@@ -366,6 +373,30 @@ def _ram_limit_snapshot() -> dict[str, Any]:
     from .cuda_oom import ram_limit_info
 
     return ram_limit_info()
+
+
+def _batch_size_fallback_snapshot(step: str) -> dict[str, Any] | None:
+    from .cuda_oom import batch_size_fallback_info
+
+    return batch_size_fallback_info(step)
+
+
+def _resolved_step_batch_size(args: Any, bs_fb: dict[str, Any] | None) -> int | str | None:
+    if bs_fb is not None and isinstance(bs_fb.get("final_batch_size"), int):
+        return int(bs_fb["final_batch_size"])
+    if args is None:
+        return None
+    raw = getattr(args, "batch_size", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    return text
 
 
 def record_step_timing(

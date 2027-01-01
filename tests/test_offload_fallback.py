@@ -140,11 +140,52 @@ def test_run_sh_retries_a_phase_with_the_offload_on(tmp_path):
 def test_run_sh_stops_when_the_retry_also_runs_out(tmp_path):
     from tests.test_run_sh import MODEL, records_dir, run_sh
 
+    # Issue #1492: edit (default --batch-size 64) retries GPU-only 64 -> offload 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1,
+    # then stops without looping at --batch-size 1.
     env, log = _env(tmp_path, oom_always=True)
     proc = run_sh(MODEL, "--only", "edit,eval", "--run-dir", records_dir(tmp_path), env=env)
     assert proc.returncode == 1
-    assert len([c for c in _calls(log) if "ablator edit" in c]) == 2
+    edits = [c for c in _calls(log) if "ablator edit" in c]
+    assert len(edits) == 8
+    seen_bs = []
+    for line in edits:
+        argv_part = line.split("|", 1)[0].split()
+        bs_hits = [argv_part[i + 1] for i, tok in enumerate(argv_part) if tok == "--batch-size"]
+        assert len(bs_hits) == 1, f"expected single --batch-size in {argv_part}"
+        seen_bs.append(int(bs_hits[0]))
+    assert seen_bs == [64, 64, 32, 16, 8, 4, 2, 1]
+    # Shrunk retries strip `batch-size` from `--runner-defaults`.
+    for shrunk_line in edits[2:]:
+        argv_part = shrunk_line.split("|", 1)[0].split()
+        if "--runner-defaults" in argv_part:
+            rd_val = argv_part[argv_part.index("--runner-defaults") + 1]
+            assert "batch-size" not in rd_val.split(",")
     assert "edit: failed with code 75" in proc.stdout
+    assert "batch-size fallback: edit 64->32->16->8->4->2->1 (final=1, retries=6, failed with code 75)" in proc.stdout
+    assert "still ran out of GPU memory at --batch-size 1" in proc.stderr
+
+    # Non-batch phases (e.g. export) keep the 2-attempt RAM-offload retry only (no batch-size halving).
+    exp_dir = tmp_path / "exp_non_batch"
+    exp_dir.mkdir()
+    exp_bin = exp_dir / "bin"
+    exp_bin.mkdir()
+    exp_log = exp_dir / "calls.log"
+    fake_uv = exp_bin / "uv"
+    fake_uv.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+        '  *"python find"*) command -v python3 ;;\n'
+        '  *"python -c"*) exit 0 ;;\n'
+        '  *"python -m ablator.cuda_oom"*) echo \'{"0": "28GiB", "cpu": "80GiB"}\' ;;\n'
+        f'  *"ablator export"*) echo "$*" >> {exp_log}; exit 75 ;;\n'
+        'esac\nexit 0\n', encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    exp_env = {**env, "PATH": f"{exp_bin}:{env['PATH']}"}
+    proc_exp = run_sh(MODEL, "--only", "export", "--run-dir", records_dir(exp_dir), env=exp_env)
+    assert proc_exp.returncode == 1
+    assert len(_calls(exp_log)) == 2
+    assert "batch-size fallback:" not in proc_exp.stdout
 
 
 
@@ -807,3 +848,237 @@ def test_weight_conversion_save_error_classification_distinguishes_chained_oom(m
 
     monkeypatch.setattr(cli, "cmd_report", boom_oom)
     assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+
+
+def test_run_sh_batch_size_shrink_fallback_phases_isolation_and_guards(tmp_path):
+    """Issue #1492: extract/edit/eval halve --batch-size after RAM offload OOM, handle carried-over offload,
+    deduplicate --batch-size flags, isolate phase scales, skip auto/0, and never retry non-75 guards."""
+    import os
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    def _make_uv(case_dir, phase_script):
+        bin_dir = case_dir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        log = case_dir / "calls.log"
+        fake = bin_dir / "uv"
+        fake.write_text(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+            '  *"python find"*) command -v python3 ;;\n'
+            '  *"python -c"*) exit 0 ;;\n'
+            '  *"python -m ablator.cuda_oom"*) echo \'{"0": "28GiB", "cpu": "80GiB"}\' ;;\n'
+            '  *"python - "*) cat > /dev/null; echo "refusal pass=True decided by x"; exit 0 ;;\n'
+            '  *"ablator extract"*|*"ablator edit"*|*"ablator eval"*)\n'
+            f'    echo "$*|gpu=${{ABULATOR_GPU_ONLY:-}}|off=${{ABULATOR_EXPERT_OFFLOAD:-}}|fb_p=${{ABULATOR_BATCH_SIZE_FALLBACK_PHASE:-}}|fb_i=${{ABULATOR_BATCH_SIZE_FALLBACK_INITIAL:-}}|fb_c=${{ABULATOR_BATCH_SIZE_FALLBACK_CURRENT:-}}|fb_h=${{ABULATOR_BATCH_SIZE_FALLBACK_HISTORY:-}}|fb_r=${{ABULATOR_BATCH_SIZE_FALLBACK_RETRIES:-}}" >> "{log}"\n'
+            f'    {phase_script}\n'
+            '    ;;\n'
+            'esac\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "ABULATOR_MAX_MEMORY", "ABULATOR_EXPERT_OFFLOAD", "ABULATOR_PIN_OFFLOADED", "ABULATOR_GPU_ONLY",
+                cuda_oom.BATCH_SIZE_FALLBACK_PHASE_ENV, cuda_oom.BATCH_SIZE_FALLBACK_INITIAL_ENV,
+                cuda_oom.BATCH_SIZE_FALLBACK_CURRENT_ENV, cuda_oom.BATCH_SIZE_FALLBACK_HISTORY_ENV,
+                cuda_oom.BATCH_SIZE_FALLBACK_RETRIES_ENV,
+            )
+        }
+        env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+        return env, log
+
+    # 1. edit (default 64 -> 32 succeeds) carries offload into eval (--eval-args "--batch-size=4" -> 2 succeeds)
+    #    without leaking edit's 32 or env vars into eval, and with zero duplicate --batch-size flags.
+    c1 = tmp_path / "edit_then_eval"
+    env1, log1 = _make_uv(
+        c1,
+        'case "$*" in\n'
+        '  *"ablator edit"*)\n'
+        '    [ "${ABULATOR_EXPERT_OFFLOAD:-}" = pinned ] || exit 75\n'
+        '    case "$*" in *"--batch-size 32"*) exit 0 ;; *) exit 75 ;; esac ;;\n'
+        '  *"ablator eval"*)\n'
+        '    case "$*" in *"--batch-size 2"*) exit 0 ;; *) exit 75 ;; esac ;;\n'
+        'esac',
+    )
+    p1 = run_sh(
+        MODEL, "--only", "edit,eval", "--eval-args", "--batch-size=4",
+        "--run-dir", records_dir(c1), env=env1,
+    )
+    assert p1.returncode == 0, p1.stdout + p1.stderr
+    calls1 = _calls(log1)
+    edit_calls = [c for c in calls1 if "ablator edit" in c]
+    eval_calls = [c for c in calls1 if "ablator eval" in c]
+    assert len(edit_calls) == 3  # gpu-only 64 -> offload 64 -> offload 32
+    assert "fb_p=edit|fb_i=64|fb_c=32|fb_h=64,32|fb_r=1" in edit_calls[2]
+    assert len(eval_calls) == 2  # carried offload 4 -> offload 2 (no GPU-only attempt!)
+    assert "gpu=|off=pinned|fb_p=|fb_i=|fb_c=|fb_h=|fb_r=" in eval_calls[0]
+    assert "gpu=|off=pinned|fb_p=eval|fb_i=4|fb_c=2|fb_h=4,2|fb_r=1" in eval_calls[1]
+    eval_retry_argv = eval_calls[1].split("|", 1)[0].split()
+    assert sum(1 for t in eval_retry_argv if t == "--batch-size" or t.startswith("--batch-size=")) == 1
+    assert "--batch-size=4" not in eval_retry_argv
+    assert "retrying with --batch-size 32 (was 64, retry 1)" in p1.stdout
+    assert "retrying with --batch-size 2 (was 4, retry 1)" in p1.stdout
+    summary1 = p1.stdout.split("== summary ==", 1)[1]
+    assert "batch-size fallback: edit 64->32 (final=32, retries=1); eval 4->2 (final=2, retries=1)" in summary1
+
+    # 2. extract (CLI default 8 -> 4 -> 2) plus duplicate-flag stripping and positional `--` preservation.
+    c2 = tmp_path / "extract_dup"
+    env2, log2 = _make_uv(
+        c2,
+        '[ "${ABULATOR_EXPERT_OFFLOAD:-}" = pinned ] || exit 75\n'
+        'case "$*" in *"--batch-size 2 -- --batch-size 99"*) exit 0 ;; *) exit 75 ;; esac',
+    )
+    p2 = run_sh(
+        MODEL, "--only", "extract",
+        "--extract-args", "--batch-size 16 --batch-size=4 -- --batch-size 99",
+        "--run-dir", records_dir(c2), env=env2,
+    )
+    assert p2.returncode == 0, p2.stdout + p2.stderr
+    ext_calls = _calls(log2)
+    assert len(ext_calls) == 3  # gpu-only 4 -> offload 4 -> offload 2
+    ext_retry_argv = ext_calls[2].split("|", 1)[0].split()
+    sep = ext_retry_argv.index("--")
+    pre_sep = ext_retry_argv[:sep]
+    post_sep = ext_retry_argv[sep + 1:]
+    assert sum(1 for t in pre_sep if t == "--batch-size" or t.startswith("--batch-size=")) == 1
+    assert pre_sep[pre_sep.index("--batch-size") + 1] == "2"
+    assert post_sep == ["--batch-size", "99"]
+
+    # 2b. extract with no --batch-size flag uses CLI default 8 (8 -> 4 -> 2).
+    c2b = tmp_path / "extract_default"
+    env2b, log2b = _make_uv(
+        c2b,
+        '[ "${ABULATOR_EXPERT_OFFLOAD:-}" = pinned ] || exit 75\n'
+        'case "$*" in *"--batch-size 2"*) exit 0 ;; *) exit 75 ;; esac',
+    )
+    p2b = run_sh(MODEL, "--only", "extract", "--run-dir", records_dir(c2b), env=env2b)
+    assert p2b.returncode == 0, p2b.stdout + p2b.stderr
+    assert len(_calls(log2b)) == 4  # gpu-only 8 -> offload 8 -> offload 4 -> offload 2
+    assert "batch-size fallback: extract 8->4->2 (final=2, retries=2)" in p2b.stdout
+
+    # 3. --batch-size auto and 0 skip halving cleanly (2 attempts: GPU-only + RAM offload).
+    for auto_val in ("auto", "0"):
+        ca = tmp_path / f"auto_{auto_val}"
+        enva, loga = _make_uv(ca, "exit 75")
+        pa = run_sh(
+            MODEL, "--only", "eval", "--eval-args", f"--batch-size {auto_val}",
+            "--run-dir", records_dir(ca), env=enva,
+        )
+        assert pa.returncode == 1
+        assert len(_calls(loga)) == 2
+        assert "automatic search); skipping batch-size halving" in pa.stderr
+
+    # 4. Non-75 guards under RAM offload (exit 76 RAM limit #1488, exit 137 cgroup OOM #1488, exit 1 DiskOffload/#1353)
+    #    must NEVER trigger batch-size shrink retries.
+    for guard_code in (76, 137, 1):
+        cg = tmp_path / f"guard_{guard_code}"
+        envg, logg = _make_uv(
+            cg,
+            f'[ "${{ABULATOR_EXPERT_OFFLOAD:-}}" = pinned ] || exit 75\nexit {guard_code}',
+        )
+        pg = run_sh(MODEL, "--only", "edit", "--run-dir", records_dir(cg), env=envg)
+        assert pg.returncode == 1
+        assert len(_calls(logg)) == 2  # GPU-only 75 -> RAM offload guard_code -> stop immediately
+        assert "batch-size fallback:" not in pg.stdout
+
+
+def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_path, monkeypatch):
+    """Issue #1492: JSONL logs, StepTimer/manifest timing, and #1383/#1384 edit checkpoints work seamlessly
+    across batch-size halving."""
+    import types
+
+    from ablator.base_reading import BaseReadings, BaseReplay, prompts_key
+    from ablator.edit.checkpoints import EditCheckpointStore
+    from ablator.edit.layer_gradient import fit_layer_gains_halving
+    from ablator.edit.search import StrengthSearch
+    from ablator.event_log import StepEventLogger, read_step_events
+    from ablator.timing import StepTimer
+
+    # 1. cuda_oom.batch_size_fallback_info, StepTimer (manifest), and StepEventLogger (logs/<step>.jsonl).
+    monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_PHASE_ENV, "edit")
+    monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_INITIAL_ENV, "64")
+    monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_CURRENT_ENV, "16")
+    monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_HISTORY_ENV, "64,32,16")
+    monkeypatch.setenv(cuda_oom.BATCH_SIZE_FALLBACK_RETRIES_ENV, "2")
+
+    info = cuda_oom.batch_size_fallback_info("edit")
+    assert info == {
+        "phase": "edit",
+        "initial_batch_size": 64,
+        "final_batch_size": 16,
+        "history": [64, 32, 16],
+        "retries": 2,
+    }
+    # Cross-step isolation: eval does not inherit edit's fallback record.
+    assert cuda_oom.batch_size_fallback_info("eval") is None
+
+    rec = StepTimer("edit").finish(
+        args=types.SimpleNamespace(batch_size="16"),
+        gpu_model="x", gpu_count=1, offload_enabled=True,
+    )
+    assert rec["batch_size"] == 16
+    assert rec["batch_size_fallback"] == info
+    eval_rec = StepTimer("eval").finish(
+        args=types.SimpleNamespace(batch_size="8"),
+        gpu_model="x", gpu_count=1, offload_enabled=True,
+    )
+    assert eval_rec["batch_size"] == 8
+    assert eval_rec["batch_size_fallback"] is None
+
+    ev = StepEventLogger(tmp_path, "edit")
+    ev.start(model="m", batch_size="16")
+    ev.done(status="ok")
+    records = read_step_events(tmp_path, "edit")
+    assert len(records) == 2
+    assert records[0]["batch_size_fallback"] == info
+    assert records[1]["batch_size"] == 16
+    assert records[1]["batch_size_fallback"] == info
+
+    # 2. #1383 EditCheckpointStore conditions do not conflict when batch_size changes, and restore_phase1_state
+    #    aliases capability_scores keys so BaseReplay never raises BaseNotRead after halving 64 -> 32.
+    store = EditCheckpointStore(tmp_path / "cp_run")
+    conds = {"model": "m", "seed": 0, "rank": 4}
+    store.initialize(conds)
+    assert store.validate_conditions(conds) == []
+
+    prompts = ["p1", "p2"]
+    k64 = prompts_key("capability_scores", prompts, 128, 64)
+    k32 = prompts_key("capability_scores", prompts, 128, 32)
+    dummy_search = object.__new__(StrengthSearch)
+    dummy_search.batch_size = 32
+    dummy_search.max_new_tokens = 128
+    dummy_search.model = None
+    dummy_search.base_model = None
+    dummy_search.benign = types.SimpleNamespace(prompts=[])
+    dummy_search._quality_reader = lambda: None
+    dummy_search._multimode_modes = lambda: []
+    readings = BaseReadings()
+    dummy_search.restore_phase1_state(
+        {"base_readings_values": [{"key": list(k64), "value": [[[1.5, 4], [2.0, 5]], {"eos": 2}]}]},
+        base_readings=readings,
+    )
+    replay = BaseReplay(readings)
+    scores, stop = replay.value(k32)
+    assert scores == [(1.5, 4), (2.0, 5)] and stop == {"eos": 2}
+
+    # 3. #1384 fit_layer_gains_halving discards incompatible saved batch_size=64 resume_state when called at 32.
+    seen_calls = []
+
+    def fake_fit(model, tokenizer, *, batch_size, resume_state=None, on_step_checkpoint=None, **kw):
+        seen_calls.append((batch_size, resume_state))
+        return {"batch_size": batch_size, "gains": {}}
+
+    monkeypatch.setattr("ablator.edit.layer_gradient.fit_layer_gains", fake_fit)
+    out = fit_layer_gains_halving(
+        None, None,
+        batch_size=32,
+        resume_state={"batch_size": 64, "next_step": 3, "halvings": []},
+        free=lambda: None,
+        release=lambda m: None,
+        harmful=["a"] * 64,
+        harmless=["b"] * 64,
+    )
+    assert seen_calls == [(32, None)]
+    assert out["batch_size_asked"] == 32

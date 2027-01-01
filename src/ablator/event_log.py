@@ -479,11 +479,20 @@ class StepEventLogger:
         """Append one event record with the common envelope and flush immediately."""
         return self._emit(event, fields)
 
+    def _with_batch_fallback_fields(self, fields: dict[str, Any]) -> dict[str, Any]:
+        from .cuda_oom import batch_size_fallback_info
+
+        fb = batch_size_fallback_info(self.step)
+        if fb is not None:
+            fields.setdefault("batch_size_fallback", fb)
+            fields.setdefault("batch_size", fb["final_batch_size"])
+        return fields
+
     def start(self, **fields: Any) -> dict[str, Any] | None:
-        return self._emit("start", fields)
+        return self._emit("start", self._with_batch_fallback_fields(dict(fields)))
 
     def done(self, **fields: Any) -> dict[str, Any] | None:
-        return self._emit("done", fields, default_duration_to_elapsed=True)
+        return self._emit("done", self._with_batch_fallback_fields(dict(fields)), default_duration_to_elapsed=True)
 
     def refused(self, reason: str | None = None, **fields: Any) -> dict[str, Any] | None:
         if reason is not None:
@@ -496,7 +505,7 @@ class StepEventLogger:
             fields.setdefault("reason", str(err))
         elif err is not None:
             fields.setdefault("reason", str(err))
-        return self._emit("error", fields, default_duration_to_elapsed=True)
+        return self._emit("error", self._with_batch_fallback_fields(dict(fields)), default_duration_to_elapsed=True)
 
 
 HARDWARE_LOG_STEP = "hardware"

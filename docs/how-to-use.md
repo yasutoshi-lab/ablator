@@ -50,8 +50,8 @@
 | `--device <dev\|map>` | モデルを読み込む全ステップへ適用します。`default=auto,edit=cpu,eval=auto` のマップ記法や `--<phase>-device` による個別指定も可能です（[#615](https://github.com/yasutoshi-lab/ablator/issues/615)） |
 | `--edited-device <dev\|map>` | `edit` と `eval` で編集済みモデルを配置するデバイスを指定します（`--edit-edited-device` / `--eval-edited-device` 可） |
 | `--base-reading <mode>` | `edit` と `eval` のベースモデル読込方式（既定 `precomputed`: ベース計測後に解放してから編集版を読込。`resident` は同時保持、[#1390](https://github.com/yasutoshi-lab/ablator/issues/1390)） |
-| `--max-memory <json>` | `ABULATOR_MAX_MEMORY` として設定します。指定すると OOM 時のオフロード自動切替は無効になります |
-| `--no-offload-fallback` | GPU 単体試行と OOM 時のオフロード自動再試行を無効にします（[#1349](https://github.com/yasutoshi-lab/ablator/issues/1349)） |
+| `--max-memory <json>` | `ABULATOR_MAX_MEMORY` として設定します。指定すると OOM 時のオフロード自動切替とバッチサイズ段階縮小フォールバックは無効になります |
+| `--no-offload-fallback` | GPU 単体試行、OOM 時のオフロード自動再試行、およびバッチサイズ段階縮小フォールバックを無効にします（[#1349](https://github.com/yasutoshi-lab/ablator/issues/1349)・[#1492](https://github.com/yasutoshi-lab/ablator/issues/1492)） |
 | `--allow-disk-offload` | GPU + CPU 超過時のディスクオフロードを許可します（既定は拒否、[#1353](https://github.com/yasutoshi-lab/ablator/issues/1353)） |
 | `--ram-limit-pct <N>` | デバイス RAM 総容量（親 cgroup 上限があれば小さい方）に対する全プロセス共通のハード上限割合（`10`〜`98`、小数可、既定 `85`、環境変数 `ABULATOR_RAM_LIMIT_PCT`、`--ram-limit` と排他、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |
 | `--ram-limit <SIZE>` | 全プロセス共通のハード RAM 上限を絶対値で指定します（例: `40G`, `55GiB`、環境変数 `ABULATOR_RAM_LIMIT`、`--ram-limit-pct` と排他、[#1488](https://github.com/yasutoshi-lab/ablator/issues/1488)） |

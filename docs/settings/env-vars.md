@@ -18,6 +18,7 @@
 | `ABULATOR_OFFLOAD_FALLBACK` | 未設定 / 文字列 | OOM 後の自動フォールバック理由をマニフェストへ引き継ぐ内部変数（`cuda_oom.py`, `timing.py`, `run.sh`） |
 | `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` | `0.6` / `(0, 1]` | OOM フォールバック時に各 GPU へ割り当てる重み比率（`cuda_oom.py`） |
 | `ABULATOR_OFFLOAD_FALLBACK_STATE_FILE` | 未設定 / ファイルパス | プロセス内フォールバック状態を後続フェーズへ引き継ぐ一時ファイル（`cuda_oom.py`, `run.sh`） |
+| `ABULATOR_BATCH_SIZE_FALLBACK_*` | `run.sh` が設定 / 内部変数 | オフロード後 OOM による `--batch-size` 段階縮小履歴（`PHASE`/`INITIAL`/`CURRENT`/`HISTORY`/`RETRIES`）を `logs/<step>.jsonl`・`manifest.yaml` へ引き継ぐ内部変数（`run.sh`, `cuda_oom.py`, `event_log.py`, `timing.py`, #1492） |
 | `ABULATOR_NO_DISK_OFFLOAD` | 未設定（`run.sh` では既定 `1`） / `1` | GPU + CPU 超過時の暗黙ディスクオフロードを拒否（`cuda_oom.py`, `run.sh`） |
 | `ABULATOR_ALLOW_DISK_OFFLOAD` | 未設定 / `1` | ディスクオフロードを明示許可。`run.sh --allow-disk-offload` に対応（`cuda_oom.py`, `run.sh`） |
 | `ABULATOR_OFFLOAD_FOLDER` | 未設定 / ディレクトリパス | ディスクオフロード許可時の一時退避ディレクトリ親パス（`cuda_oom.py`） |

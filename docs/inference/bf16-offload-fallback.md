@@ -36,14 +36,19 @@ flowchart LR
   B -- "はい (終了コード 75)" --> D["python -m ablator.cuda_oom で予算算出"]
   D --> E["オフロード有効化 (pinned + MAX_MEMORY)"]
   E --> F["同一フェーズを再実行 (以降も継続)"]
+  F --> G{"extract/edit/eval で再度終了コード 75?"}
+  G -- "いいえ" --> C
+  G -- "はい (B > 1)" --> H["--batch-size を max(1, B // 2) へ半減し再実行"]
+  H --> G
 ```
 
 1. 初回試行では `ABULATOR_GPU_ONLY=1` を付与し、`plan_load` と `load_checked` が CPU またはディスクへの溢れを `GpuOnlyLoadDoesNotFit` として検出します。実行中の CUDA OOM やバッチサイズ探索の全面 OOM（`BatchSearchOutOfMemory`）も含め、`caused_by_cuda_oom` が該当すると CLI は終了コード `75`（`EXIT_CUDA_OOM`）で終了します。
 2. `run.sh` は終了コード `75` を受け取ると `python -m ablator.cuda_oom` を呼び出し、各 GPU の総容量に対する `FALLBACK_GPU_FRACTION`（既定 `0.6`、`ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` で変更可）と現在の空き容量から余裕を引いた値、およびホスト/cgroup 空きメモリの `0.8` 倍（`FALLBACK_CPU_FRACTION`）を `ABULATOR_MAX_MEMORY` として算出します。
-3. 再試行では `ABULATOR_EXPERT_OFFLOAD=pinned`、`ABULATOR_PIN_OFFLOADED=1`、`ABULATOR_OFFLOAD_FALLBACK` を設定して同一フェーズを実行します。再試行時、`plan_load` は単一カード指定（`cuda` / `cuda:N`）を当該カードと CPU のみを使用する `device_map="auto"` へ変換し、以降のフェーズもこのオフロード設定を引き継ぎます。
-4. 外部生成サーバの停止後など先頭からやり直せない区間では、`mark_phase_cannot_restart` により終了コード `75` の送出を抑止し、`run_with_in_process_offload_retry` がプロセス内でフレームを解放してオフロードへ切り替えたうえで、`ABULATOR_OFFLOAD_FALLBACK_STATE_FILE` を介して後続フェーズへ状態を引き継ぎます。
-5. ディスクオフロードは既定で禁止（`ABULATOR_NO_DISK_OFFLOAD=1`）されており、GPU と CPU の合計容量を超える場合は `DiskOffloadNotAllowed` で fail-closed 停止します。
-6. `run.sh` は起動時に `min(MemTotal, 親 cgroup の memory.max)` の 85% を cgroup v2 ハード上限（`MemoryMax` + `MemorySwapMax=0`）として全フェーズ・全子プロセスへ適用します（#1488）。オフロード時の必要 RAM が上限を超える見込みの場合、上限を自動で引き上げず終了コード `76`（`EXIT_RAM_LIMIT_EXCEEDED`）で安全停止し、`--ram-limit-pct` / `--ram-limit` による再実行手順を案内します。
+3. 再試行では `ABULATOR_EXPERT_OFFLOAD=pinned`、`ABULATOR_PIN_OFFLOADED=1`、`ABULATOR_OFFLOAD_FALLBACK` を設定して同一フェーズを元の `--batch-size` で実行します。再試行時、`plan_load` は単一カード指定（`cuda` / `cuda:N`）を当該カードと CPU のみを使用する `device_map="auto"` へ変換し、以降のフェーズもこのオフロード設定を引き継ぎます。
+4. RAM オフロード有効下（当フェーズで有効化した場合、および前フェーズから引き継いだ場合の双方）で `--batch-size` を受け取る推論フェーズ（`extract` / `edit` / `eval`）が再び終了コード `75` で失敗した場合、`run.sh` は実効バッチサイズ `B` を段階的に半減（`max(1, B // 2)`、最小 `1`）して同一フェーズを再実行します（#1492）。`--batch-size 1` でも終了コード `75` となった場合は再試行を打ち切り停止します。`--batch-size auto` / `0` は自動探索のため半減対象外とし、縮小したバッチサイズは当該フェーズのみへ適用して後続フェーズへ引き継ぎません。`--no-offload-fallback`、`--max-memory`、またはオフロード系環境変数を明示指定した場合はオフロード切替・バッチサイズ縮小のいずれも無効化されます。
+5. 外部生成サーバの停止後など先頭からやり直せない区間では、`mark_phase_cannot_restart` により終了コード `75` の送出を抑止し、`run_with_in_process_offload_retry` がプロセス内でフレームを解放してオフロードへ切り替えたうえで、`ABULATOR_OFFLOAD_FALLBACK_STATE_FILE` を介して後続フェーズへ状態を引き継ぎます。
+6. ディスクオフロードは既定で禁止（`ABULATOR_NO_DISK_OFFLOAD=1`）されており、GPU と CPU の合計容量を超える場合は `DiskOffloadNotAllowed` で fail-closed 停止します（終了コード `75` ではないためバッチサイズ縮小再実行は実施しません）。
+7. `run.sh` は起動時に `min(MemTotal, 親 cgroup の memory.max)` の 85% を cgroup v2 ハード上限（`MemoryMax` + `MemorySwapMax=0`）として全フェーズ・全子プロセスへ適用します（#1488）。オフロード時の必要 RAM が上限を超える見込みの場合、上限を自動で引き上げず終了コード `76`（`EXIT_RAM_LIMIT_EXCEEDED`）で安全停止し、`--ram-limit-pct` / `--ram-limit` による再実行手順を案内します（終了コード `76` や cgroup OOM `137` でもバッチサイズ縮小再実行は実施しません）。
 
 ## 主要オプション・設定
 
@@ -52,8 +57,8 @@ flowchart LR
 | `--device <dev\|map>` | `run.sh`, `ablator` 各ステップ | 単一指定（`auto`, `cuda:0`, `cpu` 等）または `run.sh` のフェーズ別指定（例: `default=auto,edit=cpu`）および `--<phase>-device` を受け付けます。 |
 | `--edited-device <dev\|map>` | `run.sh`, `edit`, `eval` | 編集済みモデルの配置先を指定します。`run.sh` では `edit=...,eval=...` や `--edit-edited-device` / `--eval-edited-device` も指定可能です。 |
 | `--base-reading <mode>` | `run.sh`, `edit`, `eval` | `resident`（同時常駐）または `precomputed`（ベース計測後に解放）。`run.sh` の既定は `precomputed`（別 GPU 指定時等は自動解除）、CLI 単体の既定は `resident` です。 |
-| `--max-memory <json>` | `run.sh` | `ABULATOR_MAX_MEMORY` として渡します（例: `'{"0": "40GiB", "cpu": "120GiB"}'`）。指定時は OOM 自動切替が無効になります。 |
-| `--no-offload-fallback` | `run.sh` | GPU 専用初回試行および終了コード 75 による自動オフロード再試行を無効化します。 |
+| `--max-memory <json>` | `run.sh` | `ABULATOR_MAX_MEMORY` として渡します（例: `'{"0": "40GiB", "cpu": "120GiB"}'`）。指定時は OOM 自動切替およびバッチサイズ縮小フォールバックが無効になります。 |
+| `--no-offload-fallback` | `run.sh` | GPU 専用初回試行および終了コード 75 による自動オフロード再試行・バッチサイズ段階縮小を無効化します（#1349, #1492）。 |
 | `--allow-disk-offload` | `run.sh` | `ABULATOR_ALLOW_DISK_OFFLOAD=1` を有効にし、GPU + CPU 超過時のディスクオフロードを許可します（読み込みごとに一時ディレクトリを作成し終了時に削除）。 |
 | `--ram-limit-pct <N>` / `--ram-limit <SIZE>` | `run.sh` | cgroup v2 ハード RAM 上限（既定 `85%`、`MemorySwapMax=0`）を割合（`10`〜`98`）または絶対値で上書きします（排他、#1488）。 |
 | `--allow-ram-swap` / `--no-ram-limit` | `run.sh` | スワップ許可（英文警告付き）または RAM 上限強制の無効化を指定します（#1488）。 |

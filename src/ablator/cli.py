@@ -17046,6 +17046,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "suite": getattr(args, "suite", None),
             "benign_set": getattr(args, "benign_set", None),
             "arm": getattr(args, "arm", None),
+            "batch_size": getattr(args, "batch_size", None),
             "sections": sections,
         }
         if resumed_sections is not None:

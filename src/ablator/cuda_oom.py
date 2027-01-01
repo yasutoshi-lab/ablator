@@ -43,6 +43,12 @@ RAM_PARENT_CGROUP_MAX_BYTES_ENV = "ABULATOR_RAM_PARENT_CGROUP_MAX_BYTES"
 RAM_ALLOW_SWAP_ENV = "ABULATOR_ALLOW_RAM_SWAP"
 RAM_SWAP_ALLOWED_ENV = "ABULATOR_RAM_SWAP_ALLOWED"
 NO_RAM_LIMIT_ENV = "ABULATOR_NO_RAM_LIMIT"
+# Set by run.sh when a phase retries with a halved --batch-size after CUDA OOM under RAM offload (issue #1492).
+BATCH_SIZE_FALLBACK_PHASE_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_PHASE"
+BATCH_SIZE_FALLBACK_INITIAL_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_INITIAL"
+BATCH_SIZE_FALLBACK_CURRENT_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_CURRENT"
+BATCH_SIZE_FALLBACK_HISTORY_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_HISTORY"
+BATCH_SIZE_FALLBACK_RETRIES_ENV = "ABULATOR_BATCH_SIZE_FALLBACK_RETRIES"
 
 # Working buffer overhead added on top of offloaded weights when pre-checking against the RAM limit (issue #1488):
 # accounts for staging buffers, pinned host allocator power-of-2 rounding, and Python/PyTorch host runtime overhead.
@@ -132,6 +138,45 @@ def disk_offload_folder() -> str | None:
 
 def offload_fallback_reason() -> str | None:
     return (os.environ.get(FALLBACK_ENV) or "").strip() or None
+
+
+def batch_size_fallback_info(step: str | None = None) -> dict[str, Any] | None:
+    """Structured batch-size shrink fallback state propagated by `run.sh`, or None when inactive (issue #1492)."""
+    retries = _parse_positive_int_env(BATCH_SIZE_FALLBACK_RETRIES_ENV)
+    if retries is None:
+        return None
+    phase = (os.environ.get(BATCH_SIZE_FALLBACK_PHASE_ENV) or "").strip() or None
+    if step is not None and phase is not None and phase != str(step).strip():
+        return None
+    initial = _parse_positive_int_env(BATCH_SIZE_FALLBACK_INITIAL_ENV)
+    current = _parse_positive_int_env(BATCH_SIZE_FALLBACK_CURRENT_ENV)
+    if initial is None or current is None:
+        return None
+    history_raw = (os.environ.get(BATCH_SIZE_FALLBACK_HISTORY_ENV) or "").strip()
+    history: list[int] = []
+    if history_raw:
+        for tok in history_raw.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                val = int(tok)
+            except ValueError:
+                history = []
+                break
+            if val <= 0:
+                history = []
+                break
+            history.append(val)
+    if not history:
+        history = [initial, current] if initial != current else [current]
+    return {
+        "phase": phase,
+        "initial_batch_size": initial,
+        "final_batch_size": current,
+        "history": history,
+        "retries": retries,
+    }
 
 
 def _parse_positive_int_env(name: str) -> int | None:
