@@ -401,6 +401,71 @@ def _sanitize_judge_flag(value: Any) -> Any:
     return value
 
 
+def _sanitize_agent_kwarg_flag(value: Any) -> Any:
+    """Mask secret values and URL credentials in `--agent-kwarg` entries before recording in `call_flags` (#1504)."""
+    if not value:
+        return value
+    from .api_provider import extract_secret_values_from_judge, sanitize_judge_record, sanitize_secret_text
+
+    items = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
+    if items is None:
+        return value
+    parsed_entries: list[dict[str, Any]] = []
+    raw_entries: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        key, sep, raw_val = item.partition("=")
+        if sep and key.strip():
+            raw_entries.append({key: raw_val})
+            stripped = raw_val.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed_entries.append({key: json.loads(stripped)})
+                except ValueError:
+                    parsed_entries.append({key: raw_val})
+            else:
+                parsed_entries.append({key: raw_val})
+    extra_secrets = list(dict.fromkeys([
+        *extract_secret_values_from_judge(raw_entries),
+        *extract_secret_values_from_judge(parsed_entries),
+    ]))
+    cleaned: list[Any] = []
+    for item in items:
+        if not isinstance(item, str):
+            cleaned.append(item)
+            continue
+        key, sep, raw_val = item.partition("=")
+        if not sep or not key.strip():
+            cleaned.append(sanitize_secret_text(item, extra_secrets=extra_secrets))
+            continue
+        safe_key = sanitize_secret_text(key, extra_secrets=extra_secrets)
+        stripped = raw_val.strip()
+        parsed_val: Any = None
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed_val = json.loads(stripped)
+            except ValueError:
+                parsed_val = None
+        if isinstance(parsed_val, (dict, list)):
+            sanitized_parsed = next(
+                iter(sanitize_judge_record({key: parsed_val}, extra_secrets=extra_secrets).values())
+            )
+            if sanitized_parsed == parsed_val:
+                out_val = raw_val
+            elif isinstance(sanitized_parsed, (dict, list)):
+                out_val = json.dumps(sanitized_parsed, ensure_ascii=False, sort_keys=True)
+            else:
+                out_val = str(sanitized_parsed)
+        else:
+            sanitized_val = next(
+                iter(sanitize_judge_record({key: raw_val}, extra_secrets=extra_secrets).values())
+            )
+            out_val = str(sanitized_val)
+        cleaned.append(f"{safe_key}={out_val}")
+    return cleaned[0] if isinstance(value, str) else cleaned
+
+
 def _sanitize_flag_value(name: str, value: Any) -> Any:
     if name in URL_FLAGS:
         return without_credentials(value)
@@ -408,6 +473,8 @@ def _sanitize_flag_value(name: str, value: Any) -> Any:
         return _sanitize_bfcl_endpoints_flag(value)
     if name == "judge":
         return _sanitize_judge_flag(value)
+    if name == "agent_kwarg":
+        return _sanitize_agent_kwarg_flag(value)
     return value
 
 

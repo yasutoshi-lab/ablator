@@ -422,6 +422,119 @@ def _is_secret_url_query_key(key: str) -> bool:
     return any(tok in _URL_QUERY_SECRET_TOKENS for tok in tokens)
 
 
+_SHORT_SECRET_STOPWORDS: frozenset[str] = frozenset({
+    "a", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in",
+    "is", "it", "me", "my", "no", "of", "ok", "on", "or", "so", "to", "up",
+    "us", "we",
+    "the", "and", "for", "not", "are", "was", "has", "had", "can", "may",
+    "but", "all", "any", "use", "get", "set", "out", "off", "via", "per",
+    "from", "with", "that", "this", "must", "will", "have", "been", "were",
+    "does", "only", "into", "over", "when", "none", "null", "true", "false",
+    "error", "failed", "invalid", "missing", "empty", "found", "valid",
+    "denied", "rejected", "expired", "unknown",
+})
+_CONTEXT_ONLY_SHORT_SECRETS: frozenset[str] = _SHORT_SECRET_STOPWORDS | frozenset({
+    "http", "https", "json", "yaml", "pass", "base", "run", "test", "key",
+    "token", "secret", "auth", "user", "pwd", "status", "model", "com",
+    "org", "net", "tmp", "var", "src", "end", "one", "two", "new", "now",
+    "yes", "docker", "harbor", "local",
+})
+_SHORT_SECRET_KEY_SRC = (
+    r"(?:(?:api|access|private|secret|auth|client|user|db|proxy|basic|http|https)[_-]?)?"
+    r"(?:api[_-]?key|apikey|passw(?:or)?d|pwd|pass(?:phrase|code)?|"
+    r"token|secret|key|auth(?:orization|entication)?|bearer|"
+    r"credentials?|userinfo|cookie|sig(?:nature)?)"
+    r"|unauthori[sz]ed"
+    r"|auth(?:orization|entication)?\s+(?:failed|error|denied|rejected)"
+)
+_PATH_INDEX_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _collect_secrets_by_tier(
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[list[str], list[str], list[str]]:
+    """Partition active secrets into `(long >=8, standalone 3..7, contextual)`, sorted longest-first (#914, #1504)."""
+    env = os.environ if environ is None else environ
+    long_secrets: list[str] = []
+    medium_secrets: list[str] = []
+    contextual_secrets: list[str] = []
+    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        val = (env.get(key_name) or "").strip()
+        if len(val) >= 8 and not _REDACTED_PLACEHOLDER_RE.fullmatch(val):
+            long_secrets.append(val)
+    for item in extra_secrets:
+        s = str(item or "").strip()
+        if not s or _REDACTED_PLACEHOLDER_RE.fullmatch(s):
+            continue
+        if len(s) >= 8:
+            long_secrets.append(s)
+        elif len(s) >= 3 and not s.isdigit() and s.lower() not in _CONTEXT_ONLY_SHORT_SECRETS:
+            medium_secrets.append(s)
+        else:
+            contextual_secrets.append(s)
+    return (
+        sorted(set(long_secrets), key=len, reverse=True),
+        sorted(set(medium_secrets), key=len, reverse=True),
+        sorted(set(contextual_secrets), key=len, reverse=True),
+    )
+
+
+def _short_token_re(secret: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(secret)}(?![A-Za-z0-9_])")
+
+
+def _short_secret_context_patterns(secret: str) -> list[re.Pattern[str]]:
+    escaped = re.escape(secret)
+    tail = r"(?=$|[\s'\",;)\]}&!?]|\.(?:$|\s))"
+    key_prefix = rf"(?<![A-Za-z0-9])(?:{_SHORT_SECRET_KEY_SRC})"
+    patterns = [
+        re.compile(rf"(?i)({key_prefix}['\"]?\s*[:=]\s*['\"(]?){escaped}{tail}"),
+        re.compile(rf"(?i)(\bAuthorization['\"]?\s*[:=]\s*['\"]?(?:Bearer|Basic)\s+){escaped}{tail}"),
+        re.compile(rf"(?i)((?:\bBearer|--(?:{_SHORT_SECRET_KEY_SRC}))\s+['\"]?){escaped}{tail}"),
+        re.compile(rf"(?i)({key_prefix}\s+['\"(]){escaped}(?=['\")])"),
+    ]
+    if secret.lower() not in _SHORT_SECRET_STOPWORDS:
+        patterns.append(re.compile(rf"(?i)({key_prefix}\s+){escaped}{tail}"))
+    return patterns
+
+
+def _is_secret_field_path(loc: str) -> bool:
+    """Return True when a JSON-path location from `_iter_strings` addresses a secret or header value."""
+    parts = [_PATH_INDEX_RE.sub("", part) for part in str(loc or "").split(".") if part]
+    if not parts or parts[-1] in ("$", "<key>"):
+        return False
+    leaf = parts[-1]
+    if _is_judge_secret_key(leaf) or _is_headers_key(leaf):
+        return True
+    if len(parts) >= 2 and _is_headers_key(parts[-2]):
+        return True
+    return False
+
+
+def _secret_field_contains_short_secret(text: str, secret: str) -> bool:
+    """Return True when a secret/headers field value contains a contextual short secret."""
+    stripped = text.strip()
+    if not stripped or _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+        return False
+    if stripped == secret:
+        return True
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            token_re = _short_token_re(secret)
+            for val in parsed.values():
+                if isinstance(val, str):
+                    vs = val.strip()
+                    if vs and not _REDACTED_PLACEHOLDER_RE.fullmatch(vs) and (vs == secret or token_re.search(vs)):
+                        return True
+            return False
+    return False
+
+
 def sanitize_secret_text(
     text: str,
     *,
@@ -430,17 +543,10 @@ def sanitize_secret_text(
 ) -> str:
     """Redact any provider API key, URL credential, or token-like secret from free-form error/log text (#914, #1504)."""
     out = str(text or "")
-    env = os.environ if environ is None else environ
-    secrets: list[str] = []
-    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
-        val = (env.get(key_name) or "").strip()
-        if len(val) >= 8:
-            secrets.append(val)
-    for item in extra_secrets:
-        s = str(item or "").strip()
-        if len(s) >= 8:
-            secrets.append(s)
-    for secret in sorted(set(secrets), key=len, reverse=True):
+    long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
+        environ=environ, extra_secrets=extra_secrets,
+    )
+    for secret in long_secrets:
         out = out.replace(secret, "[REDACTED_API_KEY]")
     out = _HTTP_URL_CREDENTIALS_RE.sub(r"\1", out)
     out = _URL_QUERY_PAIR_RE.sub(
@@ -448,7 +554,13 @@ def sanitize_secret_text(
         out,
     )
     out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_API_KEY]", out)
-    return _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
+    out = _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
+    for secret in medium_secrets:
+        out = _short_token_re(secret).sub("[REDACTED]", out)
+    for secret in contextual_secrets:
+        for pat in _short_secret_context_patterns(secret):
+            out = pat.sub(r"\g<1>[REDACTED]", out)
+    return out
 
 
 def assert_no_secrets_in_record(
@@ -458,23 +570,32 @@ def assert_no_secrets_in_record(
     extra_secrets: Sequence[str] = (),
 ) -> None:
     """Fail fast if any provider API key, URL credential, or token-like secret appears anywhere inside a record."""
-    env = os.environ if environ is None else environ
-    secrets: list[str] = []
-    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
-        val = (env.get(key_name) or "").strip()
-        if len(val) >= 8:
-            secrets.append(val)
-    for item in extra_secrets:
-        s = str(item or "").strip()
-        if len(s) >= 8:
-            secrets.append(s)
+    long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
+        environ=environ, extra_secrets=extra_secrets,
+    )
+    medium_patterns = [_short_token_re(secret) for secret in medium_secrets]
+    contextual_patterns = [(secret, _short_secret_context_patterns(secret)) for secret in contextual_secrets]
 
     for loc, text in _iter_strings(payload):
-        for secret in secrets:
+        for secret in long_secrets:
             if secret in text:
                 raise RuntimeError(
                     f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
                 )
+        for pat in medium_patterns:
+            if pat.search(text):
+                raise RuntimeError(
+                    f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                )
+        if contextual_patterns:
+            secret_field = _is_secret_field_path(loc)
+            for secret, patterns in contextual_patterns:
+                if (secret_field and _secret_field_contains_short_secret(text, secret)) or any(
+                    pat.search(text) for pat in patterns
+                ):
+                    raise RuntimeError(
+                        f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                    )
         if _SECRET_VALUE_RE.search(text):
             raise RuntimeError(
                 f"REFUSED to write record: secret token pattern detected in field {loc} (issue #914)"
@@ -523,7 +644,7 @@ def sanitize_url_preserving_non_secret_query(url: str) -> str:
 
 
 def extract_url_credentials(url: str | None) -> list[str]:
-    """Extract non-trivial secret substrings (userinfo, password, credential query values) from a URL."""
+    """Extract secret substrings (userinfo, password, credential query values) from a URL (#1504)."""
     from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
     raw = str(url or "").strip()
@@ -531,15 +652,19 @@ def extract_url_credentials(url: str | None) -> list[str]:
         return []
     parts = urlsplit(raw)
     found: list[str] = []
+
+    def _add(candidate: str) -> None:
+        stripped = candidate.strip()
+        if stripped and not _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            found.append(candidate)
+
     if "@" in parts.netloc:
         userinfo = parts.netloc.rsplit("@", 1)[0]
         for candidate in (userinfo, unquote(userinfo)):
-            if len(candidate) >= 8:
-                found.append(candidate)
+            _add(candidate)
         if parts.password:
             for candidate in (parts.password, unquote(parts.password)):
-                if len(candidate) >= 8:
-                    found.append(candidate)
+                _add(candidate)
     if parts.query:
         for raw_pair in parts.query.split("&"):
             if not raw_pair or "=" not in raw_pair:
@@ -548,27 +673,36 @@ def extract_url_credentials(url: str | None) -> list[str]:
             if not raw_v or not _is_secret_url_query_key(raw_k):
                 continue
             for candidate in (raw_v, unquote(raw_v), unquote_plus(raw_v)):
-                if len(candidate) >= 8:
-                    found.append(candidate)
+                _add(candidate)
         for qk, qv in parse_qsl(parts.query, keep_blank_values=False):
-            if _is_secret_url_query_key(qk) and len(qv) >= 8:
-                found.append(qv)
+            if _is_secret_url_query_key(qk):
+                _add(qv)
     return list(dict.fromkeys(found))
 
 
 def extract_secret_values_from_judge(judge: Any) -> list[str]:
-    """Extract raw secret values from a judge config dict/list so leak checks catch non-prefixed secrets too."""
+    """Extract raw secret values from a judge/config dict or list so leak checks catch non-prefixed secrets too."""
     found: list[str] = []
 
     def _collect_secret_val(val: Any) -> None:
         if isinstance(val, str):
             s = val.strip()
-            if len(s) >= 8:
+            if s.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (Mapping, list)):
+                    _collect_secret_val(parsed)
+                    return
+            if s and not _REDACTED_PLACEHOLDER_RE.fullmatch(s):
                 found.append(s)
             if s.lower().startswith("bearer "):
                 tok = s[7:].strip()
-                if len(tok) >= 8:
+                if tok and not _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
                     found.append(tok)
+            if "://" in s:
+                found.extend(extract_url_credentials(s))
         elif isinstance(val, Mapping):
             for v in val.values():
                 _collect_secret_val(v)
@@ -628,6 +762,26 @@ def sanitize_judge_record(
                         ): ("[REDACTED]" if hv not in (None, "") else hv)
                         for hk, hv in v.items()
                     }
+                elif isinstance(v, str) and v.strip().startswith("{"):
+                    try:
+                        parsed_hdr = json.loads(v.strip())
+                    except json.JSONDecodeError:
+                        parsed_hdr = None
+                    if isinstance(parsed_hdr, Mapping):
+                        out[out_key] = json.dumps(
+                            {
+                                (
+                                    sanitize_secret_text(hk, environ=environ, extra_secrets=extra_secrets)
+                                    if isinstance(hk, str)
+                                    else hk
+                                ): ("[REDACTED]" if hv not in (None, "") else hv)
+                                for hk, hv in parsed_hdr.items()
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                    else:
+                        out[out_key] = "[REDACTED]"
                 elif v not in (None, "", False):
                     out[out_key] = "[REDACTED]"
                 else:
@@ -677,7 +831,7 @@ def sanitize_judge_record(
                     preserve_non_secret_query=preserve_non_secret_query,
                 )
                 if scrubbed_parsed != parsed:
-                    return json.dumps(scrubbed_parsed, ensure_ascii=False)
+                    return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
         return sanitize_secret_text(judge, environ=environ, extra_secrets=extra_secrets)
     return judge
 

@@ -1186,3 +1186,291 @@ def test_scrub_retained_config_preserves_file_permissions(tmp_path: Path, file_m
         assert loaded["api_url"] == "https://example.test/v1"
         assert loaded["pwd"] == "[REDACTED]"
         assert loaded["pass_rate"] == 0.9
+
+
+def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non_secret_drift(
+    monkeypatch, tmp_path, capsys,
+):
+    """Issue #1504 round 5: Harbor --resume preserves credential-bearing --agent-kwarg values via
+    temporary restoration + finally re-scrubbing while still rejecting non-secret kwarg drift."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  agent_environment:\n    enabled: true\n    agent: terminus-2\n    environment: docker\n    trials_per_task: 1\n",
+        encoding="utf-8",
+    )
+
+    stamp = "2026-12-22__12-00-00"
+    api_key_secret = "agent-live-key-987654"
+    hdr_token_secret = "hdr-bearer-secret-4321"
+    proxy_pw_secret = "prx77"
+    proxy_q_secret = "qk88"
+    live_proxy = f"https://puser:{proxy_pw_secret}@proxy.example.test/v1?api-version=2024-10-01&api_key={proxy_q_secret}"
+    safe_proxy = "https://proxy.example.test/v1?api-version=2024-10-01"
+    live_headers_str = json.dumps({"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"})
+    leaked_tokens = (api_key_secret, hdr_token_secret, proxy_pw_secret, proxy_q_secret, "puser:")
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "0.28.0", "command": name, "read_from": "test"},
+    )
+
+    state: dict[str, object] = {"resume_mode": "ok", "observed": {}}
+
+    def fake_harbor(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "run"]:
+            jobs_dir = Path(cmd[cmd.index("--jobs-dir") + 1])
+            parsed_kw: dict[str, object] = {}
+            for i, arg in enumerate(cmd):
+                if arg == "--agent-kwarg":
+                    k, _, v = cmd[i + 1].partition("=")
+                    parsed_kw[k] = cap_mod.harbor_kwarg_value(v)
+            assert parsed_kw["api_key"] == api_key_secret
+            assert parsed_kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
+            assert parsed_kw["proxy_url"] == live_proxy
+            assert parsed_kw["temperature"] == 0.0
+
+            job_dir = jobs_dir / stamp
+            job_dir.mkdir(parents=True, exist_ok=True)
+            (job_dir / "config.json").write_text(
+                json.dumps({
+                    "job_name": stamp,
+                    "n_samples": 1,
+                    "n_concurrent_trials": 4,
+                    "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                    "environment": {"type": "docker"},
+                    "agents": [{
+                        "name": "terminus-2",
+                        "model_name": "fixture",
+                        "base_url": "http://127.0.0.1:8000/v1",
+                        "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                        "kwargs": parsed_kw,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            t0 = job_dir / "task_0__trial1"
+            t0.mkdir(parents=True, exist_ok=True)
+            (t0 / "config.json").write_text(
+                json.dumps({
+                    "agent": {
+                        "name": "terminus-2",
+                        "base_url": "http://127.0.0.1:8000/v1",
+                        "kwargs": parsed_kw,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (t0 / "result.json").write_text(
+                json.dumps({
+                    "trial_name": "task_0__trial1",
+                    "task_name": "task_0",
+                    "verifier_result": None,
+                    "exception_info": {"exception_type": "CancelledError"},
+                    "reward_valid": False,
+                }),
+                encoding="utf-8",
+            )
+            (job_dir / "result.json").write_text(
+                json.dumps({"n_total_trials": 1, "stats": {"evals": {}}}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        assert cmd[:4] == ["harbor", "jobs", "resume", "-p"]
+        job_dir = Path(cmd[4])
+        if state["resume_mode"] == "missing":
+            raise FileNotFoundError("harbor")
+        job_cfg = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))
+        t0_cfg = json.loads((job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))
+        sessions_during = (job_dir.parent / "harbor_sessions.json").read_text(encoding="utf-8")
+        state["observed"] = {
+            "job_kwargs": job_cfg["agents"][0]["kwargs"],
+            "trial_kwargs": t0_cfg["agent"]["kwargs"],
+            "job_mode": stat.S_IMODE((job_dir / "config.json").stat().st_mode),
+            "sessions_during": sessions_during,
+        }
+        if state["resume_mode"] == "fail":
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                stdout="",
+                stderr=f"resume error: rejected {api_key_secret} and {hdr_token_secret} and {proxy_pw_secret}",
+            )
+        (job_dir / "task_0__trial1" / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_0__trial1",
+                "task_name": "task_0",
+                "verifier_result": {"rewards": {"reward": 1}},
+                "exception_info": None,
+                "reward_valid": True,
+            }),
+            encoding="utf-8",
+        )
+        (job_dir / "result.json").write_text(
+            json.dumps({
+                "n_total_trials": 1,
+                "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"mean": 1.0}]}}},
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cap_mod, "run_letting_harbor_stop", fake_harbor)
+
+    base_argv = [
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "harbor",
+        "--side", "base",
+        "--tasks", "terminal_bench",
+        "--endpoint", "http://127.0.0.1:8000/v1",
+        "--n-concurrent", "4",
+        "--agent-kwarg", f"api_key={api_key_secret}",
+        "--agent-kwarg", f"headers={live_headers_str}",
+        "--agent-kwarg", f"proxy_url={live_proxy}",
+        "--agent-kwarg", "temperature=0.0",
+    ]
+    harbor_dir = run_dir / "agentic" / "base" / "harbor"
+    job_dir = harbor_dir / stamp
+
+    def _assert_scrubbed_on_disk() -> None:
+        blobs = [
+            (job_dir / "config.json").read_text(encoding="utf-8"),
+            (job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"),
+            (harbor_dir / "harbor_sessions.json").read_text(encoding="utf-8"),
+            (run_dir / "manifest.yaml").read_text(encoding="utf-8"),
+            (run_dir / "agentic" / "base" / "agentic_harbor.json").read_text(encoding="utf-8"),
+        ]
+        for blob in blobs:
+            for tok in leaked_tokens:
+                assert tok not in blob
+        job_kw = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))["agents"][0]["kwargs"]
+        t0_kw = json.loads((job_dir / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))["agent"]["kwargs"]
+        for kw in (job_kw, t0_kw):
+            assert kw["api_key"] == "[REDACTED]"
+            assert kw["headers"] == {"Authorization": "[REDACTED]", "X-Org": "[REDACTED]"}
+            assert kw["proxy_url"] == safe_proxy
+            assert kw["temperature"] == 0.0
+
+    # 1. Initial run: Harbor receives live kwargs, retained configs / sessions / manifest / record are scrubbed.
+    assert main(base_argv) == 0
+    capsys.readouterr()
+    _assert_scrubbed_on_disk()
+
+    # harbor_resume_mismatches accepts redacted job config against live call kwargs, and rejects non-secret drift.
+    scrubbed_job_cfg = json.loads((job_dir / "config.json").read_text(encoding="utf-8"))
+    live_kw_map = {
+        "api_key": api_key_secret,
+        "headers": live_headers_str,
+        "proxy_url": live_proxy,
+        "temperature": "0.0",
+    }
+    assert cap_mod.harbor_resume_mismatches(
+        scrubbed_job_cfg,
+        model_endpoint="http://127.0.0.1:8000/v1",
+        model_name="fixture",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=4,
+        agent_kwargs=live_kw_map,
+        drawn=None,
+    ) == []
+
+    # 2. Normal --resume: succeeds, Harbor sees live kwargs during execution, and configs are re-scrubbed on exit.
+    assert main([*base_argv, "--resume"]) == 0
+    capsys.readouterr()
+    obs = state["observed"]
+    for kw in (obs["job_kwargs"], obs["trial_kwargs"]):
+        assert kw["api_key"] == api_key_secret
+        assert kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
+        assert kw["proxy_url"] == live_proxy
+        assert kw["temperature"] == 0.0
+    assert obs["job_mode"] == 0o600
+    for tok in leaked_tokens:
+        assert tok not in obs["sessions_during"]
+    _assert_scrubbed_on_disk()
+
+    # 3. Error exit on --resume (both non-zero rc and FileNotFoundError) still re-scrubs configs & redacts stderr.
+    for fail_mode in ("fail", "missing"):
+        state["resume_mode"] = fail_mode
+        assert main([*base_argv, "--resume"]) == 1
+        io = capsys.readouterr()
+        for tok in leaked_tokens:
+            assert tok not in io.err and tok not in io.out
+        _assert_scrubbed_on_disk()
+
+    # 4. Changing a non-secret kwarg (temperature=0.5) on --resume is still rejected without leaking secrets.
+    state["resume_mode"] = "ok"
+    drifted_argv = [*base_argv[:-1], "temperature=0.5", "--resume"]
+    assert main(drifted_argv) == 1
+    drift_io = capsys.readouterr()
+    assert "agent kwargs:" in drift_io.err
+    for tok in leaked_tokens:
+        assert tok not in drift_io.err and tok not in drift_io.out
+    _assert_scrubbed_on_disk()
+
+
+def test_agentic_failure_redacts_short_credentials_without_mangling_prose(monkeypatch, tmp_path, capsys):
+    """Issue #1504 round 5: short (<8 char) endpoint password/query credentials echoed separately from URLs in
+    stderr are redacted in error output and persisted failure events without mangling unrelated prose."""
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  instruction_following:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    live_ep = "http://u:pw123@127.0.0.1:8000/v1?token=tk99&api_key=x9"
+    stderr_msg = (
+        "upstream auth failed: invalid password pw123, bad token tk99, api_key=x9; "
+        "unrelated prose model pw12345 token tk9900 matrix x9 scale at http://127.0.0.1:8000/v1"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr_msg),
+    )
+
+    rc = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "ifbench",
+        "--endpoint", live_ep,
+    ])
+    assert rc == 1
+    captured = capsys.readouterr()
+    manifest_raw = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    err_event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert err_event["status"] == "error"
+    err_text = err_event["details"]["error"]
+
+    for blob in (err_text, captured.err, manifest_raw):
+        assert "u:pw123" not in blob
+        assert "pw123," not in blob and "password pw123" not in blob
+        assert "token tk99," not in blob
+        assert "api_key=x9" not in blob
+    assert "model pw12345" in err_text
+    assert "token tk9900" in err_text
+    assert "matrix x9 scale" in err_text
+    assert "http://127.0.0.1:8000/v1" in err_text

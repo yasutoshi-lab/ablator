@@ -323,3 +323,82 @@ def test_abbreviated_password_fields_masked_in_judge_without_benign_false_positi
         assert parsed_flag[key] == "[REDACTED]"
     for key, expected in benign_fields.items():
         assert parsed_flag[key] == expected
+
+
+def test_short_url_credentials_redacted_without_false_positives_and_agent_kwarg_call_flags_masked():
+    """Issue #1504 round 5: short (<8 char) URL credentials are extracted/redacted/guarded without mangling
+    unrelated prose, and credential-bearing --agent-kwarg entries are masked in call_flags."""
+    import json
+
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_secret_text,
+    )
+
+    url = "http://u:pw123@127.0.0.1:8000/v1?token=tk99&api_key=x9"
+    extracted = extract_url_credentials(url)
+    for expected in ("u:pw123", "pw123", "tk99", "x9"):
+        assert expected in extracted
+
+    raw_text = (
+        "auth failed: rejected pw123 and tk99 (Unauthorized: x9, api_key=x9, auth failed (x9)); "
+        "keep pw12345, tk9900, and matrix x9 scale intact"
+    )
+    redacted = sanitize_secret_text(raw_text, extra_secrets=extracted)
+    assert "rejected [REDACTED]" in redacted
+    assert "and [REDACTED]" in redacted
+    assert "Unauthorized: [REDACTED]" in redacted
+    assert "api_key=[REDACTED]" in redacted
+    assert "auth failed ([REDACTED])" in redacted
+    assert "pw12345" in redacted and "tk9900" in redacted and "matrix x9 scale" in redacted
+    assert_no_secrets_in_record({"error": redacted}, extra_secrets=extracted)
+
+    for leaked_payload in (
+        {"error": "rejected pw123"},
+        {"error": "bad token tk99"},
+        {"error": "401 Unauthorized: x9"},
+        {"api_key": "x9"},
+        {"headers": '{"X-Custom": "x9"}'},
+    ):
+        with pytest.raises(RuntimeError, match="API key leaked"):
+            assert_no_secrets_in_record(leaked_payload, extra_secrets=extracted)
+
+    # Benign superstrings, unrelated 2-char prose, and common-word/port passwords stay free of false positives.
+    assert_no_secrets_in_record(
+        {"note": "model pw12345 tk9900 matrix x9 scale", "headers": '{"X-Custom": "[REDACTED]"}'},
+        extra_secrets=extracted,
+    )
+    common_secrets = extract_url_credentials("http://user:pass@127.0.0.1:8000/v1?token=8000")
+    assert sanitize_secret_text("invalid password pass; pass --judge-api-url", extra_secrets=common_secrets) == (
+        "invalid password [REDACTED]; pass --judge-api-url"
+    )
+    assert_no_secrets_in_record(
+        {"endpoint": "http://127.0.0.1:8000/v1", "metrics": {"pass@1": 0.8}},
+        extra_secrets=common_secrets,
+    )
+
+    # --agent-kwarg credentials (plain secret, headers JSON, credential URL, duplicate keys) are masked in call_flags.
+    ns = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "harbor",
+        "--agent-kwarg", "api_key=old-secret-111",
+        "--agent-kwarg", "api_key=live-secret-222",
+        "--agent-kwarg", 'headers={"Authorization":"Bearer hdr-secret-333","X-Org":"acme"}',
+        "--agent-kwarg", "proxy_url=https://puser:pw123@proxy.test/v1?token=tk99#frag",
+        "--agent-kwarg", "temperature=0.0",
+    ])
+    flags = reproduce_mod.call_flags(ns)
+    dumped = yaml.safe_dump(flags)
+    for secret in ("old-secret-111", "live-secret-222", "hdr-secret-333", "puser", "pw123", "tk99"):
+        assert secret not in dumped
+    kw_flags = flags["agent_kwarg"]
+    assert kw_flags[0] == "api_key=[REDACTED]"
+    assert kw_flags[1] == "api_key=[REDACTED]"
+    assert json.loads(kw_flags[2].split("=", 1)[1]) == {"Authorization": "[REDACTED]", "X-Org": "[REDACTED]"}
+    assert kw_flags[3] == "proxy_url=https://proxy.test/v1"
+    assert kw_flags[4] == "temperature=0.0"

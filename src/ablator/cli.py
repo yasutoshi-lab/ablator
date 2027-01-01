@@ -23838,6 +23838,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         AA_LCR,
         MMMU_PRO,
         TERMINAL_BENCH,
+        _extract_agent_kwargs_secrets,
         evalscope_generation_config,
         harbor_jobs,
         parse_sample_fraction,
@@ -24027,12 +24028,6 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         else:
             judge_url = live_judge_api_url if live_judge_api_url else live_endpoint
             judge = {"models": [{"model_id": judge_model, "api_url": judge_url}]}
-    record_extra_secrets = list(dict.fromkeys([
-        *extract_url_credentials(endpoint_arg),
-        *extract_url_credentials(judge_api_url_arg),
-        *extract_secret_values_from_judge(judge),
-    ]))
-    persisted_judge = sanitize_judge_record(judge, extra_secrets=record_extra_secrets)
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -24056,6 +24051,18 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             continue
         agent_kwargs[key] = value
     agent_kwargs = agent_kwargs or None
+    record_extra_secrets = list(dict.fromkeys([
+        *extract_url_credentials(endpoint_arg),
+        *extract_url_credentials(judge_api_url_arg),
+        *extract_secret_values_from_judge(judge),
+        *_extract_agent_kwargs_secrets(agent_kwargs),
+    ]))
+    persisted_judge = sanitize_judge_record(judge, extra_secrets=record_extra_secrets)
+    persisted_agent_kwargs = sanitize_judge_record(
+        agent_kwargs,
+        extra_secrets=record_extra_secrets,
+        preserve_non_secret_query=True,
+    )
     # The harness flags are split once: the record names the split the harness is handed, and flags the shell cannot
     # split are kept as given and refused like `--server-args` (issue #851).
     try:
@@ -24169,7 +24176,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "eval_batch_size": args.eval_batch_size,
               "repeats": repeats_arg,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
-              "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+              "n_concurrent": n_concurrent, "agent_kwargs": persisted_agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
               # run read under, not as a path detail (issue #119).
               "no_timestamp": args.no_timestamp,
@@ -24672,6 +24679,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         if "judge" in payload:
             payload["judge"] = sanitize_judge_record(
                 payload["judge"], environ=provider_env, extra_secrets=record_extra_secrets
+            )
+        if "agent_kwargs" in payload:
+            payload["agent_kwargs"] = sanitize_judge_record(
+                payload["agent_kwargs"],
+                environ=provider_env,
+                extra_secrets=record_extra_secrets,
+                preserve_non_secret_query=True,
             )
         if isinstance(payload.get("model_endpoint"), str):
             payload["model_endpoint"] = sanitize_url_without_credentials(payload["model_endpoint"])

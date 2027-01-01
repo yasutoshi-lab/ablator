@@ -1923,21 +1923,47 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                                              "estimate"}
 
 
+def _extract_agent_kwargs_secrets(agent_kwargs: Mapping[str, Any] | None) -> list[str]:
+    """Extract secret values from both raw and Harbor-parsed `--agent-kwarg` mappings (#1504)."""
+    if not isinstance(agent_kwargs, Mapping) or not agent_kwargs:
+        return []
+    from ..api_provider import extract_secret_values_from_judge
+
+    parsed = {key: harbor_kwarg_value(val) for key, val in agent_kwargs.items()}
+    return list(dict.fromkeys([
+        *extract_secret_values_from_judge(agent_kwargs),
+        *extract_secret_values_from_judge(parsed),
+    ]))
+
+
 def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
                            environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
                            agent_kwargs: dict[str, Any] | None,
                            eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    from ..api_provider import sanitize_url_preserving_non_secret_query
+    from ..api_provider import (
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_url_preserving_non_secret_query,
+    )
 
     safe_endpoint = (
         sanitize_url_preserving_non_secret_query(model_endpoint)
         if isinstance(model_endpoint, str)
         else model_endpoint
     )
+    cond_extra_secrets = list(dict.fromkeys([
+        *(extract_url_credentials(model_endpoint) if isinstance(model_endpoint, str) else ()),
+        *_extract_agent_kwargs_secrets(agent_kwargs),
+    ]))
+    safe_agent_kwargs = sanitize_judge_record(
+        dict(sorted((agent_kwargs or {}).items())),
+        extra_secrets=cond_extra_secrets,
+        preserve_non_secret_query=True,
+    )
     out: dict[str, Any] = {"endpoint": safe_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
                            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
-                           "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+                           "trials_at_once": n_concurrent, "agent_kwargs": safe_agent_kwargs}
     if eval_profile is not None:
         from ..eval_profile import canonical_eval_profile
 
@@ -1945,11 +1971,13 @@ def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: d
     return out
 
 
-def harbor_kwarg_value(text: str) -> Any:
+def harbor_kwarg_value(text: Any) -> Any:
     """An `--agent-kwarg` value as harbor 0.28 reads it into the job's config: JSON, then the Python literals
     True/False/None, else the text (`parse_kwargs` in `harbor/cli/utils.py`), so a value is compared with the one the
     config holds the way harbor wrote it (issue #905)."""
-    text = str(text).strip()
+    if not isinstance(text, str):
+        return text
+    text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -1975,7 +2003,12 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
-    from ..api_provider import sanitize_url_preserving_non_secret_query
+    from ..api_provider import (
+        extract_secret_values_from_judge,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_url_preserving_non_secret_query,
+    )
 
     job_base_url = job_agent.get("base_url")
     safe_job_url = (
@@ -1987,6 +2020,25 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
         sanitize_url_preserving_non_secret_query(model_endpoint)
         if isinstance(model_endpoint, str)
         else model_endpoint
+    )
+    raw_job_kwargs = job_agent.get("kwargs") or {}
+    parsed_call_kwargs = {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}
+    kwarg_extra_secrets = list(dict.fromkeys([
+        *(extract_url_credentials(job_base_url) if isinstance(job_base_url, str) else ()),
+        *(extract_url_credentials(model_endpoint) if isinstance(model_endpoint, str) else ()),
+        *extract_secret_values_from_judge(raw_job_kwargs),
+        *extract_secret_values_from_judge(agent_kwargs),
+        *extract_secret_values_from_judge(parsed_call_kwargs),
+    ]))
+    safe_job_kwargs = sanitize_judge_record(
+        raw_job_kwargs,
+        extra_secrets=kwarg_extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    safe_call_kwargs = sanitize_judge_record(
+        parsed_call_kwargs,
+        extra_secrets=kwarg_extra_secrets,
+        preserve_non_secret_query=True,
     )
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
@@ -2002,8 +2054,7 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
         ("tasks counted", dataset.get("n_tasks"), None),
         ("model", job_agent.get("model_name"), model_name),
         ("endpoint", safe_job_url, safe_call_url),
-        ("agent kwargs", job_agent.get("kwargs") or {},
-         {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
+        ("agent kwargs", safe_job_kwargs, safe_call_kwargs),
     ]
     if model_name:
         asked.append(("API format", job_agent.get("model_api_format"), api_format or HARBOR_API_FORMAT))
@@ -2452,10 +2503,11 @@ def _restore_harbor_resume_endpoint_credentials(
     job_dir: Path,
     *,
     model_endpoint: str,
+    agent_kwargs: Mapping[str, Any] | None = None,
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> list[Path]:
-    """Temporarily restore live endpoint credentials in retained Harbor job/trial config.json files for resume (#1504).
+    """Temporarily restore live endpoint and `--agent-kwarg` credentials in retained Harbor configs for resume (#1504).
 
     Callers MUST invoke this inside a ``try ... finally`` block that runs ``_scrub_retained_harness_configs`` so
     credentials are always removed from disk after ``harbor jobs resume`` exits or fails.
@@ -2469,22 +2521,65 @@ def _restore_harbor_resume_endpoint_credentials(
     )
 
     live_endpoint = str(model_endpoint or "").strip()
-    if not live_endpoint:
-        return []
-    sanitized_preserved = sanitize_url_preserving_non_secret_query(live_endpoint)
-    sanitized_no_query = sanitize_url_without_credentials(live_endpoint)
-    scrubbed_preserved = sanitize_judge_record(
-        live_endpoint,
-        environ=environ,
-        extra_secrets=extra_secrets,
-        preserve_non_secret_query=True,
+    parsed_kwargs = (
+        {key: harbor_kwarg_value(val) for key, val in agent_kwargs.items()}
+        if isinstance(agent_kwargs, Mapping) and agent_kwargs
+        else {}
     )
-    endpoint_secrets = extract_url_credentials(live_endpoint)
-    if (
-        live_endpoint == sanitized_preserved
-        and live_endpoint == scrubbed_preserved
-        and not endpoint_secrets
-    ):
+    endpoint_secrets = extract_url_credentials(live_endpoint) if live_endpoint else []
+    kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
+    all_extra_secrets = list(dict.fromkeys([*extra_secrets, *endpoint_secrets, *kwarg_secrets]))
+
+    sanitized_preserved = sanitize_url_preserving_non_secret_query(live_endpoint) if live_endpoint else ""
+    sanitized_no_query = sanitize_url_without_credentials(live_endpoint) if live_endpoint else ""
+    scrubbed_preserved = (
+        sanitize_judge_record(
+            live_endpoint,
+            environ=environ,
+            extra_secrets=all_extra_secrets,
+            preserve_non_secret_query=True,
+        )
+        if live_endpoint
+        else ""
+    )
+    needs_endpoint_restore = bool(
+        live_endpoint
+        and (
+            live_endpoint != sanitized_preserved
+            or live_endpoint != scrubbed_preserved
+            or endpoint_secrets
+        )
+    )
+
+    restorable_kwargs: dict[str, tuple[Any, list[Any]]] = {}
+    for key, live_val in parsed_kwargs.items():
+        scrubbed_pres = next(
+            iter(
+                sanitize_judge_record(
+                    {key: live_val},
+                    environ=environ,
+                    extra_secrets=all_extra_secrets,
+                    preserve_non_secret_query=True,
+                ).values()
+            )
+        )
+        scrubbed_noq = next(
+            iter(
+                sanitize_judge_record(
+                    {key: live_val},
+                    environ=environ,
+                    extra_secrets=all_extra_secrets,
+                    preserve_non_secret_query=False,
+                ).values()
+            )
+        )
+        if scrubbed_pres != live_val or scrubbed_noq != live_val:
+            variants = [scrubbed_pres]
+            if scrubbed_noq != scrubbed_pres:
+                variants.append(scrubbed_noq)
+            restorable_kwargs[key] = (live_val, variants)
+
+    if not needs_endpoint_restore and not restorable_kwargs:
         return []
 
     root = Path(root_dir)
@@ -2507,10 +2602,14 @@ def _restore_harbor_resume_endpoint_credentials(
     if job_resolved.parent != root_resolved:
         return []
 
-    scrubbed_no_query = sanitize_secret_text(
-        sanitized_no_query,
-        environ=environ,
-        extra_secrets=extra_secrets,
+    scrubbed_no_query = (
+        sanitize_secret_text(
+            sanitized_no_query,
+            environ=environ,
+            extra_secrets=all_extra_secrets,
+        )
+        if sanitized_no_query
+        else ""
     )
     sanitized_targets = {
         val
@@ -2519,7 +2618,7 @@ def _restore_harbor_resume_endpoint_credentials(
     }
 
     def _matches_endpoint(val: Any) -> bool:
-        if not isinstance(val, str):
+        if not needs_endpoint_restore or not isinstance(val, str):
             return False
         stripped = val.strip()
         if not stripped or stripped == live_endpoint:
@@ -2530,18 +2629,45 @@ def _restore_harbor_resume_endpoint_credentials(
             return sanitize_url_preserving_non_secret_query(stripped) == sanitized_preserved
         return False
 
-    def _restore_in_kwargs(node: Any) -> bool:
+    def _matches_kwarg(current_val: Any, live_val: Any, variants: list[Any]) -> bool:
+        if type(current_val) is type(live_val) and current_val == live_val:
+            return False
+        for variant in variants:
+            if type(current_val) is type(variant) and current_val == variant:
+                return True
+        if (
+            isinstance(current_val, str)
+            and isinstance(live_val, str)
+            and "://" in current_val
+            and "://" in live_val
+        ):
+            live_preserved = sanitize_url_preserving_non_secret_query(live_val)
+            if live_preserved and sanitize_url_preserving_non_secret_query(current_val) == live_preserved:
+                return True
+        return False
+
+    def _restore_in_kwargs(node: Any, *, is_root_kwargs: bool = False) -> bool:
         changed = False
         if isinstance(node, dict):
-            for key, val in list(node.items()):
-                if key == "base_url" and _matches_endpoint(val):
-                    node[key] = live_endpoint
-                    changed = True
-                elif isinstance(val, (dict, list)) and _restore_in_kwargs(val):
-                    changed = True
-        elif isinstance(node, list):
+            restored_keys: set[str] = set()
+            if is_root_kwargs and restorable_kwargs:
+                for key, (live_val, variants) in restorable_kwargs.items():
+                    if key in node and _matches_kwarg(node[key], live_val, variants):
+                        node[key] = copy.deepcopy(live_val)
+                        restored_keys.add(key)
+                        changed = True
+            if needs_endpoint_restore:
+                for key, val in list(node.items()):
+                    if key in restored_keys:
+                        continue
+                    if key == "base_url" and _matches_endpoint(val):
+                        node[key] = live_endpoint
+                        changed = True
+                    elif isinstance(val, (dict, list)) and _restore_in_kwargs(val, is_root_kwargs=False):
+                        changed = True
+        elif isinstance(node, list) and needs_endpoint_restore:
             for item in node:
-                if isinstance(item, (dict, list)) and _restore_in_kwargs(item):
+                if isinstance(item, (dict, list)) and _restore_in_kwargs(item, is_root_kwargs=False):
                     changed = True
         return changed
 
@@ -2552,7 +2678,11 @@ def _restore_harbor_resume_endpoint_credentials(
         if "base_url" in agent_cfg and _matches_endpoint(agent_cfg["base_url"]):
             agent_cfg["base_url"] = live_endpoint
             changed = True
-        if "kwargs" in agent_cfg and isinstance(agent_cfg["kwargs"], (dict, list)) and _restore_in_kwargs(agent_cfg["kwargs"]):
+        if (
+            "kwargs" in agent_cfg
+            and isinstance(agent_cfg["kwargs"], (dict, list))
+            and _restore_in_kwargs(agent_cfg["kwargs"], is_root_kwargs=True)
+        ):
             changed = True
         return changed
 
@@ -2567,7 +2697,11 @@ def _restore_harbor_resume_endpoint_credentials(
                     changed = True
         if _restore_in_agent(cfg.get("agent")):
             changed = True
-        if "kwargs" in cfg and isinstance(cfg["kwargs"], (dict, list)) and _restore_in_kwargs(cfg["kwargs"]):
+        if (
+            "kwargs" in cfg
+            and isinstance(cfg["kwargs"], (dict, list))
+            and _restore_in_kwargs(cfg["kwargs"], is_root_kwargs=True)
+        ):
             changed = True
         return changed
 
@@ -2854,7 +2988,8 @@ def run_agentic(
         if n_concurrent is not None:
             cmd += ["--n-concurrent", str(n_concurrent)]
         for key, value in sorted((agent_kwargs or {}).items()):
-            cmd += ["--agent-kwarg", f"{key}={value}"]
+            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+            cmd += ["--agent-kwarg", f"{key}={rendered}"]
         if shares:
             share = shares[TERMINAL_BENCH["benchmark"]]
             population = harbor_task_names(TERMINAL_BENCH["dataset"], out_dir, run)
@@ -3072,8 +3207,14 @@ def run_agentic(
 
     judge_secrets = extract_secret_values_from_judge(judge)
     endpoint_secrets = extract_url_credentials(model_endpoint)
-    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets]))
+    agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
+    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
     persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
+    persisted_agent_kwargs = sanitize_judge_record(
+        agent_kwargs,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
     safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
 
     if provider is not None:
@@ -3195,6 +3336,7 @@ def run_agentic(
                         out_dir,
                         resume_job,
                         model_endpoint=model_endpoint,
+                        agent_kwargs=agent_kwargs,
                         environ=launch_env,
                         extra_secrets=extra_secrets,
                     )
@@ -3409,7 +3551,7 @@ def run_agentic(
             if runner == "harbor":
                 settings = harbor_settings(read_from, benchmarks[0])
                 result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
-                               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+                               "n_concurrent": n_concurrent, "agent_kwargs": persisted_agent_kwargs,
                                # The settings as the harness wrote them in its own job config, so a noise record
                                # compares the run the harness read under and not the flags ablator passed (issue #91).
                                "settings": settings,
