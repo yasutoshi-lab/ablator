@@ -30,6 +30,19 @@ def test_flag_int_and_float_use_last_wins_semantics():
     assert clamped == ["--max-num-seqs", "8"]
     assert _flag_int(clamped, "--max-num-seqs") == 8
 
+    # #1502: mixed hyphen/underscore and attached `=` duplicates also use last-wins and collapse to one canonical flag
+    for dup_args in (
+        ["--max_num_seqs", "256"],
+        ["--max_num_seqs=256"],
+        ["--max-num-seqs", "16", "--max_num_seqs", "256"],
+        ["--max-num-seqs", "16", "--max-num-seqs=256"],
+        ["--max_num_seqs=16", "--max-num-seqs=256"],
+    ):
+        assert _flag_int(dup_args, "--max-num-seqs") == 256
+        collapsed = _replace_flag_value(dup_args, "--max-num-seqs", "8")
+        assert collapsed == ["--max-num-seqs", "8"]
+        assert _flag_int(collapsed, "--max-num-seqs") == 8
+
     f_args = ["--gpu-memory-utilization", "0.5", "--gpu-memory-utilization=0.9"]
     assert _flag_float(f_args, "--gpu-memory-utilization") == pytest.approx(0.9)
 

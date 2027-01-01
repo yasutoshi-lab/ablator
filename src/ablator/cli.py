@@ -23413,7 +23413,8 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
 
 
 SERVER_RECORD_KEYS = ("engine", "version", "commit", "gpu_archs", "gguf", "model", "served_model_name", "side",
-                      "source", "process", "host_memory_gib", "ram_budget_gib", "patches", "tokenizer", "instance_id")
+                      "source", "process", "host_memory_gib", "ram_budget_gib", "patches", "tokenizer", "instance_id",
+                      "launch_parameters")
 
 
 def _flag(args: list[str], name: str) -> str | None:
@@ -24021,6 +24022,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             agentic_cfg = _load_model_config_for_audit(str(args.model), getattr(args, "revision", None))
             lp_block = srv_engine_block.get("launch_parameters") if isinstance(srv_engine_block.get("launch_parameters"), dict) else {}
             srv_max_len = lp_block.get("max_model_len")
+            if not (isinstance(srv_max_len, int) and not isinstance(srv_max_len, bool) and srv_max_len > 0):
+                from . import serve as serve_mod
+
+                srv_max_len = serve_mod._flag_int([str(a) for a in (server.get("args") or ())], "--max-model-len")
             if not (isinstance(srv_max_len, int) and not isinstance(srv_max_len, bool) and srv_max_len > 0):
                 srv_max_len = max_context if isinstance(max_context, int) and max_context > 0 else None
             record["vllm_determinism_audit"] = {

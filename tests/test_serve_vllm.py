@@ -374,13 +374,16 @@ def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
         ("base", ["--port", "9000"], "conflicting --port"),
         ("base", ["--port=9000"], "conflicting --port"),
         ("base", ["--served-model-name", "x"], "conflicting --served-model-name"),
+        ("base", ["--served_model_name", "x"], "conflicting --served_model_name"),
         ("base", ["--revision", REV_B], "conflicting --revision"),
         ("base", [f"--revision={REV_B}"], "conflicting --revision"),
         ("base", ["--tokenizer-revision", REV_B], "conflicting --tokenizer-revision"),
+        ("base", ["--tokenizer_revision", REV_B], "conflicting --tokenizer_revision"),
         ("base", ["--revision", REV_A, "--revision", REV_B], "conflicting --revision"),
         ("base", ["--revision"], "requires a value"),
         ("edited", ["--revision", REV_A], "cannot be passed"),
         ("edited", ["--tokenizer-revision", REV_A], "cannot be passed"),
+        ("edited", ["--tokenizer_revision", REV_A], "cannot be passed"),
         ("base", ["--dtype", "float16"], "non-BF16"),
         ("base", ["--dtype=half"], "non-BF16"),
         ("base", ["--dtype", "auto"], "non-BF16"),
@@ -392,24 +395,41 @@ def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
         ("base", ["-qfp8"], "quantization"),
         ("base", ["--load-format", "dummy"], "--load-format"),
         ("base", ["--load-format=dummy"], "--load-format"),
+        ("base", ["--load_format", "dummy"], "--load-format"),
+        ("base", ["--load_format=dummy"], "--load-format"),
         ("base", ["--load-format", "bitsandbytes"], "--load-format"),
         ("base", ["--load-format", "gguf"], "--load-format"),
         ("base", ["--load-format", "safetensors", "--load-format", "dummy"], "--load-format"),
         ("base", ["--load-format"], "requires a value"),
         ("base", ["--hf-config-path", "/tmp/other-cfg"], "conflicting --hf-config-path"),
+        ("base", ["--hf_config_path", "/tmp/other-cfg"], "conflicting --hf_config_path"),
         ("base", ["--hf-overrides", '{"quantization_config":{"quant_method":"fp8"}}'], "quantization_config"),
+        ("base", ["--hf_overrides", '{"quantization_config":{"quant_method":"fp8"}}'], "quantization_config"),
+        ("base", ["--hf_overrides={\"torch_dtype\":\"float16\"}"], "non-BF16"),
         ("base", ["--hf-overrides", '{"torch_dtype":"float16"}'], "non-BF16"),
         ("base", ["--hf-overrides", "not-json"], "invalid JSON"),
         ("base", ["--max-model-len", "4096", "--max-model-len", "8192"], "conflicting duplicate"),
+        ("base", ["--max-model-len", "4096", "--max_model_len", "8192"], "conflicting duplicate"),
         ("base", ["--max-model-len", "0"], "positive integer"),
+        ("base", ["--max_model_len", "0"], "positive integer"),
         ("base", ["--max-model-len", "notanint"], "positive integer"),
+        ("base", ["--max-num-seqs", "0"], "positive integer"),
+        ("base", ["--max_num_seqs=notanint"], "positive integer"),
+        ("base", ["--max_num_seqs"], "requires a positive integer"),
         ("base", ["--api-key", "super-secret-key"], "VLLM_API_KEY"),
         ("base", ["--api-key=super-secret-key"], "VLLM_API_KEY"),
+        ("base", ["--api_key", "super-secret-key"], "VLLM_API_KEY"),
+        ("base", ["--api_key=super-secret-key"], "VLLM_API_KEY"),
         ("base", ["--hf-token", "hf_super_secret"], "HF_TOKEN"),
         ("base", ["--hf-token=hf_super_secret"], "HF_TOKEN"),
+        ("base", ["--hf_token", "hf_super_secret"], "HF_TOKEN"),
+        ("base", ["--hf_token=hf_super_secret"], "HF_TOKEN"),
         ("base", ["--ssl-keyfile", "/tmp/key.pem"], "not supported"),
+        ("base", ["--ssl_keyfile", "/tmp/key.pem"], "not supported"),
         ("base", ["--ssl-certfile", "/tmp/cert.pem"], "not supported"),
+        ("base", ["--ssl_certfile=/tmp/cert.pem"], "not supported"),
         ("base", ["--ssl-ca-certs", "/tmp/ca.pem"], "not supported"),
+        ("base", ["--ssl_ca_certs", "/tmp/ca.pem"], "not supported"),
         ("base", ["--uds", "/tmp/vllm.sock"], "not supported"),
     ],
 )
@@ -434,6 +454,101 @@ def test_validate_extra_args_deduplicates_matching_bf16_and_revision(tmp_path):
     assert plan.server_args.count("--revision") == 1
     assert plan.server_args.count("--tokenizer-revision") == 1
     assert plan.server_args[-4:] == ["--load-format", "safetensors", "--tensor-parallel-size", "2"]
+
+
+def test_serve_underscore_aliases_and_duplicate_max_num_seqs_enforcement(tmp_path, capsys):
+    """Issue #1502: underscore aliases cannot bypass secret guards, profile flag merging, or concurrency caps."""
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
+
+    # 1. CLI dry-run rejects underscore secret flags with zero plaintext leakage in stdout/stderr
+    for secret_arg, secret_val in (
+        ("--api_key sk-SECRET-1502", "sk-SECRET-1502"),
+        ("--api_key=sk-SECRET-1502", "sk-SECRET-1502"),
+        ("--hf_token hf_SECRET_1502", "hf_SECRET_1502"),
+        ("--hf_token=hf_SECRET_1502", "hf_SECRET_1502"),
+    ):
+        for cli_argv in (
+            ["serve", "--run-dir", str(run_dir), "--side", "base", "--dry-run", f"--vllm-args={secret_arg}"],
+            ["serve", "--run-dir", str(run_dir), "--side", "base", "--dry-run", "--", *shlex.split(secret_arg)],
+        ):
+            rc = cli.main(cli_argv)
+            assert rc == 1
+            captured = capsys.readouterr()
+            assert secret_val not in captured.out
+            assert secret_val not in captured.err
+
+    # 2. Duplicate / underscore --max-num-seqs cannot bypass prefix-cache concurrency cap
+    for seq_args in (
+        ["--max_num_seqs", "256"],
+        ["--max_num_seqs=256"],
+        ["--max-num-seqs", "4", "--max-num-seqs", "256"],
+        ["--max-num-seqs", "4", "--max_num_seqs", "256"],
+        ["--max-num-seqs", "4", "--max-num-seqs=256"],
+        ["--max_num_seqs=4", "--max_num_seqs=256"],
+    ):
+        with pytest.raises(ValueError, match="exceeds prefix-cache thrashing cap"):
+            serve.build_plan(
+                run_dir,
+                "edited",
+                extra_args=["--max-model-len", "1024", *seq_args],
+                prefix_cache_kv_tokens=10240,
+                prefix_cache_cap_mode="refuse",
+                require_vllm=False,
+            )
+        clamped_plan = serve.build_plan(
+            run_dir,
+            "edited",
+            extra_args=["--max-model-len", "1024", *seq_args],
+            prefix_cache_kv_tokens=10240,
+            prefix_cache_cap_mode="clamp",
+            require_vllm=False,
+        )
+        cap = int(clamped_plan.prefix_cache_guard["n_cap_per_replica"])
+        assert clamped_plan.prefix_cache_guard["requested_per_replica"] == 256
+        assert clamped_plan.prefix_cache_guard["effective_per_replica"] == cap
+        assert clamped_plan.prefix_cache_guard["clamped"] is True
+        # Exactly one canonical --max-num-seqs flag remains (no stale underscore/duplicate tail)
+        seq_tokens = [
+            t for t in clamped_plan.server_args
+            if serve._normalize_flag_name(serve._split_flag(t)[0]) == "--max-num-seqs"
+        ]
+        assert seq_tokens == ["--max-num-seqs"]
+        assert serve._flag_int(clamped_plan.server_args, "--max-num-seqs") == cap
+        assert clamped_plan.record()["launch_parameters"]["max_num_seqs"] == cap
+
+    # 3. Underscore --override_generation_config and --default_chat_template_kwargs strip & merge cleanly
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump({
+            "name": "test-1502",
+            "sampling": {"thinking_on": {"temperature": 0.6, "top_p": 0.95}},
+            "thinking_toggle": {"thinking_on": {"enable_thinking": True}},
+        }),
+        encoding="utf-8",
+    )
+    prof_plan = serve.build_plan(
+        run_dir,
+        "edited",
+        eval_profile=profile_path,
+        thinking_mode="on",
+        extra_args=[
+            "--override_generation_config", '{"temperature": 0.2}',
+            '--default_chat_template_kwargs={"enable_thinking": false}',
+            "--language_model_only",
+        ],
+        require_vllm=False,
+    )
+    assert not any(t.startswith("--override_generation_config") for t in prof_plan.server_args)
+    assert not any(t.startswith("--default_chat_template_kwargs") for t in prof_plan.server_args)
+    assert prof_plan.server_args.count("--override-generation-config") == 1
+    gen_val = json.loads(prof_plan.server_args[prof_plan.server_args.index("--override-generation-config") + 1])
+    assert gen_val["temperature"] == pytest.approx(0.2)
+    assert gen_val["top_p"] == pytest.approx(0.95)
+    assert prof_plan.server_args.count("--default-chat-template-kwargs") == 1
+    ct_val = json.loads(prof_plan.server_args[prof_plan.server_args.index("--default-chat-template-kwargs") + 1])
+    assert ct_val == {"enable_thinking": False}
+    assert prof_plan.language_model_only is True
+    assert prof_plan.record()["launch_parameters"]["language_model_only"] is True
 
 
 def test_quantized_checkpoint_configs_are_refused(tmp_path, monkeypatch):
@@ -989,12 +1104,23 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"] + " --port 9999"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key leaked-token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key=leaked-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --api_key leaked-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --api_key=leaked-token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token hf_leaked_token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token=hf_leaked_token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf_token hf_leaked_token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf_token=hf_leaked_token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf_token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --load-format dummy"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --load_format dummy"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-config-path /tmp/cfg"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf_config_path /tmp/cfg"},
         {**rec_data, "server_args": rec_data["server_args"] + ' --hf-overrides \'{"quantization_config":{"bits":4}}\''},
+        {**rec_data, "server_args": rec_data["server_args"] + ' --hf_overrides \'{"quantization_config":{"bits":4}}\''},
+        {**rec_data, "launch_parameters": {"max_model_len": 1024}},
+        {**rec_data, "launch_parameters": ["not-a-dict"]},
+        {**rec_data, "launch_parameters": {"max_model_len": True}},
         {
             **rec_data,
             "source": {"repo": "org/base-model", "revision": "main"},
@@ -1006,6 +1132,89 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         last_err = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]["error"]
         assert "leaked-token" not in last_err
         assert "hf_leaked_token" not in last_err
+
+
+def test_verify_vllm_record_verifies_launch_parameters_only_max_model_len_against_live_server():
+    """Issue #1502: launch_parameters.max_model_len without --max-model-len is checked against live /v1/models."""
+    recorded = [
+        "--revision", REV_A,
+        "--tokenizer-revision", REV_A,
+        "--dtype", "bfloat16",
+        "--host", "127.0.0.1",
+        "--port", "8000",
+        "--served-model-name", "Qwen/Qwen4-27B",
+    ]
+    base_data = {
+        "engine": "vllm",
+        "model": "Qwen/Qwen4-27B",
+        "served_model_name": "Qwen/Qwen4-27B",
+        "side": "base",
+        "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+        "server_args": shlex.join(recorded),
+        "launch_parameters": {"max_model_len": 1024},
+    }
+
+    parsed = serve.verify_vllm_record_fields(base_data, recorded, path="vllm.json")
+    assert parsed["expected_max_model_len"] == 1024
+    assert parsed["require_max_model_len"] is True
+
+    # Live server omitting max_model_len (or reporting None) must fail closed when only launch_parameters supplies it.
+    for unconfirmed_entry in (
+        {"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B"},
+        {"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": None},
+    ):
+        with pytest.raises(ValueError, match="did not report max_model_len"):
+            serve.verify_vllm_record(
+                base_data,
+                recorded,
+                path="vllm.json",
+                endpoint="http://127.0.0.1:8000/v1",
+                fetch_models=lambda _ep, entry=unconfirmed_entry: [entry],
+            )
+
+    # Corroborated --max-model-len in server_args does not require live max_model_len when omitted.
+    recorded_with_flag = [*recorded, "--max-model-len", "1024"]
+    parsed_with_flag = serve.verify_vllm_record_fields(
+        {**base_data, "server_args": shlex.join(recorded_with_flag)},
+        recorded_with_flag,
+        path="vllm.json",
+    )
+    assert parsed_with_flag["require_max_model_len"] is False
+    verified_flag = serve.verify_vllm_record(
+        {**base_data, "server_args": shlex.join(recorded_with_flag)},
+        recorded_with_flag,
+        path="vllm.json",
+        endpoint="http://127.0.0.1:8000/v1",
+        fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B"}],
+    )
+    assert verified_flag is not None
+    assert verified_flag["id"] == "Qwen/Qwen4-27B"
+
+    # Live server reporting higher max_model_len=4096 must fail verification (cannot silently suppress QSA warning).
+    with pytest.raises(ValueError, match="max_model_len=4096"):
+        serve.verify_vllm_record(
+            base_data,
+            recorded,
+            path="vllm.json",
+            endpoint="http://127.0.0.1:8000/v1",
+            fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 4096}],
+        )
+
+    # Matching live max_model_len=1024 succeeds.
+    verified = serve.verify_vllm_record(
+        base_data,
+        recorded,
+        path="vllm.json",
+        endpoint="http://127.0.0.1:8000/v1",
+        fetch_models=lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 1024}],
+    )
+    assert verified is not None
+    assert verified["max_model_len"] == 1024
+
+    # Non-dict launch_parameters and non-positive / boolean max_model_len fail closed.
+    for bad_lp in ("bad", 1024, ["bad"], True, {"max_model_len": True}, {"max_model_len": 0}, {"max_model_len": -1}, {"max_model_len": "1024"}):
+        with pytest.raises(ValueError, match="launch_parameters"):
+            serve.verify_vllm_record_fields({**base_data, "launch_parameters": bad_lp}, recorded, path="vllm.json")
 
 
 def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_path):

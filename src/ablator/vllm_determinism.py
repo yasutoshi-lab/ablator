@@ -194,6 +194,18 @@ _VLLM_DISTINCTIVE_FLAGS = frozenset({
     "--attention-backend",
     "--attention_backend",
     "--speculative-config",
+    "--speculative_config",
+    "-sc",
+    "--spec-method",
+    "--spec_method",
+    "--spec-model",
+    "--spec_model",
+    "--spec-tokens",
+    "--spec_tokens",
+    "--speculative-model",
+    "--speculative_model",
+    "--num-speculative-tokens",
+    "--num_speculative_tokens",
     "--enforce-eager",
     "--enable-lora",
     "--optimization-level",
@@ -325,7 +337,13 @@ def is_likely_vllm_server_args(args: Sequence[str] | str | None) -> bool:
         flag = tok.split("=", 1)[0]
         if flag in _NON_VLLM_SERVER_FLAGS:
             return False
-        if flag in _VLLM_DISTINCTIVE_FLAGS or flag.startswith("--kernel-config.") or flag.startswith("--kernel_config."):
+        norm_flag = flag.replace("_", "-") if flag.startswith("--") else flag
+        if (
+            flag in _VLLM_DISTINCTIVE_FLAGS
+            or norm_flag in _VLLM_DISTINCTIVE_FLAGS
+            or norm_flag.startswith(("--kernel-config.", "--speculative-config."))
+            or flag.startswith("-sc.")
+        ):
             saw_vllm = True
     return saw_vllm
 
@@ -594,10 +612,18 @@ def inspect_vllm_cli_args(
         if tok.startswith("--") and "=" in tok:
             raw_flag, attached = tok.split("=", 1)
             has_attached = True
+        elif tok.startswith("-") and not tok.startswith("--") and "=" in tok:
+            head, val = tok.split("=", 1)
+            if head == "-sc" or head.startswith("-sc.") or head == "-O":
+                raw_flag, attached = head, val
+                has_attached = True
+            else:
+                raw_flag, attached = tok, None
+                has_attached = False
         else:
             raw_flag, attached = tok, None
             has_attached = False
-        norm_flag = raw_flag.replace("_", "-")
+        norm_flag = raw_flag.replace("_", "-") if raw_flag.startswith("--") else raw_flag
 
         # Prefix caching flags
         if norm_flag == "--enable-prefix-caching":
@@ -871,33 +897,34 @@ def inspect_vllm_cli_args(
             idx += step
             continue
 
-        # Speculative decoding flags (--speculative-config, --speculative-config.*, --speculative-model,
-        # --num-speculative-tokens)
-        if norm_flag == "--speculative-config":
+        # Speculative decoding flags: legacy (--speculative-config, --speculative-config.*, --speculative-model,
+        # --num-speculative-tokens) and vLLM 0.35+ short/alias flags (-sc, -sc.*, --spec-method, --spec-model,
+        # --spec-tokens, plus underscore variants).
+        if norm_flag in ("--speculative-config", "-sc"):
             raw_sc: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if _speculative_config_active(raw_sc):
                 speculative_flags.append(f"{raw_flag}={raw_sc}" if raw_sc is not None else raw_flag)
             idx += step
             continue
-        if norm_flag.startswith("--speculative-config."):
+        if norm_flag.startswith(("--speculative-config.", "-sc.")):
             raw_scd: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if _speculative_value_active(raw_scd):
                 speculative_flags.append(f"{raw_flag}={raw_scd}")
             idx += step
             continue
-        if norm_flag == "--speculative-model":
+        if norm_flag in ("--spec-method", "--spec-model", "--speculative-model"):
             raw_sm: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
             if _speculative_value_active(raw_sm):
                 speculative_flags.append(f"{raw_flag}={raw_sm}")
             idx += step
             continue
-        if norm_flag == "--num-speculative-tokens":
+        if norm_flag in ("--spec-tokens", "--num-speculative-tokens"):
             raw_ns: str | None = attached if has_attached else (tokens[idx + 1] if idx + 1 < len(tokens) else None)
             step = 1 if has_attached else (2 if idx + 1 < len(tokens) else 1)
-            if raw_ns is not None:
+            if raw_ns is not None and str(raw_ns).strip().lower() not in ("", "none", "null"):
                 try:
                     if int(str(raw_ns)) > 0:
                         speculative_flags.append(f"{raw_flag}={raw_ns}")
@@ -1128,18 +1155,18 @@ def inspect_vllm_model_args(
         elif norm == "speculative_config":
             if _speculative_config_active(val):
                 speculative_flags.append(f"speculative_config={val}")
-        elif norm == "speculative_model":
+        elif norm in ("speculative_model", "spec_model", "spec_method"):
             if _speculative_value_active(val):
-                speculative_flags.append(f"speculative_model={val}")
-        elif norm == "num_speculative_tokens":
+                speculative_flags.append(f"{norm}={val}")
+        elif norm in ("num_speculative_tokens", "spec_tokens"):
             if val is None or (isinstance(val, str) and val.strip().lower() in ("", "none", "null")):
                 continue
             try:
                 if int(val) > 0:
-                    speculative_flags.append(f"num_speculative_tokens={val}")
+                    speculative_flags.append(f"{norm}={val}")
             except (TypeError, ValueError):
-                parse_warnings.append(f"unrecognized num_speculative_tokens={val!r}")
-                speculative_flags.append(f"num_speculative_tokens={val}")
+                parse_warnings.append(f"unrecognized {norm}={val!r}")
+                speculative_flags.append(f"{norm}={val}")
 
     if attention_backend is None:
         env = os.environ if environ is None else environ
@@ -1301,8 +1328,9 @@ def check_vllm_audit_preset(
          empty ``logprob_token_ids`` bug)
       6. ``--seed 0`` (vLLM CLI defaults to 0 when omitted; offline lm-eval ``model_args`` requires explicit ``seed=0``
          because lm-eval's VLLM wrapper defaults ``seed=1234``)
-      7. No active speculative decoding flags (``--speculative-config`` / ``--speculative-config.*`` /
-         ``--speculative-model`` / ``--num-speculative-tokens > 0``)
+      7. No active speculative decoding flags (``--speculative-config`` / ``-sc`` / ``--speculative-config.*`` /
+         ``-sc.*`` / ``--spec-method`` / ``--spec-model`` / ``--speculative-model`` / ``--spec-tokens > 0`` /
+         ``--num-speculative-tokens > 0``)
     """
     stage_norm = str(stage or "eval").strip().lower()
     if stage_norm not in VALID_AUDIT_STAGES:
