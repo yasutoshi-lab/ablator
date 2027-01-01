@@ -23234,6 +23234,23 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                   hashes=gguf_hashes,
                                   source_bf16_digest=publish.saved_digest(manifest),
                                   **extra_gguf_details)
+        if not conversion_ok:
+            failed_levels = results.get("failed_levels")
+            printed_error = False
+            if isinstance(failed_levels, dict) and failed_levels:
+                for lvl, err_reason in failed_levels.items():
+                    print(f"FAILED ({lvl}): {err_reason}", file=sys.stderr)
+                printed_error = True
+            missing = [name for name in expected_files if name not in gguf_hashes]
+            if missing:
+                print(
+                    f"ERROR: GGUF conversion incomplete in {gguf_dir}; missing expected file(s): {', '.join(missing)}",
+                    file=sys.stderr,
+                )
+                printed_error = True
+            if not printed_error:
+                print(f"ERROR: GGUF conversion failed in {gguf_dir}", file=sys.stderr)
+            return 1
         print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
     elif args.quant_levels:
         # Levels named but no stage to make them: they stay in the record as unmeasured. A record that names

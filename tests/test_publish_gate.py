@@ -1418,9 +1418,9 @@ def test_auto_private_skips_safely_when_default_repo_already_has_content(tmp_pat
     assert ev3["status"] == "skipped" and ev3["details"]["hub"]["unauthorized"] is True
 
 
-def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_path, monkeypatch):
-    """PR #1386 codex review round 6 [P1]: failed/partial GGUF re-export clears stale `.gguf` files and never
-    certifies leftover weights from an earlier export."""
+def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_path, monkeypatch, capsys):
+    """PR #1386 codex review round 6 [P1] & issue #1503: failed/partial GGUF re-export clears stale `.gguf` files,
+    never certifies leftover weights from an earlier export, and returns nonzero on incomplete conversion."""
     from ablator import export as export_mod
     from ablator.artifacts import artifact_hashes
 
@@ -1451,7 +1451,9 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
         "export", "--model", "LiquidAI/LFM2.5-8B-A1B", "--run-dir", str(tmp_path),
         "--gguf", "--quant-levels", "Q4_K_M",
     ])
-    assert cli.cmd_export(args) == 0
+    assert cli.cmd_export(args) == 1
+    err1 = capsys.readouterr().err
+    assert "model-f16.gguf" in err1 and "model-q4_k_m.gguf" in err1
     ev = manifest_mod.load(tmp_path)["events"][-1]
     assert ev["event"] == "export-gguf"
     assert ev["status"] == "error"
@@ -1472,6 +1474,7 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
 
     monkeypatch.setattr(export_mod, "export_and_recheck", _quantized_but_unmeasured)
     assert cli.cmd_export(args) == 0
+    capsys.readouterr()
     ev2 = manifest_mod.load(tmp_path)["events"][-1]
     assert ev2["status"] == "ok"
     assert (gguf_dir / "model-f16.gguf").is_file() and (gguf_dir / "model-q4_k_m.gguf").is_file()
@@ -1489,7 +1492,9 @@ def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_pat
         }
 
     monkeypatch.setattr(export_mod, "export_and_recheck", _partial_failed_quant)
-    assert cli.cmd_export(args) == 0
+    assert cli.cmd_export(args) == 1
+    err3 = capsys.readouterr().err
+    assert "model-q4_k_m.gguf" in err3
     ev3 = manifest_mod.load(tmp_path)["events"][-1]
     assert ev3["status"] == "error"
     assert set(ev3["details"]["hashes"]) == {"model-f16.gguf"}
