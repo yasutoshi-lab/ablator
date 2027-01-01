@@ -6251,6 +6251,17 @@ class StrengthSearch:
         cleaned["capability_scores"] = None
         cleaned["base_capability_nll"] = None
         cleaned["scored_stop"] = None
+        if isinstance(cleaned.get("base_readings_values"), list):
+            cleaned["base_readings_values"] = [
+                e
+                for e in cleaned["base_readings_values"]
+                if not (
+                    isinstance(e, dict)
+                    and isinstance(e.get("key"), list)
+                    and e["key"]
+                    and e["key"][0] == "capability_scores"
+                )
+            ]
         if isinstance(cleaned.get("mode_base_state"), dict):
             new_modes: dict[str, Any] = {}
             for m_name, ms in cleaned["mode_base_state"].items():

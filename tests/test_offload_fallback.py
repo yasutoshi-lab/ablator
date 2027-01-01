@@ -1219,6 +1219,10 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     assert stub.phase1_capability_batch_size_mismatch({"capability_scores": [[1.5, 4]]}) is True
     stripped = StrengthSearch.strip_phase1_capability_baselines(old_p1)
     assert stripped["capability_scores"] is None and stripped["capability_refs"] is None
+    # Persisting stripped Phase 1 with updated batch_size prevents repeated pruning on subsequent resumes (Claude R4 P1).
+    stripped["batch_size"] = 32
+    store.save_phase("1", stripped)
+    assert StrengthSearch.phase1_capability_batch_size_mismatch_for(store.load_phase("1"), 32) is False
 
     # 4. #1384 fit_layer_gains_halving discards incompatible saved batch_size=64 resume_state when called at 32.
     seen_calls = []

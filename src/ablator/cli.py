@@ -9451,6 +9451,8 @@ def _cmd_edit_body(
                     )
                 ):
                     phase1_restored_state = StrengthSearch.strip_phase1_capability_baselines(phase1_restored_state)
+                    phase1_restored_state["batch_size"] = int(gen_record["used"])
+                    checkpoint_store.save_phase("1", phase1_restored_state)
             else:
                 p1_res_search = _make_search(edit_stage="base_reading")
                 p1_res_search.base_model = base_model
