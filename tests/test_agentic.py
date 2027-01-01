@@ -2015,3 +2015,200 @@ def test_harbor_result_scrubbing_preserves_pass_rewards_and_scrubs_embedded_cred
         "pass": "[REDACTED]",
         "api_key": "[REDACTED]",
     }
+
+
+def test_cmd_agentic_malformed_json_agent_kwarg_redacted_across_all_artifacts(
+    monkeypatch, tmp_path: Path, capsys,
+):
+    """Issue #1504 round 12: malformed JSON inside a non-secret --agent-kwarg fails closed across
+    manifest.yaml, agentic records, harbor_sessions.json, retained config/result files, and stderr,
+    while preserving benign non-JSON error lines and numeric verifier rewards in result.json."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "1.0.0", "command": name, "read_from": "test"},
+    )
+
+    run_dir = tmp_path / "run_malformed_kwarg"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  agent_environment:\n"
+        "    enabled: true\n"
+        "    agent: terminus-2\n"
+        "    environment: docker\n"
+        "    trials_per_task: 1\n",
+        encoding="utf-8",
+    )
+
+    malformed_val = '{"api_key":"customcredential",'
+    internal_malformed = '{"api_key":"internal-only-secret",'
+    benign_errno = "[Errno 2] No such file or directory: '/tmp/missing'"
+    stamp_ok = "2026-12-25__10-00-00"
+    stamp_err = "2026-12-25__10-05-00"
+    state = {"mode": "ok", "seen_live_kwarg": None}
+
+    def fake_harbor(cmd, **kwargs):
+        jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+        model_id = cmd[cmd.index("--model") + 1]
+        base_url = cmd[cmd.index("--base-url") + 1]
+        parsed_kw: dict[str, str] = {}
+        for idx, arg in enumerate(cmd):
+            if arg == "--agent-kwarg" and idx + 1 < len(cmd):
+                k, _, v = cmd[idx + 1].partition("=")
+                parsed_kw[k] = v
+        state["seen_live_kwarg"] = parsed_kw.get("config")
+
+        stamp = stamp_ok if state["mode"] == "ok" else stamp_err
+        job = jobs / stamp
+        job.mkdir(parents=True, exist_ok=True)
+        (job / "config.json").write_text(
+            json.dumps({
+                "job_name": stamp,
+                "n_samples": 1,
+                "n_concurrent_trials": 2,
+                "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                "environment": {"type": "docker"},
+                "agents": [{
+                    "name": "terminus-2",
+                    "model_name": model_id,
+                    "base_url": base_url,
+                    "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                    "kwargs": {"config": parsed_kw.get("config"), "temperature": 0.0},
+                }],
+            }),
+            encoding="utf-8",
+        )
+        if state["mode"] == "err":
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr=f"harbor rejected malformed config={malformed_val} (bad secret customcredential)",
+            )
+        (job / "result.json").write_text(
+            json.dumps({
+                "n_total_trials": 1,
+                "stats": {
+                    "evals": {
+                        "tb": {
+                            "n_trials": 1,
+                            "metrics": [{"pass": 1.0}],
+                            "reward_stats": {"pass": {"1.0": ["task_0__trial1"]}},
+                        }
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        t0 = job / "task_0__trial1"
+        t0.mkdir(parents=True, exist_ok=True)
+        (t0 / "config.json").write_text(
+            json.dumps({
+                "agent": {
+                    "name": "terminus-2",
+                    "base_url": base_url,
+                    "kwargs": {"config": parsed_kw.get("config"), "temperature": 0.0},
+                }
+            }),
+            encoding="utf-8",
+        )
+        (t0 / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_0__trial1",
+                "task_name": "task_0",
+                "reward_valid": True,
+                "config": {
+                    "agent": {
+                        "name": "terminus-2",
+                        "base_url": base_url,
+                        "kwargs": {"config": parsed_kw.get("config"), "temperature": 0.0},
+                    }
+                },
+                "verifier_result": {"rewards": {"pass": 1}},
+                "exception_info": {
+                    "exception_type": None,
+                    "exception_message": benign_errno,
+                    "raw_payload": internal_malformed,
+                },
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cap_mod, "run_letting_harbor_stop", fake_harbor)
+
+    base_argv = [
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "harbor",
+        "--side", "base",
+        "--tasks", "terminal_bench",
+        "--endpoint", "http://127.0.0.1:8000/v1",
+        "--n-concurrent", "2",
+        "--agent-kwarg", f"config={malformed_val}",
+        "--agent-kwarg", "temperature=0.0",
+    ]
+
+    # 1. Success run: live kwarg reaches Harbor, while all persisted artifacts fail closed to [REDACTED].
+    assert main(base_argv) == 0
+    capsys.readouterr()
+    assert state["seen_live_kwarg"] == malformed_val
+
+    manifest_raw = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    manifest_data = _yaml_load(run_dir / "manifest.yaml")
+    ok_event = manifest_data["events"][-1]
+    assert ok_event["status"] == "ok"
+    assert ok_event["details"]["agent_kwargs"] == {"config": "[REDACTED]", "temperature": "0.0"}
+
+    side_dir = run_dir / "agentic" / "base"
+    latest_rec = json.loads((side_dir / "agentic_harbor.json").read_text(encoding="utf-8"))
+    assert latest_rec["agent_kwargs"] == {"config": "[REDACTED]", "temperature": "0.0"}
+    record_files = list((side_dir / "records").glob("agentic_harbor.*.json"))
+    assert len(record_files) == 1
+    assert json.loads(record_files[0].read_text(encoding="utf-8"))["agent_kwargs"] == {
+        "config": "[REDACTED]",
+        "temperature": "0.0",
+    }
+
+    hb_dir = side_dir / "harbor"
+    sessions = json.loads((hb_dir / "harbor_sessions.json").read_text(encoding="utf-8"))
+    assert sessions[-1]["conditions"]["agent_kwargs"] == {"config": "[REDACTED]", "temperature": "0.0"}
+
+    job_cfg = json.loads((hb_dir / stamp_ok / "config.json").read_text(encoding="utf-8"))
+    trial_cfg = json.loads((hb_dir / stamp_ok / "task_0__trial1" / "config.json").read_text(encoding="utf-8"))
+    trial_res = json.loads((hb_dir / stamp_ok / "task_0__trial1" / "result.json").read_text(encoding="utf-8"))
+    assert job_cfg["agents"][0]["kwargs"] == {"config": "[REDACTED]", "temperature": 0.0}
+    assert trial_cfg["agent"]["kwargs"] == {"config": "[REDACTED]", "temperature": 0.0}
+    assert trial_res["config"]["agent"]["kwargs"] == {"config": "[REDACTED]", "temperature": 0.0}
+    assert trial_res["verifier_result"]["rewards"]["pass"] == 1
+    assert trial_res["exception_info"]["exception_message"] == benign_errno
+    assert trial_res["exception_info"]["raw_payload"] == "[REDACTED]"
+
+    for artifact in [run_dir / "manifest.yaml", *sorted(side_dir.rglob("*.json"))]:
+        blob = artifact.read_text(encoding="utf-8")
+        assert "customcredential" not in blob, f"secret leaked into {artifact}"
+        assert "internal-only-secret" not in blob, f"internal secret leaked into {artifact}"
+
+    # 2. Failure run: echoed secret in stderr is also redacted across stderr, manifest, sessions, and config.json.
+    state["mode"] = "err"
+    assert main(base_argv) == 1
+    err_io = capsys.readouterr()
+    assert "customcredential" not in err_io.err and "customcredential" not in err_io.out
+    err_event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert err_event["status"] == "error"
+    assert err_event["details"]["agent_kwargs"] == {"config": "[REDACTED]", "temperature": "0.0"}
+    assert "customcredential" not in err_event["details"]["error"]
+    err_job_cfg = json.loads((hb_dir / stamp_err / "config.json").read_text(encoding="utf-8"))
+    assert err_job_cfg["agents"][0]["kwargs"] == {"config": "[REDACTED]", "temperature": 0.0}
+    for artifact in [run_dir / "manifest.yaml", *sorted(side_dir.rglob("*.json"))]:
+        assert "customcredential" not in artifact.read_text(encoding="utf-8")

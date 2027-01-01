@@ -193,6 +193,22 @@ _URL_FRAGMENT_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>`#]+)#([^\
 _REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>`]+")
+_MALFORMED_JSON_CONTAINER_START_RE = re.compile(r"^(?:\{|\[\s*[\[{])")
+_MALFORMED_JSON_KEY_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:"""
+)
+_MALFORMED_JSON_KV_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:\s*"""
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|["']([^"'\\,\}\]\r\n]+)$|([^\s"'\{\}\[\],]+))"""
+)
+_MALFORMED_JSON_HEADERS_BLOCK_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:\s*\{([^{}]*)"""
+)
+_MALFORMED_JSON_QUOTED_STR_RE = re.compile(
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|["']([^"'\\,\}\]\r\n]+)$)"""
+)
+_MALFORMED_JSON_LITERAL_VALUES: frozenset[str] = frozenset({"null", "true", "false", "none"})
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
 _USERNAME_KEY_RE = re.compile(
     r"^(?:(?:api|access|auth|client|db|proxy|basic|http|https|judge|service)[_-]?)?"
@@ -754,23 +770,97 @@ def extract_url_credentials(url: str | None) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def _malformed_json_has_secret_key(text: str, *, ignore_pass: bool = False) -> bool:
+    """Return True when malformed JSON-like text contains a secret, header, or username key (#1504)."""
+    stripped = str(text or "").strip()
+    if not _MALFORMED_JSON_CONTAINER_START_RE.match(stripped):
+        return False
+    for match in _MALFORMED_JSON_KEY_RE.finditer(stripped):
+        key = match.group(1) or match.group(2) or ""
+        if ignore_pass and key.strip().lower() == "pass":
+            continue
+        if _is_judge_secret_key(key) or _is_headers_key(key) or _is_username_key(key):
+            return True
+    return False
+
+
 def extract_secret_values_from_judge(judge: Any) -> list[str]:
     """Extract raw secret values from a judge/config dict or list so leak checks catch non-prefixed secrets too."""
     found: list[str] = []
 
-    def _collect_secret_val(val: Any) -> None:
+    def _decode_malformed_match_val(match: re.Match[str]) -> str | None:
+        dq, sq, trunc, bare = match.group(3), match.group(4), match.group(5), match.group(6)
+        if dq is not None:
+            try:
+                decoded = json.loads(f'"{dq}"')
+                return decoded if isinstance(decoded, str) else dq
+            except json.JSONDecodeError:
+                return dq
+        if sq is not None:
+            return sq
+        if trunc is not None:
+            return trunc
+        if bare is not None:
+            if bare.lower() in _MALFORMED_JSON_LITERAL_VALUES:
+                return None
+            return bare
+        return None
+
+    def _collect_malformed_json(text: str, *, all_values_secret: bool, depth: int) -> None:
+        for url_match in _EMBEDDED_URL_RE.finditer(text):
+            raw_url = url_match.group(0).rstrip(",}])")
+            found.extend(extract_url_credentials(raw_url))
+        if not all_values_secret:
+            for hdr_match in _MALFORMED_JSON_HEADERS_BLOCK_RE.finditer(text):
+                hdr_key = hdr_match.group(1) or hdr_match.group(2) or ""
+                if _is_headers_key(hdr_key):
+                    _collect_malformed_json(
+                        "{" + hdr_match.group(3),
+                        all_values_secret=True,
+                        depth=depth,
+                    )
+        kv_matched = False
+        for kv_match in _MALFORMED_JSON_KV_RE.finditer(text):
+            kv_matched = True
+            key = kv_match.group(1) or kv_match.group(2) or ""
+            val = _decode_malformed_match_val(kv_match)
+            if val is None:
+                continue
+            if all_values_secret or _is_headers_key(key) or _is_judge_secret_key(key) or _is_username_key(key):
+                _collect_secret_val(val, _depth=depth + 1)
+        if all_values_secret and not kv_matched and text.lstrip().startswith("["):
+            for str_match in _MALFORMED_JSON_QUOTED_STR_RE.finditer(text):
+                dq, sq, trunc = str_match.group(1), str_match.group(2), str_match.group(3)
+                if dq is not None:
+                    try:
+                        decoded = json.loads(f'"{dq}"')
+                        val: str | None = decoded if isinstance(decoded, str) else dq
+                    except json.JSONDecodeError:
+                        val = dq
+                else:
+                    val = sq if sq is not None else trunc
+                if val is not None:
+                    _collect_secret_val(val, _depth=depth + 1)
+
+    def _collect_secret_val(val: Any, *, _depth: int = 0) -> None:
         if isinstance(val, str):
             s = val.strip()
+            if not s or _REDACTED_PLACEHOLDER_RE.fullmatch(s):
+                return
             if s.startswith(("{", "[")):
                 try:
                     parsed = json.loads(s)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     parsed = None
                 if isinstance(parsed, (Mapping, list)):
-                    _collect_secret_val(parsed)
-                    return
-            if s and not _REDACTED_PLACEHOLDER_RE.fullmatch(s):
-                found.append(s)
+                    try:
+                        _collect_secret_val(parsed, _depth=_depth + 1)
+                        return
+                    except RecursionError:
+                        pass
+                if _depth < 3:
+                    _collect_malformed_json(s, all_values_secret=True, depth=_depth)
+            found.append(s)
             if s.lower().startswith("bearer "):
                 tok = s[7:].strip()
                 if tok and not _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
@@ -779,10 +869,10 @@ def extract_secret_values_from_judge(judge: Any) -> list[str]:
                 found.extend(extract_url_credentials(s))
         elif isinstance(val, Mapping):
             for v in val.values():
-                _collect_secret_val(v)
+                _collect_secret_val(v, _depth=_depth)
         elif isinstance(val, (list, tuple)):
             for item in val:
-                _collect_secret_val(item)
+                _collect_secret_val(item, _depth=_depth)
 
     def _walk(obj: Any) -> None:
         if isinstance(obj, Mapping):
@@ -797,17 +887,26 @@ def extract_secret_values_from_judge(judge: Any) -> list[str]:
                 _walk(item)
         elif isinstance(obj, str):
             stripped = obj.strip()
+            if not stripped or _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+                return
             if stripped.startswith(("{", "[")):
                 try:
                     parsed = json.loads(stripped)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
-                    _walk(parsed)
-                    return
+                    try:
+                        _walk(parsed)
+                        return
+                    except RecursionError:
+                        pass
+                _collect_malformed_json(stripped, all_values_secret=False, depth=0)
             found.extend(extract_url_credentials(obj))
 
-    _walk(judge)
+    try:
+        _walk(judge)
+    except RecursionError:
+        pass
     return list(dict.fromkeys(found))
 
 
@@ -839,7 +938,7 @@ def sanitize_judge_record(
                 elif isinstance(v, str) and v.strip().startswith("{"):
                     try:
                         parsed_hdr = json.loads(v.strip())
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         parsed_hdr = None
                     if isinstance(parsed_hdr, Mapping):
                         out[out_key] = json.dumps(
@@ -885,6 +984,8 @@ def sanitize_judge_record(
         ]
     if isinstance(judge, str):
         stripped = judge.strip()
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            return judge
         if _FULL_URL_RE.match(stripped):
             cleaned_url = (
                 sanitize_url_preserving_non_secret_query(stripped)
@@ -895,9 +996,8 @@ def sanitize_judge_record(
         if stripped.startswith(("{", "[")):
             try:
                 parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
+                if not isinstance(parsed, (dict, list)):
+                    return "[REDACTED]"
                 scrubbed_parsed = sanitize_judge_record(
                     parsed,
                     environ=environ,
@@ -906,6 +1006,8 @@ def sanitize_judge_record(
                 )
                 if scrubbed_parsed != parsed:
                     return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+            except (json.JSONDecodeError, RecursionError):
+                return "[REDACTED]"
         return sanitize_secret_text(judge, environ=environ, extra_secrets=extra_secrets)
     return judge
 

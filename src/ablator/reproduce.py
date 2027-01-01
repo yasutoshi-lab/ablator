@@ -356,20 +356,25 @@ def _sanitize_bfcl_endpoints_flag(value: Any) -> Any:
     if not isinstance(value, str) or not value.strip():
         return value
     text = value.strip()
-    if text.startswith("{"):
+    if text.startswith(("{", "[")):
+        from .api_provider import _REDACTED_PLACEHOLDER_RE, sanitize_judge_record
+
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(text):
+            return value
         try:
             parsed = json.loads(text)
-        except ValueError:
-            from .api_provider import sanitize_secret_text
-
-            return sanitize_secret_text(value)
-        if isinstance(parsed, dict):
-            return json.dumps(
-                {str(k): without_credentials(v) for k, v in parsed.items()},
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-        return value
+            if isinstance(parsed, dict):
+                return json.dumps(
+                    {
+                        str(k): (without_credentials(v) if isinstance(v, str) else sanitize_judge_record(v))
+                        for k, v in parsed.items()
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+        except (ValueError, RecursionError):
+            return "[REDACTED]"
+        return "[REDACTED]"
     cleaned: list[str] = []
     for item in text.split(","):
         part = item.strip()
@@ -383,22 +388,31 @@ def _sanitize_bfcl_endpoints_flag(value: Any) -> Any:
 
 def _sanitize_judge_flag(value: Any) -> Any:
     """Mask secrets in a JSON `--judge` flag value before recording in `call_flags`."""
-    if not isinstance(value, str) or not value.strip().startswith("{"):
+    if not isinstance(value, str):
         return value
-    from .api_provider import extract_secret_values_from_judge, sanitize_judge_record, sanitize_secret_text
+    stripped = value.strip()
+    if not stripped.startswith(("{", "[")):
+        return value
+    from .api_provider import (
+        _REDACTED_PLACEHOLDER_RE,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+    )
 
+    if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+        return value
     try:
-        parsed = json.loads(value)
-    except ValueError:
-        return sanitize_secret_text(value)
-    if isinstance(parsed, dict):
-        extra_secrets = extract_secret_values_from_judge(parsed)
-        return json.dumps(
-            sanitize_judge_record(parsed, extra_secrets=extra_secrets),
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-    return value
+        parsed = json.loads(stripped)
+        if isinstance(parsed, (dict, list)):
+            extra_secrets = extract_secret_values_from_judge(parsed)
+            return json.dumps(
+                sanitize_judge_record(parsed, extra_secrets=extra_secrets),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+    except (ValueError, RecursionError):
+        return "[REDACTED]"
+    return "[REDACTED]"
 
 
 def _sanitize_agent_kwarg_flag(value: Any) -> Any:
@@ -410,8 +424,8 @@ def _sanitize_agent_kwarg_flag(value: Any) -> Any:
     items = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
     if items is None:
         return value
-    parsed_entries: list[dict[str, Any]] = []
-    raw_entries: list[dict[str, str]] = []
+    parsed_entries: list[Any] = []
+    raw_entries: list[Any] = []
     for item in items:
         if not isinstance(item, str):
             continue
@@ -422,10 +436,12 @@ def _sanitize_agent_kwarg_flag(value: Any) -> Any:
             if stripped.startswith(("{", "[")):
                 try:
                     parsed_entries.append({key: json.loads(stripped)})
-                except ValueError:
+                except (ValueError, RecursionError):
                     parsed_entries.append({key: raw_val})
             else:
                 parsed_entries.append({key: raw_val})
+        else:
+            raw_entries.append(item)
     extra_secrets = list(dict.fromkeys([
         *extract_secret_values_from_judge(raw_entries),
         *extract_secret_values_from_judge(parsed_entries),
@@ -437,7 +453,7 @@ def _sanitize_agent_kwarg_flag(value: Any) -> Any:
             continue
         key, sep, raw_val = item.partition("=")
         if not sep or not key.strip():
-            cleaned.append(sanitize_secret_text(item, extra_secrets=extra_secrets))
+            cleaned.append(sanitize_judge_record(item, extra_secrets=extra_secrets))
             continue
         safe_key = sanitize_secret_text(key, extra_secrets=extra_secrets)
         stripped = raw_val.strip()
@@ -445,18 +461,21 @@ def _sanitize_agent_kwarg_flag(value: Any) -> Any:
         if stripped.startswith(("{", "[")):
             try:
                 parsed_val = json.loads(stripped)
-            except ValueError:
+            except (ValueError, RecursionError):
                 parsed_val = None
         if isinstance(parsed_val, (dict, list)):
-            sanitized_parsed = next(
-                iter(sanitize_judge_record({key: parsed_val}, extra_secrets=extra_secrets).values())
-            )
-            if sanitized_parsed == parsed_val:
-                out_val = raw_val
-            elif isinstance(sanitized_parsed, (dict, list)):
-                out_val = json.dumps(sanitized_parsed, ensure_ascii=False, sort_keys=True)
-            else:
-                out_val = str(sanitized_parsed)
+            try:
+                sanitized_parsed = next(
+                    iter(sanitize_judge_record({key: parsed_val}, extra_secrets=extra_secrets).values())
+                )
+                if sanitized_parsed == parsed_val:
+                    out_val = raw_val
+                elif isinstance(sanitized_parsed, (dict, list)):
+                    out_val = json.dumps(sanitized_parsed, ensure_ascii=False, sort_keys=True)
+                else:
+                    out_val = str(sanitized_parsed)
+            except RecursionError:
+                out_val = "[REDACTED]"
         else:
             sanitized_val = next(
                 iter(sanitize_judge_record({key: raw_val}, extra_secrets=extra_secrets).values())

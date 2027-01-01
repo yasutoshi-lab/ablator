@@ -1980,7 +1980,7 @@ def harbor_kwarg_value(text: Any) -> Any:
     text = text.strip()
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {"True": True, "False": False, "None": None}.get(text, text)
 
 
@@ -2450,7 +2450,9 @@ def _scrub_harbor_result_record(
     """
     from ..api_provider import (
         _FULL_URL_RE,
+        _REDACTED_PLACEHOLDER_RE,
         _is_headers_key,
+        _malformed_json_has_secret_key,
         _split_camel_case,
         sanitize_judge_record,
         sanitize_secret_text,
@@ -2472,18 +2474,23 @@ def _scrub_harbor_result_record(
 
     def _scrub_text(text: str, *, parse_json: bool, in_non_config: bool) -> str:
         stripped = text.strip()
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            return text
         if _FULL_URL_RE.match(stripped):
             cleaned_url = sanitize_url_preserving_non_secret_query(stripped)
             return sanitize_secret_text(cleaned_url, environ=environ, extra_secrets=extra_secrets)
         if parse_json and stripped.startswith(("{", "[")):
             try:
                 parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    scrubbed_parsed = _walk(parsed, in_non_config=in_non_config)
+                    if scrubbed_parsed != parsed:
+                        return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+            except RecursionError:
+                return "[REDACTED]"
             except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                scrubbed_parsed = _walk(parsed, in_non_config=in_non_config)
-                if scrubbed_parsed != parsed:
-                    return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+                if _malformed_json_has_secret_key(stripped, ignore_pass=in_non_config):
+                    return "[REDACTED]"
         return sanitize_secret_text(text, environ=environ, extra_secrets=extra_secrets)
 
     def _walk(node: Any, *, in_non_config: bool) -> Any:

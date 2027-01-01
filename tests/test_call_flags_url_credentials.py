@@ -717,3 +717,96 @@ def test_standalone_username_fields_extracted_masked_and_guarded():
         "role=user",
     ]
     assert "alice" not in yaml.safe_dump(harbor_flags)
+
+
+def test_malformed_json_credentials_fail_closed_in_judge_extractor_and_call_flags():
+    """Issue #1504 round 12: malformed JSON-like strings under non-secret keys fail closed to
+    [REDACTED] (idempotently), extract nested credentials for leak checks, and mask call_flags."""
+    import json
+
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+        sanitize_secret_text,
+    )
+
+    malformed_cfg = {"config": '{"api_key":"customcredential",'}
+
+    # 1. sanitize_judge_record fails closed on malformed JSON-like values and stays idempotent on [REDACTED].
+    sanitized = sanitize_judge_record(malformed_cfg)
+    assert sanitized == {"config": "[REDACTED]"}
+    assert sanitize_judge_record(sanitized) == {"config": "[REDACTED]"}
+    assert sanitize_judge_record("[REDACTED]") == "[REDACTED]"
+    assert sanitize_judge_record("[REDACTED_API_KEY]") == "[REDACTED_API_KEY]"
+
+    nested_malformed = {
+        "arr": '[{"password":"arrsecret",',
+        "py_dict": "{'username': 'alice',",
+        "wrapped": json.dumps({"inner": '{"api_key":"customcredential",'}),
+        "clean_json": '{"model": "m"}',
+    }
+    sanitized_nested = sanitize_judge_record(nested_malformed)
+    assert sanitized_nested["arr"] == "[REDACTED]"
+    assert sanitized_nested["py_dict"] == "[REDACTED]"
+    assert json.loads(sanitized_nested["wrapped"]) == {"inner": "[REDACTED]"}
+    assert sanitized_nested["clean_json"] == '{"model": "m"}'
+    assert sanitize_judge_record(sanitized_nested) == sanitized_nested
+
+    # 2. extract_secret_values_from_judge recovers credentials from malformed JSON-like strings.
+    extracted = extract_secret_values_from_judge(malformed_cfg)
+    assert "customcredential" in extracted
+    assert extract_secret_values_from_judge(sanitized) == []
+
+    rich_malformed = {
+        "config": (
+            '{"model":"gpt-4","api_key":"customcredential","username":"alice",'
+            '"headers":{"X-Custom":"hdrsecret","Authorization":"Bearer hdrtok"},'
+            '"endpoint":"https://u1:urlpw99@host/v1?token=qtok99",'
+        )
+    }
+    rich_extracted = extract_secret_values_from_judge(rich_malformed)
+    for expected in ("customcredential", "alice", "hdrsecret", "hdrtok", "urlpw99", "qtok99"):
+        assert expected in rich_extracted
+    assert "gpt-4" not in rich_extracted
+
+    assert "customcredential" not in sanitize_secret_text(
+        "agent rejected customcredential", extra_secrets=extracted
+    )
+    assert_no_secrets_in_record(sanitized, extra_secrets=extracted)
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"error": "echoed customcredential"}, extra_secrets=extracted)
+
+    # 3. call_flags masks malformed JSON --agent-kwarg and --judge values to [REDACTED].
+    ns_harbor = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "harbor",
+        "--agent-kwarg", 'config={"api_key":"customcredential",',
+        "--agent-kwarg", 'items=[{"password":"arrsecret",',
+        "--agent-kwarg", "temperature=0.0",
+    ])
+    harbor_flags = reproduce_mod.call_flags(ns_harbor)
+    assert harbor_flags["agent_kwarg"] == [
+        "config=[REDACTED]",
+        "items=[REDACTED]",
+        "temperature=0.0",
+    ]
+    dumped_harbor = yaml.safe_dump(harbor_flags)
+    assert "customcredential" not in dumped_harbor
+    assert "arrsecret" not in dumped_harbor
+
+    ns_judge = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "evalscope",
+        "--judge", '{"api_key":"customcredential",',
+    ])
+    judge_flags = reproduce_mod.call_flags(ns_judge)
+    assert judge_flags["judge"] == "[REDACTED]"
+    assert "customcredential" not in yaml.safe_dump(judge_flags)
+    assert reproduce_mod._sanitize_judge_flag("[REDACTED]") == "[REDACTED]"

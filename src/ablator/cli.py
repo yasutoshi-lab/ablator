@@ -24011,7 +24011,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         named = "--judge" if args.judge else "the aa_lcr block's judge_model"
         try:
             judge = json.loads(judge_model)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             record_conflict = record_conflict or f"{named} is not valid JSON: {exc} (issue #851)"
         else:
             if not isinstance(judge, dict):
@@ -24044,18 +24044,22 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # Each `--agent-kwarg` is key=value with a key; one that is not is refused in the block that records the refusal,
     # with the value given, not left to a traceback before any event is written (issue #851).
     agent_kwargs = {}
+    malformed_agent_kwarg_secrets: list[str] = []
     for pair in args.agent_kwarg or []:
         key, sep, value = pair.partition("=")
         if not sep or not key.strip():
-            record_conflict = record_conflict or (f"--agent-kwarg {pair!r} is not key=value with a key (issue #851)")
+            malformed_agent_kwarg_secrets.extend(extract_secret_values_from_judge(pair))
+            safe_pair = sanitize_judge_record(pair, extra_secrets=malformed_agent_kwarg_secrets)
+            record_conflict = record_conflict or (f"--agent-kwarg {safe_pair!r} is not key=value with a key (issue #851)")
             continue
         agent_kwargs[key] = value
     agent_kwargs = agent_kwargs or None
     record_extra_secrets = list(dict.fromkeys([
         *extract_url_credentials(endpoint_arg),
         *extract_url_credentials(judge_api_url_arg),
-        *extract_secret_values_from_judge(judge),
+        *extract_secret_values_from_judge(judge if judge is not None else judge_model),
         *_extract_agent_kwargs_secrets(agent_kwargs),
+        *malformed_agent_kwarg_secrets,
     ]))
     persisted_judge = sanitize_judge_record(judge, extra_secrets=record_extra_secrets)
     persisted_agent_kwargs = sanitize_judge_record(
