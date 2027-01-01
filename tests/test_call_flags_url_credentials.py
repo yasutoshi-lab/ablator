@@ -543,3 +543,64 @@ def test_standalone_key_field_masked_without_benign_compound_key_false_positives
         "sort_key=score",
     ]
     assert "my-private-credential" not in yaml.safe_dump(harbor_flags)
+
+
+def test_url_usernames_extracted_redacted_and_guarded_without_prose_false_positives():
+    """Issue #1504 round 8: URL usernames (encoded, short, and generic) are extracted and redacted safely."""
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+    )
+
+    # 1. Long / percent-encoded username (and user:@host empty-password form).
+    encoded_url = "https://tenant%2Fuser99:pw@host/v1"
+    enc_secrets = extract_url_credentials(encoded_url)
+    for expected in ("tenant%2Fuser99:pw", "tenant/user99:pw", "tenant%2Fuser99", "tenant/user99", "pw"):
+        assert expected in enc_secrets
+    assert "my%20user" in extract_url_credentials("https://my%20user:@host/v1")
+    assert "my user" in extract_url_credentials("https://my%20user:@host/v1")
+
+    enc_redacted = sanitize_secret_text(
+        "auth rejected tenant/user99 (raw tenant%2Fuser99)",
+        extra_secrets=enc_secrets,
+    )
+    assert "tenant/user99" not in enc_redacted and "tenant%2Fuser99" not in enc_redacted
+    assert_no_secrets_in_record({"error": enc_redacted}, extra_secrets=enc_secrets)
+    for leaked in ({"error": "rejected tenant/user99"}, {"error": "rejected tenant%2Fuser99"}):
+        with pytest.raises(RuntimeError, match="API key leaked"):
+            assert_no_secrets_in_record(leaked, extra_secrets=enc_secrets)
+
+    # 2. Short non-generic username (3..7 chars) is redacted standalone without touching superstrings.
+    short_secrets = extract_url_credentials("https://u9k2:pw@host/v1")
+    assert "u9k2" in short_secrets
+    short_redacted = sanitize_secret_text("denied for u9k2; keep u9k200 intact", extra_secrets=short_secrets)
+    assert "denied for [REDACTED]; keep u9k200 intact" == short_redacted
+    assert_no_secrets_in_record({"error": short_redacted}, extra_secrets=short_secrets)
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"error": "denied for u9k2"}, extra_secrets=short_secrets)
+
+    # 3. Generic short usernames are redacted in credential contexts / username fields without mangling prose.
+    for uname, ctx_text, expected_ctx, prose_text in (
+        ("user", "auth failed: username=user, login=user", "auth failed: username=[REDACTED], login=[REDACTED]", "the user requested eval"),
+        ("admin", "auth failed: user: admin, account=admin", "auth failed: user: [REDACTED], account=[REDACTED]", "admin dashboard note"),
+        ("root", "auth failed: username=root", "auth failed: username=[REDACTED]", "config root path"),
+        ("guest", "auth failed: account: guest", "auth failed: account: [REDACTED]", "guest session note"),
+    ):
+        gen_secrets = extract_url_credentials(f"https://{uname}:pw@host/v1")
+        assert uname in gen_secrets
+        redacted = sanitize_secret_text(f"{ctx_text}; {prose_text}", extra_secrets=gen_secrets)
+        assert redacted == f"{expected_ctx}; {prose_text}"
+        assert_no_secrets_in_record(
+            {"error": redacted, "role": uname, "note": prose_text},
+            extra_secrets=gen_secrets,
+        )
+        for leaked in ({"error": ctx_text}, {"username": uname}):
+            with pytest.raises(RuntimeError, match="API key leaked"):
+                assert_no_secrets_in_record(leaked, extra_secrets=gen_secrets)
+        scrubbed_rec = sanitize_judge_record({"username": uname, "role": uname}, extra_secrets=gen_secrets)
+        assert scrubbed_rec == {"username": "[REDACTED]", "role": uname}
+        assert_no_secrets_in_record(scrubbed_rec, extra_secrets=gen_secrets)

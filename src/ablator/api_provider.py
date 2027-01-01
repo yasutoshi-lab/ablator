@@ -194,6 +194,11 @@ _REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
 _FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
 _HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
+_USERNAME_KEY_RE = re.compile(
+    r"^(?:(?:api|access|auth|client|db|proxy|basic|http|https|judge|service)[_-]?)?"
+    r"(?:user(?:[_-]?name)?|login|account)$",
+    re.IGNORECASE,
+)
 _JUDGE_SECRET_KEY_RE = re.compile(
     r"(?:^key$|api[_-]?key|apikey|secret|passw(?:or)?d|pass(?:phrase|code)|"
     r"(?:^|[_-])pass[_-](?:word|phrase|code)|"
@@ -398,6 +403,14 @@ def _is_headers_key(key: str) -> bool:
     return bool(_HEADERS_KEY_RE.search(raw) or _HEADERS_KEY_RE.search(_split_camel_case(raw)))
 
 
+def _is_username_key(key: str) -> bool:
+    """Return True when a config key name represents a credential username/login/account field."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    return bool(_USERNAME_KEY_RE.match(raw) or _USERNAME_KEY_RE.match(_split_camel_case(raw)))
+
+
 def _is_judge_secret_key(key: str) -> bool:
     """Return True when a judge/harness config key name indicates a credential or secret value."""
     raw = str(key or "").strip()
@@ -436,15 +449,15 @@ _SHORT_SECRET_STOPWORDS: frozenset[str] = frozenset({
 })
 _CONTEXT_ONLY_SHORT_SECRETS: frozenset[str] = _SHORT_SECRET_STOPWORDS | frozenset({
     "http", "https", "json", "yaml", "pass", "base", "run", "test", "key",
-    "token", "secret", "auth", "user", "pwd", "status", "model", "com",
-    "org", "net", "tmp", "var", "src", "end", "one", "two", "new", "now",
-    "yes", "docker", "harbor", "local",
+    "token", "secret", "auth", "user", "admin", "root", "guest", "pwd",
+    "status", "model", "com", "org", "net", "tmp", "var", "src", "end",
+    "one", "two", "new", "now", "yes", "docker", "harbor", "local",
 })
 _SHORT_SECRET_KEY_SRC = (
     r"(?:(?:api|access|private|secret|auth|client|user|db|proxy|basic|http|https)[_-]?)?"
     r"(?:api[_-]?key|apikey|passw(?:or)?d|pwd|pass(?:phrase|code)?|"
     r"token|secret|key|auth(?:orization|entication)?|bearer|"
-    r"credentials?|userinfo|cookie|sig(?:nature)?)"
+    r"credentials?|userinfo|user(?:[_-]?name)?|login|account|cookie|sig(?:nature)?)"
     r"|unauthori[sz]ed"
     r"|auth(?:orization|entication)?\s+(?:failed|error|denied|rejected)"
 )
@@ -501,12 +514,12 @@ def _short_secret_context_patterns(secret: str) -> list[re.Pattern[str]]:
 
 
 def _is_secret_field_path(loc: str) -> bool:
-    """Return True when a JSON-path location from `_iter_strings` addresses a secret or header value."""
+    """Return True when a JSON-path location from `_iter_strings` addresses a secret, header, or username value."""
     parts = [_PATH_INDEX_RE.sub("", part) for part in str(loc or "").split(".") if part]
     if not parts or parts[-1] in ("$", "<key>"):
         return False
     leaf = parts[-1]
-    if _is_judge_secret_key(leaf) or _is_headers_key(leaf):
+    if _is_judge_secret_key(leaf) or _is_headers_key(leaf) or _is_username_key(leaf):
         return True
     if len(parts) >= 2 and _is_headers_key(parts[-2]):
         return True
@@ -683,7 +696,7 @@ def sanitize_url_preserving_non_secret_query(url: str) -> str:
 
 
 def extract_url_credentials(url: str | None) -> list[str]:
-    """Extract secret substrings (userinfo, password, credential query values, fragments) from a URL (#1504)."""
+    """Extract secret substrings (userinfo, username, password, credential query values, fragments) from a URL (#1504)."""
     from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
     raw = str(url or "").strip()
@@ -705,6 +718,9 @@ def extract_url_credentials(url: str | None) -> list[str]:
         userinfo = parts.netloc.rsplit("@", 1)[0]
         for candidate in (userinfo, unquote(userinfo)):
             _add(candidate)
+        if parts.username:
+            for candidate in (parts.username, unquote(parts.username)):
+                _add(candidate)
         if parts.password:
             for candidate in (parts.password, unquote(parts.password)):
                 _add(candidate)
@@ -806,6 +822,11 @@ def sanitize_judge_record(
     if judge is None:
         return None
     if isinstance(judge, Mapping):
+        _, _, contextual_secrets = (
+            _collect_secrets_by_tier(environ=environ, extra_secrets=extra_secrets)
+            if extra_secrets
+            else ([], [], [])
+        )
         out: dict[Any, Any] = {}
         for k, v in judge.items():
             key_str = str(k)
@@ -849,6 +870,13 @@ def sanitize_judge_record(
                     out[out_key] = v
                 else:
                     out[out_key] = "[REDACTED]"
+            elif (
+                contextual_secrets
+                and _is_username_key(key_str)
+                and isinstance(v, str)
+                and any(_secret_field_contains_short_secret(v, sec) for sec in contextual_secrets)
+            ):
+                out[out_key] = "[REDACTED]"
             else:
                 out[out_key] = sanitize_judge_record(
                     v,

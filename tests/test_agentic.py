@@ -741,12 +741,12 @@ def test_harbor_resume_preserves_non_secret_query_and_scrubs_retained_harness_co
             trial_dir = job / "task_0__trial1"
             trial_dir.mkdir(parents=True, exist_ok=True)
             (trial_dir / "config.json").write_text(
-                json.dumps({"agent": {"name": "terminus-2", "base_url": base_url}}),
+                json.dumps({"agent": {"name": "terminus-2", "base_url": base_url, "username": "alice"}}),
                 encoding="utf-8",
             )
             if mode["harbor_rc"] != 0:
                 return subprocess.CompletedProcess(
-                    cmd, mode["harbor_rc"], stdout="", stderr=f"harbor failed calling {base_url}"
+                    cmd, mode["harbor_rc"], stdout="", stderr=f"harbor failed calling {base_url} (user alice)"
                 )
             (job / "result.json").write_text(
                 json.dumps({"n_total_trials": 1, "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"mean": 0.5}]}}}}),
@@ -777,6 +777,7 @@ def test_harbor_resume_preserves_non_secret_query_and_scrubs_retained_harness_co
                 "judge_model_args": {
                     "api_url": raw_judge["models"][0]["api_url"],
                     "api_key": raw_judge["models"][0]["api_key"],
+                    "username": "juser",
                 },
             }
             (run_sub / "configs" / "task_config.yaml").write_text(
@@ -806,10 +807,12 @@ def test_harbor_resume_preserves_non_secret_query_and_scrubs_retained_harness_co
 
     leaked_tokens = (
         "alice:epsecret123",
+        "alice",
         "epsecret123",
         "secret%2Dvalue",
         "secret-value",
         "juser:jpass12345",
+        "juser",
         "jpass12345",
         "judge%2Dsecret",
         "judge-secret",
@@ -1530,6 +1533,46 @@ def test_agentic_failure_redacts_short_credentials_without_mangling_prose(monkey
     for blob in (frag_event["details"]["error"], frag_io.err, frag_manifest):
         assert "frag-secret-99" not in blob
     assert "https://host/v1" in frag_event["details"]["error"]
+
+    # Issue #1504 round 8: URL usernames (encoded and generic short) echoed separately in stderr are redacted.
+    for ep_url, user_stderr, forbidden, kept in (
+        (
+            "https://tenant%2Fuser99:eppw77@127.0.0.1:8000/v1",
+            "upstream auth failed for tenant/user99 (raw tenant%2Fuser99)",
+            ("tenant/user99", "tenant%2Fuser99", "eppw77"),
+            ("upstream auth failed",),
+        ),
+        (
+            "http://user:eppw88@127.0.0.1:8000/v1",
+            "upstream auth failed: username=user; user prompt kept",
+            ("username=user", "eppw88"),
+            ("username=[REDACTED]", "user prompt kept"),
+        ),
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, _msg=user_stderr, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_msg),
+        )
+        rc_user = main([
+            "agentic",
+            "--model", "fixture",
+            "--run-dir", str(run_dir),
+            "--config-root", str(cfg_root),
+            "--runner", "evalscope",
+            "--side", "base",
+            "--tasks", "ifbench",
+            "--endpoint", ep_url,
+        ])
+        assert rc_user == 1
+        user_io = capsys.readouterr()
+        user_manifest = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+        user_err = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["error"]
+        for blob in (user_err, user_io.err, user_manifest):
+            for secret in forbidden:
+                assert secret not in blob
+        for phrase in kept:
+            assert phrase in user_err
 
 
 @pytest.mark.parametrize(
