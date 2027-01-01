@@ -15,7 +15,7 @@ Hugging Face の `trust_remote_code=True`（チェックポイント同梱 Pytho
 1. CLI サブコマンドへ `--trust-remote-code` を指定した場合（`cli.py` が `ContextVar` ベースの `use_trust_remote_code(True)` コンテキスト内でのみ有効化）。
 2. 環境変数 `ABULATOR_TRUST_REMOTE_CODE` に `1`, `true`, `yes`, `on` のいずれかを設定した場合。
 
-有効化して検証を実行すると、`manifest.yaml` の `provenance.trust_remote_code: true` に記録されます。
+有効化して検証を実行すると、`manifest.yaml` の `provenance.trust_remote_code: true` に記録されます。ただし `ablator reproduce` では未信頼マニフェストによる自動有効化を防ぐため、記録済みの `trust_remote_code` は復元せず、再実行側で `--trust-remote-code` または `ABULATOR_TRUST_REMOTE_CODE` を明示した場合のみ有効化します。
 
 ### `run.sh` および `run_colab.sh` の既定値
 

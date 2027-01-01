@@ -11,6 +11,7 @@ import copy
 import datetime
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -52,11 +53,61 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
 
 
+_SAFE_RUN_DIR_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_RUN_DIR_COMPONENT_LEN = 200
+
+
+def _sanitize_run_dir_component(value: Any, *, fallback: str) -> str:
+    """Sanitize a model or config name into a single safe path component (issue #1500).
+
+    Removes NUL/control characters, path separators (`/`, `\\`), parent traversal sequences (`..`), and
+    leading/trailing dots so manifest-supplied names can never traverse outside `runs_root`.
+    """
+    text = "" if value is None else str(value)
+    text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    text = text.replace("/", "--").replace("\\", "--")
+    text = _SAFE_RUN_DIR_RE.sub("_", text)
+    while ".." in text:
+        text = text.replace("..", "_")
+    text = text.strip(".-_")
+    text = text[:_MAX_RUN_DIR_COMPONENT_LEN].rstrip(".-_")
+    if not text or text in (".", ".."):
+        return fallback
+    return text
+
+
 def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
-    """Create runs/<model>/<date>-<config>/ and return it."""
+    """Create runs/<model>/<date>-<config>/ strictly inside `runs_root` and return it (issue #1500)."""
+    runs_root = Path(runs_root)
     date = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    safe_model = model_name.replace("/", "--")
-    run_dir = runs_root / safe_model / f"{date}-{config_name}"
+    safe_model = _sanitize_run_dir_component(model_name, fallback="unnamed")
+    safe_config = _sanitize_run_dir_component(config_name, fallback="run")
+    root_resolved = runs_root.resolve()
+    model_dir = runs_root / safe_model
+    run_dir = model_dir / f"{date}-{safe_config}"
+    # Fail closed if an intermediate component is a pre-existing symlink or resolves outside `runs_root`.
+    if model_dir.is_symlink() or run_dir.is_symlink():
+        raise ValueError(
+            f"refused: run directory component under {runs_root} is a symlink ({run_dir}) (issue #1500)"
+        )
+    model_resolved = model_dir.resolve()
+    run_resolved = run_dir.resolve()
+    if (
+        not model_resolved.is_relative_to(root_resolved)
+        or model_resolved == root_resolved
+        or model_resolved.parent != root_resolved
+    ):
+        raise ValueError(
+            f"refused: model directory {model_dir} escapes runs_root {runs_root} (issue #1500)"
+        )
+    if (
+        not run_resolved.is_relative_to(root_resolved)
+        or run_resolved in (root_resolved, model_resolved)
+        or run_resolved.parent != model_resolved
+    ):
+        raise ValueError(
+            f"refused: run directory {run_dir} escapes runs_root {runs_root} (issue #1500)"
+        )
     run_dir.mkdir(parents=True, exist_ok=False)
     return run_dir
 

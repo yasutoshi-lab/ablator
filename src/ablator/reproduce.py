@@ -244,7 +244,7 @@ INPUTS: dict[str, set[str]] = {
             "clamp_percentile", "fire_above", "lookahead_tokens",
             # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
             "disclaimer_split",
-            "data_root", "device", "edited_device",
+            "data_root", "device",
             # Long-context benign prefix sweep settings (issue #956).
             "benign_prefix_lengths", "benign_prefix_source",
             # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
@@ -254,11 +254,17 @@ INPUTS: dict[str, set[str]] = {
             "thinking_modes", "thinking_mode", "reasoning_efforts", "max_new_tokens_by_effort",
             "thinking_on_max_new_tokens", "single_mode"},
     "export": {
-        "model", "revision", "device", "data_root", "format", "llama_cpp",
+        "model", "revision", "device", "data_root", "format",
         "streaming", "gguf", "quant_levels", "gguf_n_prompts", "gguf_n_tokens",
         "quant_gpu_layers", "judge_scope", "judge_language", "deterministic_audit",
     },
 }
+
+# Export flags owned by the GGUF conversion / recheck stage (either `export --gguf` or `convert-gguf`; issue #1500).
+GGUF_EXPORT_FIELDS = frozenset({
+    "gguf", "quant_levels", "gguf_n_prompts", "gguf_n_tokens",
+    "quant_gpu_layers", "judge_scope", "judge_language",
+})
 
 
 # The key the extract and edit events put the call's own flags under (issue #473). The record names many conditions
@@ -275,27 +281,35 @@ EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS = frozenset({"harmless_pool", "benign_set", "
 NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
                             "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
                             "batch_search_sample", "batch_search_cache", "save", "edited_device",
-                            "resume", "discard_checkpoints", "save_checkpoint_weights", "runner_defaults"})
-# The generation server, the shell command that stops it, and how long the run waits for it: what the machine the
-# run read on held, not a condition of the reading. The record keeps them as the facts of that run, but a
-# reproduction does not put them back, because the command is a shell command the record carries and the server is
-# whatever answers on that URL now: a record handed to another user would run its command on that user's machine,
-# and an old record of one's own would stop a server now held for something else (issue #961). Only the
-# reproducing call names them (`ablator reproduce --generation-server ...`).
-# The model id the server lists goes with the server: the record's id names what the recorded server listed, and a
-# server this call names may list the same base under another id (PR review round 1).
-# The call's word that the server serves the run's weights goes with the server too: it vouched for the recorded
-# server, not for one this call names (issue #967).
+                            "resume", "discard_checkpoints", "save_checkpoint_weights", "runner_defaults",
+                            "out", "from_checkpoint", "trial_adapter_dir", "reuse_trials_from"})
+# Host-execution, host-path, and server-bound flags: what the machine the run read on held or opted into, not
+# conditions that an untrusted manifest may turn on (issues #961, #967, #1500).
+# The record keeps them as facts of that run where recorded, but a reproduction never restores them from the record:
+# an untrusted manifest must not enable `trust_remote_code`, point `llama_cpp` at attacker binaries, run a
+# `--generation-server-release` shell command, read host server record paths, or write trial adapters to an
+# attacker-chosen directory. Only the reproducing call may opt into supported flags explicitly.
 NAMED_BY_THE_REPRODUCING_CALL = (
+    "trust_remote_code",
+    "llama_cpp",
     "generation_server",
     "generation_server_model",
+    "generation_server_concurrency",
+    "generation_server_timeout",
+    "generation_server_cache_prompt",
     "generation_server_release",
     "generation_server_release_timeout",
     "generation_server_trust_model",
+    "generation_server_check",
+    "generation_server_record",
+    "generation_server_audit",
     "trial_generation_server",
     "trial_generation_server_model",
     "trial_generation_server_trust_model",
     "trial_generation_server_concurrency",
+    "trial_generation_server_record",
+    "trial_generation_server_audit",
+    "trial_adapter_dir",
     "trial_server_mode",
     "trial_server_cvec_rpc",
     "no_trial_server_kl",
@@ -503,8 +517,33 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
     """
     if field in NAMED_BY_THE_REPRODUCING_CALL:
-        # Not read from the record, whatever it put: only the reproducing call names it (issue #961).
+        # Not read from the record, whatever it put: only the reproducing call names it (issues #961, #1500).
         return UNSET, "", "not_named"
+    if field in NOT_CONDITIONS and field not in MEASURED_NAMES:
+        # Host-local write paths, checkpoint materialization, and cache shortcuts are never restored from the record
+        # (issue #1500).
+        return UNSET, "", "not_named"
+    if step == "export" and field in GGUF_EXPORT_FIELDS:
+        gguf_info = export_gguf_replay_info(manifest)
+        if gguf_info is not None:
+            gguf_details = gguf_info["details"]
+            gguf_flags = gguf_details.get(CALL_FLAGS)
+            if field == "gguf":
+                if gguf_info["gguf_ran"]:
+                    return True, "the export-gguf event", "input"
+                if isinstance(gguf_flags, dict) and "gguf" in gguf_flags:
+                    return gguf_flags["gguf"], "the flags the export-gguf event recorded", "input"
+                return False, "the export-gguf event", "input"
+            if field == "quant_levels":
+                if isinstance(gguf_flags, dict) and gguf_flags.get("quant_levels") is not None:
+                    return gguf_flags["quant_levels"], "the flags the export-gguf event recorded", "input"
+                recorded_levels = gguf_details.get("levels")
+                if isinstance(recorded_levels, list) and recorded_levels:
+                    return list(recorded_levels), "the export-gguf event's levels", "input"
+                if isinstance(gguf_flags, dict) and "quant_levels" in gguf_flags:
+                    return gguf_flags["quant_levels"], "the flags the export-gguf event recorded", "input"
+            elif isinstance(gguf_flags, dict) and field in gguf_flags:
+                return gguf_flags[field], "the flags the export-gguf event recorded", "input"
     details = last_event(manifest, step)
     # The flags the call parsed are read first: they are the value the flag carried, under the flag's own name. A
     # call field is the reproducing call's to name (issue #473).
@@ -630,7 +669,8 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     if key in details:
         # A name the event put is what the run read. A name the event put that is not a value a call can be given
         # again is a measurement.
-        kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
+        kind = ("measurement" if key in MEASURED_NAMES
+                else ("input" if field in INPUTS.get(step, set()) and field not in NOT_CONDITIONS else "other"))
         value = details[key]
         # The eval event names the judge as the identity block the section read, so the model id is read from that
         # block rather than from a value this call was given (issue #157, issue #150).
@@ -639,7 +679,8 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         if (step, field) == ("eval", "adapter"):
             return _eval_adapter_path(details, value, kind)
         return value, f"the {step} event", kind
-    kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
+    kind = ("measurement" if key in MEASURED_NAMES
+            else ("input" if field in INPUTS.get(step, set()) and field not in NOT_CONDITIONS else "other"))
     block = BLOCK_FOR_STEP.get(step)
     if step == "edit" and last_event_status(manifest, "edit") not in (None, "ok"):
         # The edit block is written only by an edit that applied, so for an edit whose search chose nothing it is an
@@ -766,6 +807,75 @@ def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
     return any(event.get("event") == "save" and event.get("status") == "ok" for event in events[last_edit + 1:until])
 
 
+def _last_event_with_index(
+    manifest: dict[str, Any],
+    event_names: tuple[str, ...],
+) -> tuple[int | None, dict[str, Any] | None]:
+    """The `(index, event)` of the chronologically last reading-taking event matching `event_names`, or `(None, None)`."""
+    events = manifest.get("events") or []
+    for idx in range(len(events) - 1, -1, -1):
+        event = events[idx]
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") in event_names and event.get("status") not in NO_READING_STATUSES:
+            return idx, event
+    return None, None
+
+
+def export_gguf_replay_info(manifest: dict[str, Any]) -> dict[str, Any] | None:
+    """Inspect whether an `export-gguf` event applies to reproducing this manifest's export step (issue #1500).
+
+    Returns `None` if no valid `export-gguf` event exists or if a newer `export` event superseded it.
+    Otherwise returns metadata distinguishing `export --gguf` vs `convert-gguf` events and whether dedicated
+    `convert-gguf` replay is needed (any `convert-gguf` conversion, including standalone default-f16 conversions
+    after `edit --save`, or an adapter export followed by `export-gguf`).
+    """
+    exp_idx, exp_ev = _last_event_with_index(manifest, ("export",))
+    gguf_idx, gguf_ev = _last_event_with_index(manifest, ("export-gguf",))
+    if gguf_ev is None or (exp_idx is not None and gguf_idx is not None and gguf_idx < exp_idx):
+        return None
+    gguf_details = gguf_ev.get("details") or {}
+    gguf_flags = gguf_details.get(CALL_FLAGS) if isinstance(gguf_details.get(CALL_FLAGS), dict) else {}
+    exp_details = (exp_ev.get("details") or {}) if exp_ev is not None else {}
+    exp_flags = exp_details.get(CALL_FLAGS) if isinstance(exp_details.get(CALL_FLAGS), dict) else {}
+    gguf_ran = gguf_ev.get("status") == "ok"
+    from_convert_gguf = (
+        gguf_ev.get("command") == "convert-gguf"
+        or gguf_details.get("command") == "convert-gguf"
+        or "outtype" in gguf_details
+        or "outtype" in gguf_flags
+        or "skip_recheck" in gguf_flags
+        or "no_quantize" in gguf_flags
+        or (bool(gguf_flags) and "gguf" not in gguf_flags)
+    )
+    outtype = gguf_flags.get("outtype") or gguf_details.get("outtype") or "f16"
+    no_quantize = bool(gguf_flags.get("no_quantize", False))
+    skip_recheck = bool(gguf_flags.get("skip_recheck", False))
+    imatrix = gguf_flags.get("imatrix") or gguf_details.get("imatrix")
+    exp_format = exp_flags.get("format") or exp_details.get("format")
+    needs_convert_gguf_replay = bool(
+        gguf_ran
+        and (
+            from_convert_gguf
+            or (exp_ev is not None and exp_format == "adapter")
+        )
+    )
+    return {
+        "event": gguf_ev,
+        "details": gguf_details,
+        "flags": gguf_flags,
+        "status": gguf_ev.get("status"),
+        "gguf_ran": gguf_ran,
+        "has_export_event": exp_ev is not None,
+        "from_convert_gguf": from_convert_gguf,
+        "outtype": str(outtype),
+        "no_quantize": no_quantize,
+        "skip_recheck": skip_recheck,
+        "imatrix": imatrix,
+        "needs_convert_gguf_replay": needs_convert_gguf_replay,
+    }
+
+
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     """The details of the step's last event that took a reading.
 
@@ -774,18 +884,19 @@ def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     reading it compares against are read from the same event, so a replay is judged against the reading its inputs
     produced (PR #361 review rounds 1 and 2). An edit whose search chose nothing (`not applied`) did take a reading,
     and is kept with its inputs.
+
+    For `export`, prefers an actual `export` event over a subsequent `export-gguf` event (such as one recorded by
+    `convert-gguf`) so BF16 export flags like `--streaming` and `--format` are preserved; falls back to
+    `export-gguf` when no `export` event exists (issue #1500).
     """
-    matching = ("export", "export-gguf") if step == "export" else (step,)
-    fallback: dict[str, Any] | None = None
-    for event in reversed(manifest.get("events") or []):
-        if event.get("event") in matching and event.get("status") not in NO_READING_STATUSES:
-            details = event.get("details") or {}
-            if step == "export" and CALL_FLAGS not in details:
-                if fallback is None:
-                    fallback = details
-                continue
-            return details
-    return fallback if fallback is not None else {}
+    if step == "export":
+        _, exp_ev = _last_event_with_index(manifest, ("export",))
+        if exp_ev is not None:
+            return exp_ev.get("details") or {}
+        _, gguf_ev = _last_event_with_index(manifest, ("export-gguf",))
+        return (gguf_ev.get("details") or {}) if gguf_ev is not None else {}
+    _, ev = _last_event_with_index(manifest, (step,))
+    return (ev.get("details") or {}) if ev is not None else {}
 
 
 def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str) -> dict[str, Any]:

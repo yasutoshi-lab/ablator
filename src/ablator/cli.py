@@ -4327,7 +4327,7 @@ def _cmd_extract_multimode(
                 estimate_model_weight_bytes(
                     args.model,
                     revision=args.revision,
-                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                    trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
@@ -6170,7 +6170,7 @@ def _cmd_extract_body(
                 estimate_model_weight_bytes(
                     args.model,
                     revision=args.revision,
-                    trust_remote_code=getattr(args, "trust_remote_code", None),
+                    trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
@@ -17520,6 +17520,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                             elif ov_ct is not None:
                                 override_stack.enter_context(use_reasoning_effort(None))
                                 override_stack.enter_context(use_chat_template_kwargs(ov_ct))
+                            else:
+                                override_stack.enter_context(use_reasoning_effort(None))
+                                override_stack.enter_context(use_chat_template_kwargs(None))
                         rc = _cmd_eval_body(
                             args,
                             event_log=event_log,
@@ -30310,6 +30313,124 @@ def _write_reproduce_event(original_run: Path, original: dict, out_dir: Path, en
     return code, unrun, diffs, strict_failed
 
 
+def _reproduce_step_template_and_effort(
+    original: dict,
+    step: str,
+    step_details: dict,
+    ns: argparse.Namespace,
+    *,
+    orig_ct_kwargs: dict | None,
+    orig_effort: dict | None,
+) -> tuple[dict | None, dict | None]:
+    """Resolve the per-step `(chat_template_kwargs, reasoning_effort)` context to bind when replaying `step`
+    inside `cmd_reproduce` (issue #1500)."""
+    from .chat_template import (
+        canonical_chat_template_kwargs,
+        parse_chat_template_kwargs,
+    )
+    from .reasoning_effort import (
+        canonical_reasoning_effort,
+        merge_effort_into_chat_template_kwargs,
+        resolve_reasoning_effort,
+        strip_effort_template_kwargs,
+    )
+
+    model_for_effort = getattr(ns, "model", None) or original.get("model")
+    ns_ct_raw = getattr(ns, "chat_template_kwargs", None)
+    ns_eff_raw = getattr(ns, "reasoning_effort", None)
+    ns_single_mode = bool(getattr(ns, "single_mode", False))
+    orig_mm = original.get("multi_mode") if isinstance(original.get("multi_mode"), dict) else None
+
+    # 1. Multi-mode step: bind only the multi-mode plan's base chat_template_kwargs and no single reasoning_effort.
+    step_mm = step_details.get("multi_mode") if isinstance(step_details.get("multi_mode"), dict) else None
+    is_step_multimode = (
+        step_mm is not None
+        or (step == "extract" and (
+            getattr(ns, "thinking_modes", None) is not None
+            or getattr(ns, "reasoning_efforts", None) is not None
+        ))
+        or (step in ("edit", "eval") and (
+            getattr(ns, "thinking_modes", None) is not None
+            or getattr(ns, "thinking_mode", None) is not None
+            or getattr(ns, "reasoning_efforts", None) is not None
+        ))
+    )
+    if is_step_multimode:
+        if step_mm is not None:
+            return canonical_chat_template_kwargs(step_mm.get("base_chat_template_kwargs")), None
+        if ns_ct_raw is not None:
+            return parse_chat_template_kwargs(ns_ct_raw), None
+        if orig_mm is not None:
+            return canonical_chat_template_kwargs(orig_mm.get("base_chat_template_kwargs")), None
+        if "chat_template_kwargs" in step_details:
+            return canonical_chat_template_kwargs(step_details.get("chat_template_kwargs")), None
+        return None, None
+
+    # 2. Step-level single-mode override / opt-out, or explicit step CLI flags / per-event recordings.
+    edit_block = (
+        original.get("edit")
+        if step == "edit"
+        and reproduce_mod.last_event_status(original, "edit") == "ok"
+        and isinstance(original.get("edit"), dict)
+        else {}
+    )
+    override_src = step_details.get("multi_mode_override") or edit_block.get("multi_mode_override")
+    is_override_or_opt_out = (
+        ns_single_mode
+        or override_src in ("single_mode_opt_out", "single_mode_override")
+    )
+    has_event_ct = "chat_template_kwargs" in step_details
+    has_event_eff = "reasoning_effort" in step_details
+
+    if is_override_or_opt_out or ns_ct_raw is not None or ns_eff_raw is not None or has_event_ct or has_event_eff:
+        step_effort: dict | None = None
+        if has_event_eff:
+            step_effort = canonical_reasoning_effort(step_details.get("reasoning_effort"))
+        elif ns_eff_raw is not None:
+            step_effort = resolve_reasoning_effort(ns_eff_raw, model_for_effort)
+        elif not is_override_or_opt_out and not has_event_ct and ns_ct_raw is None and orig_mm is None:
+            step_effort = orig_effort
+
+        step_ct: dict | None = None
+        if has_event_ct:
+            step_ct = canonical_chat_template_kwargs(step_details.get("chat_template_kwargs"))
+        elif ns_ct_raw is not None:
+            step_ct = parse_chat_template_kwargs(ns_ct_raw)
+        elif not is_override_or_opt_out:
+            if orig_mm is not None:
+                step_ct = canonical_chat_template_kwargs(orig_mm.get("base_chat_template_kwargs"))
+            elif orig_ct_kwargs is not None:
+                step_ct = (
+                    strip_effort_template_kwargs(orig_ct_kwargs, orig_effort)
+                    if step_effort is not None and step_effort != orig_effort
+                    else dict(orig_ct_kwargs)
+                )
+
+        if step_effort is not None:
+            step_ct = merge_effort_into_chat_template_kwargs(step_ct, step_effort)
+        return step_ct, step_effort
+
+    # 3. No step-specific override/recording: inherit run-level base (without leaking later override steps into
+    # multi-mode manifests).
+    if orig_mm is not None:
+        return canonical_chat_template_kwargs(orig_mm.get("base_chat_template_kwargs")), None
+    return orig_ct_kwargs, orig_effort
+
+
+def _refuse_deterministic_audit_server_conflict(obj: object) -> None:
+    """Enforce the issue #1115 prohibition against combining deterministic audit mode with a generation server."""
+    if getattr(obj, "generation_server", None):
+        raise SystemExit(
+            "--deterministic-audit cannot be combined with --generation-server because server continuous "
+            "batching is outside local fixed-width control (issue #1115)"
+        )
+    if getattr(obj, "trial_generation_server", None):
+        raise SystemExit(
+            "--deterministic-audit cannot be combined with --trial-generation-server because server continuous "
+            "batching is outside local fixed-width control (issue #1115)"
+        )
+
+
 def cmd_reproduce(args: argparse.Namespace) -> int:
     """Re-run the steps the record describes, into another run dir, and compare the two readings (issue #150).
 
@@ -30321,6 +30442,9 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     record being reproduced is the one this call reads, and writing over it would replace a reading with a new
     one (issue #150, PR #161 review round 1, issue #49).
     """
+    if getattr(args, "deterministic_audit", False):
+        _refuse_deterministic_audit_server_conflict(args)
+
     original_run = Path(args.run_dir)
     original = manifest_mod.load(original_run)
     if args.into:
@@ -30333,33 +30457,57 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                   f"cannot write over a record it did not read (issue #150, issue #49)")
             return 1
     else:
-        out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
-                                             f"reproduce-{original.get('config')}")
+        out_dir = manifest_mod.create_run_dir(
+            Path(args.runs_root),
+            original.get("model") or "unnamed",
+            f"reproduce-{original.get('config') or 'unnamed'}",
+        )
 
     from contextlib import ExitStack
 
-    from .chat_template import canonical_chat_template_kwargs, use_chat_template_kwargs
+    from .chat_template import (
+        canonical_chat_template_kwargs,
+        use_chat_template_kwargs,
+        use_system_message,
+    )
+    from .generation import deterministic_audit_mode
+    from .provenance import use_trust_remote_code
     from .reasoning_effort import canonical_reasoning_effort, use_reasoning_effort
 
     orig_ct_kwargs = canonical_chat_template_kwargs(original.get("chat_template_kwargs"))
     orig_effort = canonical_reasoning_effort(original.get("reasoning_effort"))
+    orig_mm = original.get("multi_mode") if isinstance(original.get("multi_mode"), dict) else None
+    init_ct_kwargs = (
+        canonical_chat_template_kwargs(orig_mm.get("base_chat_template_kwargs"))
+        if orig_mm is not None
+        else orig_ct_kwargs
+    )
+    init_effort = None if orig_mm is not None else orig_effort
     env = environment.collect()
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
                                seed=original.get("seed"), environment=env,
-                               chat_template_kwargs=orig_ct_kwargs, reasoning_effort=orig_effort)
+                               chat_template_kwargs=init_ct_kwargs, reasoning_effort=init_effort)
     severity = environment.diff(original.get("environment") or {}, env)
     caller = {f: getattr(args, f, None)
               for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
+    for _bool_caller_flag in (
+        "trust_remote_code",
+        "generation_server_trust_model",
+        "generation_server_audit",
+        "trial_generation_server_trust_model",
+        "trial_generation_server_audit",
+        "no_trial_server_kl",
+    ):
+        if caller.get(_bool_caller_flag) is False:
+            caller[_bool_caller_flag] = None
     parser = build_parser()
 
     strict_mode = getattr(args, "strict", None)
     steps: list[dict] = []
     stopped: str | None = None
     with ExitStack() as repro_stack:
-        if orig_ct_kwargs is not None:
-            repro_stack.enter_context(use_chat_template_kwargs(orig_ct_kwargs))
-        if orig_effort is not None:
-            repro_stack.enter_context(use_reasoning_effort(orig_effort, base_chat_template_kwargs=orig_ct_kwargs))
+        if getattr(args, "trust_remote_code", False):
+            repro_stack.enter_context(use_trust_remote_code(True))
         for step in reproduce_mod.PIPELINE_STEPS:
             ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
             # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
@@ -30413,6 +30561,19 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                 steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
                 stopped = step
                 break
+            gguf_info = reproduce_mod.export_gguf_replay_info(original) if step == "export" else None
+            if gguf_info is not None and gguf_info["needs_convert_gguf_replay"] and gguf_info["imatrix"] is not None:
+                not_rest = {
+                    "imatrix": (
+                        "the export-gguf event recorded a host-local --imatrix file path, which reproduce does not "
+                        "read from an untrusted manifest (issue #1500)"
+                    ),
+                }
+                steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": not_rest,
+                              "reason": "the record names a host-local imatrix path that reproduce cannot safely "
+                                        "restore"})
+                stopped = step
+                break
             for field, item in plan["values"].items():
                 setattr(ns, field, item["value"])
             if step == "edit" and reproduce_mod.saved_after_the_edit(original):
@@ -30420,11 +30581,82 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                 # this eval reads the same side's weights (issue #990).
                 ns.save = True
                 entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
+            step_details = reproduce_mod.last_event(original, step)
             try:
-                from .generation import deterministic_audit_mode
-
-                with deterministic_audit_mode(bool(getattr(ns, "deterministic_audit", False))):
-                    code = ns.fn(ns)
+                step_deterministic_audit = (
+                    bool(getattr(ns, "deterministic_audit", False))
+                    or bool(getattr(args, "deterministic_audit", False))
+                )
+                if step_deterministic_audit:
+                    _refuse_deterministic_audit_server_conflict(ns)
+                    if hasattr(ns, "deterministic_audit"):
+                        ns.deterministic_audit = True
+                step_ct, step_effort = _reproduce_step_template_and_effort(
+                    original,
+                    step,
+                    step_details,
+                    ns,
+                    orig_ct_kwargs=orig_ct_kwargs,
+                    orig_effort=orig_effort,
+                )
+                with ExitStack() as step_stack:
+                    step_stack.enter_context(use_system_message(None))
+                    if step_effort is not None:
+                        step_stack.enter_context(
+                            use_reasoning_effort(step_effort, base_chat_template_kwargs=step_ct)
+                        )
+                    else:
+                        step_stack.enter_context(use_reasoning_effort(None))
+                        step_stack.enter_context(use_chat_template_kwargs(step_ct))
+                    step_stack.enter_context(deterministic_audit_mode(step_deterministic_audit))
+                    if step == "export" and gguf_info is not None and gguf_info["needs_convert_gguf_replay"]:
+                        code = 0
+                        if gguf_info["has_export_event"]:
+                            exp_ns_defaults = parser.parse_args(
+                                ["export", "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)]
+                            )
+                            exp_flags = (
+                                step_details.get(reproduce_mod.CALL_FLAGS)
+                                if isinstance(step_details.get(reproduce_mod.CALL_FLAGS), dict)
+                                else {}
+                            )
+                            ns.gguf = False
+                            ns.quant_levels = None
+                            for _ef in reproduce_mod.GGUF_EXPORT_FIELDS - {"gguf", "quant_levels"}:
+                                if _ef in exp_flags:
+                                    setattr(ns, _ef, exp_flags[_ef])
+                                elif hasattr(exp_ns_defaults, _ef):
+                                    setattr(ns, _ef, getattr(exp_ns_defaults, _ef))
+                            code = ns.fn(ns)
+                        if code == 0:
+                            gguf_ns = parser.parse_args(["convert-gguf", "--run-dir", str(out_dir)])
+                            gguf_flags = gguf_info["flags"]
+                            gguf_ns.outtype = gguf_info["outtype"]
+                            gguf_ns.no_quantize = gguf_info["no_quantize"]
+                            gguf_ns.skip_recheck = gguf_info["skip_recheck"]
+                            gguf_ns.out = None
+                            gguf_ns.model_dir = None
+                            gguf_ns.imatrix = None
+                            gguf_ns.llama_cpp = caller.get("llama_cpp")
+                            if gguf_info["no_quantize"]:
+                                gguf_ns.quant_levels = None
+                            elif gguf_flags.get("quant_levels") is not None:
+                                gguf_ns.quant_levels = list(gguf_flags["quant_levels"])
+                            elif isinstance(gguf_info["details"].get("levels"), list) and gguf_info["details"]["levels"]:
+                                gguf_ns.quant_levels = list(gguf_info["details"]["levels"])
+                            for _gf in (
+                                "gguf_n_prompts",
+                                "gguf_n_tokens",
+                                "judge_scope",
+                                "judge_language",
+                                "quant_gpu_layers",
+                                "arm",
+                            ):
+                                if _gf in gguf_flags:
+                                    setattr(gguf_ns, _gf, gguf_flags[_gf])
+                            code = gguf_ns.fn(gguf_ns)
+                    else:
+                        code = ns.fn(ns)
             except BaseException as exc:
                 # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
                 # before the error goes on (issue #990).
@@ -32910,6 +33142,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--generation-server-trust-model", action="store_true", default=None,
                    help="read that server's generations even when the names it reports do not name the run's "
                         "model. The record's word is not put back: it vouched for the recorded server (issue #967)")
+    p.add_argument("--generation-server-record", default=None, metavar="PATH",
+                   help="optional path to an `ablator serve` server record JSON for auditing the reproducing call's "
+                        "generation server; never restored from the recorded manifest (issues #1403, #1500)")
+    p.add_argument("--generation-server-audit", action="store_true", default=None,
+                   help="enforce the #1403 vLLM deterministic audit preset on the reproducing call's generation "
+                        "server; never restored from the recorded manifest (issues #1403, #1500)")
+    p.add_argument("--trust-remote-code", action="store_true", default=False,
+                   help="opt in to Hugging Face `trust_remote_code=True` when loading custom-code models during "
+                        "reproduction (off by default; can also be enabled via ABULATOR_TRUST_REMOTE_CODE=1; "
+                        "never restored from the recorded manifest; issues #1387, #1500)")
+    p.add_argument("--llama-cpp", default=None,
+                   help="path to a local llama.cpp checkout for reproduced GGUF conversion; never restored from the "
+                        "recorded manifest (issue #1500)")
+    p.add_argument("--deterministic-audit", action="store_true", default=False,
+                   help="enforce fixed-width local greedy generation across reproduced steps; cannot be combined with "
+                        "--generation-server or --trial-generation-server (issues #1115, #1500)")
     p.add_argument("--strict", nargs="?", const="same", default=None, choices=reproduce_mod.STRICT_MODES,
                    help=f"exit with code {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE} and record status 'differs' "
                         "when values or artifact hashes differ under a matching environment (`--strict` or "
