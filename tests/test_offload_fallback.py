@@ -1203,6 +1203,8 @@ def test_batch_size_fallback_logging_manifest_and_edit_checkpoint_resume(tmp_pat
     assert scores == [(1.25, 4), (1.75, 5)] and stop == {"eos": 2}
     assert updated_p1["batch_size"] == 32
     assert stub.phase1_capability_batch_size_mismatch(updated_p1) is False
+    # Legacy resident checkpoint without batch_size or base_readings_values is treated as mismatched (Codex R3 P2).
+    assert stub.phase1_capability_batch_size_mismatch({"capability_scores": [[1.5, 4]]}) is True
     stripped = StrengthSearch.strip_phase1_capability_baselines(old_p1)
     assert stripped["capability_scores"] is None and stripped["capability_refs"] is None
 

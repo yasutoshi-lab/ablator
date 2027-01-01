@@ -6160,8 +6160,27 @@ class StrengthSearch:
         )
         if not has_cap_data:
             return False
-        if isinstance(recorded_bs, int) and not isinstance(recorded_bs, bool) and recorded_bs != cur_bs:
-            return True
+        if isinstance(recorded_bs, int) and not isinstance(recorded_bs, bool):
+            if recorded_bs != cur_bs:
+                return True
+        else:
+            # Legacy checkpoint without top-level `batch_size`: infer from recorded capability_scores keys when
+            # present; if none exist (e.g. legacy resident checkpoint), treat unknown batch_size as mismatched so
+            # capability baselines are safely recomputed at `cur_bs` (Codex R3 P2).
+            cap_keys = [
+                entry["key"]
+                for entry in (data.get("base_readings_values") or [])
+                if isinstance(entry, dict)
+                and isinstance(entry.get("key"), list)
+                and entry["key"]
+                and entry["key"][0] == "capability_scores"
+                and len(entry["key"]) in (5, 6)
+            ]
+            if not cap_keys:
+                return True
+            cur_repr = repr(cur_bs)
+            if any(k[4] != cur_repr for k in cap_keys):
+                return True
         cur_repr = repr(cur_bs)
         for entry in (data.get("base_readings_values") or []):
             if isinstance(entry, dict) and isinstance(entry.get("key"), list):
