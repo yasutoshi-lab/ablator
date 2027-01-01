@@ -913,36 +913,68 @@ def test_audit_preset_rejects_nonzero_seed_and_speculative_decoding():
     assert res_seed["allowed"] is False
     assert res_seed["checks"]["seed_zero_or_default"] is False
 
-    # Speculative decoding flags rejected (--speculative-config, --speculative-config.*, --speculative-model,
-    # --num-speculative-tokens)
+    # Speculative decoding flags rejected: legacy + vLLM 0.35+ short/alias/underscore flags (#1403, #1502)
     for extra in (
         ["--speculative-config", '{"method": "ngram"}'],
+        ["--speculative_config", '{"method": "ngram"}'],
         ["--speculative-config.method", "ngram"],
         ["--speculative-config.method=ngram"],
+        ["--speculative_config.method=ngram"],
         ["--speculative-model", "org/draft-model"],
+        ["--speculative_model=org/draft-model"],
         ["--num-speculative-tokens", "4"],
+        ["--num_speculative_tokens=4"],
+        ["-sc", '{"method": "ngram"}'],
+        ['-sc={"method": "ngram"}'],
+        ["-sc.method", "ngram"],
+        ["-sc.method=ngram"],
+        ["-sc.model=org/draft-model"],
+        ["-sc.num_speculative_tokens=4"],
+        ["--spec-method", "ngram"],
+        ["--spec-method=ngram"],
+        ["--spec_method", "ngram"],
+        ["--spec_method=ngram"],
+        ["--spec-model", "org/draft-model"],
+        ["--spec-model=org/draft-model"],
+        ["--spec_model", "org/draft-model"],
+        ["--spec_model=org/draft-model"],
+        ["--spec-tokens", "4"],
+        ["--spec-tokens=4"],
+        ["--spec_tokens", "4"],
+        ["--spec_tokens=4"],
     ):
         det_spec = vdet.inspect_vllm_cli_args(base + extra, environ={})
-        assert det_spec["speculative_decoding"]["enabled"] is True
-        assert det_spec["audit_preset_compliant"] is False
+        assert det_spec["speculative_decoding"]["enabled"] is True, extra
+        assert det_spec["audit_preset_compliant"] is False, extra
         res_spec = vdet.check_vllm_audit_preset(det_spec, stage="serve", require_audit=True, min_max_logprobs=200)
-        assert res_spec["allowed"] is False
-        assert res_spec["checks"]["speculative_decoding_disabled"] is False
+        assert res_spec["allowed"] is False, extra
+        assert res_spec["checks"]["speculative_decoding_disabled"] is False, extra
+        assert vdet.is_likely_vllm_server_args(extra) is True, extra
 
-    # Empty speculative config or 0 speculative tokens stays compliant
-    det_noop = vdet.inspect_vllm_cli_args(base + ["--speculative-config", "{}", "--num-speculative-tokens", "0"], environ={})
-    assert det_noop["speculative_decoding"]["enabled"] is False
-    assert det_noop["audit_preset_compliant"] is True
+    # Empty speculative config, null/none, or 0 speculative tokens stays compliant
+    for noop_extra in (
+        ["--speculative-config", "{}", "--num-speculative-tokens", "0"],
+        ["-sc", "{}", "--spec-tokens", "0"],
+        ["-sc=null", "--spec-method=none", "--spec-model=null", "-sc.num_speculative_tokens=0"],
+    ):
+        det_noop = vdet.inspect_vllm_cli_args(base + noop_extra, environ={})
+        assert det_noop["speculative_decoding"]["enabled"] is False, noop_extra
+        assert det_noop["audit_preset_compliant"] is True, noop_extra
 
-    # Same enforcement via lm-eval model_args
-    det_ma_bad = vdet.inspect_vllm_model_args(
-        "enable_flashinfer_autotune=False,enable_prefix_caching=False,kv_cache_dtype=bfloat16,seed=7,num_speculative_tokens=3",
-        environ={},
-    )
-    res_ma_bad = vdet.check_vllm_audit_preset(det_ma_bad, stage="eval", require_audit=True)
-    assert res_ma_bad["allowed"] is False
-    assert res_ma_bad["checks"]["seed_zero_or_default"] is False
-    assert res_ma_bad["checks"]["speculative_decoding_disabled"] is False
+    # Same enforcement via lm-eval model_args (including spec_method / spec_model / spec_tokens)
+    for ma_extra in (
+        "seed=7,num_speculative_tokens=3",
+        "seed=0,spec_method=ngram",
+        "seed=0,spec_model=org/draft-model",
+        "seed=0,spec_tokens=4",
+    ):
+        det_ma_bad = vdet.inspect_vllm_model_args(
+            f"enable_flashinfer_autotune=False,enable_prefix_caching=False,kv_cache_dtype=bfloat16,{ma_extra}",
+            environ={},
+        )
+        res_ma_bad = vdet.check_vllm_audit_preset(det_ma_bad, stage="eval", require_audit=True)
+        assert res_ma_bad["allowed"] is False, ma_extra
+        assert res_ma_bad["checks"]["speculative_decoding_disabled"] is False, ma_extra
 
 
 def test_served_record_populates_qsa_warning_past_512_sample_cap():
@@ -987,4 +1019,122 @@ def test_served_record_populates_qsa_warning_past_512_sample_cap():
     assert rec["server"]["vllm_determinism_audit"]["hybrid_apc_diagnostics"]["total_prompts_seen"] == 513
     assert rec["server"]["vllm_determinism_audit"]["chunked_prefill_alignment"]["sampled"] is True
     assert rec["server"]["vllm_determinism_audit"]["chunked_prefill_alignment"]["total_prompts_seen"] == 513
+
+
+def test_read_server_record_preserves_launch_parameters_for_agentic_qsa_audit(tmp_path, monkeypatch):
+    """Issue #1502: read_server_record retains launch_parameters so cmd_agentic QSA audit detects max_model_len >= 2052."""
+    import subprocess
+
+    import yaml
+
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen4-27B", config="agentic")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    monkeypatch.setattr(cli, "process_started_at", lambda pid: 777 if pid == 4242 else None)
+    monkeypatch.setattr(cli, "process_owns_endpoint", lambda pid, _ep: pid == 4242)
+    monkeypatch.setattr(
+        cli,
+        "live_server_model_entries",
+        lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 4096}],
+    )
+
+    rec_high = tmp_path / "vllm_qsa_high.json"
+    rec_high.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "version": "0.35.0",
+            "model": "Qwen/Qwen4-27B",
+            "served_model_name": "Qwen/Qwen4-27B",
+            "side": "base",
+            "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+            "process": {"pid": 4242, "start_ticks": 777},
+            "server_args": (
+                f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+                "--host 127.0.0.1 --port 8000 --served-model-name Qwen/Qwen4-27B --max-model-len 4096"
+            ),
+            "launch_parameters": {"max_model_len": 4096, "max_num_seqs": 16},
+        }),
+        encoding="utf-8",
+    )
+
+    parsed = cli.read_server_record(str(rec_high), endpoint="http://127.0.0.1:8000/v1")
+    assert parsed["launch_parameters"] == {"max_model_len": 4096, "max_num_seqs": 16}
+
+    rc = cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_high),
+    ])
+    assert rc == 0
+    ev = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]
+    assert ev["server"]["engine"]["launch_parameters"]["max_model_len"] == 4096
+    qsa = ev["vllm_determinism_audit"]["qsa_length_guard"]
+    assert qsa["applies"] is True
+    assert qsa["max_model_len"] == 4096
+    assert qsa["context_ceiling_exceeds_threshold"] is True
+    assert qsa["nondeterministic_risk"] is True
+    assert qsa["warning"] is not None
+
+    # Also verify launch_parameters-only max_model_len (when server_args omits --max-model-len) is preserved
+    rec_lp_only = tmp_path / "vllm_qsa_lp_only.json"
+    rec_lp_only.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "version": "0.35.0",
+            "model": "Qwen/Qwen4-27B",
+            "served_model_name": "Qwen/Qwen4-27B",
+            "side": "base",
+            "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+            "process": {"pid": 4242, "start_ticks": 777},
+            "server_args": (
+                f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+                "--host 127.0.0.1 --port 8000 --served-model-name Qwen/Qwen4-27B"
+            ),
+            "launch_parameters": {"max_model_len": 2052},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_lp_only),
+    ]) == 0
+    ev_lp = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]
+    qsa_lp = ev_lp["vllm_determinism_audit"]["qsa_length_guard"]
+    assert qsa_lp["max_model_len"] == 2052
+    assert qsa_lp["nondeterministic_risk"] is True
+
+    # Below 2,052 stays safe (nondeterministic_risk=False)
+    monkeypatch.setattr(
+        cli,
+        "live_server_model_entries",
+        lambda _ep: [{"id": "Qwen/Qwen4-27B", "root": "Qwen/Qwen4-27B", "max_model_len": 1024}],
+    )
+    rec_safe = tmp_path / "vllm_qsa_safe.json"
+    rec_safe.write_text(
+        json.dumps({
+            "engine": "vllm",
+            "version": "0.35.0",
+            "model": "Qwen/Qwen4-27B",
+            "served_model_name": "Qwen/Qwen4-27B",
+            "side": "base",
+            "source": {"repo": "Qwen/Qwen4-27B", "revision": REV_A},
+            "process": {"pid": 4242, "start_ticks": 777},
+            "server_args": (
+                f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+                "--host 127.0.0.1 --port 8000 --served-model-name Qwen/Qwen4-27B --max-model-len 1024"
+            ),
+            "launch_parameters": {"max_model_len": 1024},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "agentic", "--model", "Qwen/Qwen4-27B", "--run-dir", str(run_dir),
+        "--runner", "bfcl", "--tasks", "logic", "--server-record", str(rec_safe),
+    ]) == 0
+    ev_safe = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]
+    qsa_safe = ev_safe["vllm_determinism_audit"]["qsa_length_guard"]
+    assert qsa_safe["max_model_len"] == 1024
+    assert qsa_safe["nondeterministic_risk"] is False
 

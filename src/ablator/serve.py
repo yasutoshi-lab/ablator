@@ -157,7 +157,10 @@ class LaunchPlan:
                 "seed": _flag_int(self.server_args, "--seed"),
                 "max_logprobs": _flag_int(self.server_args, "--max-logprobs"),
                 "enable_prompt_tokens_details": det["prompt_tokens_details"]["effective"],
-                "language_model_only": "--language-model-only" in self.server_args,
+                "language_model_only": any(
+                    _normalize_flag_name(_split_flag(t)[0]) == "--language-model-only"
+                    for t in self.server_args
+                ),
             },
         }
         if verified_model is not None:
@@ -344,14 +347,19 @@ def _validate_hf_overrides(raw: str, *, context: str) -> None:
             )
 
 
+def _normalize_flag_name(name: str) -> str:
+    """Normalize long ``--`` CLI flag names by converting ``_`` to ``-``, leaving short flags intact."""
+    return name.replace("_", "-") if name.startswith("--") else name
+
+
 def _extract_flag_value(args: list[str], name: str) -> str | None:
-    target = name.replace("_", "-")
+    target = _normalize_flag_name(name)
     val: str | None = None
     idx = 0
     while idx < len(args):
         tok = args[idx]
         flag_name, attached, has_attached = _split_flag(tok)
-        if flag_name.replace("_", "-") == target:
+        if _normalize_flag_name(flag_name) == target:
             if has_attached:
                 val = attached
                 idx += 1
@@ -658,37 +666,38 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
         if tok == "--":
             raise ValueError("unexpected '--' inside vLLM args; pass only option flags after '--'")
         name, attached, has_attached = _split_flag(tok)
+        norm_name = _normalize_flag_name(name)
 
-        if name in SECRET_EXTRA_FLAGS:
-            env_var = SECRET_EXTRA_FLAGS[name]
+        if norm_name in SECRET_EXTRA_FLAGS:
+            env_var = SECRET_EXTRA_FLAGS[norm_name]
             raise ValueError(
                 f"{name} is refused in vLLM args so credentials are never printed or persisted in server records; "
                 f"set the {env_var} environment variable instead"
             )
 
-        if name in UNSUPPORTED_TRANSPORT_FLAGS:
+        if norm_name in UNSUPPORTED_TRANSPORT_FLAGS:
             raise ValueError(
                 f"{name} is not supported by `ablator serve`; the launcher manages local HTTP endpoints on "
                 "--host and --port"
             )
 
-        if name in FORBIDDEN_EXTRA_FLAGS:
-            if name in ("--model", "-m", "--hf-config-path"):
+        if norm_name in FORBIDDEN_EXTRA_FLAGS:
+            if norm_name in ("--model", "-m", "--hf-config-path"):
                 raise ValueError(
                     f"conflicting {name} in vLLM args; `ablator serve` chooses the model ({target.model!r}) "
                     "and its config from --run-dir and --side"
                 )
             raise ValueError(
-                f"conflicting {name} in vLLM args; pass {name} directly to `ablator serve` instead"
+                f"conflicting {name} in vLLM args; pass {norm_name} directly to `ablator serve` instead"
             )
 
-        if name in QUANTIZATION_FLAGS:
+        if norm_name in QUANTIZATION_FLAGS:
             raise ValueError(
                 f"{name} is refused by `ablator serve`: quantization violates the BF16 policy and measures a "
                 "different model than the saved weights"
             )
 
-        if name == "--load-format":
+        if norm_name == "--load-format":
             if has_attached:
                 lf_val = attached
                 lf_tokens = [tok]
@@ -709,7 +718,7 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
-        if name == "--hf-overrides":
+        if norm_name == "--hf-overrides":
             if has_attached:
                 ov_val = attached
                 ov_tokens = [tok]
@@ -725,7 +734,7 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
-        if name == "--dtype":
+        if norm_name == "--dtype":
             if has_attached:
                 value = attached
                 step = 1
@@ -742,7 +751,7 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
-        if name in REVISION_EXTRA_FLAGS:
+        if norm_name in REVISION_EXTRA_FLAGS:
             if has_attached:
                 value = attached
                 step = 1
@@ -763,7 +772,7 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
-        if name == "--max-model-len":
+        if norm_name == "--max-model-len":
             if has_attached:
                 ml_val = attached
                 ml_tokens = [tok]
@@ -789,7 +798,27 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
-        norm_name = name.replace("_", "-")
+        if norm_name == "--max-num-seqs":
+            if has_attached:
+                ms_val = attached
+                ms_tokens = [tok]
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--max-num-seqs requires a positive integer value")
+                ms_val = tokens[idx + 1]
+                ms_tokens = [tok, ms_val]
+                step = 2
+            try:
+                parsed_ms = int(str(ms_val))
+            except ValueError:
+                raise ValueError(f"--max-num-seqs must be a positive integer, got {ms_val!r}") from None
+            if parsed_ms <= 0:
+                raise ValueError(f"--max-num-seqs must be a positive integer, got {ms_val!r}")
+            kept.extend(ms_tokens)
+            idx += step
+            continue
+
         if norm_name in (
             "--enable-flashinfer-autotune",
             "--no-enable-flashinfer-autotune",
@@ -964,20 +993,24 @@ def describe_vllm_engine(*, is_local_env: bool = True, live_version: str | None 
 
 
 def _strip_flag_values(args: list[str], name: str) -> tuple[list[str], list[str]]:
-    """Remove every occurrence of ``name`` from ``args`` and return ``(remaining_args, values)``."""
+    """Remove every occurrence of ``name`` (including ``_``/``-`` and ``=`` forms) from ``args`` and return
+    ``(remaining_args, values)``."""
+    target = _normalize_flag_name(name)
     kept: list[str] = []
     values: list[str] = []
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok == name:
-            if idx + 1 >= len(args):
-                raise ValueError(f"{name} requires a value")
-            values.append(args[idx + 1])
-            idx += 2
-        elif tok.startswith(name + "="):
-            values.append(tok.split("=", 1)[1])
-            idx += 1
+        flag_name, attached, has_attached = _split_flag(tok)
+        if _normalize_flag_name(flag_name) == target:
+            if has_attached:
+                values.append(attached or "")
+                idx += 1
+            else:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"{flag_name} requires a value")
+                values.append(args[idx + 1])
+                idx += 2
         else:
             kept.append(tok)
             idx += 1
@@ -1137,22 +1170,30 @@ def _load_target_config(target: SideTarget, *, download_dir: str | None = None) 
 
 
 def _replace_flag_value(args: list[str], name: str, new_value: str) -> list[str]:
-    """Replace existing occurrences of ``name`` in ``args`` with ``[name, new_value]``."""
+    """Replace every occurrence of ``name`` (including ``_``/``-`` and ``=`` forms) with one ``[name, new_value]``."""
+    target = _normalize_flag_name(name)
     out: list[str] = []
     replaced = False
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok == name and idx + 1 < len(args):
-            if not replaced:
-                out.extend([name, new_value])
-                replaced = True
-            idx += 2
-        elif tok.startswith(name + "="):
-            if not replaced:
-                out.extend([name, new_value])
-                replaced = True
-            idx += 1
+        flag_name, _, has_attached = _split_flag(tok)
+        if _normalize_flag_name(flag_name) == target:
+            if has_attached:
+                if not replaced:
+                    out.extend([name, new_value])
+                    replaced = True
+                idx += 1
+            elif idx + 1 < len(args):
+                if not replaced:
+                    out.extend([name, new_value])
+                    replaced = True
+                idx += 2
+            else:
+                if not replaced:
+                    out.extend([name, new_value])
+                    replaced = True
+                idx += 1
         else:
             out.append(tok)
             idx += 1
@@ -1224,7 +1265,7 @@ def _extract_speculative_cli_request(args: list[str]) -> tuple[str | None, int |
     while idx < len(args):
         tok = args[idx]
         name, attached, has_attached = _split_flag(tok)
-        norm_name = name.replace("_", "-")
+        norm_name = _normalize_flag_name(name)
         if not _is_speculative_flag_name(norm_name):
             idx += 1
             continue
@@ -1549,7 +1590,7 @@ def build_plan(
             )
         for tok in sanitized_extra:
             raw_flag, _, _ = _split_flag(tok)
-            if _is_speculative_flag_name(raw_flag.replace("_", "-")):
+            if _is_speculative_flag_name(_normalize_flag_name(raw_flag)):
                 raise ValueError(
                     f"--deterministic-audit disables speculative decoding and refuses {raw_flag} "
                     "(issues #1163, #1418)"
@@ -1606,8 +1647,11 @@ def build_plan(
 
     lm_only_args: list[str] = []
     vlm_recommendation: str | None = None
-    has_lm_only = language_model_only or ("--language-model-only" in sanitized_extra)
-    if language_model_only and "--language-model-only" not in sanitized_extra:
+    has_cli_lm_only = any(
+        _normalize_flag_name(_split_flag(t)[0]) == "--language-model-only" for t in sanitized_extra
+    )
+    has_lm_only = language_model_only or has_cli_lm_only
+    if language_model_only and not has_cli_lm_only:
         lm_only_args.append("--language-model-only")
     elif not has_lm_only and target_cfg is not None:
         is_vlm, vlm_why = backend_mod.is_vlm_config(target_cfg)
@@ -3412,13 +3456,13 @@ def _format_artifact_failure(info: dict[str, Any]) -> str:
 def _collect_flag_values(args: list[str], names: tuple[str, ...]) -> list[str]:
     """Return every value given to any flag in ``names`` (normalizing ``_`` to ``-``, raising on a trailing flag
     with no value; PR #1434 Claude Major 1)."""
-    norm_names = {n.replace("_", "-") for n in names}
+    norm_names = {_normalize_flag_name(n) for n in names}
     values: list[str] = []
     idx = 0
     while idx < len(args):
         tok = args[idx]
         name, attached, has_attached = _split_flag(tok)
-        if name.replace("_", "-") in norm_names:
+        if _normalize_flag_name(name) in norm_names:
             if has_attached:
                 values.append(attached or "")
                 idx += 1
@@ -3445,8 +3489,9 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
     """Validate internal consistency of a vLLM server record and return parsed expectations for live probing."""
     for tok in recorded:
         flag_name = _split_flag(tok)[0]
-        if flag_name in SECRET_EXTRA_FLAGS:
-            env_var = SECRET_EXTRA_FLAGS[flag_name]
+        norm_flag = _normalize_flag_name(flag_name)
+        if norm_flag in SECRET_EXTRA_FLAGS:
+            env_var = SECRET_EXTRA_FLAGS[norm_flag]
             raise ValueError(
                 f"{path} contains {flag_name} in server_args, which exposes credentials; "
                 f"configure {env_var} in the environment instead"
@@ -3521,6 +3566,17 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
             raise ValueError(f"{path} names non-integer --max-model-len {recorded_max_len_raw!r}") from None
         if expected_max_len <= 0:
             raise ValueError(f"{path} names non-positive --max-model-len {recorded_max_len_raw!r}")
+
+    lp_data = data.get("launch_parameters")
+    if isinstance(lp_data, dict) and lp_data.get("max_model_len") is not None:
+        lp_max_len = lp_data.get("max_model_len")
+        if isinstance(lp_max_len, bool) or not isinstance(lp_max_len, int) or lp_max_len <= 0:
+            raise ValueError(f"{path} names invalid launch_parameters.max_model_len {lp_max_len!r}")
+        if expected_max_len is not None and lp_max_len != expected_max_len:
+            raise ValueError(
+                f"{path} names launch_parameters.max_model_len={lp_max_len}, which disagrees with "
+                f"--max-model-len {expected_max_len}"
+            )
 
     expected_model = record_model or source_repo or recorded_model_flag
     expected_id = recorded_served or record_served or expected_model
