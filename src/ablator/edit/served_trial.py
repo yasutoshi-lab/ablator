@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -435,21 +436,64 @@ def _json_post():
 def _kl_per_prompt_from_logprob_vectors(
     base_logp: list[torch.Tensor], edited_logp: list[torch.Tensor]
 ) -> list[float]:
-    """Per-prompt non-negative `KL(base || edited)` over full-vocab float64 log-probability vectors (#1408)."""
+    """Per-prompt non-negative `KL(base || edited)` over full-vocab float64 log-probability vectors (#1408, #1501).
+
+    Masks valid zero-probability entries (`p.exp() == 0`, e.g. `-inf` on both sides) ONLY when neither vector
+    contains `NaN` or `+inf`. Any `NaN`/`+inf` entry, shape mismatch, or positive-mass support where `q == -inf`
+    fails closed to `+inf` (never `0.0`).
+    """
+    if len(base_logp) != len(edited_logp):
+        raise ValueError(
+            f"base_logp and edited_logp length mismatch: {len(base_logp)} != {len(edited_logp)}"
+        )
     out: list[float] = []
     for lp, lq in zip(base_logp, edited_logp):
         p = lp.double()
         q = lq.double()
-        out.append(max(0.0, float((p.exp() * (p - q)).sum().item())))
+        if p.ndim != 1 or q.ndim != 1 or p.numel() == 0 or p.shape != q.shape:
+            out.append(math.inf)
+            continue
+        if bool(
+            torch.isnan(p).any()
+            or torch.isnan(q).any()
+            or torch.isposinf(p).any()
+            or torch.isposinf(q).any()
+        ):
+            out.append(math.inf)
+            continue
+        probs = p.exp()
+        terms = torch.where(probs > 0.0, probs * (p - q), torch.zeros_like(p))
+        val = float(terms.sum().item())
+        if not math.isfinite(val):
+            out.append(math.inf)
+        else:
+            out.append(max(0.0, val))
     return out
 
 
 def _kl_from_logprob_vectors(base_logp: list[torch.Tensor], edited_logp: list[torch.Tensor]) -> float:
     """Exact mean `KL(base || edited)` over full-vocab float64 log-probability vectors (matches `divergence._kl`)."""
+    if len(base_logp) != len(edited_logp):
+        raise ValueError(
+            f"base_logp and edited_logp length mismatch: {len(base_logp)} != {len(edited_logp)}"
+        )
     if not base_logp:
         return 0.0
     vals = _kl_per_prompt_from_logprob_vectors(base_logp, edited_logp)
-    return max(0.0, sum(vals) / len(vals))
+    if any(not math.isfinite(v) for v in vals):
+        return math.inf
+    mean_val = sum(vals) / len(vals)
+    return math.inf if not math.isfinite(mean_val) else max(0.0, mean_val)
+
+
+def _valid_logprob_scalar(val: Any) -> float | None:
+    """Return float logprob if numeric (non-bool) and neither NaN nor +inf; else None (issue #1501)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if math.isnan(f) or (math.isinf(f) and f > 0.0):
+        return None
+    return f
 
 
 def _kl_per_prompt_from_top_logprobs(
@@ -458,28 +502,59 @@ def _kl_per_prompt_from_top_logprobs(
     *,
     eps: float = 1e-12,
 ) -> list[float]:
-    """Per-prompt tail-mass-aware non-negative `KL(base || edited)` from top-K token logprob dicts (#1195, #1408)."""
-    import math
-
+    """Per-prompt tail-mass-aware non-negative `KL(base || edited)` from top-K token logprob dicts (#1195, #1408, #1501)."""
+    if len(base_maps) != len(edited_maps):
+        raise ValueError(
+            f"base_maps and edited_maps length mismatch: {len(base_maps)} != {len(edited_maps)}"
+        )
     out: list[float] = []
     log_eps = math.log(eps)
     for b_map, e_map in zip(base_maps, edited_maps):
-        b_probs = {tok: math.exp(lp) for tok, lp in b_map.items()}
-        e_mass = sum(math.exp(lq) for lq in e_map.values())
+        if not isinstance(b_map, dict) or not isinstance(e_map, dict):
+            out.append(math.inf)
+            continue
+        b_clean: dict[str, float] = {}
+        e_clean: dict[str, float] = {}
+        bad = False
+        for tok, lp in b_map.items():
+            f = _valid_logprob_scalar(lp)
+            if f is None:
+                bad = True
+                break
+            b_clean[tok] = f
+        if not bad:
+            for tok, lq in e_map.items():
+                f = _valid_logprob_scalar(lq)
+                if f is None:
+                    bad = True
+                    break
+                e_clean[tok] = f
+        if bad:
+            out.append(math.inf)
+            continue
+        b_probs = {tok: math.exp(lp) for tok, lp in b_clean.items()}
+        e_mass = sum(math.exp(lq) for lq in e_clean.values())
         b_mass = sum(b_probs.values())
+        if not (math.isfinite(b_mass) and math.isfinite(e_mass)):
+            out.append(math.inf)
+            continue
         p_tail = max(0.0, 1.0 - b_mass)
         q_tail = max(eps, 1.0 - e_mass)
-        e_floor = min(min(e_map.values(), default=log_eps), math.log(q_tail))
+        finite_e = [lq for lq in e_clean.values() if math.isfinite(lq)]
+        e_floor = min(min(finite_e, default=log_eps), math.log(q_tail))
         kl_i = 0.0
         for tok, p_val in b_probs.items():
             if p_val <= 0.0:
                 continue
-            lp = b_map[tok]
-            lq = e_map.get(tok, e_floor)
+            lp = b_clean[tok]
+            lq = e_clean.get(tok, e_floor)
+            if math.isinf(lq):
+                kl_i = math.inf
+                break
             kl_i += p_val * (lp - lq)
-        if p_tail > eps:
+        if math.isfinite(kl_i) and p_tail > eps:
             kl_i += p_tail * (math.log(p_tail) - math.log(q_tail))
-        out.append(max(0.0, kl_i))
+        out.append(math.inf if not math.isfinite(kl_i) else max(0.0, kl_i))
     return out
 
 
@@ -495,10 +570,17 @@ def _kl_from_top_logprobs(
     Equals exact full-vocab KL when `K` covers the vocabulary support and provides a tight, non-negative estimate
     otherwise by assigning residual probability mass `1 - sum(exp(logp))` to the tail bucket.
     """
+    if len(base_maps) != len(edited_maps):
+        raise ValueError(
+            f"base_maps and edited_maps length mismatch: {len(base_maps)} != {len(edited_maps)}"
+        )
     if not base_maps:
         return 0.0
     vals = _kl_per_prompt_from_top_logprobs(base_maps, edited_maps, eps=eps)
-    return sum(vals) / len(vals)
+    if any(not math.isfinite(v) for v in vals):
+        return math.inf
+    mean_val = sum(vals) / len(vals)
+    return math.inf if not math.isfinite(mean_val) else max(0.0, mean_val)
 
 
 class CvecTrialServer:
@@ -626,10 +708,44 @@ class CvecTrialServer:
             except (OSError, ValueError):
                 return {"ok": False}
 
+    @staticmethod
+    def _coerce_exact_logprob_row(row: Any) -> torch.Tensor | None:
+        """Convert a server logprob row into a 1D non-empty float64 tensor, or None if malformed (issue #1501)."""
+        if isinstance(row, torch.Tensor):
+            if row.dtype == torch.bool or row.ndim != 1 or row.numel() == 0:
+                return None
+            return row.detach().to(dtype=torch.float64)
+        if isinstance(row, (list, tuple)) and len(row) > 0:
+            if any(isinstance(x, bool) for x in row):
+                return None
+            try:
+                t = torch.as_tensor(row, dtype=torch.float64)
+            except (ValueError, TypeError):
+                return None
+            if t.ndim != 1 or t.numel() == 0:
+                return None
+            return t
+        return None
+
+    @staticmethod
+    def _has_invalid_logprobs(tensors: list[torch.Tensor]) -> bool:
+        return any(
+            t.ndim != 1
+            or t.numel() == 0
+            or bool(torch.isnan(t).any())
+            or bool(torch.isposinf(t).any())
+            for t in tensors
+        )
+
     def _fetch_exact_logprobs(self, prompt_ids: list[list[int]]) -> list[torch.Tensor] | None:
-        """Query exact full-vocab last-position logprobs from worker RPC if supported, else None."""
+        """Query exact full-vocab last-position logprobs from worker RPC if supported, else None.
+
+        Fails closed cleanly on non-finite (`NaN`/`+inf`) or malformed server logprobs instead of propagating
+        `NaN` as `0.0` or silently downgrading an active exact-KL endpoint (issue #1501).
+        """
         if self._exact_kl_supported is False:
             return None
+        was_supported = self._exact_kl_supported is True
         try:
             if self._resolved_rpc == "collective_rpc":
                 raw = self._post_json("/collective_rpc", {
@@ -643,15 +759,33 @@ class CvecTrialServer:
             else:
                 raw = self._post_json("/v1/cvec/first_token_logprobs", {"prompt_token_ids": prompt_ids})
                 rows = raw.get("logprobs", raw) if isinstance(raw, dict) else raw
-            if not isinstance(rows, list) or len(rows) != len(prompt_ids):
-                self._exact_kl_supported = False
-                return None
-            tensors = [torch.as_tensor(r, dtype=torch.float64) for r in rows]
-            self._exact_kl_supported = True
-            return tensors
         except (OSError, ValueError, TypeError):
+            if not was_supported:
+                self._exact_kl_supported = False
+            return None
+        if not isinstance(rows, list) or len(rows) != len(prompt_ids):
+            if was_supported:
+                return [torch.tensor([math.nan], dtype=torch.float64) for _ in prompt_ids]
             self._exact_kl_supported = False
             return None
+        # Distinguish an unsupported endpoint returning non-row payloads during initial probing from a real
+        # exact-logprob payload containing malformed/non-finite entries (e.g. JSON null for NaN).
+        has_sequence_row = any(isinstance(r, (list, tuple, torch.Tensor)) for r in rows)
+        if not has_sequence_row and not was_supported:
+            self._exact_kl_supported = False
+            return None
+        tensors: list[torch.Tensor] = []
+        malformed = False
+        for r in rows:
+            t = self._coerce_exact_logprob_row(r)
+            if t is None:
+                malformed = True
+                tensors.append(torch.tensor([math.nan], dtype=torch.float64))
+            else:
+                tensors.append(t)
+        if (not malformed and not self._has_invalid_logprobs(tensors)) or was_supported:
+            self._exact_kl_supported = True
+        return tensors
 
     def first_token_kl_per_prompt(
         self,
@@ -685,6 +819,10 @@ class CvecTrialServer:
             self.clear_cvec()
             base_exact = self._fetch_exact_logprobs(prompt_ids)
             if base_exact is not None:
+                if self._has_invalid_logprobs(base_exact):
+                    # Fail closed on non-finite/malformed base logprobs without caching corrupted baselines (#1501).
+                    self.kl_method = "worker_exact_logprobs"
+                    return [math.inf] * len(prompts)
                 self._kl_base_exact[key] = base_exact
 
         if base_exact is not None:
@@ -693,9 +831,10 @@ class CvecTrialServer:
                 edited_exact = self._fetch_exact_logprobs(prompt_ids)
             finally:
                 self.clear_cvec()
-            if edited_exact is not None:
-                self.kl_method = "worker_exact_logprobs"
-                return _kl_per_prompt_from_logprob_vectors(base_exact, edited_exact)
+            self.kl_method = "worker_exact_logprobs"
+            if edited_exact is None:
+                return [math.inf] * len(prompts)
+            return _kl_per_prompt_from_logprob_vectors(base_exact, edited_exact)
 
         # 2) Fallback: OpenAI-standard `/v1/completions` 1-token prefill top-K logprobs.
         base_top = self._kl_base_top.get(key)
@@ -726,7 +865,12 @@ class CvecTrialServer:
         worker extension RPC is available, otherwise falls back cleanly to OpenAI `/v1/completions` top-K logprobs.
         """
         vals = self.first_token_kl_per_prompt(spec, prompts, tokenizer, top_logprobs=top_logprobs)
-        return (sum(vals) / len(vals)) if vals else 0.0
+        if not vals:
+            return 0.0
+        if any(not math.isfinite(v) for v in vals):
+            return math.inf
+        mean_val = sum(vals) / len(vals)
+        return math.inf if not math.isfinite(mean_val) else max(0.0, mean_val)
 
     def generate_with_cvec(
         self,
@@ -883,7 +1027,7 @@ def verify_cvec_against_apply_edit(
         if isinstance(kernel_weights, dict)
         else {i: float(w) for i, w in enumerate(kernel_weights)}
     )
-    undo = WeightUndo(keep_factors=False)
+    undo = WeightUndo(keep_factors=False, model=model)
     try:
         apply_edit(
             model,

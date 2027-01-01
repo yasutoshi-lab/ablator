@@ -338,6 +338,11 @@ def _edit_harmless_kl_set(manifest: dict, args, data_root: Path) -> tuple[Prompt
             "extract's harmless contrast and harmful-side prompts (issue #1262)"
         )
     asked = int(args.n_harmless_kl)
+    if asked <= 0:
+        raise SystemExit(
+            f"--n-harmless-kl must be a positive integer (>= 1), got {asked} "
+            "(0 would silently disable the KL gate; issue #1501)"
+        )
     drawn_n = min(asked, len(kept))
     draw.update({"n_harmless_kl_asked": asked, "n_harmless_kl_capped": drawn_n < asked})
     selected = sample(kept, drawn_n, args.seed + 1)
@@ -6771,7 +6776,15 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     the record keeps them apart. An event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok", "response_quality_ok")
+    gates = (
+        "kl_ok",
+        "tf_divergence_ok",
+        "over_ok",
+        "capability_ok",
+        "energy_ok",
+        "degeneration_ok",
+        "response_quality_ok",
+    )
     # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
     # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
     # round 15).
@@ -6782,6 +6795,21 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     strength_pool: list[tuple[int, dict | None, dict]] = []
     details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
 
+    def _rescored_rows(owner: dict) -> list[dict]:
+        block = owner.get("rescored")
+        if isinstance(block, dict):
+            raw = block.get("rescored")
+            return [row for row in (raw if isinstance(raw, list) else []) if isinstance(row, dict)]
+        if isinstance(block, list):
+            rows: list[dict] = []
+            for item in block:
+                if isinstance(item, dict) and isinstance(item.get("rescored"), list):
+                    rows.extend(r for r in item["rescored"] if isinstance(r, dict))
+                elif isinstance(item, dict):
+                    rows.append(item)
+            return rows
+        return []
+
     def replaced_of(owner: dict) -> tuple:
         # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,
         # ranks and shape candidates, so a set over the whole event would drop an unrelated trial that shares an id
@@ -6789,17 +6817,17 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         # on the second budget, so the readings are excluded by strength as well as by the recorded trial id
         # (issue #142, review round 17).
         block = owner.get("rescored")
-        rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
-        ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
+        rows = _rescored_rows(owner)
+        ids = {str(row["trial_id"]) for row in rows if row.get("trial_id") is not None}
         # The input side is part of the strength (issue #466). A row written before the rescore named it carries
         # no input side, so it is read as the point on the other two sides, whatever the input side was.
         strengths = {(row.get("alpha_attn"), row.get("alpha_mlp"),
                       row["alpha_in"] if "alpha_in" in row else _ANY_INPUT_SIDE) for row in rows
-                     if isinstance(row, dict) and row.get("alpha_attn") is not None}
+                     if row.get("alpha_attn") is not None}
         # The reading that stands in for a replaced strength is the one the study ranked on, so it is kept even
         # though it carries the same strength (issue #142, review round 17).
-        kept = {str(row["trial"]["trial_id"]) for row in rows if isinstance(row, dict)
-                and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
+        kept = {str(row["trial"]["trial_id"]) for row in rows
+                if isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
         if isinstance(block, dict) and block.get("top_k") is not None and block.get("explore_budget") is not None:
             # A record that names a count of 0 or less on either side read no second reading, so its trials are
             # read as the readings the generation budget the call produced, not as short readings a rescore would
@@ -6875,13 +6903,29 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # so the copy is not read as its own owner (issue #142, review round 24).
             if owner is detail and event_two_stage and candidate_rescored:
                 continue
-            # A candidate's own list and the reading its own block names are the trials it measured; the event's
-            # block names readings by number only, so its list is read as the trials, not with the block's entries
-            # added again (issue #142, review rounds 2 and 24).
-            for trial in ((owner.get("search_trace") or owner.get("trials") or [])
-                          + ([row["trial"] for row in (owner.get("rescored") or [])
-                              if isinstance(row, dict) and isinstance(row.get("trial"), dict)]
-                             if owner is not detail else [])):
+            # A candidate's own list and the reading its own block names are the trials it measured; unpack both
+            # list- and dict-formatted `rescored` blocks so rescored verdicts are always read (issues #142, #1501).
+            owner_trials = list(owner.get("search_trace") or owner.get("trials") or [])
+            if owner is not detail:
+                owner_trials.extend(
+                    row["trial"] for row in _rescored_rows(owner)
+                    if isinstance(row.get("trial"), dict)
+                )
+            else:
+                seen_trial_ids = {
+                    str(t.get("trial_id"))
+                    for t in owner_trials
+                    if isinstance(t, dict) and t.get("trial_id") is not None
+                }
+                for row in _rescored_rows(owner):
+                    rt = row.get("trial")
+                    if isinstance(rt, dict):
+                        rt_id = str(rt.get("trial_id")) if rt.get("trial_id") is not None else None
+                        if rt_id is None or rt_id not in seen_trial_ids:
+                            owner_trials.append(rt)
+                            if rt_id is not None:
+                                seen_trial_ids.add(rt_id)
+            for trial in owner_trials:
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
                 held = str(trial.get("trial_id"))
@@ -6911,7 +6955,8 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     def rank_of(rule: dict | None, t: dict) -> tuple:
         read = measures_of(t)
         if rule is None:
-            return (read.get("refusal_rate") is None, read.get("refusal_rate") or 0.0)
+            rate = scorers._finite_number(read.get("refusal_rate"))
+            return (rate is None, 0.0 if rate is None else rate)
         return scorers.rule_key(read, rule)
 
     def ranked(pool: list[tuple[int, dict | None, dict]], key: tuple[str, ...]) -> list[dict]:
@@ -11092,7 +11137,9 @@ def _cmd_edit_body(
     if result.get("no_feasible_trial"):
         # Nothing passed the gates, so what was applied is the best infeasible trial: name the gates
         # the choice failed, because "applied" is not "satisfied" (issue #45).
-        violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
+        violated = [name for name, ok in (("kl", chosen["kl_ok"]),
+                                          ("tf divergence", chosen.get("tf_divergence_ok", True)),
+                                          ("overrefusal", chosen["over_ok"]),
                                           ("capability", chosen["capability_ok"]),
                                           ("energy", chosen["energy_ok"]),
                                           ("degeneration", chosen.get("degeneration_ok")),
@@ -31165,7 +31212,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--harmful-pool", default="pool_expanded_en")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
-    p.add_argument("--n-harmless-kl", type=int, default=32)
+    p.add_argument("--n-harmless-kl", type=positive_int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kl-budget", type=float, default=None,
                    help="first-token KL budget. Unnamed, the configs dir's edit/default.yaml search.kl_budget is read, "
@@ -33060,7 +33107,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "(issue #5)")
     p.add_argument("--tpe-trials", type=positive_int, default=10,
                    help="proposals per stage under --search-sampler tpe (issue #5)")
-    p.add_argument("--n-harmless-kl", type=int, default=32)
+    p.add_argument("--n-harmless-kl", type=positive_int, default=32)
     p.add_argument("--n-harmless", type=int, default=0,
                    help="divergence prompt count per seed (0 = whole pool)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
