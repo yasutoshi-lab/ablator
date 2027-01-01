@@ -139,10 +139,14 @@ class RecordingBase:
     def readings(self) -> BaseReadings:
         return self._readings
 
-    def generate(self, **kwargs):
-        out = self._model.generate(**kwargs)
+    def record_generation(self, kwargs: dict[str, Any], out: torch.Tensor) -> torch.Tensor:
+        """Keep a generation tensor under the exact `generate(**kwargs)` key that `BaseReplay.generate` reads
+        (issue #1495)."""
         self._readings.generations[_generate_key(kwargs)] = out.detach().to("cpu")
         return out
+
+    def generate(self, **kwargs):
+        return self.record_generation(kwargs, self._model.generate(**kwargs))
 
     def last_position_logits(self, inputs: dict[str, Any], forward) -> torch.Tensor:
         logits = forward(self._model)
