@@ -454,7 +454,7 @@ _CONTEXT_ONLY_SHORT_SECRETS: frozenset[str] = _SHORT_SECRET_STOPWORDS | frozense
     "one", "two", "new", "now", "yes", "docker", "harbor", "local",
 })
 _SHORT_SECRET_KEY_SRC = (
-    r"(?:(?:api|access|private|secret|auth|client|user|db|proxy|basic|http|https)[_-]?)?"
+    r"(?:(?:api|access|private|secret|auth|client|user|db|proxy|basic|http|https|judge|service)[_-]?)?"
     r"(?:api[_-]?key|apikey|passw(?:or)?d|pwd|pass(?:phrase|code)?|"
     r"token|secret|key|auth(?:orization|entication)?|bearer|"
     r"credentials?|userinfo|user(?:[_-]?name)?|login|account|cookie|sig(?:nature)?)"
@@ -788,7 +788,7 @@ def extract_secret_values_from_judge(judge: Any) -> list[str]:
         if isinstance(obj, Mapping):
             for k, v in obj.items():
                 key_str = str(k)
-                if _is_headers_key(key_str) or _is_judge_secret_key(key_str):
+                if _is_headers_key(key_str) or _is_judge_secret_key(key_str) or _is_username_key(key_str):
                     _collect_secret_val(v)
                 else:
                     _walk(v)
@@ -822,11 +822,6 @@ def sanitize_judge_record(
     if judge is None:
         return None
     if isinstance(judge, Mapping):
-        _, _, contextual_secrets = (
-            _collect_secrets_by_tier(environ=environ, extra_secrets=extra_secrets)
-            if extra_secrets
-            else ([], [], [])
-        )
         out: dict[Any, Any] = {}
         for k, v in judge.items():
             key_str = str(k)
@@ -865,18 +860,11 @@ def sanitize_judge_record(
                     out[out_key] = "[REDACTED]"
                 else:
                     out[out_key] = v
-            elif _is_judge_secret_key(key_str):
+            elif _is_judge_secret_key(key_str) or _is_username_key(key_str):
                 if v is None or isinstance(v, bool) or v == "":
                     out[out_key] = v
                 else:
                     out[out_key] = "[REDACTED]"
-            elif (
-                contextual_secrets
-                and _is_username_key(key_str)
-                and isinstance(v, str)
-                and any(_secret_field_contains_short_secret(v, sec) for sec in contextual_secrets)
-            ):
-                out[out_key] = "[REDACTED]"
             else:
                 out[out_key] = sanitize_judge_record(
                     v,

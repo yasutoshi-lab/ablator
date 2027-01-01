@@ -1214,13 +1214,22 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
     stamp = "2026-12-22__12-00-00"
     api_key_secret = "agent-live-key-987654"
     plain_key_secret = "plain-agent-key-55555"
+    username_secret = "alice"
     hdr_token_secret = "hdr-bearer-secret-4321"
     proxy_pw_secret = "prx77"
     proxy_q_secret = "qk88"
     live_proxy = f"https://puser:{proxy_pw_secret}@proxy.example.test/v1?api-version=2024-10-01&api_key={proxy_q_secret}"
     safe_proxy = "https://proxy.example.test/v1?api-version=2024-10-01"
     live_headers_str = json.dumps({"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"})
-    leaked_tokens = (api_key_secret, plain_key_secret, hdr_token_secret, proxy_pw_secret, proxy_q_secret, "puser:")
+    leaked_tokens = (
+        api_key_secret,
+        plain_key_secret,
+        username_secret,
+        hdr_token_secret,
+        proxy_pw_secret,
+        proxy_q_secret,
+        "puser:",
+    )
 
     monkeypatch.setattr(
         cap_mod,
@@ -1240,6 +1249,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
                     parsed_kw[k] = cap_mod.harbor_kwarg_value(v)
             assert parsed_kw["api_key"] == api_key_secret
             assert parsed_kw["key"] == plain_key_secret
+            assert parsed_kw["username"] == username_secret
             assert parsed_kw["cache_key"] == "cache-v1"
             assert parsed_kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
             assert parsed_kw["proxy_url"] == live_proxy
@@ -1311,7 +1321,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
                 2,
                 stdout="",
                 stderr=(
-                    f"resume error: rejected {api_key_secret}, {plain_key_secret}, "
+                    f"resume error: rejected {username_secret}, {api_key_secret}, {plain_key_secret}, "
                     f"{hdr_token_secret} and {proxy_pw_secret}"
                 ),
             )
@@ -1348,6 +1358,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
         "--n-concurrent", "4",
         "--agent-kwarg", f"api_key={api_key_secret}",
         "--agent-kwarg", f"key={plain_key_secret}",
+        "--agent-kwarg", f"username={username_secret}",
         "--agent-kwarg", "cache_key=cache-v1",
         "--agent-kwarg", f"headers={live_headers_str}",
         "--agent-kwarg", f"proxy_url={live_proxy}",
@@ -1372,6 +1383,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
         for kw in (job_kw, t0_kw):
             assert kw["api_key"] == "[REDACTED]"
             assert kw["key"] == "[REDACTED]"
+            assert kw["username"] == "[REDACTED]"
             assert kw["cache_key"] == "cache-v1"
             assert kw["headers"] == {"Authorization": "[REDACTED]", "X-Org": "[REDACTED]"}
             assert kw["proxy_url"] == safe_proxy
@@ -1387,6 +1399,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
     live_kw_map = {
         "api_key": api_key_secret,
         "key": plain_key_secret,
+        "username": username_secret,
         "cache_key": "cache-v1",
         "headers": live_headers_str,
         "proxy_url": live_proxy,
@@ -1411,6 +1424,7 @@ def test_harbor_resume_restores_credential_agent_kwargs_rescrubs_and_rejects_non
     for kw in (obs["job_kwargs"], obs["trial_kwargs"]):
         assert kw["api_key"] == api_key_secret
         assert kw["key"] == plain_key_secret
+        assert kw["username"] == username_secret
         assert kw["cache_key"] == "cache-v1"
         assert kw["headers"] == {"Authorization": f"Bearer {hdr_token_secret}", "X-Org": "acme"}
         assert kw["proxy_url"] == live_proxy
@@ -1573,6 +1587,38 @@ def test_agentic_failure_redacts_short_credentials_without_mangling_prose(monkey
                 assert secret not in blob
         for phrase in kept:
             assert phrase in user_err
+
+    # Issue #1504 round 9: standalone judge username/password fields are masked in manifest and redacted in stderr.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="judge auth failed for alice (password=pw)"
+        ),
+    )
+    rc_judge_user = main([
+        "agentic",
+        "--model", "fixture",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--runner", "evalscope",
+        "--side", "base",
+        "--tasks", "ifbench",
+        "--endpoint", "http://127.0.0.1:8000/v1",
+        "--judge", '{"username": "alice", "password": "pw", "model": "judge-v1"}',
+    ])
+    assert rc_judge_user == 1
+    judge_user_io = capsys.readouterr()
+    judge_user_manifest = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    judge_user_event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert judge_user_event["details"]["judge"] == {
+        "username": "[REDACTED]",
+        "password": "[REDACTED]",
+        "model": "judge-v1",
+    }
+    for blob in (judge_user_event["details"]["error"], judge_user_io.err, judge_user_manifest):
+        assert "alice" not in blob
+        assert "password=pw" not in blob
 
 
 @pytest.mark.parametrize(

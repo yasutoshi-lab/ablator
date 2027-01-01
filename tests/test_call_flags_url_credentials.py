@@ -604,3 +604,116 @@ def test_url_usernames_extracted_redacted_and_guarded_without_prose_false_positi
         scrubbed_rec = sanitize_judge_record({"username": uname, "role": uname}, extra_secrets=gen_secrets)
         assert scrubbed_rec == {"username": "[REDACTED]", "role": uname}
         assert_no_secrets_in_record(scrubbed_rec, extra_secrets=gen_secrets)
+
+
+def test_standalone_username_fields_extracted_masked_and_guarded():
+    """Issue #1504 round 9: standalone username/login/account fields are extracted, directly masked, and guarded
+    without affecting benign role='user' fields."""
+    import json
+
+    import pytest
+
+    from ablator.api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+        sanitize_secret_text,
+    )
+
+    judge_cfg = {"username": "alice", "password": "pw", "model": "judge-v1"}
+
+    # 1. Direct masking without extra_secrets (and idempotent on already-redacted / empty / None / bool values).
+    direct = sanitize_judge_record(judge_cfg)
+    assert direct == {"username": "[REDACTED]", "password": "[REDACTED]", "model": "judge-v1"}
+    assert sanitize_judge_record(direct) == direct
+    assert sanitize_judge_record({"username": None, "login": "", "user": False, "account": 12345}) == {
+        "username": None,
+        "login": "",
+        "user": False,
+        "account": "[REDACTED]",
+    }
+
+    # 2. extract_secret_values_from_judge collects ordinary, compound, and generic short usernames.
+    extracted = extract_secret_values_from_judge(judge_cfg)
+    assert "alice" in extracted
+    assert "pw" in extracted
+    assert "judge-v1" not in extracted
+    assert extract_secret_values_from_judge(direct) == []
+
+    assert_no_secrets_in_record(direct, extra_secrets=extracted)
+    for leaked in (
+        {"username": "alice", "password": "[REDACTED]", "model": "judge-v1"},
+        {"error": "judge auth failed for alice"},
+    ):
+        with pytest.raises(RuntimeError, match="API key leaked"):
+            assert_no_secrets_in_record(leaked, extra_secrets=extracted)
+    assert "alice" not in sanitize_secret_text("judge auth failed for alice", extra_secrets=extracted)
+
+    # Compound username keys and generic short username ("user") are masked while benign {"role": "user"} stays intact.
+    compound_cfg = {
+        "proxy_username": "svc_proxy",
+        "db_user": "al",
+        "auth_login": "user",
+        "userName": "bob",
+        "role": "user",
+        "content": "hello",
+        "model": "gpt-4o",
+    }
+    compound_secrets = extract_secret_values_from_judge(compound_cfg)
+    for expected in ("svc_proxy", "al", "user", "bob"):
+        assert expected in compound_secrets
+    for benign in ("hello", "gpt-4o"):
+        assert benign not in compound_secrets
+
+    scrubbed_compound = sanitize_judge_record(compound_cfg)
+    assert scrubbed_compound == {
+        "proxy_username": "[REDACTED]",
+        "db_user": "[REDACTED]",
+        "auth_login": "[REDACTED]",
+        "userName": "[REDACTED]",
+        "role": "user",
+        "content": "hello",
+        "model": "gpt-4o",
+    }
+    assert_no_secrets_in_record(scrubbed_compound, extra_secrets=compound_secrets)
+    assert_no_secrets_in_record({"role": "user", "content": "hello"}, extra_secrets=compound_secrets)
+    assert sanitize_judge_record({"role": "user", "content": "hello"}, extra_secrets=compound_secrets) == {
+        "role": "user",
+        "content": "hello",
+    }
+    for leaked in ({"auth_login": "user"}, {"db_user": "al"}, {"proxy_username": "svc_proxy"}):
+        with pytest.raises(RuntimeError, match="API key leaked"):
+            assert_no_secrets_in_record(leaked, extra_secrets=compound_secrets)
+
+    # 3. call_flags masks standalone username fields in --judge JSON and --agent-kwarg, preserving role=user.
+    ns_judge = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "evalscope",
+        "--judge", json.dumps(judge_cfg),
+    ])
+    judge_flags = reproduce_mod.call_flags(ns_judge)
+    assert json.loads(judge_flags["judge"]) == {
+        "model": "judge-v1",
+        "password": "[REDACTED]",
+        "username": "[REDACTED]",
+    }
+    assert "alice" not in yaml.safe_dump(judge_flags)
+
+    ns_harbor = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", "/tmp/unused",
+        "--runner", "harbor",
+        "--agent-kwarg", "username=alice",
+        "--agent-kwarg", "db_user=user",
+        "--agent-kwarg", "role=user",
+    ])
+    harbor_flags = reproduce_mod.call_flags(ns_harbor)
+    assert harbor_flags["agent_kwarg"] == [
+        "username=[REDACTED]",
+        "db_user=[REDACTED]",
+        "role=user",
+    ]
+    assert "alice" not in yaml.safe_dump(harbor_flags)
