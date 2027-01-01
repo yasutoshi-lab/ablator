@@ -73,33 +73,54 @@ def _utc_now_iso() -> str:
 def _finite_positive(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)")
-    f = float(value)
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)") from exc
     if not math.isfinite(f) or f <= 0.0:
         raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)")
     return f
 
 
 def _unwrap_declaration_mapping(raw: Mapping[str, Any]) -> Mapping[str, Any]:
-    if "statistical_declaration" in raw and isinstance(raw["statistical_declaration"], Mapping):
-        return raw["statistical_declaration"]
-    if "preregistration" in raw and isinstance(raw["preregistration"], Mapping):
-        return raw["preregistration"]
+    if "statistical_declaration" in raw:
+        sub = raw["statistical_declaration"]
+        if not isinstance(sub, Mapping):
+            raise ValueError(
+                f"statistical_declaration must be a mapping, got {type(sub).__name__} (issue #951)"
+            )
+        return sub
+    if "preregistration" in raw:
+        sub = raw["preregistration"]
+        if not isinstance(sub, Mapping):
+            raise ValueError(
+                f"preregistration must be a mapping, got {type(sub).__name__} (issue #951)"
+            )
+        return sub
     return raw
 
 
-def validate_statistical_declaration(raw: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Merge *raw* with defaults, validate all fields, and return a canonical declaration dict (issue #951)."""
-    merged: dict[str, Any] = copy.deepcopy(DEFAULT_STATISTICAL_DECLARATION)
+def _merge_and_validate_declaration(
+    base_canonical: Mapping[str, Any],
+    raw: Mapping[str, Any] | None = None,
+    *,
+    context: str = "statistical_declaration",
+) -> dict[str, Any]:
+    """Overlay *raw* onto *base_canonical*, strictly validating keys/types/values, and return canonical dict."""
+    merged: dict[str, Any] = copy.deepcopy(dict(base_canonical))
     if raw is not None:
         if not isinstance(raw, Mapping):
             raise ValueError(
-                f"statistical_declaration must be a mapping, got {type(raw).__name__} (issue #951)"
+                f"{context} must be a mapping, got {type(raw).__name__} (issue #951)"
             )
         unwrapped = _unwrap_declaration_mapping(raw)
-        unknown = sorted(set(unwrapped.keys()) - _ALLOWED_DECLARATION_KEYS)
+        unknown = sorted(
+            (k for k in unwrapped if k not in _ALLOWED_DECLARATION_KEYS),
+            key=str,
+        )
         if unknown:
             raise ValueError(
-                f"unknown statistical_declaration keys: {', '.join(unknown)} (issue #951)"
+                f"unknown {context} keys: {', '.join(str(k) for k in unknown)} (issue #951)"
             )
         for key in ("power", "alpha", "tost_family_adjustment"):
             if key in unwrapped and unwrapped[key] is not None:
@@ -108,25 +129,25 @@ def validate_statistical_declaration(raw: Mapping[str, Any] | None = None) -> di
             td_raw = unwrapped["target_differences"]
             if not isinstance(td_raw, Mapping):
                 raise ValueError(
-                    f"statistical_declaration.target_differences must be a mapping, got {type(td_raw).__name__}"
+                    f"{context}.target_differences must be a mapping, got {type(td_raw).__name__}"
                 )
             merged["target_differences"] = {**merged["target_differences"], **dict(td_raw)}
         if "equivalence_margins" in unwrapped and unwrapped["equivalence_margins"] is not None:
             em_raw = unwrapped["equivalence_margins"]
             if isinstance(em_raw, (int, float)) and not isinstance(em_raw, bool):
-                merged["equivalence_margins"] = {**merged["equivalence_margins"], "default": float(em_raw)}
+                merged["equivalence_margins"] = {**merged["equivalence_margins"], "default": em_raw}
             elif isinstance(em_raw, Mapping):
                 merged["equivalence_margins"] = {**merged["equivalence_margins"], **dict(em_raw)}
             else:
                 raise ValueError(
-                    f"statistical_declaration.equivalence_margins must be a mapping or number, "
+                    f"{context}.equivalence_margins must be a mapping or number, "
                     f"got {type(em_raw).__name__}"
                 )
         if "test_families" in unwrapped and unwrapped["test_families"] is not None:
             tf_raw = unwrapped["test_families"]
             if not isinstance(tf_raw, Mapping):
                 raise ValueError(
-                    f"statistical_declaration.test_families must be a mapping, got {type(tf_raw).__name__}"
+                    f"{context}.test_families must be a mapping, got {type(tf_raw).__name__}"
                 )
             # Explicit test_families replaces defaults so users can declare exact families.
             merged["test_families"] = dict(tf_raw)
@@ -188,6 +209,11 @@ def validate_statistical_declaration(raw: Mapping[str, Any] | None = None) -> di
         "test_families": {k: families[k] for k in sorted(families)},
         "tost_family_adjustment": tost_adj,
     }
+
+
+def validate_statistical_declaration(raw: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Merge *raw* with defaults, validate all fields, and return a canonical declaration dict (issue #951)."""
+    return _merge_and_validate_declaration(DEFAULT_STATISTICAL_DECLARATION, raw)
 
 
 def canonicalize_declaration(declaration: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -307,7 +333,7 @@ def parse_target_diff_overrides(specs: Sequence[str] | str | None) -> dict[str, 
                 raise ValueError(f"empty metric name in --declare-target-diff entry {tok!r}")
             try:
                 val = float(v_str.strip())
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid numeric value in --declare-target-diff {tok!r}") from exc
             out[key] = _finite_positive(val, f"--declare-target-diff[{key!r}]")
     return out
@@ -337,7 +363,7 @@ def parse_equivalence_margin_overrides(specs: Sequence[str] | str | None) -> dic
             if "=" not in tok:
                 try:
                     val = float(tok)
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     raise ValueError(
                         f"invalid --declare-equivalence-margin entry {tok!r}; expected float or task=value"
                     ) from exc
@@ -349,7 +375,7 @@ def parse_equivalence_margin_overrides(specs: Sequence[str] | str | None) -> dic
                 raise ValueError(f"empty task name in --declare-equivalence-margin entry {tok!r}")
             try:
                 val = float(v_str.strip())
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid numeric value in --declare-equivalence-margin {tok!r}") from exc
             out[key] = _finite_positive(val, f"--declare-equivalence-margin[{key!r}]")
     return out
@@ -368,7 +394,14 @@ def parse_test_families_override(spec: str | None) -> dict[str, list[str]] | Non
         for k, v in parsed.items():
             if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
                 raise ValueError(f"--declare-families[{k!r}] must be a list of strings")
-            out[str(k).strip()] = [str(item).strip() for item in v if str(item).strip()]
+            cleaned_members: list[str] = []
+            for idx, item in enumerate(v):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"--declare-families[{k!r}][{idx}] must be a non-empty string, got {item!r}"
+                    )
+                cleaned_members.append(item.strip())
+            out[str(k).strip()] = cleaned_members
         return out
     out = {}
     for segment in text.split(";"):
@@ -403,19 +436,11 @@ def merge_declaration_overrides(
     merged: dict[str, Any] = canonicalize_declaration(base)
     if config_file is not None:
         file_raw = load_declaration_file(config_file)
-        if "target_differences" in file_raw and isinstance(file_raw["target_differences"], Mapping):
-            merged["target_differences"] = {**merged["target_differences"], **dict(file_raw["target_differences"])}
-        if "equivalence_margins" in file_raw:
-            em = file_raw["equivalence_margins"]
-            if isinstance(em, Mapping):
-                merged["equivalence_margins"] = {**merged["equivalence_margins"], **dict(em)}
-            else:
-                merged["equivalence_margins"] = {**merged["equivalence_margins"], "default": em}
-        if "test_families" in file_raw and file_raw["test_families"] is not None:
-            merged["test_families"] = dict(file_raw["test_families"])
-        for scalar_key in ("power", "alpha", "tost_family_adjustment"):
-            if scalar_key in file_raw and file_raw[scalar_key] is not None:
-                merged[scalar_key] = file_raw[scalar_key]
+        merged = _merge_and_validate_declaration(
+            merged,
+            file_raw,
+            context=f"preregister config {config_file}",
+        )
 
     td_over = parse_target_diff_overrides(target_diffs)
     if td_over:
@@ -438,12 +463,38 @@ def merge_declaration_overrides(
 
 _EVAL_EVENT_NAMES: frozenset[str] = frozenset({
     "eval",
+    "eval_efforts",
     "capability",
     "capability_efforts",
     "capability_thinking_modes",
     "capability_screen",
+    "capability_screening",
     "agentic",
 })
+
+_NON_EXECUTED_EVENT_STATUSES: frozenset[str] = frozenset({
+    "refused",
+    "error",
+    "aborted",
+    "skipped",
+})
+
+
+def _event_recorded_eval_output(ev: Mapping[str, Any]) -> bool:
+    """Return True if a refused/errored eval event explicitly recorded written outputs."""
+    containers: list[Mapping[str, Any]] = [ev]
+    details = ev.get("details")
+    if isinstance(details, Mapping):
+        containers.append(details)
+    for container in containers:
+        for sec_key in ("sections_written", "sections"):
+            secs = container.get(sec_key)
+            if isinstance(secs, Sequence) and not isinstance(secs, (str, bytes)) and len(secs) > 0:
+                return True
+        record_file = container.get("record_file")
+        if isinstance(record_file, str) and record_file.strip():
+            return True
+    return False
 
 
 def has_prior_evaluation(
@@ -455,11 +506,22 @@ def has_prior_evaluation(
     Prevents a declaration created after evaluation has already run (e.g. running `ablator preregister`
     or rerunning `ablator eval` / `ablator capability` on a legacy run with existing eval results)
     from being falsely marked ``preregistered``.
+
+    Pre-check refused/errored/aborted/skipped events that produced no evaluation outputs are ignored
+    so a failed pre-flight check never permanently locks a fresh run into ``post_hoc`` (issue #1499).
     """
     if isinstance(manifest, Mapping):
+        if isinstance(manifest.get("eval"), Mapping) and bool(manifest.get("eval")):
+            return True
         for ev in manifest.get("events") or ():
-            if isinstance(ev, Mapping) and ev.get("event") in _EVAL_EVENT_NAMES:
-                return True
+            if not isinstance(ev, Mapping) or ev.get("event") not in _EVAL_EVENT_NAMES:
+                continue
+            status = ev.get("status")
+            if isinstance(status, str) and status.strip().lower() in _NON_EXECUTED_EVENT_STATUSES:
+                if _event_recorded_eval_output(ev):
+                    return True
+                continue
+            return True
     eval_dir = Path(run_dir) / "eval"
     if eval_dir.is_dir():
         for path in eval_dir.rglob("*.json"):
@@ -472,50 +534,258 @@ def declaration_json_path(run_dir: Path) -> Path:
     return Path(run_dir) / "eval" / DECLARATION_FILENAME
 
 
+def _try_canonicalize_and_hash(decl: Any) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate and hash *decl* without raising; returns ``(canonical, sha256, error_msg)``."""
+    if not isinstance(decl, Mapping):
+        return None, None, f"declaration must be a mapping, got {type(decl).__name__}"
+    try:
+        canonical = canonicalize_declaration(decl)
+        sha = declaration_sha256(canonical)
+        return canonical, sha, None
+    except (ValueError, OverflowError) as exc:
+        return None, None, str(exc)
+
+
+def _safe_diff_declarations(before: Any, after: Any) -> dict[str, Any]:
+    """Compute structured diff only when both declarations are valid mappings; otherwise return ``{}``."""
+    c_before, _, err_b = _try_canonicalize_and_hash(before)
+    c_after, _, err_a = _try_canonicalize_and_hash(after)
+    if err_b is not None or err_a is not None or c_before is None or c_after is None:
+        return {}
+    return diff_declarations(c_before, c_after)
+
+
+def _verify_record_integrity(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify cryptographic and schema integrity of a persisted statistical declaration record (issue #1499).
+
+    For any record claiming ``registration_status == "preregistered"``, verifies without fallbacks that:
+    - ``preregistered_sha256`` is a non-empty string;
+    - ``declaration`` is a valid mapping passing schema validation with ``declaration_sha256 == preregistered_sha256``;
+    - ``preregistered_declaration`` is a valid mapping passing schema validation with
+      ``declaration_sha256 == preregistered_sha256``;
+    - ``declaration_sha256`` and ``current_sha256`` (when present) equal ``preregistered_sha256``;
+    - no contradictory ``diff`` or ``post_hoc_reason`` is attached.
+
+    Never raises ``ValueError`` on tampered or malformed persisted records; any integrity failure
+    downgrades ``registration_status`` to ``"post_hoc"`` with an explicit ``post_hoc_reason``.
+    """
+    verified = copy.deepcopy(dict(record))
+    raw_status = verified.get("registration_status")
+
+    decl_canon, decl_sha, decl_err = _try_canonicalize_and_hash(verified.get("declaration"))
+    prereg_canon, prereg_decl_sha, prereg_decl_err = _try_canonicalize_and_hash(
+        verified.get("preregistered_declaration")
+    )
+
+    if raw_status != "preregistered":
+        verified["registration_status"] = "post_hoc"
+        if not verified.get("post_hoc_reason"):
+            if raw_status == "post_hoc":
+                verified["post_hoc_reason"] = "statistical declaration was recorded post-hoc"
+            else:
+                verified["post_hoc_reason"] = (
+                    f"invalid registration_status {raw_status!r}; downgraded to post_hoc"
+                )
+        if not isinstance(verified.get("diff"), Mapping):
+            verified["diff"] = {}
+        return verified
+
+    prereg_sha = verified.get("preregistered_sha256")
+    failure_reason: str | None = None
+
+    if not isinstance(prereg_sha, str) or not prereg_sha.strip():
+        failure_reason = "record claims preregistered status without a valid preregistered_sha256"
+    elif decl_err is not None or decl_sha is None:
+        failure_reason = f"preregistered declaration payload is missing or invalid: {decl_err}"
+    elif decl_sha != prereg_sha:
+        failure_reason = "statistical declaration modified after preregistration (SHA-256 mismatch)"
+    elif prereg_decl_err is not None or prereg_decl_sha is None:
+        failure_reason = f"preregistered_declaration snapshot is missing or invalid: {prereg_decl_err}"
+    elif prereg_decl_sha != prereg_sha:
+        failure_reason = "preregistered_declaration modified after preregistration (SHA-256 mismatch)"
+    elif "declaration_sha256" in verified and verified["declaration_sha256"] != prereg_sha:
+        failure_reason = "declaration_sha256 disagrees with preregistered_sha256"
+    elif "current_sha256" in verified and verified["current_sha256"] != prereg_sha:
+        failure_reason = "current_sha256 disagrees with preregistered_sha256"
+    elif verified.get("diff"):
+        failure_reason = "record claims preregistered status with non-empty post-hoc diff"
+    elif verified.get("post_hoc_reason"):
+        failure_reason = "record claims preregistered status with non-empty post_hoc_reason"
+
+    if failure_reason is not None:
+        verified["registration_status"] = "post_hoc"
+        verified["current_sha256"] = decl_sha
+        verified["declaration_sha256"] = decl_sha
+        if prereg_canon is not None and decl_canon is not None:
+            verified["diff"] = diff_declarations(prereg_canon, decl_canon)
+        elif not isinstance(verified.get("diff"), Mapping):
+            verified["diff"] = {}
+        verified["post_hoc_reason"] = failure_reason
+
+    return verified
+
+
 def load_pinned_declaration(
     run_dir: Path,
     manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Load the persisted statistical declaration from manifest and/or `eval/statistical_declaration.json`."""
-    m_rec = manifest.get("statistical_declaration") if isinstance(manifest, Mapping) else None
-    if not isinstance(m_rec, Mapping):
-        m_rec = None
+    """Load and verify the persisted statistical declaration from manifest and/or `eval/statistical_declaration.json`."""
+    m_present = isinstance(manifest, Mapping) and "statistical_declaration" in manifest
+    m_rec: dict[str, Any] | None = None
+    m_corrupted = False
+    if m_present:
+        raw_m = manifest.get("statistical_declaration")
+        if isinstance(raw_m, Mapping):
+            m_rec = dict(raw_m)
+        else:
+            m_corrupted = True
 
     j_path = declaration_json_path(run_dir)
+    j_present = j_path.is_file()
     j_rec: dict[str, Any] | None = None
-    if j_path.is_file():
+    j_corrupted = False
+    if j_present:
         try:
             loaded = json.loads(j_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 j_rec = loaded
+            else:
+                j_corrupted = True
         except (OSError, ValueError):
-            j_rec = None
+            j_corrupted = True
+
+    if not m_present and not j_present:
+        return None
 
     if m_rec is None and j_rec is None:
-        return None
+        return {
+            "registration_status": "post_hoc",
+            "declaration_sha256": None,
+            "preregistered_sha256": None,
+            "current_sha256": None,
+            "declaration": None,
+            "preregistered_declaration": None,
+            "diff": {},
+            "post_hoc_reason": "persisted statistical declaration record is unreadable or malformed",
+            "equivalence_margin_note": EQUIVALENCE_MARGIN_NOTE,
+        }
+
     if m_rec is not None and j_rec is None:
-        return copy.deepcopy(dict(m_rec))
+        verified_m = _verify_record_integrity(m_rec)
+        if j_corrupted:
+            verified_m["registration_status"] = "post_hoc"
+            verified_m["post_hoc_reason"] = (
+                "eval/statistical_declaration.json is unreadable or malformed"
+            )
+        return verified_m
+
     if j_rec is not None and m_rec is None:
-        return copy.deepcopy(j_rec)
+        verified_j = _verify_record_integrity(j_rec)
+        if m_corrupted:
+            verified_j["registration_status"] = "post_hoc"
+            verified_j["post_hoc_reason"] = (
+                "manifest.yaml statistical_declaration entry is malformed"
+            )
+        return verified_j
 
     assert m_rec is not None and j_rec is not None
-    # Merge while checking for tampering between manifest and on-disk JSON.
-    merged = copy.deepcopy(j_rec)
-    orig_sha = m_rec.get("preregistered_sha256") or m_rec.get("declaration_sha256")
-    orig_decl = m_rec.get("preregistered_declaration") or m_rec.get("declaration")
-    if orig_sha is not None and isinstance(merged.get("declaration"), Mapping):
-        disk_sha = declaration_sha256(merged["declaration"])
-        if disk_sha != orig_sha:
+    vm = _verify_record_integrity(m_rec)
+    vj = _verify_record_integrity(j_rec)
+    m_raw_status = m_rec.get("registration_status")
+    j_raw_status = j_rec.get("registration_status")
+
+    # Both sources individually verified as preregistered: cross-check exact agreement.
+    if vm["registration_status"] == "preregistered" and vj["registration_status"] == "preregistered":
+        m_decl_c, _, _ = _try_canonicalize_and_hash(vm.get("declaration"))
+        j_decl_c, _, _ = _try_canonicalize_and_hash(vj.get("declaration"))
+        m_pdecl_c, _, _ = _try_canonicalize_and_hash(vm.get("preregistered_declaration"))
+        j_pdecl_c, _, _ = _try_canonicalize_and_hash(vj.get("preregistered_declaration"))
+        if (
+            vm.get("preregistered_sha256") == vj.get("preregistered_sha256")
+            and m_decl_c == j_decl_c
+            and m_pdecl_c == j_pdecl_c
+        ):
+            return vj
+
+        merged = copy.deepcopy(vj)
+        merged["registration_status"] = "post_hoc"
+        merged["preregistered_sha256"] = vm.get("preregistered_sha256")
+        merged["preregistered_declaration"] = copy.deepcopy(vm.get("preregistered_declaration"))
+        merged["current_sha256"] = vj.get("current_sha256")
+        merged["declaration_sha256"] = vj.get("declaration_sha256")
+        merged["diff"] = _safe_diff_declarations(vm.get("preregistered_declaration"), vj.get("declaration"))
+        merged["post_hoc_reason"] = (
+            "manifest.yaml and eval/statistical_declaration.json disagree on preregistered declaration"
+        )
+        return merged
+
+    # Never allow status laundering from post_hoc (or non-preregistered) back to preregistered.
+    if m_raw_status != "preregistered" and j_raw_status == "preregistered":
+        merged = copy.deepcopy(vm)
+        merged["registration_status"] = "post_hoc"
+        merged["post_hoc_reason"] = (
+            "eval/statistical_declaration.json claims preregistered status while manifest.yaml is post_hoc"
+        )
+        return merged
+
+    if j_raw_status != "preregistered" and m_raw_status == "preregistered":
+        merged = copy.deepcopy(vj)
+        merged["registration_status"] = "post_hoc"
+        merged["post_hoc_reason"] = (
+            "manifest.yaml claims preregistered status while eval/statistical_declaration.json is post_hoc"
+        )
+        return merged
+
+    # Both raw records claimed preregistered, but at least one failed integrity verification.
+    if m_raw_status == "preregistered" and j_raw_status == "preregistered":
+        if vm["registration_status"] == "preregistered":
+            merged = copy.deepcopy(vj)
             merged["registration_status"] = "post_hoc"
-            merged["preregistered_sha256"] = orig_sha
-            merged["preregistered_declaration"] = copy.deepcopy(dict(orig_decl)) if isinstance(orig_decl, Mapping) else None
-            merged["current_sha256"] = disk_sha
-            merged["declaration_sha256"] = disk_sha
-            if isinstance(orig_decl, Mapping):
-                merged["diff"] = diff_declarations(orig_decl, merged["declaration"])
+            merged["preregistered_sha256"] = vm.get("preregistered_sha256")
+            merged["preregistered_declaration"] = copy.deepcopy(vm.get("preregistered_declaration"))
+            merged["diff"] = _safe_diff_declarations(
+                vm.get("preregistered_declaration"), vj.get("declaration")
+            )
             merged["post_hoc_reason"] = (
                 "eval/statistical_declaration.json modified after manifest preregistration"
+                if (
+                    vj.get("current_sha256") is not None
+                    and vj.get("current_sha256") != vm.get("preregistered_sha256")
+                )
+                else f"eval/statistical_declaration.json failed integrity check: {vj.get('post_hoc_reason')}"
             )
+            return merged
+        if vj["registration_status"] == "preregistered":
+            merged = copy.deepcopy(vm)
+            merged["registration_status"] = "post_hoc"
+            merged["preregistered_sha256"] = vj.get("preregistered_sha256")
+            merged["preregistered_declaration"] = copy.deepcopy(vj.get("preregistered_declaration"))
+            merged["diff"] = _safe_diff_declarations(
+                vj.get("preregistered_declaration"), vm.get("declaration")
+            )
+            merged["post_hoc_reason"] = (
+                f"manifest.yaml statistical_declaration failed integrity check: {vm.get('post_hoc_reason')}"
+            )
+            return merged
+        merged = copy.deepcopy(vj)
+        merged["registration_status"] = "post_hoc"
+        merged["post_hoc_reason"] = (
+            vj.get("post_hoc_reason")
+            or vm.get("post_hoc_reason")
+            or "both manifest.yaml and eval/statistical_declaration.json failed integrity verification"
+        )
+        return merged
+
+    # Both raw records are non-preregistered (e.g., both post_hoc).
+    merged = copy.deepcopy(vj)
+    merged["registration_status"] = "post_hoc"
+    if vm.get("preregistered_sha256") is None and merged.get("preregistered_sha256") is not None:
+        merged["preregistered_sha256"] = None
+        merged["preregistered_declaration"] = None
+    if not merged.get("post_hoc_reason"):
+        merged["post_hoc_reason"] = (
+            vm.get("post_hoc_reason") or "statistical declaration was recorded post-hoc"
+        )
     return merged
 
 
@@ -536,8 +806,9 @@ def pin_or_verify_declaration(
     - If no declaration is recorded yet and ``post_evaluation=True``: persists with
       ``registration_status = "post_hoc"`` and ``preregistered_sha256 = None``.
     - If a declaration was already recorded: NEVER overwrites ``preregistered_sha256`` or
-      ``preregistered_declaration``. If the new declaration hash differs from ``preregistered_sha256``,
-      marks ``registration_status = "post_hoc"``, records ``current_sha256`` and exact ``diff``.
+      ``preregistered_declaration``. If the new declaration hash differs from ``preregistered_sha256``
+      or any integrity check fails, marks ``registration_status = "post_hoc"``, records ``current_sha256``
+      and exact ``diff`` when available.
     """
     run_dir = Path(run_dir)
     canonical = canonicalize_declaration(declaration)
@@ -590,23 +861,15 @@ def pin_or_verify_declaration(
                 "equivalence_margin_note": EQUIVALENCE_MARGIN_NOTE,
             }
     else:
-        orig_sha = existing.get("preregistered_sha256")
-        orig_decl = existing.get("preregistered_declaration")
-        if orig_decl is None and isinstance(existing.get("declaration"), Mapping):
-            orig_decl = existing["declaration"]
-        orig_status = existing.get("registration_status")
-
-        # Verify that the stored preregistered_declaration itself was not tampered with.
-        orig_intact = (
-            orig_status == "preregistered"
-            and isinstance(orig_sha, str)
-            and isinstance(orig_decl, Mapping)
-            and declaration_sha256(orig_decl) == orig_sha
-        )
+        existing_verified = _verify_record_integrity(existing)
+        orig_sha = existing_verified.get("preregistered_sha256")
+        orig_decl = existing_verified.get("preregistered_declaration")
+        orig_intact = existing_verified.get("registration_status") == "preregistered"
 
         if orig_intact and new_sha == orig_sha:
+            assert isinstance(orig_sha, str) and isinstance(orig_decl, Mapping)
             record = {
-                **existing,
+                **existing_verified,
                 "registration_status": "preregistered",
                 "declaration_sha256": orig_sha,
                 "preregistered_sha256": orig_sha,
@@ -618,29 +881,27 @@ def pin_or_verify_declaration(
                 "equivalence_margin_note": EQUIVALENCE_MARGIN_NOTE,
             }
         else:
-            diff = (
-                diff_declarations(orig_decl, canonical)
-                if isinstance(orig_decl, Mapping)
-                else {}
-            )
+            diff = _safe_diff_declarations(orig_decl, canonical)
             reason = (
                 "statistical declaration modified after preregistration"
-                if orig_sha is not None and new_sha != orig_sha
-                else existing.get("post_hoc_reason")
+                if orig_intact and new_sha != orig_sha
+                else existing_verified.get("post_hoc_reason")
                 or "statistical declaration integrity check failed or was recorded post-hoc"
             )
             record = {
-                **existing,
+                **existing_verified,
                 "registration_status": "post_hoc",
                 "declaration_sha256": new_sha,
                 "preregistered_sha256": orig_sha,
                 "current_sha256": new_sha,
                 "declaration": canonical,
-                "preregistered_declaration": copy.deepcopy(dict(orig_decl)) if isinstance(orig_decl, Mapping) else None,
+                "preregistered_declaration": (
+                    copy.deepcopy(dict(orig_decl)) if isinstance(orig_decl, Mapping) else None
+                ),
                 "updated_at": now,
                 "diff": diff,
                 "post_hoc_reason": reason,
-                "source": source or existing.get("source"),
+                "source": source or existing_verified.get("source"),
                 "equivalence_margin_note": EQUIVALENCE_MARGIN_NOTE,
             }
             if emit_warning:
@@ -752,7 +1013,10 @@ def resolve_target_difference(
     """Resolve declared target difference for *metric_name* (metric -> base -> family -> 'capability' -> None)."""
     norm = str(metric_name or "").strip().lower()
     base = _base_metric_name(norm)
-    lower_map = {k.strip().lower(): float(v) for k, v in target_differences.items()}
+    lower_map = {
+        k.strip().lower(): _finite_positive(v, f"target_differences[{k!r}]")
+        for k, v in target_differences.items()
+    }
     if norm in lower_map:
         return lower_map[norm]
     if base in lower_map:
@@ -774,17 +1038,45 @@ def resolve_equivalence_margin(
     for k, v in equivalence_margins.items():
         k_low = k.strip().lower()
         if k_low == norm or k_low == base:
-            return float(v)
+            return _finite_positive(v, f"equivalence_margins[{k!r}]")
     for k, v in equivalence_margins.items():
         pat = k.strip().lower()
         if _is_wildcard(pat) and (fnmatch.fnmatchcase(norm, pat) or fnmatch.fnmatchcase(base, pat)):
-            return float(v)
-    return float(
+            return _finite_positive(v, f"equivalence_margins[{k!r}]")
+    return _finite_positive(
         equivalence_margins.get(
             "default",
             DEFAULT_STATISTICAL_DECLARATION["equivalence_margins"]["default"],
-        )
+        ),
+        "equivalence_margins['default']",
     )
+
+
+def _extract_safe_test_families(decl: Any) -> dict[str, list[str]]:
+    """Extract valid family -> list[str] mappings without raising on tampered/malformed payloads."""
+    if not isinstance(decl, Mapping):
+        return {}
+    raw_families = decl.get("test_families")
+    if not isinstance(raw_families, Mapping):
+        return {}
+    out: dict[str, list[str]] = {}
+    for fam_name, members in raw_families.items():
+        if not isinstance(fam_name, str) or not fam_name.strip():
+            continue
+        if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
+            continue
+        out[fam_name.strip()] = [m.strip() for m in members if isinstance(m, str) and m.strip()]
+    return out
+
+
+def _safe_analysis_declaration(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a canonical declaration dict for MDE/TOST computation without crashing on tampered records."""
+    for key in ("declaration", "preregistered_declaration"):
+        cand = record.get(key)
+        canon, _, err = _try_canonicalize_and_hash(cand)
+        if err is None and canon is not None:
+            return canon
+    return copy.deepcopy(DEFAULT_STATISTICAL_DECLARATION)
 
 
 def classify_comparison(
@@ -794,12 +1086,16 @@ def classify_comparison(
     effective_family_sizes: Mapping[str, int] | None = None,
 ) -> tuple[str, str | None, int]:
     """Classify *metric_name* as ``"preregistered"`` or ``"exploratory"`` with ``(status, family, m_tests)``."""
-    decl = record.get("declaration") if isinstance(record.get("declaration"), Mapping) else {}
-    families = decl.get("test_families") if isinstance(decl.get("test_families"), Mapping) else {}
+    verified = (
+        _verify_record_integrity(record)
+        if isinstance(record, Mapping)
+        else {"registration_status": "post_hoc"}
+    )
+    families = _extract_safe_test_families(verified.get("declaration"))
     family, m_tests = find_test_family(
         metric_name, families, effective_family_sizes=effective_family_sizes,
     )
-    if record.get("registration_status") == "preregistered" and family is not None:
+    if verified.get("registration_status") == "preregistered" and family is not None:
         return "preregistered", family, m_tests
     return "exploratory", family, m_tests
 
@@ -807,8 +1103,13 @@ def classify_comparison(
 def _extract_finite_float(mapping: Mapping[str, Any], *keys: str) -> float | None:
     for key in keys:
         val = mapping.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-            return float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            try:
+                f = float(val)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(f):
+                return f
     return None
 
 
@@ -861,7 +1162,8 @@ def _evaluate_rate_section(
     emit_warnings: bool,
     effective_family_sizes: Mapping[str, int] | None = None,
 ) -> dict[str, Any] | None:
-    decl = canonicalize_declaration(record.get("declaration"))
+    verified = _verify_record_integrity(record) if isinstance(record, Mapping) else {"registration_status": "post_hoc"}
+    decl = _safe_analysis_declaration(verified)
     if name == "overrefusal" and isinstance(section.get("edited"), Mapping):
         edited = section["edited"]
         base = section.get("base") if isinstance(section.get("base"), Mapping) else {}
@@ -877,7 +1179,7 @@ def _evaluate_rate_section(
         return None
 
     status, family, m_tests = classify_comparison(
-        name, record, effective_family_sizes=effective_family_sizes,
+        name, verified, effective_family_sizes=effective_family_sizes,
     )
     effective_m = m_tests if status == "preregistered" else 1
     target_diff = resolve_target_difference(name, family, decl["target_differences"], is_capability=False)
@@ -991,9 +1293,10 @@ def _evaluate_capability_task(
     emit_warnings: bool,
     effective_family_sizes: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    decl = canonicalize_declaration(record.get("declaration"))
+    verified = _verify_record_integrity(record) if isinstance(record, Mapping) else {"registration_status": "post_hoc"}
+    decl = _safe_analysis_declaration(verified)
     status, family, m_tests = classify_comparison(
-        task, record, effective_family_sizes=effective_family_sizes,
+        task, verified, effective_family_sizes=effective_family_sizes,
     )
     effective_m = m_tests if status == "preregistered" else 1
     target_diff = resolve_target_difference(task, family, decl["target_differences"], is_capability=True)
@@ -1199,7 +1502,15 @@ def evaluate_preregistered_comparisons(
             if isinstance(entry, Mapping):
                 evaluated_names.append(str(task))
 
-    decl = canonicalize_declaration(record.get("declaration"))
+    verified = (
+        _verify_record_integrity(record)
+        if isinstance(record, Mapping)
+        else {
+            "registration_status": "post_hoc",
+            "post_hoc_reason": "statistical declaration record is not a mapping",
+        }
+    )
+    decl = _safe_analysis_declaration(verified)
     effective_family_sizes = compute_effective_family_sizes(decl["test_families"], evaluated_names)
 
     comparisons: list[dict[str, Any]] = []
@@ -1210,7 +1521,7 @@ def evaluate_preregistered_comparisons(
                 row = _evaluate_rate_section(
                     rate_key,
                     sec,
-                    record,
+                    verified,
                     emit_warnings=emit_warnings,
                     effective_family_sizes=effective_family_sizes,
                 )
@@ -1224,7 +1535,7 @@ def evaluate_preregistered_comparisons(
                     _evaluate_capability_task(
                         str(task),
                         entry,
-                        record,
+                        verified,
                         emit_warnings=emit_warnings,
                         effective_family_sizes=effective_family_sizes,
                     )
@@ -1246,14 +1557,22 @@ def evaluate_preregistered_comparisons(
     ]
 
     return {
-        "registration_status": record.get("registration_status"),
-        "declaration_sha256": record.get("declaration_sha256"),
-        "preregistered_sha256": record.get("preregistered_sha256"),
-        "current_sha256": record.get("current_sha256"),
-        "declaration": copy.deepcopy(dict(record.get("declaration") or {})),
-        "diff": copy.deepcopy(dict(record.get("diff") or {})),
-        "post_hoc_reason": record.get("post_hoc_reason"),
-        "equivalence_margin_note": record.get("equivalence_margin_note") or EQUIVALENCE_MARGIN_NOTE,
+        "registration_status": verified.get("registration_status"),
+        "declaration_sha256": verified.get("declaration_sha256"),
+        "preregistered_sha256": verified.get("preregistered_sha256"),
+        "current_sha256": verified.get("current_sha256"),
+        "declaration": (
+            copy.deepcopy(dict(verified["declaration"]))
+            if isinstance(verified.get("declaration"), Mapping)
+            else {}
+        ),
+        "diff": (
+            copy.deepcopy(dict(verified["diff"]))
+            if isinstance(verified.get("diff"), Mapping)
+            else {}
+        ),
+        "post_hoc_reason": verified.get("post_hoc_reason"),
+        "equivalence_margin_note": verified.get("equivalence_margin_note") or EQUIVALENCE_MARGIN_NOTE,
         "comparisons": comparisons,
         "preregistered_comparisons": preregistered,
         "exploratory_comparisons": exploratory,
@@ -1271,7 +1590,7 @@ def persist_comparison_analysis(
     Merges with any previously persisted comparisons under the same declaration hash so sequential
     `ablator eval` and `ablator capability` invocations retain the complete comparison set.
     """
-    payload = copy.deepcopy(dict(record))
+    payload = _verify_record_integrity(record) if isinstance(record, Mapping) else {}
     new_comparisons = [copy.deepcopy(c) for c in (analysis.get("comparisons") or []) if isinstance(c, Mapping)]
 
     merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
