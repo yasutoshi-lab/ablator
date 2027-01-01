@@ -10637,7 +10637,10 @@ def _eval_analytics(
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    f = float(value)
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
     return f if math.isfinite(f) else None
 
 

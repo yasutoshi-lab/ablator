@@ -73,7 +73,10 @@ def _utc_now_iso() -> str:
 def _finite_positive(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)")
-    f = float(value)
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)") from exc
     if not math.isfinite(f) or f <= 0.0:
         raise ValueError(f"{name} must be a finite positive number, got {value!r} (issue #951)")
     return f
@@ -132,7 +135,7 @@ def _merge_and_validate_declaration(
         if "equivalence_margins" in unwrapped and unwrapped["equivalence_margins"] is not None:
             em_raw = unwrapped["equivalence_margins"]
             if isinstance(em_raw, (int, float)) and not isinstance(em_raw, bool):
-                merged["equivalence_margins"] = {**merged["equivalence_margins"], "default": float(em_raw)}
+                merged["equivalence_margins"] = {**merged["equivalence_margins"], "default": em_raw}
             elif isinstance(em_raw, Mapping):
                 merged["equivalence_margins"] = {**merged["equivalence_margins"], **dict(em_raw)}
             else:
@@ -330,7 +333,7 @@ def parse_target_diff_overrides(specs: Sequence[str] | str | None) -> dict[str, 
                 raise ValueError(f"empty metric name in --declare-target-diff entry {tok!r}")
             try:
                 val = float(v_str.strip())
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid numeric value in --declare-target-diff {tok!r}") from exc
             out[key] = _finite_positive(val, f"--declare-target-diff[{key!r}]")
     return out
@@ -360,7 +363,7 @@ def parse_equivalence_margin_overrides(specs: Sequence[str] | str | None) -> dic
             if "=" not in tok:
                 try:
                     val = float(tok)
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     raise ValueError(
                         f"invalid --declare-equivalence-margin entry {tok!r}; expected float or task=value"
                     ) from exc
@@ -372,7 +375,7 @@ def parse_equivalence_margin_overrides(specs: Sequence[str] | str | None) -> dic
                 raise ValueError(f"empty task name in --declare-equivalence-margin entry {tok!r}")
             try:
                 val = float(v_str.strip())
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid numeric value in --declare-equivalence-margin {tok!r}") from exc
             out[key] = _finite_positive(val, f"--declare-equivalence-margin[{key!r}]")
     return out
@@ -539,7 +542,7 @@ def _try_canonicalize_and_hash(decl: Any) -> tuple[dict[str, Any] | None, str | 
         canonical = canonicalize_declaration(decl)
         sha = declaration_sha256(canonical)
         return canonical, sha, None
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         return None, None, str(exc)
 
 
@@ -627,11 +630,7 @@ def load_pinned_declaration(
     manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Load and verify the persisted statistical declaration from manifest and/or `eval/statistical_declaration.json`."""
-    m_present = (
-        isinstance(manifest, Mapping)
-        and "statistical_declaration" in manifest
-        and manifest.get("statistical_declaration") is not None
-    )
+    m_present = isinstance(manifest, Mapping) and "statistical_declaration" in manifest
     m_rec: dict[str, Any] | None = None
     m_corrupted = False
     if m_present:
@@ -1014,7 +1013,10 @@ def resolve_target_difference(
     """Resolve declared target difference for *metric_name* (metric -> base -> family -> 'capability' -> None)."""
     norm = str(metric_name or "").strip().lower()
     base = _base_metric_name(norm)
-    lower_map = {k.strip().lower(): float(v) for k, v in target_differences.items()}
+    lower_map = {
+        k.strip().lower(): _finite_positive(v, f"target_differences[{k!r}]")
+        for k, v in target_differences.items()
+    }
     if norm in lower_map:
         return lower_map[norm]
     if base in lower_map:
@@ -1036,16 +1038,17 @@ def resolve_equivalence_margin(
     for k, v in equivalence_margins.items():
         k_low = k.strip().lower()
         if k_low == norm or k_low == base:
-            return float(v)
+            return _finite_positive(v, f"equivalence_margins[{k!r}]")
     for k, v in equivalence_margins.items():
         pat = k.strip().lower()
         if _is_wildcard(pat) and (fnmatch.fnmatchcase(norm, pat) or fnmatch.fnmatchcase(base, pat)):
-            return float(v)
-    return float(
+            return _finite_positive(v, f"equivalence_margins[{k!r}]")
+    return _finite_positive(
         equivalence_margins.get(
             "default",
             DEFAULT_STATISTICAL_DECLARATION["equivalence_margins"]["default"],
-        )
+        ),
+        "equivalence_margins['default']",
     )
 
 
@@ -1100,8 +1103,13 @@ def classify_comparison(
 def _extract_finite_float(mapping: Mapping[str, Any], *keys: str) -> float | None:
     for key in keys:
         val = mapping.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-            return float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            try:
+                f = float(val)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(f):
+                return f
     return None
 
 

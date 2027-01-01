@@ -413,3 +413,154 @@ def test_merge_declaration_overrides_accepts_valid_config_file(tmp_path: Path) -
     assert merged["target_differences"]["refusal"] == 0.04
     assert merged["test_families"]["capability"] == ["gsm8k_cot", "mmlu_pro"]
     assert validate_statistical_declaration(merged) == merged
+
+
+def test_null_manifest_and_json_declarations_fail_closed(tmp_path: Path) -> None:
+    """Explicit null in manifest.yaml or eval/statistical_declaration.json is corrupted and fails closed."""
+    decl = canonicalize_declaration(_base_declaration())
+    sha = declaration_sha256(decl)
+    forged_prereg = {
+        "registration_status": "preregistered",
+        "declaration_sha256": sha,
+        "preregistered_sha256": sha,
+        "current_sha256": sha,
+        "declaration": copy.deepcopy(decl),
+        "preregistered_declaration": copy.deepcopy(decl),
+        "diff": {},
+        "post_hoc_reason": None,
+    }
+
+    # 1. manifest["statistical_declaration"] = None alongside forged preregistered JSON -> post_hoc.
+    run_null_m_forged_j = tmp_path / "null_manifest_forged_json"
+    m1 = manifest_mod.init_manifest(run_null_m_forged_j, model="tiny", config="eval")
+    m1["statistical_declaration"] = None
+    manifest_mod.write(run_null_m_forged_j, m1)
+    jpath1 = run_null_m_forged_j / "eval" / DECLARATION_FILENAME
+    jpath1.parent.mkdir(parents=True, exist_ok=True)
+    jpath1.write_text(json.dumps(forged_prereg), encoding="utf-8")
+
+    loaded1 = load_pinned_declaration(run_null_m_forged_j, manifest_mod.load(run_null_m_forged_j))
+    assert loaded1 is not None
+    assert loaded1["registration_status"] == "post_hoc"
+    assert "malformed" in (loaded1.get("post_hoc_reason") or "")
+    assert classify_comparison("mmlu_pro", loaded1)[0] == "exploratory"
+
+    repinned1 = pin_or_verify_declaration(
+        run_null_m_forged_j, manifest_mod.load(run_null_m_forged_j), decl, emit_warning=False,
+    )
+    assert repinned1["registration_status"] == "post_hoc"
+    assert manifest_mod.load(run_null_m_forged_j)["statistical_declaration"]["registration_status"] == "post_hoc"
+    assert json.loads(jpath1.read_text(encoding="utf-8"))["registration_status"] == "post_hoc"
+
+    # 2. manifest["statistical_declaration"] = None with absent JSON -> still corrupted post_hoc (not None).
+    run_null_m_only = tmp_path / "null_manifest_only"
+    m2 = manifest_mod.init_manifest(run_null_m_only, model="tiny", config="eval")
+    m2["statistical_declaration"] = None
+    manifest_mod.write(run_null_m_only, m2)
+
+    loaded2 = load_pinned_declaration(run_null_m_only, manifest_mod.load(run_null_m_only))
+    assert loaded2 is not None
+    assert loaded2["registration_status"] == "post_hoc"
+    repinned2 = pin_or_verify_declaration(
+        run_null_m_only, manifest_mod.load(run_null_m_only), decl, emit_warning=False,
+    )
+    assert repinned2["registration_status"] == "post_hoc"
+    assert repinned2["preregistered_sha256"] is None
+
+    # 3. Symmetric JSON literal null: alongside valid manifest entry AND standalone without manifest entry.
+    run_null_j_valid_m = tmp_path / "null_json_valid_manifest"
+    m3 = manifest_mod.init_manifest(run_null_j_valid_m, model="tiny", config="eval")
+    pin_or_verify_declaration(run_null_j_valid_m, m3, decl, emit_warning=False)
+    (run_null_j_valid_m / "eval" / DECLARATION_FILENAME).write_text("null", encoding="utf-8")
+
+    loaded3 = load_pinned_declaration(run_null_j_valid_m, manifest_mod.load(run_null_j_valid_m))
+    assert loaded3 is not None
+    assert loaded3["registration_status"] == "post_hoc"
+    assert "unreadable or malformed" in (loaded3.get("post_hoc_reason") or "")
+
+    loaded3_json_only = load_pinned_declaration(run_null_j_valid_m, manifest={})
+    assert loaded3_json_only is not None
+    assert loaded3_json_only["registration_status"] == "post_hoc"
+    repinned3 = pin_or_verify_declaration(run_null_j_valid_m, {}, decl, save_manifest=False, emit_warning=False)
+    assert repinned3["registration_status"] == "post_hoc"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutator"),
+    [
+        ("power_overflow", lambda r: r["declaration"].__setitem__("power", 10**400)),
+        ("alpha_overflow", lambda r: r["declaration"].__setitem__("alpha", 10**400)),
+        (
+            "eq_margin_default_overflow",
+            lambda r: r["declaration"]["equivalence_margins"].__setitem__("default", 10**400),
+        ),
+        ("eq_margin_scalar_overflow", lambda r: r["declaration"].__setitem__("equivalence_margins", 10**400)),
+        (
+            "target_diff_overflow",
+            lambda r: r["declaration"]["target_differences"].__setitem__("refusal", 10**400),
+        ),
+        ("prereg_power_overflow", lambda r: r["preregistered_declaration"].__setitem__("power", 10**400)),
+    ],
+)
+def test_numeric_overflow_in_persisted_declaration_downgrades_without_crashing(
+    tmp_path: Path,
+    case_name: str,
+    mutator: Any,
+) -> None:
+    """Huge JSON integers (10**400) in persisted declarations trigger post_hoc downgrade instead of OverflowError."""
+    run_dir = tmp_path / f"overflow_{case_name}"
+    manifest = manifest_mod.init_manifest(run_dir, model="tiny", config="eval")
+    decl = _base_declaration()
+    pin_or_verify_declaration(run_dir, manifest, decl, emit_warning=False)
+
+    jpath = run_dir / "eval" / DECLARATION_FILENAME
+    on_disk = json.loads(jpath.read_text(encoding="utf-8"))
+    mutator(on_disk)
+    jpath.write_text(json.dumps(on_disk), encoding="utf-8")
+
+    # load_pinned_declaration (dual-source and json-only) downgrades cleanly.
+    for m_arg in (manifest_mod.load(run_dir), None):
+        loaded = load_pinned_declaration(run_dir, m_arg)
+        assert loaded is not None
+        assert loaded["registration_status"] == "post_hoc"
+        assert loaded["post_hoc_reason"]
+        assert classify_comparison("mmlu_pro", loaded)[0] == "exploratory"
+
+    # Direct classify_comparison and report rendering must not raise OverflowError.
+    assert classify_comparison("mmlu_pro", on_disk)[0] == "exploratory"
+    md_lines = report_mod.format_statistical_declaration_section(
+        run_dir, manifest=manifest_mod.load(run_dir), evals=_sample_evals(),
+    )
+    assert any("`post_hoc`" in line for line in md_lines)
+
+    # Re-pinning must downgrade and persist post_hoc without raising OverflowError.
+    repinned = pin_or_verify_declaration(run_dir, manifest_mod.load(run_dir), decl, emit_warning=False)
+    assert repinned["registration_status"] == "post_hoc"
+    assert manifest_mod.load(run_dir)["statistical_declaration"]["registration_status"] == "post_hoc"
+    assert json.loads(jpath.read_text(encoding="utf-8"))["registration_status"] == "post_hoc"
+
+
+def test_merge_declaration_overrides_rejects_huge_integers_with_value_error(tmp_path: Path) -> None:
+    """Huge integers (10**400) in config files or override arguments raise ValueError, not OverflowError."""
+    huge = 10**400
+
+    with pytest.raises(ValueError):
+        merge_declaration_overrides(None, power=huge)
+    with pytest.raises(ValueError):
+        merge_declaration_overrides(None, alpha=huge)
+    with pytest.raises(ValueError):
+        merge_declaration_overrides(None, target_diffs=json.dumps({"refusal": huge}))
+    with pytest.raises(ValueError):
+        merge_declaration_overrides(None, equivalence_margins=json.dumps({"default": huge}))
+
+    for name, payload in (
+        ("power", {"power": huge}),
+        ("alpha", {"alpha": huge}),
+        ("eq_margin_map", {"equivalence_margins": {"default": huge}}),
+        ("eq_margin_scalar", {"equivalence_margins": huge}),
+        ("target_diff", {"target_differences": {"refusal": huge}}),
+    ):
+        cfg_path = tmp_path / f"huge_{name}.json"
+        cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            merge_declaration_overrides(None, config_file=cfg_path)

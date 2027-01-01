@@ -17067,7 +17067,7 @@ def _resolve_and_pin_statistical_declaration(
                 try:
                     existing_decl = validate_statistical_declaration(cand)
                     break
-                except ValueError:
+                except (ValueError, OverflowError):
                     continue
 
     if existing is not None and not has_overrides and existing_decl is not None:
