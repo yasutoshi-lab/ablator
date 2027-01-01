@@ -36,7 +36,15 @@ from typing import Any
 import yaml
 
 from . import hub_card
-from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
+from .artifacts import (
+    _is_safe_shard_name,
+    expected_sizes,
+    failed_write_after_record,
+    hash_comparison,
+    hash_file,
+    stale_artifact_reason,
+    verify_artifact,
+)
 from .report import (
     CRITERION_BY_SECTION,
     EVALUATED_SIDE,
@@ -1179,34 +1187,102 @@ def _gguf_dir_for_publish(run_dir: Path) -> tuple[Path | None, bool]:
     """Return `(dir_path, is_dedicated_gguf_dir)` for GGUF publishing.
 
     Prefers `<run_dir>/artifacts-gguf` (where `ablator export --gguf` writes quantized files), falling back to
-    `<run_dir>/artifacts` if `.gguf` files live directly inside it.
+    `<run_dir>/artifacts` if `.gguf` files live directly inside it. Preserves symlinked `artifacts-gguf` dirs and
+    symlinked `.gguf` entries so callers fail closed instead of silently skipping them (issue #1503).
     """
     gguf_dir = run_dir / "artifacts-gguf"
-    if gguf_dir.is_dir() and any(p.is_file() and p.suffix.lower() == ".gguf" for p in gguf_dir.iterdir()):
+    if gguf_dir.is_symlink():
+        return gguf_dir, True
+    if gguf_dir.is_dir() and any(
+        (p.is_file() or p.is_symlink()) and p.suffix.lower() == ".gguf"
+        for p in gguf_dir.iterdir()
+    ):
         return gguf_dir, True
     art_dir = run_dir / "artifacts"
-    if art_dir.is_dir() and any(p.is_file() and p.suffix.lower() == ".gguf" for p in art_dir.iterdir()):
+    if art_dir.is_dir() and any(
+        (p.is_file() or p.is_symlink()) and p.suffix.lower() == ".gguf"
+        for p in art_dir.iterdir()
+    ):
         return art_dir, False
     return None, False
 
 
-def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, gguf: bool = False) -> dict[str, Any]:
-    """The content the save wrote, read against the record (issue #150, #26, #148).
+def _bf16_freshness_error(manifest: dict, path: Path) -> dict[str, Any] | None:
+    """Fail closed when a failed write or subsequent unsaved edit invalidated `artifacts/` (issues #254, #386, #1503)."""
+    failed_write = failed_write_after_record(manifest)
+    if failed_write:
+        return {
+            "read_as": (
+                f"the last {failed_write.get('event')} into artifacts/ failed "
+                f"(status {failed_write.get('status')}), so the artifact cannot be published"
+            ),
+            "path": str(path),
+            "failed_write": failed_write,
+            "passed": False,
+            "could_not_read": False,
+        }
+    stale = stale_artifact_reason(manifest)
+    if stale:
+        return {
+            "read_as": stale,
+            "path": str(path),
+            "stale_artifact": True,
+            "passed": False,
+            "could_not_read": False,
+        }
+    return None
 
-    When `gguf=True`, verifies GGUF files against recorded SHA256 hashes, checks that no subsequent edit/save/export
-    superseded the GGUF export, checks source BF16 digest and arm attribution, and refuses unknown or tampered files.
+
+def _latest_gguf_export_event(events: list[dict]) -> tuple[int | None, dict[str, Any] | None]:
+    """Locate the latest non-skipped `export-gguf` event and fail closed if it did not succeed (issue #1503)."""
+    latest_at = next(
+        (pos for pos in range(len(events) - 1, -1, -1)
+         if events[pos].get("event") == "export-gguf"
+         and events[pos].get("status") not in ("skipped", "refused")),
+        None,
+    )
+    if latest_at is None:
+        return None, None
+    latest = events[latest_at]
+    if latest.get("status") != "ok":
+        return latest_at, {
+            "read_as": (
+                f"the last export-gguf failed (status {latest.get('status')}), "
+                "so artifacts-gguf cannot be published"
+            ),
+            "failed_export_gguf": latest,
+            "passed": False,
+            "could_not_read": False,
+        }
+    return latest_at, None
+
+
+def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, gguf: bool = False) -> dict[str, Any]:
+    """The content the save wrote, read against the record (issue #150, #26, #148, #1503).
+
+    Verifies that no subsequent unsaved edit or failed write invalidated the recorded artifact. When `gguf=True`,
+    verifies GGUF files against recorded SHA256 hashes, checks that no subsequent failed `export-gguf` or later
+    edit/save/export superseded the GGUF export, checks source BF16 digest and arm attribution, and refuses
+    symlinked, unknown, or tampered files.
     """
     if gguf:
         gguf_dir, dedicated = _gguf_dir_for_publish(run_dir)
         if gguf_dir is None:
             return {"read_as": "the run wrote no GGUF artifact to read", "passed": False, "could_not_read": True}
+        if gguf_dir.is_symlink():
+            return {
+                "read_as": f"the GGUF artifact directory ({gguf_dir.name}) is an unsafe symlink and cannot be published",
+                "path": str(gguf_dir),
+                "ok": False,
+                "unsafe_symlinks": [gguf_dir.name],
+                "passed": False,
+                "could_not_read": False,
+            }
         events = manifest.get("events", []) or []
         if dedicated:
-            gguf_at = next(
-                (pos for pos in range(len(events) - 1, -1, -1)
-                 if events[pos].get("event") == "export-gguf" and events[pos].get("status") == "ok"),
-                None,
-            )
+            gguf_at, gguf_err = _latest_gguf_export_event(events)
+            if gguf_err is not None:
+                return {**gguf_err, "path": str(gguf_dir)}
             if gguf_at is None:
                 return {"read_as": "no successful export-gguf event to verify artifacts-gguf",
                         "path": str(gguf_dir), "passed": False, "could_not_read": True}
@@ -1219,6 +1295,9 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
                 ):
                     return {"read_as": "the GGUF export predates a later edit or BF16 save/export",
                             "path": str(gguf_dir), "passed": False, "could_not_read": False}
+            freshness_err = _bf16_freshness_error(manifest, gguf_dir)
+            if freshness_err is not None:
+                return freshness_err
             gguf_details = events[gguf_at].get("details") or {}
             recorded = gguf_details.get("hashes") or {}
             if not recorded:
@@ -1233,24 +1312,47 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
             if recorded_digest is not None and current_digest is not None and recorded_digest != current_digest:
                 return {"read_as": "the GGUF export was converted from a different BF16 artifact than the current one",
                         "path": str(gguf_dir), "passed": False, "could_not_read": False}
-            if (run_dir / "artifacts").is_dir():
+            bf16_dir = run_dir / "artifacts"
+            if bf16_dir.is_dir() or bf16_dir.is_symlink():
                 bf16_check = artifact_check(run_dir, manifest, arm, gguf=False)
                 if not bf16_check["passed"]:
                     return {"read_as": f"underlying BF16 artifact check failed: {bf16_check['read_as']}",
                             "path": str(gguf_dir), "bf16_check": bf16_check,
                             "passed": False, "could_not_read": bf16_check["could_not_read"]}
-            disk_files = sorted(p for p in gguf_dir.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+            unsafe_symlinks = sorted({
+                *(p.name for p in gguf_dir.iterdir() if p.is_symlink() and p.suffix.lower() == ".gguf"),
+                *(name for name in recorded if _is_safe_shard_name(name) and (gguf_dir / name).is_symlink()),
+            })
+            if unsafe_symlinks:
+                return {
+                    "read_as": (
+                        "the GGUF directory contains symlinked .gguf file(s) and cannot be published: "
+                        + ", ".join(unsafe_symlinks)
+                    ),
+                    "path": str(gguf_dir),
+                    "ok": False,
+                    "unsafe_symlinks": unsafe_symlinks,
+                    "edit_check": edit_check,
+                    "passed": False,
+                    "could_not_read": False,
+                }
+            disk_files = sorted(
+                p for p in gguf_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gguf"
+            )
             sizes = {p.name: p.stat().st_size for p in disk_files}
             empty = [name for name, sz in sizes.items() if sz == 0]
             unnamed = sorted(p.name for p in disk_files if p.name not in recorded)
             actual_hashes = {
                 name: hash_file(gguf_dir / name)
                 for name in sorted(recorded)
-                if (gguf_dir / name).is_file()
+                if _is_safe_shard_name(name)
+                and (gguf_dir / name).is_file()
+                and not (gguf_dir / name).is_symlink()
             }
             comparison = hash_comparison(recorded, actual_hashes, {"read_from": str(gguf_dir)})
             comparison["not_named_by_the_record"] = unnamed
-            missing = sorted(name for name in recorded if not (gguf_dir / name).is_file())
+            missing = sorted(name for name in recorded if name not in actual_hashes)
             holds = bool(
                 disk_files and not empty and not missing and not unnamed
                 and comparison.get("compared") and not comparison.get("different")
@@ -1263,11 +1365,15 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
                           else "the GGUF artifact does not match the recorded export")
                 ),
                 "path": str(gguf_dir), "ok": holds, "empty": empty, "missing": missing,
-                "sizes": sizes, "hashes": comparison, "files_the_record_did_not_name": unnamed,
+                "unsafe_symlinks": [], "sizes": sizes, "hashes": comparison,
+                "files_the_record_did_not_name": unnamed,
                 "edit_check": edit_check, "passed": holds,
                 "could_not_read": not comparison.get("compared"),
             }
         # Fallback: `.gguf` files stored directly inside `<run_dir>/artifacts` (separate from Transformers checkpoint check).
+        freshness_err = _bf16_freshness_error(manifest, gguf_dir)
+        if freshness_err is not None:
+            return freshness_err
         at = next((pos for pos in range(len(events) - 1, -1, -1)
                    if events[pos].get("event") in ("save", "export") and events[pos].get("status") == "ok"
                    and (events[pos].get("details") or {}).get("format") != "adapter"), None)
@@ -1280,18 +1386,37 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
         if not edit_check["matched"]:
             return {"read_as": edit_check["read_as"], "path": str(gguf_dir), "edit_check": edit_check,
                     "passed": False, "could_not_read": edit_check["could_not_read"]}
-        disk_files = sorted(p for p in gguf_dir.iterdir() if p.is_file())
+        unsafe_symlinks = sorted({
+            *(p.name for p in gguf_dir.iterdir() if p.is_symlink()),
+            *(name for name in recorded if _is_safe_shard_name(name) and (gguf_dir / name).is_symlink()),
+        })
+        if unsafe_symlinks:
+            return {
+                "read_as": (
+                    "the GGUF artifact directory contains symlink(s) and cannot be published: "
+                    + ", ".join(unsafe_symlinks)
+                ),
+                "path": str(gguf_dir),
+                "ok": False,
+                "unsafe_symlinks": unsafe_symlinks,
+                "edit_check": edit_check,
+                "passed": False,
+                "could_not_read": False,
+            }
+        disk_files = sorted(p for p in gguf_dir.iterdir() if p.is_file() and not p.is_symlink())
         sizes = {p.name: p.stat().st_size for p in disk_files}
         empty = [name for name, sz in sizes.items() if sz == 0]
         unnamed = sorted(p.name for p in disk_files if p.name not in recorded)
         actual_hashes = {
             name: hash_file(gguf_dir / name)
             for name in sorted(recorded)
-            if (gguf_dir / name).is_file()
+            if _is_safe_shard_name(name)
+            and (gguf_dir / name).is_file()
+            and not (gguf_dir / name).is_symlink()
         }
         comparison = hash_comparison(recorded, actual_hashes, {"read_from": str(gguf_dir)})
         comparison["not_named_by_the_record"] = unnamed
-        missing = sorted(name for name in recorded if not (gguf_dir / name).is_file())
+        missing = sorted(name for name in recorded if name not in actual_hashes)
         has_gguf = any(p.suffix.lower() == ".gguf" for p in disk_files)
         holds = bool(
             has_gguf and not empty and not missing and not unnamed
@@ -1305,14 +1430,18 @@ def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, ggu
                       else "the GGUF artifact is not complete as this call read it")
             ),
             "path": str(gguf_dir), "ok": holds, "empty": empty, "missing": missing,
-            "sizes": sizes, "hashes": comparison, "files_the_record_did_not_name": unnamed,
+            "unsafe_symlinks": [], "sizes": sizes, "hashes": comparison,
+            "files_the_record_did_not_name": unnamed,
             "edit_check": edit_check, "passed": holds,
             "could_not_read": not comparison.get("compared"),
         }
 
     artifacts = run_dir / "artifacts"
-    if not artifacts.exists():
+    if not artifacts.exists() and not artifacts.is_symlink():
         return {"read_as": "the run wrote no artifact to read", "passed": False, "could_not_read": True}
+    freshness_err = _bf16_freshness_error(manifest, artifacts)
+    if freshness_err is not None:
+        return freshness_err
     events = manifest.get("events", []) or []
     at = next((pos for pos in range(len(events) - 1, -1, -1)
                if events[pos].get("event") in ("save", "export") and events[pos].get("status") == "ok"
@@ -1401,14 +1530,12 @@ def _gguf_export_event_status(
     """Validate the latest `export-gguf` event's freshness, arm attribution, and source BF16 digest.
 
     Returns `(event, error_dict)`. When `error_dict` is not None, the export event could not be attributed
-    or was superseded by a later edit/save/export.
+    or was superseded by a later edit/save/export or failed write.
     """
     events = manifest.get("events", []) or []
-    gguf_at = next(
-        (pos for pos in range(len(events) - 1, -1, -1)
-         if events[pos].get("event") == "export-gguf" and events[pos].get("status") == "ok"),
-        None,
-    )
+    gguf_at, gguf_err = _latest_gguf_export_event(events)
+    if gguf_err is not None:
+        return None, gguf_err
     if gguf_at is None:
         if require_event:
             return None, {
@@ -1416,6 +1543,10 @@ def _gguf_export_event_status(
                 "passed": False,
                 "could_not_read": True,
             }
+        freshness_err = _bf16_freshness_error(manifest, Path("artifacts"))
+        if freshness_err is not None:
+            freshness_err.pop("path", None)
+            return None, freshness_err
         return None, None
     for later in events[gguf_at + 1:]:
         if _applied_edit(later, None) or (
@@ -1428,6 +1559,10 @@ def _gguf_export_event_status(
                 "passed": False,
                 "could_not_read": False,
             }
+    freshness_err = _bf16_freshness_error(manifest, Path("artifacts-gguf"))
+    if freshness_err is not None:
+        freshness_err.pop("path", None)
+        return None, freshness_err
     edit_check = artifact_edit_check(events, gguf_at, arm)
     if not edit_check["matched"]:
         return None, {
@@ -1466,9 +1601,14 @@ def _lookup_gguf_level_entry(levels_map: dict[str, Any], gguf_file: Path, level_
 
 
 def _gguf_files_to_publish(gguf_dir: Path, manifest: dict) -> list[Path]:
-    """Return the `.gguf` files in `gguf_dir` that will be uploaded after applying `publication_exclusions`."""
+    """Return the non-symlink `.gguf` files in `gguf_dir` that will be uploaded after applying `publication_exclusions`."""
+    if gguf_dir.is_symlink() or not gguf_dir.is_dir():
+        return []
     exclusions = hub_card.publication_exclusions(manifest)
-    files = sorted(p for p in gguf_dir.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+    files = sorted(
+        p for p in gguf_dir.iterdir()
+        if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gguf"
+    )
     if not exclusions:
         return files
     return [
@@ -3518,10 +3658,10 @@ def generate_run_readme(
             return None
 
     artifact_weights: dict[str, str] = {}
-    if gguf_run and gguf_dir is not None and dedicated_gguf:
+    if gguf_run and gguf_dir is not None and dedicated_gguf and not gguf_dir.is_symlink():
         artifact_weights = {
             p.name: "" for p in sorted(gguf_dir.iterdir())
-            if p.is_file() and p.suffix.lower() == ".gguf"
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gguf"
         }
     else:
         if artifacts_dir.is_dir():
@@ -3779,8 +3919,22 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         if source_dir is None:
             return {"refused": True, "reason": f"the run has no GGUF artifacts under {run_dir / 'artifacts-gguf'} or "
                                                f"{run_dir / 'artifacts'}, so there is nothing to publish"}
+        if source_dir.is_symlink() or not source_dir.is_dir():
+            return {"refused": True, "reason": f"refusing to publish through symlinked GGUF directory {source_dir}"}
+        symlinked_gguf = sorted(
+            p.name for p in source_dir.iterdir()
+            if p.is_symlink() and p.suffix.lower() == ".gguf"
+        )
+        if symlinked_gguf:
+            return {
+                "refused": True,
+                "reason": f"refusing to publish symlinked GGUF file(s): {', '.join(symlinked_gguf)}",
+                "unsafe_symlinks": symlinked_gguf,
+            }
     else:
         source_dir = run_dir / "artifacts"
+        if source_dir.is_symlink():
+            return {"refused": True, "reason": f"refusing to publish through symlinked artifacts dir at {source_dir}"}
         if not source_dir.is_dir():
             return {"refused": True, "reason": f"the run has no artifacts dir at {source_dir}, so there is "
                                                "nothing to publish"}
@@ -3818,14 +3972,22 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         rel for rel, _ in excluded_entries
         if hub_card.is_standard_model_artifact(rel)
     ]
-    had_weights = any(rel.endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in all_artifact_entries)
-    has_weights = any(rel.endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in file_entries)
+    had_weights = any(rel.lower().endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in all_artifact_entries)
+    has_weights = any(rel.lower().endswith(hub_card.WEIGHT_SUFFIXES) for rel, _ in file_entries)
     if required_excluded or (had_weights and not has_weights):
         excluded_names = sorted(set(required_excluded) or {rel for rel, _ in excluded_entries})
         return {
             "refused": True,
             "reason": f"publication_exclusions would omit required model artifact(s): {', '.join(excluded_names)}",
             "excluded_required_artifacts": excluded_names,
+        }
+    if not has_weights:
+        return {
+            "refused": True,
+            "reason": (
+                f"no publishable {'GGUF ' if gguf else ''}weight files found under {source_dir}, "
+                "so refusing to publish a 0-weight repository"
+            ),
         }
     artifact_hashes = {rel: hash_file(full) for rel, full in file_entries}
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
@@ -3874,9 +4036,15 @@ GGUF_SUFFIX = "-GGUF"
 def has_gguf_artifacts(run_dir: Path, manifest: dict | None = None) -> bool:
     """Whether `artifacts/` holds a GGUF-only payload (without BF16 `.safetensors`/`.bin` weights)."""
     artifacts_dir = run_dir / "artifacts"
-    if artifacts_dir.is_dir():
-        has_gguf = any(p.is_file() and p.suffix.lower() == ".gguf" for p in artifacts_dir.iterdir())
-        has_bf16 = any(p.is_file() and p.suffix.lower() in (".safetensors", ".bin") for p in artifacts_dir.iterdir())
+    if artifacts_dir.is_dir() and not artifacts_dir.is_symlink():
+        has_gguf = any(
+            p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gguf"
+            for p in artifacts_dir.iterdir()
+        )
+        has_bf16 = any(
+            p.is_file() and not p.is_symlink() and p.suffix.lower() in (".safetensors", ".bin")
+            for p in artifacts_dir.iterdir()
+        )
         return has_gguf and not has_bf16
     if isinstance(manifest, dict):
         for event in reversed(manifest.get("events") or []):

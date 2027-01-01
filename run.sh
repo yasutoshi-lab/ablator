@@ -33,7 +33,9 @@ Phases, in pipeline order:
   [4] eval         retention, KL, divergence, over-refusal and degeneration checks
   [5] export       BF16 export, and GGUF with --gguf
   [6] report       aggregation, graphs, REPORT.md and README.md under <run-dir>/reports/
-  [7] publish      private HuggingFace upload (<account>/<model>-Abliterated); safely skips if unauthenticated
+  [7] publish      private HuggingFace upload (<account>/<model>-Abliterated, or -GGUF with --gguf);
+                   uses --auto-private by default (safely skips if unauthenticated), omitted when
+                   --publish-args sets --public, --repo, --agreement-floor, or --gguf
 
 Phase selection (names or numbers; --only cannot be combined with --until or --from):
   --until <phase>           run from the top through that phase
@@ -131,7 +133,7 @@ Process-wide RAM limit (Linux cgroup v2, issue #1488):
                             (on by default in run.sh; affects provenance, extract, edit, eval, export; issues #1387, #1389)
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
-  --gguf                    export
+  --gguf                    export and publish (passes --gguf to both [5] export and [7] publish)
   --out <dir>               report (default <run-dir>/reports)
   --no-publish              skip the default [7] publish phase (private HF upload)
   --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
@@ -2417,8 +2419,15 @@ build_command() {
     cmd+=(--from-run "$RUN_DIR" --out "$OUT")
   elif [ "$phase" = publish ]; then
     cmd+=(--run-dir "$RUN_DIR")
-    if ! extra_names_flag publish --public && ! extra_names_flag publish --auto-private; then
+    if ! extra_names_flag publish --public \
+        && ! extra_names_flag publish --auto-private \
+        && ! extra_names_flag publish --repo \
+        && ! extra_names_flag publish --agreement-floor \
+        && ! extra_names_flag publish --gguf; then
       cmd+=(--auto-private)
+    fi
+    if [ "$GGUF" = 1 ] && ! extra_names_flag publish --gguf; then
+      cmd+=(--gguf)
     fi
   else
     [ -z "$MODEL" ] || cmd+=(--model "$MODEL")
@@ -2427,7 +2436,7 @@ build_command() {
       extract) cmd+=(--seed "$SEED" --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank "$RANK") ;;
       edit) cmd+=(--save --seed "$SEED" --rank "$RANK") ;;
       eval) cmd+=(--suite "$SUITE" --benign-set "$BENIGN_SET") ;;
-      export) [ "$GGUF" = 1 ] && cmd+=(--gguf) ;;
+      export) [ "$GGUF" = 1 ] && ! extra_names_flag export --gguf && cmd+=(--gguf) ;;
     esac
     # Every phase here loads the model: provenance loads it whole to read its weights and its template, so
     # --device goes to each of them (issue #279). edit and eval load a base and an edited copy, so

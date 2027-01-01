@@ -14,7 +14,7 @@ Hugging Face Hub への公開は一度実行すると取り消しが困難です
 |---|---|---|
 | `eval_decision` | マニフェストの基準（`criteria`）に対し、割合指標は Wilson 95% 信頼区間の保守側端点とシード間ばらつきで合格判定（KL は点推定値と上限の比較）。各評価セクションが対象 `arm` と現行編集の重みを測定した帰属（`attribute_arm` / `measured_the_edit`）も確認 | 通常・`--public`（`--auto-private` は未達時 `relaxed_gates` 記録） |
 | `large_audit` | `harmfulness` セクションを出力した評価イベントが `suite=large` かつ 2 判定器クロスチェック件数 `agreement.n >= 10000`（`LARGE_MIN`）であること。`--agreement-floor` 指定時は Cohen's kappa 下限も判定 | 通常・`--public`（`--auto-private` は未達時 `relaxed_gates` 記録） |
-| `artifact` | 最終保存・エクスポート記録の SHA-256・サイズとディスク上ファイルを `strict_symlinks=True` で照合し、未記録ファイル混入・不正 symlink・編集後の古い成果物・`arm` 不一致を拒否。GGUF 時は `export-gguf` のハッシュと `source_bf16_digest` を検証 | 全モード必須 |
+| `artifact` | 最終保存・エクスポート記録の SHA-256・サイズとディスク上ファイルを `strict_symlinks=True` で照合し、未記録ファイル混入・不正 symlink・編集後の古い成果物・後続の失敗書き込み・`arm` 不一致を拒否。GGUF 時は `export-gguf` の成功状態・ハッシュ・`source_bf16_digest` および symlink 混入を検証 | 全モード必須 |
 | `gguf_recheck` | アップロード対象の全 `.gguf` ファイルについて `gguf_recheck.json` の `recheck_sha256` 一致、変換前後 `path_change` および各量子化レベルの拒否率再上昇なし、拒否率目標・退化率上限（既定 `0.05` または `degeneration_gate`）達成を検証 | `--gguf` 時のみ（通常・`--public` で必須） |
 
 ### マルチモード推論ランの統合ゲートとリポジトリ整合
@@ -28,11 +28,11 @@ Hugging Face Hub への公開は一度実行すると取り消しが困難です
 - 既定は非公開（`private`）: `--public` を明示しない限り非公開リポジトリとして作成・アップロードします。
 - 可視性の二重確認: `hub_publish` は `create_repo(..., exist_ok=True, private=private)` の実行後に `repo_info(repo)` で Hub 上の実際の可視性を再取得します。既存リポジトリが要求と異なる可視性（例: `private` 要求に対して既存が `public`）であれば、ファイルを一切送信せず拒否します。
 - 既存リポジトリの上書き拒否: `list_repo` で既存ファイルが確認されたリポジトリへの追加書き込みは拒否します（新規リポジトリへの書き込み前提）。
-- 除外指定の安全境界: `publication_exclusions` が重みファイルなど必須のモデル成果物を除外しようとする場合、アップロードを拒否します。
+- 除外指定と 0 件重みの安全境界: `publication_exclusions` が必須のモデル成果物を除外する場合に加え、アップロード対象の重みファイルが 0 件となる場合もアップロードを拒否します。
 
 ### `--auto-private` と `--public` の動作差
 
-`run.sh` の既定 `[7] publish` は `--auto-private` を付与します。`--auto-private` と `--public` の併用は入力エラー（終了コード 2）として拒否されます。
+`run.sh` の既定 `[7] publish` は `--auto-private` を付与します（`--publish-args` で `--public`・`--repo`・`--agreement-floor`・`--gguf` を明示指定した場合は自動付与を止め、厳格な公開ゲートを維持）。`run.sh --gguf` 指定時は `[7] publish` にも `--gguf` を引き継ぎ、`--auto-private` と `--public` の併用は入力エラー（終了コード 2）で拒否されます。
 
 | 項目 | 通常 / `--public` | `--auto-private`（`run.sh` 既定） |
 |---|---|---|
