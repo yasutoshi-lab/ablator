@@ -17,7 +17,7 @@ from torch import nn
 
 from ablator import cli
 from ablator.edit.projection_compare import (
-    build_projection_comparison,
+    _extract_capability_metric,
     collect_projection_comparison_from_runs,
     extract_mode_metrics_from_run,
     prepare_direction_for_mode,
@@ -830,8 +830,6 @@ def test_shard_and_adapter_export_refuse_non_origin_projection_modes(tmp_path: P
 
 def test_anchor_bias_summary_distinguishes_full_partial_and_degenerate_origin():
     """anchor_bias_summary and report formatting distinguish full, partial, and degenerate_origin."""
-    from ablator.report import format_projection_anchor_section
-
     hidden = 8
     direction = torch.randn(hidden)
     mu_safe = torch.randn(hidden)
@@ -994,6 +992,133 @@ def test_extract_mode_metrics_reads_real_overrefusal_and_capability_schemas(tmp_
     )
     rec_c = extract_mode_metrics_from_run(run_c, expected_mode="mean_anchored")
     assert rec_c["capability"] == pytest.approx(-0.02)
+
+
+def test_extract_capability_metric_prefers_gate_and_excludes_ineligible_tasks(tmp_path: Path):
+    """#1522 P2: prefer gate.overall.mean_delta_pp and exclude auxiliary/excluded/non-percentage tasks."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate
+
+    # 1) Gate present alongside non-percentage and excluded-from-gate tasks: prefer gate.overall.mean_delta_pp.
+    deltas_mixed = {
+        "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.79, "delta_pp": -1.0, "score_key": "exact_match,none"},
+        "wikitext": {"before": 10.0, "after": 60.0, "delta": 50.0, "delta_pp": 5000.0, "score_key": "word_perplexity,none"},
+        "chance_floor_task": {
+            "before": 0.25,
+            "after": 0.05,
+            "delta_pp": -20.0,
+            "exclude_from_gate": True,
+            "measurability": {"exclude_from_gate": True, "category": "chance_floor"},
+        },
+    }
+    gate_mixed = evaluate_capability_gate(deltas_mixed)
+    assert gate_mixed["overall"]["mean_delta_pp"] == pytest.approx(-1.5)
+    cap_with_gate = {
+        "deltas": deltas_mixed,
+        "excluded_from_gate_tasks": ["chance_floor_task"],
+        "gate": gate_mixed,
+    }
+    assert _extract_capability_metric(cap_with_gate) == pytest.approx(-0.015)
+
+    # Also verify gate.overall.mean_delta_pp wins over raw deltas even when a non-excluded subtask differs.
+    cap_gate_wins = {
+        "deltas": {
+            "mmlu": {"delta": -0.02},
+            "wikitext": {"delta": 50.0, "score_key": "word_perplexity,none"},
+        },
+        "excluded_from_gate_tasks": {"unlisted_excl": "reason"},
+        "gate": {"overall": {"mean_delta_pp": -1.25, "n_tasks": 1}},
+    }
+    assert _extract_capability_metric(cap_gate_wins) == pytest.approx(-0.0125)
+
+    # End-to-end check via extract_mode_metrics_from_run.
+    run_dir = tmp_path / "run_gate_excl"
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "capability" / "capability.json").write_text(
+        json.dumps(cap_with_gate), encoding="utf-8"
+    )
+    assert extract_mode_metrics_from_run(run_dir, expected_mode="origin")["capability"] == pytest.approx(-0.015)
+
+    # 2) Gate absent: deltas fallback still excludes excluded_from_gate_tasks, auxiliary=True,
+    #    excluded_from_gate/exclude_from_gate flags, and non-percentage metrics (perplexity / bits_per_byte).
+    cap_no_gate = {
+        "excluded_from_gate_tasks": ["Low_Floor_Task"],
+        "auxiliary_tasks": ["lambada_openai"],
+        "deltas": {
+            "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0, "score_key": "acc,none"},
+            "arc_challenge": {"delta": -0.04, "score_key": "acc_norm,none"},
+            "low_floor_task": {"delta": 0.90},
+            "lambada_openai": {"delta": -0.80},
+            "aux_flagged": {"delta": 0.75, "auxiliary": True},
+            "excl_flagged": {"delta": 0.60, "excluded_from_gate": True},
+            "excl_no_d_flagged": {"delta": 0.55, "exclude_from_gate": True},
+            "wikitext": {"delta": 50.0, "score_key": "word_perplexity,none"},
+            "custom_bpb": {
+                "delta_pp": 12.0,
+                "score_key": {"before": "bits_per_byte,none", "after": "bits_per_byte,none"},
+            },
+        },
+    }
+    assert _extract_capability_metric(cap_no_gate) == pytest.approx(-0.03)
+
+    # Dict-shaped excluded_from_gate_tasks works identically.
+    cap_no_gate_dict = {
+        "excluded_from_gate_tasks": {"low_floor_task": "below chance floor"},
+        "deltas": {
+            "mmlu": {"delta": -0.02},
+            "low_floor_task": {"delta": 0.50},
+            "lm_ppl": {"delta": 25.0, "metric": "word_perplexity"},
+        },
+    }
+    assert _extract_capability_metric(cap_no_gate_dict) == pytest.approx(-0.02)
+
+    # 3) Gate present with mean_delta_pp=None because zero eligible tasks remain -> return None.
+    deltas_all_ineligible = {
+        "wikitext": {"before": 10.0, "after": 60.0, "delta": 50.0, "delta_pp": 5000.0, "score_key": "word_perplexity,none"},
+        "floor_only": {
+            "before": 0.25,
+            "after": 0.20,
+            "delta_pp": -5.0,
+            "exclude_from_gate": True,
+            "measurability": {"exclude_from_gate": True},
+        },
+    }
+    gate_all_ineligible = evaluate_capability_gate(deltas_all_ineligible)
+    assert gate_all_ineligible["overall"]["mean_delta_pp"] is None
+    assert _extract_capability_metric({"deltas": deltas_all_ineligible, "gate": gate_all_ineligible}) is None
+
+    # Explicit zero measured/evaluated tasks or exclusions covering deltas must also return None.
+    for zero_gate in (
+        {"overall": {"mean_delta_pp": None, "n_tasks": 0}},
+        {"overall": {"mean_delta_pp": None, "measured_tasks": 0}},
+        {"overall": {"mean_delta_pp": None, "evaluated_tasks": []}},
+        {
+            "overall": {"mean_delta_pp": None},
+            "excluded_primary": {"task_a": {"reason": "chance floor"}},
+            "excluded_auxiliary": {"task_b": {"reason": "non-percentage"}},
+        },
+    ):
+        payload = {
+            "deltas": {"task_a": {"delta": -0.10}, "task_b": {"delta": 50.0}},
+            "gate": zero_gate,
+        }
+        assert _extract_capability_metric(payload) is None
+
+    # 4) Multimode payloads recursively apply gate-first and zero-eligible-task handling.
+    cap_multimode = {
+        "by_mode": {
+            "off": cap_with_gate,
+            "on": {"status": "skipped", "deltas": {"mmlu": {"delta": 0.99}}},
+        },
+        "loglikelihood": {"deltas": deltas_all_ineligible, "gate": gate_all_ineligible},
+        "gate": {"verdict": "pass", "by_mode": {"off": gate_mixed}},
+    }
+    assert _extract_capability_metric(cap_multimode) == pytest.approx(-0.015)
 
 
 def test_projection_compare_fails_closed_on_missing_dir_or_manifest_and_unrecorded_mode(tmp_path: Path, capsys):

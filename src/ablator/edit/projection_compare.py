@@ -14,13 +14,16 @@ bias-skipped layers with exact reasons.
 
 from __future__ import annotations
 
+import fnmatch
 import json
-from collections.abc import Callable, Mapping
+import math
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from ..evaluate.capability_gate import _non_percentage_metric_reason
 from ..extract.direction import orthogonalize, orthogonalize_subspace
 from ..timing import extract_search_compute_from_manifest
 from .weights import PROJECTION_MODES, normalize_direction
@@ -112,7 +115,7 @@ def _float_or_none(value: Any) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    if out != out:  # NaN
+    if not math.isfinite(out):
         return None
     return out
 
@@ -175,11 +178,150 @@ def _extract_search_config_from_manifest(manifest: dict[str, Any], ablation: dic
     return cfg
 
 
-def _mean_task_deltas(deltas: Any) -> float | None:
+def _iter_task_names(container: Any) -> list[str]:
+    if isinstance(container, Mapping):
+        return [
+            str(k)
+            for k, v in container.items()
+            if isinstance(k, str) and k.strip() and v is not False
+        ]
+    if isinstance(container, (list, tuple, set, frozenset)):
+        return [str(item) for item in container if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _build_excluded_matcher(
+    task_specs: Iterable[str],
+) -> tuple[set[str], set[str], list[str]]:
+    exact: set[str] = set()
+    normalized: set[str] = set()
+    patterns: list[str] = []
+    for raw in task_specs:
+        name = str(raw)
+        if not name.strip():
+            continue
+        exact.add(name)
+        normalized.add(name.strip().lower())
+        if any(ch in name for ch in ("*", "?", "[")):
+            patterns.append(name)
+    return exact, normalized, patterns
+
+
+def _is_task_excluded_by_spec(
+    task: str,
+    exact: set[str],
+    normalized: set[str],
+    patterns: list[str],
+) -> bool:
+    if task in exact:
+        return True
+    task_norm = task.strip().lower()
+    if task_norm in normalized:
+        return True
+    for pat in patterns:
+        if fnmatch.fnmatchcase(task, pat) or fnmatch.fnmatchcase(task_norm, pat.strip().lower()):
+            return True
+    return False
+
+
+def _collect_excluded_task_specs(capability: Mapping[str, Any]) -> list[str]:
+    specs: list[str] = []
+    for key in ("excluded_from_gate_tasks", "auxiliary_tasks"):
+        specs.extend(_iter_task_names(capability.get(key)))
+
+    meas = capability.get("measurability")
+    if isinstance(meas, Mapping):
+        for key in ("excluded_from_gate_tasks", "auxiliary_tasks"):
+            specs.extend(_iter_task_names(meas.get(key)))
+        raw_tasks = meas.get("tasks")
+        tasks_map = (
+            raw_tasks
+            if isinstance(raw_tasks, Mapping)
+            else {str(k): v for k, v in meas.items() if isinstance(v, Mapping)}
+        )
+        for task, entry in tasks_map.items():
+            if isinstance(entry, Mapping) and (
+                entry.get("exclude_from_gate") is True
+                or entry.get("excluded_from_gate") is True
+                or entry.get("auxiliary") is True
+            ):
+                specs.append(str(task))
+
+    gate = capability.get("gate")
+    if isinstance(gate, Mapping):
+        for key in ("excluded_tasks", "excluded_primary", "excluded_auxiliary"):
+            specs.extend(_iter_task_names(gate.get(key)))
+
+    return specs
+
+
+def _is_ineligible_delta_entry(task: str, entry: Any) -> bool:
+    if isinstance(entry, Mapping):
+        if (
+            entry.get("auxiliary") is True
+            or entry.get("exclude_from_gate") is True
+            or entry.get("excluded_from_gate") is True
+        ):
+            return True
+        meas = entry.get("measurability")
+        if isinstance(meas, Mapping) and (
+            meas.get("auxiliary") is True
+            or meas.get("exclude_from_gate") is True
+            or meas.get("excluded_from_gate") is True
+        ):
+            return True
+        return _non_percentage_metric_reason(task, entry) is not None
+    return _non_percentage_metric_reason(task, {}) is not None
+
+
+def _gate_has_zero_eligible_tasks(
+    gate: Mapping[str, Any],
+    gate_overall: Mapping[str, Any],
+    deltas: Any,
+) -> bool:
+    for count_key in ("n_tasks", "measured_tasks"):
+        val = gate_overall.get(count_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val == 0:
+            return True
+        if isinstance(val, (list, tuple, set, frozenset)) and len(val) == 0:
+            return True
+    for list_key in ("tasks", "evaluated_tasks"):
+        if list_key in gate_overall:
+            val = gate_overall[list_key]
+            if isinstance(val, (list, tuple, set, frozenset)) and len(val) == 0:
+                return True
+    overall_status = str(gate_overall.get("status") or "").strip().lower()
+    gate_verdict = str(gate.get("verdict") or "").strip().lower()
+    if overall_status in {"unmeasurable", "incomplete", "unmeasured"}:
+        return True
+    if gate_verdict in {"unmeasurable", "incomplete"}:
+        return True
+
+    gate_excluded: list[str] = []
+    for key in ("excluded_tasks", "excluded_primary", "excluded_auxiliary", "unmeasured_tasks"):
+        gate_excluded.extend(_iter_task_names(gate.get(key)))
+    if gate_excluded and isinstance(deltas, Mapping):
+        exact, normalized, patterns = _build_excluded_matcher(gate_excluded)
+        if all(
+            _is_task_excluded_by_spec(str(task), exact, normalized, patterns)
+            or _is_ineligible_delta_entry(str(task), entry)
+            for task, entry in deltas.items()
+        ):
+            return True
+    return False
+
+
+def _mean_task_deltas(deltas: Any, *, excluded_tasks: Iterable[str] = ()) -> float | None:
     if not isinstance(deltas, Mapping):
         return None
+    exact, normalized, patterns = _build_excluded_matcher(excluded_tasks)
     vals: list[float] = []
-    for entry in deltas.values():
+    for task, entry in deltas.items():
+        task_name = str(task)
+        if _is_task_excluded_by_spec(task_name, exact, normalized, patterns):
+            continue
+        if _is_ineligible_delta_entry(task_name, entry):
+            continue
         if isinstance(entry, Mapping):
             val = _float_or_none(entry.get("delta"))
             if val is None:
@@ -222,16 +364,24 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
             val_pp = _float_or_none(overall.get(pp_key))
             if val_pp is not None:
                 return val_pp / 100.0
-    deltas_mean = _mean_task_deltas(capability.get("deltas"))
-    if deltas_mean is not None:
-        return deltas_mean
     gate = capability.get("gate")
     if isinstance(gate, Mapping):
         gate_overall = gate.get("overall")
         if isinstance(gate_overall, Mapping):
-            val_pp = _float_or_none(gate_overall.get("mean_delta_pp"))
+            raw_mean_pp = gate_overall.get("mean_delta_pp")
+            val_pp = _float_or_none(raw_mean_pp)
             if val_pp is not None:
                 return val_pp / 100.0
+            if raw_mean_pp is None and _gate_has_zero_eligible_tasks(
+                gate, gate_overall, capability.get("deltas")
+            ):
+                return None
+    deltas_mean = _mean_task_deltas(
+        capability.get("deltas"),
+        excluded_tasks=_collect_excluded_task_specs(capability),
+    )
+    if deltas_mean is not None:
+        return deltas_mean
     for multi_key in ("by_mode", "by_effort"):
         multi = capability.get(multi_key)
         if isinstance(multi, Mapping):
