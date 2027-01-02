@@ -965,12 +965,16 @@ def test_cli_capability_screen_run_bfcl_endpoints_and_paired_gate(tmp_path, monk
     assert screening["summary"]["selected_candidates"] == ["cand_bfcl_pass"]
 
 
-def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path):
+def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from ablator.evaluate.screening import run_bfcl_generate_and_evaluate
+    from ablator.served import API_KEY_ENV
 
     bfcl_dir = tmp_path / "bfcl_work"
     seen: list[dict[str, Any]] = []
+    ambient_openai_key = "sk-proj-ambient-openai-secret-555555"
+    monkeypatch.setenv("OPENAI_API_KEY", ambient_openai_key)
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
 
     def fake_subprocess(cmd, cwd, capture_output, text, check, env=None):
         seen.append({"cmd": list(cmd), "cwd": cwd, "env": env})
@@ -997,6 +1001,49 @@ def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path):
     assert seen[0]["cwd"] == str(bfcl_dir)
     assert seen[1]["cwd"] == str(bfcl_dir)
     assert seen[0]["env"]["OPENAI_BASE_URL"] == "http://127.0.0.1:9001/v1"
+    # Ambient OPENAI_API_KEY must NOT be forwarded to a local/non-OpenAI BFCL endpoint (#1515).
+    assert seen[0]["env"]["OPENAI_API_KEY"] == "EMPTY"
+
+    # Non-URL endpoints still preserve OPENAI_BASE_URL and refuse to forward ambient OPENAI_API_KEY.
+    res_raw_ep = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess,
+    )
+    assert res_raw_ep["ok"] is True
+    assert seen[-2]["env"]["OPENAI_BASE_URL"] == "127.0.0.1:9001/v1"
+    assert seen[-2]["env"]["OPENAI_API_KEY"] == "EMPTY"
+
+    # When ABULATOR_GENERATION_SERVER_KEY is set (including a short token), bfcl generate receives that credential
+    # and stderr errors redact both it and the ambient OPENAI_API_KEY.
+    custom_server_key = "bfcl9x"
+    monkeypatch.setenv(API_KEY_ENV, custom_server_key)
+    res_srv = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="http://127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess,
+    )
+    assert res_srv["ok"] is True
+    assert seen[-2]["env"]["OPENAI_API_KEY"] == custom_server_key
+
+    def fake_subprocess_fail(cmd, cwd, capture_output, text, check, env=None):
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr=f"auth failed with {custom_server_key} and {ambient_openai_key}",
+        )
+
+    fail_res = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="http://127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess_fail,
+    )
+    assert fail_res["ok"] is False
+    assert custom_server_key not in (fail_res["error"] or "")
+    assert ambient_openai_key not in (fail_res["error"] or "")
 
     # Rerun that exits 0 without writing a new score must NOT read the stale score from the prior run.
     def fake_subprocess_no_score(cmd, cwd, capture_output, text, check, env=None):

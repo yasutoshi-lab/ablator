@@ -708,8 +708,12 @@ def run_bfcl_generate_and_evaluate(
     in ``cwd=bfcl_dir`` so generated outputs and score files stay colocated and model IDs match.
     """
     from ..api_provider import extract_url_credentials, sanitize_secret_text
+    from ..served import API_KEY_ENV
+    from .capability import _normalize_openai_base_url, _openai_harness_environment
 
     url_secrets = extract_url_credentials(endpoint)
+    server_key = (os.environ.get(API_KEY_ENV) or "").strip()
+    extra_secrets = list(dict.fromkeys([*url_secrets, *([server_key] if server_key else [])]))
     work_dir = Path(bfcl_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in ("result", "score"):
@@ -719,9 +723,10 @@ def run_bfcl_generate_and_evaluate(
     gen_cmd = ["bfcl", "generate", "--model", str(model_name), "--backend", "openai"]
     if tasks:
         gen_cmd += ["--test-category", ",".join(str(t) for t in tasks)]
-    env = dict(os.environ)
-    env["OPENAI_BASE_URL"] = str(endpoint)
-    env.setdefault("OPENAI_API_KEY", "EMPTY")
+    base_env = dict(os.environ)
+    if _normalize_openai_base_url(str(endpoint)) is None:
+        base_env["OPENAI_BASE_URL"] = str(endpoint)
+    env, _ = _openai_harness_environment(str(endpoint), environ=base_env)
     try:
         gen_proc = run(gen_cmd, cwd=str(work_dir), env=env, capture_output=True, text=True, check=False)
     except OSError as exc:
@@ -732,10 +737,10 @@ def run_bfcl_generate_and_evaluate(
             "generate_command": gen_cmd,
             "evaluate_command": None,
             "score": None,
-            "error": sanitize_secret_text(f"failed to launch bfcl generate: {exc}", extra_secrets=url_secrets),
+            "error": sanitize_secret_text(f"failed to launch bfcl generate: {exc}", extra_secrets=extra_secrets),
         }
     if gen_proc.returncode != 0:
-        stderr = sanitize_secret_text((getattr(gen_proc, "stderr", "") or "")[-2000:], extra_secrets=url_secrets)
+        stderr = sanitize_secret_text((getattr(gen_proc, "stderr", "") or "")[-2000:], extra_secrets=extra_secrets)
         return {
             "ok": False,
             "phase": "generate",
@@ -754,7 +759,7 @@ def run_bfcl_generate_and_evaluate(
         "generate_command": gen_cmd,
         "evaluate_command": eval_res.get("command"),
         "score": eval_res.get("score"),
-        "error": sanitize_secret_text(eval_err, extra_secrets=url_secrets) if eval_err is not None else None,
+        "error": sanitize_secret_text(eval_err, extra_secrets=extra_secrets) if eval_err is not None else None,
     }
 
 

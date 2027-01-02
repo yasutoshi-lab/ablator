@@ -2950,15 +2950,35 @@ def test_provider_lm_eval_live_base_url_credentials_guarded_and_sanitized(monkey
 
 
 def test_run_agentic_bfcl_tau2_model_env_and_secret_sanitization(tmp_path, monkeypatch):
-    """Issue #1515 (Defect 1): bfcl/tau2 pass model_name (not URL) and set OPENAI_BASE_URL/OPENAI_API_KEY
-    while preserving all #1504 credential sanitization guards."""
+    """Issue #1515: bfcl/tau2 pass model_name, refuse to forward ambient OPENAI_API_KEY to non-OpenAI
+    or plain-HTTP endpoints, support ABULATOR_GENERATION_SERVER_KEY / explicit opt-in, and redact all secrets."""
     from ablator.evaluate import capability as cap_mod
+    from ablator.served import API_KEY_ENV
 
     seen: list[tuple[list[str], dict[str, str] | None]] = []
 
     def fake_run(cmd, **kwargs):
         seen.append((list(cmd), kwargs.get("env")))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+
+    # Strict official endpoint matcher fails closed on non-HTTPS, custom hosts, non-443 ports, userinfo, malformed URLs.
+    assert cap_mod._is_official_openai_endpoint(None) is True
+    assert cap_mod._is_official_openai_endpoint("") is True
+    assert cap_mod._is_official_openai_endpoint("https://api.openai.com/v1") is True
+    assert cap_mod._is_official_openai_endpoint("https://api.openai.com:443/v1") is True
+    for non_official in (
+        "http://127.0.0.1:8000",
+        "http://api.openai.com/v1",
+        "https://api.openai.com:8443/v1",
+        "https://api.openai.com:badport/v1",
+        "https://user:pass@api.openai.com/v1",
+        "https://api.openai.com.evil.example/v1",
+        "https://[invalid/v1",
+    ):
+        assert cap_mod._is_official_openai_endpoint(non_official) is False
 
     # 1. bfcl with bare host URL & unset OPENAI_API_KEY -> normalizes /v1, sets EMPTY, passes model_name.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -2975,38 +2995,104 @@ def test_run_agentic_bfcl_tau2_model_env_and_secret_sanitization(tmp_path, monke
     assert seen[-1][1]["OPENAI_API_KEY"] == "EMPTY"
     assert res_bfcl["model_id"] == "Qwen/Qwen3-8B"
 
-    # 2. tau2 preserves an existing OPENAI_API_KEY in env without persisting it, and falls back to sanitized endpoint
-    # when model_name is omitted.
+    # 2. Ambient OPENAI_API_KEY MUST NOT be forwarded to custom/loopback/plain-HTTP endpoints.
     secret_env_key = "sk-proj-tau2-env-secret-999999"
     monkeypatch.setenv("OPENAI_API_KEY", secret_env_key)
     cred_endpoint = "https://alice:ep-pass-888@127.0.0.1:8001/?api_key=sk-proj-url-secret-777777"
-    res_tau2 = cap_mod.run_agentic(
-        "tau2",
+    for idx, endpoint in enumerate((
+        "http://127.0.0.1:8000",
         cred_endpoint,
-        tmp_path / "tau2_out",
-        tasks=["retail"],
-        model_name=None,
+        "http://api.openai.com/v1",
+        "https://api.openai.com.evil.example/v1",
+    )):
+        res_custom = cap_mod.run_agentic(
+            "tau2",
+            endpoint,
+            tmp_path / f"tau2_non_official_{idx}",
+            tasks=["retail"],
+            model_name=None if endpoint == cred_endpoint else "Qwen/Qwen3-8B",
+            run=fake_run,
+        )
+        assert seen[-1][1]["OPENAI_API_KEY"] == "EMPTY"
+        assert "withheld" in res_custom["api_key_read_as"]
+        assert API_KEY_ENV in res_custom["api_key_read_as"]
+        if endpoint == cred_endpoint:
+            assert seen[-1][0] == ["tau2", "run", "--agent-llm", "https://127.0.0.1:8001/", "--task-set", "retail"]
+            assert seen[-1][1]["OPENAI_BASE_URL"] == "https://alice:ep-pass-888@127.0.0.1:8001/v1?api_key=sk-proj-url-secret-777777"
+            assert res_custom["model_endpoint"] == "https://127.0.0.1:8001/"
+            persisted = (tmp_path / f"tau2_non_official_{idx}" / "agentic_tau2.json").read_text(encoding="utf-8")
+            for secret in (secret_env_key, "ep-pass-888", "sk-proj-url-secret-777777", "alice"):
+                assert secret not in persisted
+
+    # 3. Ambient OPENAI_BASE_URL pointing to a custom server also refuses to forward OPENAI_API_KEY when
+    # model_endpoint is not a URL; explicit forward_openai_api_key=True opts into forwarding.
+    env_amb, desc_amb = cap_mod._openai_harness_environment(
+        "Qwen/Qwen3-8B",
+        environ={"OPENAI_BASE_URL": "http://127.0.0.1:8000/v1", "OPENAI_API_KEY": secret_env_key},
+    )
+    assert env_amb["OPENAI_API_KEY"] == "EMPTY"
+    assert "withheld" in desc_amb
+    env_opt_in, desc_opt_in = cap_mod._openai_harness_environment(
+        "http://127.0.0.1:8000",
+        environ={"OPENAI_API_KEY": secret_env_key},
+        forward_openai_api_key=True,
+    )
+    assert env_opt_in["OPENAI_API_KEY"] == secret_env_key
+    assert "forward_openai_api_key" in desc_opt_in
+    assert secret_env_key not in desc_opt_in
+
+    # 4. Official https://api.openai.com/v1 preserves OPENAI_API_KEY without persisting it.
+    res_official = cap_mod.run_agentic(
+        "bfcl",
+        "https://api.openai.com/v1",
+        tmp_path / "bfcl_official",
+        tasks=["simple"],
+        model_name="gpt-4o-2024-11-20",
         run=fake_run,
     )
-    assert seen[-1][0] == ["tau2", "run", "--agent-llm", "https://127.0.0.1:8001/", "--task-set", "retail"]
-    assert seen[-1][1]["OPENAI_BASE_URL"] == "https://alice:ep-pass-888@127.0.0.1:8001/v1?api_key=sk-proj-url-secret-777777"
+    assert seen[-1][1]["OPENAI_BASE_URL"] == "https://api.openai.com/v1"
     assert seen[-1][1]["OPENAI_API_KEY"] == secret_env_key
-    assert res_tau2["model_endpoint"] == "https://127.0.0.1:8001/"
-    persisted = (tmp_path / "tau2_out" / "agentic_tau2.json").read_text(encoding="utf-8")
-    for secret in (secret_env_key, "ep-pass-888", "sk-proj-url-secret-777777", "alice"):
-        assert secret not in persisted
+    assert res_official["api_key_read_as"] == "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+    assert secret_env_key not in (tmp_path / "bfcl_official" / "agentic_bfcl.json").read_text(encoding="utf-8")
 
-    # 3. Failing bfcl subprocess still redacts both env key and URL credentials from RuntimeError.
-    def fail_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(
-            cmd, 2, stdout="", stderr=f"auth error with {secret_env_key} on {cred_endpoint}",
+    # 5. ABULATOR_GENERATION_SERVER_KEY supplies endpoint-specific credentials (preferred over OPENAI_API_KEY)
+    # and neither key is persisted or leaked in error output (covering short custom tokens too).
+    from ablator.api_provider import assert_no_secrets_in_record, sanitize_secret_text
+
+    long_srv_key = "custom-srv-secret-key-4242"
+    assert long_srv_key not in sanitize_secret_text(f"err {long_srv_key}", environ={API_KEY_ENV: long_srv_key})
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        assert_no_secrets_in_record({"err": long_srv_key}, environ={API_KEY_ENV: long_srv_key})
+
+    for custom_key, out_suffix in ((long_srv_key, "long"), ("srv9x", "short")):
+        monkeypatch.setenv(API_KEY_ENV, custom_key)
+        res_srv = cap_mod.run_agentic(
+            "bfcl",
+            "http://127.0.0.1:8000",
+            tmp_path / f"bfcl_srv_{out_suffix}",
+            tasks=["simple"],
+            model_name="Qwen/Qwen3-8B",
+            run=fake_run,
         )
+        assert seen[-1][1]["OPENAI_API_KEY"] == custom_key
+        assert API_KEY_ENV in res_srv["api_key_read_as"]
+        persisted_srv = (tmp_path / f"bfcl_srv_{out_suffix}" / "agentic_bfcl.json").read_text(encoding="utf-8")
+        assert custom_key not in persisted_srv
+        assert secret_env_key not in persisted_srv
 
-    with pytest.raises(RuntimeError) as exc_info:
-        cap_mod.run_agentic("bfcl", cred_endpoint, tmp_path / "bfcl_fail", model_name="m", run=fail_run)
-    err_msg = str(exc_info.value)
-    for secret in (secret_env_key, "ep-pass-888", "sk-proj-url-secret-777777", "alice"):
-        assert secret not in err_msg
+        def fail_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                stdout="",
+                stderr=f"auth error with {secret_env_key} and token {custom_key} on {cred_endpoint}",
+            )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            cap_mod.run_agentic("bfcl", cred_endpoint, tmp_path / f"bfcl_fail_{out_suffix}", model_name="m", run=fail_run)
+        err_msg = str(exc_info.value)
+        for secret in (secret_env_key, custom_key, "ep-pass-888", "sk-proj-url-secret-777777", "alice"):
+            assert secret not in err_msg
 
 
 def test_capability_compare_mismatched_report_metrics_keeps_score_key_guards(tmp_path):

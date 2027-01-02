@@ -2822,28 +2822,84 @@ def _normalize_openai_base_url(endpoint: str) -> str | None:
     raw = str(endpoint or "").strip()
     if not raw:
         return None
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
         return None
     path = parts.path.rstrip("/") or "/v1"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
+def _is_official_openai_endpoint(url: str | None) -> bool:
+    """Return True only when ``url`` is unset/empty or targets ``https://api.openai.com`` (issue #1515)."""
+    from urllib.parse import urlsplit
+
+    raw = str(url or "").strip()
+    if not raw:
+        return True
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme.lower() == "https"
+        and (parts.hostname or "").lower() == "api.openai.com"
+        and port in (None, 443)
+        and parts.username is None
+        and parts.password is None
+    )
+
+
 def _openai_harness_environment(
     model_endpoint: str,
     environ: dict[str, str] | None = None,
+    *,
+    forward_openai_api_key: bool = False,
 ) -> tuple[dict[str, str], str]:
-    """Build subprocess env for OpenAI-compatible agentic harnesses (bfcl / tau2) without logging secrets (#1515)."""
+    """Build subprocess env for OpenAI-compatible agentic harnesses (bfcl / tau2) without leaking credentials (#1515)."""
+    from ..served import API_KEY_ENV
+
     env = dict(os.environ if environ is None else environ)
     norm_base_url = _normalize_openai_base_url(model_endpoint)
     if norm_base_url is not None:
         env["OPENAI_BASE_URL"] = norm_base_url
-    if env.get("OPENAI_API_KEY"):
-        return env, "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+    effective_base_url = (
+        norm_base_url
+        if norm_base_url is not None
+        else ((env.get("OPENAI_BASE_URL") or "").strip() or None)
+    )
+    has_openai_key = bool((env.get("OPENAI_API_KEY") or "").strip())
+
+    if _is_official_openai_endpoint(effective_base_url):
+        if has_openai_key:
+            return env, "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+        env["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+        return env, (
+            f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no OPENAI_API_KEY and "
+            "the harness's OpenAI client sends no request without one"
+        )
+
+    if (env.get(API_KEY_ENV) or "").strip():
+        env["OPENAI_API_KEY"] = env[API_KEY_ENV]
+        return env, f"the endpoint-specific credential from {API_KEY_ENV} (its value is not recorded)"
+    if forward_openai_api_key and has_openai_key:
+        return env, (
+            "the OPENAI_API_KEY the environment holds via explicit forward_openai_api_key opt-in "
+            "(its value is not recorded)"
+        )
     env["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+    if has_openai_key:
+        return env, (
+            f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}): ambient OPENAI_API_KEY was intentionally withheld "
+            f"from the non-OpenAI endpoint; set {API_KEY_ENV} for custom server credentials"
+        )
     return env, (
-        f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no OPENAI_API_KEY and "
-        "the harness's OpenAI client sends no request without one; the local server is not read as checking it"
+        f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no {API_KEY_ENV} or "
+        "OPENAI_API_KEY and the harness's OpenAI client sends no request without one; the local server is not "
+        "read as checking it"
     )
 
 
@@ -4164,11 +4220,25 @@ def run_agentic(
         cmd += extra_args or []
 
     import time
+    from ..served import API_KEY_ENV
 
     judge_secrets = extract_secret_values_from_judge(judge)
     endpoint_secrets = extract_url_credentials(model_endpoint)
     agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
-    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
+    server_key_secrets = [
+        val.strip()
+        for val in (
+            os.environ.get(API_KEY_ENV),
+            (provider_env or {}).get(API_KEY_ENV),
+        )
+        if isinstance(val, str) and val.strip()
+    ]
+    extra_secrets = list(dict.fromkeys([
+        *judge_secrets,
+        *endpoint_secrets,
+        *agent_kwarg_secrets,
+        *server_key_secrets,
+    ]))
     persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
     persisted_agent_kwargs = sanitize_judge_record(
         agent_kwargs,
@@ -4213,6 +4283,9 @@ def run_agentic(
         launch_env, api_key_read_as = harbor_environment()
     elif runner in ("bfcl", "tau2"):
         launch_env, api_key_read_as = _openai_harness_environment(model_endpoint)
+        ambient_openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if len(ambient_openai_key) >= 8 and ambient_openai_key != (launch_env.get("OPENAI_API_KEY") or "").strip():
+            extra_secrets = list(dict.fromkeys([*extra_secrets, ambient_openai_key]))
     else:
         launch_env, api_key_read_as = None, None
 
