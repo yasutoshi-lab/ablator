@@ -28,11 +28,11 @@ class _MiniLayer(nn.Module):
 
 
 class _MiniModel(nn.Module):
-    def __init__(self, hidden: int = 8):
+    def __init__(self, hidden: int = 8, num_layers: int = 1):
         super().__init__()
-        self.config = SimpleNamespace(num_hidden_layers=1, hidden_size=hidden)
+        self.config = SimpleNamespace(num_hidden_layers=num_layers, hidden_size=hidden)
         self.model = nn.Module()
-        self.model.layers = nn.ModuleList([_MiniLayer(hidden)])
+        self.model.layers = nn.ModuleList([_MiniLayer(hidden) for _ in range(num_layers)])
 
 
 def _kl(a: float, m: float) -> float:
@@ -395,3 +395,78 @@ def test_multimode_promotion_preserves_fast_mode_anchor_metrics(monkeypatch):
     assert promoted["anchor_and_generation_agreement"] == screened["anchor_and_generation_agreement"]
     # Fast mode anchor was NOT recomputed redundantly during promotion.
     assert [m for m, _ in anchor_calls] == ["off", "off", "on", "on"]
+
+
+def test_shape_search_skips_unreadable_interpolated_on_basis_and_continues(monkeypatch):
+    """Issue #1519: run_shape_search with a basis direction and interpolated acquisition records a
+    not_run trial with acquisition['not_read'] and continues to evaluate single_layer trials."""
+    num_layers, hidden = 3, 8
+    model = _MiniModel(hidden=hidden, num_layers=num_layers)
+    ps = PromptSet(name="p", prompts=["hello"])
+    s = StrengthSearch(
+        model,
+        tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+        kernel_weights=torch.ones(num_layers),
+        harmful_dev=ps,
+        benign=ps,
+        harmless=ps,
+        kl_budget=0.5,
+    )
+
+    def _fake_run(self, d, base_model, alpha_max=1.0, iterations=5, **kw):
+        chosen = {
+            "trial_id": 0,
+            "alpha_attn": 0.4,
+            "alpha_mlp": 0.2,
+            "alpha_in": None,
+            "refusal_rate": 0.0,
+            "refused": 0,
+            "total": 1,
+            "kl": 0.01,
+            "kl_ok": True,
+            "over_ok": True,
+            "capability_ok": True,
+            "energy_ok": True,
+            "degeneration_ok": True,
+            "at_ceiling": False,
+        }
+        self.trace.trials = [chosen]
+        return {
+            "alpha_attn": 0.4,
+            "alpha_mlp": 0.2,
+            "chosen": chosen,
+            "non_monotonic": False,
+            "edit_applied": True,
+        }
+
+    monkeypatch.setattr(StrengthSearch, "run", _fake_run)
+    # Use rows >= num_layers + 1 with stored_as="basis" to verify basis kind (not just row count) is honored.
+    torch.manual_seed(0)
+    basis = torch.randn(num_layers + 1, hidden, dtype=torch.float32)
+    result = s.run_shape_search(
+        basis,
+        model,
+        n_trials=6,
+        iterations=2,
+        seed=0,
+        acquisitions=("interpolated", "single_layer"),
+        stored_as="basis",
+    )
+
+    shape_trials = result["shape_trials"]
+    assert len(shape_trials) == 6
+    interp_trials = [t for t in shape_trials if t["point"]["acquisition"] == "interpolated"]
+    single_trials = [t for t in shape_trials if t["point"]["acquisition"] == "single_layer"]
+    assert interp_trials and single_trials
+    for t in interp_trials:
+        assert t["chosen"] is None
+        assert t["trials"] == []
+        assert t.get("not_run")
+        assert t["acquisition"]["read"] is None
+        assert "not_read" in t["acquisition"] and "per_layer_stack" in t["acquisition"]["not_read"]
+    for t in single_trials:
+        assert t["chosen"] is not None
+        assert t["trials"]
+        assert "not_run" not in t
+    assert result["chosen"] is not None
+    assert result["acquisition"]["mode"] == "single_layer"

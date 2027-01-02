@@ -380,7 +380,8 @@ def test_replay_direction_acquisition_fails_closed_on_malformed_and_oob(bad_acq)
 
 
 def test_acquire_rejects_negative_layer_and_invalid_interpolated_stacks():
-    """Issue #1519 (Defect 1): acquire() rejects negative/bool layer indices and invalid or non-finite stacks."""
+    """Issue #1519 (Defect 1): acquire() returns not_read on incompatible interpolated stacks (matching
+    per_layer/momentum) while raising ValueError on corrupt/invalid inputs."""
     from ablator.edit.acquire import acquire
 
     num_layers, hidden = 3, 8
@@ -393,20 +394,34 @@ def test_acquire_rejects_negative_layer_and_invalid_interpolated_stacks():
         with pytest.raises(ValueError, match="layer"):
             acquire(stack, "single_layer", layer=bad_layer)
 
-    # interpolated rejects non-per_layer_stack layouts, non-2D tensors, non-finite indices, and non-finite stacks.
-    with pytest.raises(ValueError, match="per_layer_stack"):
-        acquire(stack, "interpolated", index=1.5, layer_count=num_layers, stored_as="basis")
-    with pytest.raises(ValueError, match="per_layer_stack"):
-        acquire(stack[:2], "interpolated", index=1.5, layer_count=num_layers, stored_as="per_layer_stack")
-    with pytest.raises(ValueError, match="per_layer_stack"):
-        acquire(stack, "interpolated", index=1.5, layer_count=None, stored_as="per_layer_stack")
-    for bad_shape_tensor in (torch.ones(hidden), torch.ones(num_layers + 1, 2, hidden)):
-        with pytest.raises(ValueError, match="2D"):
-            acquire(bad_shape_tensor, "interpolated", index=1.5, layer_count=num_layers, stored_as="per_layer_stack")
-    for bad_index in (float("nan"), float("inf"), float("-inf"), True):
+    # Unknown mode still raises ValueError.
+    with pytest.raises(ValueError, match="Unknown direction acquisition"):
+        acquire(stack, "not_a_mode", layer_count=num_layers, stored_as="per_layer_stack")
+
+    # Incompatible stack shapes/kinds return (None, rec) with read=None and not_read populated,
+    # matching per_layer and momentum so shape search can record an unreadable trial and continue.
+    incompatible_cases = [
+        (stack, num_layers, "basis", "per_layer_stack"),
+        (stack[:2], num_layers, "per_layer_stack", "per_layer_stack"),
+        (stack, None, "per_layer_stack", "per_layer_stack"),
+        (torch.ones(hidden), num_layers, "per_layer_stack", "2D"),
+        (torch.ones(num_layers + 1, 2, hidden), num_layers, "per_layer_stack", "2D"),
+    ]
+    for tensor, lc, kind, expected_substr in incompatible_cases:
+        acq_i, rec_i = acquire(tensor, "interpolated", index=1.5, layer_count=lc, stored_as=kind)
+        assert acq_i is None and rec_i["read"] is None and expected_substr in rec_i["not_read"]
+        for other_mode in ("per_layer", "momentum"):
+            acq_o, rec_o = acquire(tensor, other_mode, layer_count=lc, stored_as=kind)
+            assert acq_o is None and rec_o["read"] is None and rec_o.get("not_read")
+
+    # Non-finite or bool index in interpolated still raises ValueError.
+    for bad_index in (float("nan"), float("inf"), float("-inf"), True, False):
         with pytest.raises(ValueError, match="finite"):
             acquire(stack, "interpolated", index=bad_index, layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="finite"):
+            acquire(stack, "interpolated", index=bad_index, layer_count=num_layers, stored_as="basis")
 
+    # Non-finite stacks raise ValueError across every mode.
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         bad_stack = stack.clone()
         bad_stack[1, 0] = bad_val

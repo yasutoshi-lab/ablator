@@ -177,22 +177,36 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         }
 
     # interpolated: the position is a point between two rows, so the direction is the mix the weights put.
+    if index is not None and (
+        isinstance(index, bool) or not isinstance(index, (int, float)) or not math.isfinite(float(index))
+    ):
+        raise ValueError(f"interpolated index must be a finite number, got {index!r}")
     if stack.dim() != 2:
-        raise ValueError(
-            f"interpolated direction acquisition requires a 2D per_layer_stack tensor, got {stack.dim()}D shape "
-            f"{tuple(stack.shape)}"
-        )
+        return None, {
+            **record,
+            "read": None,
+            "not_read": (
+                f"interpolated direction acquisition requires a 2D per_layer_stack tensor, got {stack.dim()}D "
+                f"shape {tuple(stack.shape)}"
+            ),
+        }
     if not per_layer_stack:
-        raise ValueError(
-            "interpolated direction acquisition requires a per_layer_stack "
-            f"(stored_as='per_layer_stack' with rows >= layer_count + 1), got stored_as={stored_as!r}, "
-            f"rows={rows}, layer_count={layer_count!r}"
+        kind_desc = (
+            f"as a span ({stored_as})"
+            if stored_as != "per_layer_stack"
+            else "without a full per_layer_stack layout"
         )
+        return None, {
+            **record,
+            "read": None,
+            "not_read": (
+                f"the stored direction holds {rows} rows {kind_desc}, not a per_layer_stack of "
+                f"{layer_count} layers, so interpolated cannot mix layer rows (issue #140)"
+            ),
+        }
     if index is None:
         return None, {**record, "read": None,
                       "not_read": "the caller named no position, so the run read no point between two rows"}
-    if isinstance(index, bool) or not isinstance(index, (int, float)) or not math.isfinite(float(index)):
-        raise ValueError(f"interpolated index must be a finite number, got {index!r}")
     if index < 1.0:
         return None, {**record, "read": None,
                       "not_read": f"position {index} is on the embedding row, which no edit is read against"}
