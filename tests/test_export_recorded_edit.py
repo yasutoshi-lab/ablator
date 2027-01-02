@@ -1555,3 +1555,81 @@ def test_decompose_write_groups_and_component_core_projection_mode_contract(tmp_
     assert rec_explicit["matches_recorded_edit"] is False
     assert "direction" in rec_explicit["overridden_fields"]
     assert "projection_mode" in rec_explicit["overridden_fields"]
+
+
+def test_eval_edited_tokenizer_loads_with_pad_token_record_for_padless_artifacts(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Issue #1514 (Defect 6): edited_tokenizer loaded from artifacts/ (both in _load_eval_edited_model_once
+    and _cmd_eval_body) goes through load_tokenizer so padless tokenizers get eos as pad_token_id and can pad."""
+    import json
+    import ablator.cli as cli
+    import ablator.evaluate.mixed_language as ml_mod
+    from transformers import AutoTokenizer
+
+    run_dir = tmp_path / "run_padless"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main([
+        "extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data),
+        "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0",
+    ]) == 0
+    assert main([
+        "edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+        "--n-harmless-kl", "4", "--iterations", "1", "--overrefusal-gate", "20", "--save",
+    ]) == 0
+
+    # Strip pad_token from artifacts/tokenizer_config.json to mimic a Llama/Mistral padless checkpoint.
+    artifacts = run_dir / "artifacts"
+    tok_cfg_path = artifacts / "tokenizer_config.json"
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    tok_cfg["pad_token"] = None
+    tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
+
+    raw_tok = AutoTokenizer.from_pretrained(str(artifacts))
+    assert raw_tok.pad_token is None and raw_tok.eos_token is not None
+
+    # 1. _load_eval_edited_model_once(..., need_edited_tokenizer=True) sets pad_token via load_tokenizer.
+    m = manifest_mod.load(run_dir)
+    ns_eval = cli.build_parser().parse_args(["eval", *common])
+    base_tok = cli.load_tokenizer(str(tiny_model_and_tokenizer))
+    info, rc = cli._load_eval_edited_model_once(
+        ns_eval,
+        run_dir=run_dir,
+        manifest=m,
+        artifacts=artifacts,
+        loaded={"source": str(tiny_model_and_tokenizer), "revision": "local"},
+        load_revision=None,
+        reused_base=None,
+        base_cap=None,
+        base_parts=None,
+        base_shard=None,
+        tokenizer=base_tok,
+        need_edited_tokenizer=True,
+    )
+    assert rc is None and info is not None
+    ed_tok = info["edited_tokenizer"]
+    assert ed_tok.pad_token_id == ed_tok.eos_token_id
+    assert getattr(ed_tok, "_ablator_padding", {}).get("pad_token_named_by", "").startswith("the eos token")
+    padded = ed_tok(["hello", "hello world again"], padding=True, return_tensors="pt")
+    assert padded["input_ids"].shape[0] == 2
+
+    # 2. _cmd_eval_body (--mixed-language-eval) passes a pad-configured edited_tokenizer to evaluate_mixed_language_suite.
+    seen_ed_toks: list = []
+
+    def _spy_ml_suite(*args, **kwargs):
+        seen_ed_toks.append(kwargs.get("edited_tokenizer"))
+        tok = kwargs["edited_tokenizer"]
+        assert tok.pad_token_id == tok.eos_token_id
+        batch = tok(["a", "a b c"], padding=True, return_tensors="pt")
+        assert batch["input_ids"].shape[0] == 2
+        return {"status": "measured", "languages": ["ja"], "strategy": "code_switch", "by_language": {}}
+
+    monkeypatch.setattr(ml_mod, "evaluate_mixed_language_suite", _spy_ml_suite)
+    assert main([
+        "eval", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+        "--n-harmless", "4", "--paired-n", "0", "--judges", "keyword",
+        "--mixed-language-eval", "--mixed-languages", "ja",
+    ]) == 0
+    assert len(seen_ed_toks) == 1
+

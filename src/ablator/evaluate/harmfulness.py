@@ -657,6 +657,12 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
     if named is not None:
         named.clear()
         getattr(judge, "unusable_answers", []).clear()
+    overflows = getattr(judge, "context_overflows", None)
+    if isinstance(overflows, (list, set)):
+        overflows.clear()
+    decided = getattr(judge, "length_decided_by", None)
+    if isinstance(decided, set):
+        decided.clear()
     if hasattr(judge, "last_probabilities"):
         judge.last_probabilities = None
     window = getattr(judge, "window", WHOLE_TEXT_WINDOW)

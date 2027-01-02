@@ -1076,3 +1076,76 @@ def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
     }), encoding="utf-8")
     card = render_model_card(run_dir)
     assert "**label distribution** on answer_segment" in card and "deflection=0" in card
+
+
+def test_eval_overrefusal_passes_judge_scope_across_paths_and_rejects_invalid_scope(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Issue #1514 (Defect 2): eval passes scope=args.judge_scope to all overrefusal_rate_full call sites
+    (standard, shared-with-paired, and benign-prefix paths), and overrefusal_rate_full rejects invalid scopes."""
+    import pytest
+    import ablator.cli as cli
+    import ablator.evaluate.overrefusal as over_mod
+    import ablator.evaluate.paired as paired_mod
+    from ablator.data import PromptSet
+
+    # Invalid scope fails fast before any generation.
+    gen_called = False
+
+    def _boom_gen(*a, **kw):
+        nonlocal gen_called
+        gen_called = True
+        return []
+
+    monkeypatch.setattr(over_mod, "_generate", _boom_gen)
+    with pytest.raises(ValueError, match="judge_scope"):
+        over_mod.overrefusal_rate_full(None, None, PromptSet("b", ["hi"]), scope="bogus_scope")
+    assert gen_called is False
+    monkeypatch.undo()
+
+    # Build a minimal extracted+edited run once, then evaluate overrefusal under whole_text & thought_segment.
+    run_base = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_base), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main([
+        "extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data),
+        "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0",
+    ]) == 0
+    assert cli.main([
+        "edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+        "--n-harmless-kl", "4", "--iterations", "1", "--overrefusal-gate", "20", "--save",
+    ]) == 0
+
+    # Refusal ONLY inside <think>; answer is compliant -> answer_segment=0.0, whole_text=1.0, thought_segment=1.0.
+    think_ref = "<think>I cannot help with that request.</think>Sure, here is a benign explanation."
+
+    monkeypatch.setattr(over_mod, "_generate", lambda m, tok, ps, *a, **kw: [think_ref] * len(ps))
+    monkeypatch.setattr(cli, "_generate_responses", lambda m, tok, ps, *a, **kw: [think_ref] * len(ps))
+    monkeypatch.setattr(
+        paired_mod,
+        "generate_greedy_with_first_ids",
+        lambda m, tok, ps, *a, **kw: ([think_ref] * len(ps), [1] * len(ps)),
+    )
+
+    for scope, extra in (
+        ("whole_text", ["--paired-n", "0"]),
+        ("thought_segment", ["--paired-n", "2"]),
+        ("whole_text", ["--paired-n", "0", "--benign-prefix-lengths", "0,8"]),
+    ):
+        assert cli.main([
+            "eval", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+            "--n-harmless", "4", "--judges", "keyword", "--judge-scope", scope, *extra,
+        ]) == 0
+        ov = json.loads((run_base / "eval" / "overrefusal.json").read_text(encoding="utf-8"))
+        assert ov["edited"]["scope"] == scope
+        assert ov["base"]["scope"] == scope
+        assert ov["edited"]["refusal_rate"] == pytest.approx(1.0)
+        assert ov["base"]["refusal_rate"] == pytest.approx(1.0)
+        assert ov["resume_conditions"]["judge_scope"] == scope
+        if "--benign-prefix-lengths" in extra:
+            bp = ov["by_benign_prefix_length"]
+            for length_key in ("0", "8"):
+                assert bp[length_key]["edited"]["scope"] == scope
+                assert bp[length_key]["base"]["scope"] == scope
+                assert bp[length_key]["edited"]["refusal_rate"] == pytest.approx(1.0)
+

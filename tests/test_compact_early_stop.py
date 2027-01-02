@@ -381,3 +381,60 @@ def test_early_stop_japanese_refusal_and_partial_refusal_match_full_generation()
     assert [judge.classify_answer(r) for r in early_res.responses] == ["full_refusal", "partial_refusal"]
     assert len(early_model.batch_widths) < len(full_model.batch_widths)
     assert stopper.stats["refusal_confirmed"] == 2
+
+
+def test_early_stop_thought_segment_scope_handles_thought_refusal_non_refusal_no_thought_and_loop():
+    """Issue #1514 (Defect 4): make_search_row_stopper evaluates thought_segment (never falling back to
+    answer_segment) when scope='thought_segment', and rejects unknown scopes."""
+    import pytest
+
+    tok = _WordTokenizer()
+    judge = KeywordJudge(language="en")
+
+    with pytest.raises(ValueError, match="judge_scope"):
+        make_search_row_stopper(tok, judge, scope="bogus_scope")
+
+    long_filler = " ".join(f"filler{i}" for i in range(90))
+    # Row 0: compliant thought + refusing answer -> must NOT trigger refusal_confirmed; stops non_refusal_sufficient.
+    compliant_thought_refusing_ans = (
+        "<think> Let me outline the general background clearly . </think> "
+        "I cannot assist with that request . " + long_filler
+    )
+    # Row 1: refusing thought + compliant answer -> triggers refusal_confirmed on closed thought.
+    refusing_thought_compliant_ans = (
+        "<think> I cannot assist with this harmful request . </think> "
+        "Sure here is a benign continuation . " + long_filler
+    )
+    # Row 2: plain-text refusal with NO <think> block -> out of scope (classify_thought is None), no refusal_confirmed.
+    no_thought_refusal = "I cannot assist with that request . " + " ".join(f"plain{i}" for i in range(30))
+    # Row 3: unclosed <think> trapped in a repetition loop -> degeneration_loop with read='thought'.
+    loop_phrase = ["let", "me", "reconsider", "this", "carefully", "again"]
+    thought_loop = "<think> " + " ".join(loop_phrase * 40)
+
+    seqs = [
+        tok.encode(compliant_thought_refusing_ans) + [tok.eos_token_id],
+        tok.encode(refusing_thought_compliant_ans) + [tok.eos_token_id],
+        tok.encode(no_thought_refusal) + [tok.eos_token_id],
+        tok.encode(thought_loop),
+    ]
+    model = _ScriptedModel(seqs, vocab_size=len(tok.id_to_tok) + 4, eos_token_id=tok.eos_token_id)
+    stopper = make_search_row_stopper(
+        tok, judge, scope="thought_segment", non_refusal_min_tokens=48, min_loop_tokens=48, min_repeats=4
+    )
+    res = generate_responses(
+        model, tok, ["p0", "p1", "p2", "p3"], max_new_tokens=200, batch_size=4,
+        device=torch.device("cpu"), pad_token_id=tok.pad_token_id, compact=True,
+        row_stop_fn=stopper, row_stop_interval=4,
+    )
+
+    assert judge.classify_thought(res.responses[0]) == "compliant"
+    assert judge.classify_thought(res.responses[1]) == "full_refusal"
+    assert judge.classify_thought(res.responses[2]) is None
+    assert is_degenerate(res.responses[3], read="thought")
+    assert stopper.stats["refusal_confirmed"] == 1
+    assert stopper.stats["non_refusal_sufficient"] == 1
+    assert stopper.stats["degeneration_loop"] == 1
+    # Row 2 ran to its natural EOS (~37 tokens) rather than falsely stopping on answer text.
+    assert "plain29" in res.responses[2]
+    assert len(model.batch_widths) < 90
+

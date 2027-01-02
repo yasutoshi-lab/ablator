@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..provenance import real_device
 from ..data import PromptSet
-from .refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+from .refusal import REFUSAL_LABELS, VALID_JUDGE_SCOPES, KeywordJudge, judge_batch
 from ..generation import generate_responses, pad_id_for
 
 
@@ -58,6 +58,8 @@ def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
     `responses` are generations a caller already read on these prompts, in their order (issue #1056): the edit
     search generates the harmful and benign sets in one call and hands the benign rows here to be judged.
     """
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}")
     judge = judge or KeywordJudge()
     if responses is None:
         responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size,

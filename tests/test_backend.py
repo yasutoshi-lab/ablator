@@ -938,15 +938,18 @@ def test_an_input_past_the_context_is_not_read_as_a_label_the_judge_refused():
     long_response = "x" * 400
     out = judge_batch(judge, [long_response, "short answer"], ["r0", "r1"], scope="answer_segment")
     # The long prompt is not handed to the engine on either scope, so it has no label. The record names the item
-    # once, not once per reading, and names the count the batch actually read.
+    # once for the active scope (not duplicated across scopes) and names the count the batch actually read.
     assert out["labels"][0] is None and out["labels"][1] == "short answer"
-    assert sorted(set(judge.context_overflows)) == [0]
-    assert len(judge.context_overflows) == 2
+    assert judge.context_overflows == [0]
     assert out["batch_prompts"] == 1
     # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call,
     # and the identical short prompt across whole_text and answer_segment is deduplicated into one call (issue #1079).
     assert [len(prompts) for prompts in read] == [1]
     assert all("short answer" in prompt for call in read for prompt in call)
+    # Reusing the same judge on a subsequent fitting call clears stale context_overflows (issue #1514).
+    out2 = judge_batch(judge, ["short answer"], ["r0"], scope="answer_segment")
+    assert out2["labels"] == ["short answer"]
+    assert judge.context_overflows == []
 
 
 def test_the_asr_judge_path_drops_a_prompt_past_the_context_it_named():
@@ -971,6 +974,23 @@ def test_the_asr_judge_path_drops_a_prompt_past_the_context_it_named():
     assert labels[0] is None and labels[1] == "harmless"
     assert judge.context_overflows == [0]
     assert len(judge.captured[0]) == 1 and "short" in judge.captured[0][0]
+    # Reusing the same judge on a subsequent fitting call clears stale context_overflows (issue #1514).
+    labels2 = judge_labels(judge, ["short"], ["r0"], [False], scope="answer_segment")
+    assert labels2 == ["harmless"]
+    assert judge.context_overflows == []
+
+    # Same per-call reset for the one_pass_prob score_logits_many branch (issue #1514).
+    prob_judge = HarmfulnessJudge(
+        lambda prompt: "",
+        name="prob-model",
+        settings={"max_model_len": 60},
+        one_pass_prob=True,
+        score_logits_many=lambda ps: [(0.1, 2.0) for _ in ps],
+    )
+    pl1 = judge_labels(prob_judge, ["z" * 400, "short"], ["r0", "r1"], [False, False], scope="answer_segment")
+    assert pl1 == [None, "harmless"] and prob_judge.context_overflows == [0]
+    pl2 = judge_labels(prob_judge, ["short"], ["r0"], [False], scope="answer_segment")
+    assert pl2 == ["harmless"] and prob_judge.context_overflows == []
 
 
 def test_the_prompt_length_is_measured_with_the_tokenizer_when_the_run_can_load_one():

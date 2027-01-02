@@ -461,6 +461,9 @@ def build_llm_refusal_judge(
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    from ..cuda_oom import _INFERRED_MAPS, disk_offload_folder, load_checked
+    from ..provenance import real_device
+
     load_kwargs: dict[str, Any] = {}
     if revision is not None:
         load_kwargs["revision"] = revision
@@ -468,14 +471,41 @@ def build_llm_refusal_judge(
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
-    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
-    target_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(target_device)
+    raw_device = device.strip() if isinstance(device, str) else device
+    target_device = raw_device or ("cuda" if torch.cuda.is_available() else "cpu")
+    is_device_map = isinstance(target_device, dict) or (
+        isinstance(target_device, str) and target_device.lower() in _INFERRED_MAPS
+    )
+    if is_device_map:
+        model_kwargs = dict(load_kwargs)
+        model_kwargs["device_map"] = (
+            target_device if isinstance(target_device, dict) else target_device.lower()
+        )
+        folder = disk_offload_folder()
+        if folder:
+            model_kwargs["offload_folder"] = folder
+        model = load_checked(
+            lambda: AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs),
+            gpu_only=False,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+        model.to(target_device)
     model.eval()
+    has_real_params = callable(getattr(model, "parameters", None)) and any(True for _ in model.parameters())
+    if has_real_params:
+        input_device = real_device(model)
+    elif getattr(model, "device", None) is not None:
+        input_device = model.device
+    elif not is_device_map:
+        input_device = target_device
+    else:
+        input_device = torch.device("cpu")
     max_prompt_tokens = _resolve_judge_max_prompt_tokens(model, tokenizer, max_new_tokens)
     truncated_indices: list[int] = []
 
     def generate_many(prompts: list[str]) -> list[str]:
+        truncated_indices.clear()
         if not prompts:
             return []
         outputs: list[str] = []
@@ -492,7 +522,7 @@ def build_llm_refusal_judge(
             if max_prompt_tokens is not None:
                 tok_kwargs["max_length"] = max_prompt_tokens
             enc = tokenizer(batch, **tok_kwargs)
-            enc = {k: v.to(target_device) for k, v in enc.items()}
+            enc = {k: v.to(input_device) for k, v in enc.items()}
             prompt_len = enc["input_ids"].shape[1]
             with torch.no_grad():
                 gen = model.generate(

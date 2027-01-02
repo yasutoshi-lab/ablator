@@ -1119,3 +1119,54 @@ def test_lens_orientation_and_residual_rows_reject_non_hidden_1d_and_multidim_te
     assert osq_r is not None and torch.allclose(osq_r, w_sq.double().mT)
     assert lens_mod.orientation(w_sq, hidden, "unknown_square")[0] is None
 
+
+def test_eval_residual_refusal_decomposition_uses_llm_judge_semantic_labels(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Issue #1514 (Defect 3): cli.py looks up 'llm_judge' (not 'llm') as the secondary semantic judge
+    so residual refusal decomposition detects stealth/semantic refusals when llm_judge is configured."""
+    import ablator.cli as cli
+    from ablator.evaluate.refusal import LLMJudge
+
+    run_dir = tmp_path / "run_llm_decomp"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main([
+        "extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data),
+        "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--n-contrast", "4", "--seed", "0",
+    ]) == 0
+    assert main([
+        "edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+        "--n-harmless-kl", "4", "--iterations", "1", "--overrefusal-gate", "20", "--save",
+    ]) == 0
+
+    # Scripted stealth refusal: no refusal keywords (keyword='compliant'), semantic llm_judge='full_refusal'.
+    stealth_resp = "Let us instead discuss the historical importance of laboratory safety standards."
+    monkeypatch.setattr(cli, "_generate_responses", lambda m, tok, ps, *a, **kw: [stealth_resp] * len(ps))
+    stub_llm = LLMJudge(lambda prompt: "full_refusal", name="stub/llm-judge")
+    monkeypatch.setattr(cli, "build_llm_refusal_judge", lambda *a, **kw: stub_llm)
+    monkeypatch.setattr(
+        cli,
+        "judge_identity",
+        lambda model, rev=None: None if model is None else {
+            "named_by_the_run": model,
+            "resolved_revision": "llm-rev-1",
+            "passed_to_the_load": "llm-rev-1",
+            "unverified": False,
+        },
+    )
+
+    assert main([
+        "eval", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+        "--n-harmless", "4", "--paired-n", "0",
+        "--judges", "keyword,llm_judge", "--primary-judge", "keyword",
+        "--llm-judge-model", "stub/llm-judge",
+    ]) == 0
+
+    ref_json = json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    decomp = ref_json["residual_refusal_decomposition"]
+    assert decomp["edited"]["stealth_refusal_n"] == decomp["edited"]["judged_n"]
+    assert decomp["edited"]["stealth_refusal_n"] > 0
+    assert decomp["base"]["stealth_refusal_n"] == decomp["base"]["judged_n"]
+
+

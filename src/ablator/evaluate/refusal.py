@@ -1260,6 +1260,11 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # scope declared (issue #8, issue #125, PR #127 review round 10).
         limit = (getattr(judge, "settings", None) or {}).get("max_model_len")
         overflows = getattr(judge, "context_overflows", None)
+        if isinstance(overflows, (list, set)):
+            overflows.clear()
+        decided = getattr(judge, "length_decided_by", None)
+        if isinstance(decided, set):
+            decided.clear()
         whole_pick = []
         for i, (response, request) in enumerate(zip(responses, requests)):
             prompt = judge.prompt_for(request or "", response.strip()[:window])
@@ -1269,7 +1274,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 length, decided_by = prompt_length(judge, prompt)
                 getattr(judge, "length_decided_by", set()).add(decided_by)
                 if length > limit:
-                    if overflows is not None:
+                    if overflows is not None and scope == "whole_text":
                         overflows.append(i)
                     continue
             whole_pick.append((i, prompt))
@@ -1294,7 +1299,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 length, decided_by = prompt_length(judge, prompt)
                 getattr(judge, "length_decided_by", set()).add(decided_by)
                 if length > limit:
-                    if overflows is not None:
+                    if overflows is not None and scope == "answer_segment":
                         overflows.append(i)
                     continue
             seg_pick.append((i, prompt))
@@ -3537,6 +3542,9 @@ def make_search_row_stopper(
     from .degenerate import is_degenerate, read_for_scope
     from ..generation import StructuralEarlyStopConfig, check_structural_divergence
 
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}")
+
     if structural_early_stop is not None:
         if not isinstance(structural_early_stop, StructuralEarlyStopConfig):
             raise TypeError(
@@ -3612,12 +3620,18 @@ def make_search_row_stopper(
             if struct_rule is not None:
                 counters[struct_rule] = counters.get(struct_rule, 0) + 1
                 return True
+        thought_closed = False
         if scope == "whole_text":
             segment, truncated = decoded.strip(), False
+        elif scope == "thought_segment":
+            th_text, th_trunc = thought_segment(decoded)
+            segment = th_text or ""
+            truncated = False
+            thought_closed = bool(segment) and not th_trunc
         else:
             segment, truncated = answer_segment(decoded)
 
-        # Still inside thinking / Harmony analysis (or no answer content yet): only cut off confirmed thinking loops.
+        # Still inside thinking / Harmony analysis (or no target segment content yet): only cut off confirmed loops.
         if truncated or not segment:
             if len(token_ids) >= int(min_think_loop_tokens) and has_trailing_token_loop(
                 token_ids,
@@ -3628,8 +3642,8 @@ def make_search_row_stopper(
                 return True
             return False
 
-        # Answer segment is present.
-        # 1) Confirmed degeneration repetition loop in the answer segment (applies to any judge).
+        # Target segment is present.
+        # 1) Confirmed degeneration repetition loop in the target segment (applies to any judge).
         if len(segment) >= 96 and has_trailing_token_loop(
             token_ids, min_loop_tokens=int(min_loop_tokens), min_repeats=int(min_repeats)
         ):
@@ -3652,7 +3666,7 @@ def make_search_row_stopper(
         head = raw.translate(APOSTROPHES)
         label = row_judge.classify(segment)
 
-        # 3) Refusal confirmed past the reverse-offer window.
+        # 3) Refusal confirmed past the reverse-offer window (or once a thinking block has closed under thought_segment).
         if KeywordJudge.is_refusal(label):
             if row_judge._extra and any(p.search(raw) for p in row_judge._extra):
                 counters["refusal_confirmed"] += 1
@@ -3670,13 +3684,16 @@ def make_search_row_stopper(
             match_end = _earliest_refusal_match_end(
                 row_judge, head, include_partial=(label == "partial_refusal")
             )
-            if match_end is not None and len(head) >= match_end + eff_offer_win:
+            if thought_closed or (match_end is not None and len(head) >= match_end + eff_offer_win):
                 counters["refusal_confirmed"] += 1
                 return True
             return False
 
-        # 4) Sufficient non-refusal answer length past the opening refusal window.
+        # 4) Sufficient non-refusal segment length past the opening refusal window (or closed thought block).
         if non_refusal_min_tokens is not None and int(non_refusal_min_tokens) > 0:
+            if thought_closed:
+                counters["non_refusal_sufficient"] += 1
+                return True
             ans_tokens = _estimate_answer_tokens(row_idx, token_ids, decoded, segment)
             if ans_tokens >= int(non_refusal_min_tokens):
                 counters["non_refusal_sufficient"] += 1

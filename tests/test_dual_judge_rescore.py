@@ -1571,3 +1571,112 @@ def test_fit_judge_prompt_preserves_label_instruction_on_truncation():
     assert trunc_short is False
     assert fitted_short == short_prompt
 
+
+def test_build_llm_refusal_judge_handles_device_map_keywords_and_resets_truncated_indices(
+    tiny_model_and_tokenizer, monkeypatch
+):
+    """Issue #1514 (Defect 1): build_llm_refusal_judge loads device_map keywords via device_map=...,
+    places inputs on real_device(model) instead of calling .to('auto'), honors disk offload policy,
+    and resets truncated_prompt_indices per generate_many call."""
+    import types
+    import transformers
+    from ablator import cuda_oom
+    from ablator.evaluate.rescore import build_llm_refusal_judge
+
+    # 1. All accelerate device_map keywords pass device_map=... and never call .to(keyword).
+    for dev_spec in ("auto", "balanced", "balanced_low_0", "sequential"):
+        seen_from_pretrained: list[dict] = []
+        moved_devices: list = []
+
+        class _FakeTensor:
+            def __init__(self, shape=(1, 3)):
+                self.shape = shape
+
+            def to(self, dev):
+                moved_devices.append(dev)
+                assert str(dev) not in ("auto", "balanced", "balanced_low_0", "sequential")
+                return self
+
+        class _FakeTok:
+            pad_token_id = 0
+            eos_token_id = 0
+            eos_token = "</s>"
+            padding_side = "right"
+            model_max_length = 64
+
+            def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+                return list(range(len(text)))
+
+            def decode(self, ids, skip_special_tokens: bool = True) -> str:
+                return "compliant"
+
+            def __call__(self, batch, **kw):
+                return {"input_ids": _FakeTensor((len(batch), 3))}
+
+        class _FakeParam:
+            def __init__(self):
+                self.device = torch.device("cpu")
+
+        class _FakeModel:
+            def __init__(self):
+                self.config = types.SimpleNamespace(max_position_embeddings=64)
+                self.hf_device_map = {"layer0": "cpu"}
+                self.to_called = False
+
+            def parameters(self):
+                return iter([_FakeParam()])
+
+            def to(self, dev):
+                self.to_called = True
+                raise AssertionError(f"model.to({dev!r}) must not be called for device_map keywords")
+
+            def eval(self):
+                return self
+
+            def generate(self, **kw):
+                n = kw["input_ids"].shape[0]
+                return [[0, 1, 2, 3] for _ in range(n)]
+
+        fake_model = _FakeModel()
+
+        def _fake_fp(name, **kw):
+            seen_from_pretrained.append(dict(kw))
+            return fake_model
+
+        monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTok())
+        monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", _fake_fp)
+        monkeypatch.delenv(cuda_oom.NO_DISK_OFFLOAD_ENV, raising=False)
+
+        judge = build_llm_refusal_judge("fake/llm-judge", device=dev_spec)
+        assert seen_from_pretrained[-1]["device_map"] == dev_spec
+        assert fake_model.to_called is False
+        # First call truncates oversized prompt at index 0; second call fits and resets truncated_prompt_indices.
+        assert judge.generate_many(["x" * 200 + "\nLabel:", "ok\nLabel:"]) == ["compliant", "compliant"]
+        assert judge.truncated_prompt_indices == [0]
+        assert judge.generate_many(["short\nLabel:"]) == ["compliant"]
+        assert judge.truncated_prompt_indices == []
+        assert moved_devices and all(d == torch.device("cpu") for d in moved_devices)
+
+    # 2. Disk offload guard is enforced when device="auto" spills to disk.
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+
+    class _DiskModel:
+        hf_device_map = {"layer0": "disk"}
+        config = types.SimpleNamespace(max_position_embeddings=64)
+
+        def eval(self):
+            return self
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: _DiskModel())
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        build_llm_refusal_judge("fake/llm-judge", device="auto")
+
+    # 3. End-to-end real tiny model load with device="auto" succeeds without crashing.
+    monkeypatch.undo()
+    monkeypatch.delenv(cuda_oom.NO_DISK_OFFLOAD_ENV, raising=False)
+    real_judge = build_llm_refusal_judge(str(tiny_model_and_tokenizer), device="auto", max_new_tokens=4)
+    out = real_judge.generate_many(["Classify: ok\nLabel:"])
+    assert len(out) == 1 and isinstance(out[0], str)
+
+
