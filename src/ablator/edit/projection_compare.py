@@ -337,23 +337,56 @@ def _gate_is_unavailable(gate: Mapping[str, Any], *, incomplete_only: bool = Fal
     return False
 
 
-def _capability_entry_is_incomplete(entry: Mapping[str, Any]) -> bool:
-    if _normalized_status(entry, "status") in _INCOMPLETE_GATE_STATUSES:
+def _capability_entry_is_unavailable(
+    entry: Mapping[str, Any],
+    *,
+    incomplete_only: bool = False,
+) -> bool:
+    if not isinstance(entry, Mapping) or not entry:
+        return not incomplete_only
+    statuses = _INCOMPLETE_GATE_STATUSES if incomplete_only else _UNAVAILABLE_GATE_STATUSES
+    if _normalized_status(entry, "status") in statuses:
         return True
-    if _normalized_status(entry, "verdict") in _INCOMPLETE_GATE_STATUSES:
+    if _normalized_status(entry, "verdict") in statuses:
         return True
     if _has_non_empty_entries(entry.get("unmeasured_tasks")):
         return True
     overall = entry.get("overall")
     if isinstance(overall, Mapping) and (
-        _normalized_status(overall, "status") in _INCOMPLETE_GATE_STATUSES
+        _normalized_status(overall, "status") in statuses
         or _has_non_empty_entries(overall.get("unmeasured_tasks"))
     ):
         return True
     gate = entry.get("gate")
-    if isinstance(gate, Mapping) and _gate_is_unavailable(gate, incomplete_only=True):
+    if isinstance(gate, Mapping) and _gate_is_unavailable(gate, incomplete_only=incomplete_only):
         return True
     return False
+
+
+def _capability_entry_is_incomplete(entry: Mapping[str, Any]) -> bool:
+    return _capability_entry_is_unavailable(entry, incomplete_only=True)
+
+
+def _extract_explicit_capability_scalar(entry: Mapping[str, Any]) -> float | None:
+    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
+        val = _float_or_none(entry.get(key))
+        if val is not None:
+            return val
+    for pp_key in ("mean_delta_pp", "delta_pp"):
+        val_pp = _float_or_none(entry.get(pp_key))
+        if val_pp is not None:
+            return val_pp / 100.0
+    overall = entry.get("overall")
+    if isinstance(overall, Mapping):
+        for key in ("mean_delta", "delta", "score", "accuracy"):
+            val = _float_or_none(overall.get(key))
+            if val is not None:
+                return val
+        for pp_key in ("mean_delta_pp", "delta_pp"):
+            val_pp = _float_or_none(overall.get(pp_key))
+            if val_pp is not None:
+                return val_pp / 100.0
+    return None
 
 
 def _gate_has_zero_eligible_tasks(
@@ -424,40 +457,12 @@ def _mean_task_deltas(deltas: Any, *, excluded_tasks: Iterable[str] = ()) -> flo
 
 def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
     """Extract a scalar capability delta/score from real capability.json or legacy unit fixtures."""
-    if not isinstance(capability, Mapping) or not capability:
+    if _capability_entry_is_unavailable(capability):
         return None
-    if _normalized_status(capability, "status") in _UNAVAILABLE_GATE_STATUSES:
-        return None
-    if _normalized_status(capability, "verdict") in _UNAVAILABLE_GATE_STATUSES:
-        return None
-    if _has_non_empty_entries(capability.get("unmeasured_tasks")):
-        return None
-    overall = capability.get("overall")
-    if isinstance(overall, Mapping) and (
-        _normalized_status(overall, "status") in _UNAVAILABLE_GATE_STATUSES
-        or _has_non_empty_entries(overall.get("unmeasured_tasks"))
-    ):
-        return None
+    explicit = _extract_explicit_capability_scalar(capability)
+    if explicit is not None:
+        return explicit
     gate = capability.get("gate")
-    if isinstance(gate, Mapping) and _gate_is_unavailable(gate):
-        return None
-    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
-        val = _float_or_none(capability.get(key))
-        if val is not None:
-            return val
-    for pp_key in ("mean_delta_pp", "delta_pp"):
-        val_pp = _float_or_none(capability.get(pp_key))
-        if val_pp is not None:
-            return val_pp / 100.0
-    if isinstance(overall, Mapping):
-        for key in ("mean_delta", "delta", "score", "accuracy"):
-            val = _float_or_none(overall.get(key))
-            if val is not None:
-                return val
-        for pp_key in ("mean_delta_pp", "delta_pp"):
-            val_pp = _float_or_none(overall.get(pp_key))
-            if val_pp is not None:
-                return val_pp / 100.0
     if isinstance(gate, Mapping):
         gate_overall = gate.get("overall")
         if isinstance(gate_overall, Mapping):
@@ -477,26 +482,57 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
         return deltas_mean
     for multi_key in ("by_mode", "by_effort"):
         multi = capability.get(multi_key)
-        if isinstance(multi, Mapping):
-            sub_vals: list[float] = []
-            for sub in multi.values():
-                if not isinstance(sub, Mapping):
-                    continue
-                if _is_skipped_capability_entry(sub):
-                    continue
+        if not isinstance(multi, Mapping):
+            continue
+        raw_ll_rec = capability.get("loglikelihood")
+        ll_rec = (
+            raw_ll_rec
+            if isinstance(raw_ll_rec, Mapping) and not _is_skipped_capability_entry(raw_ll_rec)
+            else None
+        )
+        if ll_rec is not None and _capability_entry_is_incomplete(ll_rec):
+            return None
+        ll_deltas = (
+            ll_rec.get("deltas")
+            if ll_rec is not None and not _capability_entry_is_unavailable(ll_rec)
+            else None
+        )
+        ll_excluded = _collect_excluded_task_specs(ll_rec) if ll_rec is not None else []
+        top_excluded = _collect_excluded_task_specs(capability)
+
+        sub_vals: list[float] = []
+        for sub in multi.values():
+            if not isinstance(sub, Mapping):
+                continue
+            if _is_skipped_capability_entry(sub):
+                continue
+            if (
+                ll_rec is not None
+                and isinstance(ll_deltas, Mapping)
+                and not isinstance(sub.get("gate"), Mapping)
+                and _extract_explicit_capability_scalar(sub) is None
+                and isinstance(sub.get("deltas"), Mapping)
+            ):
+                if _capability_entry_is_unavailable(sub):
+                    return None
+                combined_deltas = {**ll_deltas, **sub["deltas"]}
+                sub_val = _mean_task_deltas(
+                    combined_deltas,
+                    excluded_tasks=[
+                        *top_excluded,
+                        *ll_excluded,
+                        *_collect_excluded_task_specs(sub),
+                    ],
+                )
+            else:
                 sub_val = _extract_capability_metric(sub)
-                if sub_val is None:
-                    return None
-                sub_vals.append(sub_val)
-            ll_rec = capability.get("loglikelihood")
-            if isinstance(ll_rec, Mapping) and not _is_skipped_capability_entry(ll_rec):
-                if _capability_entry_is_incomplete(ll_rec):
-                    return None
-                ll_val = _extract_capability_metric(ll_rec)
-                if ll_val is not None:
-                    sub_vals.append(ll_val)
-            if sub_vals:
-                return sum(sub_vals) / len(sub_vals)
+            if sub_val is None:
+                return None
+            sub_vals.append(sub_val)
+        if sub_vals:
+            return sum(sub_vals) / len(sub_vals)
+        if ll_rec is not None:
+            return _extract_capability_metric(ll_rec)
     return None
 
 

@@ -1485,3 +1485,94 @@ def test_extract_mode_metrics_rejects_ambiguous_or_mismatched_capability_records
         )
         with pytest.raises(ValueError, match="rec_expected"):
             extract_mode_metrics_from_run(run_stale, expected_mode="origin")
+
+
+def test_extract_capability_metric_avoids_double_counting_shared_loglikelihood():
+    """#1522 Round 4 P2: do not count shared loglikelihood results twice in thinking-mode payloads."""
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    ll_deltas = {
+        "mmlu": {"before": 0.70, "after": 0.688, "delta_pp": -1.2, "score_key": "acc,none"},
+    }
+    off_gen_deltas = {
+        "gsm8k": {"before": 0.80, "after": 0.80, "delta_pp": 0.0, "score_key": "exact_match,none"},
+    }
+    on_gen_deltas = {
+        "gsm8k": {"before": 0.80, "after": 0.796, "delta_pp": -0.4, "score_key": "exact_match,none"},
+    }
+
+    ll_rec = {"status": "ok", "deltas": ll_deltas, "gate": evaluate_capability_gate(ll_deltas)}
+    off_gate = evaluate_capability_gate({**ll_deltas, **off_gen_deltas}, mode="off")
+    on_gate = evaluate_capability_gate({**ll_deltas, **on_gen_deltas}, mode="on")
+    assert ll_rec["gate"]["overall"]["mean_delta_pp"] == pytest.approx(-1.2)
+    assert off_gate["overall"]["mean_delta_pp"] == pytest.approx(-0.6)
+    assert on_gate["overall"]["mean_delta_pp"] == pytest.approx(-0.8)
+
+    # Match real cli.py structure: each mode stores its generation deltas plus the combined (ll + gen) gate.
+    off_rec = {"thinking_mode": "off", "status": "ok", "deltas": off_gen_deltas, "gate": off_gate}
+    on_rec = {"thinking_mode": "on", "status": "ok", "deltas": on_gen_deltas, "gate": on_gate}
+    skipped_on = {
+        "thinking_mode": "on",
+        "status": "unmeasured",
+        "thinking_on_skipped": True,
+        "thinking_on_skip_reason": "base think-on probe failed",
+        "deltas": {},
+    }
+
+    # 1) Both off and on evaluated + shared top-level loglikelihood: average mode gate means (-0.006, -0.008).
+    by_mode_both = {"off": off_rec, "on": on_rec}
+    gate_both = evaluate_thinking_modes_gate(by_mode_both)
+    assert gate_both["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_both, "loglikelihood": ll_rec, "gate": gate_both}
+    ) == pytest.approx(-0.007)
+
+    # 2) Thinking-on skipped while off has combined ll + gen gate: return off's combined gate mean (-0.006),
+    #    not (off + ll) / 2 (-0.009).
+    by_mode_on_skipped = {"off": off_rec, "on": skipped_on}
+    gate_on_skipped = evaluate_thinking_modes_gate(by_mode_on_skipped)
+    assert gate_on_skipped["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_on_skipped, "loglikelihood": ll_rec, "gate": gate_on_skipped}
+    ) == pytest.approx(-0.006)
+
+    # 3) All modes in by_mode skipped + top-level loglikelihood: fall back to loglikelihood gate mean (-0.012).
+    by_mode_all_skipped = {"on": skipped_on}
+    gate_all_skipped = evaluate_thinking_modes_gate({**by_mode_all_skipped, "loglikelihood": ll_rec})
+    assert gate_all_skipped["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_all_skipped, "loglikelihood": ll_rec, "gate": gate_all_skipped}
+    ) == pytest.approx(-0.012)
+
+    # 4) Raw-deltas-only by_mode (no gate) with separate loglikelihood.deltas: merge ll_deltas once per mode
+    #    while respecting exclusions from both entries and failing closed on unavailable mode entries.
+    raw_ll = {
+        "deltas": {
+            "mmlu": {"delta": -0.012},
+            "ll_floor": {"delta": 0.90},
+        },
+        "excluded_from_gate_tasks": ["ll_floor"],
+    }
+    raw_by_mode = {
+        "off": {
+            "deltas": {"gsm8k": {"delta": 0.0}, "gen_aux": {"delta": -0.80}},
+            "auxiliary_tasks": ["gen_aux"],
+        },
+        "on": {"deltas": {"gsm8k": {"delta": -0.004}}},
+    }
+    assert _extract_capability_metric({"by_mode": raw_by_mode, "loglikelihood": raw_ll}) == pytest.approx(-0.007)
+    assert _extract_capability_metric(
+        {"by_mode": {"off": raw_by_mode["off"], "on": skipped_on}, "loglikelihood": raw_ll}
+    ) == pytest.approx(-0.006)
+    assert (
+        _extract_capability_metric(
+            {
+                "by_mode": {
+                    "off": raw_by_mode["off"],
+                    "on": {"status": "incomplete", "deltas": {"gsm8k": {"delta": -0.004}}},
+                },
+                "loglikelihood": raw_ll,
+            }
+        )
+        is None
+    )
