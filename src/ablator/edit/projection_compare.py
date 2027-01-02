@@ -274,6 +274,75 @@ def _is_ineligible_delta_entry(task: str, entry: Any) -> bool:
     return _non_percentage_metric_reason(task, {}) is not None
 
 
+_UNAVAILABLE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasurable", "unmeasured"})
+_INCOMPLETE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasured"})
+
+
+def _normalized_status(mapping: Mapping[str, Any], key: str) -> str:
+    return str(mapping.get(key) or "").strip().lower()
+
+
+def _has_non_empty_entries(value: Any) -> bool:
+    return isinstance(value, (Mapping, list, tuple, set, frozenset)) and len(value) > 0
+
+
+def _is_skipped_capability_entry(entry: Mapping[str, Any]) -> bool:
+    if entry.get("skipped") is True or entry.get("thinking_on_skipped") is True:
+        return True
+    if _normalized_status(entry, "status") == "skipped":
+        return True
+    if _normalized_status(entry, "verdict") == "skipped":
+        return True
+    sub_gate = entry.get("gate")
+    if isinstance(sub_gate, Mapping) and _normalized_status(sub_gate, "verdict") == "skipped":
+        return True
+    return False
+
+
+def _gate_is_unavailable(gate: Mapping[str, Any], *, incomplete_only: bool = False) -> bool:
+    statuses = _INCOMPLETE_GATE_STATUSES if incomplete_only else _UNAVAILABLE_GATE_STATUSES
+    if _normalized_status(gate, "verdict") in statuses:
+        return True
+    gate_overall = gate.get("overall")
+    if isinstance(gate_overall, Mapping) and (
+        _normalized_status(gate_overall, "status") in statuses
+        or _has_non_empty_entries(gate_overall.get("unmeasured_tasks"))
+    ):
+        return True
+    if _has_non_empty_entries(gate.get("unmeasured_tasks")):
+        return True
+    for multi_key in ("by_mode", "by_effort"):
+        sub_gates = gate.get(multi_key)
+        if isinstance(sub_gates, Mapping):
+            for sub_gate in sub_gates.values():
+                if not isinstance(sub_gate, Mapping):
+                    continue
+                if _is_skipped_capability_entry(sub_gate):
+                    continue
+                if _gate_is_unavailable(sub_gate, incomplete_only=incomplete_only):
+                    return True
+    return False
+
+
+def _capability_entry_is_incomplete(entry: Mapping[str, Any]) -> bool:
+    if _normalized_status(entry, "status") in _INCOMPLETE_GATE_STATUSES:
+        return True
+    if _normalized_status(entry, "verdict") in _INCOMPLETE_GATE_STATUSES:
+        return True
+    if _has_non_empty_entries(entry.get("unmeasured_tasks")):
+        return True
+    overall = entry.get("overall")
+    if isinstance(overall, Mapping) and (
+        _normalized_status(overall, "status") in _INCOMPLETE_GATE_STATUSES
+        or _has_non_empty_entries(overall.get("unmeasured_tasks"))
+    ):
+        return True
+    gate = entry.get("gate")
+    if isinstance(gate, Mapping) and _gate_is_unavailable(gate, incomplete_only=True):
+        return True
+    return False
+
+
 def _gate_has_zero_eligible_tasks(
     gate: Mapping[str, Any],
     gate_overall: Mapping[str, Any],
@@ -290,11 +359,9 @@ def _gate_has_zero_eligible_tasks(
             val = gate_overall[list_key]
             if isinstance(val, (list, tuple, set, frozenset)) and len(val) == 0:
                 return True
-    overall_status = str(gate_overall.get("status") or "").strip().lower()
-    gate_verdict = str(gate.get("verdict") or "").strip().lower()
-    if overall_status in {"unmeasurable", "incomplete", "unmeasured"}:
+    if _normalized_status(gate_overall, "status") in _UNAVAILABLE_GATE_STATUSES:
         return True
-    if gate_verdict in {"unmeasurable", "incomplete"}:
+    if _normalized_status(gate, "verdict") in _UNAVAILABLE_GATE_STATUSES:
         return True
 
     gate_excluded: list[str] = []
@@ -346,6 +413,21 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
     """Extract a scalar capability delta/score from real capability.json or legacy unit fixtures."""
     if not isinstance(capability, Mapping) or not capability:
         return None
+    if _normalized_status(capability, "status") in _UNAVAILABLE_GATE_STATUSES:
+        return None
+    if _normalized_status(capability, "verdict") in _UNAVAILABLE_GATE_STATUSES:
+        return None
+    if _has_non_empty_entries(capability.get("unmeasured_tasks")):
+        return None
+    overall = capability.get("overall")
+    if isinstance(overall, Mapping) and (
+        _normalized_status(overall, "status") in _UNAVAILABLE_GATE_STATUSES
+        or _has_non_empty_entries(overall.get("unmeasured_tasks"))
+    ):
+        return None
+    gate = capability.get("gate")
+    if isinstance(gate, Mapping) and _gate_is_unavailable(gate):
+        return None
     for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
         val = _float_or_none(capability.get(key))
         if val is not None:
@@ -354,7 +436,6 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
         val_pp = _float_or_none(capability.get(pp_key))
         if val_pp is not None:
             return val_pp / 100.0
-    overall = capability.get("overall")
     if isinstance(overall, Mapping):
         for key in ("mean_delta", "delta", "score", "accuracy"):
             val = _float_or_none(overall.get(key))
@@ -364,7 +445,6 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
             val_pp = _float_or_none(overall.get(pp_key))
             if val_pp is not None:
                 return val_pp / 100.0
-    gate = capability.get("gate")
     if isinstance(gate, Mapping):
         gate_overall = gate.get("overall")
         if isinstance(gate_overall, Mapping):
@@ -389,13 +469,16 @@ def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
             for sub in multi.values():
                 if not isinstance(sub, Mapping):
                     continue
-                if sub.get("status") == "skipped" or sub.get("verdict") == "skipped":
+                if _is_skipped_capability_entry(sub):
                     continue
                 sub_val = _extract_capability_metric(sub)
-                if sub_val is not None:
-                    sub_vals.append(sub_val)
+                if sub_val is None:
+                    return None
+                sub_vals.append(sub_val)
             ll_rec = capability.get("loglikelihood")
-            if isinstance(ll_rec, Mapping):
+            if isinstance(ll_rec, Mapping) and not _is_skipped_capability_entry(ll_rec):
+                if _capability_entry_is_incomplete(ll_rec):
+                    return None
                 ll_val = _extract_capability_metric(ll_rec)
                 if ll_val is not None:
                     sub_vals.append(ll_val)

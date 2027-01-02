@@ -1121,6 +1121,93 @@ def test_extract_capability_metric_prefers_gate_and_excludes_ineligible_tasks(tm
     assert _extract_capability_metric(cap_multimode) == pytest.approx(-0.015)
 
 
+def test_extract_capability_metric_rejects_incomplete_gates(tmp_path: Path):
+    """#1522 Round 2 P2: reject incomplete single-mode and multi-mode capability gates before reading partial means."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    # 1) Single-mode incomplete gate: overall.status=="incomplete" while overall.mean_delta_pp is populated.
+    deltas_incomplete = {
+        "mmlu": {"before": 0.70, "after": 0.69, "delta_pp": -1.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.75, "delta_pp": None, "score_key": "exact_match,none"},
+    }
+    gate_incomplete = evaluate_capability_gate(deltas_incomplete)
+    assert gate_incomplete["verdict"] == "incomplete"
+    assert gate_incomplete["overall"]["status"] == "incomplete"
+    assert gate_incomplete["overall"]["mean_delta_pp"] == pytest.approx(-1.0)
+    assert "gsm8k" in gate_incomplete["unmeasured_tasks"]
+
+    cap_incomplete = {"deltas": deltas_incomplete, "gate": gate_incomplete}
+    assert _extract_capability_metric(cap_incomplete) is None
+
+    # End-to-end check via extract_mode_metrics_from_run.
+    run_dir = tmp_path / "run_incomplete_gate"
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "capability" / "capability.json").write_text(
+        json.dumps(cap_incomplete), encoding="utf-8"
+    )
+    assert extract_mode_metrics_from_run(run_dir, expected_mode="origin")["capability"] is None
+
+    # 2) Single-mode gate where one category fails AND another task is unmeasured:
+    #    verdict=="fail", overall.status=="incomplete", mean_delta_pp non-None.
+    deltas_fail_incomplete = {
+        "mmlu": {"before": 0.70, "after": 0.66, "delta_pp": -4.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.75, "delta_pp": None, "score_key": "exact_match,none"},
+    }
+    gate_fail_incomplete = evaluate_capability_gate(deltas_fail_incomplete)
+    assert gate_fail_incomplete["verdict"] == "fail"
+    assert gate_fail_incomplete["overall"]["status"] == "incomplete"
+    assert gate_fail_incomplete["overall"]["mean_delta_pp"] == pytest.approx(-4.0)
+    assert "gsm8k" in gate_fail_incomplete["unmeasured_tasks"]
+    assert _extract_capability_metric({"deltas": deltas_fail_incomplete, "gate": gate_fail_incomplete}) is None
+
+    # Top-level overall.status=="incomplete" with populated mean_delta_pp is also rejected.
+    assert _extract_capability_metric({"overall": {"status": "incomplete", "mean_delta_pp": -1.0}}) is None
+
+    # 3) Multi-mode by_mode payloads where a non-skipped mode is incomplete:
+    #    both top-level verdict=="incomplete" and top-level verdict=="fail" (another mode failed) return None.
+    deltas_pass = {"mmlu": {"before": 0.70, "after": 0.69, "delta_pp": -1.0, "score_key": "acc,none"}}
+    gate_pass = evaluate_capability_gate(deltas_pass)
+    cap_pass = {"deltas": deltas_pass, "gate": gate_pass}
+
+    deltas_fail_complete = {"mmlu": {"before": 0.70, "after": 0.65, "delta_pp": -5.0, "score_key": "acc,none"}}
+    gate_fail_complete = evaluate_capability_gate(deltas_fail_complete)
+    assert gate_fail_complete["verdict"] == "fail"
+    assert gate_fail_complete["overall"]["status"] == "fail"
+    cap_fail_complete = {"deltas": deltas_fail_complete, "gate": gate_fail_complete}
+
+    by_mode_pass_and_inc = {"off": cap_pass, "on": cap_incomplete}
+    combined_inc = evaluate_thinking_modes_gate(by_mode_pass_and_inc)
+    assert combined_inc["verdict"] == "incomplete"
+    assert _extract_capability_metric({"by_mode": by_mode_pass_and_inc, "gate": combined_inc}) is None
+
+    by_mode_fail_and_inc = {"off": cap_fail_complete, "on": cap_incomplete}
+    combined_fail = evaluate_thinking_modes_gate(by_mode_fail_and_inc)
+    assert combined_fail["verdict"] == "fail"
+    assert _extract_capability_metric({"by_mode": by_mode_fail_and_inc, "gate": combined_fail}) is None
+
+    # Even without a top-level gate, an incomplete non-skipped mode must fail closed rather than be dropped.
+    assert _extract_capability_metric({"by_mode": by_mode_pass_and_inc}) is None
+
+    # Skipped thinking_on (cli.py schema: status="unmeasured", thinking_on_skipped=True) stays skipped,
+    # while an incomplete loglikelihood sub-entry alongside it fails closed.
+    skipped_on = {"status": "unmeasured", "thinking_on_skipped": True, "deltas": {}}
+    by_mode_with_skip = {"off": cap_pass, "on": skipped_on}
+    combined_skip = evaluate_thinking_modes_gate(by_mode_with_skip)
+    assert combined_skip["verdict"] == "pass"
+    assert _extract_capability_metric({"by_mode": by_mode_with_skip, "gate": combined_skip}) == pytest.approx(-0.01)
+    assert (
+        _extract_capability_metric(
+            {"by_mode": by_mode_with_skip, "loglikelihood": cap_incomplete, "gate": combined_skip}
+        )
+        is None
+    )
+
+
 def test_projection_compare_fails_closed_on_missing_dir_or_manifest_and_unrecorded_mode(tmp_path: Path, capsys):
     """#1522: missing dir/manifest raises FileNotFoundError (CLI exit 2); missing projection_mode does not align."""
     import yaml
