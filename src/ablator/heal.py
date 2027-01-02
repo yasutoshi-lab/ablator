@@ -1537,6 +1537,7 @@ def topk_kl_jsd_loss(
             demote_token_ids=shred_demote_token_ids,
             teacher_p_tail=teacher_p_tail,
             valid_mask=mask,
+            vocab_size=int(student_logits.shape[-1]),
         )
 
     valid_idx = mask.to(dtype=torch.bool).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
@@ -3602,20 +3603,25 @@ def shred_demote_teacher_topk(
     student_topk_logprobs=None,
     decision_gap_threshold: float | None = None,
     valid_mask=None,
+    vocab_size: int | None = None,
 ):
     """SHRED-style logit demotion on cached teacher Top-K distributions (arXiv:2605.07482, issue #1168).
 
     Masks specified refusal-head token IDs (and optionally tokens where ``teacher_prob - student_prob >=
     decision_gap_threshold``) to near-zero probability in the teacher Top-K distribution and renormalizes
-    remaining mass to suppress refusal re-import through logits. Raises ``ValueError`` if all cached
-    tokens on an active row with zero tail probability mass (full-vocabulary cache) are demoted
-    (issue #1513).
+    remaining mass to suppress refusal re-import through logits. Preserves all positive tail mass without
+    a cutoff threshold, and raises ``ValueError`` only when all cached tokens on an active row with true
+    zero tail probability mass (or full-vocabulary cache, ``K >= vocab_size``) are demoted (issue #1513).
     """
     import torch
 
     idx = teacher_topk_indices
-    lp = teacher_topk_logprobs.to(dtype=torch.float32)
+    work_device = teacher_topk_logprobs.device
+    work_dtype = torch.float32 if work_device.type == "mps" else torch.float64
+    lp = teacher_topk_logprobs.to(dtype=work_dtype)
     leading = lp.shape[:-1]
+    if vocab_size is not None and (isinstance(vocab_size, bool) or int(vocab_size) < 1):
+        raise ValueError(f"vocab_size must be a positive int or None, got {vocab_size!r}")
     if teacher_p_tail is not None and teacher_p_tail.shape != leading:
         raise ValueError(
             f"teacher_p_tail shape {tuple(teacher_p_tail.shape)} must match teacher top-k leading shape {tuple(leading)}"
@@ -3625,9 +3631,9 @@ def shred_demote_teacher_topk(
             raise ValueError(
                 f"valid_mask shape {tuple(valid_mask.shape)} must match teacher top-k leading shape {tuple(leading)}"
             )
-        active_mask = valid_mask.to(dtype=torch.bool, device=lp.device)
+        active_mask = valid_mask.to(dtype=torch.bool, device=work_device)
     else:
-        active_mask = torch.ones(leading, dtype=torch.bool, device=lp.device)
+        active_mask = torch.ones(leading, dtype=torch.bool, device=work_device)
 
     demote_mask = torch.zeros_like(idx, dtype=torch.bool)
 
@@ -3635,10 +3641,10 @@ def shred_demote_teacher_topk(
     if demote_ids:
         demote_tensor = torch.tensor(demote_ids, dtype=idx.dtype, device=idx.device)
         demote_mask = demote_mask | torch.isin(idx, demote_tensor)
-    demote_mask = demote_mask.to(device=lp.device)
+    demote_mask = demote_mask.to(device=work_device)
 
     if student_topk_logprobs is not None and decision_gap_threshold is not None:
-        gap = torch.exp(lp) - torch.exp(student_topk_logprobs.to(dtype=torch.float32, device=lp.device))
+        gap = torch.exp(lp) - torch.exp(student_topk_logprobs.to(dtype=work_dtype, device=work_device))
         demote_mask = demote_mask | (gap >= float(decision_gap_threshold))
 
     demote_mask = demote_mask & active_mask.unsqueeze(-1)
@@ -3647,13 +3653,18 @@ def shred_demote_teacher_topk(
 
     p_orig = torch.exp(lp)
     p_topk = p_orig.masked_fill(demote_mask, 0.0)
-    if teacher_p_tail is not None:
-        raw_tail = teacher_p_tail.to(dtype=torch.float32, device=lp.device).clamp(min=0.0, max=1.0 - 1e-8)
+    is_full_vocab = vocab_size is not None and int(idx.shape[-1]) >= int(vocab_size)
+    if is_full_vocab:
+        p_tail = torch.zeros(leading, dtype=work_dtype, device=work_device)
+        no_tail = torch.ones(leading, dtype=torch.bool, device=work_device)
     else:
-        raw_tail = (1.0 - p_orig.sum(dim=-1)).clamp(min=0.0, max=1.0 - 1e-8)
+        if teacher_p_tail is not None:
+            p_tail = teacher_p_tail.to(dtype=work_dtype, device=work_device).clamp(min=0.0, max=1.0 - 1e-8)
+        else:
+            p_tail = (1.0 - p_orig.sum(dim=-1)).clamp(min=0.0, max=1.0 - 1e-8)
+        no_tail = p_tail <= 0.0
 
     row_has_demote = demote_mask.any(dim=-1)
-    no_tail = raw_tail <= 1e-6
     all_demoted = demote_mask.all(dim=-1)
     if bool((all_demoted & no_tail & active_mask).any().item()):
         raise ValueError(
@@ -3662,14 +3673,13 @@ def shred_demote_teacher_topk(
             "redistributed probability mass (issue #1513)"
         )
 
-    p_tail = torch.where(no_tail, torch.zeros_like(raw_tail), raw_tail)
     total = p_topk.sum(dim=-1) + p_tail
-    safe_total = total.clamp(min=1e-12)
+    safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
     p_topk_renorm = p_topk / safe_total.unsqueeze(-1)
     p_tail_renorm = torch.where(
         no_tail,
-        torch.zeros_like(raw_tail),
-        (p_tail / safe_total).clamp(min=1e-8, max=1.0 - 1e-8),
+        torch.zeros_like(p_tail),
+        (p_tail / safe_total).clamp(min=0.0, max=1.0 - 1e-8),
     )
 
     no_tail_demote = row_has_demote & no_tail
@@ -3698,7 +3708,7 @@ def shred_demote_teacher_topk(
         out_tail = torch.where(
             row_has_demote,
             p_tail_renorm.to(dtype=teacher_p_tail.dtype),
-            teacher_p_tail.to(device=lp.device, dtype=teacher_p_tail.dtype),
+            teacher_p_tail.to(device=work_device, dtype=teacher_p_tail.dtype),
         )
         return new_lp, out_tail
     return new_lp, None
