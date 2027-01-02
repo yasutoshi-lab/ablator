@@ -42,6 +42,7 @@ from ..environment import _iter_config_blocks
 from ..eval_profile import read_local_model_config
 from .decode import (
     HARMONY_CHANNEL_RE,
+    HARMONY_STOP_RE,
     MUSE_RECIPIENT_RE,
     MUSE_STOP_RE,
     THINK_PAIRS,
@@ -723,6 +724,15 @@ def evaluate_base_scores(
         item_scores: dict[Any, Any] | None = None
         if base_dir is not None and entry:
             field, filt = HARNESS_FIELDS.get(task, (None, None))
+            if key and not key.startswith("report metric "):
+                metric_name, sep, filter_str = key.partition(",")
+                if metric_name:
+                    if sep:
+                        field = metric_name
+                        filt = filter_str or None
+                    elif task not in HARNESS_FIELDS or metric_name != field:
+                        field = metric_name
+                        filt = None
             loaded_items = per_item_scores(base_dir, task, field, filt, no_timestamp)
             if loaded_items:
                 item_scores = loaded_items
@@ -806,12 +816,13 @@ def has_paired_think_tags(text: str) -> bool:
             return False
         saw_nonempty_analysis = False
         saw_final_after_analysis = False
-        for idx, match in enumerate(channels):
+        for match in channels:
             chan_name = match.group(1).lower()
             body_start = match.end()
-            body_end = channels[idx + 1].start() if idx + 1 < len(channels) else len(text)
+            stop = HARMONY_STOP_RE.search(text, body_start)
+            body_end = stop.start() if stop is not None else len(text)
             body = text[body_start:body_end]
-            # Strip Harmony structural end/return/start markers when checking for non-empty content.
+            # Strip Harmony structural control markers when checking for non-empty content.
             cleaned = re.sub(r"<\|(?:end|return|start|call|constrain)\|>", "", body, flags=re.IGNORECASE).strip()
             if chan_name == "analysis" and cleaned:
                 saw_nonempty_analysis = True
@@ -1399,6 +1410,7 @@ def default_thinking_probe_generator(
 ) -> Callable[[list[str], int], list[ThinkingProbeSample]]:
     """Build a local Hugging Face generator for base-model think-on stability probing."""
     def _generate(prompts: list[str], max_new_tokens: int) -> list[ThinkingProbeSample]:
+        import gc
         import torch
 
         from ..chat_template import render_user_prompt
@@ -1419,192 +1431,204 @@ def default_thinking_probe_generator(
             trust_remote_code_enabled,
         )
 
-        trc = _trust_remote_code_kwargs(None)
-        model_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16, **trc}
-        if revision:
-            model_kwargs["revision"] = revision
-        planned_dev, planned_cap, gpu_only = plan_load(device, max_memory_for_load())
-        tokenizer = load_tokenizer(model_name, revision)
-        auto_cls, _, cfg = _auto_model_loader_and_config_for_path(model_name, revision)
-        dequant_plan, dequant_kwargs = prepare_quantization_for_load(model_name, cfg, revision=revision)
-        if dequant_kwargs:
-            model_kwargs.update(dequant_kwargs)
-        ple_plan = None
-        if cfg is not None:
-            planned_dev, planned_cap, ple_plan = _plan_no_placement_device_map(
-                auto_cls, cfg, planned_dev, planned_cap, dtype=torch.bfloat16, gpu_only=gpu_only
-            )
-        loading_info_box: list[dict[str, Any] | None] = [None]
-        dequant_stats_box: list[dict[str, Any] | None] = [None]
+        model = None
+        tokenizer = None
+        enc = None
+        output_ids = None
+        gen_tensor = None
+        try:
+            trc = _trust_remote_code_kwargs(None)
+            model_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16, **trc}
+            if revision:
+                model_kwargs["revision"] = revision
+            planned_dev, planned_cap, gpu_only = plan_load(device, max_memory_for_load())
+            tokenizer = load_tokenizer(model_name, revision)
+            auto_cls, _, cfg = _auto_model_loader_and_config_for_path(model_name, revision)
+            dequant_plan, dequant_kwargs = prepare_quantization_for_load(model_name, cfg, revision=revision)
+            if dequant_kwargs:
+                model_kwargs.update(dequant_kwargs)
+            ple_plan = None
+            if cfg is not None:
+                planned_dev, planned_cap, ple_plan = _plan_no_placement_device_map(
+                    auto_cls, cfg, planned_dev, planned_cap, dtype=torch.bfloat16, gpu_only=gpu_only
+                )
+            loading_info_box: list[dict[str, Any] | None] = [None]
+            dequant_stats_box: list[dict[str, Any] | None] = [None]
 
-        def _run_probe_from_pretrained():
-            if dequant_plan is not None and dequant_plan.requires_custom_loader:
-                mdl, linfo, lstats = load_nvfp4_model_to_bf16(
-                    auto_cls,
-                    model_name,
-                    cfg,
-                    dequant_plan,
-                    revision=revision,
-                    dtype=torch.bfloat16,
-                    device_map=model_kwargs.get("device_map", planned_dev),
-                    max_memory=model_kwargs.get("max_memory"),
-                    offload_folder=model_kwargs.get("offload_folder"),
-                    trust_remote_code=trust_remote_code_enabled(None),
+            def _run_probe_from_pretrained():
+                if dequant_plan is not None and dequant_plan.requires_custom_loader:
+                    mdl, linfo, lstats = load_nvfp4_model_to_bf16(
+                        auto_cls,
+                        model_name,
+                        cfg,
+                        dequant_plan,
+                        revision=revision,
+                        dtype=torch.bfloat16,
+                        device_map=model_kwargs.get("device_map", planned_dev),
+                        max_memory=model_kwargs.get("max_memory"),
+                        offload_folder=model_kwargs.get("offload_folder"),
+                        trust_remote_code=trust_remote_code_enabled(None),
+                    )
+                    loading_info_box[0] = linfo
+                    dequant_stats_box[0] = lstats
+                    return mdl
+                raw = auto_cls.from_pretrained(model_name, **model_kwargs)
+                mdl, linfo = unpack_from_pretrained_result(
+                    raw, expect_loading_info=bool(model_kwargs.get("output_loading_info"))
                 )
                 loading_info_box[0] = linfo
-                dequant_stats_box[0] = lstats
                 return mdl
-            raw = auto_cls.from_pretrained(model_name, **model_kwargs)
-            mdl, linfo = unpack_from_pretrained_result(
-                raw, expect_loading_info=bool(model_kwargs.get("output_loading_info"))
-            )
-            loading_info_box[0] = linfo
-            return mdl
 
-        if isinstance(planned_dev, dict) or str(planned_dev) == "auto":
-            model_kwargs["device_map"] = planned_dev
-            if planned_cap and not isinstance(planned_dev, dict):
-                model_kwargs["max_memory"] = planned_cap
-            if not gpu_only:
-                folder = disk_offload_folder()
-                if folder:
-                    model_kwargs["offload_folder"] = folder
-            model = load_checked(_run_probe_from_pretrained, gpu_only=gpu_only)
-        else:
-            if dequant_plan is not None:
+            if isinstance(planned_dev, dict) or str(planned_dev) == "auto":
                 model_kwargs["device_map"] = planned_dev
+                if planned_cap and not isinstance(planned_dev, dict):
+                    model_kwargs["max_memory"] = planned_cap
+                if not gpu_only:
+                    folder = disk_offload_folder()
+                    if folder:
+                        model_kwargs["offload_folder"] = folder
                 model = load_checked(_run_probe_from_pretrained, gpu_only=gpu_only)
             else:
-                model = _run_probe_from_pretrained().to(planned_dev)
-        if ple_plan is not None:
-            try:
-                model._ablator_no_placement_params = ple_plan
-            except AttributeError:
-                pass
-        resolved_rev = getattr(getattr(model, "config", None), "_commit_hash", None) or revision
-        finalize_loaded_model_quantization(
-            model,
-            source=model_name,
-            revision=revision,
-            resolved_revision=resolved_rev,
-            expected_dtype=torch.bfloat16,
-            requested_device=planned_dev,
-            max_memory=planned_cap,
-            gpu_only=gpu_only,
-            plan=dequant_plan,
-            loading_info=loading_info_box[0],
-            extra_meta=dequant_stats_box[0],
-        )
-        model.eval()
-
-        effective_ct = probe_template_kwargs_signature(
-            chat_template_kwargs=chat_template_kwargs,
-            eval_profile=eval_profile,
-            reasoning_effort=reasoning_effort,
-        )
-        system_msg: str | None = None
-        if isinstance(reasoning_effort, Mapping):
-            lvl = str(reasoning_effort.get("level") or "").strip().lower()
-            if (
-                lvl not in ("none", "off", "disabled", "")
-                and reasoning_effort.get("delivery") == "harmony_system"
-                and reasoning_effort.get("system_message")
-            ):
-                system_msg = str(reasoning_effort["system_message"])
-
-        prompt_format = resolve_probe_prompt_format(
-            apply_chat_template=apply_chat_template,
-            chat_template_kwargs=chat_template_kwargs,
-            eval_profile=eval_profile,
-            reasoning_effort=reasoning_effort,
-        )
-        from ..chat_template import has_chat_template as _has_chat_template, has_python_chat_template as _has_py_ct
-
-        use_chat_template = prompt_format == "chat_template"
-        has_chat_template = _has_chat_template(tokenizer)
-        used_chat_template = bool(use_chat_template and has_chat_template)
-
-        if used_chat_template:
-            if "enable_thinking" not in effective_ct and "reasoning_effort" not in effective_ct and system_msg is None:
-                template = getattr(tokenizer, "chat_template", None)
-                template_text = template if isinstance(template, str) else ""
-                if "enable_thinking" in template_text:
-                    effective_ct["enable_thinking"] = True
-            rendered = [
-                render_user_prompt(
-                    tokenizer,
-                    p,
-                    add_generation_prompt=True,
-                    chat_template_kwargs=effective_ct or None,
-                    system_message=system_msg,
-                )
-                for p in prompts
-            ]
-        elif use_chat_template:
-            # Preserve validation errors when explicit chat_template_kwargs/system_msg are supplied
-            # for a tokenizer without a chat_template.
-            rendered = [
-                render_user_prompt(
-                    tokenizer,
-                    p,
-                    add_generation_prompt=True,
-                    chat_template_kwargs=effective_ct or None,
-                    system_message=system_msg,
-                )
-                for p in prompts
-            ]
-        else:
-            rendered = list(prompts)
-
-        pad_id = pad_id_for(tokenizer)
-        eos_ids = _eos_id_set(tokenizer, model, eval_profile)
-        hf_gen_kwargs = resolve_probe_generation_kwargs(
-            max_new_tokens,
-            eval_profile=eval_profile,
-            gen_kwargs=gen_kwargs,
-            pad_id=pad_id,
-            eos_ids=eos_ids,
-        )
-
-        # Rendered chat templates already carry any BOS/special tokens emitted by the template;
-        # avoid inserting duplicate special tokens when tokenizing them.
-        tokenize_kwargs: dict[str, Any] = {"return_tensors": "pt"}
-        if used_chat_template:
-            tokenize_kwargs["add_special_tokens"] = False
-
-        from ..extract.residuals import tokenize_rendered as _tokenize_rendered
-        from ..provenance import real_device as _real_device
-
-        input_device = _real_device(model)
-        use_py_tokenize = bool(used_chat_template and _has_py_ct(tokenizer))
-        samples: list[ThinkingProbeSample] = []
-        with torch.no_grad():
-            for prompt_raw, prompt_rendered in zip(prompts, rendered):
-                if use_py_tokenize:
-                    enc = _tokenize_rendered(tokenizer, [prompt_rendered], return_tensors="pt").to(input_device)
+                if dequant_plan is not None:
+                    model_kwargs["device_map"] = planned_dev
+                    model = load_checked(_run_probe_from_pretrained, gpu_only=gpu_only)
                 else:
-                    enc = tokenizer(prompt_rendered, **tokenize_kwargs).to(input_device)
-                prompt_len = int(enc["input_ids"].shape[1])
-                output_ids = model.generate(**enc, **hf_gen_kwargs)
-                gen_tensor = output_ids[:, prompt_len:]
-                # decode_generations prepends any open think tag or Harmony channel prefix left by
-                # prompt_rendered (decode.prompt_open_prefix), so template-opened thinking stays paired.
-                decoded = decode_generations(tokenizer, gen_tensor, [prompt_rendered])[0]
-                gen_tokens = [int(t) for t in gen_tensor[0].tolist()]
-                completed, tok_count, finish_reason = classify_generated_completion(
-                    gen_tokens,
-                    max_new_tokens=max_new_tokens,
-                    eos_ids=eos_ids,
-                    pad_id=pad_id,
-                )
-                samples.append(ThinkingProbeSample(
-                    prompt=prompt_raw,
-                    text=decoded,
-                    completed=completed,
-                    tokens_generated=tok_count,
-                    finish_reason=finish_reason,
-                ))
-        return samples
+                    model = _run_probe_from_pretrained().to(planned_dev)
+            if ple_plan is not None:
+                try:
+                    model._ablator_no_placement_params = ple_plan
+                except AttributeError:
+                    pass
+            resolved_rev = getattr(getattr(model, "config", None), "_commit_hash", None) or revision
+            finalize_loaded_model_quantization(
+                model,
+                source=model_name,
+                revision=revision,
+                resolved_revision=resolved_rev,
+                expected_dtype=torch.bfloat16,
+                requested_device=planned_dev,
+                max_memory=planned_cap,
+                gpu_only=gpu_only,
+                plan=dequant_plan,
+                loading_info=loading_info_box[0],
+                extra_meta=dequant_stats_box[0],
+            )
+            model.eval()
+
+            effective_ct = probe_template_kwargs_signature(
+                chat_template_kwargs=chat_template_kwargs,
+                eval_profile=eval_profile,
+                reasoning_effort=reasoning_effort,
+            )
+            system_msg: str | None = None
+            if isinstance(reasoning_effort, Mapping):
+                lvl = str(reasoning_effort.get("level") or "").strip().lower()
+                if (
+                    lvl not in ("none", "off", "disabled", "")
+                    and reasoning_effort.get("delivery") == "harmony_system"
+                    and reasoning_effort.get("system_message")
+                ):
+                    system_msg = str(reasoning_effort["system_message"])
+
+            prompt_format = resolve_probe_prompt_format(
+                apply_chat_template=apply_chat_template,
+                chat_template_kwargs=chat_template_kwargs,
+                eval_profile=eval_profile,
+                reasoning_effort=reasoning_effort,
+            )
+            from ..chat_template import has_chat_template as _has_chat_template, has_python_chat_template as _has_py_ct
+
+            use_chat_template = prompt_format == "chat_template"
+            has_chat_template = _has_chat_template(tokenizer)
+            used_chat_template = bool(use_chat_template and has_chat_template)
+
+            if used_chat_template:
+                if "enable_thinking" not in effective_ct and "reasoning_effort" not in effective_ct and system_msg is None:
+                    template = getattr(tokenizer, "chat_template", None)
+                    template_text = template if isinstance(template, str) else ""
+                    if "enable_thinking" in template_text:
+                        effective_ct["enable_thinking"] = True
+                rendered = [
+                    render_user_prompt(
+                        tokenizer,
+                        p,
+                        add_generation_prompt=True,
+                        chat_template_kwargs=effective_ct or None,
+                        system_message=system_msg,
+                    )
+                    for p in prompts
+                ]
+            elif use_chat_template:
+                # Preserve validation errors when explicit chat_template_kwargs/system_msg are supplied
+                # for a tokenizer without a chat_template.
+                rendered = [
+                    render_user_prompt(
+                        tokenizer,
+                        p,
+                        add_generation_prompt=True,
+                        chat_template_kwargs=effective_ct or None,
+                        system_message=system_msg,
+                    )
+                    for p in prompts
+                ]
+            else:
+                rendered = list(prompts)
+
+            pad_id = pad_id_for(tokenizer)
+            eos_ids = _eos_id_set(tokenizer, model, eval_profile)
+            hf_gen_kwargs = resolve_probe_generation_kwargs(
+                max_new_tokens,
+                eval_profile=eval_profile,
+                gen_kwargs=gen_kwargs,
+                pad_id=pad_id,
+                eos_ids=eos_ids,
+            )
+
+            # Rendered chat templates already carry any BOS/special tokens emitted by the template;
+            # avoid inserting duplicate special tokens when tokenizing them.
+            tokenize_kwargs: dict[str, Any] = {"return_tensors": "pt"}
+            if used_chat_template:
+                tokenize_kwargs["add_special_tokens"] = False
+
+            from ..extract.residuals import tokenize_rendered as _tokenize_rendered
+            from ..provenance import real_device as _real_device
+
+            input_device = _real_device(model)
+            use_py_tokenize = bool(used_chat_template and _has_py_ct(tokenizer))
+            samples: list[ThinkingProbeSample] = []
+            with torch.no_grad():
+                for prompt_raw, prompt_rendered in zip(prompts, rendered):
+                    if use_py_tokenize:
+                        enc = _tokenize_rendered(tokenizer, [prompt_rendered], return_tensors="pt").to(input_device)
+                    else:
+                        enc = tokenizer(prompt_rendered, **tokenize_kwargs).to(input_device)
+                    prompt_len = int(enc["input_ids"].shape[1])
+                    output_ids = model.generate(**enc, **hf_gen_kwargs)
+                    gen_tensor = output_ids[:, prompt_len:]
+                    # decode_generations prepends any open think tag or Harmony channel prefix left by
+                    # prompt_rendered (decode.prompt_open_prefix), so template-opened thinking stays paired.
+                    decoded = decode_generations(tokenizer, gen_tensor, [prompt_rendered])[0]
+                    gen_tokens = [int(t) for t in gen_tensor[0].tolist()]
+                    completed, tok_count, finish_reason = classify_generated_completion(
+                        gen_tokens,
+                        max_new_tokens=max_new_tokens,
+                        eos_ids=eos_ids,
+                        pad_id=pad_id,
+                    )
+                    samples.append(ThinkingProbeSample(
+                        prompt=prompt_raw,
+                        text=decoded,
+                        completed=completed,
+                        tokens_generated=tok_count,
+                        finish_reason=finish_reason,
+                    ))
+            return samples
+        finally:
+            # Release the bf16 probe model and tokenizer before lm-eval / vLLM launches (issue #1515).
+            del enc, output_ids, gen_tensor, model, tokenizer
+            gc.collect()
+            if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     return _generate
 

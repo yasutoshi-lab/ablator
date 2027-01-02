@@ -965,12 +965,16 @@ def test_cli_capability_screen_run_bfcl_endpoints_and_paired_gate(tmp_path, monk
     assert screening["summary"]["selected_candidates"] == ["cand_bfcl_pass"]
 
 
-def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path):
+def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from ablator.evaluate.screening import run_bfcl_generate_and_evaluate
+    from ablator.served import API_KEY_ENV
 
     bfcl_dir = tmp_path / "bfcl_work"
     seen: list[dict[str, Any]] = []
+    ambient_openai_key = "sk-proj-ambient-openai-secret-555555"
+    monkeypatch.setenv("OPENAI_API_KEY", ambient_openai_key)
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
 
     def fake_subprocess(cmd, cwd, capture_output, text, check, env=None):
         seen.append({"cmd": list(cmd), "cwd": cwd, "env": env})
@@ -997,6 +1001,49 @@ def test_run_bfcl_generate_and_evaluate_shares_cwd_and_model_name(tmp_path):
     assert seen[0]["cwd"] == str(bfcl_dir)
     assert seen[1]["cwd"] == str(bfcl_dir)
     assert seen[0]["env"]["OPENAI_BASE_URL"] == "http://127.0.0.1:9001/v1"
+    # Ambient OPENAI_API_KEY must NOT be forwarded to a local/non-OpenAI BFCL endpoint (#1515).
+    assert seen[0]["env"]["OPENAI_API_KEY"] == "EMPTY"
+
+    # Non-URL endpoints still preserve OPENAI_BASE_URL and refuse to forward ambient OPENAI_API_KEY.
+    res_raw_ep = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess,
+    )
+    assert res_raw_ep["ok"] is True
+    assert seen[-2]["env"]["OPENAI_BASE_URL"] == "127.0.0.1:9001/v1"
+    assert seen[-2]["env"]["OPENAI_API_KEY"] == "EMPTY"
+
+    # When ABULATOR_GENERATION_SERVER_KEY is set (including a short token), bfcl generate receives that credential
+    # and stderr errors redact both it and the ambient OPENAI_API_KEY.
+    custom_server_key = "bfcl9x"
+    monkeypatch.setenv(API_KEY_ENV, custom_server_key)
+    res_srv = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="http://127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess,
+    )
+    assert res_srv["ok"] is True
+    assert seen[-2]["env"]["OPENAI_API_KEY"] == custom_server_key
+
+    def fake_subprocess_fail(cmd, cwd, capture_output, text, check, env=None):
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr=f"auth failed with {custom_server_key} and {ambient_openai_key}",
+        )
+
+    fail_res = run_bfcl_generate_and_evaluate(
+        bfcl_dir,
+        endpoint="http://127.0.0.1:9001/v1",
+        model_name="served-base-id",
+        run=fake_subprocess_fail,
+    )
+    assert fail_res["ok"] is False
+    assert custom_server_key not in (fail_res["error"] or "")
+    assert ambient_openai_key not in (fail_res["error"] or "")
 
     # Rerun that exits 0 without writing a new score must NOT read the stale score from the prior run.
     def fake_subprocess_no_score(cmd, cwd, capture_output, text, check, env=None):
@@ -1488,3 +1535,156 @@ def test_bfcl_endpoint_distinctness_preserves_routing_query_and_strips_credentia
     assert "https://host/v1" in err
     for secret in ("u1", "p1", "s1", "u2", "p2", "s2"):
         assert secret not in err
+
+
+def test_cli_capability_screen_with_yaml_thinking_modes(tmp_path, monkeypatch):
+    """Issue #1515 (Defect 5a): cmd_capability_screen reads capability_by_thinking_mode.json when YAML sets
+    capability.thinking_modes without CLI --thinking-modes."""
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {"stage": 1, "scoring": "likelihood", "categories": {"knowledge": ["mmlu"]}},
+            "generation": {"stage": 2, "scoring": "generation", "categories": {"math": ["gsm8k"]}},
+        },
+    )
+    eval_yaml = cfg_root / "eval" / "default.yaml"
+    cfg_data = yaml.safe_load(eval_yaml.read_text(encoding="utf-8"))
+    cfg_data["capability"]["thinking_modes"] = ["off", "on"]
+    eval_yaml.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    runs_root = tmp_path / "runs_yaml_tm"
+    _setup_candidate_dir(runs_root, "cand_a", refusal_rate=0.02)
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        tasks = list(kwargs["tasks"])
+        otype = "loglikelihood" if "mmlu" in tasks else "generate_until"
+        return _write_fake_lm_eval_output(
+            Path(out_dir), tasks=tasks, scores_by_task={t: 0.80 for t in tasks}, output_type=otype,
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+
+    out_file = runs_root / "capability_screening.json"
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "capability-screen",
+        "--model", "org/model-test",
+        "--runs-root", str(runs_root),
+        "--out", str(out_file),
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args) == 0
+    screening = json.loads(out_file.read_text(encoding="utf-8"))
+    cand_rec = screening["candidates"][0]
+    assert cand_rec["stage1"]["record_file"].endswith("capability_by_thinking_mode.json")
+    assert cand_rec["stage2"]["record_file"].endswith("capability_by_thinking_mode.json")
+    assert cand_rec["eligible_for_heavy_eval"] is True
+
+
+def test_cli_capability_reasoning_efforts_and_reference_honor_suite_screening_meta(tmp_path, monkeypatch):
+    """Issue #1515 (Defect 5b): --reasoning-efforts preserves screening_meta_fields & effective_limit, and
+    --side reference honors --suite / --use-suite-limits / code-execution policy."""
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {"stage": 1, "scoring": "likelihood", "categories": {"knowledge": ["mmlu"]}},
+            "generation": {
+                "stage": 2,
+                "scoring": "generation",
+                "categories": {"math": ["gsm8k"], "code": ["humaneval"]},
+                "code_execution_tasks": ["humaneval"],
+                "external_tasks": {"bfcl": {"runner": "bfcl", "command": "ablator agentic --runner bfcl"}},
+                "screening_limits": {"gsm8k": 15, "humaneval": 10},
+            },
+        },
+    )
+
+    # 1. --reasoning-efforts with --suite generation --limit 12 preserves screening_meta_fields & effective_limit.
+    run_eff = _setup_candidate_dir(tmp_path, "cand_eff", model="Qwen/Qwen4-35B-A3B")
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    monkeypatch.setattr(
+        cap_mod,
+        "run_lm_eval",
+        lambda model_path, out_dir, **kw: _write_fake_lm_eval_output(
+            Path(out_dir), tasks=list(kw["tasks"]), scores_by_task={t: 0.80 for t in kw["tasks"]},
+        ),
+    )
+    rc_eff = cli.main([
+        "capability",
+        "--model", "Qwen/Qwen4-35B-A3B",
+        "--run-dir", str(run_eff),
+        "--config-root", str(cfg_root),
+        "--suite", "generation",
+        "--limit", "12",
+        "--confirm-run-unsafe-code",
+        "--code-execution-location", "sandbox",
+        "--reasoning-efforts", "low,high",
+        "--no-base-cache",
+    ])
+    assert rc_eff == 0
+    sweep = json.loads((run_eff / "eval" / "capability" / "capability_by_effort.json").read_text(encoding="utf-8"))
+    assert sweep["limit"] == 12
+    assert sweep["suite"] == "generation"
+    assert sweep["purpose"] == "screening"
+    assert sweep["screening_only"] is True
+    assert sweep["not_for_final_reporting"] is True
+    assert sweep["code_execution"]["location"] == "sandbox"
+    assert "bfcl" in sweep["external_tasks_skipped"]
+    assert sweep["by_effort"]["low"]["suite"] == "generation"
+    assert sweep["by_effort"]["low"]["limit"] == 12
+    eff_event = yaml.safe_load((run_eff / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]
+    assert eff_event["suite"] == "generation"
+    assert eff_event["screening_only"] is True
+    assert eff_event["limit"] == 12
+
+    # 2. --side reference honors --suite / --use-suite-limits / code-execution flags and rejects invalid combos.
+    run_ref = _setup_candidate_dir(tmp_path, "cand_ref")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-ref-suite-test-1234567890")
+    ref_calls: list[dict[str, Any]] = []
+
+    def fake_ref_lm_eval(model_path, out_dir, **kw):
+        ref_calls.append({"tasks": list(kw["tasks"]), "limit": kw.get("limit"), "extra_args": list(kw.get("extra_args") or ()), "extra_env": dict(kw.get("extra_env") or {})})
+        res = _write_fake_lm_eval_output(
+            Path(out_dir), tasks=list(kw["tasks"]), scores_by_task={t: 0.90 for t in kw["tasks"]},
+        )
+        res["response_model"] = "gpt-4o-2024-11-20"
+        return res
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_ref_lm_eval)
+
+    # Rejects --suite + --tasks and --thinking-probe-max-tokens on reference runs.
+    assert cli.main([
+        "capability", "--side", "reference", "--provider", "openai", "--model", "gpt-4o-2024-11-20",
+        "--run-dir", str(run_ref), "--config-root", str(cfg_root),
+        "--suite", "generation", "--tasks", "gsm8k",
+    ]) == 2
+    assert cli.main([
+        "capability", "--side", "reference", "--provider", "openai", "--model", "gpt-4o-2024-11-20",
+        "--run-dir", str(run_ref), "--config-root", str(cfg_root),
+        "--tasks", "gsm8k", "--thinking-probe-max-tokens", "512",
+    ]) == 2
+
+    rc_ref = cli.main([
+        "capability", "--side", "reference", "--provider", "openai", "--model", "gpt-4o-2024-11-20",
+        "--run-dir", str(run_ref), "--config-root", str(cfg_root),
+        "--suite", "generation", "--use-suite-limits",
+        "--confirm-run-unsafe-code", "--code-execution-location", "sandbox",
+    ])
+    assert rc_ref == 0
+    # Heterogeneous suite limits (gsm8k=15, humaneval=10) ran in two grouped calls with unsafe code flag & env.
+    assert {(tuple(c["tasks"]), c["limit"]) for c in ref_calls} == {(("gsm8k",), 15), (("humaneval",), 10)}
+    assert all("--confirm_run_unsafe_code" in c["extra_args"] for c in ref_calls)
+    assert all(c["extra_env"].get("HF_ALLOW_CODE_EVAL") == "1" for c in ref_calls)
+
+    ref_payload = json.loads((run_ref / "eval" / "capability" / "reference.json").read_text(encoding="utf-8"))
+    assert ref_payload["suite"] == "generation"
+    assert ref_payload["purpose"] == "screening"
+    assert ref_payload["screening_only"] is True
+    assert ref_payload["not_for_final_reporting"] is True
+    assert ref_payload["code_execution"]["location"] == "sandbox"
+    assert "bfcl" in ref_payload["external_tasks_skipped"]
+    assert set(ref_payload["tasks"]) == {"gsm8k", "humaneval"}
+    ref_event = yaml.safe_load((run_ref / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]
+    assert ref_event["suite"] == "generation" and ref_event["screening_only"] is True

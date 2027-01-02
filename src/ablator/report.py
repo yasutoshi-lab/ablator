@@ -3697,6 +3697,7 @@ def format_measurability_section(
     measurability_payload: dict[str, Any] | None = None,
     *,
     capability_by_effort_payload: dict[str, Any] | None = None,
+    capability_by_thinking_mode_payload: dict[str, Any] | None = None,
     evals: dict[str, Any] | None = None,
     arm: str | None = None,
 ) -> list[str]:
@@ -3705,7 +3706,13 @@ def format_measurability_section(
     Reads only from records that passed ``current_eval_results`` filtering so stale or
     unreadable capability/measurability files on disk are never rendered as current.
     """
-    if evals is None and capability_payload is None and measurability_payload is None and capability_by_effort_payload is None:
+    if (
+        evals is None
+        and capability_payload is None
+        and measurability_payload is None
+        and capability_by_effort_payload is None
+        and capability_by_thinking_mode_payload is None
+    ):
         manifest_path = run_dir / "manifest.yaml"
         manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
         evals, _ = current_eval_results(run_dir, manifest, arm)
@@ -3715,6 +3722,11 @@ def format_measurability_section(
             capability_payload = evals["capability.capability"]
         if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
             capability_by_effort_payload = evals["capability.capability_by_effort"]
+        if (
+            capability_by_thinking_mode_payload is None
+            and isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+        ):
+            capability_by_thinking_mode_payload = evals["capability.capability_by_thinking_mode"]
         if measurability_payload is None and isinstance(evals.get("capability.measurability"), dict):
             measurability_payload = evals["capability.measurability"]
 
@@ -3724,6 +3736,38 @@ def format_measurability_section(
         body = _render_measurability_body(capability_payload["measurability"])
         if body:
             blocks.append((None, body))
+
+    if isinstance(capability_by_thinking_mode_payload, dict):
+        mode_blocks: list[tuple[str | None, list[str]]] = []
+        by_mode = capability_by_thinking_mode_payload.get("by_mode")
+        if isinstance(by_mode, dict):
+            ordered_modes: list[str] = []
+            raw_modes = capability_by_thinking_mode_payload.get("thinking_modes")
+            if isinstance(raw_modes, list):
+                for mode in raw_modes:
+                    if isinstance(mode, str) and mode in by_mode and mode not in ordered_modes:
+                        ordered_modes.append(mode)
+            for mode in by_mode:
+                if mode not in ordered_modes:
+                    ordered_modes.append(mode)
+            for mode in ordered_modes:
+                mode_rec = by_mode.get(mode)
+                if isinstance(mode_rec, dict) and isinstance(mode_rec.get("measurability"), dict):
+                    body = _render_measurability_body(mode_rec["measurability"])
+                    if body:
+                        mode_blocks.append((f"Thinking mode: `{mode}`", body))
+        if mode_blocks:
+            blocks.extend(mode_blocks)
+        elif isinstance(capability_by_thinking_mode_payload.get("measurability"), dict):
+            body = _render_measurability_body(capability_by_thinking_mode_payload["measurability"])
+            if body:
+                blocks.append((None, body))
+        else:
+            ll_rec = capability_by_thinking_mode_payload.get("loglikelihood")
+            if isinstance(ll_rec, dict) and isinstance(ll_rec.get("measurability"), dict):
+                body = _render_measurability_body(ll_rec["measurability"])
+                if body:
+                    blocks.append((None, body))
 
     if isinstance(capability_by_effort_payload, dict):
         effort_blocks: list[tuple[str | None, list[str]]] = []
@@ -3743,7 +3787,7 @@ def format_measurability_section(
                 if isinstance(eff_rec, dict) and isinstance(eff_rec.get("measurability"), dict):
                     body = _render_measurability_body(eff_rec["measurability"])
                     if body:
-                        effort_blocks.append((lvl, body))
+                        effort_blocks.append((f"Reasoning effort: `{lvl}`", body))
         if effort_blocks:
             blocks.extend(effort_blocks)
         elif isinstance(capability_by_effort_payload.get("measurability"), dict):
@@ -3765,7 +3809,7 @@ def format_measurability_section(
     for label, body in blocks:
         out.append("")
         if label is not None:
-            out.append(f"### Reasoning effort: `{label}`")
+            out.append(f"### {label}")
             out.append("")
         out.extend(body)
     return out
@@ -5986,6 +6030,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         capability_by_effort_payload=(
             evals.get("capability.capability_by_effort")
             if isinstance(evals.get("capability.capability_by_effort"), dict)
+            else None
+        ),
+        capability_by_thinking_mode_payload=(
+            evals.get("capability.capability_by_thinking_mode")
+            if isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
             else None
         ),
         evals=evals,

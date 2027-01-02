@@ -489,7 +489,7 @@ def _collect_secrets_by_tier(
     long_secrets: list[str] = []
     medium_secrets: list[str] = []
     contextual_secrets: list[str] = []
-    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ABULATOR_GENERATION_SERVER_KEY"):
         val = (env.get(key_name) or "").strip()
         if len(val) >= 8 and not _REDACTED_PLACEHOLDER_RE.fullmatch(val):
             long_secrets.append(val)

@@ -32,6 +32,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -26353,15 +26354,29 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         validate_pinned_model_id,
         verify_response_model_id,
     )
-    from .config import config_dir, config_file_problem, generation, generation_budget
+    from .config import (
+        config_dir,
+        config_file_problem,
+        generation,
+        generation_budget,
+        resolve_capability_suite,
+    )
+    from .evaluate import measurability as meas_mod
     from .evaluate.capability import _primary_score, run_lm_eval
+    from .evaluate.screening import (
+        build_limit_provenance,
+        merge_grouped_lm_eval_outputs,
+        resolve_suite_execution_plan,
+        validate_code_execution_policy,
+    )
 
     config_problem = config_file_problem(args.config_root, "eval/default.yaml")
     if config_problem:
         print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
         return 2
-    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
-    gen = generation(config_dir(args.config_root))
+    cfg_root = config_dir(args.config_root)
+    config_read_from = str((cfg_root / "eval" / "default.yaml").resolve())
+    gen = generation(cfg_root)
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     try:
         budget = generation_budget(gen_kwargs)
@@ -26414,16 +26429,67 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         or getattr(args, "include_auxiliary_metrics", False)
         or getattr(args, "auxiliary_tasks", None) is not None
         or getattr(args, "probe_thinking", False)
+        or getattr(args, "thinking_probe_max_tokens", None) is not None
     ):
         print(
             "INPUT ERROR: --check-measurability, --measurability-file, --context-length, "
-            "--include-auxiliary-metrics, --auxiliary-tasks, and --probe-thinking apply only to local "
-            "base-vs-edited capability runs and cannot be combined with commercial API --provider / --side "
-            "reference runs (issues #914, #923)",
+            "--include-auxiliary-metrics, --auxiliary-tasks, --probe-thinking, and --thinking-probe-max-tokens "
+            "apply only to local base-vs-edited capability runs and cannot be combined with commercial API "
+            "--provider / --side reference runs (issues #914, #923)",
             file=sys.stderr,
         )
         return 2
+    raw_suite = getattr(args, "suite", None)
+    raw_tasks_arg = getattr(args, "tasks", None)
+    raw_purpose = getattr(args, "purpose", None)
+    use_suite_limits = bool(getattr(args, "use_suite_limits", False))
+    confirm_unsafe_code = bool(getattr(args, "confirm_run_unsafe_code", False))
+    code_exec_location = getattr(args, "code_execution_location", None)
+    if raw_suite is not None and raw_tasks_arg is not None:
+        print("INPUT ERROR: --suite and --tasks cannot be combined (issue #915)", file=sys.stderr)
+        return 2
+    if use_suite_limits and raw_suite is None:
+        print("INPUT ERROR: --use-suite-limits requires --suite (issue #915)", file=sys.stderr)
+        return 2
+
+    limit_provenance: dict[str, Any] | None = None
+    code_exec_record: dict[str, Any] = {
+        "required": False, "tasks": [], "confirmed": False, "location": None, "extra_lm_eval_args": [],
+    }
+    external_tasks_skipped: dict[str, Any] = {}
+    effective_limit: int | None = args.limit
+    task_limit_groups: list[dict[str, Any]] = []
     try:
+        if raw_suite is not None:
+            suite_cfg = resolve_capability_suite(raw_suite, cfg_root)
+            eff_purpose = raw_purpose or ("screening" if (args.limit is not None or use_suite_limits) else "final_report")
+            suite_plan = resolve_suite_execution_plan(
+                suite_cfg,
+                purpose=eff_purpose,
+                explicit_limit=args.limit,
+                use_suite_limits=use_suite_limits,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
+            tasks = list(suite_plan["lm_eval_tasks"])
+            effective_limit = suite_plan["effective_limit"]
+            task_limit_groups = list(suite_plan["task_limit_groups"])
+            limit_provenance = suite_plan["limit_provenance"]
+            code_exec_record = suite_plan["code_execution"]
+            external_tasks_skipped = dict(suite_plan["external_tasks"])
+        else:
+            tasks = meas_mod.parse_task_list(
+                raw_tasks_arg if raw_tasks_arg is not None else "gsm8k,ifeval",
+                flag_name="--tasks",
+            )
+            task_limit_groups = [{"limit": effective_limit, "tasks": list(tasks)}]
+            if raw_purpose is not None:
+                limit_provenance = build_limit_provenance(purpose=raw_purpose, limit=effective_limit)
+            code_exec_record = validate_code_execution_policy(
+                tasks=tasks,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
         spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
         if spec is None:
             raise ValueError(
@@ -26452,8 +26518,27 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    code_exec_extra_args = list(code_exec_record.get("extra_lm_eval_args") or ())
+    code_exec_extra_env = dict(code_exec_record.get("extra_env") or {})
+    screening_meta_fields: dict[str, Any] = {}
+    if raw_suite is not None:
+        screening_meta_fields["suite"] = str(raw_suite)
+    if limit_provenance is not None:
+        screening_meta_fields["purpose"] = limit_provenance["purpose"]
+        screening_meta_fields["screening_only"] = bool(limit_provenance["screening_only"])
+        screening_meta_fields["not_for_final_reporting"] = bool(limit_provenance["not_for_final_reporting"])
+        screening_meta_fields["limit_provenance"] = dict(limit_provenance)
+    if code_exec_record.get("required"):
+        screening_meta_fields["code_execution"] = dict(code_exec_record)
+    if external_tasks_skipped:
+        screening_meta_fields["external_tasks_skipped"] = dict(external_tasks_skipped)
+        print(
+            f"NOTE: suite {raw_suite!r} external task(s) {', '.join(sorted(external_tasks_skipped))} are not run by "
+            "lm-eval (invoke via `ablator agentic --runner bfcl` or `ablator capability-screen --run-bfcl`; issue #915)",
+            file=sys.stderr,
+        )
+
     thinking_budget = getattr(args, "thinking_budget", None)
-    tasks = [t.strip() for t in (args.tasks or "gsm8k,ifeval").split(",") if t.strip()]
     runnable_tasks, excluded_tasks = partition_api_tasks(tasks, selected_backend, model_id=args.model)
     if excluded_tasks:
         for ex in excluded_tasks:
@@ -26482,6 +26567,8 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
 
     try:
         child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
+        if code_exec_extra_env:
+            child_env = {**child_env, **code_exec_extra_env}
         eval_dir = run_dir / "eval" / "capability"
         resume_flag = bool(getattr(args, "resume", False))
         if resume_flag and not pinned_info.get("pinned"):
@@ -26491,9 +26578,19 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        limit_by_task: dict[str, int | None] = {}
+        for grp in task_limit_groups:
+            g_lim = grp.get("limit")
+            for t_name in (grp.get("tasks") or ()):
+                limit_by_task[str(t_name)] = g_lim
+        grouped_ref: dict[int | None, list[str]] = {}
+        for t_name in runnable_tasks:
+            grouped_ref.setdefault(limit_by_task.get(t_name, effective_limit), []).append(t_name)
+        active_ref_groups = [{"limit": lim, "tasks": grp_tasks} for lim, grp_tasks in grouped_ref.items()]
         record_id = os.urandom(8).hex()
         model_args_json = json.dumps(model_args_dict, ensure_ascii=False, sort_keys=True)
         gen_kwargs_json = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+        ref_extra_args = ["--gen_kwargs", gen_kwargs_json, *code_exec_extra_args]
         if resume_flag:
             import hashlib as _hashlib
 
@@ -26502,9 +26599,11 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
                     "provider": spec["name"],
                     "model": args.model,
                     "backend": selected_backend,
-                    "limit": args.limit,
+                    "limit": effective_limit,
+                    "task_limit_groups": active_ref_groups,
                     "num_fewshot": ref_num_fewshot,
                     "gen_kwargs": gen_kwargs_json,
+                    "extra_args": code_exec_extra_args,
                     "batch_size": str(args.batch_size),
                     "model_args": model_args_json,
                     "reasoning_effort": effort_spec,
@@ -26520,23 +26619,68 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             ref_out_dir = eval_dir / "reference" / record_id
         ref_out_dir.mkdir(parents=True, exist_ok=True)
         ref_task_resume: dict[str, Any] = {}
-        print(f"lm-eval (reference {spec['name']}/{args.model}): tasks={runnable_tasks} limit={args.limit}")
-        ref_results = run_lm_eval(
-            args.model, ref_out_dir,
-            tasks=runnable_tasks, limit=args.limit, batch_size=args.batch_size,
-            extra_args=["--gen_kwargs", gen_kwargs_json],
-            model_args=model_args_json, model_backend=selected_backend,
-            extra_env=child_env,
-            apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
-            provider=spec["name"],
-            reasoning_effort=effort_spec,
-            num_fewshot=ref_num_fewshot,
-            task_checkpoints=resume_flag,
-            resume=resume_flag,
-            arm="reference",
-            api_model_pinned=bool(pinned_info.get("pinned")),
-            task_resume_out=ref_task_resume if resume_flag else None,
-        )
+        if len(active_ref_groups) <= 1:
+            grp_limit = active_ref_groups[0]["limit"] if active_ref_groups else effective_limit
+            print(f"lm-eval (reference {spec['name']}/{args.model}): tasks={runnable_tasks} limit={grp_limit}")
+            ref_results = run_lm_eval(
+                args.model, ref_out_dir,
+                tasks=runnable_tasks, limit=grp_limit, batch_size=args.batch_size,
+                extra_args=ref_extra_args,
+                model_args=model_args_json, model_backend=selected_backend,
+                extra_env=child_env,
+                apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
+                provider=spec["name"],
+                reasoning_effort=effort_spec,
+                num_fewshot=ref_num_fewshot,
+                task_checkpoints=resume_flag,
+                resume=resume_flag,
+                arm="reference",
+                api_model_pinned=bool(pinned_info.get("pinned")),
+                task_resume_out=ref_task_resume if resume_flag else None,
+            )
+        else:
+            ref_group_entries: list[tuple[str, dict[str, Any]]] = []
+            group_resumes: list[dict[str, Any]] = []
+            for idx, grp in enumerate(active_ref_groups):
+                grp_tasks = list(grp["tasks"])
+                grp_limit = grp["limit"]
+                sub_name = f"limit_{grp_limit if grp_limit is not None else 'full'}_{idx}"
+                grp_tr: dict[str, Any] = {}
+                print(
+                    f"lm-eval (reference {spec['name']}/{args.model}, limit={grp_limit}): "
+                    f"tasks={grp_tasks} limit={grp_limit}"
+                )
+                grp_res = run_lm_eval(
+                    args.model, ref_out_dir / sub_name,
+                    tasks=grp_tasks, limit=grp_limit, batch_size=args.batch_size,
+                    extra_args=ref_extra_args,
+                    model_args=model_args_json, model_backend=selected_backend,
+                    extra_env=child_env,
+                    apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
+                    provider=spec["name"],
+                    reasoning_effort=effort_spec,
+                    num_fewshot=ref_num_fewshot,
+                    task_checkpoints=resume_flag,
+                    resume=resume_flag,
+                    arm="reference",
+                    api_model_pinned=bool(pinned_info.get("pinned")),
+                    task_resume_out=grp_tr if resume_flag else None,
+                )
+                ref_group_entries.append((sub_name, grp_res))
+                if grp_tr:
+                    group_resumes.append(grp_tr)
+            ref_results = merge_grouped_lm_eval_outputs(ref_out_dir, ref_group_entries)
+            if resume_flag and group_resumes:
+                ref_task_resume = {
+                    "enabled": True,
+                    "arm": "reference",
+                    "resume_requested": True,
+                    "resumed": any(bool(g.get("resumed")) for g in group_resumes),
+                    "resumed_tasks": [t for g in group_resumes for t in (g.get("resumed_tasks") or ())],
+                    "computed_tasks": [t for g in group_resumes for t in (g.get("computed_tasks") or ())],
+                    "invalidated_tasks": [t for g in group_resumes for t in (g.get("invalidated_tasks") or ())],
+                    "worker_invocations": sum(int(g.get("worker_invocations") or 0) for g in group_resumes),
+                }
     except RuntimeError as exc:
         safe_err = sanitize_secret_text(str(exc))
         err_details = {
@@ -26612,7 +26756,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         "tasks": runnable_tasks,
         "requested_tasks": tasks,
         "excluded_tasks": excluded_tasks,
-        "limit": args.limit,
+        "limit": effective_limit,
         "num_fewshot": ref_num_fewshot,
         "gen_kwargs": gen_kwargs_json,
         "generation_budget": budget,
@@ -26621,6 +26765,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         "api_failures": ref_results.get("api_failures"),
         "scores": task_scores,
         "raw_scores": raw_scores,
+        **screening_meta_fields,
     }
     if effort_spec is not None:
         payload["reasoning_effort"] = dict(effort_spec)
@@ -26655,9 +26800,10 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         lm_eval_version=payload["lm_eval_version"],
         prompt_format=payload["prompt_format"],
         tasks=runnable_tasks, requested_tasks=tasks, excluded_tasks=excluded_tasks,
-        limit=args.limit, num_fewshot=ref_num_fewshot, gen_kwargs=gen_kwargs_json, generation_budget=budget,
+        limit=effective_limit, num_fewshot=ref_num_fewshot, gen_kwargs=gen_kwargs_json, generation_budget=budget,
         sampling=sampling_record, api_max_concurrent=max_concurrent,
         api_failures=payload["api_failures"], config_read_from=config_read_from,
+        **screening_meta_fields,
         **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
         **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
         **({"task_resume": dict(ref_task_resume)} if (resume_flag and ref_task_resume) else {}),
@@ -27699,6 +27845,69 @@ def cmd_capability(args: argparse.Namespace) -> int:
         eval_profile_record = resolved_profile.to_record()
         print(f"eval profile {gen_kwargs} (issue #922): both arms below are measured under it")
 
+    dual_base_profile = None
+    dual_base_profile_record: dict[str, Any] | None = None
+    dual_base_profile_ctx: int | None = None
+    dual_native_context = native_context
+    dual_native_from = native_from
+    if requested_thinking_modes is not None and getattr(args, "eval_profile", None) is not None:
+        from .eval_profile import (
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+
+        try:
+            explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                args.gen_kwargs, evalscope=False,
+            )
+            explicit_eos = extract_explicit_eos_tokens(explicit_other)
+            explicit_details: dict[str, str] = {}
+            if explicit_ctx is not None:
+                explicit_details["context_length"] = "--context-length"
+            if explicit_cap is not None:
+                explicit_details["max_new_tokens"] = "--gen-kwargs"
+            for skey in explicit_sampling:
+                explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+            if explicit_eos is not None:
+                explicit_details["eos_tokens"] = "--gen-kwargs"
+            dual_base_profile = resolve_eval_profile(
+                model=args.model,
+                revision=load_revision,
+                base_model=manifest.get("model") or provenance_block.get("source"),
+                profile=getattr(args, "eval_profile", None),
+                thinking_mode=None,
+                config_root=cfg_root,
+                explicit_context_length=explicit_ctx,
+                explicit_max_new_tokens=explicit_cap,
+                explicit_sampling=explicit_sampling or None,
+                explicit_eos_tokens=explicit_eos,
+                explicit_details=explicit_details or None,
+            )
+            dual_base_profile_record = dual_base_profile.to_record()
+            dual_base_profile_ctx = dual_base_profile.values.get("context_length")
+            if dual_base_profile_ctx is not None:
+                known_native_ctx = (
+                    native_context
+                    if native_context is not None
+                    else dual_base_profile.config_context_length
+                )
+                known_native_from = (
+                    native_from if native_context is not None else "local config.json"
+                )
+                if known_native_ctx is not None and dual_base_profile_ctx > known_native_ctx:
+                    raise ValueError(
+                        f"eval_profile context_length={dual_base_profile_ctx} exceeds model native context "
+                        f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension (issue #922)"
+                    )
+                if args.backend != "hf":
+                    dual_native_context = dual_base_profile_ctx
+                    ctx_src = dual_base_profile.sources.get("context_length") or {}
+                    dual_native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
     def _model_args_with_profile_ctx(
         current_args: str | None,
         current_backend: str | None,
@@ -27746,11 +27955,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
         try:
             avail_ctx, avail_ctx_src = meas_mod.resolve_model_context_length(
                 explicit_context_length=explicit_ctx,
-                eval_profile=eval_profile_record,
+                eval_profile=(
+                    eval_profile_record
+                    if eval_profile_record is not None
+                    else dual_base_profile_record
+                ),
                 model=args.model,
                 revision=load_revision,
-                native_context=native_context,
-                native_context_from=native_from,
+                native_context=(
+                    dual_native_context if requested_thinking_modes is not None else native_context
+                ),
+                native_context_from=(
+                    dual_native_from if requested_thinking_modes is not None else native_from
+                ),
             )
             if avail_ctx is None and preloaded_meas is not None:
                 pre_ctx = (preloaded_meas.get("context_length") or {}).get("available")
@@ -27851,7 +28068,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "unmeasured_reason": unmeasured_reason,
                 "tasks": [],
                 "requested_tasks": requested_tasks,
-                "limit": args.limit,
+                "limit": effective_limit,
                 "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                 "gen_kwargs": gen_kwargs,
                 "generation_budget": budget,
@@ -27861,9 +28078,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "not_decided_tasks": [],
                 "m_tests": 0,
                 "measurability": all_ctx_meas,
+                **screening_meta_fields,
             }
-            if eval_profile_record is not None:
-                unmeas_payload["eval_profile"] = eval_profile_record
+            unmeas_profile_rec = (
+                eval_profile_record if eval_profile_record is not None else dual_base_profile_record
+            )
+            if unmeas_profile_rec is not None:
+                unmeas_payload["eval_profile"] = unmeas_profile_rec
             target_file = (
                 eval_dir / "capability_by_thinking_mode.json"
                 if requested_thinking_modes is not None
@@ -27891,13 +28112,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 reason=unmeasured_reason,
                 tasks=[],
                 requested_tasks=requested_tasks,
-                limit=args.limit,
+                limit=effective_limit,
                 reporting=unmeas_payload["reporting"],
                 gen_kwargs=gen_kwargs,
                 generation_budget=budget,
                 config_read_from=config_read_from,
                 measurability=all_ctx_meas,
-                **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+                **screening_meta_fields,
+                **({"eval_profile": unmeas_profile_rec} if unmeas_profile_rec is not None else {}),
                 **loaded,
             )
             print(f"UNMEASURED: {unmeasured_reason}", file=sys.stderr)
@@ -28129,6 +28351,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
         base_local_digest = _get_base_local_digest()
         from .provenance import trust_remote_code_enabled
 
+        run_sys_inst = run_common.get("system_instruction")
+        if (
+            run_sys_inst is None
+            and isinstance(run_effort_spec, dict)
+            and run_effort_spec.get("delivery") == "harmony_system"
+            and run_effort_spec.get("system_message")
+        ):
+            run_sys_inst = str(run_effort_spec["system_message"])
+
         per_task_cache_key_kwargs = {
             "model": args.model,
             "resolved_revision": load_revision,
@@ -28142,6 +28373,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "apply_chat_template": bool(run_common.get("apply_chat_template", False)),
             "chat_template_kwargs": run_ct_kwargs,
             "reasoning_effort": run_effort_spec,
+            "system_instruction": run_sys_inst,
             "eval_profile": run_common.get("eval_profile"),
             "thinking_mode": run_common.get("thinking_mode"),
             "trust_remote_code": trust_remote_code_enabled(),
@@ -28668,6 +28900,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         )
         result = meas_mod.run_thinking_probe(
             generator=probe_gen,
+            max_new_tokens=getattr(args, "thinking_probe_max_tokens", None),
             cfg=meas_cfg,
             degeneration_cfg=deg_cfg,
         )
@@ -28726,7 +28959,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "lexical_diversity_threshold", DEFAULT_LEXICAL_DIVERSITY_THRESHOLD
             ),
         }
-        expected_probe_cap = int(meas_cfg["thinking_probe"]["max_new_tokens"])
+        req_probe_cap = getattr(args, "thinking_probe_max_tokens", None)
+        expected_probe_cap = (
+            int(req_probe_cap)
+            if req_probe_cap is not None
+            else int(meas_cfg["thinking_probe"]["max_new_tokens"])
+        )
         expected_probe_prompts = meas_mod.resolve_probe_prompts(cfg=meas_cfg)
         probe_apply_ct = (
             bool(probe_apply_ct_override)
@@ -28849,7 +29087,29 @@ def cmd_capability(args: argparse.Namespace) -> int:
         ll_record: dict[str, Any] | None = None
         ll_meas_tasks: dict[str, dict[str, Any]] = {}
         if ll_tasks_part:
+            ll_gen_kwargs = gen_kwargs
             ll_budget = budget
+            ll_profile_ctx = dual_base_profile_ctx
+            ll_native_context = dual_native_context
+            ll_native_from = dual_native_from
+            if dual_base_profile is not None:
+                try:
+                    ll_gen_kwargs = dual_base_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+                    )
+                    ll_budget = generation_budget(ll_gen_kwargs)
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if ll_profile_ctx is not None and ll_budget is not None and ll_budget >= ll_profile_ctx:
+                    print(
+                        f"INPUT ERROR: eval_profile max_new_tokens={ll_budget} must be smaller than "
+                        f"context_length={ll_profile_ctx} (issue #922)",
+                        file=sys.stderr,
+                    )
+                    return 2
             if ll_budget is None and args.backend == "vllm":
                 print(
                     "the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
@@ -28857,16 +29117,44 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            ll_prompt_room_kw = (
+                {"prompt_room": max(ll_profile_ctx - ll_budget, 0)}
+                if (ll_profile_ctx is not None and ll_budget is not None)
+                else {}
+            )
             ll_pc_policy: bool | str = bool(req_prefix_caching) if req_prefix_caching is not None else False
             ll_decision = backend.derive_settings(
                 args.backend, args.model, ll_budget,
-                logical_card=logical_card, native_context=native_context, revision=load_revision,
+                logical_card=logical_card, native_context=ll_native_context, revision=load_revision,
+                **ll_prompt_room_kw,
                 enable_prefix_caching=ll_pc_policy,
                 enable_flashinfer_autotune=effective_fi_autotune,
             )
-            ll_decision["native_context_from"] = native_from
+            ll_decision["native_context_from"] = ll_native_from
             ll_model_args, ll_model_backend = backend.harness_args(ll_decision, args.model, load_revision)
             ll_edited_args, ll_edited_backend = backend.harness_args(ll_decision, edited_path)
+            if dual_base_profile is not None:
+                try:
+                    if ll_profile_ctx is not None:
+                        base_ma = ll_model_args or (
+                            f"pretrained={args.model},dtype=bfloat16"
+                            + (f",revision={load_revision}" if load_revision else "")
+                            + (",parallelize=True" if (ll_model_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        ed_ma = ll_edited_args or (
+                            f"pretrained={edited_path},dtype=bfloat16"
+                            + (",parallelize=True" if (ll_edited_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        ll_model_args = apply_lm_eval_context_length(base_ma, ll_profile_ctx, ll_model_backend or "hf")
+                        ll_edited_args = apply_lm_eval_context_length(ed_ma, ll_profile_ctx, ll_edited_backend or "hf")
+                    ll_gen_kwargs = dual_base_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend=ll_model_backend,
+                    )
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
             ll_visible_card = None
             if ll_model_backend == "vllm":
                 chosen = ll_decision.get("chosen") or {}
@@ -28879,7 +29167,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 tasks=ll_tasks_part,
                 limit=effective_limit,
                 batch_size=args.batch_size,
-                extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+                extra_args=gen_kwargs_to_cli_args(ll_gen_kwargs),
                 model_args=ll_model_args,
                 model_backend=ll_model_backend,
                 device=args.device,
@@ -28889,6 +29177,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                 prefix_caching_reason=prefix_caching_reason,
                 num_fewshot=num_fewshot,
+                **({"eval_profile": dual_base_profile_record} if dual_base_profile_record is not None else {}),
             )
             ll_base_res, ll_edited_res, ll_cache_state = _run_pair_respecting_limits(
                 base_out_dir=ll_dir / "base",
@@ -28896,7 +29185,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 run_common=ll_common,
                 edited_model_args=ll_edited_args,
                 edited_model_backend=ll_edited_backend,
-                run_gen_kwargs=gen_kwargs,
+                run_gen_kwargs=ll_gen_kwargs,
                 run_ct_kwargs=base_ct,
                 run_effort_spec=effort_spec,
                 base_label="base, loglikelihood",
@@ -28945,10 +29234,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "lm_eval_version": ll_base_res["lm_eval_version"],
                 "prompt_format": ll_base_res.get("prompt_format"),
                 "tasks": ll_tasks_part,
-                "limit": args.limit,
+                "limit": effective_limit,
                 "num_fewshot": num_fewshot,
                 "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
-                "gen_kwargs": gen_kwargs,
+                "gen_kwargs": ll_gen_kwargs,
                 "generation_budget": ll_budget,
                 "backend": backend.backend_record(ll_decision),
                 "base_cache": ll_base_cache,
@@ -28963,6 +29252,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "has_red_flags": bool(ll_comp.get("has_red_flags", False)),
                 "gate": ll_comp.get("gate"),
             }
+            if dual_base_profile_record is not None:
+                ll_record["eval_profile"] = dual_base_profile_record
             if ll_meas is not None:
                 ll_record["measurability"] = ll_meas
             if _should_record_task_resume(ll_cache_state.get("pair_task_resume")):
@@ -29102,17 +29393,37 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         + list((ll_gate_rec.get("excluded_tasks") or {}).keys())
                     )
                 )
+                no_gen_meas: dict[str, Any] | None = None
+                if meas_active:
+                    no_gen_meas = meas_mod.build_measurability_record(
+                        model=args.model,
+                        revision=loaded.get("resolved_revision"),
+                        requested_tasks=requested_tasks,
+                        runnable_tasks=tasks,
+                        available_context_length=avail_ctx,
+                        available_context_source=avail_ctx_src,
+                        task_results={**ctx_excluded, **ll_meas_tasks},
+                        auxiliary_tasks=kept_aux,
+                        thinking_on=None,
+                        cfg=meas_cfg,
+                    )
                 no_gen_gate = (
                     evaluate_capability_gate(
                         ll_deltas,
                         judged_tasks=expanded_ll_cands or tasks,
-                        measurability=ll_record.get("measurability"),
+                        measurability=no_gen_meas if no_gen_meas is not None else ll_record.get("measurability"),
                         gate_thresholds=gate_cfg,
                         task_categories=task_categories_cfg,
                         mode=mode,
                     )
                     if ll_record is not None
-                    else evaluate_capability_gate({}, judged_tasks=[], gate_thresholds=gate_cfg, mode=mode)
+                    else evaluate_capability_gate(
+                        {},
+                        judged_tasks=[],
+                        measurability=no_gen_meas,
+                        gate_thresholds=gate_cfg,
+                        mode=mode,
+                    )
                 )
                 no_gen_rec: dict[str, Any] = {
                     "thinking_mode": mode,
@@ -29132,6 +29443,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     "has_red_flags": False,
                     "gate": no_gen_gate,
                 }
+                if meas_active and no_gen_meas is not None:
+                    no_gen_rec["requested_tasks"] = requested_tasks
+                    no_gen_rec["measurability"] = no_gen_meas
                 if mode_profile_record is not None:
                     no_gen_rec["eval_profile"] = mode_profile_record
                 manifest_mod.write_json(mode_dir / "capability.json", no_gen_rec, ensure_ascii=False, indent=2)
@@ -29183,7 +29497,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         "generation_budget_source": mode_budget_source,
                         "tasks": gen_tasks,
                         "requested_tasks": requested_tasks,
-                        "limit": args.limit,
+                        "limit": effective_limit,
                         "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                         "base": loaded,
                         "deltas": {},
@@ -29372,7 +29686,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "apply_chat_template": True,
                 "chat_template_kwargs": dict(mode_ct_kwargs),
                 "tasks": gen_tasks,
-                "limit": args.limit,
+                "limit": effective_limit,
                 "num_fewshot": num_fewshot,
                 "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                 "gen_kwargs": mode_gen_kwargs,
@@ -29658,7 +29972,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     "unmeasured_reason": f"thinking-on evaluation skipped on both base and edited: {skip_reason} (issue #923)",
                     "tasks": tasks,
                     "requested_tasks": requested_tasks,
-                    "limit": args.limit,
+                    "limit": effective_limit,
                     "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                     "gen_kwargs": eff_gen_kwargs,
                     "generation_budget": eff_budget,
@@ -29668,6 +29982,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     "not_decided_tasks": [],
                     "m_tests": 0,
                     "measurability": lvl_meas,
+                    **screening_meta_fields,
                 }
                 manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
                 by_effort[lvl] = lvl_record
@@ -29804,7 +30119,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "reasoning_effort": dict(spec),
                 "lm_eval_version": base_res["lm_eval_version"],
                 "tasks": tasks,
-                "limit": args.limit,
+                "limit": effective_limit,
                 "num_fewshot": num_fewshot,
                 "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                 "gen_kwargs": eff_gen_kwargs,
@@ -29828,6 +30143,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "red_flag_tasks": comp.get("red_flag_tasks", []),
                 "has_red_flags": bool(comp.get("has_red_flags", False)),
                 "gate": comp.get("gate"),
+                **screening_meta_fields,
             }
             if meas_active:
                 lvl_record["requested_tasks"] = requested_tasks
@@ -29872,7 +30188,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         sweep_payload = {
             "record_id": record_id,
             "tasks": tasks,
-            "limit": args.limit,
+            "limit": effective_limit,
             "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
             "efforts": [spec["level"] for spec in effort_specs],
             "budgets_by_effort": dict(budgets_by_effort),
@@ -29883,6 +30199,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "red_flag_tasks": sweep_red_flag_tasks,
             "has_red_flags": bool(sweep_red_flags),
             "gate": sweep_gate,
+            **screening_meta_fields,
         }
         if meas_active:
             sweep_payload["requested_tasks"] = requested_tasks
@@ -29924,7 +30241,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
         manifest_mod.append_event(
             run_dir, manifest, "capability_efforts", record_id=record_id,
-            tasks=tasks, limit=args.limit, reporting=sweep_payload["reporting"],
+            tasks=tasks, limit=effective_limit, reporting=sweep_payload["reporting"],
             efforts=sweep_payload["efforts"],
             budgets_by_effort=dict(budgets_by_effort) or None,
             red_flag_thresholds=red_flag_cfg,
@@ -29933,6 +30250,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             has_red_flags=bool(sweep_red_flags),
             gate=sweep_gate,
             config_read_from=config_read_from,
+            **screening_meta_fields,
             **({"requested_tasks": requested_tasks} if meas_active else {}),
             **({"thinking_on_probes_by_effort": thinking_on_probes_by_effort} if thinking_on_probes_by_effort else {}),
             **({"thinking_on_probe": thinking_on_probe} if thinking_on_probe is not None else {}),
@@ -30039,7 +30357,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "unmeasured_reason": unmeas_reason,
             "tasks": tasks,
             "requested_tasks": requested_tasks,
-            "limit": args.limit,
+            "limit": effective_limit,
             "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
             "gen_kwargs": gen_kwargs,
             "generation_budget": budget,
@@ -30049,6 +30367,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "not_decided_tasks": [],
             "m_tests": 0,
             "measurability": skip_meas,
+            **screening_meta_fields,
         }
         if ct_kwargs is not None:
             skip_payload["chat_template_kwargs"] = dict(ct_kwargs)
@@ -30067,12 +30386,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
             reason=unmeas_reason,
             tasks=tasks,
             requested_tasks=requested_tasks,
-            limit=args.limit,
+            limit=effective_limit,
             reporting=skip_payload["reporting"],
             gen_kwargs=gen_kwargs,
             generation_budget=budget,
             config_read_from=config_read_from,
             measurability=skip_meas,
+            **screening_meta_fields,
             **({"chat_template_kwargs": dict(ct_kwargs)} if ct_kwargs is not None else {}),
             **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
             **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
@@ -30355,6 +30675,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
     from .config import (
         capability_gate,
         capability_task_categories,
+        capability_thinking,
         config_dir,
         config_file_problem,
         resolve_capability_suite,
@@ -30474,6 +30795,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
         gate_cfg = validate_capability_gate(gate_cfg)
         task_categories_cfg = capability_task_categories(cfg_root)
+        cfg_thinking_modes = capability_thinking(cfg_root).get("thinking_modes")
         s1_suite = resolve_capability_suite(stage1_suite_name, cfg_root)
         s2_suite = resolve_capability_suite(stage2_suite_name, cfg_root)
         stage1_plan = resolve_suite_execution_plan(
@@ -30582,6 +30904,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             include_auxiliary_metrics=False,
             auxiliary_tasks=None,
             probe_thinking=bool(getattr(args, "probe_thinking", False)) if is_stage2 else False,
+            thinking_probe_max_tokens=getattr(args, "thinking_probe_max_tokens", None) if is_stage2 else None,
             confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
             code_execution_location=getattr(args, "code_execution_location", None),
             output_subdir=out_subdir,
@@ -30602,11 +30925,24 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
                 f"{cand['candidate_id']!r} with exit code {rc} (issue #915)"
             )
         stage_dir = Path(cand["run_dir"]) / "eval" / "capability" / sub_args.output_subdir
-        target = (
+        uses_thinking_modes = (
+            (stage_num == 2 and getattr(args, "thinking_modes", None) is not None)
+            or (cfg_thinking_modes is not None)
+        )
+        preferred = (
             stage_dir / "capability_by_thinking_mode.json"
-            if (stage_num == 2 and getattr(args, "thinking_modes", None) is not None)
+            if uses_thinking_modes
             else stage_dir / "capability.json"
         )
+        if preferred.is_file():
+            target = preferred
+        else:
+            fallback_candidates = (
+                stage_dir / "capability_by_thinking_mode.json",
+                stage_dir / "capability.json",
+                stage_dir / "capability_by_effort.json",
+            )
+            target = next((cand_path for cand_path in fallback_candidates if cand_path.is_file()), preferred)
         data = json.loads(target.read_text(encoding="utf-8"))
         data["_record_file"] = str(target)
         return data
@@ -33954,6 +34290,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "issue #923)")
     p.add_argument("--probe-thinking", action="store_true",
                    help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
+    p.add_argument("--thinking-probe-max-tokens", type=positive_int, default=None,
+                   help="override max_new_tokens for the think-on stability probe (default: configs/eval/default.yaml; "
+                        "issue #923)")
     p.add_argument("--resume", action="store_true", default=False,
                    help="resume an interrupted capability evaluation by reusing verified completed per-task "
                         "checkpoints under the run's capability directory and restarting from the beginning of "

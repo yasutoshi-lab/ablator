@@ -1862,10 +1862,10 @@ def run_lm_eval(
                             model_backend=eff_backend,
                             model_args=model_args,
                             device=device,
-                            apply_chat_template=bool(apply_chat_template),
-                            chat_template_kwargs=chat_template_kwargs,
-                            reasoning_effort=reasoning_effort,
-                            system_instruction=system_instruction,
+                            apply_chat_template=(prompt_format == "chat_template"),
+                            chat_template_kwargs=effective_ct_kwargs,
+                            reasoning_effort=effective_effort,
+                            system_instruction=effective_sys,
                             eval_profile=eval_profile,
                             thinking_mode=thinking_mode,
                             trust_remote_code=trust_rc,
@@ -2813,6 +2813,94 @@ def harbor_trials_to_retry(job: Path, retry_errors: list[str]) -> list[str]:
 
 
 HARBOR_PLACEHOLDER_API_KEY = "EMPTY"
+
+
+def _normalize_openai_base_url(endpoint: str) -> str | None:
+    """Normalize an HTTP(S) server endpoint into an OpenAI-compatible ``.../v1`` base URL (issue #1515)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = str(endpoint or "").strip()
+    if not raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return None
+    path = parts.path.rstrip("/") or "/v1"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _is_official_openai_endpoint(url: str | None) -> bool:
+    """Return True only when ``url`` is unset/empty or targets ``https://api.openai.com`` (issue #1515)."""
+    from urllib.parse import urlsplit
+
+    raw = str(url or "").strip()
+    if not raw:
+        return True
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme.lower() == "https"
+        and (parts.hostname or "").lower() == "api.openai.com"
+        and port in (None, 443)
+        and parts.username is None
+        and parts.password is None
+    )
+
+
+def _openai_harness_environment(
+    model_endpoint: str,
+    environ: dict[str, str] | None = None,
+    *,
+    forward_openai_api_key: bool = False,
+) -> tuple[dict[str, str], str]:
+    """Build subprocess env for OpenAI-compatible agentic harnesses (bfcl / tau2) without leaking credentials (#1515)."""
+    from ..served import API_KEY_ENV
+
+    env = dict(os.environ if environ is None else environ)
+    norm_base_url = _normalize_openai_base_url(model_endpoint)
+    if norm_base_url is not None:
+        env["OPENAI_BASE_URL"] = norm_base_url
+    effective_base_url = (
+        norm_base_url
+        if norm_base_url is not None
+        else ((env.get("OPENAI_BASE_URL") or "").strip() or None)
+    )
+    has_openai_key = bool((env.get("OPENAI_API_KEY") or "").strip())
+
+    if _is_official_openai_endpoint(effective_base_url):
+        if has_openai_key:
+            return env, "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+        env["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+        return env, (
+            f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no OPENAI_API_KEY and "
+            "the harness's OpenAI client sends no request without one"
+        )
+
+    if (env.get(API_KEY_ENV) or "").strip():
+        env["OPENAI_API_KEY"] = env[API_KEY_ENV]
+        return env, f"the endpoint-specific credential from {API_KEY_ENV} (its value is not recorded)"
+    if forward_openai_api_key and has_openai_key:
+        return env, (
+            "the OPENAI_API_KEY the environment holds via explicit forward_openai_api_key opt-in "
+            "(its value is not recorded)"
+        )
+    env["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+    if has_openai_key:
+        return env, (
+            f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}): ambient OPENAI_API_KEY was intentionally withheld "
+            f"from the non-OpenAI endpoint; set {API_KEY_ENV} for custom server credentials"
+        )
+    return env, (
+        f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no {API_KEY_ENV} or "
+        "OPENAI_API_KEY and the harness's OpenAI client sends no request without one; the local server is not "
+        "read as checking it"
+    )
 
 
 def harbor_environment(environ: dict | None = None) -> tuple[dict | None, str]:
@@ -3872,13 +3960,24 @@ def run_agentic(
         sample = {"fractions": dict(sorted(shares.items())), "seed": seed,
                   "read_as": ("a share of each benchmark named: the rate is a reading of the subset drawn, not of the "
                               "benchmark, and is not compared with a run over all of it")}
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
+    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
+    effective_model = (str(model_name).strip() if model_name is not None else "") or safe_model_endpoint
     resume_job: Path | None = None
     if runner == "bfcl":
-        cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
+        cmd = ["bfcl", "generate", "--model", effective_model, "--backend", "openai"]
         if tasks:
             cmd += ["--test-category", ",".join(tasks)]
     elif runner == "tau2":
-        cmd = ["tau2", "run", "--agent-llm", model_endpoint]
+        cmd = ["tau2", "run", "--agent-llm", effective_model]
         if tasks:
             cmd += ["--task-set", ",".join(tasks)]
     elif runner == "evalscope":
@@ -4121,27 +4220,31 @@ def run_agentic(
         cmd += extra_args or []
 
     import time
-
-    from ..api_provider import (
-        assert_no_secrets_in_record,
-        extract_secret_values_from_judge,
-        extract_url_credentials,
-        sanitize_judge_record,
-        sanitize_secret_text,
-        sanitize_url_without_credentials,
-    )
+    from ..served import API_KEY_ENV
 
     judge_secrets = extract_secret_values_from_judge(judge)
     endpoint_secrets = extract_url_credentials(model_endpoint)
     agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
-    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
+    server_key_secrets = [
+        val.strip()
+        for val in (
+            os.environ.get(API_KEY_ENV),
+            (provider_env or {}).get(API_KEY_ENV),
+        )
+        if isinstance(val, str) and val.strip()
+    ]
+    extra_secrets = list(dict.fromkeys([
+        *judge_secrets,
+        *endpoint_secrets,
+        *agent_kwarg_secrets,
+        *server_key_secrets,
+    ]))
     persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
     persisted_agent_kwargs = sanitize_judge_record(
         agent_kwargs,
         extra_secrets=extra_secrets,
         preserve_non_secret_query=True,
     )
-    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
 
     if provider is not None:
         from ..api_provider import (
@@ -4178,6 +4281,11 @@ def run_agentic(
             assert_no_secrets_in_record(list(extra_args), environ=launch_env, extra_secrets=extra_secrets)
     elif runner == "harbor":
         launch_env, api_key_read_as = harbor_environment()
+    elif runner in ("bfcl", "tau2"):
+        launch_env, api_key_read_as = _openai_harness_environment(model_endpoint)
+        ambient_openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if len(ambient_openai_key) >= 8 and ambient_openai_key != (launch_env.get("OPENAI_API_KEY") or "").strip():
+            extra_secrets = list(dict.fromkeys([*extra_secrets, ambient_openai_key]))
     else:
         launch_env, api_key_read_as = None, None
 
@@ -4442,6 +4550,9 @@ def run_agentic(
                                   # A job whose earlier call did not record its time took an unknown time; this call's
                                   # own is named apart rather than as the job's (review round 1).
                                   "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
+        if runner in ("bfcl", "tau2"):
+            result["model_id"] = effective_model
+            result["api_key_read_as"] = api_key_read_as
         if sessions is not None:
             result["elapsed_seconds_this_call"] = round(elapsed, 1)
             result["resumed"] = bool(resume)
@@ -7525,8 +7636,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # The interval is centred on the difference and read from both arms' standard errors on the key the
             # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
             # could (issue #264).
-            key_b, se_b = primary_stderr(before["scores"].get(task, {}))
-            key_a, se_a = primary_stderr(after["scores"].get(task, {}))
+            se_key_b, se_b = primary_stderr(before["scores"].get(task, {}))
+            se_key_a, se_a = primary_stderr(after["scores"].get(task, {}))
             # A row that reads no interval names no method it read one with (issue #852).
             # Read on the score keys, not the stderr keys: an evalscope report names no stderr key on either side,
             # so those would match on two different metrics (review round 1).
@@ -7536,7 +7647,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             limits_differ = mismatched_limits
             entry["method"] = (None if limits_differ or mismatched_sample or mismatched_repeats
                                or score_keys["before"] != score_keys["after"] else "harness_stderr")
-            entry["stderr_key"] = {"before": key_b, "after": key_a}
+            entry["stderr_key"] = {"before": se_key_b, "after": se_key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
             if limits_differ:
                 entry["ci_95_pp"] = None
