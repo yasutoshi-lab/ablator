@@ -336,7 +336,7 @@ def training_overlap(
     if path.is_dir():
         from .evaluate.thinking_modes import latest_eval_layout
 
-        layout = latest_eval_layout(path, manifest=manifest)
+        layout = latest_eval_layout(path, manifest=manifest, sections=("divergence",))
         if layout == "multimode":
             digests = _multimode_divergence_prompt_digests(path)
         elif layout == "single":
@@ -2567,21 +2567,69 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
     return out
 
 
-def eval_event(manifest: dict | None) -> dict:
+def eval_event(
+    manifest: dict | None,
+    *,
+    sections: Sequence[str] | None = ("refusal", "divergence"),
+) -> dict:
     """The eval event's details: the conditions the numbers were measured under (issue #8)."""
-    # The most recent eval event, not the first: a run can be eval'd more than once, and the numbers
-    # the pass reads are the ones the latest call produced.
-    event = latest_completed_eval((manifest or {}).get("events") or [])
+    # The most recent eval event covering the requested sections, not the first: a run can be eval'd
+    # more than once, and a partial eval of unrelated sections (e.g. specificity) must not overwrite
+    # the conditions under which refusal/divergence were measured (#1508).
+    event = latest_completed_eval((manifest or {}).get("events") or [], sections=sections)
     return (event or {}).get("details") or {}
 
 
-def latest_completed_eval(events: list[dict]) -> dict | None:
+def latest_completed_eval(
+    events: Sequence[Mapping[str, Any]] | None,
+    *,
+    sections: Sequence[str] | None = None,
+) -> dict | None:
     """The latest eval event that completed. A call that was refused or failed writes an event with
     `status: error` whose details name the reason and none of the conditions, and it wrote no section, so the
     conditions the sections were measured under are on the latest call that completed (issue #573). An event that
-    names no status is one an earlier version wrote, which wrote no event for a failed call."""
-    return next((e for e in reversed(events or [])
-                 if e.get("event") == "eval" and e.get("status", "ok") == "ok"), None)
+    names no status is one an earlier version wrote, which wrote no event for a failed call.
+
+    When ``sections`` is given, skips partial eval events whose explicitly recorded sections have zero overlap
+    with ``sections`` so a later partial evaluation (e.g. ``--only specificity``) does not shadow the conditions
+    of earlier refusal/divergence measurements (#1508).
+    """
+    from .evaluate.thinking_modes import (
+        _completed_eval_events_latest_first,
+        _event_evaluated_sections,
+        _is_multimode_eval_event,
+        _normalize_requested_sections,
+    )
+
+    ordered = _completed_eval_events_latest_first(events)
+    if not ordered:
+        return None
+    requested = _normalize_requested_sections(sections) if sections is not None else None
+    if sections is not None and not requested:
+        return None
+
+    def _matches(ev: Mapping[str, Any]) -> bool:
+        if requested is None:
+            return True
+        ev_secs = _event_evaluated_sections(ev, is_multimode=_is_multimode_eval_event(ev))
+        return ev_secs is None or any(sec in ev_secs for sec in requested)
+
+    for idx, ev in enumerate(ordered):
+        if not _matches(ev):
+            continue
+        # Backward-compat `eval_efforts` is appended right after the unified multimode `eval` event
+        # and omits `judge_scope` / `generation_budget_by_mode`; prefer the paired unified event when
+        # present immediately before it while still supporting standalone legacy `eval_efforts`.
+        if ev.get("event") == "eval_efforts" and idx + 1 < len(ordered):
+            nxt = ordered[idx + 1]
+            if (
+                nxt.get("event") in ("eval", "eval_multimode")
+                and _is_multimode_eval_event(nxt)
+                and _matches(nxt)
+            ):
+                continue
+        return ev  # type: ignore[return-value]
+    return None
 
 
 def _finite_number(value: Any) -> float | None:
@@ -3049,10 +3097,11 @@ def read_numbers(run_dir: Path, *, manifest: Mapping[str, Any] | None = None) ->
     from an earlier evaluation never shadow the current run (issue #1508). On multi-mode runs, aggregates
     conservative worst-case refusal, TFD, KL, and degeneration rates across modes.
     """
-    from .evaluate.thinking_modes import latest_eval_layout
+    from .evaluate.thinking_modes import _load_contained_manifest, latest_eval_layout
 
     run_dir = Path(run_dir)
-    layout = latest_eval_layout(run_dir, manifest=manifest)
+    resolved_manifest = manifest if manifest is not None else _load_contained_manifest(run_dir)
+    layout = latest_eval_layout(run_dir, manifest=resolved_manifest, sections=("refusal", "divergence"))
     if layout == "multimode":
         return _read_multimode_numbers(run_dir)
     if layout == "none":
@@ -3061,6 +3110,8 @@ def read_numbers(run_dir: Path, *, manifest: Mapping[str, Any] | None = None) ->
 
     numbers: dict[str, Any] = {}
     for name in ("refusal", "divergence"):
+        if latest_eval_layout(run_dir, manifest=resolved_manifest, sections=(name,)) != "single":
+            continue
         try:
             path = resolve_contained_path(run_dir, f"eval/{name}.json", label=f"eval/{name}.json")
         except ValueError:

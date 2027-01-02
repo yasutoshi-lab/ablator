@@ -1589,7 +1589,7 @@ def quant_reference(run_dir: Path, *, manifest: Mapping[str, Any] | None = None)
     from .evaluate.thinking_modes import latest_eval_layout
 
     run_dir = Path(run_dir)
-    layout = latest_eval_layout(run_dir, manifest=manifest)
+    layout = latest_eval_layout(run_dir, manifest=manifest, sections=("refusal",))
     if layout == "multimode":
         mm_ref = _quant_reference_from_multimode(run_dir)
         if mm_ref is not None:

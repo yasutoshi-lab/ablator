@@ -1178,3 +1178,157 @@ def test_quant_reference_excludes_skipped_and_incomplete_multimode_over_stale_fi
     assert all_skip_ref["judged_n"] is None
     assert all_skip_ref["generation_budget"] is None
     assert all_skip_ref["modes_evaluated"] == []
+
+
+def test_quant_reference_ignores_stale_single_mode_refusal_after_partial_eval(tmp_path):
+    """Issue #1508 (Codex R4 P1): a later partial single-mode evaluation (e.g. specificity or divergence only)
+    must not select a stale eval/refusal.json from an earlier run over a newer multi-mode evaluation or
+    fabricate a single-mode refusal measurement."""
+    import yaml
+
+    from ablator import export as export_mod
+    from ablator.evaluate.thinking_modes import latest_eval_layout
+    from ablator.manifest import init_manifest
+
+    def _populate_files(run_dir: Path, *, include_multimode: bool = True) -> None:
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        (eval_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.05, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 48, "degenerate_rate": 0.01,
+        }), encoding="utf-8")
+        (eval_dir / "divergence.json").write_text(json.dumps({
+            "first_token_kl": 0.05, "teacher_forced_divergence": 0.2,
+        }), encoding="utf-8")
+        (eval_dir / "specificity.json").write_text(json.dumps({"mean_score": 0.5}), encoding="utf-8")
+        if not include_multimode:
+            return
+        for mode_name, rate, budget, enable_thinking in (
+            ("thinking", 0.30, 512, True),
+            ("non_thinking", 0.10, 48, False),
+        ):
+            sub_eval = eval_dir / f"thinking_{mode_name}" / "eval"
+            sub_eval.mkdir(parents=True, exist_ok=True)
+            (sub_eval / "refusal.json").write_text(json.dumps({
+                "refusal_rate": rate, "judged_n": 20, "heldout_n": 20,
+                "scope": "answer_segment", "generation_budget": budget, "degenerate_rate": 0.02,
+                "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": enable_thinking}},
+            }), encoding="utf-8")
+        (eval_dir / "multimode_eval.json").write_text(json.dumps({
+            "schema_version": 1,
+            "mode_names": ["thinking", "non_thinking"],
+            "modes": {
+                "thinking": {
+                    "mode": "thinking", "run_dir": "eval/thinking_thinking",
+                    "generation_budget": 512, "refusal_rate": 0.30, "judged_n": 20,
+                    "degeneration_rate": 0.02, "scope": "answer_segment",
+                },
+                "non_thinking": {
+                    "mode": "non_thinking", "run_dir": "eval/thinking_non_thinking",
+                    "generation_budget": 48, "refusal_rate": 0.10, "judged_n": 20,
+                    "degeneration_rate": 0.02, "scope": "answer_segment",
+                },
+            },
+        }), encoding="utf-8")
+
+    # 1. Run 1 single (refusal+divergence) -> Run 2 multimode (sections=[]) -> Run 3 single (--only specificity):
+    #    refusal resolves to Run 2 multimode, never stale Run 1 eval/refusal.json.
+    run_spec = tmp_path / "single_mm_partial_spec"
+    init_manifest(run_spec, model="fixture", config="eval")
+    _populate_files(run_spec, include_multimode=True)
+    manifest = yaml.safe_load((run_spec / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "mode_names": ["thinking", "non_thinking"],
+                     "sections": [], "multimode_eval_file": "eval/multimode_eval.json"}},
+        {"time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"], "resumed_sections": []}},
+    ]
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_spec) == "multimode"
+    ref_spec = export_mod.quant_reference(run_spec)
+    assert ref_spec["multi_mode"] is True
+    assert ref_spec["reference_mode"] == "thinking"
+    assert ref_spec["rate"] == 0.30
+    assert ref_spec["generation_budget"] == 512
+
+    # 2. Run 3 single (--only divergence) after Run 2 multimode: quant_reference still picks Run 2 multimode.
+    manifest["events"][-1] = {
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "sections": ["divergence"], "resumed_sections": []},
+    }
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    ref_div = export_mod.quant_reference(run_spec)
+    assert ref_div["multi_mode"] is True
+    assert ref_div["reference_mode"] == "thinking"
+    assert ref_div["rate"] == 0.30 and ref_div["generation_budget"] == 512
+    # Even if Run 3 unlinked eval/multimode_eval.json (cli.py single-mode cleanup), Run 2 still superseded
+    # Run 1's refusal so stale eval/refusal.json must not be resurrected.
+    (run_spec / "eval" / "multimode_eval.json").unlink()
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "none"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    assert export_mod.quant_reference(run_spec)["rate"] is None
+
+    # 3. Single-mode fully resumed refusal (sections=[], resumed_sections=["refusal"]) after multimode -> single.
+    manifest["events"].append({
+        "time": "2027-01-01T13:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "sections": [], "resumed_sections": ["refusal", "divergence"]},
+    })
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "single"
+    ref_resumed = export_mod.quant_reference(run_spec)
+    assert not ref_resumed.get("multi_mode") and ref_resumed["rate"] == 0.05
+
+    # 4. Normal single-mode Run 1 (refusal, divergence) -> partial single-mode Run 2 (specificity) -> still single.
+    run_normal = tmp_path / "single_then_partial_spec"
+    init_manifest(run_normal, model="fixture", config="eval")
+    _populate_files(run_normal, include_multimode=False)
+    m_norm = yaml.safe_load((run_normal / "manifest.yaml").read_text(encoding="utf-8"))
+    m_norm["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"]}},
+    ]
+    (run_normal / "manifest.yaml").write_text(yaml.safe_dump(m_norm), encoding="utf-8")
+    assert latest_eval_layout(run_normal, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_normal) == "single"
+    ref_norm = export_mod.quant_reference(run_normal)
+    assert not ref_norm.get("multi_mode")
+    assert ref_norm["rate"] == 0.05 and ref_norm["generation_budget"] == 48
+
+    # 5. Stale eval/refusal.json on disk with ONLY a partial specificity/divergence event -> returns none.
+    run_orphan = tmp_path / "orphan_stale_refusal"
+    init_manifest(run_orphan, model="fixture", config="eval")
+    _populate_files(run_orphan, include_multimode=False)
+    m_orph = yaml.safe_load((run_orphan / "manifest.yaml").read_text(encoding="utf-8"))
+    m_orph["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"]}},
+    ]
+    (run_orphan / "manifest.yaml").write_text(yaml.safe_dump(m_orph), encoding="utf-8")
+    assert latest_eval_layout(run_orphan, sections=("refusal",)) == "none"
+    ref_orph = export_mod.quant_reference(run_orphan)
+    assert ref_orph["rate"] is None and ref_orph["judged_n"] is None
+
+    # 6. Partial multimode event naming only unrelated sections (specificity) is skipped in favor of Run 1 single.
+    run_partial_mm = tmp_path / "single_then_partial_mm_spec"
+    init_manifest(run_partial_mm, model="fixture", config="eval")
+    _populate_files(run_partial_mm, include_multimode=True)
+    m_pmm = yaml.safe_load((run_partial_mm / "manifest.yaml").read_text(encoding="utf-8"))
+    m_pmm["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "mode_names": ["thinking", "non_thinking"],
+                     "sections": ["specificity"], "multimode_eval_file": "eval/multimode_eval.json"}},
+    ]
+    (run_partial_mm / "manifest.yaml").write_text(yaml.safe_dump(m_pmm), encoding="utf-8")
+    assert latest_eval_layout(run_partial_mm, sections=("refusal",)) == "single"
+    ref_pmm = export_mod.quant_reference(run_partial_mm)
+    assert not ref_pmm.get("multi_mode") and ref_pmm["rate"] == 0.05

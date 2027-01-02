@@ -567,10 +567,6 @@ _MULTIMODE_SUMMARY_RELS: tuple[str, ...] = (
     "eval/multimode_eval.json",
     "eval/reasoning_effort_sweep.json",
 )
-_SINGLE_MODE_SECTION_RELS: tuple[str, ...] = (
-    "eval/refusal.json",
-    "eval/divergence.json",
-)
 _VALID_EVALUATED_MODE_STATUSES: frozenset[str] = frozenset({
     "ok",
     "measured",
@@ -794,9 +790,110 @@ def _parse_iso_timestamp(value: Any) -> float | None:
     return dt.timestamp()
 
 
-def _latest_completed_eval_event(events: Any) -> Mapping[str, Any] | None:
-    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+_DEFAULT_EVAL_LAYOUT_SECTIONS: tuple[str, ...] = ("refusal", "divergence")
+_MULTIMODE_SUMMARY_SECTION_SENTINELS: frozenset[str] = frozenset({
+    "multimode_eval",
+    "reasoning_effort_sweep",
+    "all",
+})
+_COMPUTED_SECTION_KEYS: tuple[str, ...] = (
+    "sections",
+    "sections_written",
+    "sections_computed",
+    "only",
+)
+
+
+def _normalize_requested_sections(sections: Sequence[str] | str | None) -> tuple[str, ...]:
+    if sections is None:
+        return _DEFAULT_EVAL_LAYOUT_SECTIONS
+    if isinstance(sections, str):
+        raw_items: Sequence[Any] = [part for part in sections.split(",")]
+    elif isinstance(sections, Sequence) and not isinstance(sections, (bytes, bytearray)):
+        raw_items = sections
+    else:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            item.strip().lower()
+            for item in raw_items
+            if isinstance(item, str) and item.strip()
+        )
+    )
+
+
+def _parse_section_names(raw: Any, *, allow_str: bool = False) -> tuple[bool, set[str]]:
+    """Parse an event section-name field into ``(is_explicit, normalized_names)``."""
+    if raw is None:
+        return False, set()
+    if isinstance(raw, str):
+        if not allow_str:
+            return False, set()
+        parts = {part.strip().lower() for part in raw.split(",") if part.strip()}
+        return bool(parts), parts
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        names = {
+            item.strip().lower()
+            for item in raw
+            if isinstance(item, str) and item.strip()
+        }
+        return True, names
+    return False, set()
+
+
+def _event_evaluated_sections(
+    event: Mapping[str, Any],
+    *,
+    is_multimode: bool,
+) -> set[str] | None:
+    """Return the normalized section names explicitly covered by a completed eval event, or ``None`` if unspecified.
+
+    For single-mode events, combines computed sections (``sections``, ``sections_written``,
+    ``sections_computed``, ``only``) with ``resumed_sections``. Returns ``None`` for legacy events that
+    record no explicit section list.
+
+    For multi-mode events, ``_cmd_eval_multimode`` routinely records ``sections=[]`` (because results live
+    in ``eval/multimode_eval.json`` rather than top-level section files), so an empty list or summary
+    sentinel (e.g. ``multimode_eval``) is treated as ``None`` (covering all requested sections). Only a
+    non-empty explicit list of specific section names (e.g. ``["specificity"]``) restricts coverage.
+    """
+    details = event.get("details")
+    if not isinstance(details, Mapping):
         return None
+
+    computed_explicit = False
+    computed_names: set[str] = set()
+    for key in _COMPUTED_SECTION_KEYS:
+        explicit, names = _parse_section_names(details.get(key), allow_str=(key == "only"))
+        if explicit:
+            computed_explicit = True
+            computed_names.update(names)
+
+    _, resumed_names = _parse_section_names(details.get("resumed_sections"), allow_str=False)
+
+    if is_multimode:
+        combined = computed_names | resumed_names
+        if not combined or (combined & _MULTIMODE_SUMMARY_SECTION_SENTINELS):
+            return None
+        return combined
+
+    if computed_explicit:
+        return computed_names | resumed_names
+    if resumed_names:
+        return resumed_names
+    return None
+
+
+def _single_mode_section_rel(section: str) -> str:
+    from ..retention import SECTION_FILES
+
+    fname = SECTION_FILES.get(section, f"{section}.json")
+    return f"eval/{fname}"
+
+
+def _completed_eval_events_latest_first(events: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+        return []
     completed = [
         (idx, ev)
         for idx, ev in enumerate(events)
@@ -805,15 +902,21 @@ def _latest_completed_eval_event(events: Any) -> Mapping[str, Any] | None:
         and ev.get("status", "ok") == "ok"
     ]
     if not completed:
-        return None
+        return []
     parsed = [_parse_iso_timestamp(ev.get("time")) for _, ev in completed]
     if all(ts is not None for ts in parsed):
-        _, (_, latest) = max(
+        ordered = sorted(
             zip(parsed, completed),
             key=lambda item: (item[0], item[1][0]),  # type: ignore[arg-type]
+            reverse=True,
         )
-        return latest
-    return completed[-1][1]
+        return [ev for _, (_, ev) in ordered]
+    return [ev for _, ev in reversed(completed)]
+
+
+def _latest_completed_eval_event(events: Any) -> Mapping[str, Any] | None:
+    ordered = _completed_eval_events_latest_first(events)
+    return ordered[0] if ordered else None
 
 
 def _contained_eval_file(run_dir: Path, rel_path: str) -> Path | None:
@@ -824,6 +927,19 @@ def _contained_eval_file(run_dir: Path, rel_path: str) -> Path | None:
     except ValueError:
         return None
     return target if target.is_file() else None
+
+
+def _load_contained_manifest(run_dir: Path) -> Mapping[str, Any] | None:
+    m_path = _contained_eval_file(run_dir, "manifest.yaml")
+    if m_path is None:
+        return None
+    try:
+        from ..manifest import load as _load_manifest
+
+        loaded = _load_manifest(run_dir)
+        return loaded if isinstance(loaded, Mapping) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _max_json_timestamp(paths: Sequence[Path]) -> float | None:
@@ -842,35 +958,64 @@ def _max_json_timestamp(paths: Sequence[Path]) -> float | None:
     return best
 
 
-def latest_eval_layout(run_dir: Path, manifest: Mapping[str, Any] | None = None) -> str:
-    """Resolve whether the latest completed evaluation in ``run_dir`` is ``'multimode'``, ``'single'``, or ``'none'``.
+def latest_eval_layout(
+    run_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    sections: Sequence[str] | None = None,
+) -> str:
+    """Resolve whether the latest completed evaluation covering ``sections`` in ``run_dir`` is ``'multimode'``, ``'single'``, or ``'none'``.
 
-    Uses the latest completed ``eval`` / ``eval_multimode`` / ``eval_efforts`` event in ``manifest.yaml``
-    (or caller-supplied ``manifest``) so stale files from an earlier single-mode or multi-mode evaluation
-    in the same run directory cannot shadow the current evaluation (#1508). When ``manifest.yaml`` is
-    absent or records no completed eval event, falls back to file existence and ``mtime_ns`` comparison
-    (breaking exact mtime ties with JSON ``timestamp`` metadata when available).
+    Defaults ``sections`` to ``("refusal", "divergence")``. Walks completed ``eval`` / ``eval_multimode`` /
+    ``eval_efforts`` events in ``manifest.yaml`` (or caller-supplied ``manifest``) in reverse chronological
+    order, skipping partial evaluations whose explicitly recorded sections have zero overlap with
+    ``sections`` so stale section files from an earlier run cannot be mistaken for the latest evaluation
+    (#1508). When ``manifest.yaml`` is absent or records no completed eval event, falls back to file
+    existence and ``mtime_ns`` comparison for the requested sections (breaking exact mtime ties with JSON
+    ``timestamp`` metadata when available).
     """
     run_dir = Path(run_dir)
-    if manifest is None:
-        m_path = _contained_eval_file(run_dir, "manifest.yaml")
-        if m_path is not None:
-            try:
-                from ..manifest import load as _load_manifest
+    requested = _normalize_requested_sections(sections)
+    if not requested:
+        return "none"
 
-                loaded = _load_manifest(run_dir)
-                manifest = loaded if isinstance(loaded, Mapping) else None
-            except Exception:  # noqa: BLE001
-                manifest = None
+    if manifest is None:
+        manifest = _load_contained_manifest(run_dir)
 
     mm_files = [p for rel in _MULTIMODE_SUMMARY_RELS if (p := _contained_eval_file(run_dir, rel)) is not None]
-    single_files = [p for rel in _SINGLE_MODE_SECTION_RELS if (p := _contained_eval_file(run_dir, rel)) is not None]
+    single_files_by_section: dict[str, Path] = {}
+    for sec in requested:
+        p = _contained_eval_file(run_dir, _single_mode_section_rel(sec))
+        if p is not None:
+            single_files_by_section[sec] = p
+    single_files = list(single_files_by_section.values())
 
-    latest_ev = _latest_completed_eval_event(manifest.get("events")) if isinstance(manifest, Mapping) else None
-    if latest_ev is not None:
-        if _is_multimode_eval_event(latest_ev):
-            return "multimode" if mm_files else "none"
-        return "single" if single_files else "none"
+    completed_events = (
+        _completed_eval_events_latest_first(manifest.get("events"))
+        if isinstance(manifest, Mapping)
+        else []
+    )
+    if completed_events:
+        remaining = list(requested)
+        for ev in completed_events:
+            is_mm = _is_multimode_eval_event(ev)
+            ev_sections = _event_evaluated_sections(ev, is_multimode=is_mm)
+            if ev_sections is None:
+                covered = list(remaining)
+            else:
+                covered = [sec for sec in remaining if sec in ev_sections]
+                if not covered:
+                    continue
+            if is_mm:
+                if mm_files:
+                    return "multimode"
+            else:
+                if any(sec in single_files_by_section for sec in covered):
+                    return "single"
+            remaining = [sec for sec in remaining if sec not in covered]
+            if not remaining:
+                return "none"
+        return "none"
 
     if mm_files and not single_files:
         return "multimode"
