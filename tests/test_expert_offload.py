@@ -599,6 +599,143 @@ def test_unpin_offloaded_experts_preserves_disk_offloaded_edits_and_undo_lifecyc
     assert torch.equal(_logits(disk_model, ids), ref_logits)
 
 
+@pytest.mark.parametrize("force_realloc", [False, True])
+def test_repin_edited_disk_overlay_preserves_weight_undo_bindings(tmp_path, monkeypatch, force_realloc):
+    """#1506: pin -> edit(WeightUndo) -> unpin -> re-pin -> undo.restore() -> unpin must restore the live weights
+    used by subsequent forwards both on zero-copy reuse and when re-pinning allocates a new aligned buffer."""
+    from accelerate.hooks import (
+        AlignDevicesHook,
+        add_hook_to_module,
+        attach_align_device_hook,
+    )
+    from accelerate.utils import OffloadedWeightsLoader, offload_state_dict
+
+    from ablator.edit.undo import WeightUndo, rebind_undo_storage
+    from ablator.edit.weights import _OverlayWeightsMap, apply_edit, find_edit_modules
+
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(1507))
+    plain = _tiny_moe()
+    ref_logits = _logits(plain, ids)
+
+    disk_model = _tiny_moe()
+    state_dict = {k: v.detach().to("cpu").clone() for k, v in disk_model.state_dict().items()}
+    offload_dir = tmp_path / f"disk_offload_{int(force_realloc)}"
+    index = offload_state_dict(offload_dir, state_dict)
+    loader = OffloadedWeightsLoader(save_folder=offload_dir, index=index)
+    add_hook_to_module(disk_model, AlignDevicesHook(io_same_device=True), append=True)
+    attach_align_device_hook(disk_model, execution_device=torch.device("cpu"), offload=True, weights_map=loader)
+
+    exp0 = disk_model.model.layers[0].mlp.experts
+    direction = torch.randn(16, generator=torch.Generator().manual_seed(11))
+    direction = direction / direction.norm()
+
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    mods = find_edit_modules(disk_model, moe_experts="all")
+    undo = WeightUndo(model=disk_model)
+    apply_edit(
+        disk_model,
+        direction,
+        attn_alphas={0: 0.0, 1: 0.0},
+        mlp_alphas={0: 1.0, 1: 0.0},
+        attn_modules=[],
+        mlp_modules=[],
+        fused_modules=mods["fused"],
+        undo=undo,
+    )
+    edited_logits = _logits(disk_model, ids)
+    assert not torch.equal(edited_logits, ref_logits)
+
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    overlay_ptr = exp0._hf_hook.weights_map["down_proj"].data_ptr()
+
+    real_alloc = expert_offload.allocate_aligned_pinned_rows
+
+    def _force_new_aligned(tensor, *, pin=True, align_bytes=expert_offload.PINNED_ROW_ALIGN_BYTES):
+        # Copy into a freshly allocated unaligned view so real_alloc allocates a brand-new 4 KiB-aligned buffer.
+        t_cpu = tensor.detach().to("cpu").contiguous()
+        nbytes = t_cpu.numel() * t_cpu.element_size()
+        raw = torch.empty(nbytes + align_bytes + 64, dtype=torch.uint8)
+        off = 16 if (int(raw.data_ptr()) % align_bytes) == 0 else 0
+        if (int(raw.data_ptr()) + off) % align_bytes == 0:
+            off += 16
+        unaligned = raw[off : off + nbytes].view(t_cpu.dtype).view(t_cpu.shape)
+        unaligned.copy_(t_cpu)
+        return real_alloc(unaligned, pin=pin, align_bytes=align_bytes)
+
+    if force_realloc:
+        monkeypatch.setattr(expert_offload, "allocate_aligned_pinned_rows", _force_new_aligned)
+
+        # Also verify rollback restores WeightUndo bindings if pin_offloaded_experts fails mid-way.
+        monkeypatch.setattr(
+            expert_offload,
+            "enable_moe_suika_offload",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("simulated suika failure")),
+        )
+        with pytest.raises(RuntimeError, match="simulated suika failure"):
+            expert_offload.pin_offloaded_experts(
+                disk_model, pin=False, promote_non_experts=False, moe_suika=True, phase="phase4"
+            )
+        assert exp0._hf_hook.weights_map["down_proj"].data_ptr() == overlay_ptr
+        assert all(
+            e["target"].untyped_storage().data_ptr() == exp0._hf_hook.weights_map["down_proj"].untyped_storage().data_ptr()
+            for e in undo._entries
+        )
+
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    if force_realloc:
+        assert exp0.down_proj.data_ptr() != overlay_ptr
+    else:
+        assert exp0.down_proj.data_ptr() == overlay_ptr
+    assert torch.equal(_logits(disk_model, ids), edited_logits)
+
+    # Restore while re-pinned must update the active storage used by subsequent forwards.
+    undo.restore()
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    # Unpinning after restore evicts the reverted entry and unwraps the overlay back to disk `.base`.
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert not isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    if not force_realloc:
+        # Direct unit checks: non-contiguous strided views & non-zero offsets rebind cleanly while out-of-span
+        # sibling views sharing the same backing storage remain untouched.
+        raw_old = torch.empty(4096 + 256, dtype=torch.uint8)
+        old_base = raw_old[32 : 32 + 256].view(torch.float32).view(2, 4, 8)
+        old_base.copy_(torch.arange(64, dtype=torch.float32).view(2, 4, 8))
+        sibling_outside = raw_old[32 + 256 : 32 + 320].view(torch.float32).view(16)
+        sibling_outside.fill_(9.0)
+
+        raw_new = torch.empty(4096 + 256, dtype=torch.uint8)
+        new_base = raw_new[64 : 64 + 256].view(torch.float32).view(2, 4, 8)
+        new_base.copy_(old_base)
+
+        u = WeightUndo()
+        strided_view = old_base.moveaxis(1, 0)[2]
+        u.hold(strided_view)
+        u.hold(sibling_outside)
+        strided_view.fill_(-1.0)
+        new_base[:, 2, :].fill_(-1.0)
+        sibling_outside.fill_(-2.0)
+
+        assert rebind_undo_storage(old_base, new_base) == 1
+        u.restore()
+        assert torch.equal(new_base[:, 2, :], torch.arange(64, dtype=torch.float32).view(2, 4, 8)[:, 2, :])
+        assert torch.all(sibling_outside == 9.0)
+
+        # Zero-copy reuse for already-aligned pinned tensors + mode toggle reallocation when CUDA is available.
+        if torch.cuda.is_available():
+            pinned_t, meta_p = real_alloc(torch.randn(4, 16, 16, dtype=torch.bfloat16), pin=True)
+            assert meta_p["pinned"] is True and meta_p["base_aligned"] is True
+            reused_p, _ = real_alloc(pinned_t, pin=True)
+            assert reused_p.data_ptr() == pinned_t.data_ptr()
+            pageable_t, meta_pg = real_alloc(pinned_t, pin=False)
+            assert meta_pg["pinned"] is False
+            assert pageable_t.data_ptr() != pinned_t.data_ptr()
+            assert torch.equal(pageable_t, pinned_t)
+
+
 def test_routed_forward_zero_picked_short_circuits_without_full_expert_allocation(monkeypatch):
     """#1506: when n_picked == 0 (empty batch or all-masked routing), _routed_forward returns exact zeros
     without allocating full (num_experts, ...) buffers."""

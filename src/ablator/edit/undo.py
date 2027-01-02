@@ -26,6 +26,8 @@ which form each tensor took.
 """
 from __future__ import annotations
 
+import weakref
+
 import torch
 
 # The integer type each element size is compared as, so two values are read as the same only when their bits are.
@@ -91,6 +93,73 @@ def _unpack(packed: torch.Tensor, count: int) -> torch.Tensor:
     return ((packed.unsqueeze(1) >> _SHIFTS.to(packed.device)) & 1).reshape(-1)[:count].bool()
 
 
+_ACTIVE_UNDOS: weakref.WeakSet[WeightUndo] = weakref.WeakSet()
+
+
+def rebind_undo_storage(old_tensor: torch.Tensor, new_tensor: torch.Tensor) -> int:
+    """Rebind live `WeightUndo` targets whose storage lies within `old_tensor` onto `new_tensor` (issue #1506).
+
+    Called when an offloaded weight's backing buffer is replaced with a newly allocated copy (e.g., when
+    `pin_offloaded_experts` aligns or re-pins a previously edited overlay/RAM tensor), so any active `WeightUndo`
+    continues restoring into the live storage used by subsequent forwards.
+    """
+    if not _ACTIVE_UNDOS:
+        return 0
+    if (
+        old_tensor.device != new_tensor.device
+        or old_tensor.device.type == "meta"
+        or old_tensor.dtype != new_tensor.dtype
+        or old_tensor.shape != new_tensor.shape
+        or old_tensor.stride() != new_tensor.stride()
+        or not old_tensor.is_contiguous()
+        or not new_tensor.is_contiguous()
+    ):
+        return 0
+    old_numel = int(old_tensor.numel())
+    if old_numel == 0:
+        return 0
+    old_storage_ptr = int(old_tensor.untyped_storage().data_ptr())
+    new_storage_ptr = int(new_tensor.untyped_storage().data_ptr())
+    old_start = int(old_tensor.storage_offset())
+    new_start = int(new_tensor.storage_offset())
+    if old_storage_ptr == 0 or new_storage_ptr == 0:
+        return 0
+    if old_storage_ptr == new_storage_ptr and old_start == new_start:
+        return 0
+    old_end = old_start + old_numel
+    old_device = old_tensor.device
+    old_dtype = old_tensor.dtype
+    new_base = new_tensor.detach()
+    rebound = 0
+    for undo in list(_ACTIVE_UNDOS):
+        for entry in undo._entries:
+            target = entry.get("target")
+            if not isinstance(target, torch.Tensor):
+                continue
+            if target.device != old_device or target.dtype != old_dtype:
+                continue
+            if int(target.untyped_storage().data_ptr()) != old_storage_ptr:
+                continue
+            t_start = int(target.storage_offset())
+            if t_start < old_start:
+                continue
+            t_numel = int(target.numel())
+            if t_numel == 0:
+                if t_start > old_end:
+                    continue
+            else:
+                t_stride = target.stride()
+                if any(st < 0 for st in t_stride):
+                    continue
+                t_last = t_start + sum((sz - 1) * st for sz, st in zip(target.size(), t_stride))
+                if t_last >= old_end:
+                    continue
+            rel_offset = t_start - old_start
+            entry["target"] = new_base.as_strided(target.size(), target.stride(), new_start + rel_offset)
+            rebound += 1
+    return rebound
+
+
 class WeightUndo:
     """The changes a trial wrote, in the order it wrote them, and how to take them back.
 
@@ -122,6 +191,7 @@ class WeightUndo:
         self.peak_bytes_held = 0
         self.peak_bytes_whole = 0
         self._last_qr: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
+        _ACTIVE_UNDOS.add(self)
 
     def add_post_restore(self, callback, *, key: Any = None) -> None:
         """Register a callback to run after `restore()` writes weights back (e.g. syncing hot-expert GPU pools,

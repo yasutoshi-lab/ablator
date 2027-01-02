@@ -619,8 +619,9 @@ def allocate_aligned_pinned_rows(
     To avoid PyTorch's ``CachingHostAllocator`` power-of-two rounding doubling non-swappable pinned RAM on exact
     power-of-two expert tensors (e.g. 1 GiB ``gate_up_proj`` + 512 MiB ``down_proj`` on Qwen3.6-35B-A3B), pinned
     allocations first request exact ``src.shape`` directly via ``pin_memory=True`` and only over-allocate padding if
-    the returned base address is not aligned to ``align_bytes``. Pageable allocations reuse ``src`` with zero copy
-    when already aligned.
+    the returned base address is not aligned to ``align_bytes``. Already-contiguous CPU tensors whose base address is
+    aligned to ``max(align_bytes, element_size)`` and whose pinned state already matches the requested mode are reused
+    with zero copy (issue #1506).
     """
     if isinstance(align_bytes, bool) or not isinstance(align_bytes, int) or align_bytes < 1 or (
         align_bytes & (align_bytes - 1)
@@ -642,10 +643,12 @@ def allocate_aligned_pinned_rows(
     eff_align = max(int(align_bytes), elem_size)
     want_pin = bool(pin and torch.cuda.is_available())
     aligned: torch.Tensor | None = None
-    if want_pin:
+    if (int(src.data_ptr()) % eff_align) == 0 and bool(src.is_pinned()) == want_pin:
+        aligned = src
+    elif want_pin:
         try:
             direct = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
-            if (int(direct.data_ptr()) % align_bytes) == 0:
+            if (int(direct.data_ptr()) % eff_align) == 0:
                 direct.copy_(src)
                 aligned = direct
             else:
@@ -667,20 +670,17 @@ def allocate_aligned_pinned_rows(
                     raise
                 aligned = src.pin_memory()
     else:
-        if (int(src.data_ptr()) % align_bytes) == 0:
+        try:
+            raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu")
+            base_ptr = int(raw.data_ptr())
+            pad = (eff_align - (base_ptr % eff_align)) % eff_align
+            view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
+            view.copy_(src)
+            aligned = view
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_oom_error(exc):
+                raise
             aligned = src
-        else:
-            try:
-                raw = torch.empty(nbytes + eff_align, dtype=torch.uint8, device="cpu")
-                base_ptr = int(raw.data_ptr())
-                pad = (eff_align - (base_ptr % eff_align)) % eff_align
-                view = raw[pad : pad + nbytes].view(src.dtype).view(src.shape)
-                view.copy_(src)
-                aligned = view
-            except (torch.OutOfMemoryError, RuntimeError) as exc:
-                if not _is_oom_error(exc):
-                    raise
-                aligned = src
     aligned_ptr = int(aligned.data_ptr())
     base_aligned = (aligned_ptr % align_bytes) == 0
     every_row_aligned = base_aligned and (per_expert_bytes % align_bytes == 0)
@@ -1548,9 +1548,11 @@ def pin_offloaded_experts(
     max_expert_param_bytes = 0
     all_bases_4k = True
     all_rows_4k = True
+    from .edit.undo import rebind_undo_storage
+
     device_modules: dict[torch.device, list[Any]] = {}
     device_max_aligned: dict[torch.device, int] = {}
-    orig_map_entries_by_mod: list[tuple[Any, list[tuple[dict[Any, Any], str, torch.Tensor]]]] = []
+    orig_map_entries_by_mod: list[tuple[Any, list[tuple[dict[Any, Any], str, torch.Tensor, torch.Tensor]]]] = []
 
     for name, module in modules:
         hook = module._hf_hook
@@ -1561,7 +1563,7 @@ def pin_offloaded_experts(
         pinned_meta: dict[str, dict[str, Any]] = {}
         host_bindings: dict[str, tuple[dict | None, str, torch.Tensor]] = {}
         disk_base_digests: dict[str, bytes] = {}
-        mod_orig_map_entries: list[tuple[dict[Any, Any], str, torch.Tensor]] = []
+        mod_orig_map_entries: list[tuple[dict[Any, Any], str, torch.Tensor, torch.Tensor]] = []
         module_aligned_bytes = 0
         for pname, _ in list(module.named_parameters(recurse=False)):
             tensor, state, full = _read(weights_map, pname)
@@ -1570,9 +1572,11 @@ def pin_offloaded_experts(
             all_bases_4k = all_bases_4k and bool(row_meta["base_aligned"])
             all_rows_4k = all_rows_4k and bool(row_meta["every_row_aligned"])
             if state is not None:
-                mod_orig_map_entries.append((state, full, tensor))
+                mod_orig_map_entries.append((state, full, tensor, stored))
                 # The map holds the stored tensor from now on: one storage for the map and the parameter.
                 state[full] = stored
+                if stored.data_ptr() != tensor.data_ptr():
+                    rebind_undo_storage(tensor, stored)
             else:
                 # Disk-offloaded parameter (`state is None`): record a content digest so `unpin_offloaded_experts()`
                 # preserves in-place edits via `_OverlayWeightsMap` without retaining unmodified disk tensors in RAM
@@ -1674,7 +1678,7 @@ def pin_offloaded_experts(
                         model._ablator_staging_pools = prior_pools
                     elif hasattr(model, "_ablator_staging_pools"):
                         delattr(model, "_ablator_staging_pools")
-                    for mod, orig_map_entries in orig_map_entries_by_mod:
+                    for mod, orig_map_entries in reversed(orig_map_entries_by_mod):
                         st_mod = getattr(mod, "_ablator_moe_suika", None)
                         if st_mod is not None:
                             st_mod.release()
@@ -1708,8 +1712,10 @@ def pin_offloaded_experts(
                             delattr(mod, "_ablator_orig_hook")
                         if hasattr(mod, "_ablator_pinned"):
                             delattr(mod, "_ablator_pinned")
-                        for state_d, full_k, orig_t in orig_map_entries:
+                        for state_d, full_k, orig_t, stored_t in reversed(orig_map_entries):
                             state_d[full_k] = orig_t
+                            if stored_t.data_ptr() != orig_t.data_ptr():
+                                rebind_undo_storage(stored_t, orig_t)
                         if orig_hook is not None:
                             add_hook_to_module(mod, orig_hook)
                 raise
