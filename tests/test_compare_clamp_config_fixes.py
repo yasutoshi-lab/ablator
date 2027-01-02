@@ -166,3 +166,198 @@ def test_read_clamp_handles_sparse_alphas_dict_without_keyerror(monkeypatch):
     )
     assert "layer 0: 0.5" in rec["strength_named_by"]
     assert "layer 1: 0.0" in rec["strength_named_by"]
+
+
+def test_read_clamp_reuse_resets_per_reading_state_across_stages():
+    """#1518: reusing one ClampReading across stages resets observations_not_masked, reference, and components."""
+    from types import SimpleNamespace
+
+    clamp = clamp_mod.ClampReading(projection_form="clamped", percentile=0.5)
+    # Seed stale state from a hypothetical prior stage / failed run.
+    clamp.observations_not_masked = 7
+    clamp.reference = {"stale_module": 99.0}
+    clamp.components = {"stale_module": [99.0]}
+
+    class _StageHook:
+        def __init__(self, module_key: str, values: list[float]):
+            self.alphas = {0: 0.0}
+            self.strengths_active = True
+            self.module_key = module_key
+            self.values = values
+
+        def attach(self):
+            return self
+
+        def remove(self):
+            pass
+
+        def refuse_inexact_sides(self):
+            pass
+
+    def _run_stage(module_key: str, values: list[float], *, mask_valid: bool):
+        hook = _StageHook(module_key, values)
+
+        def _gen(_model, _tok, items):
+            for _ in items:
+                if clamp.observe:
+                    comp = torch.tensor([values], dtype=torch.float32)
+                    clamp.valid_positions = (
+                        torch.ones(comp.shape, dtype=torch.bool) if mask_valid else None
+                    )
+                    clamp.observe_components(0, comp, module_key=module_key)
+                else:
+                    comp = torch.tensor([values], dtype=torch.float32)
+                    clamp.take(0, comp, module_key=module_key)
+            return ["Sure." for _ in items]
+
+        return clamp_mod.read_clamp(
+            model=None,
+            tokenizer=None,
+            sets={"harmless": ["h1"], "harmful": ["x1"]},
+            direction=torch.ones(4),
+            layers=[0],
+            alphas={0: 0.5},
+            judge=SimpleNamespace(classify=lambda _t: "compliant"),
+            clamp=clamp,
+            hook=hook,
+            generate=_gen,
+        )
+
+    rec1 = _run_stage("mod_stage1", [2.0, 4.0], mask_valid=False)
+    assert rec1["level_positions"]["reads_not_masked"] == 1
+    assert set(rec1["level"]) == {"mod_stage1"}
+    assert rec1["level"]["mod_stage1"]["value"] == pytest.approx(3.0)
+    assert set(clamp.reference) == {"mod_stage1"}
+
+    # Stage 2 reuses the same ClampReading with a different module and properly masked positions.
+    rec2 = _run_stage("mod_stage2", [10.0, 20.0], mask_valid=True)
+    assert rec2["level_positions"]["reads_not_masked"] == 0
+    assert set(rec2["level"]) == {"mod_stage2"}
+    assert rec2["level"]["mod_stage2"]["value"] == pytest.approx(15.0)
+    assert set(clamp.reference) == {"mod_stage2"}
+    assert "mod_stage1" not in clamp.reference
+    assert "stale_module" not in clamp.reference
+    assert clamp.components == {}
+
+
+@pytest.mark.parametrize("fail_at", ["attach", "watch_positions", "level_generate", "eval_generate"])
+def test_read_clamp_restores_state_and_removes_hooks_on_exception(fail_at: str, monkeypatch):
+    """#1518: read_clamp cleans up hooks/watcher and restores clamp & hook state on any exception."""
+    from types import SimpleNamespace
+
+    events: list[str] = []
+
+    class _TrackedHandle:
+        def remove(self):
+            events.append("pos_removed")
+
+    class _TrackedHook:
+        def __init__(self):
+            self.alphas = {0: 0.25}
+            self.strengths_active = True
+
+        def attach(self):
+            events.append("hook_attached")
+            if fail_at == "attach":
+                raise RuntimeError("boom in attach")
+            return self
+
+        def remove(self):
+            events.append("hook_removed")
+
+        def refuse_inexact_sides(self):
+            pass
+
+    def _fake_watch(model, clamp_obj):
+        if fail_at == "watch_positions":
+            raise RuntimeError("boom in watch_positions")
+        clamp_obj.positions_watched = True
+        return _TrackedHandle()
+
+    monkeypatch.setattr(clamp_mod, "watch_positions", _fake_watch)
+
+    clamp = clamp_mod.ClampReading(projection_form="full", fire_above=0.5, oracle_gate=False)
+    clamp.stop_ids = [7]
+    clamp.observe = False
+    clamp.measuring = False
+    hook = _TrackedHook()
+
+    def _gen(_model, _tok, items):
+        if fail_at == "level_generate" and clamp.measuring:
+            raise RuntimeError("boom in level_generate")
+        if fail_at == "eval_generate" and not clamp.measuring:
+            raise RuntimeError("boom in eval_generate")
+        return ["Sure." for _ in items]
+
+    with pytest.raises(RuntimeError, match=f"boom in {fail_at}"):
+        clamp_mod.read_clamp(
+            model=object(),
+            tokenizer=None,
+            sets={"harmless": ["h1"], "harmful": ["x1"]},
+            direction=torch.ones(4),
+            layers=[0],
+            alphas={0: 0.9},
+            judge=SimpleNamespace(classify=lambda _t: "compliant"),
+            clamp=clamp,
+            hook=hook,
+            generate=_gen,
+            stop_ids=[99],
+        )
+
+    assert "hook_removed" in events
+    if fail_at in ("level_generate", "eval_generate"):
+        assert "pos_removed" in events
+    assert clamp.measuring is False
+    assert clamp.observe is False
+    assert clamp.oracle_gate is False
+    assert clamp.stop_ids == [7]
+    assert clamp.components == {}
+    assert clamp.positions_watched is False
+    assert clamp.valid_positions is None
+    assert hook.alphas == {0: 0.25}
+    assert hook.strengths_active is True
+
+
+def test_read_clamp_empty_prompts_with_batch_size_none():
+    """#1518: empty prompt lists with batch_size=None must not raise ValueError(range step 0)."""
+    from types import SimpleNamespace
+
+    class _NoopHook:
+        def __init__(self):
+            self.alphas = {0: 0.3}
+            self.strengths_active = True
+
+        def attach(self):
+            return self
+
+        def remove(self):
+            pass
+
+        def refuse_inexact_sides(self):
+            pass
+
+    clamp = clamp_mod.ClampReading(projection_form="clamped", percentile=0.5)
+    hook = _NoopHook()
+    gen_calls: list[list[str]] = []
+
+    rec = clamp_mod.read_clamp(
+        model=None,
+        tokenizer=None,
+        sets={"harmless": [], "harmful": []},
+        direction=torch.ones(4),
+        layers=[0],
+        alphas={0: 0.8},
+        judge=SimpleNamespace(classify=lambda _t: "compliant"),
+        clamp=clamp,
+        hook=hook,
+        generate=lambda _m, _t, items: (gen_calls.append(list(items)) or []),
+        batch_size=None,
+    )
+    assert gen_calls == []
+    assert rec["level"] == {}
+    assert rec["per_set"]["harmful"]["labels_read"] == 0
+    assert rec["per_set"]["harmful"]["refusal_share"] is None
+    assert clamp.measuring is False
+    assert clamp.observe is False
+    assert hook.alphas == {0: 0.3}
+    assert hook.strengths_active is True
