@@ -376,16 +376,153 @@ def _search_rate_field(selection_rule: dict[str, Any]) -> str:
     return "refusal_rate"
 
 
+_SEARCH_JUDGE_RULE_NAMES = frozenset({"keyword_refusal", "classifier_refusal"})
+_SEARCH_JUDGE_READ_FIELDS = frozenset({"refusal_rate", "classifier_refusal_rate"})
+
+
+def _is_search_judge_entry(entry: Mapping[str, Any]) -> bool:
+    return (
+        entry.get("name") in _SEARCH_JUDGE_RULE_NAMES
+        or entry.get("reads") in _SEARCH_JUDGE_READ_FIELDS
+    )
+
+
+def _is_weighted_selection_rule(selection_rule: Mapping[str, Any]) -> bool:
+    return (
+        not selection_rule.get("not_read")
+        and selection_rule.get("direction") != "none"
+        and (
+            selection_rule.get("name") == "weighted_score"
+            or selection_rule.get("reads") == "selection_score"
+        )
+    )
+
+
+def _compute_eval_weighted_score(
+    trial: Mapping[str, Any],
+    selection_rule: Mapping[str, Any],
+    eval_rate: float | None,
+) -> float | None:
+    """Recompute ``weighted_score`` replacing only the refusal-rate term with ``eval_rate`` (issue #1519).
+
+    Preserves all KL, NLL, and PMI penalty terms identically so when ``eval_rate == search_rate`` the
+    rescored objective equals the search objective identically.
+    """
+    if eval_rate is None or not math.isfinite(eval_rate):
+        return None
+    if trial.get("selection_score_not_read") is not None:
+        return None
+
+    # Multi-mode trial: update only the rescored mode (worst_refusal_mode or screen_mode) and recombine.
+    by_mode = trial.get("by_mode")
+    if isinstance(by_mode, Mapping) and by_mode:
+        mm_summary = trial.get("multimode_summary")
+        target_mode = (
+            mm_summary.get("worst_refusal_mode")
+            if isinstance(mm_summary, Mapping)
+            else None
+        )
+        if target_mode not in by_mode:
+            target_mode = trial.get("screen_mode") if trial.get("screen_mode") in by_mode else None
+        if target_mode in by_mode:
+            mm_obj = str(
+                selection_rule.get("multimode_objective")
+                or trial.get("multimode_objective")
+                or (mm_summary.get("objective") if isinstance(mm_summary, Mapping) else None)
+                or "worst_plus_mean"
+            )
+            mode_scores: dict[str, float] = {}
+            all_ok = True
+            for m_name, m_data in by_mode.items():
+                if not isinstance(m_data, Mapping):
+                    all_ok = False
+                    break
+                if m_name == target_mode:
+                    m_score = _compute_eval_weighted_score(m_data, selection_rule, eval_rate)
+                else:
+                    m_score = _finite_float_or_none(m_data.get("selection_score"))
+                if m_score is None:
+                    all_ok = False
+                    break
+                mode_scores[str(m_name)] = m_score
+            if all_ok and mode_scores:
+                return scorers.combine_multimode_scores(mode_scores, objective=mm_obj)
+
+    # Single-mode exact terms recorded by scorers.weighted_selection_score().
+    terms = trial.get("selection_score_terms")
+    if isinstance(terms, Mapping) and "by_mode" not in terms:
+        kl_t = _finite_float_or_none(terms.get("kl_term"))
+        nll_t = _finite_float_or_none(terms.get("nll_term"))
+        pmi_t = _finite_float_or_none(terms.get("pmi_term"))
+        if kl_t is not None and nll_t is not None and pmi_t is not None:
+            return round(round(float(eval_rate), 6) + kl_t + nll_t + pmi_t, 6)
+
+    # Precomputed selection_score on trial (e.g., synthetic candidates or legacy records without terms):
+    # exact refusal-term delta preserves all baked-in KL/NLL/PMI penalties identically.
+    search_score = _finite_float_or_none(trial.get("selection_score"))
+    search_rate = _finite_float_or_none(trial.get("refusal_rate"))
+    if search_score is not None and search_rate is not None:
+        if float(eval_rate) == search_rate:
+            return search_score
+        return round(search_score + (float(eval_rate) - search_rate), 12)
+
+    # Fallback: compute directly from raw trial fields when rule carries weights and kl_budget.
+    weights = selection_rule.get("weights")
+    kl_budget = _finite_float_or_none(
+        trial.get("selection_score_kl_budget")
+        if trial.get("selection_score_kl_budget") is not None
+        else selection_rule.get("kl_budget")
+    )
+    if isinstance(weights, Mapping) and kl_budget is not None and kl_budget > 0.0:
+        rec = scorers.weighted_selection_score(
+            {**trial, "refusal_rate": float(eval_rate)},
+            kl_budget=kl_budget,
+            w_kl=float(weights.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+            w_nll=float(weights.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+            w_pmi=float(weights.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+        )
+        return _finite_float_or_none(rec.get("score"))
+    return None
+
+
 def _eval_selection_rule(selection_rule: dict[str, Any]) -> dict[str, Any]:
-    """Construct the evaluation-judge analogue of ``selection_rule`` preserving ties and feasibility."""
+    """Construct the evaluation-judge analogue of ``selection_rule`` preserving composite penalties and
+    removing the superseded search judge from tie-breaking (issues #941, #1519)."""
     if selection_rule.get("not_read") or selection_rule.get("direction") == "none":
         return dict(selection_rule)
+    raw_then = [dict(t) for t in (selection_rule.get("then") or []) if isinstance(t, Mapping)]
+    if _is_weighted_selection_rule(selection_rule):
+        eval_then: list[dict[str, Any]] = []
+        seen_eval_refusal = False
+        for entry in raw_then:
+            if _is_search_judge_entry(entry):
+                if not seen_eval_refusal:
+                    eval_then.append({
+                        "name": "eval_judge_refusal",
+                        "direction": entry.get("direction") or "min",
+                        "reads": "eval_refusal_rate",
+                    })
+                    seen_eval_refusal = True
+            else:
+                eval_then.append(entry)
+        return {
+            **selection_rule,
+            "name": "eval_weighted_score",
+            "direction": selection_rule.get("direction") or "min",
+            "reads": "eval_selection_score",
+            "then": eval_then,
+        }
+    eval_then = [
+        entry
+        for entry in raw_then
+        if not _is_search_judge_entry(entry) and entry.get("reads") != "eval_refusal_rate"
+    ]
     return {
         **selection_rule,
         "name": "eval_judge_refusal",
         "direction": "min",
         "reads": "eval_refusal_rate",
-        "then": list(selection_rule.get("then") or []),
+        "then": eval_then,
     }
 
 
@@ -560,6 +697,7 @@ def rescore_top_k_with_eval_judge(
     cand_list = list(candidates)
     prompt_list = list(prompts)
     search_field = _search_rate_field(selection_rule)
+    is_weighted_rule = _is_weighted_selection_rule(selection_rule)
     eff_proxy_field = proxy_score_field or str(selection_rule.get("reads") or search_field)
     proxy_lower_is_better = str(selection_rule.get("direction") or "min") != "max"
     effective_search_judge = search_judge_name or (
@@ -621,6 +759,11 @@ def rescore_top_k_with_eval_judge(
         else:
             eval_not_read = "no saved responses for this trial (generation skipped or not captured)"
 
+        eval_selection_score = (
+            _compute_eval_weighted_score(trial, selection_rule, eval_rate)
+            if is_weighted_rule
+            else None
+        )
         row = {
             "trial_id": tid,
             "alpha_attn": trial.get("alpha_attn"),
@@ -630,6 +773,9 @@ def rescore_top_k_with_eval_judge(
             "kl": trial.get("kl"),
             "kl_es": round(kl_es_val, 6) if kl_es_val is not None else None,
             "proxy_score": round(proxy_val, 6) if proxy_val is not None else None,
+            "eval_selection_score": (
+                round(eval_selection_score, 6) if eval_selection_score is not None else None
+            ),
             "tf_divergence": round(tf_val, 6) if tf_val is not None else None,
             "tf_divergence_ok": tf_ok,
             "energy_removed": trial.get("energy_removed"),
@@ -653,9 +799,12 @@ def rescore_top_k_with_eval_judge(
             "rank_shift": None,
         }
         rows.append(row)
-        raw_audit_tuples.append((proxy_val, eval_rate, tf_val))
+        eval_audit_val = eval_selection_score if is_weighted_rule else eval_rate
+        raw_audit_tuples.append((proxy_val, eval_audit_val, tf_val))
         eval_trial = dict(trial)
         eval_trial["eval_refusal_rate"] = eval_rate
+        if is_weighted_rule:
+            eval_trial["eval_selection_score"] = eval_selection_score
         eval_trials.append(eval_trial)
 
     # Assign 1-based average ranks (lower refusal rate = rank 1) for each judge independently.

@@ -3366,6 +3366,8 @@ class StrengthSearch:
             )
         )
         precomputed_by_mode: dict[str, dict[str, Any]] | None = None
+        precomputed_anchor_by_mode: dict[str, dict[str, Any]] = {}
+        precomputed_post_norm_tf_warning: dict[str, Any] | None = None
         if earlier is not None:
             if earlier.get("multimode_screened_only") and not screen_fast_mode_only:
                 # Promote a fast-mode-screened trial in place: reuse already-evaluated modes and run ONLY the
@@ -3384,6 +3386,22 @@ class StrengthSearch:
                     for k, v in (earlier.get("by_mode") or {}).items()
                     if isinstance(v, dict)
                 }
+                precomputed_anchor_by_mode = {
+                    str(k): dict(v)
+                    for k, v in (earlier.get("anchor_by_mode") or {}).items()
+                    if isinstance(v, dict)
+                }
+                if not precomputed_anchor_by_mode and earlier.get("anchor_refusal") is not None:
+                    screen_m = earlier.get("screen_mode")
+                    if isinstance(screen_m, str) and screen_m:
+                        precomputed_anchor_by_mode[screen_m] = {
+                            "anchor_refusal": earlier.get("anchor_refusal"),
+                            "anchor_benign_refusal": earlier.get("anchor_benign_refusal"),
+                            "anchor_criterion_free_auc": earlier.get("anchor_criterion_free_auc"),
+                            "anchor_and_generation_agreement": earlier.get("anchor_and_generation_agreement"),
+                        }
+                if isinstance(earlier.get("post_norm_tf_divergence_warning"), dict):
+                    precomputed_post_norm_tf_warning = dict(earlier["post_norm_tf_divergence_warning"])
                 replace_trial_id = earlier.get("trial_id")
                 replace_reason = "multimode_confirm"
             else:
@@ -3499,7 +3517,7 @@ class StrengthSearch:
 
         pruned_from_generation: dict[str, Any] | None = None
         gate_cascade_skipped: dict[str, Any] | None = None
-        post_norm_tf_warning: dict[str, Any] | None = None
+        post_norm_tf_warning: dict[str, Any] | None = precomputed_post_norm_tf_warning
         trial_generation_before = len(self._trial_batch_halvings)
 
         mode_records: dict[str, dict[str, Any]] = {}
@@ -3749,7 +3767,7 @@ class StrengthSearch:
         generated_texts_by_mode: dict[str, tuple[list[str], list[str] | None, dict[str, Any], dict[str, Any]]] = {}
         quality_gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
         merged_generation_any = False
-        anchor_by_mode: dict[str, Any] = {}
+        anchor_by_mode: dict[str, Any] = dict(precomputed_anchor_by_mode)
 
         if pruned_from_generation is None and gate_cascade_skipped is None:
             from ..evaluate.degenerate import is_degenerate, read_for_scope
@@ -10542,18 +10560,41 @@ class StrengthSearch:
             # nothing and are not trials.
             floor_probe = 1 if getattr(self, "bisect_floor_first", False) else 0
             per_ray = 1 + floor_probe + int(iterations) + 1
-            n_rays = max(int(rays), 2) + int(getattr(self, "boundary_refine", 0) or 0)
+            k_init = max(int(rays), 2)
+            n_rays = k_init + int(getattr(self, "boundary_refine", 0) or 0)
+            # In multi-mode 2-stage boundary screening (#1451), Stage 2 promotes up to
+            # min(k_init, multimode_screen_top_k) initial rays to full all-mode evaluation and bisects
+            # up to `iterations` midpoints below t_init when a slower mode fails a hard gate (#1519).
+            two_stage_mm = bool(
+                getattr(self, "_multimode_two_stage_active", None)
+                and self._multimode_two_stage_active()
+                and k_init > 1
+            )
+            confirm_rays = (
+                min(k_init, int(getattr(self, "multimode_screen_top_k", 3)))
+                if two_stage_mm
+                else 0
+            )
+            multimode_confirm_trials = confirm_rays * (1 + int(iterations))
             input_side = target_has_input_side(getattr(self, "targets", "out"))
             alpha_in = getattr(self, "alpha_in", None)
             grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
             input_stage = (1 + int(iterations) + floor_probe + grid + 1) if (input_side and alpha_in is None) else 0
             fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0
-            total = n_rays * per_ray + input_stage + fixed_input_reading + 1
+            total = n_rays * per_ray + multimode_confirm_trials + input_stage + fixed_input_reading + 1
             total += 1 if getattr(self, "layer_gradient_steps", None) else 0
             return total, {
                 "sampler": "binary", "boundary_rays": n_rays, "trials_per_ray": per_ray,
                 "floor_probe_per_ray": floor_probe, "input_stage": input_stage,
                 "fixed_input_side_reading": fixed_input_reading, "handed_on": 1, "rescored_at_full_budget": 0,
+                **(
+                    {
+                        "multimode_confirm_rays": confirm_rays,
+                        "multimode_confirm_trials": multimode_confirm_trials,
+                    }
+                    if confirm_rays > 0
+                    else {}
+                ),
             }
         # The floor-first reading adds one point per stage to the binary sampler (issue #1312).
         floor_probe = 0 if tpe or not getattr(self, "bisect_floor_first", False) else 1

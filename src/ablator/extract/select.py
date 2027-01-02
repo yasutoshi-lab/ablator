@@ -235,9 +235,10 @@ def select_layer(
     if fixed is not None and best["layer"] != fixed["layer"]:
         if best["judged"] == 0 or fixed["judged"] == 0:
             # A rate over an empty set is not evidence. When no generation reached an answer,
-            # every layer scores 0.0 and the tie-break picks one: say that nothing was judged
-            # instead of reporting the run as decidable.
+            # every layer scores 0.0 and the tie-break picks one: fall back to the fixed layer
+            # and say that nothing was judged instead of reporting the run as decidable.
             decidable, reason = False, "nothing could be judged (no generation reached an answer)"
+            best = fixed
         else:
             # One test per candidate layer, so the floor has to use the corrected critical value
             # (issue #19, docs/evaluation.md A-5). On 51 candidates the uncorrected 2 SE floor was
@@ -376,7 +377,11 @@ def select_layer_multimode(
         reason = f"the fixed layer {fixed_layer} exceeded the KL budget {kl_budget} on at least one mode"
     elif best["layer"] == fixed["layer"]:
         comparison = "not_needed"
-        reason = "the fixed layer is already the best worst-mode candidate across modes"
+        if best.get("judged", 0) == 0:
+            decidable = False
+            reason = "nothing could be judged on at least one mode"
+        else:
+            reason = "the fixed layer is already the best worst-mode candidate across modes"
     else:
         comparison = "made"
         if best["judged"] == 0 or fixed["judged"] == 0:
@@ -427,6 +432,9 @@ def select_layer_multimode(
                     f"(clears multi-mode corrected floor {floor:.3f}, m_tests={m_tests}) with no mode regression"
                 )
 
+    if fixed is None and best.get("judged", 0) == 0:
+        decidable = False
+        reason += "; nothing could be judged on at least one mode"
     if not ranked and best.get("judged", 0) > 0:
         decidable = False
         reason += "; every candidate judged fewer than the minimum share on at least one mode"

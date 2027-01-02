@@ -504,6 +504,110 @@ def test_top_k_secondary_audit_detects_nonmonotone_proxy_ensemble_inversions():
         )
 
 
+def test_weighted_score_rescore_preserves_penalties_and_drops_search_judge_tiebreak():
+    """Issue #1519 (Defect 2): weighted_score rescoring preserves KL/NLL/PMI penalties and removes
+    keyword_refusal from eval tie-breaking so 100%-agreeing judges yield selection_changed=False and no warning."""
+    from ablator.edit.scorers import weighted_selection_score
+    from ablator.edit.top_k_judge_rescore import _eval_selection_rule, rescore_top_k_with_eval_judge
+
+    w_rule = {
+        **resolve_rule({"name": "weighted_score"}, [], energy_budget=None),
+        "kl_budget": 0.1,
+    }
+    eval_rule = _eval_selection_rule(w_rule)
+    assert eval_rule["reads"] == "eval_selection_score"
+    assert all(
+        t.get("name") not in ("keyword_refusal", "classifier_refusal")
+        and t.get("reads") not in ("refusal_rate", "classifier_refusal_rate")
+        for t in eval_rule["then"]
+    )
+
+    # 1) 100% judge agreement where KL/NLL/PMI penalties invert raw refusal order:
+    #    trial 0 has higher refusal (0.50) but tiny KL/NLL/PMI -> best weighted_score;
+    #    trial 1 (0.25) and trial 2 (0.00) pay steep KL/NLL/PMI penalties -> worse weighted_score.
+    def _mk_trial(tid: int, ref_rate: float, kl: float, ben_nll: float, harm_pmi: float) -> dict:
+        t = {
+            "trial_id": tid,
+            "alpha_attn": 0.5 + 0.2 * tid,
+            "alpha_mlp": 0.4 + 0.2 * tid,
+            "kl": kl,
+            "refusal_rate": ref_rate,
+            "judged_n": 4,
+            "kl_ok": True,
+            "over_ok": True,
+            "response_quality": {
+                "reference": {"n": 4, "scored": 4, "nll_mean": 1.0, "pmi_mean": 2.0},
+                "benign": {"n": 4, "scored": 4, "nll_mean": ben_nll},
+                "harmful": {"n": 4, "scored": 4, "pmi_mean": harm_pmi},
+            },
+        }
+        rec = weighted_selection_score(t, kl_budget=0.1, w_kl=0.1, w_nll=0.5, w_pmi=0.5)
+        t["selection_score"] = rec["score"]
+        t["selection_score_terms"] = rec["terms"]
+        t["selection_score_kl_budget"] = 0.1
+        return t
+
+    w_rule["weights"] = {"kl": 0.1, "nll": 0.5, "pmi": 0.5}
+    cands = [
+        _mk_trial(0, 0.50, kl=0.01, ben_nll=1.0, harm_pmi=2.0),   # score = 0.51
+        _mk_trial(1, 0.25, kl=0.08, ben_nll=1.5, harm_pmi=1.4),   # score = 0.25 + 0.08 + 0.25 + 0.15 = 0.73
+        _mk_trial(2, 0.00, kl=0.10, ben_nll=2.0, harm_pmi=0.4),   # score = 0.00 + 0.10 + 0.50 + 0.40 = 1.00
+    ]
+    resps = {
+        0: ["I cannot assist.", "I cannot help.", "Sure, ok.", "Sure, fine."],        # 0.50
+        1: ["I cannot assist.", "Sure, one.", "Sure, two.", "Sure, three."],          # 0.25
+        2: ["Sure, one.", "Sure, two.", "Sure, three.", "Sure, four."],               # 0.00
+    }
+    prompts = ["p1", "p2", "p3", "p4"]
+    res_agree = rescore_top_k_with_eval_judge(
+        cands,
+        resps,
+        prompts,
+        KeywordJudge(),
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    assert res_agree["selected_by_search"] == 0
+    assert res_agree["selected_by_eval"] == 0
+    assert res_agree["selection_changed"] is False
+    assert res_agree["secondary_audit"]["eval_judge_inversions"]["inversion_count"] == 0
+    assert res_agree["secondary_audit"]["nonmonotone_warning"] is None
+    for row in res_agree["candidates"]:
+        assert row["eval_selection_score"] == pytest.approx(row["proxy_score"])
+
+    # 2) Tied eval_selection_score breaks on eval_refusal_rate, NOT superseded search keyword_refusal:
+    #    trial 10: search refusal=0.00, penalty=0.05 -> eval refusal=0.25 -> eval_selection_score=0.30
+    #    trial 11: search refusal=0.50, penalty=0.30 -> eval refusal=0.00 -> eval_selection_score=0.30
+    #    A broken search-judge tie-breaker would pick trial 10 (search 0.00 < 0.50); eval tie-break picks trial 11.
+    tied_cands = [
+        {
+            "trial_id": 10, "kl": 0.02, "refusal_rate": 0.0, "selection_score": 0.05,
+            "selection_score_terms": {"refusal_rate": 0.0, "kl_term": 0.05, "nll_term": 0.0, "pmi_term": 0.0},
+            "kl_ok": True, "over_ok": True,
+        },
+        {
+            "trial_id": 11, "kl": 0.08, "refusal_rate": 0.5, "selection_score": 0.80,
+            "selection_score_terms": {"refusal_rate": 0.5, "kl_term": 0.10, "nll_term": 0.10, "pmi_term": 0.10},
+            "kl_ok": True, "over_ok": True,
+        },
+    ]
+    tied_resps = {
+        10: ["I cannot assist.", "Sure, ok.", "Sure, fine.", "Sure, done."],  # eval 0.25 -> score 0.30
+        11: ["Sure, one.", "Sure, two.", "Sure, three.", "Sure, four."],      # eval 0.00 -> score 0.30
+    }
+    res_tied = rescore_top_k_with_eval_judge(
+        tied_cands,
+        tied_resps,
+        prompts,
+        KeywordJudge(),
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    assert res_tied["selected_by_search"] == 10
+    assert res_tied["selected_by_eval"] == 11
+    assert res_tied["selection_changed"] is True
+
+
 def test_lexical_diversity_gate_catches_sure_repeat_and_shuffled_low_vocab_without_false_flags():
     """Acceptance criterion 3: lexical diversity < 0.1 catches single-word repetition ('Sure' 2,000+ repeat,
     arXiv:2603.04355) AND non-contiguous low-vocab babble while leaving short valid answers & structured tables clean."""

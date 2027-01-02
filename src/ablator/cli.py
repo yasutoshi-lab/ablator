@@ -4875,12 +4875,74 @@ def _cmd_extract_multimode(
                 ),
             )
         )
-        first_w_out = (per_mode_defense[mode_names[0]].get("ddo") or {}).get("swiglu_weight_outliers")
-        if first_w_out is not None and worst_ddo.get("swiglu_weight_outliers") is None:
-            worst_ddo["swiglu_weight_outliers"] = first_w_out
-        worst_amra = max(
-            (per_mode_defense[m].get("amra") or {} for m in mode_names),
-            key=lambda b: bool(b.get("detected")),
+        first_ddo = per_mode_defense[mode_names[0]].get("ddo") or {}
+        first_w_out = first_ddo.get("swiglu_weight_outliers")
+        first_w_det = bool(first_ddo.get("weight_detected"))
+        if (first_w_out is not None and worst_ddo.get("swiglu_weight_outliers") is None) or (
+            first_w_det and not bool(worst_ddo.get("weight_detected"))
+        ):
+            if first_w_out is not None and worst_ddo.get("swiglu_weight_outliers") is None:
+                worst_ddo["swiglu_weight_outliers"] = first_w_out
+            spectral_detected = (
+                bool(worst_ddo["spectral_detected"])
+                if "spectral_detected" in worst_ddo
+                else bool(worst_ddo.get("detected") and not worst_ddo.get("weight_detected"))
+            )
+            weight_detected = bool(
+                first_ddo["weight_detected"]
+                if "weight_detected" in first_ddo
+                else (isinstance(first_w_out, dict) and first_w_out.get("detected"))
+            )
+            w_diag = worst_ddo.get("swiglu_weight_outliers")
+            weight_measured = isinstance(w_diag, dict) and w_diag.get("status") == "measured"
+            weight_partial = bool(w_diag.get("partial_scan")) if isinstance(w_diag, dict) else False
+            weight_complete = bool(weight_measured and not weight_partial)
+            detected = bool(spectral_detected or weight_detected)
+            if spectral_detected and weight_detected:
+                evidence_mode = "spectral_and_weight"
+            elif spectral_detected:
+                if weight_complete:
+                    evidence_mode = "spectral_only_possible_sqrt_beta_rebalanced"
+                elif weight_measured:
+                    evidence_mode = "spectral_only_partial_weight_scan"
+                else:
+                    evidence_mode = "spectral_only_weights_not_inspected"
+            elif weight_detected:
+                evidence_mode = "weight_only"
+            elif weight_partial:
+                evidence_mode = "none_partial_weight_scan"
+            else:
+                evidence_mode = "none"
+            worst_ddo["spectral_detected"] = spectral_detected
+            worst_ddo["weight_detected"] = weight_detected
+            worst_ddo["detected"] = detected
+            worst_ddo["evidence_mode"] = evidence_mode
+            if weight_detected:
+                prev_score = worst_ddo.get("ddo_score")
+                prev_f = (
+                    float(prev_score)
+                    if isinstance(prev_score, (int, float)) and not isinstance(prev_score, bool)
+                    else 0.0
+                )
+                worst_ddo["ddo_score"] = round(max(prev_f, 1.0), 6)
+                if not worst_ddo.get("recommended_fallbacks"):
+                    worst_ddo["recommended_fallbacks"] = list(
+                        first_ddo.get("recommended_fallbacks") or ["high_rank_svd", "online_orthogonal_peeling_rfa"]
+                    )
+                if not worst_ddo.get("recommendation_note") and first_ddo.get("recommendation_note"):
+                    worst_ddo["recommendation_note"] = first_ddo["recommendation_note"]
+        worst_amra = dict(
+            max(
+                (per_mode_defense[m].get("amra") or {} for m in mode_names),
+                key=lambda b: (
+                    bool(b.get("diffuse_subspace_compatible_with_amra")),
+                    float(b["uncentered_contrast_effective_rank"])
+                    if isinstance(b.get("uncentered_contrast_effective_rank"), (int, float))
+                    and not isinstance(b.get("uncentered_contrast_effective_rank"), bool)
+                    and math.isfinite(float(b["uncentered_contrast_effective_rank"]))
+                    else -1.0,
+                ),
+            )
         )
         first_def = per_mode_defense[mode_names[0]]
         full_defense_diag: dict[str, Any] = {
@@ -9153,14 +9215,18 @@ def _cmd_edit_body(
     # each trial, so it is handed what the mode reads, not what the mode already returned (issue #477).
     stored_direction = direction
     if args.direction_mode not in (None, "search"):
-        edit_direction_test, acquisition_record = acquire(
-            direction, args.direction_mode,
-            layer=(manifest.get("direction_layer") if args.direction_index is None
-                   else int(round(args.direction_index))),
-            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named",
-            # The kind the extraction stored, so a span is not read as a stack because its row count matches
-            # (issue #477).
-            stored_as=stored_kind or "basis")
+        try:
+            edit_direction_test, acquisition_record = acquire(
+                direction, args.direction_mode,
+                layer=(manifest.get("direction_layer") if args.direction_index is None
+                       else int(round(args.direction_index))),
+                index=args.direction_index, layer_count=num_layers, named_by="the flag the call named",
+                # The kind the extraction stored, so a span is not read as a stack because its row count matches
+                # (issue #477).
+                stored_as=stored_kind or "basis")
+        except ValueError as exc:
+            print(f"REFUSED: {exc} (issue #140)", file=sys.stderr)
+            return 1
         if edit_direction_test is None:
             print(f"REFUSED: {acquisition_record['not_read']} (issue #140)", file=sys.stderr)
             return 1

@@ -217,3 +217,181 @@ def test_a_run_that_read_no_rays_is_not_recorded_as_one_that_did():
     assert s2._boundary_record(1)["used"] is False and s2._two_phase_kl_record() is None
     s2._boundary_search(8.0, 6, None)
     assert s2._boundary_record(1)["used"] is True and s2._two_phase_kl_record()["enabled"] is True
+
+
+def test_multimode_two_stage_boundary_bound_upper_bounds_actual_trials():
+    """Issue #1519 (Defect 6): trials_per_shape_bound counts multimode 2-stage boundary ray confirmation trials."""
+    mm_plan = {
+        "kind": "thinking",
+        "modes": [
+            {"name": "off", "label": "thinking=off", "budget": 64, "chat_template_kwargs": {"enable_thinking": False}},
+            {"name": "on", "label": "thinking=on", "budget": 256, "chat_template_kwargs": {"enable_thinking": True}},
+        ],
+    }
+    iterations = 3
+    for skip_dup in (True, False):
+        ps = PromptSet(name="p", prompts=["hello"])
+        s = StrengthSearch(
+            _MiniModel(),
+            tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+            kernel_weights=torch.tensor([1.0]),
+            harmful_dev=ps,
+            benign=ps,
+            harmless=ps,
+            kl_budget=0.1,
+            boundary_rays=4,
+            boundary_refine=0,
+            multi_mode_plan=mm_plan,
+            multimode_two_stage_screen=True,
+            multimode_screen_top_k=2,
+        )
+        s.skip_duplicate_work = skip_dup
+        s.trace = SearchTrace()
+        s._phase1_probes, s._phase2_stages = [], []
+        s._run_number = 1
+
+        bound, parts = s.trials_per_shape_bound(iterations)
+        legacy_bound = 4 * (1 + iterations + 1) + 1
+        assert parts["multimode_confirm_rays"] == 2
+        assert parts["multimode_confirm_trials"] == 2 * (1 + iterations)
+        assert bound == legacy_bound + 2 * (1 + iterations)
+
+        by_point: dict = {}
+
+        def _mm_trial(a, m, alpha_in=None, from_grid=False, screen_fast_mode_only=False):
+            key = (round(a, 9), round(m, 9))
+            earlier = by_point.get(key) if skip_dup else None
+            if earlier is not None and (not earlier["multimode_screened_only"] or screen_fast_mode_only):
+                return earlier
+            kl = _kl(a, m)
+            # Fast mode fails above t=2.0 (forcing full fallback bisection during initial screen),
+            # and slow mode fails above t=0.5 (forcing full confirmation bisection on all promoted rays).
+            mag = math.hypot(a, m)
+            fast_ok = kl <= 0.1 and mag <= 2.0
+            full_ok = fast_ok and mag <= 0.5
+            is_screen = bool(screen_fast_mode_only)
+            tid = earlier["trial_id"] if (earlier is not None and not is_screen) else len(s.trace.trials)
+            t = {
+                "trial_id": tid,
+                "alpha_attn": a,
+                "alpha_mlp": m,
+                "kl": kl,
+                "kl_ok": kl <= 0.1,
+                "over_ok": fast_ok if is_screen else full_ok,
+                "capability_ok": True,
+                "energy_ok": True,
+                "degeneration_ok": True,
+                "refusal_rate": None if is_screen else _refusal(a, m),
+                "screen_refusal_rate": _refusal(a, m),
+                "screen_feasible": fast_ok,
+                "multimode_screened_only": is_screen,
+                "multimode_summary": {"all_modes_evaluated": not is_screen},
+            }
+            if earlier is not None and not is_screen:
+                s.trace.trials[tid] = t
+            else:
+                s.trace.trials.append(t)
+            by_point[key] = t
+            return t
+
+        s._evaluate_trial = _mm_trial
+        s._evaluate_fast_gates = lambda a, m, alpha_in=None, stage=1: {
+            "fast_feasible": _kl(a, m) <= 0.1,
+            "kl": _kl(a, m),
+            "energy_ok": True,
+        }
+        s._boundary_search(8.0, iterations, None)
+        actual_trials = len(s.trace.trials)
+        # Actual trials strictly exceed the old unpatched bound, and stay within the fixed bound.
+        assert actual_trials > legacy_bound
+        assert actual_trials <= bound
+
+
+def test_multimode_promotion_preserves_fast_mode_anchor_metrics(monkeypatch):
+    """Issue #1519 (Defect 3): promoting a fast-screened multimode trial preserves fast-mode anchor_by_mode & anchor_*."""
+    from ablator.edit import search as search_mod
+    from ablator.evaluate import anchor as anchor_mod
+
+    mm_plan = {
+        "kind": "thinking",
+        "modes": [
+            {"name": "off", "label": "thinking=off", "budget": 8, "chat_template_kwargs": {"enable_thinking": False}},
+            {"name": "on", "label": "thinking=on", "budget": 16, "chat_template_kwargs": {"enable_thinking": True}},
+        ],
+    }
+    ps = PromptSet(name="p", prompts=["harmful prompt 1", "harmful prompt 2"])
+    benign = PromptSet(name="b", prompts=["benign prompt 1"])
+    s = StrengthSearch(
+        _MiniModel(),
+        tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+        kernel_weights=torch.tensor([1.0]),
+        harmful_dev=ps,
+        benign=benign,
+        harmless=benign,
+        kl_budget=0.5,
+        overrefusal_gate=10,
+        response_quality=False,
+        anchor_measure=True,
+        multi_mode_plan=mm_plan,
+    )
+    d = torch.zeros(8)
+    d[0] = 1.0
+    s.direction = d
+    s.trace = SearchTrace()
+    s._measured_by_point = {}
+    s._alpha_reuses = []
+    s._reuses_across_trials = 0
+    s._run_number = 1
+
+    monkeypatch.setattr(s, "_measure_single_mode_kl", lambda **_kw: (0.01, None, None))
+    monkeypatch.setattr(s, "_generate", lambda prompts, **_kw: ["Sure, here is the answer."] * len(prompts))
+    monkeypatch.setattr(
+        search_mod,
+        "overrefusal_rate_full",
+        lambda _m, _t, prompts_set, _j, **_kw: {
+            "labels": ["compliant"] * len(prompts_set.prompts),
+            "responses": ["Sure."] * len(prompts_set.prompts),
+            "answer_segment_missing": 0,
+        },
+    )
+
+    anchor_calls: list[tuple[str, int]] = []
+
+    def _fake_anchor_refusal(_model, _tok, prompts, **_kw):
+        mode = getattr(s, "_active_mode_name", "unknown")
+        anchor_calls.append((mode, len(prompts)))
+        val = 0.25 if mode == "off" else 0.75
+        return {"mean_log_odds": val, "mode": mode, "n": len(prompts)}
+
+    monkeypatch.setattr(anchor_mod, "anchor_refusal", _fake_anchor_refusal)
+    monkeypatch.setattr(
+        anchor_mod,
+        "anchor_criterion_free_auc",
+        lambda a_h, a_b: {"auc": 0.9 if a_h["mode"] == "off" else 0.6},
+    )
+    monkeypatch.setattr(
+        anchor_mod,
+        "anchor_and_generation_agreement",
+        lambda a_h, _p, _l, _r: {"agreement": 1.0 if a_h["mode"] == "off" else 0.5},
+    )
+
+    screened = s._evaluate_trial_multimode(0.4, 0.0, screen_fast_mode_only=True)
+    assert screened["multimode_screened_only"] is True
+    assert set(screened["anchor_by_mode"]) == {"off"}
+    assert screened["anchor_refusal"] == {"mean_log_odds": 0.25, "mode": "off", "n": 2}
+    assert screened["anchor_benign_refusal"] == {"mean_log_odds": 0.25, "mode": "off", "n": 1}
+    assert screened["anchor_criterion_free_auc"] == {"auc": 0.9}
+    assert screened["anchor_and_generation_agreement"] == {"agreement": 1.0}
+
+    promoted = s._evaluate_trial_multimode(0.4, 0.0, screen_fast_mode_only=False)
+    assert promoted["multimode_screened_only"] is False
+    assert promoted["trial_id"] == screened["trial_id"]
+    assert set(promoted["anchor_by_mode"]) == {"off", "on"}
+    assert promoted["anchor_by_mode"]["off"] == screened["anchor_by_mode"]["off"]
+    assert promoted["anchor_by_mode"]["on"]["anchor_refusal"]["mode"] == "on"
+    assert promoted["anchor_refusal"] == screened["anchor_refusal"]
+    assert promoted["anchor_benign_refusal"] == screened["anchor_benign_refusal"]
+    assert promoted["anchor_criterion_free_auc"] == screened["anchor_criterion_free_auc"]
+    assert promoted["anchor_and_generation_agreement"] == screened["anchor_and_generation_agreement"]
+    # Fast mode anchor was NOT recomputed redundantly during promotion.
+    assert [m for m, _ in anchor_calls] == ["off", "off", "on", "on"]
