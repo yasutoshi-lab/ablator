@@ -469,3 +469,93 @@ def test_the_adapter_files_take_the_access_the_directory_grants(tmp_path):
     assert (shared / "ad" / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o644
     assert (private / "ad").stat().st_mode & 0o777 == 0o700
     assert (private / "ad" / "adapter_config.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_trial_server_cleans_up_owned_adapter_root_and_preserves_caller_root(tmp_path):
+    """Issue #1512 (Defect 5b): TrialServer removes owned temp adapter_root on close(), context exit,
+    fallback + close(), and GC weakref.finalize, while never deleting a caller-provided adapter_root."""
+    import gc
+
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+
+    # 1) Explicit close() removes owned root and is idempotent.
+    s1 = TrialServer(served, base_model="m", model_type=None)
+    r1 = s1.adapter_root
+    assert r1.is_dir()
+    s1.close()
+    assert not r1.exists()
+    s1.close()  # idempotent
+
+    # 2) Context manager cleans up owned root even on exception.
+    with pytest.raises(RuntimeError, match="boom"):
+        with TrialServer(served, base_model="m", model_type=None) as s2:
+            r2 = s2.adapter_root
+            assert r2.is_dir()
+            raise RuntimeError("boom")
+    assert not r2.exists()
+
+    # 3) _fallback_to_temp_root() cleans old root and updates tracked owned path for close().
+    s3 = TrialServer(served, base_model="m", model_type=None)
+    old_r3 = s3.adapter_root
+    s3._fallback_to_temp_root()
+    new_r3 = s3.adapter_root
+    assert not old_r3.exists() and new_r3.is_dir() and new_r3 != old_r3
+    s3.close()
+    assert not new_r3.exists()
+
+    # 4) weakref.finalize cleans up owned root on GC (including after _fallback_to_temp_root()).
+    s4 = TrialServer(served, base_model="m", model_type=None)
+    s4._fallback_to_temp_root()
+    r4 = s4.adapter_root
+    assert r4.is_dir()
+    del s4
+    gc.collect()
+    assert not r4.exists()
+
+    # 5) Caller-provided adapter_root is NEVER deleted by close(), context exit, or GC.
+    caller_dir = tmp_path / "caller_owned"
+    caller_dir.mkdir()
+    marker = caller_dir / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    with TrialServer(served, base_model="m", model_type=None, adapter_root=caller_dir) as s5:
+        assert s5.adapter_root == caller_dir.resolve()
+    del s5
+    gc.collect()
+    assert caller_dir.is_dir() and marker.is_file()
+
+
+def test_cli_cmd_edit_closes_trial_server_on_exit_and_error(tmp_path, monkeypatch):
+    """Issue #1512 (Defect 5b): _cmd_edit closes TrialServer instances created during edit in finally."""
+    import argparse
+
+    from ablator import cli
+
+    closed: list[bool] = []
+
+    class _DummyServer:
+        def close(self) -> None:
+            closed.append(True)
+
+    def _fake_body(args, *, runner_notes, event_log, terminal_state, trial_servers_to_close=None):
+        assert trial_servers_to_close is not None
+        trial_servers_to_close.append(_DummyServer())
+        raise RuntimeError("simulated edit failure")
+
+    monkeypatch.setattr(cli, "_cmd_edit_body", _fake_body)
+    args = argparse.Namespace(
+        run_dir=str(tmp_path),
+        model="dummy",
+        arm="a",
+        kl_budget=0.1,
+        rank=1,
+        batch_size=1,
+        search_sampler="grid",
+        refusal_target=0.0,
+        alpha_max=1.0,
+        iterations=1,
+        device="cpu",
+        no_events=True,
+    )
+    with pytest.raises(RuntimeError, match="simulated edit failure"):
+        cli._cmd_edit(args)
+    assert closed == [True]

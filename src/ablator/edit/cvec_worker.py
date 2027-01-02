@@ -37,9 +37,20 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .weights import INPUT_ATTENTION_SUFFIXES
+
 _LAYER_NUM_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)(?:\.|$)")
+_VISION_COMPONENT_NAMES = frozenset({
+    "visual",
+    "vision_tower",
+    "vision_model",
+    "vision_encoder",
+    "image_encoder",
+    "multi_modal_projector",
+})
+_ATTN_CONTAINER_NAMES = ("self_attn", "attn", "attention", "linear_attn", "self_attention", "mha", "mla")
 _ATTN_OUT_LEAVES = ("o_proj", "out_proj", "c_proj", "dense")
-_ATTN_IN_LEAVES = ("q_proj", "k_proj", "v_proj", "qkv_proj")
+_ATTN_IN_LEAVES = INPUT_ATTENTION_SUFFIXES
 _DENSE_MLP_OUT_LEAVES = ("down_proj", "c_proj", "fc2", "w2")
 _SHARED_EXPERT_NAMES = ("shared_expert", "shared_experts")
 
@@ -366,18 +377,25 @@ def build_cvec_spec(
         if layer in skip or w == 0.0:
             continue
         if alpha_attn != 0.0:
-            attn_alphas[layer] = float(w * alpha_attn)
+            val = float(w * alpha_attn)
+            if val != 0.0:
+                attn_alphas[layer] = val
         if alpha_mlp != 0.0:
-            mlp_alphas[layer] = float(w * alpha_mlp)
+            val = float(w * alpha_mlp)
+            if val != 0.0:
+                mlp_alphas[layer] = val
         if alpha_in != 0.0:
-            input_alphas[layer] = float(w * alpha_in)
+            val = float(w * alpha_in)
+            if val != 0.0:
+                input_alphas[layer] = val
 
     if rows_by_layer is not None:
         dir_2d = direction if direction.dim() == 2 else direction.unsqueeze(0)
+        active_layers = set(attn_alphas) | set(mlp_alphas) | set(input_alphas)
         by_layer = {
             int(layer): dir_2d[int(row_idx)]
             for layer, row_idx in rows_by_layer.items()
-            if int(layer) not in skip
+            if int(layer) in active_layers
         }
         return CvecSpec(
             direction=None,
@@ -441,20 +459,26 @@ def _discover_hook_targets(model: torch.nn.Module) -> dict[str, list[tuple[int, 
     mlp_moe_block: list[tuple[int, str, torch.nn.Module]] = []
     mlp_moe_shared: list[tuple[int, str, torch.nn.Module]] = []
 
-    from .weights import text_decoder_layers
+    from .weights import classify_expert, hidden_size_from, is_mlp_output, text_decoder_layers
 
     text_prefix, _ = text_decoder_layers(model)
+    hidden, _ = hidden_size_from(getattr(model, "config", None))
     named = list(model.named_modules())
     if text_prefix is not None:
         prefix_dot = text_prefix + "."
         named = [(n, m) for n, m in named if n.startswith(prefix_dot)]
+    else:
+        named = [
+            (n, m) for n, m in named
+            if not any(p in _VISION_COMPONENT_NAMES for p in n.split("."))
+        ]
     moe_layer_prefixes: set[str] = set()
     for name, mod in named:
         layer = _layer_index_from_name(name)
         if layer is None:
             continue
         leaf = name.rsplit(".", 1)[-1]
-        if leaf in ("mlp", "feed_forward", "block_sparse_moe") and _is_moe_mlp_block(mod):
+        if leaf in ("mlp", "feed_forward", "block_sparse_moe", "ffn") and _is_moe_mlp_block(mod):
             moe_layer_prefixes.add(name + ".")
             mlp_moe_block.append((layer, name, mod))
 
@@ -465,12 +489,17 @@ def _discover_hook_targets(model: torch.nn.Module) -> dict[str, list[tuple[int, 
         leaf = name.rsplit(".", 1)[-1]
         parts = name.split(".")
 
-        # Attention output projections (e.g. `self_attn.o_proj`, `attn.out_proj`).
-        in_attn = any(p in ("self_attn", "attn", "attention", "linear_attn") for p in parts)
-        if in_attn and leaf in _ATTN_OUT_LEAVES:
+        # Attention output projections (e.g. `self_attn.o_proj`, `linear_attn.out_proj`, `conv.out_proj`).
+        in_attn = any(p in _ATTN_CONTAINER_NAMES for p in parts)
+        if (in_attn and leaf in _ATTN_OUT_LEAVES) or ("conv" in parts and leaf == "out_proj"):
             attn_out.append((layer, name, mod))
             continue
         if in_attn and leaf in _ATTN_IN_LEAVES:
+            in_dim = getattr(mod, "in_features", None)
+            if in_dim is None:
+                in_dim = getattr(mod, "input_size", None)
+            if hidden is not None and in_dim is not None and int(in_dim) != int(hidden):
+                continue
             attn_in.append((layer, name, mod))
             continue
 
@@ -480,16 +509,32 @@ def _discover_hook_targets(model: torch.nn.Module) -> dict[str, list[tuple[int, 
         if under_moe:
             if leaf in _SHARED_EXPERT_NAMES:
                 mlp_moe_shared.append((layer, name, mod))
-            elif any(p in _SHARED_EXPERT_NAMES for p in parts) and leaf in _DENSE_MLP_OUT_LEAVES:
+            elif (
+                any(p in _SHARED_EXPERT_NAMES or p == "shared_mlp" for p in parts)
+                and (leaf in _DENSE_MLP_OUT_LEAVES or is_mlp_output(name))
+            ):
                 # If a parent shared_expert module was already collected, skip its inner down_proj to avoid double-hooking.
                 parent_shared = any(name.startswith(sn + ".") for _, sn, _ in mlp_moe_shared)
                 if not parent_shared:
                     mlp_moe_shared.append((layer, name, mod))
             continue
 
+        # Standalone shared MLP / shared expert sibling of an MoE block (e.g., GraniteMoeShared
+        # `layers.N.shared_mlp.output_linear` alongside `layers.N.block_sparse_moe`).
+        if classify_expert(name) == "shared" and (leaf in _DENSE_MLP_OUT_LEAVES or is_mlp_output(name)):
+            parent_shared = any(name.startswith(sn + ".") for _, sn, _ in mlp_moe_shared)
+            if not parent_shared:
+                mlp_moe_shared.append((layer, name, mod))
+            continue
+
         # Dense MLP output projection (`mlp.down_proj`, `feed_forward.w2`, etc.).
-        in_mlp = any(p in ("mlp", "feed_forward") for p in parts)
-        if in_mlp and leaf in _DENSE_MLP_OUT_LEAVES and not _is_moe_mlp_block(mod):
+        in_mlp = any(p in ("mlp", "feed_forward", "ffn") for p in parts)
+        if (
+            in_mlp
+            and leaf in _DENSE_MLP_OUT_LEAVES
+            and not _is_moe_mlp_block(mod)
+            and classify_expert(name) == "dense"
+        ):
             mlp_dense.append((layer, name, mod))
 
     return {
@@ -578,10 +623,17 @@ class CvecHookManager:
                 return self._apply_output(output, layer, alpha) if alpha != 0.0 else output
             return _hook
 
-        def _make_moe_shared_hook(layer: int):
+        moe_block_prefixes = tuple(f"{name}." for _, name, _ in self._targets["mlp_moe_block"])
+
+        def _make_moe_shared_hook(layer: int, *, standalone: bool):
             def _hook(_mod, _inp, output):
                 spec = self._spec
-                if spec is None or spec.moe_experts != "shared":
+                if spec is None:
+                    return output
+                if standalone:
+                    if spec.moe_experts not in ("shared", "all"):
+                        return output
+                elif spec.moe_experts != "shared":
                     return output
                 alpha = spec.mlp_alphas.get(layer, 0.0)
                 return self._apply_output(output, layer, alpha) if alpha != 0.0 else output
@@ -611,8 +663,9 @@ class CvecHookManager:
             self._handles.append(mod.register_forward_hook(_make_dense_mlp_hook(layer)))
         for layer, _name, mod in self._targets["mlp_moe_block"]:
             self._handles.append(mod.register_forward_hook(_make_moe_block_hook(layer)))
-        for layer, _name, mod in self._targets["mlp_moe_shared"]:
-            self._handles.append(mod.register_forward_hook(_make_moe_shared_hook(layer)))
+        for layer, name, mod in self._targets["mlp_moe_shared"]:
+            standalone = not name.startswith(moe_block_prefixes)
+            self._handles.append(mod.register_forward_hook(_make_moe_shared_hook(layer, standalone=standalone)))
         for layer, name, mod in self._targets["attn_in"]:
             leaf = name.rsplit(".", 1)[-1]
             self._handles.append(mod.register_forward_pre_hook(_make_attn_in_pre_hook(layer, leaf)))

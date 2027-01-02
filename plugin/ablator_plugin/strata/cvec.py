@@ -584,30 +584,88 @@ def sha256_file(path: Path | str) -> str:
     return h.hexdigest()
 
 
-def _skip_gguf_value(f, vtype: int) -> Any:
+_GGUF_MAX_ARRAY_DEPTH = 16
+
+
+def _skip_gguf_value(
+    f,
+    vtype: int,
+    *,
+    _file_size: int | None = None,
+    _depth: int = 0,
+    _discard: bool = False,
+) -> Any:
+    if _file_size is None and getattr(f, "seekable", lambda: False)():
+        cur = f.tell()
+        f.seek(0, os.SEEK_END)
+        _file_size = f.tell()
+        f.seek(cur)
+
     if vtype == GGUF_TYPE_STRING:
         raw_len = f.read(8)
         if len(raw_len) < 8:
             raise ValueError("truncated GGUF string length")
         (n,) = struct.unpack("<Q", raw_len)
+        if _file_size is not None and n > _file_size - f.tell():
+            raise ValueError("truncated GGUF string payload")
+        if _discard and _file_size is not None:
+            f.seek(n, os.SEEK_CUR)
+            return None
         raw = f.read(n)
         if len(raw) < n:
             raise ValueError("truncated GGUF string payload")
-        return raw.decode("utf-8", errors="replace")
+        return None if _discard else raw.decode("utf-8", errors="replace")
+
     if vtype == GGUF_TYPE_ARRAY:
+        if _depth >= _GGUF_MAX_ARRAY_DEPTH:
+            raise ValueError("GGUF array nesting depth exceeded")
         hdr = f.read(12)
         if len(hdr) < 12:
             raise ValueError("truncated GGUF array header")
         elem_type, count = struct.unpack("<IQ", hdr)
-        for _ in range(count):
-            _skip_gguf_value(f, elem_type)
-        return None
-    if vtype in _GGUF_SCALAR_FMTS:
-        fmt, size = _GGUF_SCALAR_FMTS[vtype]
+        if elem_type in _SCALAR_FORMATS:
+            _, size = _SCALAR_FORMATS[elem_type]
+            total = count * size
+            if _file_size is not None:
+                if total > _file_size - f.tell():
+                    raise ValueError("truncated GGUF array payload")
+                f.seek(total, os.SEEK_CUR)
+            else:
+                for _ in range(count):
+                    raw = f.read(size)
+                    if len(raw) < size:
+                        raise ValueError("truncated GGUF array payload")
+            return None
+        if elem_type == GGUF_TYPE_STRING:
+            if _file_size is not None and count * 8 > _file_size - f.tell():
+                raise ValueError("truncated GGUF array payload")
+            for _ in range(count):
+                _skip_gguf_value(
+                    f, GGUF_TYPE_STRING, _file_size=_file_size, _depth=_depth + 1, _discard=True
+                )
+            return None
+        if elem_type == GGUF_TYPE_ARRAY:
+            if _file_size is not None and count * 12 > _file_size - f.tell():
+                raise ValueError("truncated GGUF array payload")
+            for _ in range(count):
+                _skip_gguf_value(
+                    f, GGUF_TYPE_ARRAY, _file_size=_file_size, _depth=_depth + 1, _discard=True
+                )
+            return None
+        raise ValueError(f"unsupported GGUF array element type {elem_type}")
+
+    if vtype in _SCALAR_FORMATS:
+        fmt, size = _SCALAR_FORMATS[vtype]
+        if _file_size is not None and size > _file_size - f.tell():
+            raise ValueError("truncated GGUF scalar")
+        if _discard and _file_size is not None:
+            f.seek(size, os.SEEK_CUR)
+            return None
         raw = f.read(size)
         if len(raw) < size:
             raise ValueError("truncated GGUF scalar")
         return struct.unpack(fmt, raw)[0]
+
     raise ValueError(f"unsupported GGUF metadata type {vtype}")
 
 
@@ -618,6 +676,7 @@ def read_gguf_architecture(path: Path | str) -> str | None:
     if not p.is_file():
         return None
     try:
+        file_size = p.stat().st_size
         with open(p, "rb") as f:
             hdr = f.read(24)
             if len(hdr) < 24 or hdr[:4] != GGUF_MAGIC:
@@ -626,12 +685,14 @@ def read_gguf_architecture(path: Path | str) -> str | None:
             if version not in (2, 3):
                 return None
             for _ in range(n_kv):
-                key = _skip_gguf_value(f, GGUF_TYPE_STRING)
+                key = _skip_gguf_value(f, GGUF_TYPE_STRING, _file_size=file_size)
                 raw_t = f.read(4)
                 if len(raw_t) < 4:
                     return None
                 (vtype,) = struct.unpack("<I", raw_t)
-                val = _skip_gguf_value(f, vtype)
+                val = _skip_gguf_value(
+                    f, vtype, _file_size=file_size, _discard=(key != "general.architecture")
+                )
                 if key == "general.architecture" and isinstance(val, str) and val.strip():
                     return val.strip()
     except (OSError, ValueError, struct.error):

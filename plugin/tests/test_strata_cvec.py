@@ -485,3 +485,91 @@ def test_check_cvec_ballast_safety_final_mixer_coverage_and_fail_closed():
     assert rep_bad["by_layer"][3]["covered"] is False
     assert rep_bad["verified"] is False
     assert rep_bad["safe"] is False
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_read_gguf_architecture_skips_scalars_arrays_and_rejects_truncation(tmp_path: Path, version: int):
+    """Issue #1512 (Defect 1): _skip_gguf_value uses _SCALAR_FORMATS (not undefined _GGUF_SCALAR_FMTS),
+    handles all GGUF v2/v3 scalar/string/flat-array/nested-array types before general.architecture,
+    and returns None cleanly on truncated or over-nested files."""
+    pack_str = cvec_mod._pack_gguf_str
+
+    def _kv_scalar(key: str, vtype: int, value: object) -> bytes:
+        fmt, _ = cvec_mod._SCALAR_FORMATS[vtype]
+        return pack_str(key) + struct.pack("<I", vtype) + struct.pack(fmt, value)
+
+    kvs = [
+        _kv_scalar("meta.u8", cvec_mod.GGUF_TYPE_UINT8, 7),
+        _kv_scalar("meta.i8", cvec_mod.GGUF_TYPE_INT8, -3),
+        _kv_scalar("meta.u16", cvec_mod.GGUF_TYPE_UINT16, 1024),
+        _kv_scalar("meta.i16", cvec_mod.GGUF_TYPE_INT16, -512),
+        _kv_scalar("meta.u32", cvec_mod.GGUF_TYPE_UINT32, 32),
+        _kv_scalar("meta.i32", cvec_mod.GGUF_TYPE_INT32, -99),
+        _kv_scalar("meta.f32", cvec_mod.GGUF_TYPE_FLOAT32, 1.5),
+        _kv_scalar("meta.bool", cvec_mod.GGUF_TYPE_BOOL, True),
+        _kv_scalar("meta.u64", cvec_mod.GGUF_TYPE_UINT64, 1 << 40),
+        _kv_scalar("meta.i64", cvec_mod.GGUF_TYPE_INT64, -(1 << 40)),
+        _kv_scalar("meta.f64", cvec_mod.GGUF_TYPE_FLOAT64, 2.25),
+        # Flat scalar array (4 x float32)
+        (
+            pack_str("meta.arr_f32")
+            + struct.pack("<IIQ", cvec_mod.GGUF_TYPE_ARRAY, cvec_mod.GGUF_TYPE_FLOAT32, 4)
+            + struct.pack("<4f", 0.1, 0.2, 0.3, 0.4)
+        ),
+        # String array
+        (
+            pack_str("meta.arr_str")
+            + struct.pack("<IIQ", cvec_mod.GGUF_TYPE_ARRAY, cvec_mod.GGUF_TYPE_STRING, 2)
+            + pack_str("tok0")
+            + pack_str("tok1")
+        ),
+        # Nested array (array of 2 arrays of uint32)
+        (
+            pack_str("meta.arr_nested")
+            + struct.pack("<IIQ", cvec_mod.GGUF_TYPE_ARRAY, cvec_mod.GGUF_TYPE_ARRAY, 2)
+            + struct.pack("<IQ", cvec_mod.GGUF_TYPE_UINT32, 2)
+            + struct.pack("<2I", 10, 20)
+            + struct.pack("<IQ", cvec_mod.GGUF_TYPE_UINT32, 1)
+            + struct.pack("<1I", 30)
+        ),
+        # Target key AFTER all scalars and arrays
+        pack_str("general.architecture") + struct.pack("<I", cvec_mod.GGUF_TYPE_STRING) + pack_str("qwen35moe"),
+    ]
+    gguf_path = tmp_path / f"model_v{version}.gguf"
+    gguf_path.write_bytes(cvec_mod.GGUF_MAGIC + struct.pack("<IQQ", version, 0, len(kvs)) + b"".join(kvs))
+    assert cvec_mod.read_gguf_architecture(gguf_path) == "qwen35moe"
+
+    # Truncated scalar payload -> None (no crash)
+    trunc_scalar = tmp_path / f"trunc_scalar_v{version}.gguf"
+    trunc_scalar.write_bytes(
+        cvec_mod.GGUF_MAGIC
+        + struct.pack("<IQQ", version, 0, 1)
+        + pack_str("meta.u64")
+        + struct.pack("<I", cvec_mod.GGUF_TYPE_UINT64)
+        + b"\x01\x02"
+    )
+    assert cvec_mod.read_gguf_architecture(trunc_scalar) is None
+
+    # Huge bogus array count -> bounded check returns None immediately without hanging/OOM
+    bogus_arr = tmp_path / f"bogus_arr_v{version}.gguf"
+    bogus_arr.write_bytes(
+        cvec_mod.GGUF_MAGIC
+        + struct.pack("<IQQ", version, 0, 1)
+        + pack_str("meta.huge")
+        + struct.pack("<IIQ", cvec_mod.GGUF_TYPE_ARRAY, cvec_mod.GGUF_TYPE_UINT32, 1 << 50)
+    )
+    assert cvec_mod.read_gguf_architecture(bogus_arr) is None
+
+    # Excessive nested array depth -> None cleanly (no RecursionError)
+    nested_hdr = b"".join(
+        struct.pack("<IQ", cvec_mod.GGUF_TYPE_ARRAY, 1) for _ in range(cvec_mod._GGUF_MAX_ARRAY_DEPTH + 2)
+    )
+    deep_arr = tmp_path / f"deep_arr_v{version}.gguf"
+    deep_arr.write_bytes(
+        cvec_mod.GGUF_MAGIC
+        + struct.pack("<IQQ", version, 0, 1)
+        + pack_str("meta.deep")
+        + struct.pack("<I", cvec_mod.GGUF_TYPE_ARRAY)
+        + nested_hdr
+    )
+    assert cvec_mod.read_gguf_architecture(deep_arr) is None

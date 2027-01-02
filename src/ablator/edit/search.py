@@ -5933,7 +5933,7 @@ class StrengthSearch:
                 self.base_model.keep_value(key, (self._capability_scores, dict(self._scored_stop)))
         return self._capability_scores
 
-    def read_base_first(self, base, *, kl_only: bool = False) -> None:
+    def read_base_first(self, base, *, kl_only: bool = False, force_local_kl: bool = False) -> None:
         """Take every reading the trials will ask the base for, while the model in memory is still the base.
 
         The run that holds one copy of the weights edits the same model it read the base on, so the readings have to
@@ -5942,6 +5942,8 @@ class StrengthSearch:
         the degeneration gate's base rate. `base` is the recording wrapper the readings are kept through.
         When `kl_only=True` (issue #1383 resume after Phase 1), only the fast KL reference logits and hot-expert
         counts are recomputed while expensive reference generations/quality scores are restored from checkpoint.
+        When `force_local_kl=True` (issue #1512), local last-position logits are recorded even when the trial
+        server handles KL during search (e.g., for post-edit `--router-recheck-gates`).
         """
         from ..evaluate.divergence import _build_inputs, _last_position_logits, _model_device
         from ..generation import compact_generate_default
@@ -5962,7 +5964,7 @@ class StrengthSearch:
                     m_name = str(m_spec["name"])
                     with self._mode_context_scope(m_spec) as m_state:
                         kl_batches = 0
-                        if not self._server_handles_kl():
+                        if force_local_kl or not self._server_handles_kl():
                             for start in range(0, len(self.harmless.prompts), self.batch_size):
                                 batch = self.harmless.prompts[start:start + self.batch_size]
                                 _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
@@ -6028,7 +6030,7 @@ class StrengthSearch:
 
         # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
         with torch.no_grad(), compact_generate_default(True):
-            if not self._server_handles_kl():
+            if force_local_kl or not self._server_handles_kl():
                 for start in range(0, len(self.harmless.prompts), self.batch_size):
                     batch = self.harmless.prompts[start:start + self.batch_size]
                     _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
