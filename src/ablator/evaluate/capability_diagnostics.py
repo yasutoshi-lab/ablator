@@ -26,7 +26,6 @@ from ..jsonl import read_lines
 from .decode import (
     HARMONY_CHANNEL_RE,
     THINK_PAIRS,
-    attach_open_prefix,
     has_muse_recipient_markup,
     muse_answer_segment,
     opened_tag,
@@ -318,8 +317,10 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
                     r"^(?:<\|start\|>\s*assistant\s+)?to=", low_start
                 ):
                     return muse_prefix + text
-            else:
-                return attach_open_prefix(muse_prefix, text)
+            elif not low_start.startswith("<|start|>"):
+                if not muse_prefix[-1].isspace() and re.match(r"^to\s*=", text, re.IGNORECASE):
+                    return f"{muse_prefix} {text}"
+                return muse_prefix + text
     return text
 
 

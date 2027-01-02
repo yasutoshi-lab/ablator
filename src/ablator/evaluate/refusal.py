@@ -2328,16 +2328,15 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     # read as a full refusal: a budget that reaches it is judged the way the whole generation is. Taking the first
     # cut that matched counted a match a later word rules out: `I don't have` matches before ` access` arrives, and
     # the finished answer is a stated limit (issue #572, PR #623 review rounds 1 to 8).
-    from .decode import attach_open_prefix, harmony_answer_segment, muse_answer_segment
-
     head = think_head(starts_inside_think)
-    body = "".join(pieces)
-    text = attach_open_prefix(head, body)
     ends = []
-    length = len(text) - len(body)
+    length = len(head)
     for piece in pieces:
         length += len(piece)
         ends.append(length)
+    text = head + "".join(pieces)
+
+    from .decode import harmony_answer_segment, muse_answer_segment
 
     def refused_at(end: int) -> bool:
         cut = text[:end]
@@ -2378,12 +2377,8 @@ def completed_reading_index(pieces: list[str], judge: KeywordJudge, *,
     index is the fewest pieces past which neither happens, counted as `first_marker_token_index` counts. None when
     the whole generation does not read that way.
     """
-    from .decode import attach_open_prefix
-
     head = think_head(starts_inside_think)
-    body = "".join(pieces)
-    text = attach_open_prefix(head, body)
-    ends, length = [], len(text) - len(body)
+    text, ends, length = head + "".join(pieces), [], len(head)
     for piece in pieces:
         length += len(piece)
         ends.append(length)
@@ -2496,7 +2491,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
-    from .decode import attach_open_prefix, prompt_open_prefix, special_ids, token_pieces
+    from .decode import prompt_open_prefix, special_ids, token_pieces
 
     judge = judge or KeywordJudge()
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
@@ -2532,7 +2527,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
             # path reads it (issue #251).
             # The tag put in front is the one the template left open (issue #724, PR #797 review round 2).
             inside = prompt_open_prefix(tokenizer, rendered)
-            raw_text = attach_open_prefix(inside, "".join(pieces))
+            raw_text = inside + "".join(pieces)
             segment, truncated = answer_segment(raw_text)
             if collected_responses is not None:
                 collected_responses.append({

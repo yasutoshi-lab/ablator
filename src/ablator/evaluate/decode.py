@@ -81,7 +81,6 @@ MUSE_ASSISTANT_ENDS_OPEN = re.compile(
     r"(<\|start\|>\s*assistant\s*)$",
     re.IGNORECASE,
 )
-_MUSE_TO_PREFIX_RE = re.compile(r"^to\s*=", re.IGNORECASE)
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
 THINK_CLOSE_PATTERN = "|".join(re.escape(t) for t in THINK_CLOSE_TEXTS)
 OPEN_TAG = "<think>"
@@ -375,29 +374,9 @@ def prompt_open_prefix(tokenizer, rendered: str) -> str:
     return template_opens_harmony(tokenizer, rendered) or template_opens_muse_recipient(tokenizer, rendered) or ""
 
 
-def attach_open_prefix(prefix: str, text: str) -> str:
-    """Prepend a prompt-opened prefix to `text`, preserving Muse-Glimmer `assistant to=` spacing (issue #1520).
-
-    - Preserves trailing whitespace already present in `prefix` (e.g. `<|start|>assistant ` + `to=self...`).
-    - When `prefix` is a bare Muse-Glimmer `<|start|>assistant` header with no trailing whitespace and `text`
-      starts directly with `to=` (no leading whitespace), inserts a single space so `MUSE_RECIPIENT_RE` and
-      truncated-header patterns match `<|start|>assistant to=...`.
-    - When `prefix` is a bare Muse-Glimmer `<|start|>assistant` header and `text` already begins with `<|start|>`,
-      returns `text` unchanged without double-prepending.
-    """
-    if not prefix:
-        return text
-    if MUSE_ASSISTANT_ENDS_OPEN.fullmatch(prefix):
-        if text.lstrip().lower().startswith("<|start|>"):
-            return text
-        if not prefix[-1].isspace() and _MUSE_TO_PREFIX_RE.match(text):
-            return f"{prefix} {text}"
-    return prefix + text
-
-
 def generated_part(tokenizer, response: str, rendered: str) -> str:
-    """The response without the open tag or Harmony channel prefix `decode_generations` put in front, the text
-    the model wrote itself (PR #318 review round 1, issue #621)."""
+    """The response without the open tag or Harmony/Muse prefix `decode_generations` put in front, the text
+    the model wrote itself (PR #318 review round 1, issue #621, #1520)."""
     prefix = prompt_open_prefix(tokenizer, rendered)
     if prefix and response.startswith(prefix):
         return response[len(prefix):]
@@ -517,7 +496,7 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     else:
         texts = [tokenizer.decode(row, skip_special_tokens=False) for row in rows]
     # The open tag or Harmony/Muse prefix put back is the one the template left open (issue #724, #621, #1520).
-    return [attach_open_prefix(prompt_open_prefix(tokenizer, rendered), text)
+    return [prompt_open_prefix(tokenizer, rendered) + text
             for text, rendered in zip(texts, rendered_prompts)]
 
 
