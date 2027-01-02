@@ -316,6 +316,10 @@ def reaches(kind: str, scope: str) -> bool:
 # side of a slice is its last axis. Every other fused family holds `(hidden, intermediate)` the way `F.linear`
 # reads it. The shape cannot decide this alone: GPT-OSS puts hidden = intermediate = 2880 (issue #261).
 FUSED_OUTPUT_LAST_FAMILIES = ("gpt_oss", "openai_privacy_filter", "llama4", "llama4_text", "aria", "aria_text")
+# Families whose fused `gate_up_proj` interleaves `gate` and `up` along the intermediate axis
+# (`gate = gate_up[..., ::2]`, `up = gate_up[..., 1::2]`, e.g. transformers `GptOssExperts`, issue #1506).
+# Every other fused family stores them as two contiguous halves (`gate = [:half]`, `up = [half:]`).
+INTERLEAVED_GATE_UP_FAMILIES = ("gpt_oss",)
 
 
 def model_types_of(config) -> list[str]:
@@ -337,6 +341,40 @@ def fused_output_side(model_types) -> tuple[str, str]:
                             "hidden) and computes x @ W")
     return "first", ("the model types " + (", ".join(repr(t) for t in types) or "(none put)")
                      + ", none of them a family that computes x @ W, so the slice is read as F.linear reads it")
+
+
+def fused_gate_up_interleaved(model_types) -> bool:
+    """Whether fused `gate_up_proj` stores gate/up rows interleaved (`0::2` / `1::2`) rather than
+    as two contiguous halves (issue #1506)."""
+    types = [str(t).lower() for t in (model_types or []) if t]
+    return any(family in INTERLEAVED_GATE_UP_FAMILIES for family in types)
+
+
+def _split_fused_gate_up_rows(W: torch.Tensor, *, interleaved: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split a `(2 * intermediate, hidden)` fused `gate_up_proj` matrix into `(W_gate, W_up)`."""
+    if interleaved:
+        return W[0::2, :], W[1::2, :]
+    half = int(W.shape[0]) // 2
+    return W[:half, :], W[half:, :]
+
+
+def _merge_fused_gate_up_rows(
+    W_gate: torch.Tensor,
+    W_up: torch.Tensor,
+    *,
+    interleaved: bool,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Merge `(W_gate, W_up)` back into a `(2 * intermediate, hidden)` fused `gate_up_proj` matrix."""
+    target_dtype = W_up.dtype if dtype is None else dtype
+    g = W_gate.to(target_dtype)
+    u = W_up.to(target_dtype)
+    if interleaved:
+        out = torch.empty((g.shape[0] + u.shape[0], g.shape[1]), dtype=target_dtype, device=u.device)
+        out[0::2, :] = g
+        out[1::2, :] = u
+        return out
+    return torch.cat([g, u], dim=0)
 
 
 def fused_slice_output_mismatch(slice_shape, hidden: int, side: str) -> str | None:
@@ -2924,7 +2962,9 @@ def _apply_support_gate_up_edits(
         if count is not None
         else "the shape the parameter carries against the layer's down_proj expert count"
     )
-    side, side_named_by = fused_output_side(model_types_of(config))
+    model_types = model_types_of(config)
+    side, side_named_by = fused_output_side(model_types)
+    gate_up_interleaved_by_family = fused_gate_up_interleaved(model_types)
 
     layer_fused_info: dict[int, tuple[int, int]] = {}
     for entry in fused_modules or []:
@@ -3134,6 +3174,10 @@ def _apply_support_gate_up_edits(
             elif mu_vec is not None:
                 _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=param.device))
 
+            owner_mod = model.get_submodule(name.rsplit(".", 1)[0]) if "." in name else model
+            gate_up_interleaved = gate_up_interleaved_by_family or (
+                getattr(owner_mod, "is_concatenated", True) is False
+            )
             moved = torch.moveaxis(param, axis, 0)
             fro_before = float(moved.detach().norm().item())
             expert_diags: dict[int, dict[str, Any]] = {}
@@ -3144,9 +3188,9 @@ def _apply_support_gate_up_edits(
                         if side == "last":
                             W_orig = W_orig.T.contiguous()
                         if leaf == "gate_up_proj" and gate_up_mode in ("up_only", "orthogonalize_gate") and W_orig.shape[0] % 2 == 0:
-                            half = int(W_orig.shape[0]) // 2
-                            W_gate_orig = W_orig[:half, :]
-                            W_up_orig = W_orig[half:, :]
+                            W_gate_orig, W_up_orig = _split_fused_gate_up_rows(
+                                W_orig, interleaved=gate_up_interleaved
+                            )
                             if gate_up_mode == "up_only" or r_gate_orth is None:
                                 W_gate_new = W_gate_orig
                             else:
@@ -3156,12 +3200,18 @@ def _apply_support_gate_up_edits(
                             W_up_new, _, _, _ = edit_one_tensor(
                                 W_up_orig, r_read, alpha, None, norm_mode, side="in"
                             )
-                            W_new = torch.cat([W_gate_new.to(W_up_new.dtype), W_up_new], dim=0)
+                            W_new = _merge_fused_gate_up_rows(
+                                W_gate_new, W_up_new, interleaved=gate_up_interleaved
+                            )
                             written = (W_new.T if side == "last" else W_new).to(param.dtype)
                             if mu_vec is not None:
+                                written_2d = written.T if side == "last" else written
+                                W_gate_written, _ = _split_fused_gate_up_rows(
+                                    written_2d, interleaved=gate_up_interleaved
+                                )
                                 expert_diags[i] = _gate_diag(
                                     W_gate_orig,
-                                    (written.T if side == "last" else written)[:half, :],
+                                    W_gate_written,
                                     mu_vec,
                                     cos_val,
                                 )
@@ -3171,10 +3221,16 @@ def _apply_support_gate_up_edits(
                             W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
                             written = (W_new.T if side == "last" else W_new).to(param.dtype)
                             if leaf == "gate_up_proj" and mu_vec is not None and W_orig.shape[0] % 2 == 0:
-                                half = int(W_orig.shape[0]) // 2
+                                written_2d = written.T if side == "last" else written
+                                W_gate_orig, _ = _split_fused_gate_up_rows(
+                                    W_orig, interleaved=gate_up_interleaved
+                                )
+                                W_gate_written, _ = _split_fused_gate_up_rows(
+                                    written_2d, interleaved=gate_up_interleaved
+                                )
                                 expert_diags[i] = _gate_diag(
-                                    W_orig[:half, :],
-                                    (written.T if side == "last" else written)[:half, :],
+                                    W_gate_orig,
+                                    W_gate_written,
                                     mu_vec,
                                     cos_val,
                                 )
@@ -3199,6 +3255,7 @@ def _apply_support_gate_up_edits(
                 "output_side": side,
                 "output_side_named_by": side_named_by,
                 "gate_up_mode": gate_up_mode,
+                "gate_up_layout": ("interleaved" if gate_up_interleaved else "contiguous"),
                 "cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None,
                 "alpha": alpha,
                 "rows": list(row_numbers),
@@ -3987,7 +4044,6 @@ def apply_edit(
         axis = int(entry["axis"])
         layer = _layer_index(name)
         alpha = mlp_alphas.get(layer, 0.0)
-        read_rows, row_numbers = rows_for(layer)
         if alpha == 0.0:
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
@@ -4013,6 +4069,7 @@ def apply_edit(
                     "reason": "no routed expert selected for this layer under support-gated editing",
                 }
                 continue
+        read_rows, row_numbers = rows_for(layer)
         gain = (gammas.get("mlp", {}) or {}).get(layer)
         # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
         # dtype, as before (PR #304 review round 1).
@@ -5178,6 +5235,9 @@ def apply_shared_swiglu_read_edit(
 
     active_layers = [int(l) for l, a in layer_alphas.items() if float(a) != 0.0]
     candidates = find_shared_swiglu_read_modules(model, layers=active_layers)
+    gate_up_interleaved_by_family = fused_gate_up_interleaved(
+        model_types_of(getattr(model, "config", None))
+    )
     mod_stats: dict[str, Any] = {}
     layers_edited: set[int] = set()
     max_mu_err = 0.0
@@ -5216,9 +5276,11 @@ def apply_shared_swiglu_read_edit(
         diag: dict[str, Any] = {}
 
         if leaf == "gate_up_proj" and W.dim() == 2 and int(W.shape[0]) % 2 == 0:
-            half = int(W.shape[0]) // 2
-            gate_w = W_orig[:half]
-            up_w = W_orig[half:]
+            owner_mod = model.get_submodule(name.rsplit(".", 1)[0]) if "." in name else model
+            gate_up_interleaved = gate_up_interleaved_by_family or (
+                getattr(owner_mod, "is_concatenated", True) is False
+            )
+            gate_w, up_w = _split_fused_gate_up_rows(W_orig, interleaved=gate_up_interleaved)
             up_new, _, _, _ = edit_one_tensor(up_w, r_read, alpha, None, norm_mode, side="in")
             if gate_up_mode == "up_only":
                 gate_new = gate_w.clone()
@@ -5242,7 +5304,9 @@ def apply_shared_swiglu_read_edit(
                     else None
                 )
                 diag = _gate_diag(gate_w, gate_new.to(W.dtype), mu_vec, cos_val)
-            written = torch.cat([gate_new.to(W.dtype), up_new.to(W.dtype)], dim=0)
+            written = _merge_fused_gate_up_rows(
+                gate_new, up_new, interleaved=gate_up_interleaved, dtype=W.dtype
+            )
             if undo is not None:
                 undo.hold(W)
             with torch.no_grad():

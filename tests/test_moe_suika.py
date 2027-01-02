@@ -3388,3 +3388,61 @@ def test_cuda_real_bf16_moe_suika_probe_and_actual_h2d_reduction():
         torch.cuda.cudart = orig_cudart
 
     expert_offload.unpin_offloaded_experts(hooked)
+
+
+def test_phase4_moe_suika_zero_picked_avoids_full_expert_allocation(monkeypatch):
+    """#1506: _moe_suika_routed_forward short-circuits when n_picked == 0 without allocating
+    full (num_experts, ...) buffers, while still preserving exact shape/dtype/device."""
+    hooked = _tiny_bf16_moe(num_experts=6, num_hidden_layers=1)
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, pin=False, promote_non_experts=False)
+    rec = expert_offload.enable_moe_suika_offload(
+        hooked,
+        phase="phase4",
+        layout="marlin_g128",
+        mode="compact",
+        verify_sha256=False,
+        total_vram_bytes=2 * 1024**3,
+        headroom_bytes=64 * 1024**2,
+        kv_cache_bytes=0,
+        available_host_ram_bytes=4 * 1024**3,
+        host_headroom_bytes=64 * 1024**2,
+    )
+    assert rec["enabled"] is True
+
+    experts = hooked.model.layers[0].mlp.experts
+    num_experts = experts.num_experts
+    real_empty = expert_offload.torch.empty
+    real_zeros = expert_offload.torch.zeros
+
+    def _forbid_full_expert_alloc(fn):
+        def _wrapped(*args, **kwargs):
+            shape = args[0] if args and isinstance(args[0], (tuple, list)) else args
+            if shape and isinstance(shape[0], int) and shape[0] == num_experts and len(shape) >= 2:
+                raise AssertionError(f"Unexpected full-expert allocation of shape {tuple(shape)} when n_picked==0")
+            return fn(*args, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(expert_offload.torch, "empty", _forbid_full_expert_alloc(real_empty))
+    monkeypatch.setattr(expert_offload.torch, "zeros", _forbid_full_expert_alloc(real_zeros))
+
+    try:
+        with torch.no_grad():
+            h_empty = torch.empty(0, 32, dtype=torch.bfloat16)
+            out_empty = experts(
+                h_empty,
+                torch.empty(0, 2, dtype=torch.long),
+                torch.empty(0, 2, dtype=torch.bfloat16),
+            )
+            assert out_empty.shape == (0, 32) and out_empty.dtype == torch.bfloat16
+
+            h_masked = torch.randn(2, 32, dtype=torch.bfloat16)
+            out_masked = experts(
+                h_masked,
+                torch.full((2, 2), num_experts, dtype=torch.long),
+                torch.ones(2, 2, dtype=torch.bfloat16),
+            )
+            assert out_masked.shape == (2, 32) and out_masked.dtype == torch.bfloat16
+            assert torch.equal(out_masked, torch.zeros_like(h_masked))
+    finally:
+        expert_offload.unpin_offloaded_experts(hooked)

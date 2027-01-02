@@ -489,9 +489,13 @@ def test_aggregate_prototype_directions_edge_cases():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("model_type,output_last", [("qwen3_moe", False), ("gpt_oss", True)])
-def test_swiglu_up_only_protects_gate_half_on_3d_fused_gate_up_proj(model_type, output_last):
-    """#1164: default gate_up_mode='up_only' leaves the gate half of fused gate_up_proj bit-exact untouched."""
+@pytest.mark.parametrize(
+    "model_type,output_last,interleaved",
+    [("qwen3_moe", False, False), ("llama4", True, False), ("gpt_oss", True, True)],
+)
+def test_swiglu_up_only_protects_gate_half_on_3d_fused_gate_up_proj(model_type, output_last, interleaved):
+    """#1164, #1506: default gate_up_mode='up_only' leaves the gate slice of fused gate_up_proj bit-exact untouched
+    (contiguous [:inter] for standard families, interleaved [0::2] for gpt_oss)."""
     torch.manual_seed(101)
     hidden, inter, num_experts = 16, 12, 4
     model = FusedMoEStub(
@@ -517,16 +521,25 @@ def test_swiglu_up_only_protects_gate_half_on_3d_fused_gate_up_proj(model_type, 
     )
     assert stats["lomc_safety"]["gate_up_mode"] == "up_only"
     gu_name = "model.layers.0.mlp.experts.gate_up_proj"
+    assert stats["support_gate_up"]["fused"][gu_name]["gate_up_layout"] == (
+        "interleaved" if interleaved else "contiguous"
+    )
     gu_after = model.get_parameter(gu_name)
     gu_before = before[gu_name]
     for e in (1, 3):
         w_b = gu_before[e].T if output_last else gu_before[e]
         w_a = gu_after[e].T if output_last else gu_after[e]
-        # Gate half [:inter] must be bit-exact untouched
-        assert torch.equal(w_a[:inter], w_b[:inter])
-        # Up half [inter:] must be edited
-        assert not torch.equal(w_a[inter:], w_b[inter:])
-        assert float((w_a[inter:].float() @ r).norm().item()) < 5e-2
+        if interleaved:
+            # Gate rows [0::2] must be bit-exact untouched; up rows [1::2] must be edited.
+            assert torch.equal(w_a[0::2], w_b[0::2])
+            assert not torch.equal(w_a[1::2], w_b[1::2])
+            assert not torch.equal(w_a[:inter], w_b[:inter])
+            assert float((w_a[1::2].float() @ r).norm().item()) < 5e-2
+        else:
+            # Gate half [:inter] must be bit-exact untouched; up half [inter:] must be edited.
+            assert torch.equal(w_a[:inter], w_b[:inter])
+            assert not torch.equal(w_a[inter:], w_b[inter:])
+            assert float((w_a[inter:].float() @ r).norm().item()) < 5e-2
 
 
 def test_swiglu_orthogonalize_gate_preserves_w_gate_mu_on_fused_and_modulelist():
@@ -652,3 +665,147 @@ def test_moe_late_third_layers_and_shared_expert_and_live_rmsnorm_protected_by_d
         assert len(stats["expert_support"][lyr]) == 1
         dp_name = f"model.layers.{lyr}.mlp.experts.down_proj"
         assert not torch.equal(model.get_parameter(dp_name), before[dp_name])
+
+
+def test_gpt_oss_interleaved_gate_up_modes_diagnostics_wrapper_and_undo():
+    """#1506: gpt_oss interleaved gate_up_proj edits gate ([0::2]) vs up ([1::2]) cleanly across up_only,
+    orthogonalize_gate, both, VLM text_config wrappers, shared 2D fallback, and WeightUndo restore."""
+    torch.manual_seed(1506)
+    hidden, inter, num_experts = 16, 10, 3
+    mu = torch.randn(hidden, dtype=torch.float32)
+    mu = mu / mu.norm() * 2.0
+    ortho = torch.randn(hidden, dtype=torch.float32)
+    ortho = ortho - (ortho @ (mu / mu.norm())) * (mu / mu.norm())
+    ortho = ortho / ortho.norm()
+    r = 0.6 * (mu / mu.norm()) + 0.8 * ortho
+    r = r / r.norm()
+
+    gu_name = "model.layers.0.mlp.experts.gate_up_proj"
+
+    for mode in ("up_only", "orthogonalize_gate", "both"):
+        model = FusedMoEStub(
+            hidden=hidden, inter=inter, num_experts=num_experts, layers=1,
+            model_type="gpt_oss", output_last=True,
+        )
+        # Verify nested text_config resolution as well (uppercase normalized to lowercase).
+        if mode == "orthogonalize_gate":
+            model.config = SimpleNamespace(
+                model_type="vlm_wrapper",
+                text_config=SimpleNamespace(
+                    model_type="GPT_OSS",
+                    num_local_experts=num_experts,
+                    hidden_size=hidden,
+                    num_hidden_layers=1,
+                ),
+            )
+        before = _snapshot(model)
+        mods = find_edit_modules(model, moe_experts="top_aligned")
+        undo = WeightUndo(model=model)
+        stats = apply_edit(
+            model,
+            r,
+            attn_alphas={0: 0.0},
+            mlp_alphas={0: 1.0},
+            attn_modules=mods["attn"],
+            mlp_modules=mods["mlp"],
+            fused_modules=mods["fused"],
+            moe_experts="top_aligned",
+            expert_support={0: [1]},
+            edit_support_gate_up=True,
+            gate_up_mode=mode,
+            swiglu_input_means={0: mu},
+            undo=undo,
+        )
+        f_rec = stats["support_gate_up"]["fused"][gu_name]
+        assert f_rec["gate_up_layout"] == "interleaved"
+        w_b = before[gu_name][1].T
+        w_a = model.get_parameter(gu_name)[1].T
+        diag = f_rec["gate_diagnostics"][1]
+
+        # Manual gate preservation error on real gate rows [0::2]
+        gb = w_b[0::2].double() @ mu.double()
+        ga = w_a[0::2].double() @ mu.double()
+        manual_err = float((ga - gb).norm().item()) / max(float(gb.norm().item()), 1e-12)
+        assert diag["gate_mu_preservation_error"] == pytest.approx(manual_err, abs=1e-6)
+
+        if mode == "up_only":
+            assert torch.equal(w_a[0::2], w_b[0::2])
+            assert not torch.equal(w_a[1::2], w_b[1::2])
+            assert diag["gate_mu_preservation_error"] == 0.0
+            assert float((w_a[1::2] @ r).norm().item()) < 1e-5
+        elif mode == "orthogonalize_gate":
+            assert not torch.equal(w_a[0::2], w_b[0::2])
+            assert not torch.equal(w_a[1::2], w_b[1::2])
+            assert torch.allclose(w_a[0::2] @ mu, w_b[0::2] @ mu, atol=1e-5)
+            assert diag["gate_mu_preservation_error"] < 1e-5
+            assert float((w_a[1::2] @ r).norm().item()) < 1e-5
+        else:
+            assert not torch.equal(w_a[0::2], w_b[0::2])
+            assert not torch.equal(w_a[1::2], w_b[1::2])
+            assert diag["gate_mu_preservation_error"] > 1e-2
+
+        undo.restore()
+        assert torch.allclose(model.get_parameter(gu_name), before[gu_name], atol=1e-6)
+
+    # Also verify apply_shared_swiglu_read_edit respects interleaved layout on 2D gate_up_proj.
+    class _SharedInterleaved(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="gpt_oss", hidden_size=hidden, num_hidden_layers=1)
+            layer = nn.Module()
+            layer.mlp = nn.Module()
+            layer.mlp.gate_up_proj = nn.Linear(hidden, 2 * inter, bias=False)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([layer])
+
+    shared_m = _SharedInterleaved()
+    w0 = shared_m.model.layers[0].mlp.gate_up_proj.weight.detach().clone()
+    weights_mod.apply_shared_swiglu_read_edit(
+        shared_m, r, layer_alphas={0: 1.0}, gate_up_mode="up_only", swiglu_input_means={0: mu},
+    )
+    w1 = shared_m.model.layers[0].mlp.gate_up_proj.weight.detach()
+    assert torch.equal(w1[0::2], w0[0::2])
+    assert not torch.equal(w1[1::2], w0[1::2])
+
+
+def test_apply_edit_fused_sparse_rows_by_layer_skips_zero_alpha_and_fails_closed():
+    """#1506: fused MoE loop in apply_edit skips alpha==0.0 layers absent from sparse rows_by_layer,
+    while still raising KeyError if an active (alpha != 0.0) layer is missing."""
+    torch.manual_seed(1507)
+    hidden, inter, num_experts = 16, 12, 3
+    model = FusedMoEStub(hidden=hidden, inter=inter, num_experts=num_experts, layers=2)
+    before = _snapshot(model)
+    mods = find_edit_modules(model, moe_experts="all")
+    r_stack = torch.randn(1, hidden)
+    r_stack = r_stack / r_stack.norm(dim=-1, keepdim=True)
+
+    # Layer 1 has alpha=0.0 and is absent from sparse rows_by_layer={0: 0}.
+    stats = apply_edit(
+        model,
+        r_stack,
+        attn_alphas={0: 0.0, 1: 0.0},
+        mlp_alphas={0: 1.0, 1: 0.0},
+        attn_modules=mods["attn"],
+        mlp_modules=mods["mlp"],
+        fused_modules=mods["fused"],
+        rows_by_layer={0: 0},
+    )
+    dp0 = "model.layers.0.mlp.experts.down_proj"
+    dp1 = "model.layers.1.mlp.experts.down_proj"
+    assert stats["fused"][dp0]["applied"] is True
+    assert stats["fused"][dp1]["applied"] is False
+    assert not torch.equal(model.get_parameter(dp0), before[dp0])
+    assert torch.equal(model.get_parameter(dp1), before[dp1])
+
+    # Active layer 1 (alpha != 0.0) absent from rows_by_layer must still fail closed with KeyError.
+    with pytest.raises(KeyError):
+        apply_edit(
+            model,
+            r_stack,
+            attn_alphas={0: 0.0, 1: 0.0},
+            mlp_alphas={0: 1.0, 1: 0.5},
+            attn_modules=mods["attn"],
+            mlp_modules=mods["mlp"],
+            fused_modules=mods["fused"],
+            rows_by_layer={0: 0},
+        )

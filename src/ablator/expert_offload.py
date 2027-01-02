@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import ctypes
+import hashlib
 import inspect
 import json
 import math
@@ -1385,13 +1386,28 @@ def _takes_routed_indices(module) -> bool:
     return any(word in second for word in ("index", "indices", "selected_experts"))
 
 
+def _tensor_content_digest(tensor: torch.Tensor) -> bytes:
+    """Return a deterministic SHA-256 digest of ``tensor``'s raw bytes, shape, and dtype (issue #1506)."""
+    t_cpu = tensor.detach().to(device="cpu").contiguous()
+    h = hashlib.sha256()
+    h.update(f"{tuple(t_cpu.shape)}|{t_cpu.dtype}|".encode("ascii"))
+    if t_cpu.numel() > 0:
+        h.update(memoryview(t_cpu.reshape(-1).view(torch.uint8).numpy()))
+    return h.digest()
+
+
 def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     """The tensor the offload map holds for `key`, the dict it sits in (to put the pinned one back), and its key."""
     if isinstance(weights_map, dict):
         # A hook whose map is itself a plain dict (ablator's own rekey, `edit/weights.py`) holds the key unprefixed
-        # (PR #1062 review round 3).
-        if key in weights_map:
+        # (PR #1062 review round 3). For `_OverlayWeightsMap`, check only keys actually held in the overlay dict
+        # itself so unedited disk-backed entries delegate to `weights_map.base` instead of being materialized into
+        # host RAM permanently on re-pin (issue #1506).
+        if dict.__contains__(weights_map, key):
             return weights_map[key], weights_map, key
+        base = getattr(weights_map, "base", None)
+        if base is not None:
+            return _read(base, key)
     dataset = getattr(weights_map, "dataset", None)
     prefix = getattr(weights_map, "prefix", "")
     # A loader holds the tensors in its `state_dict`; `accelerate.cpu_offload` hands the hook a plain dict (PR #1062
@@ -1544,6 +1560,7 @@ def pin_offloaded_experts(
         held = {}
         pinned_meta: dict[str, dict[str, Any]] = {}
         host_bindings: dict[str, tuple[dict | None, str, torch.Tensor]] = {}
+        disk_base_digests: dict[str, bytes] = {}
         mod_orig_map_entries: list[tuple[dict[Any, Any], str, torch.Tensor]] = []
         module_aligned_bytes = 0
         for pname, _ in list(module.named_parameters(recurse=False)):
@@ -1556,6 +1573,11 @@ def pin_offloaded_experts(
                 mod_orig_map_entries.append((state, full, tensor))
                 # The map holds the stored tensor from now on: one storage for the map and the parameter.
                 state[full] = stored
+            else:
+                # Disk-offloaded parameter (`state is None`): record a content digest so `unpin_offloaded_experts()`
+                # preserves in-place edits via `_OverlayWeightsMap` without retaining unmodified disk tensors in RAM
+                # (issue #1506).
+                disk_base_digests[pname] = _tensor_content_digest(stored)
             held[pname] = torch.nn.Parameter(stored, requires_grad=False)
             pinned_meta[pname] = row_meta
             host_bindings[pname] = (state, full, stored)
@@ -1572,6 +1594,7 @@ def pin_offloaded_experts(
         module._ablator_pinned = {"device": device, "names": list(held)}
         module._ablator_pinned_meta = pinned_meta
         module._ablator_host_bindings = host_bindings
+        module._ablator_disk_base_digests = disk_base_digests
         module._ablator_full_aligned_bytes = int(module_aligned_bytes)
         module._ablator_module_name = name
         module._ablator_freq_counts = torch.zeros(count, dtype=torch.int64, device=device)
@@ -1661,6 +1684,7 @@ def pin_offloaded_experts(
                             "_ablator_anchor",
                             "_ablator_pinned_meta",
                             "_ablator_host_bindings",
+                            "_ablator_disk_base_digests",
                             "_ablator_wave_enabled",
                             "_ablator_wave_width",
                             "_ablator_graph_runner",
@@ -2289,6 +2313,68 @@ def maybe_populate_hot_experts(
     return rec
 
 
+def _persist_pinned_edits_to_hook(
+    module: Any,
+    orig_hook: Any,
+    *,
+    pinned_names: Any,
+    host_bindings: dict[str, tuple[dict | None, str, torch.Tensor]] | None,
+    disk_base_digests: dict[str, bytes] | None,
+) -> None:
+    """Preserve in-place edits made to pinned disk-offloaded experts before re-attaching ``orig_hook`` (issue #1506).
+
+    For RAM-offloaded experts (`state is not None`), `state[full]` already shares storage with the pinned parameter.
+    For disk-offloaded experts (`state is None`), `orig_hook.weights_map` points back to the read-only disk shard, so
+    re-attaching `orig_hook` moves parameters back to `meta` and would silently discard edits. Any modified disk-backed
+    parameter is stored in `_OverlayWeightsMap` wrapping `orig_hook.weights_map` (sharing CPU storage so any active
+    `WeightUndo` still restores it cleanly); unmodified or reverted disk parameters stay off RAM on disk.
+    """
+    if not getattr(orig_hook, "offload", False):
+        return
+    weights_map = getattr(orig_hook, "weights_map", None)
+    if weights_map is None:
+        return
+    from .edit.weights import _OverlayWeightsMap, _plain_weights_map
+
+    bindings = host_bindings or {}
+    base_digests = disk_base_digests or {}
+    for pname in pinned_names:
+        cur = module._parameters.get(pname)
+        if cur is None or cur.device.type == "meta":
+            continue
+        cur_cpu = cur.detach() if cur.device.type == "cpu" else cur.detach().to("cpu")
+        state, full, _backing = bindings.get(pname, (None, pname, None))
+        if state is None:
+            base_digest = base_digests.get(pname)
+            if base_digest is None or _tensor_content_digest(cur_cpu) != base_digest:
+                plain = _plain_weights_map(orig_hook, module)
+                orig_hook.weights_map = plain
+                plain[pname] = cur_cpu
+                if isinstance(plain, _OverlayWeightsMap) and base_digest is not None:
+                    overlay_digests = getattr(plain, "_ablator_disk_base_digests", None)
+                    if overlay_digests is None:
+                        overlay_digests = {}
+                        plain._ablator_disk_base_digests = overlay_digests
+                    overlay_digests.setdefault(pname, base_digest)
+        elif isinstance(orig_hook.weights_map, _OverlayWeightsMap) and state is orig_hook.weights_map:
+            overlay = orig_hook.weights_map
+            overlay_digests = getattr(overlay, "_ablator_disk_base_digests", None)
+            orig_digest = overlay_digests.get(pname) if isinstance(overlay_digests, dict) else None
+            if orig_digest is not None and _tensor_content_digest(cur_cpu) == orig_digest:
+                dict.pop(overlay, pname, None)
+                if isinstance(overlay_digests, dict):
+                    overlay_digests.pop(pname, None)
+            else:
+                overlay[pname] = cur_cpu
+        else:
+            existing = state.get(full)
+            if existing is None or existing.data_ptr() != cur_cpu.data_ptr():
+                state[full] = cur_cpu
+
+    if isinstance(orig_hook.weights_map, _OverlayWeightsMap) and len(orig_hook.weights_map) == 0:
+        orig_hook.weights_map = orig_hook.weights_map.base
+
+
 def unpin_offloaded_experts(model) -> dict[str, int]:
     """Restore patched expert forwards/offload hooks and release all staging buffers, hot-expert pools, frequency
     counters, and CUDA streams/events (issue #1111, #1112)."""
@@ -2308,14 +2394,18 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 seen_pools.add(id(pool))
                 released_bytes += pool.release()
             delattr(module, "_ablator_staging")
+        pinned_info = getattr(module, "_ablator_pinned", None)
+        host_bindings = getattr(module, "_ablator_host_bindings", None)
+        disk_base_digests = getattr(module, "_ablator_disk_base_digests", None)
         for attr in ("_ablator_hot", "_ablator_anchor", "_ablator_pinned_meta", "_ablator_host_bindings",
+                     "_ablator_disk_base_digests",
                      "_ablator_wave_enabled", "_ablator_wave_width", "_ablator_graph_runner",
                      "_ablator_moe_suika", "_ablator_baseline_logical_bytes", "_ablator_baseline_cuda_h2d_bytes",
                      "_ablator_freq_counts", "_ablator_freq_enabled",
                      "_ablator_module_name", "_ablator_full_aligned_bytes", "_ablator_next_expert"):
             if hasattr(module, attr):
                 delattr(module, attr)
-        if hasattr(module, "_ablator_pinned"):
+        if pinned_info is not None:
             original_forward = getattr(module, "_ablator_forward", None)
             if original_forward is not None:
                 module.forward = original_forward
@@ -2325,6 +2415,13 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 delattr(module, "_ablator_orig_hook")
             delattr(module, "_ablator_pinned")
             if orig_hook is not None:
+                _persist_pinned_edits_to_hook(
+                    module,
+                    orig_hook,
+                    pinned_names=pinned_info.get("names") or (),
+                    host_bindings=host_bindings if isinstance(host_bindings, dict) else None,
+                    disk_base_digests=disk_base_digests if isinstance(disk_base_digests, dict) else None,
+                )
                 add_hook_to_module(module, orig_hook)
             unpinned_modules += 1
 
@@ -4077,7 +4174,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
 
     # Lightweight zero-sync per-expert routing frequency accumulation (issue #1112).
     freq_counts = getattr(self, "_ablator_freq_counts", None)
-    if freq_counts is not None and getattr(self, "_ablator_freq_enabled", True):
+    if freq_counts is not None and getattr(self, "_ablator_freq_enabled", True) and count > 0:
         flat_idx = top_k_index.reshape(-1)
         in_range_f = (flat_idx >= 0) & (flat_idx < count)
         freq_counts.scatter_add_(0, flat_idx.clamp(0, count - 1).to(torch.int64), in_range_f.to(torch.int64))
@@ -4263,6 +4360,12 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             cold_dst_runs = []
             hot_dst_runs = []
             n_cold = n_picked
+
+    # Zero active experts (e.g. empty token batch or all-masked routing): short-circuit directly to exact zeros
+    # without falling through to a full `(num_experts, ...)` GPU allocation (issue #1506).
+    if n_picked == 0:
+        _record_execution_path(self, "zero_picked")
+        return torch.zeros(hidden_states.shape, dtype=hidden_states.dtype, device=device)
 
     # ESPA/LUMI wave prefill path: transfer ONLY active experts in GPU-pool-width waves with CUDA event sync
     # (arXiv:2612.29160 App. A.4, App. C.5, issue #1415).
@@ -5663,17 +5766,13 @@ def _moe_suika_routed_forward(
     had_num_experts = hasattr(module, "num_experts")
     saved_num_experts = getattr(module, "num_experts", None)
 
+    if n_picked == 0:
+        _record_execution_path(module, f"moe_suika_{suika_state.mode}")
+        return torch.zeros(hidden_states.shape, dtype=hidden_states.dtype, device=device)
+
     try:
         dev_hidden = hidden_states.to(device)
         dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
-        if n_picked == 0:
-            for pname in state["names"]:
-                source = module._parameters[pname]
-                held[pname] = source
-                buf = torch.zeros(source.shape, dtype=source.dtype, device=device)
-                module._parameters[pname] = torch.nn.Parameter(buf, requires_grad=False)
-            _record_execution_path(module, f"moe_suika_{suika_state.mode}")
-            return module._ablator_forward(dev_hidden, top_k_index, *dev_args, **kwargs)
 
         for p_idx, pname in enumerate(state["names"]):
             source = module._parameters[pname]

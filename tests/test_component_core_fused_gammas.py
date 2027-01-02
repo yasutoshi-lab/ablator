@@ -112,3 +112,101 @@ def test_run_model_component_core_passes_fused_moe_gammas_to_apply_edit(monkeypa
     assert seen_gammas, "apply_edit should have been called with resolved gammas"
     assert 0 in seen_gammas[0]["mlp"] and seen_gammas[0]["mlp"][0] is not None
     assert torch.allclose(seen_gammas[0]["mlp"][0], torch.full((8,), 3.5))
+
+
+def test_component_core_and_write_groups_sparse_rows_by_layer_skip_zero_alpha_and_fail_closed():
+    """#1506: hook-path pre-checks in apply_component_subset and apply_write_group_subset skip alpha==0.0
+    layers absent from sparse rows_by_layer, while active layers missing from rows_by_layer still fail closed."""
+    import pytest
+
+    from ablator.evaluate import moe_write_groups
+
+    torch.manual_seed(1506)
+    model = _PostNormFusedMoEModel(n_layers=2, hidden=8, inter=5, n_experts=4)
+    modules = {
+        "attn": ["model.layers.0.self_attn.o_proj", "model.layers.1.self_attn.o_proj"],
+        "mlp": [],
+        "fused": [
+            {"parameter": "model.layers.0.mlp.experts.down_proj", "axis": 0, "output_side": "first"},
+            {"parameter": "model.layers.1.mlp.experts.down_proj", "axis": 0, "output_side": "first"},
+        ],
+    }
+    gammas = resolve_gammas(model, modules)
+    r_stack = torch.randn(1, 8)
+    r_stack = r_stack / r_stack.norm(dim=-1, keepdim=True)
+    sparse_rows = {0: 0}  # layer 1 excluded (alpha == 0.0)
+
+    # 1) component_core.apply_component_subset across both attn (hook) and fused mlp (hybrid)
+    catalog = component_core.discover_upstream_components(model, direction_layer=2)
+    all_ids = catalog["candidate_ids"]
+    before_dp0 = model.model.layers[0].mlp.experts.down_proj.detach().clone()
+    before_dp1 = model.model.layers[1].mlp.experts.down_proj.detach().clone()
+    with component_core.apply_component_subset(
+        model,
+        r_stack,
+        catalog["by_id"],
+        all_ids,
+        attn_alphas={0: 0.5, 1: 0.0},
+        mlp_alphas={0: 0.5, 1: 0.0},
+        gammas=gammas,
+        rows_by_layer=sparse_rows,
+        apply_mode="auto",
+    ) as rec:
+        assert rec["mode"] == "hybrid"
+        assert rec["hooked_modules"] == 1
+        assert not torch.equal(model.model.layers[0].mlp.experts.down_proj, before_dp0)
+        assert torch.equal(model.model.layers[1].mlp.experts.down_proj, before_dp1)
+    assert torch.allclose(model.model.layers[0].mlp.experts.down_proj, before_dp0, atol=1e-6)
+
+    # Active layer 1 absent from rows_by_layer must still fail closed with KeyError.
+    with (
+        pytest.raises(KeyError),
+        component_core.apply_component_subset(
+            model,
+            r_stack,
+            catalog["by_id"],
+            all_ids,
+            attn_alphas={0: 0.5, 1: 0.5},
+            mlp_alphas={0: 0.0, 1: 0.0},
+            gammas=gammas,
+            rows_by_layer=sparse_rows,
+            apply_mode="auto",
+        ),
+    ):
+        pass
+
+    # 2) moe_write_groups.apply_write_group_subset across attention + routed groups
+    partition = moe_write_groups.partition_write_groups(model)
+    with moe_write_groups.apply_write_group_subset(
+        model,
+        r_stack,
+        partition,
+        ["attention", "routed"],
+        attn_alphas={0: 0.5, 1: 0.0},
+        mlp_alphas={0: 0.5, 1: 0.0},
+        gammas=gammas,
+        rows_by_layer=sparse_rows,
+        apply_mode="auto",
+    ) as rec_wg:
+        assert rec_wg["mode"] == "hybrid"
+        assert rec_wg["hooked_modules"] == 1
+        assert not torch.equal(model.model.layers[0].mlp.experts.down_proj, before_dp0)
+        assert torch.equal(model.model.layers[1].mlp.experts.down_proj, before_dp1)
+    assert torch.allclose(model.model.layers[0].mlp.experts.down_proj, before_dp0, atol=1e-6)
+
+    # Active layer 1 absent from rows_by_layer must still fail closed with KeyError.
+    with (
+        pytest.raises(KeyError),
+        moe_write_groups.apply_write_group_subset(
+            model,
+            r_stack,
+            partition,
+            ["attention"],
+            attn_alphas={0: 0.5, 1: 0.5},
+            mlp_alphas={0: 0.0, 1: 0.0},
+            gammas=gammas,
+            rows_by_layer=sparse_rows,
+            apply_mode="hook",
+        ),
+    ):
+        pass
