@@ -2726,6 +2726,141 @@ def test_local_base_fingerprint_handles_scalars_offloaded_weights_map_and_meta(t
     with pytest.raises(ValueError, match="contains no tensors"):
         cli._local_base_fingerprint("nonexistent-ref", empty_sd_model, resolved_revision=None)
 
+    # Codex R2 P2 (#1509): non-tensor `_extra_state` is hashed deterministically, detects changes, and fails closed
+    # on unsupported/opaque/cyclic/meta extra state.
+    import io
+    import struct
+
+    class _ExtraStateModel(nn.Module):
+        def __init__(self, extra_state):
+            super().__init__()
+            self.weight = nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(2, 3))
+            self._extra = extra_state
+
+        def get_extra_state(self):
+            return self._extra
+
+        def set_extra_state(self, state):
+            self._extra = state
+
+    def _make_extra(
+        *,
+        bio_bytes: bytes = b"fp8-scale-v1",
+        bio_seek: int = 0,
+        flag_val=True,
+        seq_kind: str = "list",
+        nested_val: float = 1.5,
+        reorder_dict: bool = False,
+        nan_val: float = float("nan"),
+    ):
+        bio = io.BytesIO(bio_bytes)
+        if bio_seek:
+            bio.seek(bio_seek)
+        shared = ["shared", 42]
+        nested_t = torch.arange(6, dtype=torch.float32).reshape(2, 3).t() * nested_val
+        seq = [1, 2] if seq_kind == "list" else (1, 2)
+        inner_items = [
+            ("b", b"raw-bytes"),
+            ("ba", bytearray(b"mut-bytes")),
+            ("mv", memoryview(b"view-bytes")[::2]),
+            ("none", None),
+            ("flag", flag_val),
+            ("big_int", -(1 << 80) + 7),
+            ("floats", [0.0, -0.0, float("inf"), float("-inf"), nan_val]),
+            ("seq", seq),
+            ("dag1", shared),
+            ("dag2", shared),
+            ("tensor", nested_t),
+            ("scalar", torch.tensor(nested_val, dtype=torch.bfloat16)),
+            (1, "int-key"),
+            (None, "none-key"),
+            ((1, "k"), "tuple-key"),
+        ]
+        if reorder_dict:
+            inner_items = list(reversed(inner_items))
+        return {"stream": bio, "meta": dict(inner_items)}
+
+    m_extra_1 = _ExtraStateModel(_make_extra())
+    fp_extra_1 = cli._local_base_fingerprint("nonexistent-ref", m_extra_1, resolved_revision=None)
+    assert isinstance(fp_extra_1, str) and len(fp_extra_1) == 64
+
+    # Equivalent extra state with reversed dict order, seeked BytesIO, and distinct NaN bit-payload hashes identically.
+    alt_nan = struct.unpack("!d", b"\x7f\xf8\x00\x00\x00\x00\x00\x01")[0]
+    extra_equiv = _make_extra(bio_seek=4, reorder_dict=True, nan_val=alt_nan)
+    m_extra_equiv = _ExtraStateModel(extra_equiv)
+    assert cli._local_base_fingerprint("nonexistent-ref", m_extra_equiv, resolved_revision=None) == fp_extra_1
+    assert extra_equiv["stream"].tell() == 4  # getvalue() does not disturb stream position
+
+    # Any change to non-tensor extra state (with identical tensor weights) must change the fingerprint.
+    assert cli._local_base_fingerprint(
+        "nonexistent-ref", _ExtraStateModel(_make_extra(bio_bytes=b"fp8-scale-v2")), resolved_revision=None
+    ) != fp_extra_1
+    assert cli._local_base_fingerprint(
+        "nonexistent-ref", _ExtraStateModel(_make_extra(flag_val=1)), resolved_revision=None
+    ) != fp_extra_1
+    assert cli._local_base_fingerprint(
+        "nonexistent-ref", _ExtraStateModel(_make_extra(seq_kind="tuple")), resolved_revision=None
+    ) != fp_extra_1
+    assert cli._local_base_fingerprint(
+        "nonexistent-ref", _ExtraStateModel(_make_extra(nested_val=2.5)), resolved_revision=None
+    ) != fp_extra_1
+    assert cli._local_base_fingerprint(
+        "nonexistent-ref", _ExtraStateModel(None), resolved_revision=None
+    ) != fp_extra_1
+
+    # Fail closed on opaque objects, stateful dict subclasses, cycles, nested meta tensors, bad keys, closed streams.
+    class _OpaqueExtra:
+        pass
+
+    class _StatefulDict(dict):
+        def __init__(self):
+            super().__init__(a=1)
+            self.hidden = 99
+
+    with pytest.raises(ValueError, match="unsupported non-tensor state_dict entry"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(_OpaqueExtra()), resolved_revision=None)
+    with pytest.raises(ValueError, match="unsupported non-tensor state_dict entry"):
+        cli._local_base_fingerprint(
+            "nonexistent-ref", _ExtraStateModel({"nested": [_OpaqueExtra()]}), resolved_revision=None
+        )
+    with pytest.raises(ValueError, match="unsupported non-tensor state_dict entry"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(_StatefulDict()), resolved_revision=None)
+
+    cyc_list: list = []
+    cyc_list.append(cyc_list)
+    with pytest.raises(ValueError, match="cyclic reference"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(cyc_list), resolved_revision=None)
+
+    cyc_dict: dict = {}
+    cyc_dict["self"] = cyc_dict
+    with pytest.raises(ValueError, match="cyclic reference"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(cyc_dict), resolved_revision=None)
+
+    with pytest.raises(ValueError, match="unresolved meta tensor"):
+        cli._local_base_fingerprint(
+            "nonexistent-ref",
+            _ExtraStateModel({"meta_t": torch.empty((2,), device="meta")}),
+            resolved_revision=None,
+        )
+    with pytest.raises(ValueError, match="dict key"):
+        cli._local_base_fingerprint(
+            "nonexistent-ref", _ExtraStateModel({float("nan"): 1}), resolved_revision=None
+        )
+    with pytest.raises(ValueError, match="unsupported dict key type"):
+        cli._local_base_fingerprint(
+            "nonexistent-ref", _ExtraStateModel({_OpaqueExtra(): 1}), resolved_revision=None
+        )
+
+    closed_bio = io.BytesIO(b"closed")
+    closed_bio.close()
+    with pytest.raises(ValueError, match="closed io.BytesIO"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(closed_bio), resolved_revision=None)
+
+    released_mv = memoryview(bytearray(b"rel"))
+    released_mv.release()
+    with pytest.raises(ValueError, match="memoryview"):
+        cli._local_base_fingerprint("nonexistent-ref", _ExtraStateModel(released_mv), resolved_revision=None)
+
 
 def test_unverifiable_base_fingerprint_fails_closed_at_edit_resume_and_export(
     tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch, capsys
@@ -2799,6 +2934,38 @@ def test_unverifiable_base_fingerprint_fails_closed_at_edit_resume_and_export(
     err_edit = capsys.readouterr().err
     assert rc_edit == 2
     assert "REFUSED:" in err_edit and "unresolved meta tensor" in err_edit
+    assert not (edit_run / "edit_checkpoints").exists()
+
+    # 2b. cmd_edit also refuses (exit 2) when a non-pinned base has an unsupported opaque extra-state entry.
+    class _OpaqueExtraObj:
+        pass
+
+    class _OpaqueExtraEditModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones((4, 4)))
+            self.config = type("Cfg", (), {"num_hidden_layers": 1})()
+            self.lm_head = object()
+
+        def get_extra_state(self):
+            return _OpaqueExtraObj()
+
+        def set_extra_state(self, state):
+            pass
+
+    opaque_model = _OpaqueExtraEditModel()
+    monkeypatch.setattr(
+        cli,
+        "load_model_and_tokenizer",
+        lambda *a, **k: (opaque_model, type("Tok", (), {"name_or_path": "tok"})()),
+    )
+    rc_edit_opaque = cli.main([
+        "edit", "--model", "unpinned/meta-model", "--run-dir", str(edit_run),
+        "--data-root", str(mini_data), "--device", "cpu", "--iterations", "1",
+    ])
+    err_edit_opaque = capsys.readouterr().err
+    assert rc_edit_opaque == 2
+    assert "REFUSED:" in err_edit_opaque and "unsupported non-tensor state_dict entry" in err_edit_opaque
     assert not (edit_run / "edit_checkpoints").exists()
 
     # 3. `export --from-checkpoint` refuses (exit 2) when a non-pinned checkpoint lacks local_base_sha256,

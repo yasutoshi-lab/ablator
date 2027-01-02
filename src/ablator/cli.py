@@ -17,15 +17,18 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import contextvars
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import shlex
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
@@ -668,6 +671,190 @@ def _resolve_fingerprint_tensor(model, full_name: str, tensor: torch.Tensor) -> 
     return None
 
 
+def _hash_fingerprint_extra_state(h, value, *, model_ref: str, name: str, model=None) -> None:
+    """Deterministically hash a supported non-tensor `state_dict()` entry or fail closed (#1509)."""
+    del model  # reserved for signature consistency; nested extra-state meta tensors fail closed
+    h.update(name.encode("utf-8"))
+    h.update(b"\0extra\0")
+    active: set[int] = set()
+
+    def _key_order(k):
+        if k is None:
+            return (0,)
+        if type(k) is bool:
+            return (1, int(k))
+        if type(k) is int:
+            return (2, k)
+        if type(k) is float:
+            if math.isnan(k):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains NaN dict key (issue #1509)"
+                )
+            return (3, k, 0 if math.copysign(1.0, k) < 0 else 1)
+        if type(k) is str:
+            return (4, k)
+        if type(k) is bytes:
+            return (5, k)
+        if type(k) in (tuple, torch.Size):
+            return (6, tuple(_key_order(item) for item in k))
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            f"unsupported dict key type {type(k).__name__} in non-tensor state_dict entry {name!r} (issue #1509)"
+        )
+
+    def _walk(val) -> None:
+        if val is None:
+            h.update(b"N")
+            return
+        val_type = type(val)
+        if val_type is bool:
+            h.update(b"B\x01" if val else b"B\x00")
+            return
+        if val_type is int:
+            sign = b"-" if val < 0 else b"+"
+            mag = abs(val)
+            raw = mag.to_bytes((mag.bit_length() + 7) // 8, "big") if mag else b""
+            h.update(b"i")
+            h.update(sign)
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is float:
+            h.update(b"f")
+            if math.isnan(val):
+                h.update(b"\x7f\xf8\x00\x00\x00\x00\x00\x00")
+            else:
+                h.update(struct.pack("!d", val))
+            return
+        if val_type is str:
+            try:
+                raw = val.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains unencodable str ({exc}) (issue #1509)"
+                ) from None
+            h.update(b"s")
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is bytes:
+            h.update(b"b")
+            h.update(struct.pack("!Q", len(val)))
+            h.update(val)
+            return
+        if val_type is bytearray:
+            h.update(b"a")
+            h.update(struct.pack("!Q", len(val)))
+            h.update(val)
+            return
+        if val_type is memoryview:
+            try:
+                raw = val.tobytes()
+                fmt = val.format.encode("utf-8")
+                shape = val.shape
+            except ValueError as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains an unreadable memoryview ({exc}) (issue #1509)"
+                ) from None
+            h.update(b"m")
+            h.update(struct.pack("!Q", len(fmt)))
+            h.update(fmt)
+            h.update(struct.pack("!Q", len(shape)))
+            for dim in shape:
+                h.update(struct.pack("!Q", dim))
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is io.BytesIO and not val.__dict__:
+            if val.closed:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains a closed io.BytesIO (issue #1509)"
+                )
+            raw = val.getvalue()
+            h.update(b"Y")
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type in (torch.Tensor, torch.nn.Parameter):
+            if getattr(val, "is_meta", False):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains an unresolved meta tensor (issue #1509)"
+                )
+            if (
+                getattr(val, "is_sparse", False)
+                or getattr(val, "is_quantized", False)
+                or getattr(val, "is_nested", False)
+            ):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"unsupported tensor layout in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            try:
+                t = val.detach().to("cpu").contiguous()
+                raw = t.reshape(-1).view(torch.uint8).numpy()
+            except (RuntimeError, NotImplementedError, TypeError) as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cannot hash tensor in non-tensor state_dict entry {name!r} ({exc}) (issue #1509)"
+                ) from None
+            shape_bytes = str(tuple(t.shape)).encode("utf-8")
+            dtype_bytes = str(t.dtype).encode("utf-8")
+            h.update(b"T")
+            h.update(struct.pack("!Q", len(shape_bytes)))
+            h.update(shape_bytes)
+            h.update(struct.pack("!Q", len(dtype_bytes)))
+            h.update(dtype_bytes)
+            h.update(struct.pack("!Q", raw.nbytes))
+            h.update(raw)
+            del t, raw
+            return
+        if val_type is list or val_type in (tuple, torch.Size):
+            obj_id = id(val)
+            if obj_id in active:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cyclic reference in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            active.add(obj_id)
+            try:
+                h.update(b"L" if val_type is list else b"U")
+                h.update(struct.pack("!Q", len(val)))
+                for item in val:
+                    _walk(item)
+            finally:
+                active.remove(obj_id)
+            return
+        if val_type is dict or (val_type is collections.OrderedDict and not val.__dict__):
+            obj_id = id(val)
+            if obj_id in active:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cyclic reference in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            active.add(obj_id)
+            try:
+                items = sorted(val.items(), key=lambda kv: _key_order(kv[0]))
+                h.update(b"D")
+                h.update(struct.pack("!Q", len(items)))
+                for k, v in items:
+                    _walk(k)
+                    _walk(v)
+            finally:
+                active.remove(obj_id)
+            return
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            f"unsupported non-tensor state_dict entry {name!r} of type {val_type.__name__} (issue #1509)"
+        )
+
+    _walk(value)
+
+
 def _local_base_fingerprint(
     model_ref: str,
     model,
@@ -682,7 +869,6 @@ def _local_base_fingerprint(
     """
     if resolved_revision and resolved_revision != "local":
         return None
-    import hashlib
 
     h = hashlib.sha256()
     model_path = Path(model_ref)
@@ -722,6 +908,9 @@ def _local_base_fingerprint(
     hashed_tensors = 0
     for name, param in sorted(model.state_dict().items()):
         if not isinstance(param, torch.Tensor):
+            _hash_fingerprint_extra_state(
+                h, param, model_ref=model_ref, name=name, model=model
+            )
             continue
         resolved = _resolve_fingerprint_tensor(model, name, param)
         if resolved is None:
