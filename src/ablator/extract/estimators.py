@@ -278,17 +278,35 @@ def basis_with_method(harmful: torch.Tensor, harmless: torch.Tensor, method_dire
                       rank: int) -> tuple[torch.Tensor, str]:
     """The edit basis at rank > 1, with the method's direction as row 0 (issue #143).
 
-    The SVD rows are orthogonal to the mean difference, not to another method's direction, so the rows have to be
-    re-orthonormalized against row 0 before they are a basis. The stored subspace is not the SVD subspace the
-    method's row was taken out of, and the record says which rows the run projected onto.
+    Row 0 is deflated out of the centered paired differences in float64 before taking the SVD so
+    variance collinear with row 0 cannot leak rounding noise into row 1 or drop true orthogonal
+    components (issue #1510). The stored subspace is not the SVD subspace the method's row was
+    taken out of, and the record says which rows the run projected onto.
     """
-    d = harmful.to(torch.float32) - harmless.to(torch.float32)
-    centered = d - d.mean(dim=0, keepdim=True)
+    h64 = harmful.to(torch.float64)
+    l64 = harmless.to(device=h64.device, dtype=torch.float64)
+    d = h64 - l64
+    c_raw = d - d.mean(dim=0, keepdim=True)
+    c_raw_norm = float(torch.linalg.norm(c_raw, ord="fro").item())
+    row0_raw = method_direction.to(device=h64.device, dtype=torch.float64)
+    row0_norm = float(row0_raw.norm().item())
+    row0 = (row0_raw / row0_norm) if row0_norm > 0.0 else torch.zeros_like(row0_raw)
+    centered = c_raw
+    if row0_norm > 0.0:
+        centered = centered - (centered @ row0).unsqueeze(-1) * row0
+        centered = centered - (centered @ row0).unsqueeze(-1) * row0
     rank = min(max(rank, 1), d.shape[0], d.shape[1])
-    rows = [method_direction.to(torch.float32)]
-    if rank > 1:
-        _, _, vh = torch.linalg.svd(centered, full_matrices=False)
-        rows.extend(vh[:rank - 1])
+    extra = rank - 1
+    rows = [row0]
+    if extra > 0:
+        _, s, vh = torch.linalg.svd(centered, full_matrices=False)
+        s_max = float(s[0].item()) if s.numel() > 0 else 0.0
+        tol = max(centered.shape) * 16.0 * torch.finfo(torch.float64).eps * max(c_raw_norm, s_max)
+        if s_max > tol:
+            keep = int((s > tol).sum().item())
+            n_take = min(extra, keep)
+            if n_take > 0:
+                rows.extend(vh[i] for i in range(n_take))
     # row 0 keeps pointing the way the method's direction does (issue #843)
     return orthonormal_rows(torch.stack(rows)), ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
                  "samples, re-orthonormalized against row 0, so the subspace is not the SVD subspace the method's "

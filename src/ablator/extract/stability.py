@@ -42,10 +42,13 @@ def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
     give two angles of 1, while their top-1 subspaces are orthogonal directions. The decision is read
     against the top-k subspaces, so each k is computed from its own sub-Gram.
     """
-    gram = a.to(torch.float32) @ b.to(torch.float32).T
-    per_component = [float(gram[i].max()) for i in range(gram.shape[0])]
-    angles_by_k = {str(k): [float(v) for v in torch.linalg.svdvals(gram[:k, :k])]
-                   for k in range(1, gram.shape[0] + 1)}
+    compute_dtype = torch.float32 if a.device.type == "mps" else torch.float64
+    gram = a.to(compute_dtype) @ b.to(device=a.device, dtype=compute_dtype).T
+    per_component = [min(1.0, float(gram[i].abs().max().item())) for i in range(gram.shape[0])]
+    angles_by_k = {
+        str(k): [min(1.0, float(v)) for v in torch.linalg.svdvals(gram[:k, :k]).tolist()]
+        for k in range(1, gram.shape[0] + 1)
+    }
     return {"mean_best_match_cosine": sum(per_component) / len(per_component),
             "angles_by_k": angles_by_k,
             "principal_angle_cosines": angles_by_k[str(gram.shape[0])]}

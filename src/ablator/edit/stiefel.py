@@ -39,15 +39,60 @@ def cayley_so_n(skew_raw: torch.Tensor) -> torch.Tensor:
     return q.to(dtype=skew_raw.dtype, device=skew_raw.device)
 
 
+class _PolarSON(torch.autograd.Function):
+    """Differentiable polar projection onto ``SO(n)`` with smooth Sylvester adjoint (issue #1510).
+
+    Standard ``torch.linalg.svd`` backward divides by ``sigma_j^2 - sigma_i^2``, producing ``NaN`` at
+    degenerate singular values (such as the identity initialization ``I_n`` where all ``sigma_i = 1``).
+    The polar factor ``Q = U_tilde V^T`` satisfies ``dQ = Q Omega`` with
+    ``Omega S + S Omega = Q^T dA - dA^T Q``, whose adjoint divides only by
+    ``sigma_tilde_i + sigma_tilde_j`` (always ``2`` at ``I_n``).
+    """
+
+    @staticmethod
+    def forward(ctx, mat: torch.Tensor) -> torch.Tensor:
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+            raise ValueError(f"polar_so_n expects a square 2D (n, n) matrix, got shape {tuple(mat.shape)}")
+        a64 = mat.to(torch.float64)
+        if a64.shape[0] == 0:
+            ctx.save_for_backward(a64, torch.empty(0, dtype=torch.float64, device=a64.device), a64)
+            ctx.input_dtype = mat.dtype
+            return mat.clone()
+        u, s, vh = torch.linalg.svd(a64, full_matrices=False)
+        q = u @ vh
+        s_signed = s.clone()
+        if float(torch.linalg.det(q).item()) < 0.0:
+            u = u.clone()
+            u[:, -1] = -u[:, -1]
+            s_signed[-1] = -s_signed[-1]
+            q = u @ vh
+        ctx.save_for_backward(u, s_signed, vh)
+        ctx.input_dtype = mat.dtype
+        return q.to(dtype=mat.dtype, device=mat.device)
+
+    @staticmethod
+    def backward(ctx, grad_q: torch.Tensor | None) -> torch.Tensor | None:
+        if grad_q is None:
+            return None
+        u, s_signed, vh = ctx.saved_tensors
+        if s_signed.numel() == 0:
+            return torch.zeros_like(grad_q, dtype=ctx.input_dtype)
+        gq64 = grad_q.to(device=u.device, dtype=torch.float64)
+        w = u.T @ gq64 @ vh.T
+        skew = 0.5 * (w - w.T)
+        denom = s_signed.unsqueeze(1) + s_signed.unsqueeze(0)
+        scale = float(s_signed.abs().max().item())
+        eps = max(1e-12 * scale, 1e-30)
+        mask = denom.abs() > eps
+        safe_denom = torch.where(mask, denom, torch.ones_like(denom))
+        omega = torch.where(mask, (2.0 * skew) / safe_denom, torch.zeros_like(skew))
+        grad_a = u @ omega @ vh
+        return grad_a.to(dtype=ctx.input_dtype, device=grad_q.device)
+
+
 def polar_so_n(mat: torch.Tensor) -> torch.Tensor:
     """Project an ``(n, n)`` matrix onto ``SO(n)`` via polar SVD retraction with ``det(Q) = +1``."""
-    u, _, vh = torch.linalg.svd(mat.to(torch.float64), full_matrices=False)
-    q = u @ vh
-    if float(torch.linalg.det(q).item()) < 0.0:
-        u = u.clone()
-        u[:, -1] *= -1.0
-        q = u @ vh
-    return q.to(dtype=mat.dtype, device=mat.device)
+    return _PolarSON.apply(mat)
 
 
 class StiefelRotationLayer(nn.Module):

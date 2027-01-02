@@ -1078,3 +1078,37 @@ def test_a_small_genuine_component_outside_the_span_is_kept_and_an_in_span_mean_
     direction, record = estimators.whitened_direction(axis, torch.zeros_like(axis), ridge=1e-200,
                                                       covariance_from="the test")
     assert record["settled"] and abs(float(direction[0])) > 0.999
+
+
+def test_basis_with_method_deflates_row0_and_subspace_similarity_is_sign_invariant():
+    """Issue #1510: basis_with_method deflates row 0 before SVD so large collinear variance does not
+    corrupt row 1 or drop the true 2nd orthogonal mode, and subspace_similarity ignores SVD sign flips."""
+    gen = torch.Generator().manual_seed(19)
+    q, _ = torch.linalg.qr(torch.randn((24, 3), generator=gen, dtype=torch.float64))
+    u1, u2 = q[:, 0], q[:, 1]
+    n = 96
+    z1 = torch.randn((n, 1), generator=gen, dtype=torch.float64)
+    z2 = torch.randn((n, 1), generator=gen, dtype=torch.float64)
+    noise = torch.randn((n, 24), generator=gen, dtype=torch.float64) * 1e-4
+
+    harmful = 5.0 * u1 + 100.0 * z1 * u1 + 2.0 * z2 * u2 + noise
+    harmless = torch.zeros((n, 24), dtype=torch.float64)
+    basis, note = estimators.basis_with_method(harmful, harmless, u1.to(torch.float32), rank=2)
+    assert basis.shape == (2, 24)
+    assert torch.allclose(basis @ basis.T, torch.eye(2), atol=1e-5)
+    assert abs(float((basis[1].double() @ u2).item())) > 0.999
+    assert "re-orthonormalized against row 0" in note
+
+    # Purely collinear variation along row 0 drops rank-deficient noise directions cleanly.
+    basis_1d, _ = estimators.basis_with_method(5.0 * u1 + 100.0 * z1 * u1, harmless, u1, rank=3)
+    assert basis_1d.shape == (1, 24)
+
+    # Sign-flipped and permuted orthonormal bases must still have cosine similarity 1.0.
+    a = torch.eye(3, 6)[:3]
+    b_flipped = torch.stack([-a[1], -a[0], -a[2]])
+    sim = subspace_similarity(a, b_flipped)
+    assert sim["mean_best_match_cosine"] == pytest.approx(1.0, abs=1e-6)
+    assert all(c == pytest.approx(1.0, abs=1e-6) for c in sim["principal_angle_cosines"])
+
+    sim_orth = subspace_similarity(torch.eye(2, 6)[:2], torch.eye(6)[2:4])
+    assert sim_orth["mean_best_match_cosine"] == pytest.approx(0.0, abs=1e-6)

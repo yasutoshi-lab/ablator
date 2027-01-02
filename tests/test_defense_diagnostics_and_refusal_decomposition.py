@@ -1056,3 +1056,17 @@ def test_ddo_weight_scan_streams_offloaded_pairs_one_at_a_time():
     # At most one pair (2 tensors: gate + up) may be live simultaneously (never all 4 tensors at once!).
     assert max_simultaneous_live <= 2
 
+
+def test_defense_diagnostics_participation_ratio_scale_invariance():
+    """Issue #1510: diagnose_defense_signatures AMRA participation ratio and mean-shift energy share
+    remain scale-invariant for tiny-scale activations (sigma <= 1e-3)."""
+    eye16 = torch.eye(16, dtype=torch.float64)
+    zeros16 = torch.zeros((16, 16), dtype=torch.float64)
+    diag_unit = diagnose_defense_signatures(eye16, zeros16)
+    diag_tiny = diagnose_defense_signatures(1e-7 * eye16, zeros16)
+    assert diag_tiny["amra"]["uncentered_contrast_effective_rank"] == pytest.approx(16.0, abs=1e-3)
+    assert diag_tiny["amra"]["uncentered_contrast_effective_rank"] == diag_unit["amra"]["uncentered_contrast_effective_rank"]
+    assert diag_tiny["amra"]["mean_shift_energy_share"] == pytest.approx(
+        diag_unit["amra"]["mean_shift_energy_share"], abs=1e-6
+    )
+

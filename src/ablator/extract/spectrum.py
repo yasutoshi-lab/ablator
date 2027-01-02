@@ -61,6 +61,29 @@ def _round_value(v: float) -> float:
     return float(f"{f:.6g}")
 
 
+def _participation_ratio_from_svdvals(sv: torch.Tensor) -> float | None:
+    """Scale-invariant participation ratio ``(sum s_i^2)^2 / sum s_i^4`` in float64 (issue #1510).
+
+    Normalizes singular values by ``s_max`` before squaring so low-scale layers (e.g. ``sigma <= 1e-3``)
+    do not collapse under fixed absolute clamps or float32 underflow. Returns ``None`` when empty,
+    non-finite, or all-zero.
+    """
+    s64 = sv.detach().to(device="cpu", dtype=torch.float64)
+    if s64.numel() == 0 or not bool(torch.isfinite(s64).all()):
+        return None
+    s64 = s64.clamp_min(0.0)
+    s_max = float(s64.max().item())
+    if s_max <= 0.0:
+        return None
+    s_norm = s64 / s_max
+    s2 = s_norm * s_norm
+    energy = float(s2.sum().item())
+    s4 = float((s2 * s2).sum().item())
+    if energy <= 0.0 or s4 <= 0.0:
+        return None
+    return (energy * energy) / s4
+
+
 def _sample_size_provenance(n_harmful: int, n_harmless: int, hidden_dim: int) -> dict[str, Any]:
     """Sample-size and dimensionality provenance for spectrum diagnostics (issue #933)."""
     n_total = n_harmful + n_harmless
@@ -242,12 +265,12 @@ def difference_spectrum(
             mean_shift_all = torch.cat(mean_shift_chunks, dim=1)  # (C, n_permutations)
             null_mean_shift_q = torch.quantile(mean_shift_all, float(null_quantile), dim=1)
 
-        threshold = torch.tensor(0.9, device=all_s.device, dtype=all_s.dtype)
+        threshold = torch.tensor(0.9, dtype=torch.float64)
         for l in range(all_s.shape[0]):
             s = all_s[l]
-            s2 = s * s
-            energy_val = float(s2.sum().item())
-            if energy_val <= 0.0:
+            s64 = s.detach().to(device="cpu", dtype=torch.float64).clamp_min(0.0)
+            s_max = float(s64.max().item()) if s64.numel() > 0 else 0.0
+            if s64.numel() == 0 or not bool(torch.isfinite(s64).all()) or s_max <= 0.0:
                 # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
                 # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
                 entry: dict[str, Any] = {
@@ -257,10 +280,14 @@ def difference_spectrum(
                     "unreadable": "the centered differences carry no energy at this layer",
                 }
             else:
-                energy = s2.sum().clamp_min(1e-12)
-                eff = (energy ** 2) / (s2 * s2).sum().clamp_min(1e-12)  # participation ratio
+                # Normalize by s_max in float64 before squaring for exact scale invariance across tiny scales (#1510).
+                s_norm = s64 / s_max
+                s2 = s_norm * s_norm
+                energy = s2.sum()
+                eff = (energy * energy) / (s2 * s2).sum()  # participation ratio
                 cum = torch.cumsum(s2, dim=0) / energy
-                r90 = int(torch.searchsorted(cum, threshold).item()) + 1
+                idx90 = min(int(torch.searchsorted(cum, threshold).item()), int(s64.numel()) - 1)
+                r90 = idx90 + 1
                 entry = {
                     "singular_values": [_round_value(v) for v in s[:k_store].tolist()],
                     "effective_rank": round(float(eff.item()), 3),
@@ -648,10 +675,8 @@ def rms_normalized_effective_rank(
         nonzero = p > 0.0
         entropy = -float((p[nonzero] * torch.log(p[nonzero])).sum().item())
         eff_rank = float(math.exp(entropy))
-        s2 = s.pow(2)
-        s2_sum = float(s2.sum().item())
-        s4_sum = float(s2.pow(2).sum().item())
-        pr = (s2_sum * s2_sum / s4_sum) if s4_sum > 0.0 else 0.0
+        pr_val = _participation_ratio_from_svdvals(s)
+        pr = pr_val if pr_val is not None else 0.0
 
     return {
         "effective_rank": eff_rank,
@@ -1793,11 +1818,8 @@ def diagnose_defense_signatures(
 
     def _participation_ratio(mat: torch.Tensor) -> float | None:
         sv_m = torch.linalg.svdvals(mat).clamp_min(0.0)
-        s2_m = sv_m * sv_m
-        e_m = float(s2_m.sum().item())
-        if e_m <= 0.0:
-            return None
-        return round(float((e_m * e_m) / max(float((s2_m * s2_m).sum().item()), 1e-12)), 3)
+        pr_val = _participation_ratio_from_svdvals(sv_m)
+        return round(pr_val, 3) if pr_val is not None else None
 
     contrast_eff_rank = _participation_ratio(contrast_u)
     harmless_eff_rank = _participation_ratio(safe_c)
@@ -1805,7 +1827,7 @@ def diagnose_defense_signatures(
     mean_shift_e = float((h2_f64.mean(dim=0) - s2_f64.mean(dim=0)).pow(2).sum().item())
     mean_shift_energy_share = (
         round(min(1.0, max(0.0, mean_shift_e / contrast_total_e)), 6)
-        if contrast_total_e > 1e-12
+        if contrast_total_e > 0.0
         else None
     )
     dom_auc_val = insep.get("dom_auc")

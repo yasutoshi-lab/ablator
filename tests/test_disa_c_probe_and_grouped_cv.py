@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -296,7 +295,7 @@ def test_think_template_post_think_anchor_and_repetition_collapse_filter():
 
         def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
             assert not tokenize
-            return f"user prompt <think>"
+            return "user prompt <think>"
 
         def encode(self, text, add_special_tokens=False):
             tokens = text.replace("\n", " \n ").split()
@@ -842,4 +841,23 @@ def test_disa_consistency_review_edge_cases_m2_m3_m4_and_legacy_checkpoints(tiny
         c_probe_generate_fn=_adv,
     )
     assert fit_tiny_lr["disa_c_probe"]["final_lr"] <= 1e-6 + 1e-12
+
+
+def test_probe_auroc_and_cross_validated_probe_reject_non_finite():
+    """Issue #1510: probe.auroc and cross_validated_probe fail closed on NaN/Inf scores and states."""
+    from ablator.extract.probe import auroc
+
+    with pytest.raises(ValueError, match="finite"):
+        auroc([float("nan")] * 4, [False, False, True, True])
+    with pytest.raises(ValueError, match="finite"):
+        auroc([1.0, float("inf"), 0.0, -1.0], [True, True, False, False])
+    with pytest.raises(ValueError, match="finite"):
+        auroc([1.0, float("-inf"), 0.0, -1.0], [True, True, False, False])
+
+    states = torch.randn((8, 4), dtype=torch.float64)
+    states[0, 0] = float("nan")
+    labels = [True, False] * 4
+    groups = [f"g{i // 2}" for i in range(8)]
+    with pytest.raises(ValueError, match="finite"):
+        cross_validated_probe(states, labels, group_ids=groups, cv_mode="grouped", n_splits=2)
 

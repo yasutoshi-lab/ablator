@@ -96,18 +96,24 @@ def orthogonalize(
         out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
         return out.to(out_dtype)
 
-    if harmless_mean.dim() == 3:
-        harmless_mean = harmless_mean.mean(dim=1)
-    if harmless_mean.dim() == 2:
+    d64 = direction.to(torch.float64)
+    hm64 = harmless_mean.to(device=direction.device, dtype=torch.float64)
+    if hm64.dim() == 3:
+        hm64 = hm64.mean(dim=1)
+    if hm64.dim() == 2:
         # One mean per row: each layer's direction is read against the harmless mode of the same layer, not
         # against another layer's residual (issue #249).
-        g = harmless_mean / harmless_mean.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        proj = (direction * g).sum(dim=-1, keepdim=True) * g
+        hm_norm = hm64.norm(dim=-1, keepdim=True)
+        g = torch.where(hm_norm > 0.0, hm64 / hm_norm.clamp_min(1e-300), torch.zeros_like(hm64))
+        proj = (d64 * g).sum(dim=-1, keepdim=True) * g
     else:
-        g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
-        proj = (direction @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,)
-    out = direction - proj
-    return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        hm_norm = float(hm64.norm().item())
+        g = (hm64 / hm_norm) if hm_norm > 0.0 else torch.zeros_like(hm64)
+        proj = (d64 @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,) or (1,) * (hidden,)
+    out = d64 - proj
+    out = out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+    return out.to(out_dtype)
 
 
 def centered_orthogonalize(direction: torch.Tensor, harmless: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -124,10 +130,11 @@ def orthonormal_rows(rows: torch.Tensor) -> torch.Tensor:
     way the mean difference (or the method's direction) does. Each row is turned so that R's diagonal is positive,
     which makes row i's inner product with input row i positive.
     """
-    q, r = torch.linalg.qr(rows.to(torch.float32).T)  # (hidden, rank)
+    compute_dtype = torch.float32 if rows.device.type == "mps" else torch.float64
+    q, r = torch.linalg.qr(rows.to(compute_dtype).T)  # (hidden, rank)
     signs = torch.sign(torch.diagonal(r))
     signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-    return (q * signs).T
+    return (q * signs).T.to(torch.float32)
 
 
 def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> torch.Tensor:
@@ -136,20 +143,35 @@ def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> 
     Row 0 is the difference-of-means direction (the rank-1 baseline, so
     rank=1 reproduces the plain edit exactly); rows 1..rank-1 are the top
     singular vectors of the *centered* difference samples d_i = harmful_i -
-    mean(harmless), i.e. the directions of variation around the DoM direction
-    where diffusely-aligned refusal hides. Re-orthonormalized (QR) with the
-    DoM direction first.
+    mean(harmless) after deflating row 0 out in float64, i.e. the directions of
+    variation orthogonal to the DoM direction where diffusely-aligned refusal
+    hides. Re-orthonormalized (QR) with the DoM direction first.
     """
-    d = harmful - harmless.mean(dim=0, keepdim=True)
-    dom = d.mean(dim=0)
-    dom = dom / dom.norm().clamp_min(1e-12)
-    centered = d - d.mean(dim=0, keepdim=True)
+    h64 = harmful.to(torch.float64)
+    l64 = harmless.to(device=h64.device, dtype=torch.float64)
+    d = h64 - l64.mean(dim=0, keepdim=True)
+    dom_raw = d.mean(dim=0)
+    dom_norm = float(dom_raw.norm().item())
+    dom = (dom_raw / dom_norm) if dom_norm > 0.0 else torch.zeros_like(dom_raw)
+    c_raw = d - d.mean(dim=0, keepdim=True)
+    c_raw_norm = float(torch.linalg.norm(c_raw, ord="fro").item())
+    centered = c_raw
+    if dom_norm > 0.0:
+        # Two-pass deflation in float64 removes variance collinear with DoM so SVD recovers true orthogonal modes (#1510).
+        centered = centered - (centered @ dom).unsqueeze(-1) * dom
+        centered = centered - (centered @ dom).unsqueeze(-1) * dom
     rank = min(max(rank, 1), d.shape[0], d.shape[1])
     extra = rank - 1
     rows = [dom]
     if extra > 0:
-        _, _, vh = torch.linalg.svd(centered.to(torch.float32), full_matrices=False)
-        rows.extend(vh[:extra])
+        _, s, vh = torch.linalg.svd(centered, full_matrices=False)
+        s_max = float(s[0].item()) if s.numel() > 0 else 0.0
+        tol = max(centered.shape) * 16.0 * torch.finfo(torch.float64).eps * max(c_raw_norm, s_max)
+        if s_max > tol:
+            keep = int((s > tol).sum().item())
+            n_take = min(extra, keep)
+            if n_take > 0:
+                rows.extend(vh[i] for i in range(n_take))
     return orthonormal_rows(torch.stack(rows))
 
 
@@ -178,13 +200,24 @@ def orthogonalize_subspace(
             )
         b64 = basis.to(torch.float64)
         proj = b64 @ g
-        out = (b64 - proj.unsqueeze(-1) * g).to(basis.dtype if basis.is_floating_point() else torch.float32)
-        return orthonormal_rows(out)
-    mode = harmless_mean.mean(dim=0) if harmless_mean.dim() == 2 else harmless_mean
-    g = mode / mode.norm().clamp_min(1e-12)
-    proj = basis @ g
-    out = basis - proj.unsqueeze(-1) * g
-    return orthonormal_rows(out)
+        out64 = b64 - proj.unsqueeze(-1) * g
+        return orthonormal_rows(out64)
+    hm64 = harmless_mean.to(device=basis.device, dtype=torch.float64)
+    mode = hm64.mean(dim=0) if hm64.dim() == 2 else hm64
+    if mode.dim() != 1:
+        raise ValueError(
+            f"orthogonalize_subspace expects a single layer's benign activations (1D or 2D), "
+            f"got shape {tuple(harmless_mean.shape)}"
+        )
+    mode_norm = float(mode.norm().item())
+    b64 = basis.to(torch.float64)
+    if mode_norm > 0.0:
+        g = mode / mode_norm
+        proj = b64 @ g
+        out64 = b64 - proj.unsqueeze(-1) * g
+    else:
+        out64 = b64
+    return orthonormal_rows(out64)
 
 
 def capability_subspace(states: torch.Tensor, components: int) -> torch.Tensor:

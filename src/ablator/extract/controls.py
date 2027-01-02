@@ -33,7 +33,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from statistics import NormalDist
-import math
 import random
 
 import torch
@@ -289,13 +288,14 @@ def orthogonal_norm_matched_random(
 def orthogonal_random_directions(
     direction: torch.Tensor,
     *,
-    n_draws: int | None = 20,
+    n_draws: int | None = None,
     seed: int = 0,
     seeds: Sequence[int] | None = None,
     per_layer: bool = False,
 ) -> list[tuple[int, torch.Tensor]]:
     """Generate `n_draws` deterministic orthogonalized random directions matched to `direction` (issue #938)."""
-    resolved = resolve_null_seeds(n_draws if seeds is None else n_draws, seed=seed, seeds=seeds)
+    effective_n_draws = 20 if (n_draws is None and seeds is None) else n_draws
+    resolved = resolve_null_seeds(effective_n_draws, seed=seed, seeds=seeds)
     return [
         (s, orthogonal_norm_matched_random(direction, seed=s, per_layer=per_layer))
         for s in resolved

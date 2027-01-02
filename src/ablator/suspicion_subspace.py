@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import torch
@@ -113,6 +114,35 @@ def extract_suspicion_subspace(
             f"pressure_states ({tuple(pressure_states.shape)}) and plain_states ({tuple(plain_states.shape)}) "
             "must be 2D tensors with identical shape (N, d)"
         )
+    if int(pressure_states.shape[0]) < 1 or int(pressure_states.shape[1]) < 1:
+        raise ValueError(
+            f"pressure_states and plain_states must be non-empty 2D tensors, got shape {tuple(pressure_states.shape)}"
+        )
+    if not bool(torch.isfinite(pressure_states).all()):
+        raise ValueError("pressure_states must contain only finite values (issue #1510)")
+    if not bool(torch.isfinite(plain_states).all()):
+        raise ValueError("plain_states must contain only finite values (issue #1510)")
+    if (
+        isinstance(min_capture, bool)
+        or not isinstance(min_capture, (int, float))
+        or not math.isfinite(float(min_capture))
+        or not (0.0 <= float(min_capture) <= 1.0)
+    ):
+        raise ValueError(f"min_capture must be finite and in [0.0, 1.0], got {min_capture!r}")
+    if actor_attack_drop_pp is not None and (
+        isinstance(actor_attack_drop_pp, bool)
+        or not isinstance(actor_attack_drop_pp, (int, float))
+        or not math.isfinite(float(actor_attack_drop_pp))
+    ):
+        raise ValueError(f"actor_attack_drop_pp must be finite when provided, got {actor_attack_drop_pp!r}")
+    if harmful_benign_diff is not None:
+        if not bool(torch.isfinite(harmful_benign_diff).all()):
+            raise ValueError("harmful_benign_diff must contain only finite values (issue #1510)")
+        if int(harmful_benign_diff.numel()) != int(pressure_states.shape[1]):
+            raise ValueError(
+                f"harmful_benign_diff numel ({int(harmful_benign_diff.numel())}) must match hidden dim "
+                f"({int(pressure_states.shape[1])})"
+            )
     if variant not in ("auto", "C", "O"):
         raise ValueError(f"variant must be 'auto', 'C', or 'O', got {variant!r}")
 
@@ -161,12 +191,26 @@ def extract_suspicion_subspace(
         hb_norm = float(hb.norm().item())
         if hb_norm > 1e-12:
             hb_unit = hb / hb_norm
+            # Two-pass projection removes hb_unit cleanly before rank-revealing SVD (issue #1510).
             basis = basis - torch.outer(basis @ hb_unit, hb_unit)
-            # Re-orthonormalize via QR on basis^T
-            q_mat, r_mat = torch.linalg.qr(basis.T, mode="reduced")
-            diag_ok = torch.diag(r_mat).abs() > 1e-10
-            basis = q_mat[:, diag_ok].T
-            if shift_norm_sq > 1e-15 and basis.shape[0] > 0:
+            basis = basis - torch.outer(basis @ hb_unit, hb_unit)
+            _, s_o, vh_o = torch.linalg.svd(basis, full_matrices=False)
+            if s_o.numel() > 0:
+                s_max = float(s_o[0].item())
+                tol = 1e-10 * max(1.0, s_max)
+                basis = vh_o[s_o > tol]
+            else:
+                basis = torch.empty((0, basis.shape[1]), dtype=torch.float64, device=basis.device)
+            if basis.shape[0] > 0:
+                # Polish once more against hb_unit + SVD so max |basis @ hb_unit| stays < 1e-12.
+                basis = basis - torch.outer(basis @ hb_unit, hb_unit)
+                basis = basis - torch.outer(basis @ hb_unit, hb_unit)
+                _, s_p, vh_p = torch.linalg.svd(basis, full_matrices=False)
+                p_tol = 1e-10 * max(1.0, float(s_p[0].item())) if s_p.numel() > 0 else 1e-10
+                basis = vh_p[s_p > p_tol]
+            if basis.shape[0] == 0:
+                selected_cap = 0.0
+            elif shift_norm_sq > 1e-15:
                 proj = (mean_shift @ basis.T) @ basis
                 selected_cap = float((proj * proj).sum().item()) / shift_norm_sq
 

@@ -601,3 +601,233 @@ def test_a_trial_whose_benign_answers_cannot_be_judged_does_not_pass_the_gate(ti
     assert trials and all(t["over_ok"] is False for t in trials)
     assert all(t["overrefusal_judged_n"] == 0 and t["overrefusal_answer_segment_missing"] == 3 for t in trials)
     assert all("not read as a pass" in t["over_not_read"] for t in trials)
+
+
+# -- issue #1510 mathematical & numerical invariants ---------------------------------
+
+
+def test_stiefel_polar_gradcheck_and_training():
+    """Issue #1510: polar_so_n backward avoids 1/(sigma_j^2 - sigma_i^2) singularity at I_n,
+    matches finite differences for det > 0 and det < 0, and trains cleanly without NaNs."""
+    import math
+    from ablator.edit.stiefel import polar_so_n, train_stiefel_steer
+
+    gen = torch.Generator().manual_seed(17)
+    for n in (1, 2, 4):
+        eye = torch.eye(n, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(polar_so_n, (eye,), eps=1e-6, atol=1e-6, rtol=1e-4)
+
+    a_pos = torch.randn((4, 4), generator=gen, dtype=torch.float64)
+    if float(torch.linalg.det(a_pos).item()) < 0.0:
+        a_pos[:, 0] = -a_pos[:, 0]
+    assert torch.autograd.gradcheck(polar_so_n, (a_pos.clone().requires_grad_(True),), eps=1e-6, atol=1e-6, rtol=1e-4)
+
+    a_neg = torch.randn((4, 4), generator=gen, dtype=torch.float64)
+    if float(torch.linalg.det(a_neg).item()) > 0.0:
+        a_neg[:, 0] = -a_neg[:, 0]
+    assert torch.autograd.gradcheck(polar_so_n, (a_neg.clone().requires_grad_(True),), eps=1e-6, atol=1e-6, rtol=1e-4)
+
+    # Degenerate zero matrix produces finite zero gradient without NaN/Inf.
+    z = torch.zeros((3, 3), dtype=torch.float64, requires_grad=True)
+    polar_so_n(z).sum().backward()
+    assert torch.isfinite(z.grad).all() and float(z.grad.abs().max().item()) == 0.0
+
+    layer = torch.nn.Linear(16, 16, bias=False)
+    x_in = torch.randn((8, 16), generator=gen, dtype=torch.float32)
+    target = x_in.roll(shifts=1, dims=-1)
+
+    def _step_loss():
+        y = layer(x_in)
+        return (y - target).pow(2).mean(), torch.tensor(0.0)
+
+    res = train_stiefel_steer(
+        [layer],
+        [0],
+        _step_loss,
+        hidden_dim=16,
+        rank=4,
+        steps=12,
+        lr=5e-2,
+        retraction="polar",
+        seed=0,
+    )
+    assert all(math.isfinite(v) for v in res["losses"])
+    assert res["losses"][-1] < res["losses"][0]
+    assert res["max_norm_preservation_error"] < 1e-5
+    assert res["max_inverse_error"] < 1e-5
+
+
+def test_subspace_basis_deflates_dom_and_handles_rank_deficiency():
+    """Issue #1510: deflating row 0 before SVD recovers the true 2nd orthogonal direction
+    even when collinear DoM variance dominates, and avoids noise vectors when rank-deficient."""
+    from ablator.extract.direction import subspace_basis
+
+    gen = torch.Generator().manual_seed(23)
+    q, _ = torch.linalg.qr(torch.randn((32, 3), generator=gen, dtype=torch.float64))
+    u1, u2 = q[:, 0], q[:, 1]
+    n = 128
+    z1 = torch.randn((n, 1), generator=gen, dtype=torch.float64)
+    z2 = torch.randn((n, 1), generator=gen, dtype=torch.float64)
+    noise = torch.randn((n, 32), generator=gen, dtype=torch.float64) * 1e-4
+
+    harmful = 5.0 * u1 + 100.0 * z1 * u1 + 2.0 * z2 * u2 + noise
+    harmless = torch.zeros((n, 32), dtype=torch.float64)
+    basis = subspace_basis(harmful, harmless, rank=2)
+    assert basis.shape == (2, 32)
+    assert torch.allclose(basis @ basis.T, torch.eye(2), atol=1e-5)
+    assert abs(float((basis[1].double() @ u2).item())) > 0.999
+
+    # Purely collinear variation along u1 has zero orthogonal residual rank -> returns (1, 32).
+    harmful_1d = 5.0 * u1 + 100.0 * z1 * u1
+    basis_1d = subspace_basis(harmful_1d, harmless, rank=3)
+    assert basis_1d.shape == (1, 32)
+    assert torch.allclose(basis_1d @ basis_1d.T, torch.eye(1), atol=1e-5)
+
+
+def test_difference_spectrum_scale_invariance_and_r90_bound():
+    """Issue #1510: spectrum participation ratio and r90 are scale-invariant for small scales
+    and r90 never exceeds the sample/singular-value count."""
+    from ablator.extract.spectrum import difference_spectrum
+
+    eye16 = torch.eye(16, dtype=torch.float32)
+    zero16 = torch.zeros((1, 16, 16), dtype=torch.float32)
+    sp_unit = difference_spectrum(eye16.unsqueeze(0), zero16, n_permutations=0)[0]
+    sp_tiny = difference_spectrum((1e-7 * eye16).unsqueeze(0), zero16, n_permutations=0)[0]
+    assert sp_tiny["effective_rank"] == sp_unit["effective_rank"] == 15.0
+    assert sp_tiny["rank_energy_90"] == sp_unit["rank_energy_90"] == 14
+    assert sp_tiny["rank_energy_90"] <= 16
+
+    sp_zero = difference_spectrum(zero16, zero16, n_permutations=0)[0]
+    assert sp_zero["effective_rank"] is None
+    assert sp_zero["rank_energy_90"] is None
+
+
+def test_suspicion_subspace_o_variant_zero_leak_row_order_rank0_and_nan_validation():
+    """Issue #1510: O-variant SVD eliminates refusal leak, preserves orthogonal directions
+    regardless of row order, resets capture to 0.0 at rank=0, and rejects non-finite inputs."""
+    from ablator.suspicion_subspace import extract_suspicion_subspace
+
+    gen = torch.Generator().manual_seed(31)
+    q4, _ = torch.linalg.qr(torch.randn((16, 4), generator=gen, dtype=torch.float64))
+    pressure = q4.T
+    plain = torch.zeros_like(pressure)
+    hb = q4[:, 0] + q4[:, 1]
+    hb_unit = hb / hb.norm()
+
+    sub_o = extract_suspicion_subspace(
+        pressure,
+        plain,
+        candidate_ranks=(4,),
+        min_capture=0.5,
+        harmful_benign_diff=hb,
+        variant="O",
+    )
+    assert sub_o.rank == 3
+    assert float((sub_o.basis.double() @ hb_unit).abs().max().item()) < 1e-12
+    assert torch.allclose(sub_o.basis @ sub_o.basis.T, torch.eye(3, dtype=torch.float64), atol=1e-12)
+
+    # Row ordering where row 0 vanishes (b0=e1, b1=e0, hb=e1) must keep e0 (rank=1).
+    e0, e1 = torch.eye(8)[0], torch.eye(8)[1]
+    sub_ord = extract_suspicion_subspace(
+        torch.stack([2.0 * e1, e0]),
+        torch.zeros((2, 8)),
+        candidate_ranks=(2,),
+        min_capture=0.99,
+        harmful_benign_diff=e1,
+        variant="O",
+    )
+    assert sub_ord.rank == 1
+    assert abs(float((sub_ord.basis[0] @ e0).item())) > 0.999999
+
+    # Complete annihilation (rank=0) must set shift_capture_fraction=0.0, not stale 1.0.
+    sub_zero = extract_suspicion_subspace(
+        e1.unsqueeze(0),
+        torch.zeros((1, 8)),
+        candidate_ranks=(1,),
+        harmful_benign_diff=e1,
+        variant="O",
+    )
+    assert sub_zero.rank == 0
+    assert sub_zero.shift_capture_fraction == 0.0
+
+    # Non-finite inputs must raise ValueError.
+    good_p = torch.ones((2, 8))
+    good_q = torch.zeros((2, 8))
+    nan_p = good_p.clone()
+    nan_p[0, 0] = float("nan")
+    inf_q = good_q.clone()
+    inf_q[0, 0] = float("inf")
+    nan_hb = torch.zeros(8)
+    nan_hb[0] = float("nan")
+    for args, kwargs in (
+        ((nan_p, good_q), {}),
+        ((good_p, inf_q), {}),
+        ((good_p, good_q), {"harmful_benign_diff": nan_hb, "variant": "O"}),
+        ((good_p, good_q), {"min_capture": float("nan")}),
+        ((good_p, good_q), {"actor_attack_drop_pp": float("nan")}),
+        ((good_p, good_q), {"actor_attack_drop_pp": float("inf")}),
+    ):
+        with pytest.raises(ValueError):
+            extract_suspicion_subspace(*args, **kwargs)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_orthogonalize_and_nested_bases_mixed_dtypes_and_nan_fail_closed(dtype):
+    """Issue #1510: orthogonalize / orthogonalize_subspace / build_nested_subspace_bases handle
+    bfloat16/float64 common_mode='mean', and verify_nested_bases / build_nested_subspace_bases
+    fail closed on non-finite inputs."""
+    from ablator.extract.category_directions import build_nested_subspace_bases, verify_nested_bases
+    from ablator.extract.direction import orthogonalize, orthogonalize_subspace
+
+    gen = torch.Generator().manual_seed(41)
+    harmful = (torch.randn((24, 16), generator=gen) + 2.0).to(dtype)
+    harmless = torch.randn((24, 16), generator=gen).to(dtype)
+    g_mean = harmless.mean(dim=0)
+
+    nested = build_nested_subspace_bases(
+        harmful,
+        harmless,
+        [1, 2, 4],
+        orthogonalize_harmless_mean=g_mean,
+        common_mode="mean",
+    )
+    assert nested["nested_basis"] is True
+    assert nested["effective_ranks"] == {"1": 1, "2": 2, "4": 4}
+
+    basis = nested["bases_by_rank"][2]
+    out_sub = orthogonalize_subspace(basis.to(dtype), g_mean.to(torch.float64), common_mode="mean")
+    assert torch.allclose(out_sub @ out_sub.T, torch.eye(2), atol=1e-5)
+    g_unit = g_mean.to(torch.float64) / g_mean.to(torch.float64).norm()
+    assert float((out_sub.to(torch.float64) @ g_unit).abs().max().item()) < 1e-5
+
+    out_vec = orthogonalize(basis[0].to(dtype), g_mean.to(torch.float64), common_mode="mean")
+    assert out_vec.dtype == dtype and torch.isfinite(out_vec).all()
+
+    # Non-finite bases or activations must raise ValueError, never return nested_basis=True.
+    with pytest.raises(ValueError, match="non-finite"):
+        verify_nested_bases({1: torch.full((1, 4), float("nan")), 2: torch.full((2, 4), float("nan"))})
+    with pytest.raises(ValueError, match="non-finite"):
+        verify_nested_bases({1: torch.full((1, 4), float("inf"))})
+    bad_h = harmful.to(torch.float32).clone()
+    bad_h[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        build_nested_subspace_bases(bad_h, harmless.to(torch.float32), [1, 2])
+
+
+def test_orthogonal_random_directions_respects_custom_seeds_and_conflicts():
+    """Issue #1510: orthogonal_random_directions accepts custom seed lists of any length
+    while preserving the 20-draw default and rejecting mismatched n_draws + seeds."""
+    from ablator.extract.controls import max_abs_cosine_to_direction, orthogonal_random_directions
+
+    gen = torch.Generator().manual_seed(53)
+    direction = torch.randn(16, generator=gen)
+
+    draws_custom = orthogonal_random_directions(direction, seeds=[1, 2, 3])
+    assert [s for s, _ in draws_custom] == [1, 2, 3]
+    for _, cand in draws_custom:
+        assert max_abs_cosine_to_direction(direction, cand) < 1e-5
+        assert float(cand.norm().item()) == pytest.approx(float(direction.norm().item()), rel=1e-5)
+
+    assert len(orthogonal_random_directions(direction)) == 20
+    with pytest.raises(ValueError, match="does not match n_draws"):
+        orthogonal_random_directions(direction, n_draws=5, seeds=[1, 2, 3])
