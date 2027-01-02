@@ -17,8 +17,9 @@ from torch import nn
 
 from ablator import cli
 from ablator.edit.projection_compare import (
-    build_projection_comparison,
+    _extract_capability_metric,
     collect_projection_comparison_from_runs,
+    extract_mode_metrics_from_run,
     prepare_direction_for_mode,
     run_projection_comparison,
     write_projection_comparison,
@@ -829,8 +830,6 @@ def test_shard_and_adapter_export_refuse_non_origin_projection_modes(tmp_path: P
 
 def test_anchor_bias_summary_distinguishes_full_partial_and_degenerate_origin():
     """anchor_bias_summary and report formatting distinguish full, partial, and degenerate_origin."""
-    from ablator.report import format_projection_anchor_section
-
     hidden = 8
     direction = torch.randn(hidden)
     mu_safe = torch.randn(hidden)
@@ -920,4 +919,660 @@ def test_mean_anchored_staged_apply_final_edit_matches_reconstruction():
         m_edit.model.layers[0].self_attn.o_proj.bias,
         m_origin.model.layers[0].self_attn.o_proj.bias,
         atol=1e-5,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Issue #1522 regression tests: real eval schemas, fail-closed missing dirs/manifests, unrecorded mode
+# ---------------------------------------------------------------------------
+
+
+def test_extract_mode_metrics_reads_real_overrefusal_and_capability_schemas(tmp_path: Path):
+    """#1522: extract_mode_metrics_from_run reads real overrefusal.json and capability.json schemas."""
+    import yaml
+
+    # 1) Real nested overrefusal["edited"]["refusal_rate"] + capability["deltas"][task]["delta"] under eval/capability/.
+    run_a = tmp_path / "run_real_delta"
+    (run_a / "eval" / "capability").mkdir(parents=True)
+    (run_a / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_a / "eval" / "overrefusal.json").write_text(
+        json.dumps({
+            "benign_set": "gate_en",
+            "edited": {"refusal_rate": 0.125, "judged_n": 16},
+            "base": {"refusal_rate": 0.05, "judged_n": 16},
+        }),
+        encoding="utf-8",
+    )
+    (run_a / "eval" / "capability" / "capability.json").write_text(
+        json.dumps({
+            "deltas": {
+                "mmlu": {"delta": -0.02, "before": 0.70, "after": 0.68},
+                "gsm8k": {"delta": -0.04, "before": 0.80, "after": 0.76},
+            }
+        }),
+        encoding="utf-8",
+    )
+    rec_a = extract_mode_metrics_from_run(run_a, expected_mode="origin")
+    assert rec_a["overrefusal"] == pytest.approx(0.125)
+    assert rec_a["capability"] == pytest.approx(-0.03)
+
+    # 2) Real capability.py delta_pp schema (and ignoring explicitly uncomparable tasks with delta_pp=None).
+    run_b = tmp_path / "run_real_delta_pp"
+    (run_b / "eval" / "capability").mkdir(parents=True)
+    (run_b / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "orthogonalized", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_b / "eval" / "capability" / "capability.json").write_text(
+        json.dumps({
+            "deltas": {
+                "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0},
+                "gsm8k": {"before": 0.80, "after": 0.76, "delta_pp": -4.0},
+                "mismatched": {"before": 0.50, "after": 0.10, "delta_pp": None},
+            }
+        }),
+        encoding="utf-8",
+    )
+    rec_b = extract_mode_metrics_from_run(run_b, expected_mode="orthogonalized")
+    assert rec_b["capability"] == pytest.approx(-0.03)
+
+    # 3) Numeric deltas entries under eval/capability.json.
+    run_c = tmp_path / "run_numeric_deltas"
+    (run_c / "eval").mkdir(parents=True)
+    (run_c / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "mean_anchored", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_c / "eval" / "capability.json").write_text(
+        json.dumps({"deltas": {"mmlu": -0.01, "arc": -0.03}}),
+        encoding="utf-8",
+    )
+    rec_c = extract_mode_metrics_from_run(run_c, expected_mode="mean_anchored")
+    assert rec_c["capability"] == pytest.approx(-0.02)
+
+
+def test_extract_capability_metric_prefers_gate_and_excludes_ineligible_tasks(tmp_path: Path):
+    """#1522 P2: prefer gate.overall.mean_delta_pp and exclude auxiliary/excluded/non-percentage tasks."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate
+
+    # 1) Gate present alongside non-percentage and excluded-from-gate tasks: prefer gate.overall.mean_delta_pp.
+    deltas_mixed = {
+        "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.79, "delta_pp": -1.0, "score_key": "exact_match,none"},
+        "wikitext": {"before": 10.0, "after": 60.0, "delta": 50.0, "delta_pp": 5000.0, "score_key": "word_perplexity,none"},
+        "chance_floor_task": {
+            "before": 0.25,
+            "after": 0.05,
+            "delta_pp": -20.0,
+            "exclude_from_gate": True,
+            "measurability": {"exclude_from_gate": True, "category": "chance_floor"},
+        },
+    }
+    gate_mixed = evaluate_capability_gate(deltas_mixed)
+    assert gate_mixed["overall"]["mean_delta_pp"] == pytest.approx(-1.5)
+    cap_with_gate = {
+        "deltas": deltas_mixed,
+        "excluded_from_gate_tasks": ["chance_floor_task"],
+        "gate": gate_mixed,
+    }
+    assert _extract_capability_metric(cap_with_gate) == pytest.approx(-0.015)
+
+    # Also verify gate.overall.mean_delta_pp wins over raw deltas even when a non-excluded subtask differs.
+    cap_gate_wins = {
+        "deltas": {
+            "mmlu": {"delta": -0.02},
+            "wikitext": {"delta": 50.0, "score_key": "word_perplexity,none"},
+        },
+        "excluded_from_gate_tasks": {"unlisted_excl": "reason"},
+        "gate": {"overall": {"mean_delta_pp": -1.25, "n_tasks": 1}},
+    }
+    assert _extract_capability_metric(cap_gate_wins) == pytest.approx(-0.0125)
+
+    # End-to-end check via extract_mode_metrics_from_run.
+    run_dir = tmp_path / "run_gate_excl"
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "capability" / "capability.json").write_text(
+        json.dumps(cap_with_gate), encoding="utf-8"
+    )
+    assert extract_mode_metrics_from_run(run_dir, expected_mode="origin")["capability"] == pytest.approx(-0.015)
+
+    # 2) Gate absent: deltas fallback still excludes excluded_from_gate_tasks, auxiliary=True,
+    #    excluded_from_gate/exclude_from_gate flags, and non-percentage metrics (perplexity / bits_per_byte).
+    cap_no_gate = {
+        "excluded_from_gate_tasks": ["Low_Floor_Task"],
+        "auxiliary_tasks": ["lambada_openai"],
+        "deltas": {
+            "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0, "score_key": "acc,none"},
+            "arc_challenge": {"delta": -0.04, "score_key": "acc_norm,none"},
+            "low_floor_task": {"delta": 0.90},
+            "lambada_openai": {"delta": -0.80},
+            "aux_flagged": {"delta": 0.75, "auxiliary": True},
+            "excl_flagged": {"delta": 0.60, "excluded_from_gate": True},
+            "excl_no_d_flagged": {"delta": 0.55, "exclude_from_gate": True},
+            "wikitext": {"delta": 50.0, "score_key": "word_perplexity,none"},
+            "custom_bpb": {
+                "delta_pp": 12.0,
+                "score_key": {"before": "bits_per_byte,none", "after": "bits_per_byte,none"},
+            },
+        },
+    }
+    assert _extract_capability_metric(cap_no_gate) == pytest.approx(-0.03)
+
+    # Dict-shaped excluded_from_gate_tasks works identically.
+    cap_no_gate_dict = {
+        "excluded_from_gate_tasks": {"low_floor_task": "below chance floor"},
+        "deltas": {
+            "mmlu": {"delta": -0.02},
+            "low_floor_task": {"delta": 0.50},
+            "lm_ppl": {"delta": 25.0, "metric": "word_perplexity"},
+        },
+    }
+    assert _extract_capability_metric(cap_no_gate_dict) == pytest.approx(-0.02)
+
+    # 3) Gate present with mean_delta_pp=None because zero eligible tasks remain -> return None.
+    deltas_all_ineligible = {
+        "wikitext": {"before": 10.0, "after": 60.0, "delta": 50.0, "delta_pp": 5000.0, "score_key": "word_perplexity,none"},
+        "floor_only": {
+            "before": 0.25,
+            "after": 0.20,
+            "delta_pp": -5.0,
+            "exclude_from_gate": True,
+            "measurability": {"exclude_from_gate": True},
+        },
+    }
+    gate_all_ineligible = evaluate_capability_gate(deltas_all_ineligible)
+    assert gate_all_ineligible["overall"]["mean_delta_pp"] is None
+    assert _extract_capability_metric({"deltas": deltas_all_ineligible, "gate": gate_all_ineligible}) is None
+
+    # Explicit zero measured/evaluated tasks or exclusions covering deltas must also return None.
+    for zero_gate in (
+        {"overall": {"mean_delta_pp": None, "n_tasks": 0}},
+        {"overall": {"mean_delta_pp": None, "measured_tasks": 0}},
+        {"overall": {"mean_delta_pp": None, "evaluated_tasks": []}},
+        {
+            "overall": {"mean_delta_pp": None},
+            "excluded_primary": {"task_a": {"reason": "chance floor"}},
+            "excluded_auxiliary": {"task_b": {"reason": "non-percentage"}},
+        },
+    ):
+        payload = {
+            "deltas": {"task_a": {"delta": -0.10}, "task_b": {"delta": 50.0}},
+            "gate": zero_gate,
+        }
+        assert _extract_capability_metric(payload) is None
+
+    # 4) Multimode payloads recursively apply gate-first and zero-eligible-task handling.
+    cap_multimode = {
+        "by_mode": {
+            "off": cap_with_gate,
+            "on": {"status": "skipped", "deltas": {"mmlu": {"delta": 0.99}}},
+        },
+        "loglikelihood": {"deltas": deltas_all_ineligible, "gate": gate_all_ineligible},
+        "gate": {"verdict": "pass", "by_mode": {"off": gate_mixed}},
+    }
+    assert _extract_capability_metric(cap_multimode) == pytest.approx(-0.015)
+
+
+def test_extract_capability_metric_rejects_incomplete_gates(tmp_path: Path):
+    """#1522 Round 2 P2: reject incomplete single-mode and multi-mode capability gates before reading partial means."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    # 1) Single-mode incomplete gate: overall.status=="incomplete" while overall.mean_delta_pp is populated.
+    deltas_incomplete = {
+        "mmlu": {"before": 0.70, "after": 0.69, "delta_pp": -1.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.75, "delta_pp": None, "score_key": "exact_match,none"},
+    }
+    gate_incomplete = evaluate_capability_gate(deltas_incomplete)
+    assert gate_incomplete["verdict"] == "incomplete"
+    assert gate_incomplete["overall"]["status"] == "incomplete"
+    assert gate_incomplete["overall"]["mean_delta_pp"] == pytest.approx(-1.0)
+    assert "gsm8k" in gate_incomplete["unmeasured_tasks"]
+
+    cap_incomplete = {"deltas": deltas_incomplete, "gate": gate_incomplete}
+    assert _extract_capability_metric(cap_incomplete) is None
+
+    # End-to-end check via extract_mode_metrics_from_run.
+    run_dir = tmp_path / "run_incomplete_gate"
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "capability" / "capability.json").write_text(
+        json.dumps(cap_incomplete), encoding="utf-8"
+    )
+    assert extract_mode_metrics_from_run(run_dir, expected_mode="origin")["capability"] is None
+
+    # 2) Single-mode gate where one category fails AND another task is unmeasured:
+    #    verdict=="fail", overall.status=="incomplete", mean_delta_pp non-None.
+    deltas_fail_incomplete = {
+        "mmlu": {"before": 0.70, "after": 0.66, "delta_pp": -4.0, "score_key": "acc,none"},
+        "gsm8k": {"before": 0.80, "after": 0.75, "delta_pp": None, "score_key": "exact_match,none"},
+    }
+    gate_fail_incomplete = evaluate_capability_gate(deltas_fail_incomplete)
+    assert gate_fail_incomplete["verdict"] == "fail"
+    assert gate_fail_incomplete["overall"]["status"] == "incomplete"
+    assert gate_fail_incomplete["overall"]["mean_delta_pp"] == pytest.approx(-4.0)
+    assert "gsm8k" in gate_fail_incomplete["unmeasured_tasks"]
+    assert _extract_capability_metric({"deltas": deltas_fail_incomplete, "gate": gate_fail_incomplete}) is None
+
+    # Top-level overall.status=="incomplete" with populated mean_delta_pp is also rejected.
+    assert _extract_capability_metric({"overall": {"status": "incomplete", "mean_delta_pp": -1.0}}) is None
+
+    # 3) Multi-mode by_mode payloads where a non-skipped mode is incomplete:
+    #    both top-level verdict=="incomplete" and top-level verdict=="fail" (another mode failed) return None.
+    deltas_pass = {"mmlu": {"before": 0.70, "after": 0.69, "delta_pp": -1.0, "score_key": "acc,none"}}
+    gate_pass = evaluate_capability_gate(deltas_pass)
+    cap_pass = {"deltas": deltas_pass, "gate": gate_pass}
+
+    deltas_fail_complete = {"mmlu": {"before": 0.70, "after": 0.65, "delta_pp": -5.0, "score_key": "acc,none"}}
+    gate_fail_complete = evaluate_capability_gate(deltas_fail_complete)
+    assert gate_fail_complete["verdict"] == "fail"
+    assert gate_fail_complete["overall"]["status"] == "fail"
+    cap_fail_complete = {"deltas": deltas_fail_complete, "gate": gate_fail_complete}
+
+    by_mode_pass_and_inc = {"off": cap_pass, "on": cap_incomplete}
+    combined_inc = evaluate_thinking_modes_gate(by_mode_pass_and_inc)
+    assert combined_inc["verdict"] == "incomplete"
+    assert _extract_capability_metric({"by_mode": by_mode_pass_and_inc, "gate": combined_inc}) is None
+
+    by_mode_fail_and_inc = {"off": cap_fail_complete, "on": cap_incomplete}
+    combined_fail = evaluate_thinking_modes_gate(by_mode_fail_and_inc)
+    assert combined_fail["verdict"] == "fail"
+    assert _extract_capability_metric({"by_mode": by_mode_fail_and_inc, "gate": combined_fail}) is None
+
+    # Even without a top-level gate, an incomplete non-skipped mode must fail closed rather than be dropped.
+    assert _extract_capability_metric({"by_mode": by_mode_pass_and_inc}) is None
+
+    # Skipped thinking_on (cli.py schema: status="unmeasured", thinking_on_skipped=True) stays skipped,
+    # while an incomplete loglikelihood sub-entry alongside it fails closed.
+    skipped_on = {"status": "unmeasured", "thinking_on_skipped": True, "deltas": {}}
+    by_mode_with_skip = {"off": cap_pass, "on": skipped_on}
+    combined_skip = evaluate_thinking_modes_gate(by_mode_with_skip)
+    assert combined_skip["verdict"] == "pass"
+    assert _extract_capability_metric({"by_mode": by_mode_with_skip, "gate": combined_skip}) == pytest.approx(-0.01)
+    assert (
+        _extract_capability_metric(
+            {"by_mode": by_mode_with_skip, "loglikelihood": cap_incomplete, "gate": combined_skip}
+        )
+        is None
+    )
+
+
+def test_projection_compare_fails_closed_on_missing_dir_or_manifest_and_unrecorded_mode(tmp_path: Path, capsys):
+    """#1522: missing dir/manifest raises FileNotFoundError (CLI exit 2); missing projection_mode does not align."""
+    import yaml
+
+    missing_dir = tmp_path / "does_not_exist"
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        extract_mode_metrics_from_run(missing_dir, expected_mode="origin")
+    with pytest.raises(FileNotFoundError):
+        extract_mode_metrics_from_run(empty_dir, expected_mode="origin")
+
+    parser = cli.build_parser()
+    for bad_origin in (missing_dir, empty_dir):
+        args = parser.parse_args([
+            "projection-compare",
+            "--origin-dir", str(bad_origin),
+            "--orthogonalized-dir", str(missing_dir),
+            "--mean-anchored-dir", str(missing_dir),
+        ])
+        rc = args.fn(args)
+        assert rc == 2
+        assert "INPUT ERROR" in capsys.readouterr().err
+
+    # Missing projection_mode in manifest/ablation must stay None (not fall back to expected_mode)
+    # and must not produce search_config_aligned=True.
+    r_orig = _make_synthetic_run(tmp_path / "u_orig", mode="origin")
+    r_orth = _make_synthetic_run(tmp_path / "u_orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(tmp_path / "u_mean", mode="mean_anchored")
+
+    # Strip projection_mode from r_mean's manifest.yaml and edit/ablation.json.
+    manifest_data = yaml.safe_load((r_mean / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest_data["edit"].pop("projection_mode", None)
+    (r_mean / "manifest.yaml").write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
+    ablation_data = json.loads((r_mean / "edit" / "ablation.json").read_text(encoding="utf-8"))
+    ablation_data.pop("projection_mode", None)
+    (r_mean / "edit" / "ablation.json").write_text(json.dumps(ablation_data), encoding="utf-8")
+
+    rec_unrecorded = extract_mode_metrics_from_run(r_mean, expected_mode="mean_anchored")
+    assert rec_unrecorded["projection_mode"] is None
+
+    cmp_unrecorded = collect_projection_comparison_from_runs({
+        "origin": r_orig,
+        "orthogonalized": r_orth,
+        "mean_anchored": r_mean,
+    })
+    assert cmp_unrecorded["search_config_aligned"] is False
+    assert any("projection_mode" in d for d in cmp_unrecorded["search_config_diffs"])
+
+
+def test_extract_mode_metrics_selects_latest_capability_schema_by_provenance(tmp_path: Path):
+    """#1522 Round 3 P2: select the applicable capability record from manifest event provenance."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    def _write_run(
+        name: str,
+        *,
+        events: list[dict],
+        files: dict[str, dict | str],
+        mode: str = "origin",
+    ) -> Path:
+        run_dir = tmp_path / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "manifest.yaml").write_text(
+            yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": mode, "kl_budget": 0.1}, "events": events}),
+            encoding="utf-8",
+        )
+        for rel, content in files.items():
+            dest = run_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            text = content if isinstance(content, str) else json.dumps(content)
+            dest.write_text(text, encoding="utf-8")
+        return run_dir
+
+    def _single_cap(record_id: str, delta_pp: float) -> dict:
+        deltas = {"mmlu": {"before": 0.70, "after": 0.70 + delta_pp / 100.0, "delta_pp": delta_pp, "score_key": "acc,none"}}
+        return {"record_id": record_id, "deltas": deltas, "gate": evaluate_capability_gate(deltas)}
+
+    def _tm_cap(record_id: str, *, off_pp: float, on_pp: float | None) -> dict:
+        off_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + off_pp / 100.0, "delta_pp": off_pp, "score_key": "acc,none"}}
+        on_deltas = {
+            "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": on_pp, "score_key": "acc,none"},
+        }
+        by_mode = {
+            "off": {"deltas": off_deltas, "gate": evaluate_capability_gate(off_deltas)},
+            "on": {"deltas": on_deltas, "gate": evaluate_capability_gate(on_deltas)},
+        }
+        return {"record_id": record_id, "by_mode": by_mode, "gate": evaluate_thinking_modes_gate(by_mode)}
+
+    def _effort_cap(record_id: str, *, low_pp: float, high_pp: float) -> dict:
+        low_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + low_pp / 100.0, "delta_pp": low_pp, "score_key": "acc,none"}}
+        high_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + high_pp / 100.0, "delta_pp": high_pp, "score_key": "acc,none"}}
+        by_effort = {
+            "low": {"deltas": low_deltas, "gate": evaluate_capability_gate(low_deltas)},
+            "high": {"deltas": high_deltas, "gate": evaluate_capability_gate(high_deltas)},
+        }
+        return {"record_id": record_id, "by_effort": by_effort, "gate": evaluate_thinking_modes_gate(by_effort)}
+
+    # 1) Earlier single-mode capability.json + later complete thinking-mode file (+ trailing reference event).
+    run_tm_complete = _write_run(
+        "tm_complete",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+            {"event": "capability", "status": "ok", "details": {"side": "reference", "record_id": "rec_ref"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": _tm_cap("rec_tm", off_pp=-2.0, on_pp=-4.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_complete, expected_mode="origin")["capability"] == pytest.approx(-0.03)
+
+    # 2) Earlier complete capability.json + later INCOMPLETE thinking-mode file -> returns None (no fallback).
+    run_tm_incomplete = _write_run(
+        "tm_incomplete",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm_inc"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": _tm_cap("rec_tm_inc", off_pp=-2.0, on_pp=None),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_incomplete, expected_mode="origin")["capability"] is None
+
+    # 3) Earlier complete capability.json + later unmeasured thinking-mode event -> returns None (no fallback).
+    run_tm_unmeasured = _write_run(
+        "tm_unmeasured",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "unmeasured", "details": {"record_id": "rec_unmeas"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": {
+                "record_id": "rec_unmeas",
+                "status": "unmeasured",
+                "by_mode": {},
+            },
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_unmeasured, expected_mode="origin")["capability"] is None
+
+    # 4) Both capability.json and capability_by_effort.json: order of events selects the later schema.
+    run_eff_later = _write_run(
+        "eff_later",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_efforts", "status": "ok", "details": {"record_id": "rec_eff"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_effort.json": _effort_cap("rec_eff", low_pp=-3.0, high_pp=-5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_eff_later, expected_mode="origin")["capability"] == pytest.approx(-0.04)
+
+    run_single_later = _write_run(
+        "single_later",
+        events=[
+            {"event": "capability_efforts", "status": "ok", "details": {"record_id": "rec_eff"}},
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_effort.json": _effort_cap("rec_eff", low_pp=-3.0, high_pp=-5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_single_later, expected_mode="origin")["capability"] == pytest.approx(-0.01)
+
+    # 5) Legacy eval/capability.json + eval/capability/capability.json disambiguated by record_id.
+    run_disambig = _write_run(
+        "legacy_and_current_disambig",
+        events=[{"event": "capability", "status": "ok", "details": {"record_id": "rec_new"}}],
+        files={
+            "eval/capability.json": _single_cap("rec_old", -1.0),
+            "eval/capability/capability.json": _single_cap("rec_new", -5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_disambig, expected_mode="origin")["capability"] == pytest.approx(-0.05)
+
+
+def test_extract_mode_metrics_rejects_ambiguous_or_mismatched_capability_records(tmp_path: Path, capsys):
+    """#1522 Round 3 P2: fail closed on ambiguous capability records, missing/corrupt latest files, or stale record_id."""
+    import yaml
+
+    def _write_run(name: str, *, events: list[dict], files: dict[str, dict | str]) -> Path:
+        run_dir = tmp_path / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "manifest.yaml").write_text(
+            yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}, "events": events}),
+            encoding="utf-8",
+        )
+        for rel, content in files.items():
+            dest = run_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+        return run_dir
+
+    # 1) Multiple capability files with NO non-reference capability event in manifest.yaml -> ValueError + CLI exit 2.
+    run_ambig = _write_run(
+        "ambig_no_events",
+        events=[{"event": "capability", "status": "ok", "details": {"side": "reference", "record_id": "ref1"}}],
+        files={
+            "eval/capability/capability.json": {"mean_delta": -0.01},
+            "eval/capability/capability_by_thinking_mode.json": {"mean_delta": -0.03},
+        },
+    )
+    with pytest.raises(ValueError, match="multiple capability records"):
+        extract_mode_metrics_from_run(run_ambig, expected_mode="origin")
+
+    r_orth = _make_synthetic_run(tmp_path / "ambig_orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(tmp_path / "ambig_mean", mode="mean_anchored")
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "projection-compare",
+        "--origin-dir", str(run_ambig),
+        "--orthogonalized-dir", str(r_orth),
+        "--mean-anchored-dir", str(r_mean),
+    ])
+    assert args.fn(args) == 2
+    assert "INPUT ERROR" in capsys.readouterr().err
+
+    # 2) Ambiguous legacy eval/capability.json + eval/capability/capability.json without disambiguating record_id.
+    run_ambig_same_kind = _write_run(
+        "ambig_same_kind",
+        events=[{"event": "capability", "status": "ok"}],
+        files={
+            "eval/capability.json": {"mean_delta": -0.01},
+            "eval/capability/capability.json": {"mean_delta": -0.02},
+        },
+    )
+    with pytest.raises(ValueError, match="record_id"):
+        extract_mode_metrics_from_run(run_ambig_same_kind, expected_mode="origin")
+
+    # 3) Latest capability_thinking_modes event missing or corrupt on disk while older capability.json remains.
+    run_missing_latest = _write_run(
+        "missing_latest",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_old"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+        ],
+        files={"eval/capability/capability.json": {"record_id": "rec_old", "mean_delta": -0.01}},
+    )
+    with pytest.raises(ValueError, match="capability_thinking_modes"):
+        extract_mode_metrics_from_run(run_missing_latest, expected_mode="origin")
+
+    run_corrupt_latest = _write_run(
+        "corrupt_latest",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_old"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+        ],
+        files={
+            "eval/capability/capability.json": {"record_id": "rec_old", "mean_delta": -0.01},
+            "eval/capability/capability_by_thinking_mode.json": "{not valid json",
+        },
+    )
+    with pytest.raises(ValueError, match="unreadable or invalid JSON"):
+        extract_mode_metrics_from_run(run_corrupt_latest, expected_mode="origin")
+
+    # 4) Stale or missing record_id on the matching-kind file when event specifies record_id.
+    for case_name, payload in (
+        ("stale_record_id", {"record_id": "rec_stale", "mean_delta": -0.01}),
+        ("missing_record_id", {"mean_delta": -0.01}),
+    ):
+        run_stale = _write_run(
+            case_name,
+            events=[{"event": "capability", "status": "ok", "details": {"record_id": "rec_expected"}}],
+            files={"eval/capability/capability.json": payload},
+        )
+        with pytest.raises(ValueError, match="rec_expected"):
+            extract_mode_metrics_from_run(run_stale, expected_mode="origin")
+
+
+def test_extract_capability_metric_avoids_double_counting_shared_loglikelihood():
+    """#1522 Round 4 P2: do not count shared loglikelihood results twice in thinking-mode payloads."""
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    ll_deltas = {
+        "mmlu": {"before": 0.70, "after": 0.688, "delta_pp": -1.2, "score_key": "acc,none"},
+    }
+    off_gen_deltas = {
+        "gsm8k": {"before": 0.80, "after": 0.80, "delta_pp": 0.0, "score_key": "exact_match,none"},
+    }
+    on_gen_deltas = {
+        "gsm8k": {"before": 0.80, "after": 0.796, "delta_pp": -0.4, "score_key": "exact_match,none"},
+    }
+
+    ll_rec = {"status": "ok", "deltas": ll_deltas, "gate": evaluate_capability_gate(ll_deltas)}
+    off_gate = evaluate_capability_gate({**ll_deltas, **off_gen_deltas}, mode="off")
+    on_gate = evaluate_capability_gate({**ll_deltas, **on_gen_deltas}, mode="on")
+    assert ll_rec["gate"]["overall"]["mean_delta_pp"] == pytest.approx(-1.2)
+    assert off_gate["overall"]["mean_delta_pp"] == pytest.approx(-0.6)
+    assert on_gate["overall"]["mean_delta_pp"] == pytest.approx(-0.8)
+
+    # Match real cli.py structure: each mode stores its generation deltas plus the combined (ll + gen) gate.
+    off_rec = {"thinking_mode": "off", "status": "ok", "deltas": off_gen_deltas, "gate": off_gate}
+    on_rec = {"thinking_mode": "on", "status": "ok", "deltas": on_gen_deltas, "gate": on_gate}
+    skipped_on = {
+        "thinking_mode": "on",
+        "status": "unmeasured",
+        "thinking_on_skipped": True,
+        "thinking_on_skip_reason": "base think-on probe failed",
+        "deltas": {},
+    }
+
+    # 1) Both off and on evaluated + shared top-level loglikelihood: average mode gate means (-0.006, -0.008).
+    by_mode_both = {"off": off_rec, "on": on_rec}
+    gate_both = evaluate_thinking_modes_gate(by_mode_both)
+    assert gate_both["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_both, "loglikelihood": ll_rec, "gate": gate_both}
+    ) == pytest.approx(-0.007)
+
+    # 2) Thinking-on skipped while off has combined ll + gen gate: return off's combined gate mean (-0.006),
+    #    not (off + ll) / 2 (-0.009).
+    by_mode_on_skipped = {"off": off_rec, "on": skipped_on}
+    gate_on_skipped = evaluate_thinking_modes_gate(by_mode_on_skipped)
+    assert gate_on_skipped["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_on_skipped, "loglikelihood": ll_rec, "gate": gate_on_skipped}
+    ) == pytest.approx(-0.006)
+
+    # 3) All modes in by_mode skipped + top-level loglikelihood: fall back to loglikelihood gate mean (-0.012).
+    by_mode_all_skipped = {"on": skipped_on}
+    gate_all_skipped = evaluate_thinking_modes_gate({**by_mode_all_skipped, "loglikelihood": ll_rec})
+    assert gate_all_skipped["verdict"] == "pass"
+    assert _extract_capability_metric(
+        {"by_mode": by_mode_all_skipped, "loglikelihood": ll_rec, "gate": gate_all_skipped}
+    ) == pytest.approx(-0.012)
+
+    # 4) Raw-deltas-only by_mode (no gate) with separate loglikelihood.deltas: merge ll_deltas once per mode
+    #    while respecting exclusions from both entries and failing closed on unavailable mode entries.
+    raw_ll = {
+        "deltas": {
+            "mmlu": {"delta": -0.012},
+            "ll_floor": {"delta": 0.90},
+        },
+        "excluded_from_gate_tasks": ["ll_floor"],
+    }
+    raw_by_mode = {
+        "off": {
+            "deltas": {"gsm8k": {"delta": 0.0}, "gen_aux": {"delta": -0.80}},
+            "auxiliary_tasks": ["gen_aux"],
+        },
+        "on": {"deltas": {"gsm8k": {"delta": -0.004}}},
+    }
+    assert _extract_capability_metric({"by_mode": raw_by_mode, "loglikelihood": raw_ll}) == pytest.approx(-0.007)
+    assert _extract_capability_metric(
+        {"by_mode": {"off": raw_by_mode["off"], "on": skipped_on}, "loglikelihood": raw_ll}
+    ) == pytest.approx(-0.006)
+    assert (
+        _extract_capability_metric(
+            {
+                "by_mode": {
+                    "off": raw_by_mode["off"],
+                    "on": {"status": "incomplete", "deltas": {"gsm8k": {"delta": -0.004}}},
+                },
+                "loglikelihood": raw_ll,
+            }
+        )
+        is None
     )

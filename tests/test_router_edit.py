@@ -778,3 +778,41 @@ def test_a_negative_clamp_multiple_is_refused():
     assert _clamp_multiple("0") == 0.0
     with pytest.raises(argparse.ArgumentTypeError):
         _clamp_multiple("-2")
+
+
+def test_selection_shift_handles_json_string_layer_keys_consistently():
+    """#1522: selection_shift resolves JSON string layer keys identically to integer keys without confusing [] with missing."""
+    import json
+
+    before = RouterSelectionLog(_counters(2, "softmax"), "before")
+    after = RouterSelectionLog(_counters(2, "softmax"), "after")
+    mask = torch.ones(1, 2, dtype=torch.long)
+    before.record(LAYER, torch.tensor([[[0.2, 0.5, 0.1, 0.2], [0.1, 0.4, 0.2, 0.3]]]), mask)
+    after.record(LAYER, torch.tensor([[[0.2, 0.1, 0.3, 0.5], [0.1, 0.2, 0.4, 0.3]]]), mask)
+
+    before_tbl = before.table()
+    after_tbl = after.table()
+    before_json = json.loads(json.dumps(before_tbl))
+    after_json = json.loads(json.dumps(after_tbl))
+
+    shift_int = selection_shift(before_tbl, after_tbl, {LAYER: [1]})
+    shift_str_targets = selection_shift(before_tbl, after_tbl, {str(LAYER): [1]})
+    shift_all_json = selection_shift(before_json, after_json, {str(LAYER): [1]})
+    shift_mixed_sides = selection_shift(before_json, after_tbl, {str(LAYER): [1]})
+
+    for variant in (shift_str_targets, shift_all_json, shift_mixed_sides):
+        assert variant["layers_read"] == shift_int["layers_read"] == [LAYER]
+        assert variant["layers_left_out"] == []
+        got = variant["per_layer"][LAYER]
+        want = shift_int["per_layer"][LAYER]
+        assert got["targets"] == want["targets"] == [1]
+        assert got["targets_selected_before"] == want["targets_selected_before"] == [1]
+        assert got["targets_selected_after"] == want["targets_selected_after"] == []
+        assert got["targets_moved_off"] == want["targets_moved_off"] == [1]
+
+    # Empty list for int key LAYER must not fall through to string key str(LAYER).
+    shift_empty = selection_shift(before_tbl, after_tbl, {LAYER: [], str(LAYER): [1]})["per_layer"][LAYER]
+    assert shift_empty["targets"] == []
+    assert shift_empty["targets_selected_before"] == []
+    assert shift_empty["targets_selected_after"] == []
+    assert shift_empty["targets_moved_off"] == []

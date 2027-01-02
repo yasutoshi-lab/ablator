@@ -14,13 +14,16 @@ bias-skipped layers with exact reasons.
 
 from __future__ import annotations
 
+import fnmatch
 import json
-from collections.abc import Callable, Mapping
+import math
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from ..evaluate.capability_gate import _non_percentage_metric_reason
 from ..extract.direction import orthogonalize, orthogonalize_subspace
 from ..timing import extract_search_compute_from_manifest
 from .weights import PROJECTION_MODES, normalize_direction
@@ -86,6 +89,9 @@ def validate_aligned_search_config(
     if len(modes) <= 1:
         return True, []
     diffs: list[str] = []
+    empty_modes = [m for m in modes if not (configs_by_mode.get(m) or {})]
+    if empty_modes:
+        diffs.append(f"search_config: missing search settings for {', '.join(empty_modes)}")
     ref_mode = modes[0]
     ref_cfg = configs_by_mode[ref_mode] or {}
     all_keys = list(ALIGNMENT_KEYS)
@@ -109,7 +115,7 @@ def _float_or_none(value: Any) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    if out != out:  # NaN
+    if not math.isfinite(out):
         return None
     return out
 
@@ -172,6 +178,496 @@ def _extract_search_config_from_manifest(manifest: dict[str, Any], ablation: dic
     return cfg
 
 
+def _iter_task_names(container: Any) -> list[str]:
+    if isinstance(container, Mapping):
+        return [
+            str(k)
+            for k, v in container.items()
+            if isinstance(k, str) and k.strip() and v is not False
+        ]
+    if isinstance(container, (list, tuple, set, frozenset)):
+        return [str(item) for item in container if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _build_excluded_matcher(
+    task_specs: Iterable[str],
+) -> tuple[set[str], set[str], list[str]]:
+    exact: set[str] = set()
+    normalized: set[str] = set()
+    patterns: list[str] = []
+    for raw in task_specs:
+        name = str(raw)
+        if not name.strip():
+            continue
+        exact.add(name)
+        normalized.add(name.strip().lower())
+        if any(ch in name for ch in ("*", "?", "[")):
+            patterns.append(name)
+    return exact, normalized, patterns
+
+
+def _is_task_excluded_by_spec(
+    task: str,
+    exact: set[str],
+    normalized: set[str],
+    patterns: list[str],
+) -> bool:
+    if task in exact:
+        return True
+    task_norm = task.strip().lower()
+    if task_norm in normalized:
+        return True
+    for pat in patterns:
+        if fnmatch.fnmatchcase(task, pat) or fnmatch.fnmatchcase(task_norm, pat.strip().lower()):
+            return True
+    return False
+
+
+def _collect_excluded_task_specs(capability: Mapping[str, Any]) -> list[str]:
+    specs: list[str] = []
+    for key in ("excluded_from_gate_tasks", "auxiliary_tasks"):
+        specs.extend(_iter_task_names(capability.get(key)))
+
+    meas = capability.get("measurability")
+    if isinstance(meas, Mapping):
+        for key in ("excluded_from_gate_tasks", "auxiliary_tasks"):
+            specs.extend(_iter_task_names(meas.get(key)))
+        raw_tasks = meas.get("tasks")
+        tasks_map = (
+            raw_tasks
+            if isinstance(raw_tasks, Mapping)
+            else {str(k): v for k, v in meas.items() if isinstance(v, Mapping)}
+        )
+        for task, entry in tasks_map.items():
+            if isinstance(entry, Mapping) and (
+                entry.get("exclude_from_gate") is True
+                or entry.get("excluded_from_gate") is True
+                or entry.get("auxiliary") is True
+            ):
+                specs.append(str(task))
+
+    gate = capability.get("gate")
+    if isinstance(gate, Mapping):
+        for key in ("excluded_tasks", "excluded_primary", "excluded_auxiliary"):
+            specs.extend(_iter_task_names(gate.get(key)))
+
+    return specs
+
+
+def _is_ineligible_delta_entry(task: str, entry: Any) -> bool:
+    if isinstance(entry, Mapping):
+        if (
+            entry.get("auxiliary") is True
+            or entry.get("exclude_from_gate") is True
+            or entry.get("excluded_from_gate") is True
+        ):
+            return True
+        meas = entry.get("measurability")
+        if isinstance(meas, Mapping) and (
+            meas.get("auxiliary") is True
+            or meas.get("exclude_from_gate") is True
+            or meas.get("excluded_from_gate") is True
+        ):
+            return True
+        return _non_percentage_metric_reason(task, entry) is not None
+    return _non_percentage_metric_reason(task, {}) is not None
+
+
+_UNAVAILABLE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasurable", "unmeasured"})
+_INCOMPLETE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasured"})
+_CAPABILITY_EVENT_NAMES: frozenset[str] = frozenset(
+    {"capability", "capability_thinking_modes", "capability_efforts"}
+)
+_CAPABILITY_RECORD_EVENT_STATUSES: frozenset[str] = frozenset({"ok", "unmeasured", "skipped"})
+
+
+def _normalized_status(mapping: Mapping[str, Any], key: str) -> str:
+    return str(mapping.get(key) or "").strip().lower()
+
+
+def _normalized_record_id(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)):
+        text = str(value).strip()
+        return text or None
+    return None
+
+
+def _has_non_empty_entries(value: Any) -> bool:
+    return isinstance(value, (Mapping, list, tuple, set, frozenset)) and len(value) > 0
+
+
+def _is_skipped_capability_entry(entry: Mapping[str, Any]) -> bool:
+    if entry.get("skipped") is True or entry.get("thinking_on_skipped") is True:
+        return True
+    if _normalized_status(entry, "status") == "skipped":
+        return True
+    if _normalized_status(entry, "verdict") == "skipped":
+        return True
+    sub_gate = entry.get("gate")
+    if isinstance(sub_gate, Mapping) and _normalized_status(sub_gate, "verdict") == "skipped":
+        return True
+    return False
+
+
+def _gate_is_unavailable(gate: Mapping[str, Any], *, incomplete_only: bool = False) -> bool:
+    statuses = _INCOMPLETE_GATE_STATUSES if incomplete_only else _UNAVAILABLE_GATE_STATUSES
+    if _normalized_status(gate, "verdict") in statuses:
+        return True
+    gate_overall = gate.get("overall")
+    if isinstance(gate_overall, Mapping) and (
+        _normalized_status(gate_overall, "status") in statuses
+        or _has_non_empty_entries(gate_overall.get("unmeasured_tasks"))
+    ):
+        return True
+    if _has_non_empty_entries(gate.get("unmeasured_tasks")):
+        return True
+    for multi_key in ("by_mode", "by_effort"):
+        sub_gates = gate.get(multi_key)
+        if isinstance(sub_gates, Mapping):
+            for sub_gate in sub_gates.values():
+                if not isinstance(sub_gate, Mapping):
+                    continue
+                if _is_skipped_capability_entry(sub_gate):
+                    continue
+                if _gate_is_unavailable(sub_gate, incomplete_only=incomplete_only):
+                    return True
+    return False
+
+
+def _capability_entry_is_unavailable(
+    entry: Mapping[str, Any],
+    *,
+    incomplete_only: bool = False,
+) -> bool:
+    if not isinstance(entry, Mapping) or not entry:
+        return not incomplete_only
+    statuses = _INCOMPLETE_GATE_STATUSES if incomplete_only else _UNAVAILABLE_GATE_STATUSES
+    if _normalized_status(entry, "status") in statuses:
+        return True
+    if _normalized_status(entry, "verdict") in statuses:
+        return True
+    if _has_non_empty_entries(entry.get("unmeasured_tasks")):
+        return True
+    overall = entry.get("overall")
+    if isinstance(overall, Mapping) and (
+        _normalized_status(overall, "status") in statuses
+        or _has_non_empty_entries(overall.get("unmeasured_tasks"))
+    ):
+        return True
+    gate = entry.get("gate")
+    if isinstance(gate, Mapping) and _gate_is_unavailable(gate, incomplete_only=incomplete_only):
+        return True
+    return False
+
+
+def _capability_entry_is_incomplete(entry: Mapping[str, Any]) -> bool:
+    return _capability_entry_is_unavailable(entry, incomplete_only=True)
+
+
+def _extract_explicit_capability_scalar(entry: Mapping[str, Any]) -> float | None:
+    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
+        val = _float_or_none(entry.get(key))
+        if val is not None:
+            return val
+    for pp_key in ("mean_delta_pp", "delta_pp"):
+        val_pp = _float_or_none(entry.get(pp_key))
+        if val_pp is not None:
+            return val_pp / 100.0
+    overall = entry.get("overall")
+    if isinstance(overall, Mapping):
+        for key in ("mean_delta", "delta", "score", "accuracy"):
+            val = _float_or_none(overall.get(key))
+            if val is not None:
+                return val
+        for pp_key in ("mean_delta_pp", "delta_pp"):
+            val_pp = _float_or_none(overall.get(pp_key))
+            if val_pp is not None:
+                return val_pp / 100.0
+    return None
+
+
+def _gate_has_zero_eligible_tasks(
+    gate: Mapping[str, Any],
+    gate_overall: Mapping[str, Any],
+    deltas: Any,
+) -> bool:
+    for count_key in ("n_tasks", "measured_tasks"):
+        val = gate_overall.get(count_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val == 0:
+            return True
+        if isinstance(val, (list, tuple, set, frozenset)) and len(val) == 0:
+            return True
+    for list_key in ("tasks", "evaluated_tasks"):
+        if list_key in gate_overall:
+            val = gate_overall[list_key]
+            if isinstance(val, (list, tuple, set, frozenset)) and len(val) == 0:
+                return True
+    if _normalized_status(gate_overall, "status") in _UNAVAILABLE_GATE_STATUSES:
+        return True
+    if _normalized_status(gate, "verdict") in _UNAVAILABLE_GATE_STATUSES:
+        return True
+
+    gate_excluded: list[str] = []
+    for key in ("excluded_tasks", "excluded_primary", "excluded_auxiliary", "unmeasured_tasks"):
+        gate_excluded.extend(_iter_task_names(gate.get(key)))
+    if gate_excluded and isinstance(deltas, Mapping):
+        exact, normalized, patterns = _build_excluded_matcher(gate_excluded)
+        if all(
+            _is_task_excluded_by_spec(str(task), exact, normalized, patterns)
+            or _is_ineligible_delta_entry(str(task), entry)
+            for task, entry in deltas.items()
+        ):
+            return True
+    return False
+
+
+def _mean_task_deltas(deltas: Any, *, excluded_tasks: Iterable[str] = ()) -> float | None:
+    if not isinstance(deltas, Mapping):
+        return None
+    exact, normalized, patterns = _build_excluded_matcher(excluded_tasks)
+    vals: list[float] = []
+    for task, entry in deltas.items():
+        task_name = str(task)
+        if _is_task_excluded_by_spec(task_name, exact, normalized, patterns):
+            continue
+        if _is_ineligible_delta_entry(task_name, entry):
+            continue
+        if isinstance(entry, Mapping):
+            val = _float_or_none(entry.get("delta"))
+            if val is None:
+                val_pp = _float_or_none(entry.get("delta_pp"))
+                if val_pp is not None:
+                    val = val_pp / 100.0
+            if val is None and "delta" not in entry and "delta_pp" not in entry:
+                before = _float_or_none(entry.get("before"))
+                after = _float_or_none(entry.get("after"))
+                if before is not None and after is not None:
+                    val = after - before
+            if val is not None:
+                vals.append(val)
+        else:
+            val = _float_or_none(entry)
+            if val is not None:
+                vals.append(val)
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
+    """Extract a scalar capability delta/score from real capability.json or legacy unit fixtures."""
+    if _capability_entry_is_unavailable(capability):
+        return None
+    explicit = _extract_explicit_capability_scalar(capability)
+    if explicit is not None:
+        return explicit
+    gate = capability.get("gate")
+    if isinstance(gate, Mapping):
+        gate_overall = gate.get("overall")
+        if isinstance(gate_overall, Mapping):
+            raw_mean_pp = gate_overall.get("mean_delta_pp")
+            val_pp = _float_or_none(raw_mean_pp)
+            if val_pp is not None:
+                return val_pp / 100.0
+            if raw_mean_pp is None and _gate_has_zero_eligible_tasks(
+                gate, gate_overall, capability.get("deltas")
+            ):
+                return None
+    deltas_mean = _mean_task_deltas(
+        capability.get("deltas"),
+        excluded_tasks=_collect_excluded_task_specs(capability),
+    )
+    if deltas_mean is not None:
+        return deltas_mean
+    for multi_key in ("by_mode", "by_effort"):
+        multi = capability.get(multi_key)
+        if not isinstance(multi, Mapping):
+            continue
+        raw_ll_rec = capability.get("loglikelihood")
+        ll_rec = (
+            raw_ll_rec
+            if isinstance(raw_ll_rec, Mapping) and not _is_skipped_capability_entry(raw_ll_rec)
+            else None
+        )
+        if ll_rec is not None and _capability_entry_is_incomplete(ll_rec):
+            return None
+        ll_deltas = (
+            ll_rec.get("deltas")
+            if ll_rec is not None and not _capability_entry_is_unavailable(ll_rec)
+            else None
+        )
+        ll_excluded = _collect_excluded_task_specs(ll_rec) if ll_rec is not None else []
+        top_excluded = _collect_excluded_task_specs(capability)
+
+        sub_vals: list[float] = []
+        for sub in multi.values():
+            if not isinstance(sub, Mapping):
+                continue
+            if _is_skipped_capability_entry(sub):
+                continue
+            if (
+                ll_rec is not None
+                and isinstance(ll_deltas, Mapping)
+                and not isinstance(sub.get("gate"), Mapping)
+                and _extract_explicit_capability_scalar(sub) is None
+                and isinstance(sub.get("deltas"), Mapping)
+            ):
+                if _capability_entry_is_unavailable(sub):
+                    return None
+                combined_deltas = {**ll_deltas, **sub["deltas"]}
+                sub_val = _mean_task_deltas(
+                    combined_deltas,
+                    excluded_tasks=[
+                        *top_excluded,
+                        *ll_excluded,
+                        *_collect_excluded_task_specs(sub),
+                    ],
+                )
+            else:
+                sub_val = _extract_capability_metric(sub)
+            if sub_val is None:
+                return None
+            sub_vals.append(sub_val)
+        if sub_vals:
+            return sum(sub_vals) / len(sub_vals)
+        if ll_rec is not None:
+            return _extract_capability_metric(ll_rec)
+    return None
+
+
+def _extract_overrefusal_metric(overrefusal: Mapping[str, Any]) -> float | None:
+    """Extract edited overrefusal rate from real eval/overrefusal.json or legacy top-level payloads."""
+    if not isinstance(overrefusal, Mapping) or not overrefusal:
+        return None
+    edited = overrefusal.get("edited")
+    if isinstance(edited, Mapping):
+        for key in ("overrefusal_rate", "refusal_rate", "rate"):
+            val = _float_or_none(edited.get(key))
+            if val is not None:
+                return val
+        if any(k in edited for k in ("overrefusal_rate", "refusal_rate", "rate")):
+            return None
+    for key in ("overrefusal_rate", "refusal_rate", "rate"):
+        val = _float_or_none(overrefusal.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _select_capability_payload(
+    eval_dir: Path,
+    manifest: Mapping[str, Any],
+    root: Path,
+) -> dict[str, Any]:
+    """Select the applicable capability JSON record using manifest provenance, failing closed on ambiguity."""
+    candidate_specs: tuple[tuple[str, Path], ...] = (
+        ("capability", eval_dir / "capability.json"),
+        ("capability", eval_dir / "capability" / "capability.json"),
+        ("capability_thinking_modes", eval_dir / "capability" / "capability_by_thinking_mode.json"),
+        ("capability_efforts", eval_dir / "capability" / "capability_by_effort.json"),
+    )
+    existing: list[tuple[str, Path]] = [
+        (kind, path) for kind, path in candidate_specs if path.is_file()
+    ]
+    if not existing:
+        return {}
+
+    def _rel(path: Path) -> str:
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+
+    raw_events = manifest.get("events")
+    events = raw_events if isinstance(raw_events, list) else []
+    latest_event: Mapping[str, Any] | None = None
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        if ev.get("event") not in _CAPABILITY_EVENT_NAMES:
+            continue
+        if _normalized_status(ev, "status") not in _CAPABILITY_RECORD_EVENT_STATUSES:
+            continue
+        details = ev.get("details")
+        if isinstance(details, Mapping) and _normalized_status(details, "side") == "reference":
+            continue
+        latest_event = ev
+
+    if latest_event is None:
+        if len(existing) == 1:
+            return _read_json(existing[0][1]) or {}
+        rel_paths = ", ".join(_rel(path) for _, path in existing)
+        raise ValueError(
+            f"Run directory {root} contains multiple capability records ({rel_paths}), "
+            "and manifest.yaml has no capability event provenance to disambiguate them"
+        )
+
+    ev_name = str(latest_event["event"])
+    ev_details = latest_event.get("details")
+    ev_record_id = (
+        _normalized_record_id(ev_details.get("record_id"))
+        if isinstance(ev_details, Mapping)
+        else None
+    )
+    kind_candidates = [path for kind, path in existing if kind == ev_name]
+    if not kind_candidates:
+        present = ", ".join(_rel(path) for _, path in existing)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r}, "
+            f"but its capability record file is missing (only found: {present})"
+        )
+
+    loaded_candidates: list[tuple[Path, dict[str, Any]]] = []
+    corrupt_paths: list[Path] = []
+    for path in kind_candidates:
+        payload = _read_json(path)
+        if payload is None:
+            corrupt_paths.append(path)
+        else:
+            loaded_candidates.append((path, payload))
+
+    if not loaded_candidates:
+        bad_paths = ", ".join(_rel(path) for path in corrupt_paths)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r}, "
+            f"but its capability record file is unreadable or invalid JSON ({bad_paths})"
+        )
+
+    if ev_record_id is not None:
+        matched = [
+            (path, payload)
+            for path, payload in loaded_candidates
+            if _normalized_record_id(payload.get("record_id")) == ev_record_id
+        ]
+        if len(matched) == 1:
+            return matched[0][1]
+        if len(matched) > 1:
+            dup_paths = ", ".join(_rel(path) for path, _ in matched)
+            raise ValueError(
+                f"Run directory {root} has multiple {ev_name!r} capability records matching "
+                f"record_id={ev_record_id!r} ({dup_paths})"
+            )
+        found_parts = [
+            f"{_rel(path)} (record_id={_normalized_record_id(payload.get('record_id'))!r})"
+            for path, payload in loaded_candidates
+        ]
+        found_parts.extend(f"{_rel(path)} (unreadable/invalid JSON)" for path in corrupt_paths)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r} with "
+            f"record_id={ev_record_id!r}, but no matching capability record was found "
+            f"(checked: {', '.join(found_parts)})"
+        )
+
+    if len(kind_candidates) > 1:
+        ambig_paths = ", ".join(_rel(path) for path in kind_candidates)
+        raise ValueError(
+            f"Run directory {root} has multiple {ev_name!r} capability records ({ambig_paths}), "
+            "and the latest capability event has no record_id to disambiguate them"
+        )
+    return loaded_candidates[0][1]
+
+
 def extract_mode_metrics_from_run(
     run_dir: Path | str,
     *,
@@ -179,34 +675,37 @@ def extract_mode_metrics_from_run(
 ) -> dict[str, Any]:
     """Load projection mode, provenance, search config, and the 5 metric families from a run directory."""
     root = Path(run_dir)
-    manifest: dict[str, Any] = {}
+    if not root.is_dir():
+        raise FileNotFoundError(f"Run directory does not exist: {root}")
     manifest_path = root / "manifest.yaml"
-    if manifest_path.is_file():
-        import yaml
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Run directory {root} is missing manifest.yaml")
 
+    import yaml
+
+    try:
         loaded = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            manifest = loaded
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Failed to read {manifest_path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Invalid manifest in {manifest_path}: expected a YAML mapping")
+    manifest: dict[str, Any] = loaded
 
     ablation = _read_json(root / "edit" / "ablation.json") or _read_json(root / "ablation.json")
     geometry = _read_json(root / "direction" / "geometry.json")
     eval_dir = root / "eval"
     refusal = _read_json(eval_dir / "refusal.json") or {}
     divergence = _read_json(eval_dir / "divergence.json") or {}
-    capability = _read_json(eval_dir / "capability.json") or {}
+    capability = _select_capability_payload(eval_dir, manifest, root)
     overrefusal = _read_json(eval_dir / "overrefusal.json") or {}
     degeneration = _read_json(eval_dir / "degeneration.json") or {}
 
     edit = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
     abl = ablation if isinstance(ablation, Mapping) else {}
 
-    mode = (
-        abl.get("projection_mode")
-        or edit.get("projection_mode")
-        or expected_mode
-        or "origin"
-    )
-    if expected_mode is not None and mode != expected_mode:
+    raw_mode = abl.get("projection_mode") or edit.get("projection_mode")
+    mode: str | None = str(raw_mode).strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+    if expected_mode is not None and mode is not None and mode != expected_mode:
         raise ValueError(
             f"Run directory {root} recorded projection_mode={mode!r}, expected {expected_mode!r}"
         )
@@ -223,16 +722,7 @@ def extract_mode_metrics_from_run(
         if kl_val is not None:
             break
 
-    cap_val = None
-    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
-        cap_val = _float_or_none(capability.get(key))
-        if cap_val is not None:
-            break
-    if cap_val is None and isinstance(capability.get("overall"), Mapping):
-        for key in ("delta", "score", "accuracy"):
-            cap_val = _float_or_none(capability["overall"].get(key))
-            if cap_val is not None:
-                break
+    cap_val = _extract_capability_metric(capability)
 
     degen_val = None
     for src in (degeneration, refusal):
@@ -245,11 +735,7 @@ def extract_mode_metrics_from_run(
         if degen_val is not None:
             break
 
-    over_val = None
-    for key in ("overrefusal_rate", "refusal_rate", "rate"):
-        over_val = _float_or_none(overrefusal.get(key))
-        if over_val is not None:
-            break
+    over_val = _extract_overrefusal_metric(overrefusal)
 
     anchor_prov = (
         abl.get("anchor_provenance")
@@ -271,7 +757,7 @@ def extract_mode_metrics_from_run(
     search_compute = extract_search_compute_from_manifest(manifest, ablation=ablation)
 
     return {
-        "projection_mode": str(mode),
+        "projection_mode": mode,
         "run_dir": str(root),
         "alpha_attn": _float_or_none(abl.get("alpha_attn") if "alpha_attn" in abl else edit.get("alpha_attn")),
         "alpha_mlp": _float_or_none(abl.get("alpha_mlp") if "alpha_mlp" in abl else edit.get("alpha_mlp")),
@@ -315,6 +801,16 @@ def build_projection_comparison(
         if mode in mode_records
     }
     aligned, diffs = validate_aligned_search_config(configs_by_mode)
+    for mode in PROJECTION_MODES:
+        if mode not in mode_records:
+            continue
+        rec = mode_records[mode]
+        if "projection_mode" in rec and rec["projection_mode"] != mode:
+            if rec["projection_mode"] is None:
+                diffs.append(f"projection_mode: {mode} run did not record projection_mode")
+            else:
+                diffs.append(f"projection_mode: expected {mode!r}, recorded {rec['projection_mode']!r}")
+    aligned = len(diffs) == 0
 
     resolved_search_cfg = dict(search_config) if search_config is not None else (
         dict(next(iter(configs_by_mode.values()))) if configs_by_mode else {}

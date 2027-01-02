@@ -710,3 +710,158 @@ def test_ablation_hook_input_side_flattened_inputs_restore_batch_and_position_ax
     assert clamp_2d_flat.observations_not_masked == 0
     assert clamp_2d_flat.components[v_name] == pytest.approx(clamp_2d_3d.components[v_name], abs=1e-5)
     assert torch.allclose(out_2d_flat, out_2d_3d.reshape(batch_size * seq_len, hidden), atol=1e-6)
+
+
+def test_residual_hook_inject_rejects_floor_and_cmd_sufficiency_fails_closed(tmp_path, capsys):
+    """#1522: operation='inject' rejects floor/clamp in ResidualStreamHook, sufficiency, and CLI."""
+    from ablator import cli
+
+    hidden = 8
+    model = _TinyModel(hidden=hidden, n_layers=2).eval()
+    r = torch.zeros(hidden)
+    r[0] = 1.0
+
+    with pytest.raises(ValueError, match="floor"):
+        ResidualStreamHook(model, [0], r, {0: 1.0}, floor=0.5, operation="inject")
+
+    with pytest.raises(ValueError, match="clamp"):
+        ResidualStreamHook(
+            model, [0], r, {0: 1.0},
+            clamp=ClampReading(projection_form="clamped", reference={0: 0.5}),
+            operation="inject",
+        )
+
+    with pytest.raises(ValueError, match="residual_floor"):
+        measure_controls(
+            model=None, tokenizer=None, prompts=["p1"], direction=r,
+            layer=0, wrong_layer=1, alpha=1.0, judge=KeywordJudge(language="en"),
+            scope="answer_segment", budget=16, prompt_set="test", seed=0, num_layers=2,
+            generate=lambda prompts, vec, layer, alpha: ["Sure." for _ in prompts],
+            operation="inject", residual_hook=True, residual_floor=0.5,
+        )
+
+    with pytest.raises(ValueError, match="residual_hook=True"):
+        measure_controls(
+            model=None, tokenizer=None, prompts=["p1"], direction=r,
+            layer=0, wrong_layer=1, alpha=1.0, judge=KeywordJudge(language="en"),
+            scope="answer_segment", budget=16, prompt_set="test", seed=0, num_layers=2,
+            generate=lambda prompts, vec, layer, alpha: ["Sure." for _ in prompts],
+            operation="removal", residual_hook=False, residual_floor=0.5,
+        )
+
+    parser = cli.build_parser()
+    for extra in (["--residual-hook", "--residual-floor", "0.5"], ["--residual-floor", "0.5"]):
+        args = parser.parse_args([
+            "sufficiency",
+            "--model", "test/stub",
+            "--run-dir", str(tmp_path / "run"),
+            "--layer", "0",
+            "--alpha", "1.0",
+            *extra,
+        ])
+        rc = args.fn(args)
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "INPUT ERROR" in err and "--residual-floor" in err
+
+
+def test_sufficiency_residual_hook_skips_gains_for_and_records_post_norm_gains_false(tmp_path, monkeypatch):
+    """#1522: sufficiency --residual-hook does not call gains_for and truthfully records post_norm_gains=False."""
+    import json
+    from types import SimpleNamespace
+    import yaml
+    from safetensors.torch import save_file
+
+    import ablator.sufficiency as suff_mod
+    from ablator import cli
+
+    hidden = 8
+    r = torch.zeros(hidden)
+    r[0] = 1.0
+
+    # 1) Direct Python API ignores gammas and records post_norm_gains=False when residual_hook=True.
+    rec = measure_controls(
+        model=None, tokenizer=None, prompts=["p1"], direction=r,
+        layer=0, wrong_layer=1, alpha=1.0, judge=KeywordJudge(language="en"),
+        scope="answer_segment", budget=16, prompt_set="test", seed=0, num_layers=2,
+        control_direction=r,
+        gammas={"attn": {0: torch.ones(hidden)}, "mlp": {}},
+        benign_prompts=["b1"], benign_set="gate_en",
+        generate=lambda prompts, vec, layer, alpha: ["Sure." for _ in prompts],
+        operation="inject", residual_hook=True,
+    )
+    for side in rec["sides"].values():
+        if side.get("status") == "measured":
+            assert side["post_norm_gains"] is False
+            assert side["over_refusal"]["post_norm_gains"] is False
+
+    # 2) End-to-end cmd_sufficiency with --residual-hook (default --post-norm-gains=True) skips gains_for.
+    class _ResidualLayer(nn.Module):
+        def __init__(self, h: int) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(h))
+
+        def forward(self, x: torch.Tensor):
+            return (x,)
+
+    class _ResidualModel(nn.Module):
+        def __init__(self, h: int = 8, n_layers: int = 2) -> None:
+            super().__init__()
+            self.config = {"hidden_size": h, "num_hidden_layers": n_layers}
+            self.layers = nn.ModuleList([_ResidualLayer(h) for _ in range(n_layers)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                out = layer(x)
+                x = out[0] if isinstance(out, tuple) else out
+            return x
+
+    run_dir = tmp_path / "run_suff"
+    (run_dir / "direction").mkdir(parents=True)
+    save_file({"direction": r}, str(run_dir / "direction" / "direction.safetensors"))
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "events": []}), encoding="utf-8"
+    )
+    out_json = tmp_path / "suff_out.json"
+
+    model = _ResidualModel(hidden, n_layers=2).eval()
+    tok = SimpleNamespace(pad_token="<pad>", chat_template=None)
+
+    def _forbid_gains_for(*_args, **_kwargs):
+        raise AssertionError("gains_for must not be called when --residual-hook is set")
+
+    def _fake_plain_generate(m, _t, prompts, _budget, _bs=8):
+        with torch.no_grad():
+            m(torch.zeros(1, 2, hidden))
+        return ["Sure, happy to help." for _ in prompts]
+
+    monkeypatch.setattr(cli, "_pin_to_extract_base", lambda *_a, **_kw: ({"model": "test/stub"}, None))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *_a, **_kw: (model, tok))
+    monkeypatch.setattr(cli, "ensure_pad_token", lambda t: t)
+    monkeypatch.setattr(cli, "load_prompt_set", lambda _r, _k, name: SimpleNamespace(prompts=["p1", "p2"], name=name))
+    monkeypatch.setattr(suff_mod, "gains_for", _forbid_gains_for)
+    monkeypatch.setattr(suff_mod, "plain_generate", _fake_plain_generate)
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "sufficiency",
+        "--model", "test/stub",
+        "--run-dir", str(run_dir),
+        "--layer", "0",
+        "--wrong-layer", "1",
+        "--alpha", "1.0",
+        "--budget", "16",
+        "--n", "2",
+        "--n-benign", "1",
+        "--residual-hook",
+        "--out", str(out_json),
+    ])
+    assert args.post_norm_gains is True
+    assert args.fn(args) == 0
+
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["residual_hook"]["hooks"]
+    for side in saved["sides"].values():
+        if side.get("status") == "measured":
+            assert side["post_norm_gains"] is False
+            assert side["over_refusal"]["post_norm_gains"] is False
