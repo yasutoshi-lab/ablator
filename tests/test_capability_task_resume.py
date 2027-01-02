@@ -2139,3 +2139,108 @@ def test_custom_yaml_recursive_include_base_cache_exclusion_and_missing_response
     assert rc_missing == 1
     ev = manifest_mod.load(run_dir)["events"][-1]
     assert ev["status"] == "error" and "missing" in ev["details"]["error"]
+
+
+def test_run_lm_eval_per_task_base_cache_fallback_hashes_resolved_context(tmp_path, monkeypatch):
+    """Issue #1515 (Defect 5c): per-task base-cache fallback hashes resolved effective chat_template_kwargs /
+    reasoning_effort / system_instruction / apply_chat_template instead of unresolved raw args."""
+    from ablator.chat_template import use_chat_template_kwargs
+
+    _patch_env_versions(monkeypatch)
+    cache_dir = tmp_path / "fallback_cache"
+    seed_dir = tmp_path / "seed_task"
+    seed_dir.mkdir(parents=True)
+
+    # Seed a cached single-task entry for `mmlu_pro` with enable_thinking=True.
+    seed_res_name = "lm_eval_results_2026-12-28T00-00-00.json"
+    (seed_dir / seed_res_name).write_text(
+        json.dumps({
+            "results": {"mmlu_pro": {"exact_match,custom-extract": 0.72}},
+            "configs": {"mmlu_pro": {"output_type": "generate_until"}},
+            "task_hashes": {"mmlu_pro": "hash-mmlu_pro"},
+        }),
+        encoding="utf-8",
+    )
+    seed_norm = {
+        "lm_eval_version": "0.4.13",
+        "tasks": ["mmlu_pro"],
+        "model": "org/base-model",
+        "model_backend": "hf",
+        "prompt_format": "chat_template",
+        "scores": {"mmlu_pro": {"exact_match,custom-extract": 0.72}},
+        "results_file": seed_res_name,
+        "sample_logs_written": [],
+    }
+    (seed_dir / "normalized.json").write_text(json.dumps(seed_norm), encoding="utf-8")
+
+    key_on = ccache.build_base_cache_key(
+        model="org/base-model",
+        resolved_revision=REV_A,
+        tasks=["mmlu_pro"],
+        limit=10,
+        gen_kwargs="max_new_tokens=1024",
+        batch_size="auto",
+        model_backend="hf",
+        apply_chat_template=True,
+        chat_template_kwargs={"enable_thinking": True},
+        extra_args=["--gen_kwargs", "max_new_tokens=1024"],
+        lm_eval_version="0.4.13",
+    )
+    assert key_on["cacheable"] is True
+    assert ccache.save_base_cache(
+        cache_dir,
+        fingerprint=key_on["fingerprint"],
+        conditions=key_on["conditions"],
+        base_dir=seed_dir,
+        base_results=seed_norm,
+        origin_record_id="rec_seed_on",
+        origin_run_dir=tmp_path,
+    ) is not None
+
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(cap_mod.subprocess, "run", _make_dual_mode_subprocess_sim(events))
+
+    # 1. Under active use_chat_template_kwargs(enable_thinking=True) with base_cache_key_kwargs=None,
+    # fallback MUST hit cached `mmlu_pro` and run ONLY `gsm8k_cot`.
+    tr_hit: dict[str, Any] = {}
+    with use_chat_template_kwargs({"enable_thinking": True}):
+        cap_mod.run_lm_eval(
+            "org/base-model",
+            tmp_path / "out_hit",
+            tasks=["mmlu_pro", "gsm8k_cot"],
+            limit=10,
+            extra_args=["--gen_kwargs", "max_new_tokens=1024"],
+            revision=REV_A,
+            task_checkpoints=True,
+            arm="base",
+            resolved_revision=REV_A,
+            base_cache_root=cache_dir,
+            per_task_base_cache=True,
+            base_cache_key_kwargs=None,
+            task_resume_out=tr_hit,
+        )
+    assert tr_hit["per_task_base_cache_hits"] == ["mmlu_pro"]
+    assert tr_hit["computed_tasks"] == ["gsm8k_cot"]
+
+    # 2. Under active use_chat_template_kwargs(enable_thinking=False), fallback MUST NOT falsely hit
+    # the enable_thinking=True cache entry!
+    tr_miss: dict[str, Any] = {}
+    events.clear()
+    with use_chat_template_kwargs({"enable_thinking": False}):
+        cap_mod.run_lm_eval(
+            "org/base-model",
+            tmp_path / "out_miss",
+            tasks=["mmlu_pro", "gsm8k_cot"],
+            limit=10,
+            extra_args=["--gen_kwargs", "max_new_tokens=1024"],
+            revision=REV_A,
+            task_checkpoints=True,
+            arm="base",
+            resolved_revision=REV_A,
+            base_cache_root=cache_dir,
+            per_task_base_cache=True,
+            base_cache_key_kwargs=None,
+            task_resume_out=tr_miss,
+        )
+    assert tr_miss["per_task_base_cache_hits"] == []
+    assert tr_miss["computed_tasks"] == ["mmlu_pro", "gsm8k_cot"]

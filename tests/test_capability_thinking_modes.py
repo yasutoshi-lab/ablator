@@ -1180,3 +1180,341 @@ def test_cli_dual_mode_preserves_one_sided_wildcard_task_as_incomplete(tmp_path,
     assert payload["by_mode"]["off"]["gate"]["verdict"] == "incomplete"
     assert payload["gate"]["verdict"] == "incomplete"
     assert payload["gate"]["passed"] is None
+
+
+def test_measurability_vram_cleanup_wilson_ci_and_harmony_empty_analysis(tmp_path, monkeypatch):
+    """Issue #1515 (Defects 4a/4b/4c): probe VRAM cleanup, Wilson CI on non-HARNESS_FIELDS tasks,
+    and Harmony empty analysis rejection."""
+    import gc
+    import types
+    import weakref
+
+    import torch
+
+    from ablator import dequantize as deq_mod, provenance as prov_mod
+    from ablator.evaluate import measurability as meas_mod
+
+    # 4c: Empty Harmony analysis block followed by <|end|><|start|>assistant must return False!
+    empty_harmony = "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>42"
+    ws_harmony = "<|channel|>analysis<|message|>   \n\t <|end|><|start|>assistant<|channel|>final<|message|>42"
+    valid_harmony = "<|channel|>analysis<|message|>Step 1: 2+2=4<|end|><|start|>assistant<|channel|>final<|message|>4<|return|>"
+    assert meas_mod.has_paired_think_tags(empty_harmony) is False
+    assert meas_mod.has_paired_think_tags(ws_harmony) is False
+    assert meas_mod.has_paired_think_tags(valid_harmony) is True
+
+    # 4b: evaluate_base_scores derives (field, filt) from score key for tasks outside HARNESS_FIELDS.
+    base_dir = tmp_path / "base_wilson"
+    base_dir.mkdir()
+    (base_dir / "lm_eval_results_2026-12-20T00-00-00.json").write_text(
+        json.dumps({
+            "results": {
+                "humaneval": {"pass@1,create_test": 0.60},
+                "arc_challenge": {"acc_norm,none": 0.55},
+            }
+        }),
+        encoding="utf-8",
+    )
+    (base_dir / "samples_humaneval_2026-12-20T00-00-00.jsonl").write_text(
+        "\n".join(
+            json.dumps({"doc_id": i, "filter": "create_test", "pass@1": 1.0 if i < 12 else 0.0})
+            for i in range(20)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (base_dir / "samples_arc_challenge_2026-12-20T00-00-00.jsonl").write_text(
+        "\n".join(
+            json.dumps({"doc_id": i, "filter": "none", "acc_norm": 1.0 if i < 11 else 0.0})
+            for i in range(20)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    base_results = {
+        "scores": {
+            "humaneval": {"pass@1,create_test": 0.60},
+            "arc_challenge": {"acc_norm,none": 0.55},
+        }
+    }
+    scored = meas_mod.evaluate_base_scores(base_results, ["humaneval", "arc_challenge"], base_dir=base_dir)
+    assert scored["humaneval"]["ci_method"] == "wilson_ci"
+    assert scored["humaneval"]["n_items"] == 20
+    assert scored["arc_challenge"]["ci_method"] == "wilson_ci"
+    assert scored["arc_challenge"]["n_items"] == 20
+
+    # 4a: default_thinking_probe_generator releases model & calls gc.collect / torch.cuda.empty_cache in finally.
+    empty_cache_calls: list[str] = []
+    gc_calls: list[str] = []
+    live_refs: list[weakref.ref[Any]] = []
+    should_fail = {"flag": False}
+
+    class _FakeModel:
+        def __init__(self):
+            self.config = types.SimpleNamespace(_commit_hash="a" * 40)
+
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            if should_fail["flag"]:
+                raise RuntimeError("simulated probe generate crash")
+            inp = kwargs["input_ids"]
+            return torch.cat([inp, torch.tensor([[2, 3]], dtype=inp.dtype)], dim=1)
+
+    class _FakeTok:
+        eos_token_id = 3
+        pad_token_id = 0
+        chat_template = None
+
+        def __call__(self, prompt, **kwargs):
+            class _Batch(dict):
+                def to(self, _dev):
+                    return self
+
+            return _Batch({"input_ids": torch.tensor([[1, 2]])})
+
+        def batch_decode(self, ids, **kwargs):
+            return ["<think>ok</think>42"]
+
+    class _FakeAutoCls:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            mdl = _FakeModel()
+            live_refs.append(weakref.ref(mdl))
+            return mdl
+
+    monkeypatch.setattr(prov_mod, "load_tokenizer", lambda *a, **kw: _FakeTok())
+    monkeypatch.setattr(prov_mod, "_auto_model_loader_and_config_for_path", lambda *a, **kw: (_FakeAutoCls, None, None))
+    monkeypatch.setattr(prov_mod, "real_device", lambda _m: torch.device("cpu"))
+    monkeypatch.setattr(deq_mod, "prepare_quantization_for_load", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(deq_mod, "finalize_loaded_model_quantization", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append("cleared"))
+    orig_gc_collect = gc.collect
+    monkeypatch.setattr(gc, "collect", lambda *a, **kw: (gc_calls.append("gc"), orig_gc_collect(*a, **kw))[1])
+
+    gen_fn = meas_mod.default_thinking_probe_generator("org/m", device="cpu")
+    samples = gen_fn(["2+2?"], 16)
+    assert len(samples) == 1
+    assert len(empty_cache_calls) == 1 and len(gc_calls) >= 1
+    assert live_refs[-1]() is None
+
+    should_fail["flag"] = True
+    with pytest.raises(RuntimeError, match="simulated probe generate crash"):
+        gen_fn(["2+2?"], 16)
+    assert len(empty_cache_calls) == 2
+    assert live_refs[-1]() is None
+
+
+def test_report_measurability_section_reads_capability_by_thinking_mode(tmp_path):
+    """Issue #1515 (Defect 4d): format_measurability_section renders capability_by_thinking_mode measurability."""
+    meas_off = {
+        "context_length": {"available": 8192, "source": "eval_profile"},
+        "tasks": {
+            "gsm8k": {"status": "measurable", "base_score": 0.80, "effective_floor": 0.05, "reason": "ok"},
+            "ruler_qa_hotpot": {
+                "status": "unmeasurable",
+                "category": "context_length",
+                "exclude_from_gate": True,
+                "reason": "requires 32,768 > 8,192",
+            },
+        },
+        "measurable_tasks": ["gsm8k"],
+        "excluded_context_tasks": ["ruler_qa_hotpot"],
+        "excluded_floor_tasks": [],
+        "auxiliary_tasks": [],
+    }
+    tm_payload = {
+        "thinking_modes": ["off", "on"],
+        "by_mode": {
+            "off": {"measurability": meas_off},
+            "on": {"measurability": {**meas_off, "thinking_on": {"skip_thinking_on_both_sides": False, "paired_think_tag_rate": 1.0, "completion_rate": 1.0, "degeneration_rate": 0.0}}},
+        },
+    }
+    lines = report.format_measurability_section(
+        tmp_path, evals={"capability.capability_by_thinking_mode": tm_payload},
+    )
+    rendered = "\n".join(lines)
+    assert "## Pre-evaluation measurability (issue #923)" in rendered
+    assert "### Thinking mode: `off`" in rendered
+    assert "### Thinking mode: `on`" in rendered
+    assert "ruler_qa_hotpot" in rendered
+
+    # Also falls back cleanly when only top-level or loglikelihood measurability is populated.
+    top_only = report.format_measurability_section(
+        tmp_path,
+        evals={"capability.capability_by_thinking_mode": {"by_mode": {}, "measurability": meas_off}},
+    )
+    assert "ruler_qa_hotpot" in "\n".join(top_only)
+
+
+def test_cli_thinking_probe_max_tokens_dual_mode_eval_profile_ctx_and_vllm_ll(tmp_path, monkeypatch):
+    """Issue #1515 (Defects 4d & 5b): --thinking-probe-max-tokens on capability, eval-profile context_length
+    pre-filter + ctx_excluded preservation when not gen_tasks, and dual-mode + eval-profile + vllm loglikelihood."""
+    from ablator import backend as backend_mod
+    from ablator.evaluate import measurability as meas_mod
+
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, _ = _setup_run_dir(tmp_path, model="org/model-test")
+
+    # 1. --thinking-probe-max-tokens matches a preloaded measurability.json created with a non-default probe cap!
+    probe_max_seen: list[int] = []
+    pre_meas_path = tmp_path / "measurability_custom_cap.json"
+    pre_probe = meas_mod.run_thinking_probe(
+        generator=lambda prompts, cap: [
+            meas_mod.ThinkingProbeSample(prompt=p, text="<think>step</think>answer", completed=True, tokens_generated=20)
+            for p in prompts
+        ],
+        max_new_tokens=777,
+    )
+    pre_probe["eval_generation_budget"] = 1024
+    pre_probe["probe_sampling"] = meas_mod.probe_sampling_signature(gen_kwargs="max_new_tokens=1024")
+    pre_probe["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
+        chat_template_kwargs={"enable_thinking": True}
+    )
+    pre_probe["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
+        apply_chat_template=True, chat_template_kwargs={"enable_thinking": True}
+    )
+    pre_meas_rec = meas_mod.build_measurability_record(
+        model="org/model-test",
+        revision="abc123",
+        requested_tasks=["gsm8k"],
+        runnable_tasks=["gsm8k"],
+        available_context_length=32768,
+        available_context_source="explicit",
+        task_results={},
+        thinking_on=pre_probe,
+    )
+    pre_meas_path.write_text(json.dumps(pre_meas_rec), encoding="utf-8")
+
+    monkeypatch.setattr(
+        meas_mod,
+        "default_thinking_probe_generator",
+        lambda *a, **kw: (
+            lambda prompts, cap: (
+                probe_max_seen.append(cap),
+                [
+                    meas_mod.ThinkingProbeSample(
+                        prompt=p, text="<think>step</think>answer", completed=True, tokens_generated=20,
+                    )
+                    for p in prompts
+                ],
+            )[1]
+        ),
+    )
+    monkeypatch.setattr(
+        cap_mod,
+        "run_lm_eval",
+        lambda model_path, out_dir, **kw: _write_fake_lm_eval_output(
+            out_dir, tasks=list(kw["tasks"]), scores_by_task={t: 0.85 for t in kw["tasks"]},
+            chat_template_kwargs=kw.get("chat_template_kwargs"), apply_chat_template=True,
+            thinking_mode=kw.get("thinking_mode"),
+        ),
+    )
+    rc_reuse = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-modes", "on", "--measurability-file", str(pre_meas_path),
+        "--thinking-probe-max-tokens", "777", "--check-measurability", "--no-base-cache",
+    ])
+    assert rc_reuse == 0
+    # Matched the preloaded 777-token probe without reprobing!
+    assert probe_max_seen == []
+
+    # Direct probing with --thinking-probe-max-tokens forwards the custom token cap to run_thinking_probe.
+    rc_direct = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-modes", "on", "--probe-thinking",
+        "--thinking-probe-max-tokens", "666", "--no-base-cache",
+    ])
+    assert rc_direct == 0
+    assert probe_max_seen == [666]
+
+    # 2. Dual thinking-mode with --eval-profile propagates context_length to measurability pre-filter AND
+    # preserves ctx_excluded when not gen_tasks (only mmlu remains) AND succeeds on --backend vllm without
+    # explicit max_new_tokens in --gen-kwargs!
+    profile_path = tmp_path / "compact_profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump({
+            "name": "compact-8k",
+            "context_length": 8192,
+            "max_new_tokens": 2048,
+            "sampling": {
+                "thinking_on": {"temperature": 0.6, "top_p": 0.95},
+                "thinking_off": {"temperature": 0.2, "top_p": 0.8},
+            },
+            "thinking_toggle": {
+                "thinking_on": {"enable_thinking": True},
+                "thinking_off": {"enable_thinking": False},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    run_dir2, _ = _setup_run_dir(tmp_path / "r2", model="org/model-test")
+    derive_calls: list[dict[str, Any]] = []
+    lm_calls: list[dict[str, Any]] = []
+
+    def fake_derive(req_backend, model, budget, **kw):
+        derive_calls.append({"backend": req_backend, "budget": budget, **kw})
+        max_len = min(int(budget) + int(kw.get("prompt_room") or 2048), int(kw.get("native_context") or 8192))
+        return {
+            "backend": "vllm",
+            "chosen": {
+                "settings": {
+                    "max_model_len": max_len,
+                    "tensor_parallel_size": 1,
+                    "gpu_memory_utilization": 0.8,
+                    "enable_prefix_caching": False,
+                }
+            },
+        }
+
+    def fake_harness_args(decision, model, revision=None):
+        st = decision["chosen"]["settings"]
+        return f"pretrained={model},dtype=bfloat16,max_model_len={st['max_model_len']},enable_prefix_caching=False", "vllm"
+
+    def fake_run_lm_eval_vllm(model_path, out_dir, **kw):
+        lm_calls.append({"model_path": model_path, **kw})
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=list(kw["tasks"]), scores_by_task={t: 0.78 for t in kw["tasks"]},
+            eval_profile=kw.get("eval_profile"),
+        )
+
+    monkeypatch.setattr(backend_mod, "supported_context", lambda model, rev=None: (32768, "fake config"))
+    monkeypatch.setattr(backend_mod, "derive_settings", fake_derive)
+    monkeypatch.setattr(backend_mod, "harness_args", fake_harness_args)
+    monkeypatch.setattr(backend_mod, "child_mapping", lambda lc, st: (None, None))
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval_vllm)
+
+    rc_vllm_ll = cli.main([
+        "capability", "--run-dir", str(run_dir2), "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "mmlu,nolima",
+        "--thinking-modes", "off,on",
+        "--eval-profile", str(profile_path),
+        "--backend", "vllm",
+        "--gen-kwargs", "presence_penalty=0",
+        "--check-measurability",
+        "--no-base-cache",
+    ])
+    assert rc_vllm_ll == 0
+    # nolima (needs 32768 > profile 8192, even though native_context is 32768!) was excluded before lm-eval; only mmlu ran!
+    assert lm_calls and all(c["tasks"] == ["mmlu"] for c in lm_calls)
+    assert derive_calls[0]["budget"] == 2048
+    assert derive_calls[0]["native_context"] == 8192
+    assert "max_model_len=8192" in str(lm_calls[0]["model_args"])
+    assert lm_calls[0]["eval_profile"]["values"]["context_length"] == 8192
+
+    tm_payload = json.loads((run_dir2 / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    assert tm_payload["generation_tasks"] == []
+    assert tm_payload["loglikelihood_tasks"] == ["mmlu"]
+    for mode in ("off", "on"):
+        m_rec = tm_payload["by_mode"][mode]
+        assert m_rec["status"] == "no_generation_tasks"
+        assert "nolima" in m_rec["measurability"]["excluded_context_tasks"]
+        assert m_rec["measurability"]["context_length"]["available"] == 8192

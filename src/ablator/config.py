@@ -109,11 +109,21 @@ def _gen_kwargs_items(text: str) -> list[str]:
 
 
 def _gen_kwargs_json(text: str) -> dict[str, Any] | None:
-    """The JSON object the harness CLI reads when the first token is one (`MergeDictAction` tries `values[0]` as
-    JSON and, when it is an object, reads it and passes over the other tokens), or None (PR #449 review round 8)."""
+    """The JSON object the harness CLI reads when the text is a JSON object (including whitespace) or when the first
+    token is one (`MergeDictAction` tries `values[0]` as JSON and, when it is an object, reads it and passes over the
+    other tokens), or None (PR #449 review round 8, issue #1515)."""
     import json
 
-    tokens = str(text).split()
+    raw = str(text).strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    tokens = raw.split()
     if not tokens:
         return None
     try:
@@ -412,13 +422,22 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     # names a task that ran under its own cap (PR #628 review rounds 9 and 12). No task lm-eval 0.4.13 ships names it.
     top = "max_gen_toks"
     text = " ".join(tokens)
-    as_json = _gen_kwargs_json(text)
+    as_json: dict[str, Any] | None = None
+    if tokens:
+        try:
+            first = json.loads(str(tokens[0]))
+        except ValueError:
+            first = None
+        if isinstance(first, dict):
+            as_json = first
+    if as_json is None:
+        as_json = _gen_kwargs_json(text)
     # Renamed to one key, aliases named with different values would leave the last one standing in place of the one
     # the backend keeps by its own order, so such a config is refused before the harness runs (PR #628 review round
     # 11), as `generation_budget` refuses it.
     # The values are compared as `generation_budget` reads them: a key named twice keeps its last value, as the
     # harness reads it, and `0x400` is the same cap as `1024` (PR #628 review rounds 13 and 15).
-    parsed = parse_gen_kwargs(text)
+    parsed = dict(as_json) if as_json is not None else parse_gen_kwargs(text)
     named = {key: parsed[key] for key in BUDGET_KEYS if key in parsed}
     if len({repr(value) for value in named.values()}) > 1:
         raise ValueError(f"the gen kwargs {text!r} name the cap under several keys with different values {named}; "
