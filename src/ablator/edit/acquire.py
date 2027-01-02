@@ -77,6 +77,8 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
     """The direction the edit reads, and the record that says how it was taken (issue #140)."""
     if mode not in ACQUISITIONS:
         raise ValueError(f"Unknown direction acquisition: {mode} (the run reads {', '.join(ACQUISITIONS)})")
+    if not torch.isfinite(stack).all():
+        raise ValueError(f"direction stack contains non-finite values (mode={mode!r})")
 
     rows = int(stack.shape[0]) if stack.dim() >= 2 else 1
     record: dict = {"mode": mode, "named_by": named_by, "rows_in_the_stack": rows,
@@ -86,9 +88,23 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
 
     # A basis of rank k can hold as many rows as the model has layers by coincidence; what makes a row a layer's
     # own direction is that the extraction stored it as a row per layer, not that the counts match (issue #140).
-    per_layer_stack = stored_as == "per_layer_stack" and layer_count is not None and rows >= layer_count + 1
+    per_layer_stack = (
+        stack.dim() == 2
+        and stored_as == "per_layer_stack"
+        and layer_count is not None
+        and not isinstance(layer_count, bool)
+        and int(layer_count) > 0
+        and rows >= int(layer_count) + 1
+    )
 
     if mode == "single_layer":
+        if layer is not None:
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                raise ValueError(f"layer must be a non-negative integer, got {layer!r}")
+            if int(layer) < 0:
+                raise ValueError(
+                    f"layer must be >= 0 (row >= 1; row 0 is the embedding row), got layer={layer!r}"
+                )
         if not per_layer_stack:
             # A stored direction with fewer rows than the model has layers is the span the run stored, not one row
             # per layer. The mode reads the span as it is; a layer number names no row of it (issue #140).
@@ -100,12 +116,19 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
             return None, {**record, "read": None,
                           "not_read": "the caller named no layer, so no row of the stack is the direction"}
         row = int(layer) + 1
+        if row < 1:
+            raise ValueError(
+                f"layer must be >= 0 (row >= 1; row 0 is the embedding row), got layer={layer!r}"
+            )
         if row >= rows:
             return None, {**record, "read": None,
                           "not_read": f"the stack holds {rows} rows, so layer {layer} has no row {row}"}
-        return stack[row: row + 1], {**record, "read": [row],
-                                     "read_named_by": "the row the layer the caller named puts, one past the "
-                                                      "embedding row"}
+        selected = stack[row: row + 1]
+        if not torch.isfinite(selected).all():
+            raise ValueError(f"selected direction row {row} (layer {layer}) contains non-finite values")
+        return selected, {**record, "read": [row],
+                          "read_named_by": "the row the layer the caller named puts, one past the "
+                                           "embedding row"}
 
     if mode == "per_layer":
         if stack.dim() != 2:
@@ -139,6 +162,8 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         out = stack.to(out_dtype).clone()
         for k, vec in accumulated.items():
             out[k + 1] = vec
+        if not torch.isfinite(out).all():
+            raise ValueError("momentum-accumulated direction stack contains non-finite values")
         return out, {
             **record,
             "read": "every row",
@@ -152,6 +177,33 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         }
 
     # interpolated: the position is a point between two rows, so the direction is the mix the weights put.
+    if index is not None and (
+        isinstance(index, bool) or not isinstance(index, (int, float)) or not math.isfinite(float(index))
+    ):
+        raise ValueError(f"interpolated index must be a finite number, got {index!r}")
+    if stack.dim() != 2:
+        return None, {
+            **record,
+            "read": None,
+            "not_read": (
+                f"interpolated direction acquisition requires a 2D per_layer_stack tensor, got {stack.dim()}D "
+                f"shape {tuple(stack.shape)}"
+            ),
+        }
+    if not per_layer_stack:
+        kind_desc = (
+            f"as a span ({stored_as})"
+            if stored_as != "per_layer_stack"
+            else "without a full per_layer_stack layout"
+        )
+        return None, {
+            **record,
+            "read": None,
+            "not_read": (
+                f"the stored direction holds {rows} rows {kind_desc}, not a per_layer_stack of "
+                f"{layer_count} layers, so interpolated cannot mix layer rows (issue #140)"
+            ),
+        }
     if index is None:
         return None, {**record, "read": None,
                       "not_read": "the caller named no position, so the run read no point between two rows"}
@@ -175,6 +227,8 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
                                   "has nothing to read on that side"}
 
     mixed = weight_low * stack[low] + share_above * stack[high] if low != high else stack[low]
+    if not torch.isfinite(mixed).all():
+        raise ValueError(f"interpolated direction at position {index} contains non-finite values")
     return mixed, {
         **record,
         "read": [low, high] if low != high else [low],

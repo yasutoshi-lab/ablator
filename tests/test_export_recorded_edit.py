@@ -379,6 +379,62 @@ def test_replay_direction_acquisition_fails_closed_on_malformed_and_oob(bad_acq)
     assert torch.equal(out, stack)
 
 
+def test_acquire_rejects_negative_layer_and_invalid_interpolated_stacks():
+    """Issue #1519 (Defect 1): acquire() returns not_read on incompatible interpolated stacks (matching
+    per_layer/momentum) while raising ValueError on corrupt/invalid inputs."""
+    from ablator.edit.acquire import acquire
+
+    num_layers, hidden = 3, 8
+    stack = _make_per_layer_stack(num_layers, hidden)
+
+    # single_layer rejects negative and bool layer indices with ValueError (never returns row 0 or empty slice).
+    for bad_layer in (-1, -2, True, False):
+        with pytest.raises(ValueError, match="layer"):
+            acquire(stack, "single_layer", layer=bad_layer, layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="layer"):
+            acquire(stack, "single_layer", layer=bad_layer)
+
+    # Unknown mode still raises ValueError.
+    with pytest.raises(ValueError, match="Unknown direction acquisition"):
+        acquire(stack, "not_a_mode", layer_count=num_layers, stored_as="per_layer_stack")
+
+    # Incompatible stack shapes/kinds return (None, rec) with read=None and not_read populated,
+    # matching per_layer and momentum so shape search can record an unreadable trial and continue.
+    incompatible_cases = [
+        (stack, num_layers, "basis", "per_layer_stack"),
+        (stack[:2], num_layers, "per_layer_stack", "per_layer_stack"),
+        (stack, None, "per_layer_stack", "per_layer_stack"),
+        (torch.ones(hidden), num_layers, "per_layer_stack", "2D"),
+        (torch.ones(num_layers + 1, 2, hidden), num_layers, "per_layer_stack", "2D"),
+    ]
+    for tensor, lc, kind, expected_substr in incompatible_cases:
+        acq_i, rec_i = acquire(tensor, "interpolated", index=1.5, layer_count=lc, stored_as=kind)
+        assert acq_i is None and rec_i["read"] is None and expected_substr in rec_i["not_read"]
+        for other_mode in ("per_layer", "momentum"):
+            acq_o, rec_o = acquire(tensor, other_mode, layer_count=lc, stored_as=kind)
+            assert acq_o is None and rec_o["read"] is None and rec_o.get("not_read")
+
+    # Non-finite or bool index in interpolated still raises ValueError.
+    for bad_index in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="finite"):
+            acquire(stack, "interpolated", index=bad_index, layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="finite"):
+            acquire(stack, "interpolated", index=bad_index, layer_count=num_layers, stored_as="basis")
+
+    # Non-finite stacks raise ValueError across every mode.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_stack = stack.clone()
+        bad_stack[1, 0] = bad_val
+        with pytest.raises(ValueError, match="non-finite"):
+            acquire(bad_stack, "interpolated", index=1.5, layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="non-finite"):
+            acquire(bad_stack, "single_layer", layer=0, layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="non-finite"):
+            acquire(bad_stack, "per_layer", layer_count=num_layers, stored_as="per_layer_stack")
+        with pytest.raises(ValueError, match="non-finite"):
+            acquire(bad_stack, "momentum", layer_count=num_layers, stored_as="per_layer_stack")
+
+
 def test_reproduced_recorded_edit_fail_closed_for_direction_acquisition():
     """Issue #1497: reproduced_recorded_edit fails closed when non-identity direction_acquisition was not
     replayed, while preserving backward compatibility for legacy / no-op manifests."""

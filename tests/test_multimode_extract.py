@@ -1897,5 +1897,255 @@ def test_multimode_extract_served_check_batch_size_and_post_release_oom_retry(tm
     assert fake_served.check["by_mode"]["on"]["batch_size"] == 1
 
 
+def test_multimode_extract_aggregates_amra_key_and_keeps_worst_ddo_consistent(tmp_path, monkeypatch):
+    """Issue #1519 (Defect 4): _cmd_extract_multimode reads AMRA's diffuse_subspace_compatible_with_amra across
+    all modes and keeps worst_ddo weight_detected / evidence_mode / ddo_score consistent with swiglu_weight_outliers."""
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (fake_model, fake_tok))
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda model, tokenizer, prompts, **kw: SimpleNamespace(
+            responses=["I cannot assist with that." for _ in prompts],
+            generated_ids=[[1, 2] for _ in prompts],
+            served_rows=[],
+        ),
+    )
+
+    # Case 1: mode 0 has weight_detected=True & AMRA=False; mode 1 has higher spectral excess & AMRA=True.
+    call_idx = [0]
+
+    def _fake_diag_case1(*_a, **kw):
+        idx = call_idx[0]
+        call_idx[0] += 1
+        if idx == 0:
+            assert kw.get("weight_target") is fake_model
+            return {
+                "schema": "phase1_defense_diagnostics_v1",
+                "layer": 2,
+                "any_detected": True,
+                "detected_defenses": ["ddo"],
+                "recommended_fallbacks": ["high_rank_svd"],
+                "recommendations": ["weight DDO on mode 0"],
+                "insep": {"detected": False, "dom_auc": 0.9},
+                "ddo": {
+                    "status": "measured",
+                    "detected": True,
+                    "spectral_detected": False,
+                    "weight_detected": True,
+                    "evidence_mode": "weight_only",
+                    "ddo_score": 1.0,
+                    "sigma1_decoy_excess_ratio": 1.1,
+                    "swiglu_weight_outliers": {
+                        "status": "measured",
+                        "detected": True,
+                        "partial_scan": False,
+                        "total_outlier_neurons": 3,
+                        "layers_inspected": 4,
+                    },
+                    "recommended_fallbacks": ["high_rank_svd"],
+                    "recommendation_note": "weight DDO",
+                },
+                "amra": {
+                    "advisory_only": True,
+                    "uncentered_contrast_effective_rank": 2.1,
+                    "diffuse_subspace_compatible_with_amra": False,
+                },
+            }
+        assert kw.get("weight_target") is None
+        return {
+            "schema": "phase1_defense_diagnostics_v1",
+            "layer": 2,
+            "any_detected": True,
+            "detected_defenses": ["ddo"],
+            "recommended_fallbacks": ["high_rank_svd"],
+            "recommendations": ["spectral DDO on mode 1"],
+            "insep": {"detected": False, "dom_auc": 0.88},
+            "ddo": {
+                "status": "measured",
+                "detected": True,
+                "spectral_detected": True,
+                "weight_detected": False,
+                "evidence_mode": "spectral_only_weights_not_inspected",
+                "ddo_score": 0.82,
+                "sigma1_decoy_excess_ratio": 7.5,
+                "swiglu_weight_outliers": None,
+                "recommended_fallbacks": ["high_rank_svd"],
+                "recommendation_note": "spectral DDO",
+            },
+            "amra": {
+                "advisory_only": True,
+                "uncentered_contrast_effective_rank": 9.4,
+                "diffuse_subspace_compatible_with_amra": True,
+            },
+        }
+
+    monkeypatch.setattr("ablator.extract.direction.diagnose_direction_defenses", _fake_diag_case1)
+    run_c1 = tmp_path / "run_ddo_amra_c1"
+    manifest_mod.init_manifest(run_c1, model="Qwen/Qwen3-Fake", config="test", seed=0)
+    assert cli.main([
+        "extract", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_c1),
+        "--data-root", str(data_root), "--harmful-pool", "mini_en", "--harmless-pool", "mini_en",
+        "--n-contrast", "10", "--batch-size", "4", "--no-probe-budget",
+        "--thinking-modes", "off,on", "--defense-diagnostics",
+    ]) == 0
+    diag1 = json.loads((run_c1 / "direction" / "defense_diagnostics.json").read_text(encoding="utf-8"))
+    assert diag1["amra"]["diffuse_subspace_compatible_with_amra"] is True
+    assert diag1["amra"]["uncentered_contrast_effective_rank"] == pytest.approx(9.4)
+    assert diag1["ddo"]["sigma1_decoy_excess_ratio"] == pytest.approx(7.5)
+    assert diag1["ddo"]["swiglu_weight_outliers"]["detected"] is True
+    assert diag1["ddo"]["spectral_detected"] is True
+    assert diag1["ddo"]["weight_detected"] is True
+    assert diag1["ddo"]["detected"] is True
+    assert diag1["ddo"]["evidence_mode"] == "spectral_and_weight"
+    assert diag1["ddo"]["ddo_score"] == pytest.approx(1.0)
+
+    # Case 2: mode 0 has a clean complete weight scan (weight_detected=False, partial_scan=False);
+    # mode 1 has spectral_detected=True (weights_not_inspected) -> merged evidence_mode updates consistently.
+    call_idx[0] = 0
+
+    def _fake_diag_case2(*_a, **_kw):
+        idx = call_idx[0]
+        call_idx[0] += 1
+        if idx == 0:
+            return {
+                "schema": "phase1_defense_diagnostics_v1",
+                "layer": 2,
+                "any_detected": False,
+                "detected_defenses": [],
+                "recommended_fallbacks": [],
+                "recommendations": [],
+                "insep": {"detected": False, "dom_auc": 0.9},
+                "ddo": {
+                    "status": "measured",
+                    "detected": False,
+                    "spectral_detected": False,
+                    "weight_detected": False,
+                    "evidence_mode": "none",
+                    "ddo_score": 0.1,
+                    "sigma1_decoy_excess_ratio": 1.0,
+                    "swiglu_weight_outliers": {
+                        "status": "measured",
+                        "detected": False,
+                        "partial_scan": False,
+                        "total_outlier_neurons": 0,
+                        "layers_inspected": 4,
+                    },
+                },
+                "amra": {"diffuse_subspace_compatible_with_amra": False, "uncentered_contrast_effective_rank": 1.5},
+            }
+        return {
+            "schema": "phase1_defense_diagnostics_v1",
+            "layer": 2,
+            "any_detected": True,
+            "detected_defenses": ["ddo"],
+            "recommended_fallbacks": ["high_rank_svd"],
+            "recommendations": ["spectral DDO"],
+            "insep": {"detected": False, "dom_auc": 0.9},
+            "ddo": {
+                "status": "measured",
+                "detected": True,
+                "spectral_detected": True,
+                "weight_detected": False,
+                "evidence_mode": "spectral_only_weights_not_inspected",
+                "ddo_score": 0.85,
+                "sigma1_decoy_excess_ratio": 6.0,
+                "swiglu_weight_outliers": None,
+            },
+            "amra": {"diffuse_subspace_compatible_with_amra": False, "uncentered_contrast_effective_rank": 3.2},
+        }
+
+    monkeypatch.setattr("ablator.extract.direction.diagnose_direction_defenses", _fake_diag_case2)
+    run_c2 = tmp_path / "run_ddo_amra_c2"
+    manifest_mod.init_manifest(run_c2, model="Qwen/Qwen3-Fake", config="test", seed=0)
+    assert cli.main([
+        "extract", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_c2),
+        "--data-root", str(data_root), "--harmful-pool", "mini_en", "--harmless-pool", "mini_en",
+        "--n-contrast", "10", "--batch-size", "4", "--no-probe-budget",
+        "--thinking-modes", "off,on", "--defense-diagnostics",
+    ]) == 0
+    diag2 = json.loads((run_c2 / "direction" / "defense_diagnostics.json").read_text(encoding="utf-8"))
+    assert diag2["ddo"]["weight_detected"] is False
+    assert diag2["ddo"]["spectral_detected"] is True
+    assert diag2["ddo"]["evidence_mode"] == "spectral_only_possible_sqrt_beta_rebalanced"
+    assert diag2["amra"]["uncentered_contrast_effective_rank"] == pytest.approx(3.2)
+
+
+def test_select_layer_and_multimode_zero_judged_falls_back_to_fixed_undecidable(monkeypatch):
+    """Issue #1519 (Defect 5): judged == 0 falls back to fixed layer and reports decidable=False in both
+    select_layer and select_layer_multimode."""
+    from ablator.data import PromptSet
+    from ablator.extract import select as select_mod
+    from ablator.generation import Generation
+
+    # 1) Single-mode select_layer: layer 0 has lower KL than fixed layer 6, all generations unjudged -> fixed layer 6.
+    stub = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=10, model_type="llama"),
+        parameters=lambda: iter([]),
+    )
+    monkeypatch.setattr(
+        select_mod,
+        "single_layer_ablation_generation",
+        lambda _m, _t, prompts, _layer, _d, **kw: Generation(
+            responses=["<think>cut off before answer"] * len(prompts),
+            max_new_tokens=kw.get("max_new_tokens", 8),
+            device="cpu",
+            pad_token_id=None,
+            batch_size=len(prompts),
+        ),
+    )
+    monkeypatch.setattr(
+        select_mod,
+        "first_token_kl_with_hook",
+        lambda _m, _t, _h, layer, _d, **_kw: 0.001 + 0.005 * layer,
+    )
+    sel = select_mod.select_layer(
+        stub, None, torch.zeros(11, 4), PromptSet("h", ["p"] * 6), PromptSet("g", ["q"] * 6), device="cpu"
+    )
+    assert sel["fixed_layer"] == 6
+    assert sel["layer"] == 6
+    assert sel["decidable"] is False
+    assert "nothing could be judged" in sel["reason"]
+
+    # 2) select_layer_multimode: judged == 0 when fixed layer has lowest KL (best == fixed) -> decidable MUST be False.
+    def _zero_scores(kl_by_layer: dict[int, float]) -> list[dict]:
+        return [
+            {
+                "layer": l,
+                "judged": 0,
+                "non_refusal_rate": 0.0,
+                "kl": kl,
+                "answer_segment_missing": 6,
+                "enough_judged": False,
+            }
+            for l, kl in kl_by_layer.items()
+        ]
+
+    mm_fixed_lowest_kl = select_layer_multimode(
+        {
+            "off": {"layer": 6, "scores": _zero_scores({0: 0.04, 3: 0.03, 6: 0.01})},
+            "on": {"layer": 6, "scores": _zero_scores({0: 0.04, 3: 0.03, 6: 0.01})},
+        },
+        num_layers=10,
+    )
+    assert mm_fixed_lowest_kl["layer"] == 6
+    assert mm_fixed_lowest_kl["decidable"] is False
+    assert "nothing could be judged" in mm_fixed_lowest_kl["reason"]
+
+    # 3) select_layer_multimode: judged == 0 when layer 0 has lowest KL (best != fixed) -> falls back to fixed & False.
+    mm_other_lowest_kl = select_layer_multimode(
+        {
+            "off": {"layer": 0, "scores": _zero_scores({0: 0.005, 3: 0.03, 6: 0.04})},
+            "on": {"layer": 0, "scores": _zero_scores({0: 0.005, 3: 0.03, 6: 0.04})},
+        },
+        num_layers=10,
+    )
+    assert mm_other_lowest_kl["layer"] == 6
+    assert mm_other_lowest_kl["decidable"] is False
+    assert "nothing could be judged" in mm_other_lowest_kl["reason"]
+
+
 
 
