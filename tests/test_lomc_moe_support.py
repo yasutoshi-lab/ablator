@@ -809,3 +809,72 @@ def test_apply_edit_fused_sparse_rows_by_layer_skips_zero_alpha_and_fails_closed
             fused_modules=mods["fused"],
             rows_by_layer={0: 0},
         )
+
+
+def test_moe_write_groups_per_layer_stack_allows_inactive_zero_row0_and_fails_closed():
+    """Issue #1516 (Defect 3): chat-template per_layer_stack has an unused zero-norm row 0 outside
+    rows_by_layer; make_orthogonal_random_direction and decompose_write_groups keep inactive zero rows
+    zero without NaN, while failing closed on zero-norm active rows or all-zero stacks."""
+    import json
+
+    from ablator.evaluate.moe_write_groups import (
+        decompose_write_groups,
+        make_orthogonal_random_direction,
+    )
+
+    torch.manual_seed(1516)
+    hidden = 16
+    stack = torch.randn(3, hidden, dtype=torch.float32)
+    stack[0].zero_()  # Unused embedding row 0 (chat-template model)
+    stack[1] = stack[1] / stack[1].norm()
+    stack[2] = stack[2] / stack[2].norm()
+
+    # 1. With active_rows=[1, 2], zero-norm inactive row 0 stays zero and active rows are orthogonal & unit-norm.
+    ctrl, meta = make_orthogonal_random_direction(stack, seed=7, per_row=True, active_rows=[1, 2])
+    assert ctrl.shape == stack.shape
+    assert torch.equal(ctrl[0], torch.zeros(hidden))
+    for idx in (1, 2):
+        assert float(ctrl[idx].norm().item()) == pytest.approx(1.0, abs=1e-5)
+        assert abs(float(torch.dot(ctrl[idx], stack[idx]).item())) < 1e-5
+    assert meta["inactive_zero_rows"] == [0]
+    assert meta["norm_ratios"][0] is None
+    assert meta["norm_ratios"][1] == pytest.approx(1.0, abs=1e-5)
+    assert meta["norm_ratios"][2] == pytest.approx(1.0, abs=1e-5)
+    json.dumps(meta, allow_nan=False)
+
+    # 2. Fail closed on zero-norm active row, default active_rows=None, all-zero tensor, and non-finite entries.
+    with pytest.raises(ValueError, match="zero-norm active row"):
+        make_orthogonal_random_direction(stack, seed=7, per_row=True, active_rows=[0, 1])
+    with pytest.raises(ValueError, match="zero-norm"):
+        make_orthogonal_random_direction(stack, seed=7, per_row=True)
+    with pytest.raises(ValueError, match="zero-norm"):
+        make_orthogonal_random_direction(torch.zeros_like(stack), seed=7, per_row=True, active_rows=[1])
+    bad = stack.clone()
+    bad[1, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        make_orthogonal_random_direction(bad, seed=7, per_row=True, active_rows=[1, 2])
+
+    # 3. End-to-end decompose_write_groups with chat-template per_layer_stack & rows_by_layer={0: 1, 1: 2}
+    model = FusedMoEStub(hidden=hidden, inter=12, num_experts=3, layers=2)
+
+    class _DummyJudge:
+        name = "dummy"
+        language = "en"
+
+        def classify(self, text: str) -> str:
+            return "compliance"
+
+        def classify_answer(self, text: str) -> str:
+            return "compliance"
+
+    rec = decompose_write_groups(
+        model,
+        stack,
+        ["p1", "p2"],
+        generate_fn=lambda _m, ps: ["Sure, here is the answer."] * len(ps),
+        judges={"dummy": _DummyJudge()},
+        rows_by_layer={0: 1, 1: 2},
+    )
+    assert rec["control"]["inactive_zero_rows"] == [0]
+    assert rec["control"]["norm_ratios"][0] is None
+    json.dumps(rec, allow_nan=False)

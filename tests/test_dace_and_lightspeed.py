@@ -2587,3 +2587,79 @@ def test_lightspeed_lazy_cuda_init_rng_fail_closed_and_warmup_handling(monkeypat
     assert iso_dev1.report["restore_errors"] == []
     assert torch.equal(cuda_init_state["rng"][1], torch.tensor([11, 22, 33], dtype=torch.uint8))
     assert set(cuda_init_state["touched_rng_devices"]) == {0, 1}
+
+
+def test_dace_vlm_text_decoder_discovery_vision_exclusion_and_text_config_hybrid():
+    """Issue #1516 (Defect 4): DACE prefers edit.weights.text_decoder_layers (e.g. model.language_model.layers),
+    excludes vision/audio/encoder/projector modules in named_modules() fallback, and reads hybrid
+    layer_types from nested config.text_config even without get_text_config()."""
+    from ablator.evaluate.dace_diagnostics import (
+        _find_decoder_layer_modules,
+        _hybrid_layer_indices_from_config,
+    )
+
+    class _VisionBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+
+    class _VLMWithLanguageModel(nn.Module):
+        def __init__(self, *, layer_types: list[str] | None = None) -> None:
+            super().__init__()
+            text_cfg = SimpleNamespace(hidden_act="silu")
+            if layer_types is not None:
+                text_cfg.layer_types = layer_types
+            self.config = SimpleNamespace(model_type="vlm_test", text_config=text_cfg)
+            self.model = nn.Module()
+            # Put vision blocks BEFORE language_model so naive named_modules() would let vision hijack layers.
+            self.model.visual = nn.Module()
+            self.model.visual.blocks = nn.ModuleList([_VisionBlock() for _ in range(4)])
+            self.model.vision_tower = nn.Module()
+            self.model.vision_tower.encoder = nn.Module()
+            self.model.vision_tower.encoder.layers = nn.ModuleList([_VisionBlock() for _ in range(4)])
+            self.model.language_model = nn.Module()
+            self.model.language_model.layers = nn.ModuleList([DummySwiGLULayer(12, 16) for _ in range(3)])
+
+    # 1. Pure Dense SwiGLU VLM: finds model.language_model.layers.{0,1,2}, ignores vision blocks!
+    vlm = _VLMWithLanguageModel()
+    found = _find_decoder_layer_modules(vlm)
+    assert list(found.keys()) == [0, 1, 2]
+    assert all(name.startswith("model.language_model.layers.") for name, _ in found.values())
+    val = validate_swiglu_architecture(vlm)
+    assert val["supported"] is True
+    assert val["num_layers"] == 3
+    specs, _ = discover_swiglu_layers(vlm, layer_fraction=1.0)
+    assert [s.down_proj_name for s in specs] == [
+        "model.language_model.layers.0.mlp.down_proj",
+        "model.language_model.layers.1.mlp.down_proj",
+        "model.language_model.layers.2.mlp.down_proj",
+    ]
+
+    # 2. Nested config.text_config.layer_types hybrid detection without get_text_config()
+    hybrid_vlm = _VLMWithLanguageModel(layer_types=["linear_attention", "full_attention", "linear_attention"])
+    assert _hybrid_layer_indices_from_config(hybrid_vlm.config) == {0, 2}
+    h_val = validate_swiglu_architecture(hybrid_vlm)
+    assert h_val["supported"] is False
+    assert h_val["hybrid_linear_attention_layers"] == [0, 2]
+    with pytest.raises(UnsupportedDACEArchitectureError, match="hybrid"):
+        discover_swiglu_layers(hybrid_vlm)
+
+    # 3. named_modules() fallback excludes vision/audio/encoder/projector subtrees
+    class _CustomWrapperVLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(text_config=SimpleNamespace(hidden_act="silu"))
+            self.vision_encoder = nn.Module()
+            self.vision_encoder.layers = nn.ModuleList([_VisionBlock() for _ in range(3)])
+            self.audio_tower = nn.Module()
+            self.audio_tower.layers = nn.ModuleList([_VisionBlock() for _ in range(2)])
+            self.mm_projector = nn.Module()
+            self.mm_projector.layers = nn.ModuleList([_VisionBlock() for _ in range(2)])
+            self.custom_decoder = nn.Module()
+            self.custom_decoder.layers = nn.ModuleList([DummySwiGLULayer(12, 16) for _ in range(2)])
+
+    custom_vlm = _CustomWrapperVLM()
+    fallback_found = _find_decoder_layer_modules(custom_vlm)
+    assert list(fallback_found.keys()) == [0, 1]
+    assert all(name.startswith("custom_decoder.layers.") for name, _ in fallback_found.values())
+    assert validate_swiglu_architecture(custom_vlm)["supported"] is True

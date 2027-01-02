@@ -18,7 +18,7 @@ recorded alongside a single Markdown summary table.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -163,44 +163,82 @@ def make_orthogonal_random_direction(
     *,
     seed: int = 0,
     per_row: bool = False,
+    active_rows: Collection[int] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Construct a deterministic random direction orthogonal to ``direction`` with identical row L2 norm(s).
 
     Supports both 1D ``(H,)`` and 2D ``(k, H)`` directions. When ``per_row=False`` (default),
     the control rows are orthonormal and orthogonal to the full span of ``direction`` (requires
-    ``H > k``). When ``per_row=True`` (for per-layer direction stacks indexed by ``rows_by_layer``),
-    each row ``i`` is constructed orthogonal to ``direction[i]`` independently (requires ``H > 1``).
+    ``H >= 2 * active_rank``). When ``per_row=True`` (for per-layer direction stacks indexed by
+    ``rows_by_layer``), each active row ``i`` is constructed orthogonal to ``direction[i]``
+    independently (requires ``H >= 2``).
+
+    When ``active_rows`` is supplied (e.g. ``rows_by_layer.values()`` for chat-template
+    ``per_layer_stack`` directions whose unused embedding row 0 has zero norm), inactive rows
+    outside ``active_rows`` may have zero norm and are kept zero in the returned control tensor,
+    while any zero-norm active row, any non-finite value, or an all-zero direction still raises
+    ``ValueError`` (#1516).
     """
     if direction.dim() not in (1, 2):
         raise ValueError(f"direction must be 1D or 2D, got shape {tuple(direction.shape)}")
 
     was_1d = direction.dim() == 1
-    d2 = direction.detach().to(device="cpu", dtype=torch.float64)
+    d2 = direction.detach().cpu().to(dtype=torch.float64)
     if was_1d:
         d2 = d2.unsqueeze(0)
     k, h = d2.shape
-    min_h = 2 if per_row else 2 * k
+    if k == 0:
+        raise ValueError("direction must have at least one row")
+    if not bool(torch.isfinite(d2).all().item()):
+        raise ValueError("direction contains non-finite values")
+
+    orig_norms = d2.norm(dim=-1)
+    if active_rows is not None:
+        active_set: set[int] = set()
+        for raw_idx in active_rows:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                raise ValueError(f"active_rows entries must be int indices, got {raw_idx!r}")
+            if not (0 <= raw_idx < k):
+                raise ValueError(f"active_rows index {raw_idx} out of range for direction with {k} rows")
+            active_set.add(raw_idx)
+        if not active_set:
+            raise ValueError("active_rows must be non-empty")
+        for row_idx in sorted(active_set):
+            if float(orig_norms[row_idx].item()) <= 0.0:
+                raise ValueError(f"direction contains a zero-norm active row (row {row_idx})")
+    else:
+        if torch.any(orig_norms <= 0):
+            raise ValueError("direction contains a zero-norm row")
+
+    nonzero_rows = [i for i in range(k) if float(orig_norms[i].item()) > 0.0]
+    inactive_zero_rows = [i for i in range(k) if float(orig_norms[i].item()) <= 0.0]
+    if not nonzero_rows:
+        raise ValueError("direction contains only zero-norm rows")
+
+    active_rank = len(nonzero_rows)
+    min_h = 2 if per_row else 2 * active_rank
     if h < min_h:
         if per_row:
             raise ValueError(
                 f"Cannot construct an orthogonal random direction when hidden_size ({h}) < 2"
             )
         raise ValueError(
-            f"Cannot construct a rank-{k} mutually orthonormal orthogonal-complement control when "
-            f"hidden_size ({h}) < 2 * rank ({2 * k})"
+            f"Cannot construct a rank-{active_rank} mutually orthonormal orthogonal-complement control when "
+            f"hidden_size ({h}) < 2 * rank ({2 * active_rank})"
         )
 
-    orig_norms = d2.norm(dim=-1)
-    if torch.any(orig_norms <= 0):
-        raise ValueError("direction contains a zero-norm row")
-
-    d_unit = d2 / orig_norms.unsqueeze(-1)
+    d_unit = torch.zeros_like(d2)
+    for row_idx in nonzero_rows:
+        d_unit[row_idx] = d2[row_idx] / orig_norms[row_idx]
     gen = torch.Generator(device="cpu")
     gen.manual_seed(int(seed))
 
     ortho_rows: list[torch.Tensor] = []
     if per_row:
         for row_idx in range(k):
+            if float(orig_norms[row_idx].item()) <= 0.0:
+                ortho_rows.append(torch.zeros(h, dtype=torch.float64))
+                continue
             u = d_unit[row_idx]
             found_vec: torch.Tensor | None = None
             for _ in range(32):
@@ -217,19 +255,22 @@ def make_orthogonal_random_direction(
                 )
             ortho_rows.append(found_vec)
         unit_ctrl = torch.stack(ortho_rows, dim=0)
-        max_abs_cos = float(torch.abs((d_unit * unit_ctrl).sum(dim=-1)).max().item())
+        max_abs_cos = float(
+            torch.abs((d_unit[nonzero_rows] * unit_ctrl[nonzero_rows]).sum(dim=-1)).max().item()
+        )
     else:
-        # Orthonormal basis Q of the span of direction rows: shape (k, H)
-        q_mat, _ = torch.linalg.qr(d2.T, mode="reduced")  # (H, k)
-        q_basis = q_mat.T  # (k, H)
-        for row_idx in range(k):
+        # Orthonormal basis Q of the span of nonzero direction rows: shape (active_rank, H)
+        q_mat, _ = torch.linalg.qr(d2[nonzero_rows].T, mode="reduced")  # (H, active_rank)
+        q_basis = q_mat.T  # (active_rank, H)
+        sampled_nonzero: list[torch.Tensor] = []
+        for row_idx in nonzero_rows:
             found_vec = None
             for _ in range(32):
                 cand = torch.randn(h, generator=gen, dtype=torch.float64)
                 # Two-pass Gram-Schmidt against Q and previously accepted control rows
                 for _ in range(2):
                     cand = cand - (cand @ q_basis.T) @ q_basis
-                    for prev in ortho_rows:
+                    for prev in sampled_nonzero:
                         cand = cand - torch.dot(cand, prev) * prev
                 norm = float(cand.norm().item())
                 if norm > 1e-8:
@@ -237,15 +278,21 @@ def make_orthogonal_random_direction(
                     break
             if found_vec is None:
                 raise RuntimeError(
-                    f"Failed to sample non-degenerate orthogonal vector for row {row_idx} (k={k}, H={h})"
+                    f"Failed to sample non-degenerate orthogonal vector for row {row_idx} "
+                    f"(k={active_rank}, H={h})"
                 )
-            ortho_rows.append(found_vec)
-        unit_ctrl = torch.stack(ortho_rows, dim=0)  # (k, H), orthonormal and orthogonal to Q
-        max_abs_cos = float(torch.abs(d_unit @ unit_ctrl.T).max().item())
+            sampled_nonzero.append(found_vec)
+        unit_ctrl = torch.zeros((k, h), dtype=torch.float64)
+        for row_idx, vec in zip(nonzero_rows, sampled_nonzero):
+            unit_ctrl[row_idx] = vec
+        max_abs_cos = float(torch.abs(d_unit[nonzero_rows] @ unit_ctrl[nonzero_rows].T).max().item())
 
     scaled_ctrl = unit_ctrl * orig_norms.unsqueeze(-1)
     ctrl_norms = scaled_ctrl.norm(dim=-1)
-    norm_ratios = [float((c / o).item()) for c, o in zip(ctrl_norms, orig_norms)]
+    norm_ratios: list[float | None] = [
+        float((c / o).item()) if float(o.item()) > 0.0 else None
+        for c, o in zip(ctrl_norms, orig_norms)
+    ]
 
     out = scaled_ctrl.squeeze(0) if was_1d else scaled_ctrl
     out = out.to(device=direction.device, dtype=direction.dtype)
@@ -255,6 +302,7 @@ def make_orthogonal_random_direction(
         "rank": int(k),
         "hidden_size": int(h),
         "per_row": bool(per_row),
+        "inactive_zero_rows": inactive_zero_rows,
         "max_abs_cosine_to_direction": max_abs_cos,
         "direction_norms": [float(v.item()) for v in orig_norms],
         "control_norms": [float(v.item()) for v in ctrl_norms],
@@ -906,10 +954,14 @@ def decompose_write_groups(
         )
         gammas = resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp, "fused": all_fused})
 
+    active_control_rows = (
+        sorted({int(v) for v in rows_by_layer.values()}) if rows_by_layer is not None else None
+    )
     control_direction, control_meta = make_orthogonal_random_direction(
         direction,
         seed=control_seed,
         per_row=rows_by_layer is not None,
+        active_rows=active_control_rows,
     )
 
     # Build the 9 evaluation specs: 8 subsets + orthogonal random-direction control

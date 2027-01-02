@@ -1412,15 +1412,39 @@ def run_model_component_core(
                 f"rows_by_layer requires a 2D direction tensor, got shape {tuple(direction.shape)}"
             )
         target_idx = int(direction_layer)
-        if target_idx in rows_by_layer:
-            proxy_direction = direction[int(rows_by_layer[target_idx])]
-        elif 0 <= target_idx < int(direction.shape[0]):
-            # Final residual target (direction_layer == num_layers) maps directly to its stack row.
-            proxy_direction = direction[target_idx]
+        prev_layer = target_idx - 1
+        n_rows = int(direction.shape[0])
+        mapped_rows = {int(v) for v in rows_by_layer.values()}
+        if prev_layer in rows_by_layer:
+            # measure_direction_proxy reads hidden_states[direction_layer], which is the residual
+            # stream entering layer d (i.e. the output of layer d - 1). rows_by_layer[d - 1]
+            # indexes the direction row corresponding to that exact stream (#1516).
+            row_idx = int(rows_by_layer[prev_layer])
+            if not (0 <= row_idx < n_rows):
+                raise ValueError(
+                    f"rows_by_layer[{prev_layer}]={row_idx} out of range for direction stack with {n_rows} rows"
+                )
+            proxy_direction = direction[row_idx]
+        elif (
+            target_idx == 0
+            and 0 < n_rows
+            and 0 not in mapped_rows
+            and float(direction[0].detach().cpu().to(torch.float32).norm().item()) > 0.0
+        ):
+            # Unmapped non-zero embedding row hidden_states[0] in a standard (L + 1, H) stack
+            # where rows_by_layer maps layer l -> l + 1 (#1516).
+            proxy_direction = direction[0]
+        elif target_idx in rows_by_layer:
+            row_idx = int(rows_by_layer[target_idx])
+            if not (0 <= row_idx < n_rows):
+                raise ValueError(
+                    f"rows_by_layer[{target_idx}]={row_idx} out of range for direction stack with {n_rows} rows"
+                )
+            proxy_direction = direction[row_idx]
         else:
             raise ValueError(
                 f"Cannot resolve target direction_layer={direction_layer} from rows_by_layer "
-                f"(keys={sorted(rows_by_layer.keys())}) or direction stack with {int(direction.shape[0])} rows"
+                f"(keys={sorted(rows_by_layer.keys())}) for direction stack with {n_rows} rows"
             )
     else:
         proxy_direction = direction

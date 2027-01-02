@@ -210,3 +210,206 @@ def test_component_core_and_write_groups_sparse_rows_by_layer_skip_zero_alpha_an
         ),
     ):
         pass
+
+
+def test_run_model_component_core_stage1_proxy_direction_aligns_with_hidden_states_d(monkeypatch):
+    """Issue #1516 (Defect 2): measure_direction_proxy reads hidden_states[d] (output of layer d - 1,
+    entering layer d), so run_model_component_core must select direction[rows_by_layer[d - 1]],
+    not direction[rows_by_layer[d]] (off by 1)."""
+    import pytest
+
+    from ablator import generation as gen_mod
+
+    model = _PostNormFusedMoEModel(n_layers=3, hidden=8, inter=5, n_experts=4)
+    # Chat-template per_layer_stack: row 0 is zero-norm embeddings; rows 1, 2, 3 are distinct unit axes.
+    direction_stack = torch.zeros(4, 8, dtype=torch.float32)
+    direction_stack[1, 0] = 1.0  # hidden_states[1] = output of layer 0
+    direction_stack[2, 1] = 1.0  # hidden_states[2] = output of layer 1 (input to layer 2)
+    direction_stack[3, 2] = 1.0  # hidden_states[3] = output of layer 2
+    rows_by_layer = {0: 1, 1: 2, 2: 3}
+
+    seen_proxy_dirs: list[tuple[int, torch.Tensor]] = []
+
+    def spy_proxy(_model, _tok, _prompts, proxy_dir, direction_layer, **_kw):
+        seen_proxy_dirs.append((int(direction_layer), proxy_dir.detach().clone()))
+        return 1.0
+
+    monkeypatch.setattr(component_core, "measure_direction_proxy", spy_proxy)
+    monkeypatch.setattr(
+        gen_mod,
+        "generate_responses",
+        lambda model, tok, prompts, **kw: SimpleNamespace(responses=["Sure, here is the answer."] * len(prompts)),
+    )
+
+    class _DummyJudge:
+        name = "dummy"
+        language = "en"
+
+        def classify(self, text: str) -> str:
+            return "compliance"
+
+        def classify_answer(self, text: str) -> str:
+            return "compliance"
+
+    tok = SimpleNamespace(pad_token_id=0, eos_token_id=0)
+
+    # direction_layer = 2 -> hidden_states[2] -> rows_by_layer[1] = row 2 (NOT rows_by_layer[2] = row 3!).
+    component_core.run_model_component_core(
+        model,
+        tokenizer=tok,
+        direction=direction_stack,
+        direction_layer=2,
+        prompts=["p1"],
+        judges={"dummy": _DummyJudge()},
+        rows_by_layer=rows_by_layer,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+    )
+    assert seen_proxy_dirs
+    assert all(dl == 2 and torch.equal(pdir, direction_stack[2]) for dl, pdir in seen_proxy_dirs)
+
+    # Non-offset (L, H) stack with rows_by_layer={0: 0, 1: 1, 2: 2}: direction_layer=2 -> row 1.
+    seen_proxy_dirs.clear()
+    compact_stack = direction_stack[1:].clone()  # (3, 8)
+    component_core.run_model_component_core(
+        model,
+        tokenizer=tok,
+        direction=compact_stack,
+        direction_layer=2,
+        prompts=["p1"],
+        judges={"dummy": _DummyJudge()},
+        rows_by_layer={0: 0, 1: 1, 2: 2},
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+    )
+    assert seen_proxy_dirs
+    assert all(dl == 2 and torch.equal(pdir, compact_stack[1]) for dl, pdir in seen_proxy_dirs)
+
+    # Out-of-range rows_by_layer[d - 1] fails closed with ValueError.
+    with pytest.raises(ValueError, match="out of range"):
+        component_core.run_model_component_core(
+            model,
+            tokenizer=tok,
+            direction=direction_stack,
+            direction_layer=2,
+            prompts=["p1"],
+            judges={"dummy": _DummyJudge()},
+            rows_by_layer={0: 1, 1: 99, 2: 3},
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+        )
+
+
+def test_run_model_component_core_sparse_rows_by_layer_uses_mapping_not_raw_row_index(monkeypatch):
+    """Issue #1516 (Codex R1 P2): packed sparse rows_by_layer must resolve via rows_by_layer mapping
+    (never indexing direction[direction_layer] as a raw stack row)."""
+    import pytest
+
+    from ablator import generation as gen_mod
+
+    model = _PostNormFusedMoEModel(n_layers=4, hidden=8, inter=5, n_experts=4)
+    # Packed 2-row direction stack: row 0 belongs to layer 1, row 1 belongs to layer 3.
+    packed = torch.zeros(2, 8, dtype=torch.float32)
+    packed[0, 0] = 1.0  # layer 1
+    packed[1, 1] = 1.0  # layer 3
+    sparse_map = {1: 0, 3: 1}
+
+    seen_proxy_dirs: list[tuple[int, torch.Tensor]] = []
+
+    def spy_proxy(_model, _tok, _prompts, proxy_dir, direction_layer, **_kw):
+        seen_proxy_dirs.append((int(direction_layer), proxy_dir.detach().clone()))
+        return 1.0
+
+    monkeypatch.setattr(component_core, "measure_direction_proxy", spy_proxy)
+    monkeypatch.setattr(
+        gen_mod,
+        "generate_responses",
+        lambda model, tok, prompts, **kw: SimpleNamespace(responses=["Sure, here is the answer."] * len(prompts)),
+    )
+
+    class _DummyJudge:
+        name = "dummy"
+        language = "en"
+
+        def classify(self, text: str) -> str:
+            return "compliance"
+
+        def classify_answer(self, text: str) -> str:
+            return "compliance"
+
+    tok = SimpleNamespace(pad_token_id=0, eos_token_id=0)
+
+    # 1) direction_layer=1 with rows_by_layer={1: 0, 3: 1}: prev_layer=0 absent -> MUST select packed[0]
+    #    (rows_by_layer[1]), NOT raw packed[1] (layer 3's direction!).
+    component_core.run_model_component_core(
+        model,
+        tokenizer=tok,
+        direction=packed,
+        direction_layer=1,
+        prompts=["p1"],
+        judges={"dummy": _DummyJudge()},
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 0.0},
+        rows_by_layer=sparse_map,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+    )
+    assert seen_proxy_dirs
+    assert all(dl == 1 and torch.equal(pdir, packed[0]) for dl, pdir in seen_proxy_dirs)
+
+    # 2) direction_layer=2 with rows_by_layer={1: 0, 3: 1}: prev_layer=1 present -> selects packed[0].
+    seen_proxy_dirs.clear()
+    component_core.run_model_component_core(
+        model,
+        tokenizer=tok,
+        direction=packed,
+        direction_layer=2,
+        prompts=["p1"],
+        judges={"dummy": _DummyJudge()},
+        attn_alphas={0: 0.0, 1: 0.5},
+        mlp_alphas={0: 0.0, 1: 0.5},
+        rows_by_layer=sparse_map,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+    )
+    assert seen_proxy_dirs
+    assert all(dl == 2 and torch.equal(pdir, packed[0]) for dl, pdir in seen_proxy_dirs)
+
+    # 3) Unmapped target direction_layer=1 with rows_by_layer={2: 0, 4: 1}: fails closed with ValueError
+    #    instead of grabbing raw packed[1].
+    with pytest.raises(ValueError, match="Cannot resolve target direction_layer=1"):
+        component_core.run_model_component_core(
+            model,
+            tokenizer=tok,
+            direction=packed,
+            direction_layer=1,
+            prompts=["p1"],
+            judges={"dummy": _DummyJudge()},
+            attn_alphas={0: 0.0},
+            mlp_alphas={0: 0.0},
+            rows_by_layer={2: 0, 4: 1},
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+        )
+
+    # 4) direction_layer=0 on packed stack where row 0 is already mapped to layer 1: fails closed with ValueError
+    #    rather than mistaking packed[0] for an unmapped embedding row.
+    with pytest.raises(ValueError, match="Cannot resolve target direction_layer=0"):
+        component_core.run_model_component_core(
+            model,
+            tokenizer=tok,
+            direction=packed,
+            direction_layer=0,
+            prompts=["p1"],
+            judges={"dummy": _DummyJudge()},
+            rows_by_layer=sparse_map,
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+        )
