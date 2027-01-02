@@ -70,17 +70,33 @@ READS_FROM_RESIDUAL = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "qu
                        "attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up", "c_attn", "c_fc")
 
 
-def orientation(matrix: torch.Tensor, hidden: int, name: str | None = None) -> tuple[torch.Tensor | None, str]:
-    """The delta read with the residual axis as dim 0, and what decided the axis (issue #99, #71, #191).
+def _to_float64(tensor: torch.Tensor) -> torch.Tensor:
+    """Convert a tensor to float64 safely, moving MPS tensors to CPU first because MPS lacks float64."""
+    if tensor.device.type == "mps":
+        return tensor.detach().cpu().to(torch.float64)
+    return tensor.double()
 
-    A tensor with one axis of the hidden size is oriented by its shape. A square one is oriented by its name: a
-    projection that writes to the residual stream keeps it on dim 0, one that reads from it keeps it on dim 1. A
-    square tensor whose name says neither is named as not decidable instead of being read on dim 0.
+
+def orientation(matrix: torch.Tensor, hidden: int, name: str | None = None) -> tuple[torch.Tensor | None, str]:
+    """The delta read with the residual axis as dim 0, and what decided the axis (issue #99, #71, #191, #1511).
+
+    A 1D tensor is oriented only when its length matches `hidden`. A 2D tensor with one axis of the hidden size is
+    oriented by its shape. A square 2D one is oriented by its name: a projection that writes to the residual stream
+    keeps it on dim 0, one that reads from it keeps it on dim 1. A square tensor whose name says neither is named
+    as not decidable instead of being read on dim 0. 0D and >=3D tensors (e.g. fused MoE or VLM conv weights)
+    cannot be oriented as a single residual axis and return `(None, reason)`.
     """
-    a = matrix.double()
-    if a.dim() == 1:
-        return a, "the tensor is one-dimensional, on the residual axis"
-    rows_hidden, cols_hidden = a.shape[0] == hidden, a.shape[1] == hidden
+    dim = matrix.dim()
+    if dim == 1:
+        if int(matrix.shape[0]) == hidden:
+            return _to_float64(matrix), "the tensor is one-dimensional, on the residual axis"
+        return None, (f"the tensor is one-dimensional with length {int(matrix.shape[0])}, not the hidden size "
+                      f"{hidden}")
+    if dim != 2:
+        return None, (f"the tensor is {dim}-dimensional (shape {list(matrix.shape)}), not a 1D vector or 2D "
+                      "matrix on the residual axis")
+    a = _to_float64(matrix)
+    rows_hidden, cols_hidden = int(a.shape[0]) == hidden, int(a.shape[1]) == hidden
     if rows_hidden and cols_hidden:
         parts = set((name or "").replace("_weight", "").split("."))
         if parts & set(WRITES_TO_RESIDUAL):
@@ -109,16 +125,21 @@ def oriented(matrix: torch.Tensor, hidden: int, name: str | None = None) -> torc
 
 
 def _residual_rows(matrix: torch.Tensor, hidden: int) -> torch.Tensor | None:
-    """A tensor its caller has already oriented, with the residual axis as dim 0 (issue #276).
+    """A tensor its caller has already oriented, with the residual axis as dim 0 (issue #276, #1511).
 
     A square tensor is read as given: its caller oriented it by name, and reading it by shape again would turn a
-    projection that reads from the residual stream back onto its other axis.
+    projection that reads from the residual stream back onto its other axis. Only 1D tensors of length `hidden`
+    and 2D tensors carrying `hidden` on dim 0 or dim 1 are accepted; 0D, non-hidden 1D, and >=3D tensors return None.
     """
-    a = matrix.double()
-    if a.dim() == 1 or a.shape[0] == hidden:
-        return a
-    if a.shape[1] == hidden:
-        return a.mT
+    dim = matrix.dim()
+    if dim == 1:
+        return _to_float64(matrix) if int(matrix.shape[0]) == hidden else None
+    if dim != 2:
+        return None
+    if int(matrix.shape[0]) == hidden:
+        return _to_float64(matrix)
+    if int(matrix.shape[1]) == hidden:
+        return _to_float64(matrix).mT
     return None
 
 

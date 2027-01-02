@@ -924,3 +924,409 @@ def test_block_input_hook_respects_ballast_protection_and_layer_exclusions():
     }
     with pytest.raises(ValueError, match="missing gate/write matrices"):
         block_input_hook(model, direction, alphas={1: 1.0}, ballast_protection=bad_bi_constraints)
+
+
+def test_snapshot_pairs_restores_aliases_cycles_nested_mutations_without_contaminating_snapshot():
+    """Issue #1511 (Defect 5a): snapshot_pairs / put_pair_at_its_object preserve aliased & cyclic references,
+    never skip mutated nested slots via a shared `seen` set, and isolate snapshot copies from later live writes."""
+    from ablator.extract.mhc import pair_ids, put_pair_at_its_object, snapshot_pairs
+
+    # 1) Aliased slots: both slots restore exact shared identity & original contents even after slot replacement.
+    shared = [1, 2]
+    aliased = [shared, shared]
+    snap_alias = snapshot_pairs(aliased)
+    assert snap_alias is not None
+    assert 0 in snap_alias[2] and 1 in snap_alias[2] and snap_alias[2][0] is snap_alias[2][1]
+    shared.append(99)
+    aliased[1] = [1, 2]  # same value, different object identity!
+    put_ids = put_pair_at_its_object(snap_alias)
+    assert id(aliased) in put_ids and id(shared) in put_ids
+    assert aliased[0] is shared and aliased[1] is shared
+    assert shared == [1, 2]
+
+    # 2) Self-cycle and mutual cycle: pair_ids terminates and restoration re-links the live cycle.
+    cyc: list = []
+    cyc.append(cyc)
+    snap_cyc = snapshot_pairs(cyc)
+    assert snap_cyc is not None and pair_ids(snap_cyc) == {id(cyc)}
+    cyc[0] = "broken"
+    cyc.append("extra")
+    put_pair_at_its_object(snap_cyc)
+    assert len(cyc) == 1 and cyc[0] is cyc
+
+    t_leaf = torch.tensor([1.0, 2.0])
+    node_a: dict = {"t": t_leaf}
+    node_b: dict = {"a": node_a}
+    node_a["b"] = node_b
+    snap_mut = snapshot_pairs(node_a)
+    assert snap_mut is not None and pair_ids(snap_mut) == {id(node_a), id(node_b), id(t_leaf)}
+    t_leaf.mul_(5.0)
+    node_b["a"] = None
+    put_pair_at_its_object(snap_mut)
+    assert torch.equal(t_leaf, torch.tensor([1.0, 2.0]))
+    assert node_b["a"] is node_a and node_a["b"] is node_b
+
+    # 3) Nested-only mutation: outer list untouched, inner list mutated -> MUST still restore inner!
+    inner = [10, 20]
+    outer = [inner]
+    snap_nested = snapshot_pairs(outer)
+    assert snap_nested is not None
+    inner[0] = -999
+    restored_ids = put_pair_at_its_object(snap_nested)
+    assert id(inner) in restored_ids
+    assert inner == [10, 20] and outer[0] is inner
+    # Unchanged second restore returns empty set.
+    assert put_pair_at_its_object(snap_nested) == set()
+
+    # 4) Snapshot isolation across repeated mutate -> restore cycles (including non-child mutable writes).
+    box = SimpleNamespace(items=[1, 2], extra={"k": [3, 4]})
+    snap_box = snapshot_pairs(box)
+    assert snap_box is not None
+    # Simulate non-child slot restore by dropping child entry for 'extra', then mutating restored value twice.
+    snap_box_no_child = (snap_box[0], snap_box[1], {})
+    box.extra = {"mutated": True}
+    put_pair_at_its_object(snap_box_no_child)
+    assert box.extra == {"k": [3, 4]}
+    box.extra["k"].append(999)  # mutates live value; MUST NOT contaminate snapshot!
+    put_pair_at_its_object(snap_box_no_child)
+    assert box.extra == {"k": [3, 4]}
+
+
+def test_mhc_centered_stream_hook_rows_by_layer_disambiguation():
+    """Issue #1511 (Defect 5b): mhc_centered_stream_hook disambiguates shared rank-L bases vs (L, H) and
+    (L+1, H) per-layer stacks via explicit rows_by_layer, and fails closed when 2D shape matches L or L+1."""
+    model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
+    tok = _DummyTokenizer()
+    prompts = PromptSet("calib", ["the quick brown fox", "multi stream residuals bias"])
+    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+
+    torch.manual_seed(1511)
+    q_rank_l, _ = torch.linalg.qr(torch.randn(64, 4, dtype=torch.float64), mode="reduced")
+    shared_rank4 = q_rank_l.T.float().contiguous()  # (L=4, 64)
+    stack_l_plus_1 = torch.randn(5, 64)  # (L+1=5, 64) with embedding row 0
+
+    # Ambiguous (L, H) and (L+1, H) with rows_by_layer=None fail closed.
+    with pytest.raises(ValueError, match="ambiguous 2D direction shape"):
+        mhc_centered_stream_hook(model, shared_rank4, alphas={1: 1.0}, diagnostics=diag)
+    with pytest.raises(ValueError, match="ambiguous 2D direction shape"):
+        mhc_centered_stream_hook(model, stack_l_plus_1, alphas={1: 1.0}, diagnostics=diag)
+
+    # rows_by_layer=False preserves full rank-4 shared basis (never dropped to rank 1!).
+    with mhc_centered_stream_hook(
+        model, shared_rank4, alphas={1: 1.0}, diagnostics=diag, rows_by_layer=False
+    ) as h_shared:
+        assert h_shared.projected_by_layer[1].shape == (4, 64)
+
+    # rows_by_layer=True on (L+1, H) stack uses row l+1 (rank 1, never projecting all 5 rows at once!).
+    with mhc_centered_stream_hook(
+        model, stack_l_plus_1, alphas={1: 1.0}, diagnostics=diag, rows_by_layer=True
+    ) as h_l1:
+        assert h_l1.projected_by_layer[1].shape == (1, 64)
+        expected_1, _ = project_mhc_protected_direction(stack_l_plus_1[2], diag, layer=1, target="writer")
+        assert abs(float((h_l1.projected_by_layer[1][0].double() @ expected_1.double()).item())) > 1.0 - 1e-5
+
+    # rows_by_layer=True on (L, H) stack uses row l.
+    with mhc_centered_stream_hook(
+        model, shared_rank4, alphas={1: 1.0}, diagnostics=diag, rows_by_layer=True
+    ) as h_l:
+        assert h_l.projected_by_layer[1].shape == (1, 64)
+        expected_l, _ = project_mhc_protected_direction(shared_rank4[1], diag, layer=1, target="writer")
+        assert abs(float((h_l.projected_by_layer[1][0].double() @ expected_l.double()).item())) > 1.0 - 1e-5
+
+    # Explicit {layer: row} mapping (matching apply_edit convention).
+    with mhc_centered_stream_hook(
+        model, stack_l_plus_1, alphas={1: 1.0}, diagnostics=diag, rows_by_layer={1: 4}
+    ) as h_map:
+        expected_m, _ = project_mhc_protected_direction(stack_l_plus_1[4], diag, layer=1, target="writer")
+        assert abs(float((h_map.projected_by_layer[1][0].double() @ expected_m.double()).item())) > 1.0 - 1e-5
+
+
+def test_qwen4_final_mixer_protection_partial_diagnose_and_writer_fail_closed():
+    """Issue #1511 (Defects 5c & 5d):
+    - collect_mhc_ballast_diagnostics collects Qwen4 final `hyper_connection_mixer` gate matrices for the last layer;
+    - diagnose_stream_constants on a subset of layers retains next-layer `l+1` static gate/write matrices;
+    - project_mhc_protected_direction(..., target='writer') fails closed instead of falling back to same-layer gates."""
+    # 1) Final hyper_connection_mixer on the last decoder layer (Qwen4 topology).
+    model = _Dummy4StreamModel(hidden=64, num_streams=4).eval()
+    final_mixer = nn.Module()
+    torch.manual_seed(33)
+    final_mixer.input_mix_weight_down = nn.Linear(4 * 64, 2, bias=False)
+    model.model.hyper_connection_mixer = final_mixer
+
+    tok = _DummyTokenizer()
+    prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
+    diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+    assert diag["has_final_mixer"] is True
+    assert diag["has_final_mixer_gate_write"] is True
+    assert diag["manifest_summary"]["has_final_mixer"] is True
+    assert diag["manifest_summary"]["has_final_mixer_gate_write"] is True
+    assert len(diag["final_mixer_gate_write_matrices"]) == 1
+    assert diag["manifest_summary"]["final_mixer_path"] == "model.hyper_connection_mixer"
+    assert diag["manifest_summary"]["by_layer"]["3"]["has_final_mixer"] is True
+    assert diag["manifest_summary"]["by_layer"]["3"]["has_final_mixer_gate_write"] is True
+    assert len(diag["downstream_gate_write_by_layer"][3]) == 1
+
+    # Writer projection on the last layer (layer 3) is strictly orthogonal to final_mixer.input_mix_weight_down!
+    torch.manual_seed(44)
+    r3_perp, rep3 = project_mhc_protected_direction(torch.randn(64), diag, layer=3, target="writer")
+    assert rep3["max_gate_write_dot"] < 1e-5
+    fm_rows = extract_gate_write_rows([final_mixer.input_mix_weight_down], 64)
+    assert float((fm_rows @ r3_perp.double()).abs().max().item()) < 1e-5
+
+    # downstream_scope='all' also carries final_mixer_gate_write_matrices on every layer including layer 3.
+    all_c = build_mhc_ballast_constraints(diag, target="writer", downstream_scope="all")
+    assert len(all_c["gate_write_by_layer"][3]) == 1
+    assert all_c["missing_next_block_gate_write_layers"] == []
+
+    # 2) Partial-layer diagnose_stream_constants keeps next-layer l+1 static gate/write matrices!
+    torch.manual_seed(55)
+    w_l1 = torch.randn(2, 4 * 32)
+    w_l2 = torch.randn(2, 4 * 32)
+    partial = diagnose_stream_constants(
+        {1: torch.randn(8, 4, 32)},
+        gate_write_matrices_by_layer={1: [w_l1], 2: [w_l2]},
+        num_layers=4,
+    )
+    assert partial["has_final_mixer"] is False
+    assert partial["manifest_summary"]["has_final_mixer"] is False
+    assert partial["manifest_summary"]["by_layer"]["1"]["has_next_block_gate_write"] is True
+    assert partial["manifest_summary"]["by_layer"]["1"]["downstream_gate_write_layer"] == 2
+    assert len(partial["downstream_gate_write_by_layer"][1]) == 1
+    r_part, _ = project_mhc_protected_direction(torch.randn(32), partial, layer=1, target="writer")
+    w2_rows = extract_gate_write_rows([w_l2], 32)
+    assert float((w2_rows @ r_part.double()).abs().max().item()) < 1e-5
+
+    # 3) Defect 5d: target='writer' MUST NOT fall back from empty/missing downstream_gate_write_by_layer
+    # to same-layer gate_write_matrices_by_layer!
+    for bad_diag in (
+        {"output_constants_by_layer": {1: torch.randn(4, 32)}, "downstream_gate_write_by_layer": {}, "gate_write_matrices_by_layer": {1: [w_l1]}},
+        {"output_constants_by_layer": {1: torch.randn(4, 32)}, "gate_write_matrices_by_layer": {1: [w_l1]}},
+    ):
+        with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+            project_mhc_protected_direction(torch.randn(32), bad_diag, layer=1, target="writer")
+
+
+def test_final_mixer_coverage_required_independently_of_intra_block_gates():
+    """Issue #1511 (Codex Round 1 P1): when the final layer has a final mixer with unreadable gate matrices
+    (`has_final_mixer=True, has_final_mixer_gate_write=False`) AND non-empty intra-block MLP gates
+    (`downstream_gate_write_by_layer[L-1]` non-empty), single-layer projection, pooled projection,
+    build_mhc_ballast_constraints, apply_edit, and mhc_centered_stream_hook (both downstream_scope='next'
+    and 'all') MUST all fail closed; and once valid final-mixer gate matrices are present, all succeed."""
+    import warnings
+
+    hidden = 128
+    model = _Dummy4StreamModel(hidden=hidden, num_streams=4).eval()
+    # Make layer 3 active (non-negligible write) so default mhc_centered_stream_hook and cvec audit exercise it.
+    model.model.layers[3] = _DummyGatedResidualBlock(
+        hidden, 4, layer_idx=3, ballast_stream=2, negligible_write=False
+    ).eval()
+    # Add an intra-block MLP HC gate on layer 3 so downstream_gate_write_by_layer[3] is non-empty even without
+    # readable final-mixer matrices.
+    torch.manual_seed(151101)
+    model.model.layers[3].mlp_hyper_connection = nn.Module()
+    model.model.layers[3].mlp_hyper_connection.input_mix_weight_down = nn.Linear(4 * hidden, 1, bias=False)
+
+    unreadable_mixer = nn.Module()
+    unreadable_mixer.custom_unrecognized_gate = nn.Linear(4 * hidden, 1, bias=False)
+    model.model.hyper_connection_mixer = unreadable_mixer
+
+    tok = _DummyTokenizer()
+    prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
+    diag_unreadable = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+
+    assert diag_unreadable["has_final_mixer"] is True
+    assert diag_unreadable["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["has_final_mixer"] is True
+    assert diag_unreadable["manifest_summary"]["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["is_final_layer"] is True
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_final_mixer"] is True
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_intra_block_mlp_gate_write"] is True
+    assert len(diag_unreadable["downstream_gate_write_by_layer"][3]) == 1
+
+    c_next_bad = build_mhc_ballast_constraints(diag_unreadable, target="writer", downstream_scope="next")
+    c_all_bad = build_mhc_ballast_constraints(diag_unreadable, target="writer", downstream_scope="all")
+    assert c_next_bad["missing_next_block_gate_write_layers"] == [3]
+    assert c_all_bad["missing_next_block_gate_write_layers"] == [0, 1, 2, 3]
+
+    torch.manual_seed(151102)
+    r = torch.randn(hidden)
+
+    with pytest.raises(ValueError, match="final mixer"):
+        project_mhc_protected_direction(r, diag_unreadable, layer=3, target="writer")
+    with pytest.raises(ValueError, match="final mixer"):
+        project_mhc_protected_direction(r, diag_unreadable, layer=None, target="writer")
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={3: 1.0}, diagnostics=diag_unreadable, downstream_scope="next"
+        )
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={3: 1.0}, diagnostics=diag_unreadable, downstream_scope="all"
+        )
+    # Under downstream_scope='all', even a non-final layer fails closed when the model's final mixer lacks gates.
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={2: 1.0}, diagnostics=diag_unreadable, downstream_scope="all"
+        )
+    modules = find_edit_modules(model, moe_experts="shared", mhc_block_input=True, classify_input=False)
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={3: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints=c_next_bad,
+        )
+
+    # Now expose readable final-mixer gate matrices alongside the intra-block MLP gate: all paths succeed!
+    readable_mixer = nn.Module()
+    torch.manual_seed(151103)
+    readable_mixer.input_mix_weight_down = nn.Linear(4 * hidden, 1, bias=False)
+    model.model.hyper_connection_mixer = readable_mixer
+
+    diag_readable = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+    assert diag_readable["has_final_mixer"] is True
+    assert diag_readable["has_final_mixer_gate_write"] is True
+    assert diag_readable["manifest_summary"]["by_layer"]["3"]["has_final_mixer_gate_write"] is True
+    assert diag_readable["manifest_summary"]["by_layer"]["3"]["has_next_block_gate_write"] is False
+    assert len(diag_readable["downstream_gate_write_by_layer"][3]) == 2
+
+    c_next_ok = build_mhc_ballast_constraints(diag_readable, target="writer", downstream_scope="next")
+    c_all_ok = build_mhc_ballast_constraints(diag_readable, target="writer", downstream_scope="all")
+    assert c_next_ok["missing_next_block_gate_write_layers"] == []
+    assert c_all_ok["missing_next_block_gate_write_layers"] == []
+
+    fm_rows = extract_gate_write_rows([readable_mixer.input_mix_weight_down], hidden)
+    intra_rows = extract_gate_write_rows([model.model.layers[3].mlp_hyper_connection.input_mix_weight_down], hidden)
+
+    r3_ok, _ = project_mhc_protected_direction(r, diag_readable, layer=3, target="writer")
+    assert float((fm_rows @ r3_ok.double()).abs().max().item()) < 1e-5
+    assert float((intra_rows @ r3_ok.double()).abs().max().item()) < 1e-5
+
+    r_pool_ok, _ = project_mhc_protected_direction(r, diag_readable, layer=None, target="writer")
+    assert float((fm_rows @ r_pool_ok.double()).abs().max().item()) < 1e-5
+    assert float((intra_rows @ r_pool_ok.double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={3: 1.0}, diagnostics=diag_readable, downstream_scope="next"
+    ) as h_next:
+        assert float((fm_rows @ h_next.projected_by_layer[3][0].double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={3: 1.0}, diagnostics=diag_readable, downstream_scope="all"
+    ) as h_all_3:
+        assert float((fm_rows @ h_all_3.projected_by_layer[3][0].double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={2: 1.0}, diagnostics=diag_readable, downstream_scope="all"
+    ) as h_all_2:
+        assert float((fm_rows @ h_all_2.projected_by_layer[2][0].double()).abs().max().item()) < 1e-5
+
+    # Strata cvec ballast safety also verifies cleanly on layer 3 without a next decoder block!
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rep_ok = strata_cvec.check_cvec_ballast_safety(
+            {3: r3_ok.tolist()}, arch="qwen4_moe", ballast_diagnostics=diag_readable
+        )
+    assert caught == []
+    assert rep_ok["by_layer"][3]["covered"] is True
+    assert rep_ok["verified"] is True
+    assert rep_ok["safe"] is True
+
+
+def test_mhc_contents_differ_collect_block_inputs_2d_forwards_read_and_nullspace_live_center():
+    """Issue #1511 (Defect 5e):
+    - contents_differ handles mismatched devices/dtypes/shapes without RuntimeError;
+    - collect_block_inputs handles 2D (B, H) norm inputs without IndexError and records true forwards_read
+      (not inverted skipped count) for incompletely read blocks;
+    - project_streams_centered_protected honors mode='nullspace', center_source='live'."""
+    from ablator.extract.mhc import collect_block_inputs, contents_differ
+
+    # 1) contents_differ across dtypes, shapes, and devices (CPU vs meta / CUDA if present).
+    t_f32 = torch.ones(4, dtype=torch.float32)
+    t_f16 = torch.ones(4, dtype=torch.float16)
+    t_meta = torch.empty(4, dtype=torch.float32, device="meta")
+    assert contents_differ(t_f32, t_f16) is True
+    assert contents_differ(t_f32, torch.ones(5, dtype=torch.float32)) is True
+    assert contents_differ(t_f32, t_meta) is True
+    assert contents_differ(t_f32, t_f32.clone()) is False
+    if torch.cuda.is_available():
+        assert contents_differ(t_f32, t_f32.to("cuda")) is True
+
+    # 2) collect_block_inputs: 2D norm input (no IndexError) + accurate forwards_read on skipped batch.
+    class _Block2DAndSkip(nn.Module):
+        def __init__(self, hidden: int = 8, *, skip_call: int | None = None):
+            super().__init__()
+            self.input_layernorm = nn.LayerNorm(hidden)
+            self.skip_call = skip_call
+            self._calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self._calls += 1
+            if self.skip_call is not None and self._calls == self.skip_call:
+                return x
+            return self.input_layernorm(x)
+
+    class _Model2D(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=8, num_hidden_layers=2)
+            self.embed_tokens = nn.Embedding(64, 8)
+            self.layers = nn.ModuleList([
+                _Block2DAndSkip(8, skip_call=None),  # runs on all 3 batches
+                _Block2DAndSkip(8, skip_call=2),     # runs on 2 of 3 batches (skipped on batch 2!)
+            ])
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None):
+            # Pass 2D (B, H) tensor directly into block input norms!
+            h = self.embed_tokens(input_ids)[:, -1, :]
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    tok = _DummyTokenizer()
+    rec = collect_block_inputs(
+        _Model2D().eval(),
+        tok,
+        PromptSet("p", ["one two", "three four", "five six"]),
+        batch_size=1,
+        probe=False,
+    )
+    # 1 embedding row + 1 complete block (block 0); block 1 ran on 2 of 3 forwards (NOT inverted 1!).
+    assert rec["rows"].shape == (2, 3, 8)
+    assert len(rec["blocks_read_incompletely"]) == 1
+    inc = rec["blocks_read_incompletely"][0]
+    assert inc["block_index"] == 1
+    assert inc["forwards_read"] == 2
+    assert inc["items_read"] == 2
+    assert any("2 of the 3 forwards" in desc for desc in rec["rows_read_on"])
+
+    # 3) project_streams_centered_protected with mode='nullspace', center_source='live' preserves live mean!
+    torch.manual_seed(77)
+    N, S, H = 32, 4, 32
+    dyn = 0.2 * torch.randn(N, S, H)
+    dyn = dyn - dyn.mean(dim=0, keepdim=True)
+    cal_m = torch.randn(S, H)
+    r_dir = torch.randn(H)
+    r_dir = r_dir / r_dir.norm()
+    # Shifted live batch whose mean has a strong component along r_dir, distinct from cal_m.
+    shifted_streams = dyn + cal_m.unsqueeze(0) + 5.0 * r_dir.view(1, 1, H)
+
+    out_live, meta_live = project_streams_centered_protected(
+        shifted_streams, r_dir, stream_constants=cal_m, mode="nullspace", center_source="live"
+    )
+    assert meta_live["mode"] == "nullspace"
+    assert meta_live["center_source"] == "live"
+    assert meta_live["max_constant_vector_delta"] < 1e-6
+    assert meta_live["max_constant_norm_delta"] < 1e-6
+
+    out_cal, meta_cal = project_streams_centered_protected(
+        shifted_streams, r_dir, stream_constants=cal_m, mode="nullspace", center_source="calibration"
+    )
+    assert meta_cal["center_source"] == "calibration"
+    # Calibration nullspace orthogonalizes against cal_m (not shifted live_mean), so live mean shifts!
+    assert meta_cal["max_constant_vector_delta"] > 0.5
+    assert not torch.allclose(out_live, out_cal)

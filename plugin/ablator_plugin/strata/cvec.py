@@ -147,11 +147,9 @@ def check_cvec_ballast_safety(
                 or ballast_diagnostics.get("constants_by_layer")
                 or {}
             )
-        gw_by_layer = (
-            ballast_diagnostics.get("downstream_gate_write_by_layer")
-            or ballast_diagnostics.get("gate_write_matrices_by_layer")
-            or {}
-        )
+        # Fail closed: Strata cvec acts post-block (writer side) and must audit against downstream gate/write
+        # matrices, never silently falling back to same-layer `gate_write_matrices_by_layer` (issue #1511).
+        gw_by_layer = ballast_diagnostics.get("downstream_gate_write_by_layer") or {}
         early_layers = set(int(l) for l in (ballast_diagnostics.get("early_protected_layers") or ()))
         neg_layers = set(int(l) for l in (ballast_diagnostics.get("negligible_write_layers") or ()))
         summary_by_layer = summary.get("by_layer") or {}
@@ -202,21 +200,54 @@ def check_cvec_ballast_safety(
                             if dot > max_gw_cos:
                                 max_gw_cos = dot
 
-            # Exempt missing downstream gate/write ONLY when diagnostics explicitly established this layer as
-            # the model's final decoder block (`is_final_layer is True`), never for sparse/truncated subsets;
-            # and for 2-HC blocks with intra-block matrices, ALSO require next-block coverage (`has_next_block_gate_write`)
-            # on non-final layers (PR #1425 Codex P1 + Claude Major).
-            layer_summary = summary_by_layer.get(str(hf_layer)) or summary_by_layer.get(hf_layer)
-            no_downstream_expected = (
-                isinstance(layer_summary, Mapping)
-                and layer_summary.get("is_final_layer") is True
+            # Distinguish the 3 downstream gate/write coverage regimes explicitly (PR #1425, issue #1511):
+            #   1) Final decoder block with NO final mixer: no downstream gate/write expected (exempt).
+            #   2) Final decoder block WITH a final mixer: require final-mixer coverage (`has_final_mixer_gate_write
+            #      is True`) independently of intra-block MLP gates, without requiring `has_next_block_gate_write`.
+            #   3) Non-final (or sparse/unmarked) layer: require non-empty downstream matrices and
+            #      `has_next_block_gate_write is not False`.
+            layer_summary = summary_by_layer.get(str(hf_layer))
+            if layer_summary is None:
+                layer_summary = summary_by_layer.get(hf_layer)
+            is_final_layer = isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True
+            layer_has_final_mixer = is_final_layer and (
+                layer_summary.get("has_final_mixer") is True
+                or (
+                    layer_summary.get("has_final_mixer") is None
+                    and (summary.get("has_final_mixer") is True or bool(summary.get("final_mixer_path")))
+                )
             )
-            missing_next_block_gw = (
-                isinstance(layer_summary, Mapping)
-                and not no_downstream_expected
-                and layer_summary.get("has_next_block_gate_write") is False
-            )
-            gw_covered = no_downstream_expected or (has_gw and not missing_next_block_gw)
+            is_final_no_mixer = is_final_layer and not layer_has_final_mixer
+            is_final_with_mixer = is_final_layer and layer_has_final_mixer
+            if is_final_no_mixer:
+                gw_covered = True
+            elif is_final_with_mixer:
+                has_fm_mats = True
+                if "final_mixer_gate_write_matrices" in ballast_diagnostics:
+                    raw_fm = ballast_diagnostics.get("final_mixer_gate_write_matrices")
+                    if raw_fm is None:
+                        has_fm_mats = False
+                    elif hasattr(raw_fm, "numel"):
+                        has_fm_mats = int(raw_fm.numel()) > 0
+                    elif isinstance(raw_fm, (list, tuple)):
+                        has_fm_mats = len(raw_fm) > 0
+                    else:
+                        has_fm_mats = bool(raw_fm)
+                gw_covered = (
+                    has_gw
+                    and (layer_summary.get("has_final_mixer_gate_write") is True)
+                    and has_fm_mats
+                    and (
+                        "has_final_mixer_gate_write" not in summary
+                        or summary.get("has_final_mixer_gate_write") is True
+                    )
+                )
+            else:
+                missing_next_block_gw = (
+                    isinstance(layer_summary, Mapping)
+                    and layer_summary.get("has_next_block_gate_write") is False
+                )
+                gw_covered = has_gw and not missing_next_block_gw
             covered = has_consts and gw_covered
             layer_warn = []
             if not has_consts:
@@ -226,9 +257,14 @@ def check_cvec_ballast_safety(
                 )
             if not gw_covered:
                 all_covered = False
-                layer_warn.append(
-                    f"missing downstream gate/write diagnostics for hf_layer={hf_layer} (unverified)"
-                )
+                if is_final_with_mixer:
+                    layer_warn.append(
+                        f"missing downstream gate/write diagnostics (final mixer) for hf_layer={hf_layer} (unverified)"
+                    )
+                else:
+                    layer_warn.append(
+                        f"missing downstream gate/write diagnostics for hf_layer={hf_layer} (unverified)"
+                    )
             if max_const_cos > float(max_alignment_warn):
                 layer_warn.append(f"constant alignment {max_const_cos:.4g} > {max_alignment_warn}")
             if max_gw_cos > float(max_alignment_warn):

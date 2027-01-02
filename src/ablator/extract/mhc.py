@@ -127,6 +127,14 @@ def contents_differ(original, snapshot, seen: set[tuple[int, int]] | None = None
             # A value put at another kind is not read as the state the run read at that name, so the record is read
             # as stale instead of raising on the shape of the copy (issue #200, review round 49).
             return True
+        if isinstance(original, torch.Tensor):
+            if original is snapshot:
+                return False
+            if original.device != snapshot.device or original.dtype != snapshot.dtype or original.shape != snapshot.shape:
+                return True
+            if original.is_meta or snapshot.is_meta:
+                return True
+            return not torch.equal(original, snapshot)
         if isinstance(original, (list, dict, tuple)) or (hasattr(original, "__dict__")
                                                          and not isinstance(original, nn.Module)):
             # A container can carry itself, so the run reads each pair once: a pair it already read is not read as a
@@ -137,8 +145,6 @@ def contents_differ(original, snapshot, seen: set[tuple[int, int]] | None = None
             if pair in seen:
                 return False
             seen.add(pair)
-        if isinstance(original, torch.Tensor):
-            return original is not snapshot and not torch.equal(original, snapshot)
         if isinstance(original, list):
             return len(original) != len(snapshot) or any(contents_differ(one, other, seen)
                                                          for one, other in zip(original, snapshot))
@@ -225,28 +231,75 @@ def slots_of(value) -> list:
     return list(getattr(value, "__dict__", {}).items())
 
 
-def snapshot_pairs(value, seen: set[int] | None = None):
-    """The object the model carries, the run's copy of it, and the slots that point at the parts recorded under it
-    (issue #200, review round 42, review round 45, review round 46, review round 50).
+def _copy_slot_value(container, copies, slot, part):
+    """Read the counterpart of `part` inside an already deep-copied `copies`, falling back to `copy_state`."""
+    if isinstance(container, (list, tuple)) and isinstance(copies, (list, tuple)) and isinstance(slot, int) and 0 <= slot < len(copies):
+        return copies[slot]
+    if isinstance(container, dict) and isinstance(copies, dict) and slot in copies:
+        return copies[slot]
+    if hasattr(container, "__dict__") and hasattr(copies, "__dict__") and slot in copies.__dict__:
+        return copies.__dict__[slot]
+    return copy_state(part)
 
-    The tree is kept so a nested mutable object is put back at its own identity instead of being replaced by the
-    copy, and so a part the probe removed is put back at the slot the run read it at instead of reached at an index
-    the container no longer carries, or at the name a dict or an object no longer carries. None when the value has
-    no copy the run can put back.
+
+def _restore_value(value):
+    """Return an isolated copy of `value` so writing back into the live model never contaminates the snapshot."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, (int, float, bool, str, bytes, complex, frozenset, type(None))):
+        return value
+    if isinstance(value, tuple) and not mutable_part(value):
+        return value
+    copied = copy_state(value)
+    return value if copied is CANNOT_BE_COPIED else copied
+
+
+def snapshot_pairs(value, seen: dict[int, Any] | set[int] | None = None, *,
+                   _copies: Any = None, _has_copies: bool = False):
+    """The object the model carries, the run's copy of it, and the slots that point at the parts recorded under it
+    (issue #200, review round 42, review round 45, review round 46, review round 50; issue #1511).
+
+    The graph is kept as a `dict[id, node]` so aliased and cyclic slots point to the same recorded child node
+    rather than dropping the slot, preserving object identity and cycles across restores while keeping the snapshot
+    copy isolated from subsequent live-model mutations. None when the value has no copy the run can put back.
     """
-    if seen is None:
-        seen = set()
-    if id(value) in seen or not mutable_part(value):
+    if not mutable_part(value):
         return None
-    seen.add(id(value))
-    copies = copy_state(value)
+    if seen is None:
+        nodes: dict[int, Any] = {}
+        blocked_ids: set[int] = set()
+    elif isinstance(seen, dict):
+        nodes = seen
+        blocked_ids = set()
+    else:
+        nodes = {}
+        blocked_ids = seen
+    obj_id = id(value)
+    if obj_id in nodes:
+        return nodes[obj_id]
+    if obj_id in blocked_ids:
+        return None
+    copies = _copies if _has_copies else copy_state(value)
     if copies is CANNOT_BE_COPIED:
         return None
     node = (value, copies, {})
+    nodes[obj_id] = node
     for slot, part in slots_of(value):
-        child = snapshot_pairs(part, seen)
-        if child is not None:
-            node[2][slot] = child
+        if not mutable_part(part):
+            continue
+        part_id = id(part)
+        if part_id in nodes:
+            node[2][slot] = nodes[part_id]
+            continue
+        if part_id in blocked_ids:
+            continue
+        part_copy = _copy_slot_value(value, copies, slot, part)
+        if part_copy is CANNOT_BE_COPIED:
+            return None
+        child = snapshot_pairs(part, nodes, _copies=part_copy, _has_copies=True)
+        if child is None:
+            return None
+        node[2][slot] = child
     return node
 
 
@@ -288,100 +341,132 @@ def put_input_at_the_slot(args, kwargs, value, slot) -> tuple:
     return (args, {**kwargs, slot: value})
 
 
-def pair_ids(node) -> set[int]:
+def pair_ids(node, _visited: set[int] | None = None) -> set[int]:
     """The objects the run read as its own pair under `node`, the node itself included (issue #200, review round
-    42, review round 46)."""
-    found = {id(node[0])}
+    42, review round 46; issue #1511)."""
+    if _visited is None:
+        _visited = set()
+    obj_id = id(node[0])
+    if obj_id in _visited:
+        return set()
+    _visited.add(obj_id)
+    found = {obj_id}
     for child in node[2].values():
-        found |= pair_ids(child)
+        found |= pair_ids(child, _visited)
     return found
 
 
 def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None,
                            put_back: set[tuple[int, int]] | None = None) -> set[int]:
     """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
-    round 24, review round 42, review round 45, review round 46, review round 49, review round 50, review round 52).
+    round 24, 42, 45, 46, 49, 50, 52; issue #1511).
 
     The contents are put at the objects, not at the names, so a model that reads the same object under another name
     keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
-    outside the container keeps that object instead of the copy the run put in its place. A slot that points back at
-    a pair the run already read is kept as the object it carries, so a cycle is not replaced by the copy. A slot the
-    probe removed is put back at the slot the run read it at, not reached at an index the container no longer
-    carries, and a name the probe removed at a dict or at an object is put back at that name. A tuple is put back at
-    the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44, review round
-    50).
-
-    The walk keeps its own record of the pairs it put at, apart from the comparison's record of the pairs it read:
-    a part the comparison read is not read as a part the walk already put back, so a nested container the probe
-    moved is put back at its own object instead of being left with the probe's move (issue #200, review round 52).
+    outside the container keeps that object instead of the copy the run put in its place. Aliased and cyclic slots
+    restore the original live reference, every non-child write copies from the snapshot so live mutations never
+    contaminate the saved snapshot, and each `contents_differ` comparison uses a fresh cycle set so modified nested
+    slots are never skipped.
     """
-    if seen is None:
-        seen = set()
     if put_back is None:
         put_back = set()
     obj, copies, children = node
     pair = (id(obj), id(copies))
     if pair in put_back:
         return set()
-    if not contents_differ(obj, copies, seen):
-        return set()
     put_back.add(pair)
-    put_at = {id(obj)}
+    put_at: set[int] = set()
     if isinstance(obj, torch.Tensor):
-        obj.copy_(copies)
+        if contents_differ(obj, copies):
+            if obj.shape != copies.shape:
+                obj.resize_(copies.shape)
+            obj.copy_(copies)
+            put_at.add(id(obj))
     elif isinstance(obj, list):
+        changed_self = len(obj) != len(copies)
         for index, value in enumerate(copies):
             child = children.get(index)
             if child is not None:
                 if index < len(obj):
-                    obj[index] = child[0]
+                    if obj[index] is not child[0]:
+                        obj[index] = child[0]
+                        changed_self = True
                 else:
                     obj.append(child[0])
-                put_at |= put_pair_at_its_object(child, seen, put_back)
+                    changed_self = True
+                put_at |= put_pair_at_its_object(child, None, put_back)
             elif index < len(obj):
-                if contents_differ(obj[index], value, seen):
-                    obj[index] = value
+                if contents_differ(obj[index], value):
+                    obj[index] = _restore_value(value)
+                    changed_self = True
             else:
-                obj.append(value)
-        del obj[len(copies):]
+                obj.append(_restore_value(value))
+                changed_self = True
+        if len(obj) > len(copies):
+            del obj[len(copies):]
+            changed_self = True
+        if changed_self:
+            put_at.add(id(obj))
     elif isinstance(obj, dict):
-        for key in set(obj) - set(copies):
-            del obj[key]
+        changed_self = False
+        extra_keys = set(obj) - set(copies)
+        if extra_keys:
+            for key in extra_keys:
+                del obj[key]
+            changed_self = True
         for key, value in copies.items():
             child = children.get(key)
             if child is not None:
-                obj[key] = child[0]
-                put_at |= put_pair_at_its_object(child, seen, put_back)
+                if key not in obj or obj[key] is not child[0]:
+                    obj[key] = child[0]
+                    changed_self = True
+                put_at |= put_pair_at_its_object(child, None, put_back)
             elif key in obj:
-                if contents_differ(obj[key], value, seen):
-                    obj[key] = value
+                if contents_differ(obj[key], value):
+                    obj[key] = _restore_value(value)
+                    changed_self = True
             else:
                 # A name the probe removed at the container leaves nothing to compare, so the value the run read is
                 # put back at the name the run read it at (issue #200, review round 46, review round 50).
-                obj[key] = value
+                obj[key] = _restore_value(value)
+                changed_self = True
+        if changed_self:
+            put_at.add(id(obj))
     elif isinstance(obj, set):
-        obj.clear()
-        obj.update(copies)
+        if contents_differ(obj, copies):
+            obj.clear()
+            obj.update(_restore_value(v) for v in copies)
+            put_at.add(id(obj))
     elif isinstance(obj, tuple):
-        for index, value in enumerate(copies):
+        for index, _value in enumerate(copies):
             child = children.get(index)
             if child is not None:
-                put_at |= put_pair_at_its_object(child, seen, put_back)
+                put_at |= put_pair_at_its_object(child, None, put_back)
     elif hasattr(obj, "__dict__"):
-        for key in set(obj.__dict__) - set(copies.__dict__):
-            del obj.__dict__[key]
+        changed_self = False
+        extra_keys = set(obj.__dict__) - set(copies.__dict__)
+        if extra_keys:
+            for key in extra_keys:
+                del obj.__dict__[key]
+            changed_self = True
         for key, value in copies.__dict__.items():
             child = children.get(key)
             if child is not None:
-                obj.__dict__[key] = child[0]
-                put_at |= put_pair_at_its_object(child, seen, put_back)
+                if key not in obj.__dict__ or obj.__dict__[key] is not child[0]:
+                    obj.__dict__[key] = child[0]
+                    changed_self = True
+                put_at |= put_pair_at_its_object(child, None, put_back)
             elif key in obj.__dict__:
-                if contents_differ(obj.__dict__[key], value, seen):
-                    obj.__dict__[key] = value
+                if contents_differ(obj.__dict__[key], value):
+                    obj.__dict__[key] = _restore_value(value)
+                    changed_self = True
             else:
                 # An attribute the probe removed at the object leaves nothing to compare, so the value the run read
                 # is put back at the name the run read it at (issue #200, review round 46, review round 50).
-                obj.__dict__[key] = value
+                obj.__dict__[key] = _restore_value(value)
+                changed_self = True
+        if changed_self:
+            put_at.add(id(obj))
     return put_at
 
 
@@ -878,17 +963,18 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # its norm with the input as a keyword, and a positional-only reading would put no row while the record
             # names the block as read (issue #200, review round 5, review round 31, review round 46).
             row_value, _ = the_input_argument(module, args, kwargs)
-            if row_value is None:
+            if not isinstance(row_value, torch.Tensor) or int(row_value.dim()) < 2:
                 return
             # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
             # that stays where the forward ran holds the sequence-sized activation behind it for every batch
             # the run walks through (issue #200, review round 2, issue #118). The collector runs under
             # `torch.no_grad()`, so the copy carries no forward graph and nothing behind it is kept for the
             # batches the run walked (issue #200, review round 11).
-            captured[key].append(row_value[:, -1, :].to(torch.float32).cpu())
+            row_slice = row_value[:, -1, :] if int(row_value.dim()) >= 3 else row_value
+            captured[key].append(row_slice.to(torch.float32).cpu())
             # The row is read at every position the block answered. A shape that puts no dim for the positions
             # the run walked is read at the point the collector names, not as a position (issue #200, review
-            # round 5, review round 31).
+            # round 5, review round 31; issue #1511).
             if int(row_value.dim()) >= 3:
                 row_fulls[key] = row_value.to(torch.float32).cpu()
 
@@ -927,13 +1013,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             sequence = None
             if args and isinstance(args[0], torch.Tensor) and int(args[0].dim()) >= 2:
                 sequence = int(args[0].shape[1])
-            if int(out.dim()) >= 4 or hidden is None or int(out.shape[-1]) != int(hidden) or (
+            if int(out.dim()) < 2 or int(out.dim()) >= 4 or hidden is None or int(out.shape[-1]) != int(hidden) or (
                     int(out.dim()) == 3 and sequence is not None and int(out.shape[1]) != sequence):
                 # The shape is named with the reason the run cannot put it as a row: an extra dim between the item
                 # and the row width, or a last dim that is not the row width the model names (issue #200, review
                 # round 18, review round 31, review round 32).
                 dims = tuple(int(size) for size in out.shape)
-                if int(out.dim()) >= 4:
+                if int(out.dim()) < 2:
+                    reason = f"has rank {int(out.dim())} (< 2), carrying no item dimension"
+                elif int(out.dim()) >= 4:
                     reason = f"carries the streams between the item and the row width at {dims[1:-1]}"
                 elif hidden is None:
                     reason = (f"puts a last dim of {int(out.shape[-1])}, and the run named no row width to "
@@ -941,10 +1029,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 else:
                     reason = (f"puts a last dim of {int(out.shape[-1])}, which is not the row width the model "
                               f"names ({int(hidden)})")
-                embedding_no_row.append((int(out.shape[0]), dims, reason))
+                embedding_no_row.append((int(out.shape[0]) if int(out.dim()) >= 1 else 0, dims, reason))
                 return
             embedding_ran.append(len(embedding_ran))
-            captured["embedding"].append(out[:, -1, :].to(torch.float32).cpu())
+            emb_slice = out[:, -1, :] if int(out.dim()) >= 3 else out
+            captured["embedding"].append(emb_slice.to(torch.float32).cpu())
 
         handles.append(embedding.register_forward_hook(keep_embedding))
 
@@ -1182,7 +1271,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if not on_module:
                     parts = torch.stack([changes[item].reshape(int(streams), int(hidden)).mean(dim=0)
                                          for item in sorted(changes)])
-                    row_value = row_value + parts.unsqueeze(1).to(device=row_value.device, dtype=row_value.dtype)
+                    if int(row_value.dim()) >= 3:
+                        parts = parts.unsqueeze(1)
+                    row_value = row_value + parts.to(device=row_value.device, dtype=row_value.dtype)
                 rows[key] = row_value.to(torch.float32).cpu()
                 if not on_module:
                     return put_input_at_the_slot(args, kwargs, row_value, slot)
@@ -2003,7 +2094,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                              "named as not read (issue #200, review round 33))")
                             if prompt_set.prompts and not per_block[entry["index"]] else
                             (f"{entry['norm_path']} (the block ran its input norm at "
-                             f"{len(parts_not_read[entry['index']])} of the {len(batches_walked)} forwards the run "
+                             f"{len(batches_walked) - len(parts_not_read[entry['index']])} of the "
+                             f"{len(batches_walked)} forwards the run "
                              f"walked, so it put rows for {counts[entry['index']]} of the "
                              f"{len(prompt_set.prompts)} items the run collected, "
                              "so the item dimension the record puts does not include the forwards it put no row at; "
@@ -2076,7 +2168,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            f"{len(rows_put_by)} rows for {len(rows_put_by)} blocks the run read.")),
         "embedding_row_put": embedding_rows is not None,
         "rows_put_by": rows_put_by,
-        "blocks_read_incompletely": [{"block": path, "forwards_read": len(parts_not_read[index]),
+        "blocks_read_incompletely": [{"block": path,
+                                      "forwards_read": len(batches_walked) - len(parts_not_read[index]),
                                       "items_read": count, "block_index": index}
                                      for index, path, count in read_incompletely],
         "probe_read_at_mode": caller_mode,
@@ -3116,6 +3209,9 @@ def _finalize_stream_diagnostics_from_moments(
     sublayer_out_sum: dict[int, torch.Tensor],
     gw_by_layer: dict[int, list[torch.Tensor]],
     intra_block_mlp_gw_by_layer: dict[int, list[torch.Tensor]] | None = None,
+    final_mixer_gw: Sequence[torch.Tensor] | None = None,
+    final_mixer_path: str | None = None,
+    final_mixer_present: bool = False,
     skipped_gw_by_layer: dict[int, list[dict[str, Any]]],
     constant_ratio_threshold: float,
     negligible_write_threshold: float,
@@ -3265,15 +3361,15 @@ def _finalize_stream_diagnostics_from_moments(
 
         # Downstream gate/write networks that read layer l's writer outputs:
         # 1) intra-block MLP HC wrapper (if present, e.g. Qwen4Exp `mlp_hyper_connection`) reading o_proj/out_proj;
-        # 2) exact next block `l + 1`'s entry gate/write matrices reading block l's output (PR #1425 C1 + Major 2).
+        # 2) exact next block `l + 1`'s entry gate/write matrices reading block l's output (PR #1425 C1 + Major 2);
+        # 3) on the final decoder layer, any model-level final `hyper_connection_mixer` (Qwen4; issue #1511).
+        is_final_layer = bool(num_layers is not None and int(num_layers) > 0 and layer == int(num_layers) - 1)
         next_layer = (layer + 1) if (layer + 1) in gw_by_layer else None
         intra_mats = list((intra_block_mlp_gw_by_layer or {}).get(layer, ()))
         next_mats = list(gw_by_layer.get(next_layer, ())) if next_layer is not None else []
-        downstream_mats = intra_mats + next_mats
+        final_mats = list(final_mixer_gw or ()) if is_final_layer else []
+        downstream_mats = intra_mats + (final_mats if is_final_layer else next_mats)
         downstream_gw_by_layer[layer] = downstream_mats
-        # Explicit finality flag: only True when the total decoder depth `num_layers` is known and this layer is
-        # `num_layers - 1`. Sparse/truncated subsets must NEVER be misclassified as final layers (PR #1425).
-        is_final_layer = bool(num_layers is not None and int(num_layers) > 0 and layer == int(num_layers) - 1)
 
         _, sub_meta = build_protected_subspace_basis(
             constants=output_constants_by_layer.get(layer),
@@ -3297,6 +3393,9 @@ def _finalize_stream_diagnostics_from_moments(
             "early_protected": layer in early_protected_layers,
             "negligible_write_layer": all_negligible,
             "is_final_layer": is_final_layer,
+            "has_final_mixer": bool(is_final_layer and final_mixer_present),
+            "has_final_mixer_gate_write": bool(final_mats),
+            "final_mixer_path": (final_mixer_path if is_final_layer and final_mixer_path else None),
             "has_intra_block_mlp_gate_write": bool(intra_mats),
             "has_next_block_gate_write": bool(next_mats),
             "downstream_gate_write_layer": next_layer,
@@ -3332,6 +3431,9 @@ def _finalize_stream_diagnostics_from_moments(
         ),
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
+        "final_mixer_path": final_mixer_path,
+        "has_final_mixer": bool(final_mixer_present),
+        "has_final_mixer_gate_write": bool(final_mixer_gw),
         "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constant_ratio_threshold": float(constant_ratio_threshold),
         "negligible_write_threshold": float(negligible_write_threshold),
@@ -3348,6 +3450,9 @@ def _finalize_stream_diagnostics_from_moments(
         "manifest_summary": manifest_summary,
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
+        "final_mixer_path": final_mixer_path,
+        "has_final_mixer": bool(final_mixer_present),
+        "has_final_mixer_gate_write": bool(final_mixer_gw),
         "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constants_by_layer": input_constants_by_layer,
         "input_constants_by_layer": input_constants_by_layer,
@@ -3355,6 +3460,7 @@ def _finalize_stream_diagnostics_from_moments(
         "sublayer_means_by_layer": sublayer_means_by_layer,
         "gate_write_matrices_by_layer": gw_by_layer,
         "intra_block_mlp_gate_write_by_layer": dict(intra_block_mlp_gw_by_layer or {}),
+        "final_mixer_gate_write_matrices": list(final_mixer_gw or ()),
         "downstream_gate_write_by_layer": downstream_gw_by_layer,
         "global_ballast_streams": global_ballast,
         "early_protected_layers": early_protected_layers,
@@ -3469,13 +3575,33 @@ def diagnose_stream_constants(
             rg = raw_rg.detach().to(device="cpu", dtype=torch.float64).reshape(-1, n_streams)
             read_abs[layer] = rg.abs().sum(dim=0)
 
-        raw_gw = _lookup_layer_key(gate_write_matrices_by_layer, layer)
+    # Retain static gate/write matrices for ALL layers supplied in `gate_write_matrices_by_layer`
+    # (including next layer `l+1` when diagnosing a subset of layers; issue #1511).
+    all_gw_layers: set[int] = set(layers_sorted)
+    if gate_write_matrices_by_layer is not None:
+        for k in gate_write_matrices_by_layer:
+            if isinstance(k, bool):
+                raise ValueError(f"gate_write_matrices_by_layer key must be a non-negative int, got {k!r} (issue #1405)")
+            try:
+                k_int = int(k)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"gate_write_matrices_by_layer key must be an int, got {k!r} (issue #1405)") from exc
+            if k_int < 0:
+                raise ValueError(f"gate_write_matrices_by_layer key must be non-negative, got {k_int} (issue #1405)")
+            if num_layers is not None and k_int >= int(num_layers):
+                raise ValueError(
+                    f"gate_write_matrices_by_layer contains layer index {k_int} >= num_layers={int(num_layers)} "
+                    "(issue #1405)"
+                )
+            all_gw_layers.add(k_int)
+    for gw_layer in sorted(all_gw_layers):
+        raw_gw = _lookup_layer_key(gate_write_matrices_by_layer, gw_layer)
         gw_mats: list[torch.Tensor] = []
         for item in _normalize_gw_seq(raw_gw):
             t = getattr(item, "weight", item)
             if isinstance(t, torch.Tensor):
                 gw_mats.append(t.detach().to(device="cpu"))
-        gw_by_layer[layer] = gw_mats
+        gw_by_layer[gw_layer] = gw_mats
 
     return _finalize_stream_diagnostics_from_moments(
         layers_sorted,
@@ -3497,6 +3623,131 @@ def diagnose_stream_constants(
         num_layers=num_layers,
         allow_input_as_output_fallback=(output_streams_by_layer is None),
     )
+
+
+def _final_layer_has_mixer(
+    layer_summary: Mapping[str, Any] | None,
+    summary: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether `layer_summary` is a final decoder block followed by a model-level final mixer."""
+    if not (isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True):
+        return False
+    if layer_summary.get("has_final_mixer") is True:
+        return True
+    if layer_summary.get("has_final_mixer") is False:
+        return False
+    return isinstance(summary, Mapping) and (
+        summary.get("has_final_mixer") is True or bool(summary.get("final_mixer_path"))
+    )
+
+
+def _layer_is_final_without_mixer(
+    layer_summary: Mapping[str, Any] | None,
+    summary: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether `layer_summary` establishes a true final decoder block with no final mixer."""
+    return (
+        isinstance(layer_summary, Mapping)
+        and layer_summary.get("is_final_layer") is True
+        and not _final_layer_has_mixer(layer_summary, summary)
+    )
+
+
+def _model_has_final_mixer(summary: Mapping[str, Any] | None) -> bool:
+    """Whether diagnostics summary indicates a model-level final `hyper_connection_mixer`."""
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("has_final_mixer") is True or bool(summary.get("final_mixer_path")):
+        return True
+    by_layer = summary.get("by_layer")
+    if isinstance(by_layer, Mapping):
+        for entry in by_layer.values():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("is_final_layer") is True
+                and entry.get("has_final_mixer") is True
+            ):
+                return True
+    return False
+
+
+def _model_missing_final_mixer_gate_write(
+    summary: Mapping[str, Any] | None,
+    *,
+    final_mixer_gw_present: bool | None = None,
+) -> bool:
+    """Whether diagnostics indicate a model-level final mixer whose gate/write matrices are missing."""
+    if not _model_has_final_mixer(summary):
+        return False
+    if final_mixer_gw_present is False:
+        return True
+    if not isinstance(summary, Mapping):
+        return True
+    by_layer = summary.get("by_layer")
+    final_entries = (
+        [
+            entry for entry in by_layer.values()
+            if isinstance(entry, Mapping)
+            and entry.get("is_final_layer") is True
+            and entry.get("has_final_mixer") is True
+        ]
+        if isinstance(by_layer, Mapping)
+        else []
+    )
+    if any(entry.get("has_final_mixer_gate_write") is not True for entry in final_entries):
+        return True
+    if "has_final_mixer_gate_write" in summary:
+        return summary.get("has_final_mixer_gate_write") is not True
+    return not bool(final_entries)
+
+
+def _final_mixer_gw_present_from_diagnostics(
+    diagnostics: Mapping[str, Any],
+    *,
+    require_explicit: bool = False,
+) -> bool | None:
+    if "final_mixer_gate_write_matrices" in diagnostics:
+        return bool(_normalize_gw_seq(diagnostics.get("final_mixer_gate_write_matrices")))
+    return False if require_explicit else None
+
+
+def _layer_missing_writer_downstream_gate_write(
+    layer_summary: Mapping[str, Any] | None,
+    *,
+    summary: Mapping[str, Any] | None = None,
+    downstream_scope: str = "next",
+    final_mixer_gw_present: bool | None = None,
+) -> bool:
+    """Whether writer diagnostics mark a layer as missing required downstream gate/write coverage (#1511).
+
+    - Final layer (`is_final_layer is True`):
+      * Without final mixer: exempt (no downstream gate/write expected).
+      * With final mixer: requires `has_final_mixer_gate_write is True` (and non-empty final-mixer matrices
+        when supplied), independently of intra-block MLP gates; never requires `has_next_block_gate_write`.
+    - Non-final layer (`is_final_layer is not True`):
+      * Requires `has_next_block_gate_write is not False`.
+      * Under `downstream_scope == 'all'`, if the model has a final mixer, also requires readable final-mixer
+        gate/write matrices for complete downstream coverage.
+    """
+    if isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True:
+        if not _final_layer_has_mixer(layer_summary, summary):
+            return False
+        if layer_summary.get("has_final_mixer_gate_write") is not True:
+            return True
+        if final_mixer_gw_present is False:
+            return True
+        if isinstance(summary, Mapping) and "has_final_mixer_gate_write" in summary:
+            if summary.get("has_final_mixer_gate_write") is not True:
+                return True
+        return False
+
+    if isinstance(layer_summary, Mapping) and layer_summary.get("has_next_block_gate_write") is False:
+        return True
+    if downstream_scope == "all" and _model_missing_final_mixer_gate_write(
+        summary, final_mixer_gw_present=final_mixer_gw_present
+    ):
+        return True
+    return False
 
 
 def build_mhc_ballast_constraints(
@@ -3538,9 +3789,8 @@ def build_mhc_ballast_constraints(
     summary_by_layer = summary.get("by_layer") or {}
     final_layers = sorted(
         int(k) for k, entry in summary_by_layer.items()
-        if isinstance(entry, Mapping) and entry.get("is_final_layer") is True
+        if _layer_is_final_without_mixer(entry, summary)
     )
-    final_set = set(final_layers)
     observed_only_out = bool(summary.get("output_constants_observed_only", False))
 
     if target == "writer":
@@ -3552,6 +3802,7 @@ def build_mhc_ballast_constraints(
             if downstream_scope == "all":
                 raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
                 intra_gw = diagnostics.get("intra_block_mlp_gate_write_by_layer") or {}
+                final_mixer_gw_list = list(_normalize_gw_seq(diagnostics.get("final_mixer_gate_write_matrices")))
                 all_layers = sorted(
                     set(int(k) for k in consts_src)
                     | set(int(k) for k in raw_gw)
@@ -3561,6 +3812,7 @@ def build_mhc_ballast_constraints(
                     l: (
                         list(_normalize_gw_seq(_lookup_layer_key(intra_gw, l)))
                         + [m for k in all_layers if k > l for m in _normalize_gw_seq(_lookup_layer_key(raw_gw, k))]
+                        + final_mixer_gw_list
                     )
                     for l in all_layers
                 }
@@ -3578,15 +3830,9 @@ def build_mhc_ballast_constraints(
 
     missing_next_gw_set: set[int] = set()
     if target == "writer" and use_gw:
-        for k, entry in summary_by_layer.items():
-            if (
-                isinstance(entry, Mapping)
-                and entry.get("is_final_layer") is not True
-                and entry.get("has_next_block_gate_write") is False
-            ):
-                missing_next_gw_set.add(int(k))
         if downstream_scope == "all":
             raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+            final_mixer_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=True)
             num_layers_val = summary.get("num_layers")
             all_layers = sorted(
                 set(int(k) for k in consts_src)
@@ -3594,7 +3840,18 @@ def build_mhc_ballast_constraints(
                 | set(int(k) for k in summary_by_layer)
             )
             for l in all_layers:
-                if l in final_set:
+                entry = _lookup_layer_key(summary_by_layer, l)
+                if _layer_missing_writer_downstream_gate_write(
+                    entry,
+                    summary=summary,
+                    downstream_scope="all",
+                    final_mixer_gw_present=final_mixer_gw_present,
+                ):
+                    missing_next_gw_set.add(l)
+                    continue
+                if isinstance(entry, Mapping) and entry.get("is_final_layer") is True:
+                    # Final layer without mixer is exempt; final layer with mixer already passed final-mixer
+                    # coverage above and has no later decoder blocks to check.
                     continue
                 if isinstance(num_layers_val, int) and not isinstance(num_layers_val, bool) and num_layers_val > 0:
                     later = list(range(l + 1, num_layers_val))
@@ -3602,6 +3859,16 @@ def build_mhc_ballast_constraints(
                     later = [k for k in all_layers if k > l]
                 if not later or any(not _normalize_gw_seq(_lookup_layer_key(raw_gw, k)) for k in later):
                     missing_next_gw_set.add(l)
+        else:
+            final_mixer_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=False)
+            for k, entry in summary_by_layer.items():
+                if _layer_missing_writer_downstream_gate_write(
+                    entry,
+                    summary=summary,
+                    downstream_scope="next",
+                    final_mixer_gw_present=final_mixer_gw_present,
+                ):
+                    missing_next_gw_set.add(int(k))
     missing_next_gw_layers = sorted(missing_next_gw_set)
     return {
         "target": target,
@@ -3651,7 +3918,8 @@ def project_mhc_protected_direction(
             if observed_only_out
             else (diagnostics.get("output_constants_by_layer") or diagnostics.get("constants_by_layer") or {})
         )
-        gw_by_layer = diagnostics.get("downstream_gate_write_by_layer") or diagnostics.get("gate_write_matrices_by_layer") or {}
+        # Fail closed: writer protection requires downstream gate/write matrices, never same-layer fallback (#1511).
+        gw_by_layer = diagnostics.get("downstream_gate_write_by_layer") or {}
     else:
         consts_by_layer = (
             (diagnostics.get("input_constants_by_layer") or {})
@@ -3659,6 +3927,7 @@ def project_mhc_protected_direction(
             else (diagnostics.get("constants_by_layer") or {})
         )
         gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
+    fm_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=False)
     if layer is not None:
         lyr_int = int(layer)
         consts = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
@@ -3667,19 +3936,26 @@ def project_mhc_protected_direction(
             raise ValueError(f"diagnostics missing stream constants for requested layer {lyr_int} (issue #1405)")
         if protect_gate_write:
             layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
-            # Only writer targets have no downstream block on the final layer; block_input always protects the
-            # block's own entry gates (including on the final block, PR #1425 Codex P2).
-            is_final = (
-                target == "writer"
-                and isinstance(layer_summary, Mapping)
-                and layer_summary.get("is_final_layer") is True
+            # Only writer targets without a final hyper_connection_mixer have no downstream gate/write on the
+            # final layer; block_input always protects the block's own entry gates (PR #1425, issue #1511).
+            is_final_no_mixer = target == "writer" and _layer_is_final_without_mixer(layer_summary, summary)
+            missing_ds_gw = target == "writer" and _layer_missing_writer_downstream_gate_write(
+                layer_summary,
+                summary=summary,
+                downstream_scope="next",
+                final_mixer_gw_present=fm_gw_present,
             )
-            missing_next = (
-                target == "writer"
-                and isinstance(layer_summary, Mapping)
-                and layer_summary.get("has_next_block_gate_write") is False
-            )
-            if not is_final and (not gw or missing_next):
+            if not is_final_no_mixer and (not gw or missing_ds_gw):
+                if target == "writer" and _final_layer_has_mixer(layer_summary, summary):
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices (final mixer) for final "
+                        f"layer {lyr_int} (issue #1405)"
+                    )
+                if target == "block_input":
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices for layer {lyr_int} "
+                        "(target='block_input') (issue #1405)"
+                    )
                 raise ValueError(
                     f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
                     "(issue #1405)"
@@ -3703,17 +3979,24 @@ def project_mhc_protected_direction(
                 )
             if protect_gate_write:
                 layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
-                is_final = (
-                    target == "writer"
-                    and isinstance(layer_summary, Mapping)
-                    and layer_summary.get("is_final_layer") is True
+                is_final_no_mixer = target == "writer" and _layer_is_final_without_mixer(layer_summary, summary)
+                missing_ds_gw = target == "writer" and _layer_missing_writer_downstream_gate_write(
+                    layer_summary,
+                    summary=summary,
+                    downstream_scope="next",
+                    final_mixer_gw_present=fm_gw_present,
                 )
-                missing_next = (
-                    target == "writer"
-                    and isinstance(layer_summary, Mapping)
-                    and layer_summary.get("has_next_block_gate_write") is False
-                )
-                if not is_final and (not g_l or missing_next):
+                if not is_final_no_mixer and (not g_l or missing_ds_gw):
+                    if target == "writer" and _final_layer_has_mixer(layer_summary, summary):
+                        raise ValueError(
+                            f"diagnostics missing complete downstream gate/write matrices (final mixer) for final "
+                            f"layer {lyr_int} in pooled protection (issue #1405)"
+                        )
+                    if target == "block_input":
+                        raise ValueError(
+                            f"diagnostics missing complete downstream gate/write matrices for layer {lyr_int} "
+                            "in pooled protection (target='block_input') (issue #1405)"
+                        )
                     raise ValueError(
                         f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
                         "in pooled protection (issue #1405)"
@@ -3765,12 +4048,13 @@ def project_streams_centered_protected(
         raise ValueError(f"center_source must be 'auto', 'live', or 'calibration', got {center_source!r} (issue #1405)")
     if not isinstance(streams, torch.Tensor) or streams.dim() < 3:
         raise ValueError("streams must have shape (..., num_streams, hidden_size) (issue #1405)")
-    r64 = streams.detach().to(torch.float64)
+    work_device = torch.device("cpu") if streams.device.type == "mps" else streams.device
+    r64 = streams.detach().to(device=work_device, dtype=torch.float64)
     n_streams, hidden = int(r64.shape[-2]), int(r64.shape[-1])
     live_mean = r64.reshape(-1, n_streams, hidden).mean(dim=0)
     cal_m: torch.Tensor | None = None
     if stream_constants is not None:
-        cal_m = stream_constants.detach().to(device=r64.device, dtype=torch.float64)
+        cal_m = stream_constants.detach().to(device=work_device, dtype=torch.float64)
         if cal_m.shape != (n_streams, hidden):
             raise ValueError(
                 f"stream_constants shape {tuple(cal_m.shape)} does not match ({n_streams}, {hidden}) (issue #1405)"
@@ -3785,10 +4069,11 @@ def project_streams_centered_protected(
         resolved_center_source = "calibration"
         center_m = cal_m
 
-    m_for_nullspace = cal_m if cal_m is not None else live_mean
+    # Honor resolved `center_m` in BOTH nullspace and centered modes so `mode='nullspace', center_source='live'`
+    # orthogonalizes against live stream means rather than ignoring `center_source='live'` (issue #1511).
     r_perp, proj_report = project_direction_to_protected_nullspace(
         direction,
-        constants=(m_for_nullspace if mode == "nullspace" else None),
+        constants=(center_m if mode == "nullspace" else None),
         gate_write_matrices=gate_write_matrices,
         min_retention=min_retention,
         normalize=True,
@@ -3817,7 +4102,7 @@ def project_streams_centered_protected(
             delta_r = (out64 - r64).reshape(-1, hidden)
             gw_max_delta = float((delta_r @ gw_rows.T).abs().max().item())
 
-    return out64.to(dtype=streams.dtype), {
+    return out64.to(device=streams.device, dtype=streams.dtype), {
         "mode": mode,
         "center_source": resolved_center_source,
         "alpha": float(alpha),
@@ -3834,15 +4119,17 @@ def mhc_centered_stream_hook(
     alphas: Mapping[int, float],
     *,
     diagnostics: dict[str, Any],
+    downstream_scope: str = "next",
     mode: str = "nullspace",
     center_source: str = "calibration",
     protect_gate_write: bool = True,
     protect_early_layers: int | None = None,
     exclude_negligible_write: bool = True,
     min_retention: float = DEFAULT_MHC_MIN_RETENTION,
+    rows_by_layer: Mapping[int, int] | bool | None = None,
 ):
     """Register constant-preserving, downstream gate/write-invariant forward hooks on multi-stream decoder
-    block outputs (arXiv:2612.18878, issue #1405).
+    block outputs (arXiv:2612.18878, issue #1405, #1511).
 
     Acts directly on each active decoder block's output stream tensor `(B, T, S, H)` (or stacked `(B, T, S*H)`):
       - In `'nullspace'` mode: `R'_i = R_i - alpha * (R_i . r_perp) * r_perp` with
@@ -3857,14 +4144,62 @@ def mhc_centered_stream_hook(
           inputs. Note: `'live'` averages across batch items, sequence positions, and any unmasked padding tokens
           (breaking causal independence), so use `mode='nullspace'` or `center_source='calibration'` for causal
           generation / padded batches / single-token decode.
+      - `rows_by_layer` disambiguates 2D `direction` tensors:
+        - `False`: treat `direction` as a shared direction/basis across all active layers (even when `shape[0]`
+          equals `L` or `L+1`).
+        - `True`: treat 2D `direction` as a per-layer stack (`(L, H)` -> row `l`, `(L+1, H)` -> row `l+1`).
+        - `Mapping[int, int]`: explicit `{layer: row_index}` map (matching `apply_edit`).
+        - `None` (default): accepts 1D `(H,)` or unambiguous shared 2D `(k, H)` (`k == 1` or `k not in (L, L+1)`),
+          and raises `ValueError` when a 2D tensor's row count `> 1` matches `L` or `L+1`.
     """
     if mode not in ("nullspace", "centered"):
         raise ValueError(f"mode must be 'nullspace' or 'centered', got {mode!r} (issue #1405)")
     if center_source not in ("calibration", "live"):
         raise ValueError(f"center_source must be 'calibration' or 'live', got {center_source!r} (issue #1405)")
+    if not isinstance(direction, torch.Tensor) or direction.dim() not in (1, 2):
+        raise ValueError(
+            "direction must be a 1D (H,) or 2D (R, H) tensor, got "
+            + (f"shape {tuple(direction.shape)}" if isinstance(direction, torch.Tensor) else type(direction).__name__)
+            + " (issue #1405)"
+        )
+    if rows_by_layer is not None and not isinstance(rows_by_layer, (bool, Mapping)):
+        raise ValueError(
+            f"rows_by_layer must be None, bool, or Mapping[int, int], got {type(rows_by_layer).__name__} (issue #1511)"
+        )
     _decoder_path, layers = text_decoder_layers(model)
     if not layers:
         raise ValueError("model exposes no decoder layers for mhc_centered_stream_hook (issue #1405)")
+    n_layers = len(layers)
+    row_map: dict[int, int] | None = None
+    if isinstance(rows_by_layer, Mapping):
+        if direction.dim() != 2:
+            raise ValueError("rows_by_layer mapping requires a 2D direction tensor (issue #1511)")
+        row_map = {}
+        for k, v in rows_by_layer.items():
+            if isinstance(k, bool) or isinstance(v, bool):
+                raise ValueError("rows_by_layer keys and row indices must be ints, not bool (issue #1511)")
+            row_map[int(k)] = int(v)
+    elif rows_by_layer is True:
+        if direction.dim() != 2:
+            raise ValueError("rows_by_layer=True requires a 2D per-layer direction stack (L, H) or (L+1, H) (issue #1511)")
+        n_rows = int(direction.shape[0])
+        if n_rows == n_layers + 1:
+            row_map = {l: l + 1 for l in range(n_layers)}
+        elif n_rows == n_layers:
+            row_map = {l: l for l in range(n_layers)}
+        else:
+            raise ValueError(
+                f"rows_by_layer=True requires direction with {n_layers} or {n_layers + 1} rows for {n_layers} "
+                f"layers, got shape {tuple(direction.shape)} (issue #1511)"
+            )
+    elif rows_by_layer is None and direction.dim() == 2:
+        n_rows = int(direction.shape[0])
+        if n_rows > 1 and n_rows in (n_layers, n_layers + 1):
+            raise ValueError(
+                f"ambiguous 2D direction shape {tuple(direction.shape)} matches model layer count "
+                f"(L={n_layers} or L+1={n_layers + 1}); pass rows_by_layer=True for a per-layer stack, "
+                "rows_by_layer=False for a shared rank-k basis, or an explicit {layer: row} mapping (issue #1511)"
+            )
     config = getattr(model, "config", None)
     cfg_streams = hyper_connection_streams(config)
     hidden, _ = hidden_size_from(config)
@@ -3872,14 +4207,17 @@ def mhc_centered_stream_hook(
     constraints = build_mhc_ballast_constraints(
         diagnostics,
         target="writer",
+        downstream_scope=downstream_scope,
         protect_constants=True,
         protect_gate_write=protect_gate_write,
         protect_early_layers=protect_early_layers,
         exclude_negligible_write=exclude_negligible_write,
         min_retention=min_retention,
     )
+    summary = diagnostics.get("manifest_summary") or {}
+    summary_by_layer = summary.get("by_layer") or {}
     excluded = set(constraints["negligible_write_layers"]) | {
-        i for i in range(len(layers)) if i < constraints["protect_early_layers"]
+        i for i in range(n_layers) if i < constraints["protect_early_layers"]
     }
     final_layers = set(constraints.get("final_layers") or ())
     missing_next_gw = set(constraints.get("missing_next_block_gate_write_layers") or ())
@@ -3889,7 +4227,7 @@ def mhc_centered_stream_hook(
     projected_by_layer: dict[int, torch.Tensor] = {}
     const_by_layer: dict[int, torch.Tensor] = {}
     meta_by_layer: dict[int, dict[str, Any]] = {}
-    for lyr in range(len(layers)):
+    for lyr in range(n_layers):
         alpha = float(alphas.get(lyr, 0.0))
         if alpha == 0.0 or lyr in excluded:
             continue
@@ -3898,11 +4236,36 @@ def mhc_centered_stream_hook(
         if m_l is None:
             raise ValueError(f"diagnostics missing output constants for active layer {lyr} (issue #1405)")
         if protect_gate_write and lyr not in final_layers and (not gw_l or lyr in missing_next_gw):
+            layer_summary = _lookup_layer_key(summary_by_layer, lyr)
+            if _final_layer_has_mixer(layer_summary, summary):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices (final mixer) for final active "
+                    f"layer {lyr} (issue #1405)"
+                )
+            if downstream_scope == "all" and _model_missing_final_mixer_gate_write(
+                summary,
+                final_mixer_gw_present=_final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=True),
+            ):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices (final mixer under "
+                    f"downstream_scope='all') for active layer {lyr} (issue #1405)"
+                )
             raise ValueError(
                 f"diagnostics missing complete downstream gate/write matrices for non-final active layer {lyr} "
                 "(issue #1405)"
             )
-        base_d = direction[lyr] if (direction.dim() == 2 and direction.shape[0] == len(layers)) else direction
+        if row_map is not None:
+            if lyr not in row_map:
+                raise ValueError(f"rows_by_layer missing active layer {lyr} (issue #1511)")
+            row_idx = row_map[lyr]
+            if row_idx < 0 or row_idx >= int(direction.shape[0]):
+                raise ValueError(
+                    f"rows_by_layer[{lyr}]={row_idx} out of range for direction with {int(direction.shape[0])} rows "
+                    "(issue #1511)"
+                )
+            base_d = direction[row_idx]
+        else:
+            base_d = direction
         rp, rep = project_direction_to_protected_nullspace(
             base_d,
             constants=(m_l if mode == "nullspace" else None),
@@ -3967,8 +4330,14 @@ def mhc_centered_stream_hook(
 
         return _hook
 
-    for lyr in sorted(projected_by_layer):
-        handles.append(layers[lyr].register_forward_hook(_make_hook(lyr, float(alphas[lyr]))))
+    try:
+        for lyr in sorted(projected_by_layer):
+            handles.append(layers[lyr].register_forward_hook(_make_hook(lyr, float(alphas[lyr]))))
+    except BaseException:
+        for h in handles:
+            h.remove()
+        handles.clear()
+        raise
 
     class _MhcStreamHookHandle:
         def __init__(self) -> None:
@@ -4048,6 +4417,22 @@ def collect_mhc_ballast_diagnostics(
         if intra_mats:
             intra_mlp_gw_by_layer[i] = intra_mats
         skipped_gw_by_layer[i] = skipped_gw
+
+    # Collect Qwen4-style model-level final `hyper_connection_mixer` gate/write matrices so the last decoder
+    # layer's writer outputs protect the final mixer before `lm_head` (issue #1511).
+    final_mixer_path, final_mixer = _gated_residual_final_mixer(model)
+    final_mixer_gw: list[torch.Tensor] = []
+    if final_mixer is not None:
+        final_found, final_skipped = block_gate_write_matrices(
+            final_mixer, hidden_size=hidden, return_skipped=True
+        )
+        final_mixer_gw = [gw_t.to(device="cpu") for gw_t in final_found.values()]
+        if final_skipped:
+            last_idx = len(layers) - 1
+            skipped_gw_by_layer.setdefault(last_idx, []).extend(
+                {**item, "name": f"{final_mixer_path}.{item['name']}" if final_mixer_path else item["name"]}
+                for item in final_skipped
+            )
 
     def _is_stream_shape(tensor: Any) -> bool:
         if not isinstance(tensor, torch.Tensor):
@@ -4227,6 +4612,9 @@ def collect_mhc_ballast_diagnostics(
         sublayer_out_sum=sub_out_sum,
         gw_by_layer=gw_by_layer,
         intra_block_mlp_gw_by_layer=intra_mlp_gw_by_layer,
+        final_mixer_gw=final_mixer_gw,
+        final_mixer_path=final_mixer_path,
+        final_mixer_present=(final_mixer is not None),
         skipped_gw_by_layer=skipped_gw_by_layer,
         constant_ratio_threshold=constant_ratio_threshold,
         negligible_write_threshold=negligible_write_threshold,
@@ -4526,8 +4914,8 @@ def capture_gated_residual_hidden_states(model: Any):
     @contextmanager
     def _ctx():
         cap = _GatedResidualCapture(info)
-        cap.attach()
         try:
+            cap.attach()
             yield cap
         finally:
             cap.remove()

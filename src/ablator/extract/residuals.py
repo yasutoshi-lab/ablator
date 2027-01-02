@@ -417,7 +417,18 @@ def collect_sequence_hidden_states(
     dev = device or real_device(model)
     captured: list[torch.Tensor] = []
     handle = None
+    from contextlib import nullcontext
+    from .mhc import capture_gated_residual_hidden_states, gated_residual_hc_structure
+
+    gated_hc = gated_residual_hc_structure(model)
     if last_row_before_norm:
+        if gated_hc is not None:
+            raise ValueError(
+                f"the model contracts {gated_hc['streams']} residual streams through "
+                f"{gated_hc['final_mixer_path']} ({gated_hc['stream_width']} -> {gated_hc['hidden']}) "
+                "and puts no diagonal final norm on width hidden_size, so last_row_before_norm cannot be read "
+                "(issue #382, issue #1401, #1407)"
+            )
         norm = final_norm_module(model)
         if norm is None:
             raise ValueError(
@@ -433,57 +444,64 @@ def collect_sequence_hidden_states(
     out_seqs: list[Any] = []
     fwd_kw = forward_no_cache_kwargs(model)
     try:
-        for start in range(0, len(prompts), batch_size):
-            batch = prompts[start : start + batch_size]
-            inputs = _build_inputs(tokenizer, batch, dev)
-            attn_mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
-            captured.clear()
-            outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
-            raw_hs = getattr(outputs, "hidden_states", None)
-            if not raw_hs:
-                raise ValueError("model forward returned no hidden_states for sequence collection (issue #1407)")
-            hidden_states = list(raw_hs)
-            if last_row_before_norm:
-                expected_calls = _expected_final_norm_calls(model)
-                if len(captured) not in (1, expected_calls):
-                    raise ValueError(
-                        f"the final norm ran {len(captured)} times in one forward, so its sequence input "
-                        "cannot be read cleanly (issue #382, #1407)"
-                    )
-                hidden_states[-1] = captured[-1]
-            bsz = int(hidden_states[0].shape[0])
-            seq_len = int(hidden_states[0].shape[1])
-            mask_cpu = (
-                (attn_mask.detach().to(device="cpu") != 0)
-                if (torch.is_tensor(attn_mask) and attn_mask.dim() == 2)
-                else torch.ones((bsz, seq_len), dtype=torch.bool)
-            )
-            if req_layers is not None:
-                selected_hs = {}
-                for ell in req_layers:
-                    if ell < 0 or ell >= len(hidden_states):
+        hc_cm = capture_gated_residual_hidden_states(model) if gated_hc is not None else nullcontext()
+        with hc_cm as hc_capture:
+            for start in range(0, len(prompts), batch_size):
+                batch = prompts[start : start + batch_size]
+                inputs = _build_inputs(tokenizer, batch, dev)
+                attn_mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+                captured.clear()
+                if hc_capture is not None:
+                    hc_capture.clear()
+                    model(**inputs, **fwd_kw)
+                    raw_hs = hc_capture.take()
+                else:
+                    outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
+                    raw_hs = getattr(outputs, "hidden_states", None)
+                if not raw_hs:
+                    raise ValueError("model forward returned no hidden_states for sequence collection (issue #1407)")
+                hidden_states = list(raw_hs)
+                if last_row_before_norm:
+                    expected_calls = _expected_final_norm_calls(model)
+                    if len(captured) not in (1, expected_calls):
                         raise ValueError(
-                            f"requested layer {ell} out of range [0, {len(hidden_states) - 1}] (issue #1407)"
+                            f"the final norm ran {len(captured)} times in one forward, so its sequence input "
+                            "cannot be read cleanly (issue #382, #1407)"
                         )
-                    selected_hs[ell] = hidden_states[ell].detach().to(device="cpu", dtype=torch.float32)
-                for b in range(bsz):
-                    valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
-                    if int(valid_idx.numel()) == 0:
-                        raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
-                    if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
-                        valid_idx = valid_idx[-max_tail_tokens:]
-                    out_seqs.append({ell: selected_hs[ell][b, valid_idx, :].contiguous() for ell in req_layers})
-            else:
-                stacked_cpu = torch.stack(
-                    [h.detach().to(device="cpu", dtype=torch.float32) for h in hidden_states], dim=0
+                    hidden_states[-1] = captured[-1]
+                bsz = int(hidden_states[0].shape[0])
+                seq_len = int(hidden_states[0].shape[1])
+                mask_cpu = (
+                    (attn_mask.detach().to(device="cpu") != 0)
+                    if (torch.is_tensor(attn_mask) and attn_mask.dim() == 2)
+                    else torch.ones((bsz, seq_len), dtype=torch.bool)
                 )
-                for b in range(bsz):
-                    valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
-                    if int(valid_idx.numel()) == 0:
-                        raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
-                    if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
-                        valid_idx = valid_idx[-max_tail_tokens:]
-                    out_seqs.append(stacked_cpu[:, b, valid_idx, :].contiguous())
+                if req_layers is not None:
+                    selected_hs = {}
+                    for ell in req_layers:
+                        if ell < 0 or ell >= len(hidden_states):
+                            raise ValueError(
+                                f"requested layer {ell} out of range [0, {len(hidden_states) - 1}] (issue #1407)"
+                            )
+                        selected_hs[ell] = hidden_states[ell].detach().to(device="cpu", dtype=torch.float32)
+                    for b in range(bsz):
+                        valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
+                        if int(valid_idx.numel()) == 0:
+                            raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
+                        if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
+                            valid_idx = valid_idx[-max_tail_tokens:]
+                        out_seqs.append({ell: selected_hs[ell][b, valid_idx, :].contiguous() for ell in req_layers})
+                else:
+                    stacked_cpu = torch.stack(
+                        [h.detach().to(device="cpu", dtype=torch.float32) for h in hidden_states], dim=0
+                    )
+                    for b in range(bsz):
+                        valid_idx = torch.nonzero(mask_cpu[b], as_tuple=False).reshape(-1)
+                        if int(valid_idx.numel()) == 0:
+                            raise ValueError(f"prompt index {start + b} produced zero valid tokens (issue #1407)")
+                        if max_tail_tokens is not None and int(valid_idx.numel()) > max_tail_tokens:
+                            valid_idx = valid_idx[-max_tail_tokens:]
+                        out_seqs.append(stacked_cpu[:, b, valid_idx, :].contiguous())
     finally:
         if handle is not None:
             handle.remove()

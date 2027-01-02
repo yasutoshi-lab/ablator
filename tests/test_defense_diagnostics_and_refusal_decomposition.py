@@ -1070,3 +1070,52 @@ def test_defense_diagnostics_participation_ratio_scale_invariance():
         diag_unit["amra"]["mean_shift_energy_share"], abs=1e-6
     )
 
+
+def test_lens_orientation_and_residual_rows_reject_non_hidden_1d_and_multidim_tensors():
+    """Issue #1511 (Defect 4): lens.orientation, lens.oriented, lens._residual_rows, lens.top_directions,
+    lens.lens_side, and delta.delta_reading cleanly reject 0D, non-hidden 1D (e.g. q_norm), 3D (fused MoE),
+    and 4D (VLM conv) tensors without IndexError or RuntimeError."""
+    from ablator.extract import delta as delta_mod
+    from ablator.extract import lens as lens_mod
+
+    hidden = 16
+    unembed = torch.randn(32, hidden)
+    vocab = {i: f"tok_{i}" for i in range(32)}
+
+    invalid_cases = [
+        ("scalar_0d", torch.tensor(1.5), "0-dimensional"),
+        ("model.layers.0.self_attn.q_norm.weight", torch.randn(4), "length 4, not the hidden size 16"),
+        ("model.layers.0.mlp.experts.down_proj", torch.randn(4, hidden, 8), "3-dimensional"),
+        ("model.visual.patch_embed.proj.weight", torch.randn(hidden, 3, 3, 3), "4-dimensional"),
+    ]
+    for name, tensor, expected_reason in invalid_cases:
+        oriented_t, reason = lens_mod.orientation(tensor, hidden, name)
+        assert oriented_t is None
+        assert expected_reason in reason
+        assert lens_mod.oriented(tensor, hidden, name) is None
+        assert lens_mod._residual_rows(tensor, hidden) is None
+        assert lens_mod.top_directions(tensor, hidden) == []
+        side = lens_mod.lens_side("ref", name, 0, tensor, hidden, unembed, vocab, num_layers=2)
+        assert side["status"] == "cannot be oriented on the residual axis"
+        side_pre = lens_mod.lens_side(
+            "own", name, 0, tensor, hidden, unembed, vocab, num_layers=2, already_oriented=True
+        )
+        assert side_pre["status"] == "cannot be oriented on the residual axis"
+        d_rec = delta_mod.delta_reading(name, tensor + 0.1, tensor, None, hidden)
+        assert d_rec["status"] == "cannot be oriented on the residual axis"
+
+    # Valid 1D (length == hidden) and 2D tensors still orient cleanly.
+    v_hidden = torch.randn(hidden)
+    ov, _ = lens_mod.orientation(v_hidden, hidden, "model.layers.0.input_layernorm.weight")
+    assert ov is not None and ov.shape == (hidden,) and ov.dtype == torch.float64
+    assert lens_mod._residual_rows(v_hidden, hidden) is not None
+    w_rect = torch.randn(8, hidden)
+    or_t, _ = lens_mod.orientation(w_rect, hidden, "model.layers.0.self_attn.k_proj.weight")
+    assert or_t is not None and or_t.shape == (hidden, 8)
+    w_sq = torch.randn(hidden, hidden)
+    osq, _ = lens_mod.orientation(w_sq, hidden, "model.layers.0.self_attn.o_proj.weight")
+    assert osq is not None and torch.allclose(osq, w_sq.double())
+    osq_r, _ = lens_mod.orientation(w_sq, hidden, "model.layers.0.self_attn.q_proj.weight")
+    assert osq_r is not None and torch.allclose(osq_r, w_sq.double().mT)
+    assert lens_mod.orientation(w_sq, hidden, "unknown_square")[0] is None
+
