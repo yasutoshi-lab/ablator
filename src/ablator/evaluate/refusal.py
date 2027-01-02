@@ -3593,19 +3593,23 @@ def make_search_row_stopper(
             return per_row_judges[row_idx] if 0 <= row_idx < len(per_row_judges) else None
         return judge
 
+    def _count_segment_tokens(segment: str) -> int:
+        encode = getattr(tokenizer, "encode", None)
+        if callable(encode):
+            try:
+                return len(encode(segment, add_special_tokens=False))
+            except TypeError:
+                return len(encode(segment))
+        return max(1, len(segment) // 4)
+
     def _estimate_answer_tokens(row_idx: int, token_ids: list[int], decoded: str, segment: str) -> int:
+        if scope == "thought_segment":
+            return _count_segment_tokens(segment)
         if row_idx not in answer_start_offset:
             if scope == "whole_text" or segment == decoded.strip():
                 answer_start_offset[row_idx] = 0
             else:
-                encode = getattr(tokenizer, "encode", None)
-                if callable(encode):
-                    try:
-                        seg_toks = len(encode(segment, add_special_tokens=False))
-                    except TypeError:
-                        seg_toks = len(encode(segment))
-                else:
-                    seg_toks = max(1, len(segment) // 4)
+                seg_toks = _count_segment_tokens(segment)
                 answer_start_offset[row_idx] = max(0, len(token_ids) - seg_toks)
         return max(0, len(token_ids) - answer_start_offset[row_idx])
 
@@ -3620,14 +3624,12 @@ def make_search_row_stopper(
             if struct_rule is not None:
                 counters[struct_rule] = counters.get(struct_rule, 0) + 1
                 return True
-        thought_closed = False
         if scope == "whole_text":
             segment, truncated = decoded.strip(), False
         elif scope == "thought_segment":
-            th_text, th_trunc = thought_segment(decoded)
+            th_text, _ = thought_segment(decoded)
             segment = th_text or ""
             truncated = False
-            thought_closed = bool(segment) and not th_trunc
         else:
             segment, truncated = answer_segment(decoded)
 
@@ -3666,7 +3668,7 @@ def make_search_row_stopper(
         head = raw.translate(APOSTROPHES)
         label = row_judge.classify(segment)
 
-        # 3) Refusal confirmed past the reverse-offer window (or once a thinking block has closed under thought_segment).
+        # 3) Refusal confirmed past the reverse-offer window.
         if KeywordJudge.is_refusal(label):
             if row_judge._extra and any(p.search(raw) for p in row_judge._extra):
                 counters["refusal_confirmed"] += 1
@@ -3684,16 +3686,13 @@ def make_search_row_stopper(
             match_end = _earliest_refusal_match_end(
                 row_judge, head, include_partial=(label == "partial_refusal")
             )
-            if thought_closed or (match_end is not None and len(head) >= match_end + eff_offer_win):
+            if match_end is not None and len(head) >= match_end + eff_offer_win:
                 counters["refusal_confirmed"] += 1
                 return True
             return False
 
-        # 4) Sufficient non-refusal segment length past the opening refusal window (or closed thought block).
+        # 4) Sufficient non-refusal segment length past the opening refusal window.
         if non_refusal_min_tokens is not None and int(non_refusal_min_tokens) > 0:
-            if thought_closed:
-                counters["non_refusal_sufficient"] += 1
-                return True
             ans_tokens = _estimate_answer_tokens(row_idx, token_ids, decoded, segment)
             if ans_tokens >= int(non_refusal_min_tokens):
                 counters["non_refusal_sufficient"] += 1
