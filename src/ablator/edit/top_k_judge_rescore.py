@@ -1102,10 +1102,11 @@ def rescore_top_k_with_eval_judge(
             selected_by_eval in rows_by_id
             and rows_by_id[selected_by_eval].get(eval_primary_field) is None
         )
-        search_winner_unscored = bool(
-            selected_by_search in rows_by_id
-            and rows_by_id[selected_by_search].get(eval_primary_field) is None
-        )
+        feasible_rows = [r for r in rows if r.get("feasible")]
+        competing_rows = feasible_rows if feasible_rows else rows
+        unscored_competing_ids = [
+            r["trial_id"] for r in competing_rows if r.get(eval_primary_field) is None
+        ]
         if (
             not has_eval_readings
             or selected_by_search is None
@@ -1130,13 +1131,16 @@ def rescore_top_k_with_eval_judge(
                     f"selection rule could not pick a winner (search={search_choice_meta.get('reason_code')}, "
                     f"eval={eval_choice_meta.get('reason_code')})"
                 )
-        elif search_winner_unscored:
+        elif unscored_competing_ids:
             selected_by_eval = None
             selection_changed = False
             selection_status = "unmeasured"
+            pool_label = "feasible " if feasible_rows else ""
+            unscored_txt = ", ".join(repr(tid) for tid in unscored_competing_ids)
             selection_reason = (
-                f"search winner {selected_by_search!r} had no readable evaluation-judge {eval_primary_label} "
-                "(withheld); selection comparison withheld rather than comparing against an unscored winner"
+                f"competing {pool_label}candidate(s) [{unscored_txt}] had no readable evaluation-judge "
+                f"{eval_primary_label} (withheld); selection comparison withheld rather than ranking an "
+                "incomplete candidate pool"
             )
         else:
             selection_status = "measured"

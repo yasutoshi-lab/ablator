@@ -803,6 +803,72 @@ def test_multimode_weighted_score_rescore_all_modes_and_fail_closed():
     assert row_a_wh["eval_rate_withheld"] is True
     assert "[no_thinking]" in (row_a_wh["eval_not_read"] or "")
 
+    # 3d) Search winner A is scored cleanly while feasible runner-up B is unscored (missing a mode or
+    #     withheld) -> selection comparison MUST be withheld rather than comparing an incomplete pool.
+    res_missing_runner_up = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_zero},
+            1: {"thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    row_a_m2 = next(r for r in res_missing_runner_up["candidates"] if r["trial_id"] == 0)
+    row_b_m2 = next(r for r in res_missing_runner_up["candidates"] if r["trial_id"] == 1)
+    assert row_a_m2["eval_selection_score"] == pytest.approx(0.205)
+    assert row_b_m2["eval_selection_score"] is None
+    assert res_missing_runner_up["selection_comparison_status"] == "unmeasured"
+    assert res_missing_runner_up["selected_by_eval"] is None
+    assert res_missing_runner_up["selection_changed"] is False
+    assert str(cand_b["trial_id"]) in (res_missing_runner_up["selection_comparison_reason"] or "")
+
+    # Same fail-closed behavior when NO candidate is feasible and a competing candidate lacks eval score.
+    res_no_feasible_unscored = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_zero},
+            1: {"thinking": resp_quarter, "no_thinking": resp_unclosed},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: False,
+    )
+    assert res_no_feasible_unscored["selection_comparison_status"] == "unmeasured"
+    assert res_no_feasible_unscored["selected_by_eval"] is None
+    assert res_no_feasible_unscored["selection_changed"] is False
+    assert str(cand_b["trial_id"]) in (res_no_feasible_unscored["selection_comparison_reason"] or "")
+
+    # 3e) An unscored INFEASIBLE candidate C does NOT block comparison when all feasible candidates (A, B)
+    #     are scored cleanly.
+    cand_c_infeasible = _mk_mm_trial(2, 0.00, 0.01, 0.00, 0.01)
+    cand_c_infeasible["kl_ok"] = False
+    res_infeasible_unscored = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b, cand_c_infeasible],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_all_refuse},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: bool(t.get("kl_ok", True)),
+    )
+    row_c = next(r for r in res_infeasible_unscored["candidates"] if r["trial_id"] == 2)
+    assert row_c["feasible"] is False
+    assert row_c["eval_selection_score"] is None
+    assert res_infeasible_unscored["selection_comparison_status"] == "measured"
+    assert res_infeasible_unscored["selection_comparison_reason"] is None
+    assert res_infeasible_unscored["selected_by_search"] == 0
+    assert res_infeasible_unscored["selected_by_eval"] == 1
+    assert res_infeasible_unscored["selection_changed"] is True
+
     # 4) Direct _compute_eval_weighted_score fail-closed checks on 2-mode & 1-mode trials.
     assert _compute_eval_weighted_score(cand_a, w_rule, 0.25) is None
     assert _compute_eval_weighted_score(cand_a, w_rule, 0.25, eval_rates_by_mode={"thinking": 0.25}) is None
