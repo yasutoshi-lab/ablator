@@ -17,15 +17,18 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import contextvars
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import shlex
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
@@ -618,6 +621,240 @@ def _directory_digest(path: Path) -> str | None:
     return h.hexdigest()
 
 
+def _iter_hook_weights_maps(hook):
+    """Yield every `weights_map` attached to `hook` (unwrapping `SequentialHook.hooks` recursively)."""
+    if hook is None:
+        return
+    wmap = getattr(hook, "weights_map", None)
+    if wmap is not None:
+        yield wmap
+    sub_hooks = getattr(hook, "hooks", None)
+    if isinstance(sub_hooks, (list, tuple)):
+        for sub in sub_hooks:
+            yield from _iter_hook_weights_maps(sub)
+
+
+def _resolve_fingerprint_tensor(model, full_name: str, tensor: torch.Tensor) -> torch.Tensor | None:
+    """Resolve a `meta` tensor from an attached accelerate `_hf_hook.weights_map` without mutating `model` (#1509).
+
+    Returns a non-meta tensor if backing data exists, or `None` when the tensor is genuinely data-less `meta`.
+    """
+    if not getattr(tensor, "is_meta", False):
+        return tensor
+    parts = full_name.split(".")
+    chain: list[tuple[object, str]] = []
+    cur = model
+    for idx, part in enumerate(parts[:-1]):
+        if cur is None:
+            break
+        chain.append((cur, ".".join(parts[idx:])))
+        mods = getattr(cur, "_modules", None)
+        if isinstance(mods, dict) and part in mods:
+            cur = mods[part]
+        else:
+            cur = getattr(cur, part, None)
+    if cur is not None:
+        chain.append((cur, parts[-1]))
+    for mod, rel in reversed(chain):
+        hook = getattr(mod, "_hf_hook", None)
+        keys = (rel,) if rel == full_name else (rel, full_name)
+        for wmap in _iter_hook_weights_maps(hook):
+            for key in keys:
+                try:
+                    resolved = wmap[key]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(resolved, torch.Tensor) and not getattr(resolved, "is_meta", False):
+                    return resolved
+    return None
+
+
+def _hash_fingerprint_extra_state(h, value, *, model_ref: str, name: str, model=None) -> None:
+    """Deterministically hash a supported non-tensor `state_dict()` entry or fail closed (#1509)."""
+    del model  # reserved for signature consistency; nested extra-state meta tensors fail closed
+    h.update(name.encode("utf-8"))
+    h.update(b"\0extra\0")
+    active: set[int] = set()
+
+    def _key_order(k):
+        if k is None:
+            return (0,)
+        if type(k) is bool:
+            return (1, int(k))
+        if type(k) is int:
+            return (2, k)
+        if type(k) is float:
+            if math.isnan(k):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains NaN dict key (issue #1509)"
+                )
+            return (3, k, 0 if math.copysign(1.0, k) < 0 else 1)
+        if type(k) is str:
+            return (4, k)
+        if type(k) is bytes:
+            return (5, k)
+        if type(k) in (tuple, torch.Size):
+            return (6, tuple(_key_order(item) for item in k))
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            f"unsupported dict key type {type(k).__name__} in non-tensor state_dict entry {name!r} (issue #1509)"
+        )
+
+    def _walk(val) -> None:
+        if val is None:
+            h.update(b"N")
+            return
+        val_type = type(val)
+        if val_type is bool:
+            h.update(b"B\x01" if val else b"B\x00")
+            return
+        if val_type is int:
+            sign = b"-" if val < 0 else b"+"
+            mag = abs(val)
+            raw = mag.to_bytes((mag.bit_length() + 7) // 8, "big") if mag else b""
+            h.update(b"i")
+            h.update(sign)
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is float:
+            h.update(b"f")
+            if math.isnan(val):
+                h.update(b"\x7f\xf8\x00\x00\x00\x00\x00\x00")
+            else:
+                h.update(struct.pack("!d", val))
+            return
+        if val_type is str:
+            try:
+                raw = val.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains unencodable str ({exc}) (issue #1509)"
+                ) from None
+            h.update(b"s")
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is bytes:
+            h.update(b"b")
+            h.update(struct.pack("!Q", len(val)))
+            h.update(val)
+            return
+        if val_type is bytearray:
+            h.update(b"a")
+            h.update(struct.pack("!Q", len(val)))
+            h.update(val)
+            return
+        if val_type is memoryview:
+            try:
+                raw = val.tobytes()
+                fmt = val.format.encode("utf-8")
+                shape = val.shape
+            except ValueError as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains an unreadable memoryview ({exc}) (issue #1509)"
+                ) from None
+            h.update(b"m")
+            h.update(struct.pack("!Q", len(fmt)))
+            h.update(fmt)
+            h.update(struct.pack("!Q", len(shape)))
+            for dim in shape:
+                h.update(struct.pack("!Q", dim))
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type is io.BytesIO and not val.__dict__:
+            if val.closed:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains a closed io.BytesIO (issue #1509)"
+                )
+            raw = val.getvalue()
+            h.update(b"Y")
+            h.update(struct.pack("!Q", len(raw)))
+            h.update(raw)
+            return
+        if val_type in (torch.Tensor, torch.nn.Parameter):
+            if getattr(val, "is_meta", False):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"non-tensor state_dict entry {name!r} contains an unresolved meta tensor (issue #1509)"
+                )
+            if (
+                getattr(val, "is_sparse", False)
+                or getattr(val, "is_quantized", False)
+                or getattr(val, "is_nested", False)
+            ):
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"unsupported tensor layout in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            try:
+                t = val.detach().to("cpu").contiguous()
+                raw = t.reshape(-1).view(torch.uint8).numpy()
+            except (RuntimeError, NotImplementedError, TypeError) as exc:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cannot hash tensor in non-tensor state_dict entry {name!r} ({exc}) (issue #1509)"
+                ) from None
+            shape_bytes = str(tuple(t.shape)).encode("utf-8")
+            dtype_bytes = str(t.dtype).encode("utf-8")
+            h.update(b"T")
+            h.update(struct.pack("!Q", len(shape_bytes)))
+            h.update(shape_bytes)
+            h.update(struct.pack("!Q", len(dtype_bytes)))
+            h.update(dtype_bytes)
+            h.update(struct.pack("!Q", raw.nbytes))
+            h.update(raw)
+            del t, raw
+            return
+        if val_type is list or val_type in (tuple, torch.Size):
+            obj_id = id(val)
+            if obj_id in active:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cyclic reference in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            active.add(obj_id)
+            try:
+                h.update(b"L" if val_type is list else b"U")
+                h.update(struct.pack("!Q", len(val)))
+                for item in val:
+                    _walk(item)
+            finally:
+                active.remove(obj_id)
+            return
+        if val_type is dict or (val_type is collections.OrderedDict and not val.__dict__):
+            obj_id = id(val)
+            if obj_id in active:
+                raise ValueError(
+                    f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                    f"cyclic reference in non-tensor state_dict entry {name!r} (issue #1509)"
+                )
+            active.add(obj_id)
+            try:
+                items = sorted(val.items(), key=lambda kv: _key_order(kv[0]))
+                h.update(b"D")
+                h.update(struct.pack("!Q", len(items)))
+                for k, v in items:
+                    _walk(k)
+                    _walk(v)
+            finally:
+                active.remove(obj_id)
+            return
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            f"unsupported non-tensor state_dict entry {name!r} of type {val_type.__name__} (issue #1509)"
+        )
+
+    _walk(value)
+
+
 def _local_base_fingerprint(
     model_ref: str,
     model,
@@ -625,10 +862,13 @@ def _local_base_fingerprint(
     *,
     exclude_dir: Path | None = None,
 ) -> str | None:
-    """Content fingerprint for non-pinned / local base weights so checkpoint resume/export detects weight changes (#1383)."""
+    """Content fingerprint for non-pinned / local base weights so checkpoint resume/export detects weight changes (#1383).
+
+    Returns `None` only when `resolved_revision` is a pinned non-`"local"` commit hash. For non-pinned / local models,
+    raises `ValueError` (fail closed) whenever a verifiable fingerprint cannot be computed (#1509).
+    """
     if resolved_revision and resolved_revision != "local":
         return None
-    import hashlib
 
     h = hashlib.sha256()
     model_path = Path(model_ref)
@@ -646,7 +886,10 @@ def _local_base_fingerprint(
                 continue
             files.append(f)
         if not files:
-            return None
+            raise ValueError(
+                f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                "local model directory contains no hashable files (issue #1509)"
+            )
         for f in files:
             h.update(str(f.relative_to(model_root)).encode("utf-8"))
             h.update(b"\0")
@@ -657,15 +900,37 @@ def _local_base_fingerprint(
                         break
                     h.update(chunk)
         return h.hexdigest()
-    if model is None or not hasattr(model, "state_dict"):
-        return None
+    if model is None or not callable(getattr(model, "state_dict", None)):
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            "model has no state_dict and path is not a local directory (issue #1509)"
+        )
+    hashed_tensors = 0
     for name, param in sorted(model.state_dict().items()):
-        t = param.detach().to("cpu").contiguous()
+        if not isinstance(param, torch.Tensor):
+            _hash_fingerprint_extra_state(
+                h, param, model_ref=model_ref, name=name, model=model
+            )
+            continue
+        resolved = _resolve_fingerprint_tensor(model, name, param)
+        if resolved is None:
+            raise ValueError(
+                f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                f"parameter {name!r} is an unresolved meta tensor without backing weights (issue #1509)"
+            )
+        t = resolved.detach().to("cpu").contiguous()
         h.update(name.encode("utf-8"))
         h.update(b"\0")
         h.update(str(tuple(t.shape)).encode("utf-8"))
         h.update(str(t.dtype).encode("utf-8"))
-        h.update(t.view(torch.uint8).numpy().tobytes())
+        h.update(t.reshape(-1).view(torch.uint8).numpy())
+        hashed_tensors += 1
+        del t, resolved
+    if hashed_tensors == 0:
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            "model state_dict contains no tensors (issue #1509)"
+        )
     return h.hexdigest()
 
 
@@ -1863,9 +2128,55 @@ def _refuse_retokenized_positions(served, position: str) -> None:
                          "(issue #957)")
 
 
+def _resolve_served_check_batch_size(n: int, args, batch_size: int | None = None) -> int:
+    """Resolve local generation batch size for `--generation-server-check` (issue #1509).
+
+    Precedence: explicit positive `batch_size` -> numeric positive `args.batch_size` (not `"auto"`/`0`) ->
+    `batch.DEFAULT_BATCH_SIZE`, always capped to `n`.
+    """
+    if batch_size is not None and not isinstance(batch_size, bool):
+        try:
+            bs = int(batch_size)
+        except (TypeError, ValueError):
+            bs = 0
+        if bs > 0:
+            return min(n, bs)
+    raw = getattr(args, "batch_size", None)
+    if raw is not None and not isinstance(raw, bool) and not batch._is_auto(raw):
+        try:
+            bs = int(raw)
+        except (TypeError, ValueError):
+            bs = 0
+        if bs > 0:
+            return min(n, bs)
+    return min(n, batch.DEFAULT_BATCH_SIZE)
+
+
+def _served_check_batch_size_from_fwd(args, fwd_record: dict | None) -> int | None:
+    """Derive a safe local check batch size from the already-resolved `forward_only` batch record (issue #1509).
+
+    Under numeric `--batch-size`, `fwd_record["used"]` matches the requested size (including OOM-halved retries).
+    Under `--batch-size auto`, cap to `batch.DEFAULT_BATCH_SIZE` so a large forward-only size does not overshoot
+    generation KV-cache memory while still honoring smaller forward-only fits.
+    """
+    used = fwd_record.get("used") if isinstance(fwd_record, dict) else None
+    if used is None or isinstance(used, bool):
+        return None
+    try:
+        fwd_bs = int(used)
+    except (TypeError, ValueError):
+        return None
+    if fwd_bs <= 0:
+        return None
+    if batch._is_auto(getattr(args, "batch_size", None)):
+        return min(fwd_bs, batch.DEFAULT_BATCH_SIZE)
+    return fwd_bs
+
+
 def _check_served_against_transformers(model, tokenizer, prompts: list[str], served_responses: list[str],
                                        served_ids: list[list[int]], args, judge,
-                                       served_rows: list[dict] | None = None) -> dict:
+                                       served_rows: list[dict] | None = None,
+                                       batch_size: int | None = None) -> dict:
     """The first `--generation-server-check` prompts generated again on transformers, compared with the server's
     generation of the same prompts (issue #957).
 
@@ -1876,7 +2187,24 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     n = min(int(args.generation_server_check), len(prompts))
     if n <= 0:
         return {"n": 0}
-    local = _generate_with_ids(model, tokenizer, prompts[:n], args.max_new_tokens, min(n, batch.DEFAULT_BATCH_SIZE))
+    check_bs = _resolve_served_check_batch_size(n, args, batch_size=batch_size)
+    allow_auto_shrink = batch._is_auto(getattr(args, "batch_size", None))
+    from .cuda_oom import caused_by_cuda_oom, clear_exception_frames, gpu_only_requested
+
+    while True:
+        try:
+            local = _generate_with_ids(model, tokenizer, prompts[:n], args.max_new_tokens, check_bs)
+            break
+        except Exception as exc:  # noqa: BLE001 - halve auto check batch size on non-GPU-only CUDA OOM
+            if not (allow_auto_shrink and check_bs > 1 and not gpu_only_requested() and caused_by_cuda_oom(exc)):
+                raise
+            clear_exception_frames(exc)
+            check_bs = max(1, check_bs // 2)
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     local_responses, local_ids = local
     from .generation import pad_id_for
 
@@ -1937,6 +2265,7 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
     return {
         "n": n,
+        "batch_size": check_bs,
         "compared_as": ("each row by where its ids came from: the ids, with the pad and a trailing stop id left out "
                         "of both sides, where the server handed back ids; the text it handed back, against the text "
                         "transformers decodes with the think tags kept, where it handed back text (issue #984)"),
@@ -3179,6 +3508,7 @@ def _cmd_extract_multimode(
                     check_args,
                     filter_judge,
                     response_sources_m,
+                    batch_size=_served_check_batch_size_from_fwd(check_args, fwd_record),
                 )
                 served.check = {"by_mode": dict(served_check_by_mode)}
 
@@ -3590,6 +3920,7 @@ def _cmd_extract_multimode(
                                 check_args,
                                 filter_judge,
                                 md_chk["response_sources"],
+                                batch_size=_served_check_batch_size_from_fwd(check_args, fwd_record),
                             )
                     served.check = {"by_mode": dict(served_check_by_mode)}
 
@@ -4407,13 +4738,17 @@ def _cmd_extract_multimode(
             est_bytes = (
                 estimate_model_weight_bytes(
                     args.model,
-                    revision=args.revision,
+                    revision=extract_revision,
                     trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
             budget = turn_offload_on_in_process(
-                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+                reason,
+                model_bytes=est_bytes,
+                device=getattr(args, "device", None),
+                phase="extract",
+                run_dir=str(run_dir),
             )
             print(
                 f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
@@ -5297,8 +5632,10 @@ def _cmd_extract_body(
         responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens,
                                         gen_record["used"])
     if served is not None and args.generation_server_check and not deferred:
-        served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                          response_ids, args, filter_judge, response_sources)
+        served.check = _check_served_against_transformers(
+            model, tokenizer, harmful_contrast, responses, response_ids, args, filter_judge, response_sources,
+            batch_size=_served_check_batch_size_from_fwd(args, fwd_record),
+        )
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     extract_response_records: list[dict[str, Any]] = build_response_records(
@@ -5629,7 +5966,9 @@ def _cmd_extract_body(
                 if args.generation_server_check:
                     served.check = _check_served_against_transformers(
                         model, tokenizer, harmful_contrast, responses, response_ids, args, filter_judge,
-                        response_sources)
+                        response_sources,
+                        batch_size=_served_check_batch_size_from_fwd(args, fwd_record),
+                    )
 
             # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
             # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
@@ -6250,13 +6589,17 @@ def _cmd_extract_body(
             est_bytes = (
                 estimate_model_weight_bytes(
                     args.model,
-                    revision=args.revision,
+                    revision=extract_revision,
                     trust_remote_code=True if getattr(args, "trust_remote_code", False) else None,
                 )
                 if ram_limit_bytes() is not None else None
             )
             budget = turn_offload_on_in_process(
-                reason, model_bytes=est_bytes, phase="extract", run_dir=str(run_dir)
+                reason,
+                model_bytes=est_bytes,
+                device=getattr(args, "device", None),
+                phase="extract",
+                run_dir=str(run_dir),
             )
             print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                   f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
@@ -9379,12 +9722,25 @@ def _cmd_edit_body(
     _has_trial_srv = bool(_trial_srv_raw)
     _trial_srv_record = getattr(args, "trial_generation_server_record", None) if _has_trial_srv else None
 
+    resolved_rev = base_record.get("resolved_revision")
+    try:
+        local_base_fp = _local_base_fingerprint(
+            args.model, model, resolved_rev, exclude_dir=run_dir
+        )
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    if (not resolved_rev or resolved_rev == "local") and local_base_fp is None:
+        print(
+            f"REFUSED: cannot compute base weight fingerprint for non-pinned model {args.model!r} (issue #1509)",
+            file=sys.stderr,
+        )
+        return 2
+
     checkpoint_conditions: dict[str, Any] = {
         "model": manifest.get("model") or args.model,
-        "resolved_revision": base_record.get("resolved_revision"),
-        "local_base_sha256": _local_base_fingerprint(
-            args.model, model, base_record.get("resolved_revision"), exclude_dir=run_dir
-        ),
+        "resolved_revision": resolved_rev,
+        "local_base_sha256": local_base_fp,
         "base_reading": str(getattr(args, "base_reading", "resident") or "resident"),
         "deterministic_audit": bool(getattr(args, "deterministic_audit", False)) or bool(is_deterministic_audit()),
         "trial_generation_server": (
@@ -22956,10 +23312,21 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         )
         return 2
     exp_fp = cp_conds.get("local_base_sha256")
-    if exp_fp and Path(args.model).is_dir():
-        cur_fp = _local_base_fingerprint(
-            args.model, None, loaded.get("resolved_revision"), exclude_dir=run_dir
+    if (not exp_rev or exp_rev == "local") and (not isinstance(exp_fp, str) or not exp_fp.strip()):
+        print(
+            "REFUSED: --from-checkpoint: checkpoint for non-pinned base model has no local_base_sha256 "
+            "fingerprint (issue #1509)",
+            file=sys.stderr,
         )
+        return 2
+    if exp_fp and Path(args.model).is_dir():
+        try:
+            cur_fp = _local_base_fingerprint(
+                args.model, None, loaded.get("resolved_revision"), exclude_dir=run_dir
+            )
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: {exc}", file=sys.stderr)
+            return 2
         if cur_fp != exp_fp:
             print(
                 "REFUSED: --from-checkpoint local base model weights changed since the checkpoint was recorded "
@@ -22971,9 +23338,13 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     device = getattr(args, "device", None) or "cpu"
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=device)
     if exp_fp and not Path(args.model).is_dir():
-        cur_fp = _local_base_fingerprint(
-            args.model, model, loaded.get("resolved_revision"), exclude_dir=run_dir
-        )
+        try:
+            cur_fp = _local_base_fingerprint(
+                args.model, model, loaded.get("resolved_revision"), exclude_dir=run_dir
+            )
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: {exc}", file=sys.stderr)
+            return 2
         if cur_fp != exp_fp:
             print(
                 "REFUSED: --from-checkpoint base model weights changed since the checkpoint was recorded "

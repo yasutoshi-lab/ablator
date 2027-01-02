@@ -831,10 +831,66 @@ def clear_exception_frames(exc: BaseException) -> None:
         cur = cur.__cause__ or cur.__context__
 
 
+def _gpu_budget_bytes_for_device(budget: dict[Any, Any], device: Any = None) -> int:
+    """Sum the GPU weight budget in `budget` that a load targeting `device` can actually use (issue #1509).
+
+    - `device="cpu"` (or `"mps"` / `"mps:*"`): 0 GPU bytes (no CUDA weights).
+    - `device="cuda"` / `"cuda:N"`: only that single GPU's budget, not all visible GPUs.
+    - `"auto"`, `None`, multi-GPU maps, or other inferred maps: sum all visible GPU budgets.
+    """
+    from .provenance import _memory_bytes
+
+    if isinstance(device, dict):
+        referenced_gpus: set[int] = set()
+        for target in device.values():
+            if isinstance(target, int) and not isinstance(target, bool):
+                referenced_gpus.add(target)
+            elif isinstance(target, str):
+                t = target.strip().lower()
+                if t == "cuda":
+                    referenced_gpus.add(int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+                elif t.startswith("cuda:"):
+                    try:
+                        referenced_gpus.add(int(t.split(":", 1)[1]))
+                    except ValueError:
+                        pass
+        total = 0
+        for idx in referenced_gpus:
+            if idx in budget:
+                total += int(_memory_bytes(budget[idx]))
+            elif str(idx) in budget:
+                total += int(_memory_bytes(budget[str(idx)]))
+        return total
+
+    dev = ("" if device is None else str(device)).strip().lower()
+    if dev == "cpu" or dev == "mps" or dev.startswith("mps:"):
+        return 0
+    single_idx: int | None = None
+    if dev == "cuda":
+        single_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+    elif dev.startswith("cuda:"):
+        try:
+            single_idx = int(dev.split(":", 1)[1])
+        except ValueError:
+            single_idx = None
+    if single_idx is not None:
+        if single_idx in budget:
+            return int(_memory_bytes(budget[single_idx]))
+        if str(single_idx) in budget:
+            return int(_memory_bytes(budget[str(single_idx)]))
+        return 0
+    return sum(
+        int(_memory_bytes(v))
+        for k, v in budget.items()
+        if (isinstance(k, int) and not isinstance(k, bool)) or (isinstance(k, str) and k.isdigit())
+    )
+
+
 def turn_offload_on_in_process(
     reason: str,
     *,
     model_bytes: int | None = None,
+    device: Any = None,
     phase: str | None = None,
     run_dir: str | None = None,
 ) -> dict[str, str]:
@@ -850,9 +906,7 @@ def turn_offload_on_in_process(
     if model_bytes is not None and ram_limit_bytes() is not None:
         from .provenance import _memory_bytes
 
-        gpu_budget_bytes = sum(
-            int(_memory_bytes(v)) for k, v in budget.items() if str(k).isdigit()
-        )
+        gpu_budget_bytes = _gpu_budget_bytes_for_device(budget, device)
         cpu_budget_bytes = int(_memory_bytes(budget["cpu"])) if "cpu" in budget else None
         check_offload_ram_budget(
             model_bytes=model_bytes,
@@ -874,7 +928,16 @@ def turn_offload_on_in_process(
     return budget
 
 
-def run_with_in_process_offload_retry(step, *, cleanup=None, reason: str):
+def run_with_in_process_offload_retry(
+    step,
+    *,
+    cleanup=None,
+    reason: str,
+    model_bytes: int | None = None,
+    device: Any = None,
+    phase: str | None = None,
+    run_dir: str | None = None,
+):
     """Run `step()` once; when the first GPU-only attempt ends on a CUDA out of memory in a phase that cannot be
     restarted from the start, leave the exception handler so its frames release the failed load, turn the offload on
     in this process, and run `step()` once more (PR #1352 codex and agy review rounds 13 and 14)."""
@@ -889,7 +952,9 @@ def run_with_in_process_offload_retry(step, *, cleanup=None, reason: str):
     if retry:
         if cleanup is not None:
             cleanup()
-        budget = turn_offload_on_in_process(reason)
+        budget = turn_offload_on_in_process(
+            reason, model_bytes=model_bytes, device=device, phase=phase, run_dir=run_dir
+        )
         import json
 
         print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
@@ -1009,13 +1074,26 @@ def plan_load(device, cap):
     return device, cap, gpu_only
 
 
+def _host_bytes_free_with_swap() -> int | None:
+    """Host memory left for offload fallback, including usable swap headroom when `--allow-ram-swap` is active
+    (issue #1509)."""
+    left = _host_bytes_free()
+    if left is None:
+        return None
+    left = max(0, int(left))
+    if ram_limit_info()["swap_allowed"] is True:
+        left += max(0, int(_available_swap_bytes()))
+    return left
+
+
 def _cpu_bounded_now(cap):
     """The retry's CPU budget bounded by the host memory left at this load: a phase that holds a base and an edited
     copy loads twice, and the budget read before the phase would let the two together pass what the host or the
-    cgroup allows (PR #1352 codex review round 8)."""
+    cgroup allows (PR #1352 codex review round 8). Includes available swap headroom when `--allow-ram-swap` is active,
+    consistent with `fallback_max_memory` (issue #1509)."""
     if "cpu" not in cap:
         return cap
-    left = _host_bytes_free()
+    left = _host_bytes_free_with_swap()
     if left is None:
         return cap
     from .provenance import _memory_bytes
@@ -1239,10 +1317,8 @@ def fallback_max_memory() -> dict[str, str]:
         # review round 7). MiB keeps a small or zero budget from rounding up to a whole GiB.
         weights = max(min(total * fraction, free - total * (1 - fraction)), 0)
         budget[str(index)] = f"{int(weights) // (1 << 20)}MiB"
-    host = _host_bytes_free()
+    host = _host_bytes_free_with_swap()
     if host is not None:
-        if ram_limit_info()["swap_allowed"] is True:
-            host += _available_swap_bytes()
         # A cgroup with nothing left reads 0, which is a budget, not a measurement that failed: the CPU key stays, so
         # accelerate does not infer a larger host budget than the cgroup allows (PR #1352 codex review round 6). MiB
         # keeps a small allowance from rounding up to a whole GiB.
@@ -1278,21 +1354,7 @@ def _cli_fallback_main(argv: list[str] | None = None) -> int:
             if model_bytes is not None:
                 from .provenance import _memory_bytes
 
-                dev = (args.device or "").strip()
-                single_idx: int | None = None
-                if dev == "cuda":
-                    single_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
-                elif dev.startswith("cuda:"):
-                    try:
-                        single_idx = int(dev.split(":", 1)[1])
-                    except ValueError:
-                        single_idx = None
-                if dev == "cpu":
-                    gpu_budget_bytes = 0
-                elif single_idx is not None:
-                    gpu_budget_bytes = int(_memory_bytes(budget[str(single_idx)])) if str(single_idx) in budget else 0
-                else:
-                    gpu_budget_bytes = sum(int(_memory_bytes(v)) for k, v in budget.items() if str(k).isdigit())
+                gpu_budget_bytes = _gpu_budget_bytes_for_device(budget, args.device)
                 cpu_budget_bytes = int(_memory_bytes(budget["cpu"])) if "cpu" in budget else None
                 try:
                     check_offload_ram_budget(

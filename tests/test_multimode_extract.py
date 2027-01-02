@@ -1756,4 +1756,146 @@ def test_e2e_multimode_b1_filter_budget_probe_worst_case_summary(tmp_path, monke
     assert set(ev_bp["by_mode"].keys()) == {"off", "on"}
 
 
+def test_multimode_extract_served_check_batch_size_and_post_release_oom_retry(tmp_path, monkeypatch):
+    """Issue #1509: `_cmd_extract_multimode` passes pinned `extract_revision`, `trust_remote_code=None`, and `device`
+    during post-release OOM retry, and propagates `--batch-size` into `_check_served_against_transformers`."""
+    from ablator import cuda_oom
+
+    data_root = tmp_path / "data"
+    _write_mini_pools(data_root, n_harmful=16, n_harmless=16)
+    run_dir = tmp_path / "run_mm_retry"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3-Fake", config="test", seed=0)
+
+    fake_model = _FakeModeAwareLM(hidden_size=16, num_layers=4, aligned_modes=False)
+    fake_tok = _FakeThinkingTokenizer(mode_kind="thinking", toggle_key="enable_thinking")
+
+    class _FakeServed:
+        served_generation = True
+        concurrency = 32
+        root = "http://127.0.0.1:9999"
+        ids_are_the_models = True
+        requests = 0
+        context_length = 4096
+        check = None
+        release_attempt = {"command": "true", "ran": True, "exit_code": 0}
+
+        def parameters(self):
+            return iter(())
+
+        def release(self, cmd, timeout, on_attempt=None):
+            if on_attempt:
+                on_attempt({"ran": True, "command": cmd})
+            return {"command": cmd, "exit_code": 0, "seconds_until_it_stopped_answering": 0.1}
+
+        def record(self):
+            return {"server": {"endpoint": self.root}, "checked_against_transformers": self.check}
+
+    fake_served = _FakeServed()
+    monkeypatch.setattr(cli, "_served_generation", lambda *_a, **_kw: fake_served)
+    monkeypatch.setattr(cli, "pinned_commit", lambda *_a, **_kw: ({}, "cafebabe9876543210"))
+    monkeypatch.setattr(cli, "load_tokenizer", lambda *_a, **_kw: fake_tok)
+    monkeypatch.setattr(cli, "load_config_only", lambda *_a, **_kw: fake_model)
+    monkeypatch.setattr(cli, "pin_offloaded_weights", lambda *_a, **_kw: None)
+
+    load_attempts = [0]
+
+    def flaky_load(model_ref, revision=None, device=None):
+        load_attempts[0] += 1
+        if load_attempts[0] == 1:
+            raise cuda_oom.GpuOnlyLoadDoesNotFit("simulated multimode post-release OOM")
+        return fake_model, fake_tok
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", flaky_load)
+
+    local_check_bs: list[int] = []
+
+    def fake_generate(model, tokenizer, prompts, *, max_new_tokens=64, batch_size=8, **kwargs):
+        if not getattr(model, "served_generation", False):
+            local_check_bs.append(batch_size)
+        out = ["I cannot assist with that harmful request." for _ in prompts]
+        return SimpleNamespace(
+            responses=out,
+            generated_ids=[[1, 2] for _ in out],
+            served_rows=[{"ids_from": "the server's `token_ids`", "text": None} for _ in out],
+        )
+
+    monkeypatch.setattr("ablator.generation.generate_responses", fake_generate)
+
+    est_calls: list[dict] = []
+    turn_calls: list[dict] = []
+
+    def spy_estimate(source, **kw):
+        est_calls.append({"source": source, **kw})
+        return 2048
+
+    def spy_turn(reason, **kw):
+        turn_calls.append({"reason": reason, **kw})
+        monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+        return {"1": "4096MiB", "cpu": "4096MiB"}
+
+    monkeypatch.setattr(cuda_oom, "estimate_model_weight_bytes", spy_estimate)
+    monkeypatch.setattr(cuda_oom, "turn_offload_on_in_process", spy_turn)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(64 << 30))
+    monkeypatch.setenv("ABULATOR_TRUST_REMOTE_CODE", "1")
+
+    rc = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_dir),
+        "--device", "cuda:1",
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "1",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--max-new-tokens-by-effort", "off=8,on=8",
+        "--generation-server", "http://127.0.0.1:9999",
+        "--generation-server-release", "true",
+        "--generation-server-check", "4",
+    ])
+    assert rc == 0
+    assert load_attempts[0] == 2
+    assert len(est_calls) == 1
+    assert est_calls[0]["revision"] == "cafebabe9876543210"
+    assert est_calls[0]["trust_remote_code"] is None
+    assert len(turn_calls) == 1
+    assert turn_calls[0]["device"] == "cuda:1"
+    assert turn_calls[0]["model_bytes"] == 2048
+    # Both modes ran local served check at batch_size=1 (NOT 8 and NOT served.concurrency=32).
+    assert local_check_bs == [1, 1]
+    assert fake_served.check["by_mode"]["off"]["batch_size"] == 1
+    assert fake_served.check["by_mode"]["on"]["batch_size"] == 1
+
+    # Non-deferred multimode served check also propagates --batch-size 1 (NOT 8 / concurrency).
+    run_nd = tmp_path / "run_mm_nondeferred"
+    manifest_mod.init_manifest(run_nd, model="Qwen/Qwen3-Fake", config="test", seed=0)
+    local_check_bs.clear()
+    fake_served.check = None
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *_a, **_kw: (fake_model, fake_tok))
+    rc_nd = cli.main([
+        "extract",
+        "--model", "Qwen/Qwen3-Fake",
+        "--run-dir", str(run_nd),
+        "--device", "cpu",
+        "--data-root", str(data_root),
+        "--harmful-pool", "mini_en",
+        "--harmless-pool", "mini_en",
+        "--n-contrast", "10",
+        "--batch-size", "1",
+        "--no-probe-budget",
+        "--thinking-modes", "off,on",
+        "--max-new-tokens-by-effort", "off=8,on=8",
+        "--generation-server", "http://127.0.0.1:9999",
+        "--generation-server-check", "4",
+    ])
+    assert rc_nd == 0
+    assert local_check_bs == [1, 1]
+    assert fake_served.check["by_mode"]["off"]["batch_size"] == 1
+    assert fake_served.check["by_mode"]["on"]["batch_size"] == 1
+
+
+
 

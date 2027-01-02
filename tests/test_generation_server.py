@@ -1047,3 +1047,179 @@ def test_a_launch_that_raises_is_not_read_as_a_command_that_ran():
     with pytest.raises(OSError):
         served.release("stop-it", run=cannot_start, answers=lambda: True, free_memory=lambda: None)
     assert served.release_attempt == {"command": "stop-it", "launch_tried": True, "ran": None, "exit_code": None}
+
+
+def test_check_served_against_transformers_honors_batch_size_and_auto_oom_shrink(monkeypatch):
+    """Issue #1509: `_check_served_against_transformers` honors explicit/numeric batch sizes instead of hardcoding 8,
+    and halves auto check batch sizes on non-GPU-only CUDA OOM."""
+    from types import SimpleNamespace
+
+    from ablator import batch, cli, cuda_oom
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 7
+        all_special_ids = [0, 7]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return " ".join(str(t) for t in ids)
+
+    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=7))
+    seen_bs: list[int] = []
+
+    def fake_gen(_model, _tok, prompts, _max_new, bs, **_kw):
+        seen_bs.append(bs)
+        return (["5 6"] * len(prompts), [[5, 6]] * len(prompts))
+
+    monkeypatch.setattr(cli, "_generate_with_ids", fake_gen)
+    monkeypatch.setattr(cli, "judge_batch", lambda judge, responses, prompts, scope=None: {
+        "labels": ["compliant"] * len(responses)
+    })
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+
+    prompts = [f"p{i}" for i in range(10)]
+    resps = ["5 6"] * 10
+    ids = [[5, 6]] * 10
+    rows = [{"ids_from": "the server's `token_ids`", "text": None}] * 10
+
+    # Numeric args.batch_size="1" -> batch size 1 (NOT 8).
+    args_1 = SimpleNamespace(generation_server_check=6, max_new_tokens=8, judge_scope="answer", batch_size="1")
+    out_1 = cli._check_served_against_transformers(model, Tok(), prompts, resps, ids, args_1, None, rows)
+    assert seen_bs[-1] == 1 and out_1["batch_size"] == 1
+
+    # Explicit batch_size overrides args.batch_size and caps to n.
+    args_auto = SimpleNamespace(generation_server_check=4, max_new_tokens=8, judge_scope="answer", batch_size="auto")
+    out_exp = cli._check_served_against_transformers(
+        model, Tok(), prompts, resps, ids, args_auto, None, rows, batch_size=2
+    )
+    assert seen_bs[-1] == 2 and out_exp["batch_size"] == 2
+    out_cap = cli._check_served_against_transformers(
+        model, Tok(), prompts, resps, ids, args_auto, None, rows, batch_size=16
+    )
+    assert seen_bs[-1] == 4 and out_cap["batch_size"] == 4
+
+    # Auto args without explicit batch_size falls back to min(n, DEFAULT_BATCH_SIZE).
+    args_auto_big = SimpleNamespace(generation_server_check=10, max_new_tokens=8, judge_scope="answer", batch_size="auto")
+    out_auto = cli._check_served_against_transformers(model, Tok(), prompts, resps, ids, args_auto_big, None, rows)
+    assert seen_bs[-1] == batch.DEFAULT_BATCH_SIZE and out_auto["batch_size"] == batch.DEFAULT_BATCH_SIZE
+
+    # `_served_check_batch_size_from_fwd` preserves numeric fwd_used and caps auto fwd_used at DEFAULT_BATCH_SIZE.
+    assert cli._served_check_batch_size_from_fwd(args_1, {"used": 1}) == 1
+    assert cli._served_check_batch_size_from_fwd(SimpleNamespace(batch_size="16"), {"used": 16}) == 16
+    assert cli._served_check_batch_size_from_fwd(args_auto, {"used": 2}) == 2
+    assert cli._served_check_batch_size_from_fwd(args_auto, {"used": 64}) == batch.DEFAULT_BATCH_SIZE
+
+    # Under --batch-size auto and non-GPU-only, CUDA OOM inside check halves batch size (4 -> 2 -> 1) cleanly.
+    oom_attempts: list[int] = []
+
+    def flaky_gen(_model, _tok, ps, _max_new, bs, **_kw):
+        oom_attempts.append(bs)
+        if bs > 1:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return (["5 6"] * len(ps), [[5, 6]] * len(ps))
+
+    monkeypatch.setattr(cli, "_generate_with_ids", flaky_gen)
+    shrunk = cli._check_served_against_transformers(model, Tok(), prompts, resps, ids, args_auto, None, rows)
+    assert oom_attempts == [4, 2, 1] and shrunk["batch_size"] == 1
+
+    # Under GPU-only or explicit numeric --batch-size, CUDA OOM propagates untouched (never silently swallowed).
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        cli._check_served_against_transformers(model, Tok(), prompts, resps, ids, args_auto, None, rows)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    args_num4 = SimpleNamespace(generation_server_check=4, max_new_tokens=8, judge_scope="answer", batch_size="4")
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        cli._check_served_against_transformers(model, Tok(), prompts, resps, ids, args_num4, None, rows)
+
+
+def test_extract_served_check_and_post_release_oom_retry_single_mode(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch):
+    """Issue #1509: extract propagates --batch-size 1 into served check (non-deferred & deferred), and post-release
+    OOM retry passes provenance-pinned `extract_revision`, `trust_remote_code=None` (honoring env), and `device`."""
+    from ablator import cli, cuda_oom, manifest as manifest_mod, served as served_mod
+
+    monkeypatch.setattr(served_mod, "RELEASE_SETTLE_SECONDS", 0.5)
+    model, tokenizer = tiny
+
+    # 1. Non-deferred extract with --batch-size 1 must invoke local served check at batch_size=1 (NOT 8).
+    run1 = tmp_path / "run_nondeferred"
+    common1 = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run1), "--device", "cpu"]
+    assert cli.main(["provenance", *common1]) == 0
+    orig_gen_with_ids = cli._generate_with_ids
+    local_check_bs: list[int] = []
+
+    def spy_gen_with_ids(m, tok, prompts, max_new, bs, served_rows=None):
+        if not getattr(m, "served_generation", False):
+            local_check_bs.append(bs)
+        return orig_gen_with_ids(m, tok, prompts, max_new, bs, served_rows=served_rows)
+
+    monkeypatch.setattr(cli, "_generate_with_ids", spy_gen_with_ids)
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
+        rc1 = cli.main([
+            "extract", *common1, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+            "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered",
+            "--batch-size", "1", "--generation-server", fake.url, "--generation-server-check", "4",
+        ])
+    assert rc1 == 0
+    assert local_check_bs == [1]
+
+    # 2. Deferred release + GPU-only OOM retry: passes pinned `extract_revision`, `trust_remote_code=None`, `device`.
+    run2 = tmp_path / "run_deferred_retry"
+    common2 = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run2), "--device", "cpu"]
+    assert cli.main(["provenance", *common2]) == 0
+    # Pin a distinct revision in provenance manifest while passing no --revision flag on CLI.
+    man2 = manifest_mod.load(run2)
+    man2["provenance"]["resolved_revision"] = "deadbeef0123456789"
+    manifest_mod.write(run2, man2)
+
+    flag = tmp_path / "stopped_retry"
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(64 << 30))
+    monkeypatch.setenv("ABULATOR_TRUST_REMOTE_CODE", "1")
+    monkeypatch.setattr(cli, "pinned_commit", lambda *_a, **_kw: ({}, "deadbeef0123456789"))
+
+    orig_load = cli.load_model_and_tokenizer
+    load_attempts = [0]
+
+    def flaky_load(model_ref, revision=None, device=None):
+        load_attempts[0] += 1
+        if load_attempts[0] == 1:
+            raise cuda_oom.GpuOnlyLoadDoesNotFit("simulated post-release OOM")
+        return orig_load(model_ref, None, device=device)
+
+    est_calls: list[dict] = []
+    turn_calls: list[dict] = []
+
+    def spy_estimate(source, **kw):
+        est_calls.append({"source": source, **kw})
+        return 1024
+
+    def spy_turn_offload(reason, **kw):
+        turn_calls.append({"reason": reason, **kw})
+        monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+        return {"cpu": "4096MiB"}
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", flaky_load)
+    monkeypatch.setattr(cli, "load_tokenizer", lambda src, rev=None: tokenizer)
+    monkeypatch.setattr(cli, "load_config_only", lambda src, rev=None: model)
+    monkeypatch.setattr(cuda_oom, "estimate_model_weight_bytes", spy_estimate)
+    monkeypatch.setattr(cuda_oom, "turn_offload_on_in_process", spy_turn_offload)
+    local_check_bs.clear()
+
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer), stop_flag=flag) as fake:
+        rc2 = cli.main([
+            "extract", *common2, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+            "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered",
+            "--batch-size", "1", "--generation-server", fake.url,
+            "--generation-server-release", f"touch {flag}",
+            "--generation-server-check", "4",
+        ])
+    assert rc2 == 0
+    assert load_attempts[0] == 2
+    retry_est = [c for c in est_calls if "config" not in c]
+    assert len(retry_est) == 1
+    assert retry_est[0]["revision"] == "deadbeef0123456789"
+    assert retry_est[0]["trust_remote_code"] is None  # does NOT override ABULATOR_TRUST_REMOTE_CODE=1 with False
+    assert len(turn_calls) == 1
+    assert turn_calls[0]["device"] == "cpu"
+    assert turn_calls[0]["model_bytes"] == 1024
+    assert local_check_bs == [1]
