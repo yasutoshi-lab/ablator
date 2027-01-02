@@ -318,6 +318,8 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
                 ):
                     return muse_prefix + text
             elif not low_start.startswith("<|start|>"):
+                if not muse_prefix[-1].isspace() and re.match(r"^to\s*=", text, re.IGNORECASE):
+                    return f"{muse_prefix} {text}"
                 return muse_prefix + text
     return text
 

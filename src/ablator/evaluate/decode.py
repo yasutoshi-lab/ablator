@@ -63,14 +63,14 @@ MUSE_TRUNCATED_REASONING_HEADER_RE = re.compile(
     rf"^\s*(?:"
     rf"<\|start\|>\s*assistant(?:\s+to=(?:(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG_OPT})?)?"
     rf"|to=(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG_REQ}"
-    rf")$",
+    rf")\s*$",
     re.IGNORECASE,
 )
 MUSE_TRUNCATED_USER_HEADER_RE = re.compile(
     rf"^\s*(?:"
     rf"<\|start\|>\s*assistant\s+to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG_OPT}"
     rf"|to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG_REQ}"
-    rf")$",
+    rf")\s*$",
     re.IGNORECASE,
 )
 MUSE_ENDS_OPEN = re.compile(
@@ -78,7 +78,7 @@ MUSE_ENDS_OPEN = re.compile(
     re.IGNORECASE,
 )
 MUSE_ASSISTANT_ENDS_OPEN = re.compile(
-    r"(<\|start\|>\s*assistant)\s*$",
+    r"(<\|start\|>\s*assistant\s*)$",
     re.IGNORECASE,
 )
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
@@ -375,8 +375,8 @@ def prompt_open_prefix(tokenizer, rendered: str) -> str:
 
 
 def generated_part(tokenizer, response: str, rendered: str) -> str:
-    """The response without the open tag or Harmony channel prefix `decode_generations` put in front, the text
-    the model wrote itself (PR #318 review round 1, issue #621)."""
+    """The response without the open tag or Harmony/Muse prefix `decode_generations` put in front, the text
+    the model wrote itself (PR #318 review round 1, issue #621, #1520)."""
     prefix = prompt_open_prefix(tokenizer, rendered)
     if prefix and response.startswith(prefix):
         return response[len(prefix):]
@@ -495,7 +495,7 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
         texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
     else:
         texts = [tokenizer.decode(row, skip_special_tokens=False) for row in rows]
-    # The open tag or Harmony channel prefix put back is the one the template left open (issue #724, #621).
+    # The open tag or Harmony/Muse prefix put back is the one the template left open (issue #724, #621, #1520).
     return [prompt_open_prefix(tokenizer, rendered) + text
             for text, rendered in zip(texts, rendered_prompts)]
 

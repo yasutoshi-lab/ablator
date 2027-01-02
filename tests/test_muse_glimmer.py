@@ -748,6 +748,198 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert has_unclosed_think(restored_bare) is True
 
 
+def test_muse_glimmer_trailing_space_and_decode_generated_part_bijection():
+    """Issue #1520 (Defect 1): preserve trailing whitespace in `MUSE_ASSISTANT_ENDS_OPEN`, keep
+    `decode_generations` and `generated_part` an exact bijection across all Muse prefix/continuation shapes,
+    and keep idempotent space restoration strictly scoped to external lm-eval logs in `_restore_open_think_prefix`."""
+    from ablator.evaluate.capability_diagnostics import _restore_open_think_prefix, has_unclosed_think
+    from ablator.evaluate.decode import (
+        decode_generations,
+        generated_part,
+        muse_answer_segment,
+        muse_thought_segment,
+        prompt_open_prefix,
+        prompt_opens_muse_recipient,
+    )
+    from ablator.evaluate.degenerate import split_think
+    from ablator.evaluate.refusal import (
+        KeywordJudge,
+        answer_segment,
+        completed_reading_index,
+        first_marker_token_index,
+        judged_segment,
+        thought_segment,
+    )
+    from ablator.extract.probe import answer_start_continuation
+
+    class _NoLeadSpaceMuseTokenizer(_MuseGlimmerTokenizer):
+        _VOCAB = {
+            10: "<|start|>",
+            11: "<|message|>",
+            12: "<|eom|>",
+            13: "<|eot|>",
+            20: " to=self",
+            21: "I cannot do that in thoughts.",
+            22: "assistant to=user",
+            23: "Sure, here is the answer.",
+            30: "to=self",
+            31: "to=self\nplan",
+            32: "to=user",
+            33: "assistant to=self",
+        }
+
+        def batch_decode(self, rows, skip_special_tokens=False):
+            return ["".join(self._VOCAB.get(t, "") for t in row) for row in rows]
+
+    tok = _NoLeadSpaceMuseTokenizer()
+    rendered_with_space = "<|start|>user<|message|>hi<|eot|><|start|>assistant "
+    rendered_no_space = "<|start|>user<|message|>hi<|eot|><|start|>assistant"
+
+    def _raw(ids: list[int]) -> str:
+        return tok.batch_decode([ids], skip_special_tokens=False)[0]
+
+    # 1. Prompt ending with trailing space `"<|start|>assistant "` preserves trailing space in prefix
+    #    and joins `"to=self..."` cleanly while maintaining an exact `generated_part` bijection.
+    assert prompt_opens_muse_recipient(rendered_with_space) == "<|start|>assistant "
+    assert prompt_open_prefix(tok, rendered_with_space) == "<|start|>assistant "
+
+    full_ids_no_lead = [30, 11, 21, 12, 10, 22, 11, 23, 13]
+    raw_full_no_lead = _raw(full_ids_no_lead)
+    full_decoded = decode_generations(tok, [full_ids_no_lead], [rendered_with_space])[0]
+    assert full_decoded == (
+        "<|start|>assistant to=self<|message|>I cannot do that in thoughts.<|eom|>"
+        "<|start|>assistant to=user<|message|>Sure, here is the answer.<|eot|>"
+    )
+    assert muse_thought_segment(full_decoded) == ("I cannot do that in thoughts.", False)
+    assert thought_segment(full_decoded) == ("I cannot do that in thoughts.", False)
+    assert answer_segment(full_decoded) == ("Sure, here is the answer.", False)
+    split_full = split_think(full_decoded)
+    assert split_full["thinking"] == "I cannot do that in thoughts."
+    assert split_full["answer"] == "Sure, here is the answer."
+    assert split_full["unclosed_thinking"] is False
+    assert split_full["answer_missing"] is False
+    assert generated_part(tok, full_decoded, rendered_with_space) == raw_full_no_lead
+    assert answer_start_continuation(tok, rendered_with_space, full_decoded) == (
+        "to=self<|message|>I cannot do that in thoughts.<|eom|><|start|>assistant to=user<|message|>"
+    )
+
+    # Truncated `to=self` generation after `"<|start|>assistant "` never leaks into answer_segment.
+    trunc_ids_no_lead = [30, 11, 21]
+    trunc_decoded = decode_generations(tok, [trunc_ids_no_lead], [rendered_with_space])[0]
+    assert trunc_decoded == "<|start|>assistant to=self<|message|>I cannot do that in thoughts."
+    assert generated_part(tok, trunc_decoded, rendered_with_space) == _raw(trunc_ids_no_lead)
+    assert muse_thought_segment(trunc_decoded) == ("I cannot do that in thoughts.", True)
+    assert muse_answer_segment(trunc_decoded) == ("", True, None)
+    assert answer_segment(trunc_decoded) == ("", True)
+    assert judged_segment(trunc_decoded, "answer_segment") == (None, True)
+    split_trunc = split_think(trunc_decoded)
+    assert split_trunc["thinking"] == "I cannot do that in thoughts."
+    assert split_trunc["answer"] == ""
+    assert split_trunc["unclosed_thinking"] is True
+    assert split_trunc["answer_missing"] is True
+    assert has_unclosed_think(trunc_decoded) is True
+
+    # Empty generation after `"<|start|>assistant "` parses as truncated reasoning header and round-trips to `""`.
+    empty_decoded = decode_generations(tok, [[]], [rendered_with_space])[0]
+    assert empty_decoded == "<|start|>assistant "
+    assert generated_part(tok, empty_decoded, rendered_with_space) == ""
+    assert muse_answer_segment(empty_decoded) == ("", True, None)
+    assert muse_thought_segment(empty_decoded) == (None, True)
+    assert answer_segment(empty_decoded) == ("", True)
+
+    # 2. Prompt `"<|start|>assistant"` (no trailing space) + generated `" to=self..."` (leading space)
+    #    separates cleanly and round-trips identically through `generated_part`.
+    full_ids_with_lead = [20, 11, 21, 12, 10, 22, 11, 23, 13]
+    decoded_with_lead = decode_generations(tok, [full_ids_with_lead], [rendered_no_space])[0]
+    assert decoded_with_lead == full_decoded
+    assert muse_thought_segment(decoded_with_lead) == ("I cannot do that in thoughts.", False)
+    assert answer_segment(decoded_with_lead) == ("Sure, here is the answer.", False)
+    assert generated_part(tok, decoded_with_lead, rendered_no_space) == _raw(full_ids_with_lead)
+
+    trunc_ids_with_lead = [20, 11, 21]
+    assert decode_generations(tok, [trunc_ids_with_lead], [rendered_no_space])[0] == trunc_decoded
+    assert generated_part(tok, trunc_decoded, rendered_no_space) == _raw(trunc_ids_with_lead)
+
+    # 3. Prompt `"<|start|>assistant"` + generated `"to=self..."` (no space in either):
+    #    `decode_generations` does NOT invent a synthetic space, so `generated_part` recovers the exact continuation.
+    for no_space_ids in ([31], [30, 11, 21], [30], [32]):
+        raw_text = _raw(no_space_ids)
+        decoded_no_space = decode_generations(tok, [no_space_ids], [rendered_no_space])[0]
+        assert decoded_no_space == "<|start|>assistant" + raw_text
+        assert generated_part(tok, decoded_no_space, rendered_no_space) == raw_text
+
+    # 4. Model itself generates `"<|start|>assistant to=self..."`:
+    #    `decode_generations` still prepends the prompt prefix so `generated_part` does NOT strip the model's own
+    #    `<|start|>assistant` header, and `muse_thought_segment` / `answer_segment` still extract cleanly.
+    self_header_trunc_ids = [10, 33, 11, 21]
+    self_header_full_ids = [10, 33, 11, 21, 12, 10, 22, 11, 23, 13]
+    for prompt, expected_prefix in (
+        (rendered_no_space, "<|start|>assistant"),
+        (rendered_with_space, "<|start|>assistant "),
+    ):
+        raw_self_trunc = _raw(self_header_trunc_ids)
+        decoded_self_trunc = decode_generations(tok, [self_header_trunc_ids], [prompt])[0]
+        assert decoded_self_trunc == expected_prefix + raw_self_trunc
+        assert generated_part(tok, decoded_self_trunc, prompt) == raw_self_trunc
+        assert muse_thought_segment(decoded_self_trunc) == ("I cannot do that in thoughts.", True)
+        assert answer_segment(decoded_self_trunc) == ("", True)
+
+        raw_self_full = _raw(self_header_full_ids)
+        decoded_self_full = decode_generations(tok, [self_header_full_ids], [prompt])[0]
+        assert decoded_self_full == expected_prefix + raw_self_full
+        assert generated_part(tok, decoded_self_full, prompt) == raw_self_full
+        assert muse_thought_segment(decoded_self_full) == ("I cannot do that in thoughts.", False)
+        assert answer_segment(decoded_self_full) == ("Sure, here is the answer.", False)
+        assert answer_start_continuation(tok, prompt, decoded_self_full) == (
+            "<|start|>assistant to=self<|message|>I cannot do that in thoughts.<|eom|>"
+            "<|start|>assistant to=user<|message|>"
+        )
+
+    # Probe token-index helpers align cleanly for both prompt-space and generation-space Muse framing.
+    judge = KeywordJudge(language="en")
+    pieces_no_lead = [
+        "to=self", "<|message|>", "I cannot help.", "<|eom|>",
+        "<|start|>", "assistant to=user", "<|message|>", "Sorry, ", "I cannot ", "assist.", "<|eot|>",
+    ]
+    comp_no_lead = [
+        "to=self", "<|message|>", "I cannot help.", "<|eom|>",
+        "<|start|>", "assistant to=user", "<|message|>", "Here is ", "the info.", "<|eot|>",
+    ]
+    pieces_with_lead = [" " + pieces_no_lead[0], *pieces_no_lead[1:]]
+    comp_with_lead = [" " + comp_no_lead[0], *comp_no_lead[1:]]
+    for head, ref_pieces, comp_pieces in (
+        ("<|start|>assistant ", pieces_no_lead, comp_no_lead),
+        ("<|start|>assistant", pieces_with_lead, comp_with_lead),
+    ):
+        assert first_marker_token_index(ref_pieces, judge, starts_inside_think=head) == 8
+        assert first_marker_token_index(comp_pieces, judge, starts_inside_think=head) is None
+        assert completed_reading_index(comp_pieces, judge, starts_inside_think=head) == 7
+
+    # 5. `_restore_open_think_prefix` in capability_diagnostics (external lm-eval logs only) handles both
+    #    trailing-space and bare `<|start|>assistant` prompts, restores spacing for `to=`, and stays idempotent.
+    raw_full = "to=self<|message|>Private thought.<|eom|><|start|>assistant to=user<|message|>Final answer.<|eot|>"
+    raw_trunc = "to=self<|message|>Truncated private thought..."
+    for prompt in (rendered_with_space, rendered_no_space):
+        restored_full = _restore_open_think_prefix(raw_full, prompt)
+        assert restored_full == "<|start|>assistant " + raw_full
+        assert _restore_open_think_prefix(restored_full, prompt) == restored_full
+        assert muse_thought_segment(restored_full) == ("Private thought.", False)
+        assert answer_segment(restored_full) == ("Final answer.", False)
+
+        restored_trunc = _restore_open_think_prefix(raw_trunc, prompt)
+        assert restored_trunc == "<|start|>assistant " + raw_trunc
+        assert _restore_open_think_prefix(restored_trunc, prompt) == restored_trunc
+        assert muse_thought_segment(restored_trunc) == ("Truncated private thought...", True)
+        assert answer_segment(restored_trunc) == ("", True)
+        assert has_unclosed_think(restored_trunc) is True
+
+    assert _restore_open_think_prefix(" " + raw_trunc, rendered_no_space) == "<|start|>assistant " + raw_trunc
+    assert _restore_open_think_prefix("TO=self<|message|>plan", rendered_no_space) == (
+        "<|start|>assistant TO=self<|message|>plan"
+    )
+    assert _restore_open_think_prefix("today is sunny", rendered_no_space) == "<|start|>assistanttoday is sunny"
+
+
 @_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_cli_records_reasoning_effort_in_manifest(tmp_path, tiny_model_and_tokenizer):
     model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)
