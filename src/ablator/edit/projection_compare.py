@@ -276,10 +276,23 @@ def _is_ineligible_delta_entry(task: str, entry: Any) -> bool:
 
 _UNAVAILABLE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasurable", "unmeasured"})
 _INCOMPLETE_GATE_STATUSES: frozenset[str] = frozenset({"incomplete", "unmeasured"})
+_CAPABILITY_EVENT_NAMES: frozenset[str] = frozenset(
+    {"capability", "capability_thinking_modes", "capability_efforts"}
+)
+_CAPABILITY_RECORD_EVENT_STATUSES: frozenset[str] = frozenset({"ok", "unmeasured", "skipped"})
 
 
 def _normalized_status(mapping: Mapping[str, Any], key: str) -> str:
     return str(mapping.get(key) or "").strip().lower()
+
+
+def _normalized_record_id(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)):
+        text = str(value).strip()
+        return text or None
+    return None
 
 
 def _has_non_empty_entries(value: Any) -> bool:
@@ -506,6 +519,119 @@ def _extract_overrefusal_metric(overrefusal: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _select_capability_payload(
+    eval_dir: Path,
+    manifest: Mapping[str, Any],
+    root: Path,
+) -> dict[str, Any]:
+    """Select the applicable capability JSON record using manifest provenance, failing closed on ambiguity."""
+    candidate_specs: tuple[tuple[str, Path], ...] = (
+        ("capability", eval_dir / "capability.json"),
+        ("capability", eval_dir / "capability" / "capability.json"),
+        ("capability_thinking_modes", eval_dir / "capability" / "capability_by_thinking_mode.json"),
+        ("capability_efforts", eval_dir / "capability" / "capability_by_effort.json"),
+    )
+    existing: list[tuple[str, Path]] = [
+        (kind, path) for kind, path in candidate_specs if path.is_file()
+    ]
+    if not existing:
+        return {}
+
+    def _rel(path: Path) -> str:
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+
+    raw_events = manifest.get("events")
+    events = raw_events if isinstance(raw_events, list) else []
+    latest_event: Mapping[str, Any] | None = None
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        if ev.get("event") not in _CAPABILITY_EVENT_NAMES:
+            continue
+        if _normalized_status(ev, "status") not in _CAPABILITY_RECORD_EVENT_STATUSES:
+            continue
+        details = ev.get("details")
+        if isinstance(details, Mapping) and _normalized_status(details, "side") == "reference":
+            continue
+        latest_event = ev
+
+    if latest_event is None:
+        if len(existing) == 1:
+            return _read_json(existing[0][1]) or {}
+        rel_paths = ", ".join(_rel(path) for _, path in existing)
+        raise ValueError(
+            f"Run directory {root} contains multiple capability records ({rel_paths}), "
+            "and manifest.yaml has no capability event provenance to disambiguate them"
+        )
+
+    ev_name = str(latest_event["event"])
+    ev_details = latest_event.get("details")
+    ev_record_id = (
+        _normalized_record_id(ev_details.get("record_id"))
+        if isinstance(ev_details, Mapping)
+        else None
+    )
+    kind_candidates = [path for kind, path in existing if kind == ev_name]
+    if not kind_candidates:
+        present = ", ".join(_rel(path) for _, path in existing)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r}, "
+            f"but its capability record file is missing (only found: {present})"
+        )
+
+    loaded_candidates: list[tuple[Path, dict[str, Any]]] = []
+    corrupt_paths: list[Path] = []
+    for path in kind_candidates:
+        payload = _read_json(path)
+        if payload is None:
+            corrupt_paths.append(path)
+        else:
+            loaded_candidates.append((path, payload))
+
+    if not loaded_candidates:
+        bad_paths = ", ".join(_rel(path) for path in corrupt_paths)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r}, "
+            f"but its capability record file is unreadable or invalid JSON ({bad_paths})"
+        )
+
+    if ev_record_id is not None:
+        matched = [
+            (path, payload)
+            for path, payload in loaded_candidates
+            if _normalized_record_id(payload.get("record_id")) == ev_record_id
+        ]
+        if len(matched) == 1:
+            return matched[0][1]
+        if len(matched) > 1:
+            dup_paths = ", ".join(_rel(path) for path, _ in matched)
+            raise ValueError(
+                f"Run directory {root} has multiple {ev_name!r} capability records matching "
+                f"record_id={ev_record_id!r} ({dup_paths})"
+            )
+        found_parts = [
+            f"{_rel(path)} (record_id={_normalized_record_id(payload.get('record_id'))!r})"
+            for path, payload in loaded_candidates
+        ]
+        found_parts.extend(f"{_rel(path)} (unreadable/invalid JSON)" for path in corrupt_paths)
+        raise ValueError(
+            f"Run directory {root} recorded latest capability event {ev_name!r} with "
+            f"record_id={ev_record_id!r}, but no matching capability record was found "
+            f"(checked: {', '.join(found_parts)})"
+        )
+
+    if len(kind_candidates) > 1:
+        ambig_paths = ", ".join(_rel(path) for path in kind_candidates)
+        raise ValueError(
+            f"Run directory {root} has multiple {ev_name!r} capability records ({ambig_paths}), "
+            "and the latest capability event has no record_id to disambiguate them"
+        )
+    return loaded_candidates[0][1]
+
+
 def extract_mode_metrics_from_run(
     run_dir: Path | str,
     *,
@@ -534,13 +660,7 @@ def extract_mode_metrics_from_run(
     eval_dir = root / "eval"
     refusal = _read_json(eval_dir / "refusal.json") or {}
     divergence = _read_json(eval_dir / "divergence.json") or {}
-    capability = (
-        _read_json(eval_dir / "capability.json")
-        or _read_json(eval_dir / "capability" / "capability.json")
-        or _read_json(eval_dir / "capability" / "capability_by_thinking_mode.json")
-        or _read_json(eval_dir / "capability" / "capability_by_effort.json")
-        or {}
-    )
+    capability = _select_capability_payload(eval_dir, manifest, root)
     overrefusal = _read_json(eval_dir / "overrefusal.json") or {}
     degeneration = _read_json(eval_dir / "degeneration.json") or {}
 

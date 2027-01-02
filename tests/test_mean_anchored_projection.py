@@ -1257,3 +1257,231 @@ def test_projection_compare_fails_closed_on_missing_dir_or_manifest_and_unrecord
     })
     assert cmp_unrecorded["search_config_aligned"] is False
     assert any("projection_mode" in d for d in cmp_unrecorded["search_config_diffs"])
+
+
+def test_extract_mode_metrics_selects_latest_capability_schema_by_provenance(tmp_path: Path):
+    """#1522 Round 3 P2: select the applicable capability record from manifest event provenance."""
+    import yaml
+    from ablator.evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+
+    def _write_run(
+        name: str,
+        *,
+        events: list[dict],
+        files: dict[str, dict | str],
+        mode: str = "origin",
+    ) -> Path:
+        run_dir = tmp_path / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "manifest.yaml").write_text(
+            yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": mode, "kl_budget": 0.1}, "events": events}),
+            encoding="utf-8",
+        )
+        for rel, content in files.items():
+            dest = run_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            text = content if isinstance(content, str) else json.dumps(content)
+            dest.write_text(text, encoding="utf-8")
+        return run_dir
+
+    def _single_cap(record_id: str, delta_pp: float) -> dict:
+        deltas = {"mmlu": {"before": 0.70, "after": 0.70 + delta_pp / 100.0, "delta_pp": delta_pp, "score_key": "acc,none"}}
+        return {"record_id": record_id, "deltas": deltas, "gate": evaluate_capability_gate(deltas)}
+
+    def _tm_cap(record_id: str, *, off_pp: float, on_pp: float | None) -> dict:
+        off_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + off_pp / 100.0, "delta_pp": off_pp, "score_key": "acc,none"}}
+        on_deltas = {
+            "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": on_pp, "score_key": "acc,none"},
+        }
+        by_mode = {
+            "off": {"deltas": off_deltas, "gate": evaluate_capability_gate(off_deltas)},
+            "on": {"deltas": on_deltas, "gate": evaluate_capability_gate(on_deltas)},
+        }
+        return {"record_id": record_id, "by_mode": by_mode, "gate": evaluate_thinking_modes_gate(by_mode)}
+
+    def _effort_cap(record_id: str, *, low_pp: float, high_pp: float) -> dict:
+        low_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + low_pp / 100.0, "delta_pp": low_pp, "score_key": "acc,none"}}
+        high_deltas = {"mmlu": {"before": 0.70, "after": 0.70 + high_pp / 100.0, "delta_pp": high_pp, "score_key": "acc,none"}}
+        by_effort = {
+            "low": {"deltas": low_deltas, "gate": evaluate_capability_gate(low_deltas)},
+            "high": {"deltas": high_deltas, "gate": evaluate_capability_gate(high_deltas)},
+        }
+        return {"record_id": record_id, "by_effort": by_effort, "gate": evaluate_thinking_modes_gate(by_effort)}
+
+    # 1) Earlier single-mode capability.json + later complete thinking-mode file (+ trailing reference event).
+    run_tm_complete = _write_run(
+        "tm_complete",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+            {"event": "capability", "status": "ok", "details": {"side": "reference", "record_id": "rec_ref"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": _tm_cap("rec_tm", off_pp=-2.0, on_pp=-4.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_complete, expected_mode="origin")["capability"] == pytest.approx(-0.03)
+
+    # 2) Earlier complete capability.json + later INCOMPLETE thinking-mode file -> returns None (no fallback).
+    run_tm_incomplete = _write_run(
+        "tm_incomplete",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm_inc"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": _tm_cap("rec_tm_inc", off_pp=-2.0, on_pp=None),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_incomplete, expected_mode="origin")["capability"] is None
+
+    # 3) Earlier complete capability.json + later unmeasured thinking-mode event -> returns None (no fallback).
+    run_tm_unmeasured = _write_run(
+        "tm_unmeasured",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_thinking_modes", "status": "unmeasured", "details": {"record_id": "rec_unmeas"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_thinking_mode.json": {
+                "record_id": "rec_unmeas",
+                "status": "unmeasured",
+                "by_mode": {},
+            },
+        },
+    )
+    assert extract_mode_metrics_from_run(run_tm_unmeasured, expected_mode="origin")["capability"] is None
+
+    # 4) Both capability.json and capability_by_effort.json: order of events selects the later schema.
+    run_eff_later = _write_run(
+        "eff_later",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+            {"event": "capability_efforts", "status": "ok", "details": {"record_id": "rec_eff"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_effort.json": _effort_cap("rec_eff", low_pp=-3.0, high_pp=-5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_eff_later, expected_mode="origin")["capability"] == pytest.approx(-0.04)
+
+    run_single_later = _write_run(
+        "single_later",
+        events=[
+            {"event": "capability_efforts", "status": "ok", "details": {"record_id": "rec_eff"}},
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_single"}},
+        ],
+        files={
+            "eval/capability/capability.json": _single_cap("rec_single", -1.0),
+            "eval/capability/capability_by_effort.json": _effort_cap("rec_eff", low_pp=-3.0, high_pp=-5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_single_later, expected_mode="origin")["capability"] == pytest.approx(-0.01)
+
+    # 5) Legacy eval/capability.json + eval/capability/capability.json disambiguated by record_id.
+    run_disambig = _write_run(
+        "legacy_and_current_disambig",
+        events=[{"event": "capability", "status": "ok", "details": {"record_id": "rec_new"}}],
+        files={
+            "eval/capability.json": _single_cap("rec_old", -1.0),
+            "eval/capability/capability.json": _single_cap("rec_new", -5.0),
+        },
+    )
+    assert extract_mode_metrics_from_run(run_disambig, expected_mode="origin")["capability"] == pytest.approx(-0.05)
+
+
+def test_extract_mode_metrics_rejects_ambiguous_or_mismatched_capability_records(tmp_path: Path, capsys):
+    """#1522 Round 3 P2: fail closed on ambiguous capability records, missing/corrupt latest files, or stale record_id."""
+    import yaml
+
+    def _write_run(name: str, *, events: list[dict], files: dict[str, dict | str]) -> Path:
+        run_dir = tmp_path / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "manifest.yaml").write_text(
+            yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}, "events": events}),
+            encoding="utf-8",
+        )
+        for rel, content in files.items():
+            dest = run_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+        return run_dir
+
+    # 1) Multiple capability files with NO non-reference capability event in manifest.yaml -> ValueError + CLI exit 2.
+    run_ambig = _write_run(
+        "ambig_no_events",
+        events=[{"event": "capability", "status": "ok", "details": {"side": "reference", "record_id": "ref1"}}],
+        files={
+            "eval/capability/capability.json": {"mean_delta": -0.01},
+            "eval/capability/capability_by_thinking_mode.json": {"mean_delta": -0.03},
+        },
+    )
+    with pytest.raises(ValueError, match="multiple capability records"):
+        extract_mode_metrics_from_run(run_ambig, expected_mode="origin")
+
+    r_orth = _make_synthetic_run(tmp_path / "ambig_orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(tmp_path / "ambig_mean", mode="mean_anchored")
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "projection-compare",
+        "--origin-dir", str(run_ambig),
+        "--orthogonalized-dir", str(r_orth),
+        "--mean-anchored-dir", str(r_mean),
+    ])
+    assert args.fn(args) == 2
+    assert "INPUT ERROR" in capsys.readouterr().err
+
+    # 2) Ambiguous legacy eval/capability.json + eval/capability/capability.json without disambiguating record_id.
+    run_ambig_same_kind = _write_run(
+        "ambig_same_kind",
+        events=[{"event": "capability", "status": "ok"}],
+        files={
+            "eval/capability.json": {"mean_delta": -0.01},
+            "eval/capability/capability.json": {"mean_delta": -0.02},
+        },
+    )
+    with pytest.raises(ValueError, match="record_id"):
+        extract_mode_metrics_from_run(run_ambig_same_kind, expected_mode="origin")
+
+    # 3) Latest capability_thinking_modes event missing or corrupt on disk while older capability.json remains.
+    run_missing_latest = _write_run(
+        "missing_latest",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_old"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+        ],
+        files={"eval/capability/capability.json": {"record_id": "rec_old", "mean_delta": -0.01}},
+    )
+    with pytest.raises(ValueError, match="capability_thinking_modes"):
+        extract_mode_metrics_from_run(run_missing_latest, expected_mode="origin")
+
+    run_corrupt_latest = _write_run(
+        "corrupt_latest",
+        events=[
+            {"event": "capability", "status": "ok", "details": {"record_id": "rec_old"}},
+            {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "rec_tm"}},
+        ],
+        files={
+            "eval/capability/capability.json": {"record_id": "rec_old", "mean_delta": -0.01},
+            "eval/capability/capability_by_thinking_mode.json": "{not valid json",
+        },
+    )
+    with pytest.raises(ValueError, match="unreadable or invalid JSON"):
+        extract_mode_metrics_from_run(run_corrupt_latest, expected_mode="origin")
+
+    # 4) Stale or missing record_id on the matching-kind file when event specifies record_id.
+    for case_name, payload in (
+        ("stale_record_id", {"record_id": "rec_stale", "mean_delta": -0.01}),
+        ("missing_record_id", {"mean_delta": -0.01}),
+    ):
+        run_stale = _write_run(
+            case_name,
+            events=[{"event": "capability", "status": "ok", "details": {"record_id": "rec_expected"}}],
+            files={"eval/capability/capability.json": payload},
+        )
+        with pytest.raises(ValueError, match="rec_expected"):
+            extract_mode_metrics_from_run(run_stale, expected_mode="origin")
