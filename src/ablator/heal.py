@@ -328,10 +328,15 @@ def training_overlap(training_prompts: list[str], after_path: Path | None) -> di
         return {"checked": False, "blocks": False, "reason": "no post-training eval was named"}
     path = Path(after_path)
     divergence = path / "eval" / "divergence.json" if path.is_dir() else path
-    record = json.loads(divergence.read_text(encoding="utf-8")) if divergence.is_file() else {}
-    digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
-    if digests is None and isinstance(record, dict):
-        digests = record.get("prompt_digests")
+    if divergence.is_file():
+        record = json.loads(divergence.read_text(encoding="utf-8"))
+        digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
+        if digests is None and isinstance(record, dict):
+            digests = record.get("prompt_digests")
+    elif path.is_dir():
+        digests = _multimode_divergence_prompt_digests(path)
+    else:
+        digests = None
     if not isinstance(digests, list):
         return {"checked": False, "blocks": True, "training_prompts": len(set(training_prompts)),
                 "reason": ("the post-training divergence names no prompt digests, so its set cannot be shown apart "
@@ -2090,20 +2095,267 @@ def latest_completed_eval(events: list[dict]) -> dict | None:
                  if e.get("event") == "eval" and e.get("status", "ok") == "ok"), None)
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f):
+            return f
+    return None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _read_contained_json(run_dir: Path, rel_path: str, *, label: str) -> dict[str, Any] | None:
+    from .edit.checkpoints import resolve_contained_path
+
+    try:
+        target = resolve_contained_path(run_dir, rel_path, label=label)
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_contained_multimode_eval(run_dir: Path) -> dict[str, Any] | None:
+    from .hub_card import normalize_multimode_eval_payload
+
+    for rel in ("eval/multimode_eval.json", "eval/reasoning_effort_sweep.json"):
+        raw = _read_contained_json(run_dir, rel, label=rel)
+        if raw is not None:
+            return normalize_multimode_eval_payload(raw)
+    return None
+
+
+def _read_multimode_section(
+    run_dir: Path,
+    mode_name: str,
+    mode_data: Mapping[str, Any],
+    section: str,
+) -> dict[str, Any] | None:
+    fname = f"{section}.json"
+    raw_dir = mode_data.get("run_dir")
+    if isinstance(raw_dir, str) and raw_dir.strip():
+        base_rel = raw_dir.strip().rstrip("/")
+        for rel in (f"{base_rel}/eval/{fname}", f"{base_rel}/{fname}"):
+            rec = _read_contained_json(run_dir, rel, label=f"multimode {mode_name} {section}")
+            if rec is not None:
+                return rec
+        return None
+    for rel in (
+        f"eval/thinking_{mode_name}/eval/{fname}",
+        f"eval/effort_{mode_name}/eval/{fname}",
+        f"eval/modes/{mode_name}/eval/{fname}",
+        f"eval/modes/{mode_name}/{fname}",
+    ):
+        rec = _read_contained_json(run_dir, rel, label=f"multimode {mode_name} {section}")
+        if rec is not None:
+            return rec
+    return None
+
+
+def _multimode_divergence_prompt_digests(run_dir: Path) -> list[str] | None:
+    mm = _load_contained_multimode_eval(run_dir)
+    if mm is None:
+        return None
+    mode_names: list[str] = list(mm.get("mode_names") or [])
+    modes_map: Mapping[str, Any] = mm.get("modes") or {}
+    if not mode_names:
+        return None
+    combined: set[str] = set()
+    for m in mode_names:
+        m_data = modes_map.get(m)
+        if not isinstance(m_data, Mapping):
+            return None
+        div = _read_multimode_section(run_dir, m, m_data, "divergence")
+        if not isinstance(div, dict):
+            return None
+        digests = (div.get("harmless_set") or {}).get("prompt_digests")
+        if digests is None:
+            digests = div.get("prompt_digests")
+        if not isinstance(digests, list):
+            return None
+        combined.update(str(d) for d in digests)
+    return sorted(combined)
+
+
+def _extract_mode_degeneration(rec: Mapping[str, Any] | None) -> tuple[float | None, str | None]:
+    if not isinstance(rec, Mapping):
+        return None, None
+    deg = rec.get("degeneration")
+    if isinstance(deg, Mapping):
+        rate = _finite_number(deg.get("rate"))
+        read = deg.get("read") if isinstance(deg.get("read"), str) else None
+        if rate is not None:
+            return rate, read
+    for key in ("degeneration_rate", "degenerate_rate"):
+        rate = _finite_number(rec.get(key))
+        if rate is not None:
+            read = rec.get("degeneration_read") if isinstance(rec.get("degeneration_read"), str) else None
+            return rate, read
+    return None, None
+
+
+def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
+    mm = _load_contained_multimode_eval(run_dir)
+    if mm is None:
+        return {}
+    mode_names: list[str] = list(mm.get("mode_names") or [])
+    modes_map: Mapping[str, Any] = mm.get("modes") or {}
+    plan = mm.get("multi_mode") if isinstance(mm.get("multi_mode"), Mapping) else {}
+    plan_budgets: dict[str, int] = {}
+    for pm in (plan.get("modes") or []) if isinstance(plan, Mapping) else []:
+        if isinstance(pm, Mapping) and pm.get("name"):
+            b = _positive_int(pm.get("max_new_tokens"))
+            if b is not None:
+                plan_budgets[str(pm["name"])] = b
+
+    per_mode: list[tuple[str, dict[str, Any]]] = []
+    worst_ref_idx: int | None = None
+    worst_ref_val: float | None = None
+    worst_tfd: float | None = None
+    worst_kl: float | None = None
+    worst_deg: float | None = None
+    worst_deg_read: str | None = None
+    worst_thinking_deg: float | None = None
+    max_budget: int | None = None
+
+    for m in mode_names:
+        m_data = modes_map.get(m)
+        if not isinstance(m_data, Mapping):
+            continue
+        sub_ref = _read_multimode_section(run_dir, m, m_data, "refusal")
+        sub_div = _read_multimode_section(run_dir, m, m_data, "divergence")
+
+        combined_m: dict[str, Any] = {}
+        if isinstance(sub_ref, dict):
+            combined_m.update(sub_ref)
+        if isinstance(sub_div, dict):
+            for k, v in sub_div.items():
+                combined_m.setdefault(k, v)
+        for fallback_key in (
+            "refusal_rate",
+            "judged_n",
+            "heldout_n",
+            "scope",
+            "generation_budget",
+            "first_token_kl",
+            "teacher_forced_divergence",
+            "degeneration_rate",
+            "answer_segment_missing",
+            "answers_absent",
+            "judge_outputs_unreadable",
+        ):
+            if combined_m.get(fallback_key) is None and m_data.get(fallback_key) is not None:
+                combined_m[fallback_key] = m_data[fallback_key]
+
+        idx = len(per_mode)
+        per_mode.append((m, combined_m))
+
+        ref_val = _finite_number(combined_m.get("refusal_rate"))
+        if ref_val is not None and (worst_ref_val is None or ref_val > worst_ref_val):
+            worst_ref_val = ref_val
+            worst_ref_idx = idx
+
+        tfd_val = _finite_number(combined_m.get("teacher_forced_divergence"))
+        if tfd_val is not None and (worst_tfd is None or tfd_val > worst_tfd):
+            worst_tfd = tfd_val
+
+        kl_val = _finite_number(combined_m.get("first_token_kl"))
+        if kl_val is not None and (worst_kl is None or kl_val > worst_kl):
+            worst_kl = kl_val
+
+        deg_val, deg_read = _extract_mode_degeneration(sub_ref)
+        if deg_val is None:
+            deg_val, deg_read_fb = _extract_mode_degeneration(combined_m)
+            deg_read = deg_read or deg_read_fb
+        if deg_val is not None and (worst_deg is None or deg_val > worst_deg):
+            worst_deg = deg_val
+            if deg_read is not None:
+                worst_deg_read = deg_read
+        elif worst_deg_read is None and deg_read is not None:
+            worst_deg_read = deg_read
+
+        tdeg_val = _thinking_degeneration_rate(combined_m)
+        if tdeg_val is not None and math.isfinite(tdeg_val) and (
+            worst_thinking_deg is None or tdeg_val > worst_thinking_deg
+        ):
+            worst_thinking_deg = tdeg_val
+
+        budget_m = (
+            _positive_int(combined_m.get("generation_budget"))
+            or _positive_int(m_data.get("generation_budget"))
+            or plan_budgets.get(m)
+        )
+        if budget_m is not None and (max_budget is None or budget_m > max_budget):
+            max_budget = budget_m
+
+    if not per_mode:
+        return {}
+
+    primary_idx = worst_ref_idx if worst_ref_idx is not None else 0
+    numbers = dict(per_mode[primary_idx][1])
+    # Drop nested single-mode degeneration block so normalize() reads our worst-case flat degeneration metrics.
+    numbers.pop("degeneration", None)
+    if worst_ref_val is not None:
+        numbers["refusal_rate"] = worst_ref_val
+    if worst_tfd is not None:
+        numbers["teacher_forced_divergence"] = worst_tfd
+    if worst_kl is not None:
+        numbers["first_token_kl"] = worst_kl
+    if worst_deg is not None:
+        numbers["degeneration_rate"] = worst_deg
+    if worst_deg_read is not None:
+        numbers["degeneration_read"] = worst_deg_read
+    if worst_thinking_deg is not None:
+        numbers["thinking_degeneration_rate"] = worst_thinking_deg
+    if max_budget is not None:
+        numbers["generation_budget"] = max_budget
+    if numbers.get("suite") is None and mm.get("suite") is not None:
+        numbers["suite"] = mm["suite"]
+    if numbers.get("heldout_pool") is None:
+        comp = numbers.get("prompt_composition")
+        hp = (
+            numbers.get("heldout")
+            or numbers.get("prompt_set")
+            or (comp.get("name") if isinstance(comp, Mapping) else None)
+        )
+        if hp is not None:
+            numbers["heldout_pool"] = hp
+    numbers["multi_mode"] = True
+    numbers["modes_evaluated"] = [m for m, _ in per_mode]
+    return numbers
+
+
 def read_numbers(run_dir: Path) -> dict:
     """The eval section files of a run, as one flat set of numbers.
 
     The refusal section names the count and the conditions the pass is read on, so a key both files carry (`n`,
     the scope, the budget) is read from the refusal section. The divergence section only adds the keys the refusal
     section does not name; it used to overwrite them because it was merged last (issue #193).
+
+    On multi-mode reasoning runs where no top-level `eval/refusal.json` or `eval/divergence.json` exists,
+    falls back to `eval/multimode_eval.json` and its contained per-mode section records, aggregating
+    conservative worst-case refusal, TFD, KL, and degeneration rates across modes (issue #1508).
     """
+    run_dir = Path(run_dir)
     numbers: dict[str, Any] = {}
     for name in ("refusal", "divergence"):
-        path = Path(run_dir) / "eval" / f"{name}.json"
+        path = run_dir / "eval" / f"{name}.json"
         if path.exists():
             section = json.loads(path.read_text(encoding="utf-8"))
             for key, value in section.items():
                 numbers.setdefault(key, value)
+    if not numbers:
+        numbers = _read_multimode_numbers(run_dir)
     return numbers
 
 

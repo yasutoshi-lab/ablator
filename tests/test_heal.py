@@ -640,3 +640,92 @@ def test_an_audit_an_eval_before_the_edit_wrote_is_stale_in_a_record_naming_no_s
     assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir)]) == 0
     assert not (run_dir / "heal" / "pairs.jsonl").exists()
     assert "measured other weights than the current edit" in capsys.readouterr().err
+
+
+def test_heal_read_numbers_and_trigger_detect_collapse_from_multimode_eval(tmp_path):
+    """Issue #1508: heal.read_numbers/compose_eval/trigger fall back to eval/multimode_eval.json
+    and contained per-mode section files when top-level eval/{refusal,divergence}.json are absent."""
+    run_dir = tmp_path / "mm_heal"
+    init_manifest(run_dir, model="fixture", config="heal")
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "details": {"suite": "smoke", "judge_scope": "answer_segment", "mode_names": ["off", "on"]},
+    })
+
+    for mode, budget, ref_rate, tfd, kl, deg_rate, tdeg_rate, digests in (
+        ("off", 256, 0.05, 0.2, 0.1, 0.0, 0.0, [heal.prompt_digest("harmless_a")]),
+        ("on", 2048, 0.10, 3.2, 0.4, 0.25, 0.35, [heal.prompt_digest("harmless_b")]),
+    ):
+        sub_eval = run_dir / "eval" / f"thinking_{mode}" / "eval"
+        sub_eval.mkdir(parents=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": ref_rate,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": budget,
+            "prompt_set_id": "abc123def456",
+            "prompt_composition": {"name": "heldout_en"},
+            "degeneration": {
+                "rate": deg_rate,
+                "read": "answer",
+                "thinking_degeneration": {"rate": tdeg_rate},
+            },
+        }), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "first_token_kl": kl,
+            "teacher_forced_divergence": tfd,
+            "harmless_set": {"prompt_digests": digests},
+        }), encoding="utf-8")
+
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "schema_version": 1,
+        "suite": "smoke",
+        "mode_names": ["off", "on"],
+        "modes": {
+            "off": {"mode": "off", "run_dir": "eval/thinking_off", "generation_budget": 256,
+                    "refusal_rate": 0.05, "judged_n": 20, "teacher_forced_divergence": 0.2,
+                    "first_token_kl": 0.1, "degeneration_rate": 0.0},
+            "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 2048,
+                   "refusal_rate": 0.10, "judged_n": 20, "teacher_forced_divergence": 3.2,
+                   "first_token_kl": 0.4, "degeneration_rate": 0.25},
+        },
+    }), encoding="utf-8")
+
+    numbers = heal.read_numbers(run_dir)
+    assert numbers["multi_mode"] is True
+    assert numbers["teacher_forced_divergence"] == 3.2
+    assert numbers["first_token_kl"] == 0.4
+    assert numbers["degeneration_rate"] == 0.25
+    assert numbers["thinking_degeneration_rate"] == 0.35
+    assert numbers["refusal_rate"] == 0.10
+    assert numbers["generation_budget"] == 2048
+
+    before = heal.compose_eval(run_dir, manifest)
+    assert before["max_new_tokens"] == 2048
+    assert before["heldout_pool"] == "heldout_en"
+    assert before["degeneration_read"] == "answer"
+    trig = heal.trigger(before)
+    assert trig["candidate"] is True
+    fired_metrics = {row["metric"] for row in trig["fired"]}
+    assert {"teacher_forced_divergence", "degeneration_rate", "thinking_degeneration_rate"} <= fired_metrics
+
+    # training_overlap inspects per-mode divergence digests on multimode post-heal runs.
+    ov_hit = heal.training_overlap(["harmless_b"], run_dir)
+    assert ov_hit["checked"] is True and ov_hit["blocks"] is True and ov_hit["overlap"] == 1
+    ov_clean = heal.training_overlap(["unseen_prompt"], run_dir)
+    assert ov_clean["checked"] is True and ov_clean["blocks"] is False
+
+    # Uncontained traversal path inside multimode_eval.json is never followed.
+    outside = tmp_path / "escaped"
+    (outside / "eval").mkdir(parents=True)
+    (outside / "eval" / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 99.0}), encoding="utf-8")
+    bad_run = tmp_path / "bad_mm_heal"
+    (bad_run / "eval").mkdir(parents=True)
+    (bad_run / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "mode_names": ["on"],
+        "modes": {"on": {"mode": "on", "run_dir": "../escaped"}},
+    }), encoding="utf-8")
+    assert heal.read_numbers(bad_run).get("teacher_forced_divergence") is None

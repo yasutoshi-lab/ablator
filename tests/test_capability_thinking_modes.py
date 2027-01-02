@@ -186,6 +186,9 @@ def test_resolve_mode_chat_template_kwargs_and_budget():
     # Eval profile toggle takes precedence
     prof = {"values": {"thinking_toggle": {"thinking": True}, "max_new_tokens": 32768}}
     assert resolve_mode_chat_template_kwargs("on", eval_profile=prof) == {"thinking": True}
+    # Explicit `thinking` toggle in base_ct_kwargs must not inject a duplicate `enable_thinking` (#1508)
+    assert resolve_mode_chat_template_kwargs("on", base_ct_kwargs={"thinking": True}) == {"thinking": True}
+    assert resolve_mode_chat_template_kwargs("off", base_ct_kwargs={"thinking": False}) == {"thinking": False}
 
     # Budget resolution: explicit thinking_on_max_new_tokens > eval_profile > off_budget
     assert resolve_mode_budget("off", off_budget=1024, thinking_on_max_new_tokens=8192, eval_profile=prof) == (

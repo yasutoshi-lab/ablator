@@ -232,7 +232,8 @@ def resolve_mode_chat_template_kwargs(
             if _has_thinking_toggle_key(merged):
                 return merged
 
-    merged["enable_thinking"] = mode == "on"
+    if not _has_thinking_toggle_key(merged):
+        merged["enable_thinking"] = mode == "on"
     return merged
 
 
@@ -429,7 +430,6 @@ def summarize_multimode_eval(
     from .capability_gate import evaluate_thinking_modes_gate
 
     names = [str(m) for m in mode_names]
-    all_modes_evaluated = bool(names) and all(m in modes for m in names)
 
     def _worst_and_mean(key: str) -> tuple[str | None, float | None, float | None, list[str]]:
         pairs: list[tuple[str, float]] = []
@@ -466,14 +466,35 @@ def summarize_multimode_eval(
             unmeasured_modes_by_metric[metric_name] = unm_list
 
     gate_inputs: dict[str, dict[str, Any]] = {}
+    actually_evaluated: set[str] = set()
     agg_reasons: list[str] = []
     for m in names:
+        mode_rec = modes.get(m) if isinstance(modes.get(m), Mapping) else None
+        dec = decisions.get(m) if isinstance(decisions.get(m), Mapping) else None
         label = (
             str(mode_labels[m])
             if isinstance(mode_labels, Mapping) and m in mode_labels
-            else str((modes.get(m) or {}).get("label") or m)
+            else str((mode_rec or {}).get("label") or m)
         )
-        if m not in modes or m not in decisions:
+        is_skipped = bool(
+            (mode_rec is not None and (mode_rec.get("skipped") or mode_rec.get("thinking_on_skipped")))
+            or (dec is not None and (dec.get("skipped") or dec.get("thinking_on_skipped")))
+        )
+        if is_skipped:
+            skip_reason = (
+                (dec or {}).get("reason")
+                or (mode_rec or {}).get("reason")
+                or (mode_rec or {}).get("thinking_on_skip_reason")
+                or (mode_rec or {}).get("skip_reason")
+                or "skipped"
+            )
+            gate_inputs[m] = {
+                "skipped": True,
+                "reason": str(skip_reason),
+            }
+            agg_reasons.append(f"{label}: {skip_reason}")
+            continue
+        if mode_rec is None or dec is None:
             gate_inputs[m] = {
                 "verdict": "incomplete",
                 "passed": None,
@@ -482,10 +503,10 @@ def summarize_multimode_eval(
             }
             agg_reasons.append(f"{label}: mode was not evaluated")
             continue
-        dec = decisions[m]
-        passed_m = dec.get("passed") if isinstance(dec, Mapping) else None
-        reasons_m = list(dec.get("reasons") or []) if isinstance(dec, Mapping) else []
-        sections_m = dict(dec.get("sections") or {}) if isinstance(dec, Mapping) else {}
+        actually_evaluated.add(m)
+        passed_m = dec.get("passed")
+        reasons_m = list(dec.get("reasons") or [])
+        sections_m = dict(dec.get("sections") or {})
         verdict_m = (
             "pass" if passed_m is True else ("fail" if passed_m is False else "unmeasurable")
         )
@@ -498,10 +519,14 @@ def summarize_multimode_eval(
         for reason in reasons_m:
             agg_reasons.append(f"{label}: {reason}")
 
+    all_modes_evaluated = bool(names) and all(m in actually_evaluated for m in names)
     combined_gate = evaluate_thinking_modes_gate(gate_inputs)
-    # Preserve requested mode order in gate["by_mode"] and gate["evaluated_modes"].
+    # Preserve requested mode order in gate["by_mode"] and exclude unevaluated/skipped modes from evaluated_modes.
     ordered_by_mode = {m: combined_gate["by_mode"][m] for m in names if m in combined_gate["by_mode"]}
-    ordered_evaluated = [m for m in names if m in combined_gate["evaluated_modes"]]
+    ordered_evaluated = [
+        m for m in names
+        if m in combined_gate["evaluated_modes"] and m in actually_evaluated
+    ]
     ordered_failed = [m for m in names if m in combined_gate["failed_modes"]]
     gate = {
         **combined_gate,

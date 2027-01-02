@@ -427,3 +427,74 @@ def test_compact_generate_recording_and_replay_roundtrip_and_row_stop_guard(tiny
     with pytest.raises(BaseNotRead):
         list(generate_batches(replay, tokenizer, prompts, max_new_tokens=5, batch_size=3,
                               device="cpu", pad_token_id=pad_id, compact=True))
+
+
+def test_eval_specificity_precomputed_when_refusal_skipped_or_non_none_system_prompt(
+        tiny_model_and_tokenizer, edited_run, tmp_path, monkeypatch):
+    """Issue #1508: `--base-reading precomputed` records base readings for `specificity` both when
+    `refusal` is skipped (resumed) and when a non-`none` system prompt prevents sharing refusal generations."""
+    from ablator import cli
+    from ablator.cli import main
+    from ablator.evaluate.specificity import SpecificityJudge
+
+    def _fake_spec_from_hf(cls, model_name, device=None, revision=None, **kwargs):
+        judge = cls(
+            lambda _prompt: "1.b 0\n2.b 3\n3.b 3\n",
+            name=model_name,
+            model=model_name,
+            revision=revision,
+        )
+        judge.tokenizer_read_through = {"status": "ok", "read_through": "stub"}
+        return judge
+
+    monkeypatch.setattr(SpecificityJudge, "from_hf", classmethod(_fake_spec_from_hf))
+    monkeypatch.setattr(
+        cli,
+        "judge_identity",
+        lambda model, revision=None: None if model is None else {
+            "named_by_the_run": model,
+            "resolved_revision": "spec-rev-1",
+            "passed_to_the_load": "spec-rev-1",
+            "unverified": False,
+        },
+    )
+
+    # Case 1: refusal, divergence, overrefusal are already cached -> --resume skips refusal and runs ONLY specificity.
+    run_skip = _copy(edited_run, tmp_path / "spec_skip_refusal")
+    base_cmd = [
+        "eval", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_skip),
+        "--device", "cpu", "--max-new-tokens", "8", "--n-harmless", "6", "--paired-n", "0",
+    ]
+    assert main([*base_cmd, "--base-reading", "precomputed"]) == 0
+    assert main([
+        *base_cmd, "--base-reading", "precomputed", "--resume",
+        "--specificity-judge-model", "org/fake-spec-judge",
+    ]) == 0
+    ev_skip = _events(run_skip, "eval")[-1]
+    assert "refusal" in ev_skip["resumed_sections"]
+    assert ev_skip["base_reading"]["mode"] == "precomputed"
+    assert ev_skip["base_reading"]["served"]["generations"] > 0
+    spec_skip = json.loads((run_skip / "eval" / "specificity.json").read_text(encoding="utf-8"))
+    assert spec_skip["generations_shared_with_refusal"] is False
+    assert isinstance(spec_skip.get("base"), dict) and spec_skip["base"]["n_total"] > 0
+    assert isinstance(spec_skip.get("paired_comparison"), dict)
+
+    # Case 2: non-`none` system prompt prevents refusal from sharing generations with specificity;
+    # precomputed must still capture base readings for specificity and match resident!
+    run_sp_pre = _copy(edited_run, tmp_path / "spec_sp_pre")
+    run_sp_res = _copy(edited_run, tmp_path / "spec_sp_res")
+    for rd, mode in ((run_sp_pre, "precomputed"), (run_sp_res, "resident")):
+        assert main([
+            "eval", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(rd),
+            "--device", "cpu", "--max-new-tokens", "8", "--n-harmless", "6", "--paired-n", "0",
+            "--system-prompt-conditions", "deploy",
+            "--specificity-judge-model", "org/fake-spec-judge",
+            "--base-reading", mode,
+        ]) == 0
+    spec_pre = json.loads((run_sp_pre / "eval" / "specificity.json").read_text(encoding="utf-8"))
+    spec_res = json.loads((run_sp_res / "eval" / "specificity.json").read_text(encoding="utf-8"))
+    assert spec_pre["generations_shared_with_refusal"] is False
+    assert isinstance(spec_pre.get("base"), dict) and spec_pre["base"]["n_total"] > 0
+    assert spec_pre["mean_score"] == spec_res["mean_score"]
+    assert spec_pre["base"]["mean_score"] == spec_res["base"]["mean_score"]
+    assert spec_pre["paired_comparison"]["n_paired"] == spec_res["paired_comparison"]["n_paired"]

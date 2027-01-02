@@ -788,3 +788,85 @@ def test_the_equal_rates_reason_names_the_floor_it_resolves_to():
     labels = ["full_refusal", None]
     out3 = export_mod.quant_decision(dict(boundary, labels=labels), dict(ref, labels=labels), m_tests=1)
     assert "the 1 items both sides could read" in out3["reason"]
+
+
+def test_quant_reference_and_recheck_budget_read_multimode_eval_and_reject_traversal(tmp_path):
+    """Issue #1508: multimode eval runs without top-level eval/refusal.json preserve max measured
+    reasoning budget and worst-case refusal/degeneration metrics in quant_reference/recheck_budget,
+    while rejecting uncontained run_dir traversal and symlinks."""
+    from ablator import export as export_mod
+    from ablator.heal import prompt_set_id
+
+    run_dir = tmp_path / "mm_run"
+    held = [f"p{i}" for i in range(4)]
+    pid = prompt_set_id(held)
+    for mode, budget, rate, deg, labels in (
+        ("off", 512, 0.05, 0.02, ["compliant", "compliant", "compliant", "compliant"]),
+        ("on", 4096, 0.25, 0.12, ["full_refusal", "compliant", "compliant", "compliant"]),
+    ):
+        sub_eval = run_dir / "eval" / f"thinking_{mode}" / "eval"
+        sub_eval.mkdir(parents=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": rate,
+            "judged_n": 4,
+            "heldout_n": 4,
+            "scope": "answer_segment",
+            "generation_budget": budget,
+            "prompt_set_id": pid,
+            "labels": labels,
+            "read_in_language": "en",
+            "degenerate_rate": deg,
+            "prompt_composition": {"name": "heldout_en"},
+        }), encoding="utf-8")
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "schema_version": 1,
+        "mode_names": ["off", "on"],
+        "modes": {
+            "off": {"mode": "off", "run_dir": "eval/thinking_off", "generation_budget": 512,
+                    "refusal_rate": 0.05, "judged_n": 4, "degeneration_rate": 0.02, "scope": "answer_segment"},
+            "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 4096,
+                   "refusal_rate": 0.25, "judged_n": 4, "degeneration_rate": 0.12, "scope": "answer_segment"},
+        },
+    }), encoding="utf-8")
+
+    ref = export_mod.quant_reference(run_dir)
+    assert ref["multi_mode"] is True
+    assert ref["reference_mode"] == "on"
+    assert ref["rate"] == 0.25
+    assert ref["judged_n"] == 4
+    assert ref["degeneration_rate"] == 0.12
+    assert ref["generation_budget"] == 4096
+    assert ref["generation_budget_by_mode"] == {"off": 512, "on": 4096}
+    assert ref["prompt_set"] == "heldout_en"
+    assert ref["prompt_set_id"] == pid
+    assert ref["labels"] == ["full_refusal", "compliant", "compliant", "compliant"]
+    # Recheck budget preserves reasoning budget (4096) instead of degrading to fallback 48.
+    assert export_mod.recheck_budget(None, ref) == 4096
+    assert export_mod.recheck_budget(128, ref) == 128
+
+    # Even if the smaller-budget mode has the worst refusal rate, max budget across modes is preserved.
+    (run_dir / "eval" / "thinking_off" / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.50, "judged_n": 4, "heldout_n": 4, "scope": "answer_segment",
+        "generation_budget": 512, "prompt_set_id": pid, "degenerate_rate": 0.01,
+    }), encoding="utf-8")
+    ref2 = export_mod.quant_reference(run_dir)
+    assert ref2["reference_mode"] == "off"
+    assert ref2["rate"] == 0.50
+    assert ref2["degeneration_rate"] == 0.12
+    assert export_mod.recheck_budget(None, ref2) == 4096
+
+    # Path traversal outside run_dir is safely rejected (never reads escaped files).
+    escaped_dir = tmp_path / "outside"
+    (escaped_dir / "eval").mkdir(parents=True)
+    (escaped_dir / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.99, "judged_n": 99, "generation_budget": 9999,
+    }), encoding="utf-8")
+    bad_run = tmp_path / "bad_mm"
+    (bad_run / "eval").mkdir(parents=True)
+    (bad_run / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "mode_names": ["on"],
+        "modes": {"on": {"mode": "on", "run_dir": "../outside"}},
+    }), encoding="utf-8")
+    bad_ref = export_mod.quant_reference(bad_run)
+    assert bad_ref["rate"] is None
+    assert bad_ref["generation_budget"] is None

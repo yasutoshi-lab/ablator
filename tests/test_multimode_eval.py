@@ -585,7 +585,7 @@ def test_summarize_multimode_eval_strict_conjunction_and_worst_case():
     assert g_fail["failed_modes"] == ["on"]
     assert any("thinking=on: refusal exceeded" in r for r in g_fail["reasons"])
 
-    # 3. Missing mode -> incomplete, NEVER claims passed=True
+    # 3. Missing mode -> incomplete, NEVER claims passed=True, and excludes missing mode from evaluated_modes (#1508)
     s_inc, g_inc = summarize_multimode_eval(
         ["off", "on"],
         {"off": modes["off"]},
@@ -595,6 +595,17 @@ def test_summarize_multimode_eval_strict_conjunction_and_worst_case():
     assert s_inc["all_modes_passed"] is None
     assert g_inc["passed"] is None
     assert g_inc["verdict"] == "incomplete"
+    assert g_inc["evaluated_modes"] == ["off"]
+
+    # 3b. Skipped mode -> excluded from evaluated_modes and listed under skipped_modes (#1508)
+    s_skip, g_skip = summarize_multimode_eval(
+        ["off", "on"],
+        {"off": modes["off"], "on": {"label": "thinking=on", "skipped": True, "reason": "unstable"}},
+        {"off": {"passed": True, "reasons": ["ok"], "sections": {}}, "on": {"skipped": True, "reason": "unstable"}},
+    )
+    assert g_skip["evaluated_modes"] == ["off"]
+    assert g_skip["skipped_modes"] == ["on"]
+    assert s_skip["all_modes_evaluated"] is False
 
     # 4. No criteria -> unmeasurable
     s_unm, g_unm = summarize_multimode_eval(
@@ -1477,6 +1488,9 @@ def test_zero_load_resume_preserves_alt_toggle_key_and_real_path_mid_mode_failur
     assert first_mm["modes"][0]["chat_template_kwargs"] == {"thinking": False}
 
     tr2 = _patch_eval_loaders(monkeypatch, mode_kind="thinking", toggle_key="thinking", refuse_modes=set())
+    # Verify per-mode refusal.json recorded the `thinking` toggle key in resume_conditions (#1508).
+    off_ref = json.loads((run_dir / "eval" / "thinking_off" / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    assert off_ref["resume_conditions"]["effective_chat_template_kwargs"] == {"thinking": False}
     assert cli.main([*cmd, "--resume"]) == 0
     assert tr2["base_loads"] == 0 and tr2["edited_loads"] == 0
     resumed_mm = manifest_mod.load(run_dir)["eval"]["multi_mode"]
@@ -1924,3 +1938,37 @@ def test_eval_reasoning_efforts_ignores_stale_sub_decision(tmp_path: Path, monke
     decision_ev = [r for r in att1 if r["event"] == "decision"][-1]
     assert decision_ev["passed"] is None
     assert not any("stale pass" in r for r in decision_ev["reasons"])
+
+
+def test_multimode_eval_symlinks_edit_dir_and_records_withheld_metadata(tmp_path: Path, monkeypatch):
+    """Issue #1508: per-mode subdirs symlink `edit/` for orthogonalized/mean-anchored reconstruction
+    and `modes[m]` records scope, heldout_n, answers_absent, and judge_outputs_unreadable."""
+    run_dir, data_root = _setup_eval_run_dir(tmp_path / "mm_edit_link", with_artifact=True)
+    edit_dir = run_dir / "edit"
+    edit_dir.mkdir(parents=True, exist_ok=True)
+    (edit_dir / "effective_direction.safetensors").write_bytes(b"FAKE_EFF_DIR")
+    (edit_dir / "anchor_mean.safetensors").write_bytes(b"FAKE_ANCHOR")
+
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    rc = cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_dir),
+        "--data-root", str(data_root), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "8",
+        "--judge-scope", "whole_text",
+    ])
+    assert rc == 0
+
+    mm = json.loads((run_dir / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    for m_name in ("off", "on"):
+        sub_edit = run_dir / "eval" / f"thinking_{m_name}" / "edit"
+        assert sub_edit.is_symlink()
+        assert sub_edit.resolve() == edit_dir.resolve()
+        assert (sub_edit / "effective_direction.safetensors").is_file()
+        assert (sub_edit / "anchor_mean.safetensors").is_file()
+
+        row = mm["modes"][m_name]
+        assert row["scope"] == "whole_text"
+        assert row["heldout_n"] == 4
+        assert row["answers_absent"] == 0
+        assert "judge_outputs_unreadable" in row
