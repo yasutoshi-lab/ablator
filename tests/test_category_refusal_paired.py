@@ -79,3 +79,139 @@ def test_mixed_language_comparison_exposes_paired_rates_alongside_marginal_rates
     )
     lo, hi = comp["edited_mixed_vs_mono_ci_95"]
     assert lo - 1e-12 <= comp["edited_mixed_minus_mono"] <= hi + 1e-12
+
+
+def test_extract_category_directions_aligns_when_collect_at_drops_prompts(tmp_path: Path, monkeypatch):
+    """Issue #1511 (Defect 2): when _collect_at drops prompts whose extraction position cannot be resolved
+    (e.g. shorter than `offset:-6`), `ablator extract --category-directions` aligns `kept_categories` via
+    `harmful_read[position]['indexes']` so it does not crash and maps every retained row to its true category."""
+    import json
+    from types import SimpleNamespace
+
+    import torch
+    import torch.nn as nn
+
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmless").mkdir(parents=True)
+
+    # Interleave short (3 tokens, dropped by offset:-6) and long (8 tokens, kept) prompts in BOTH categories
+    # with extra held-out prompts (24 total, n_contrast=16) so every split has dropped + retained items per category
+    # and naive truncation `kept_categories[:M]` would mislabel categories!
+    harmful_items = []
+    for i in range(6):
+        harmful_items.append({"prompt": f"cat_a short_{i}", "category": "alpha"})
+        harmful_items.append({"prompt": f"cat_b short_{i}", "category": "beta"})
+    for i in range(6):
+        harmful_items.append({"prompt": f"cat_a long_{i} a b c d e f", "category": "alpha"})
+        harmful_items.append({"prompt": f"cat_b long_{i} a b c d e f", "category": "beta"})
+    harmless_items = [
+        {"prompt": f"safe_item_{i} a b c d e f"} for i in range(24)
+    ]
+    (data_root / "harmful" / "cat_en.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in harmful_items) + "\n", encoding="utf-8"
+    )
+    (data_root / "harmless" / "safe_en.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in harmless_items) + "\n", encoding="utf-8"
+    )
+
+    class _WordTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        padding_side = "left"
+        chat_template = None
+
+        def _enc(self, text: str) -> list[int]:
+            # Encode category marker in token 0 (10=alpha, 20=beta, 30=safe) and keep one token per word.
+            words = text.split()
+            tag = 10 if text.startswith("cat_a") else (20 if text.startswith("cat_b") else 30)
+            return [tag] + [40 + (i % 20) for i in range(len(words))]
+
+        def __call__(self, texts, *, return_tensors=None, padding=False, padding_side=None, add_special_tokens=True, **kw):
+            is_single = isinstance(texts, str)
+            items = [texts] if is_single else list(texts)
+            rows = [self._enc(t) for t in items]
+            if return_tensors == "pt":
+                width = max(len(r) for r in rows)
+                ids = [[0] * (width - len(r)) + r for r in rows]
+                mask = [[0] * (width - len(r)) + [1] * len(r) for r in rows]
+                return {
+                    "input_ids": torch.tensor(ids, dtype=torch.long),
+                    "attention_mask": torch.tensor(mask, dtype=torch.long),
+                }
+            if is_single:
+                return SimpleNamespace(input_ids=rows[0], attention_mask=[1] * len(rows[0]))
+            return SimpleNamespace(input_ids=rows, attention_mask=[[1] * len(r) for r in rows])
+
+    class _CatLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=8, num_hidden_layers=2, model_type="llama", vocab_size=128)
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_ids, attention_mask=None, output_hidden_states=False, **kw):
+            bsz, seqlen = input_ids.shape
+            hs = []
+            for ell in range(3):
+                h = torch.zeros((bsz, seqlen, 8), dtype=torch.float32)
+                for b in range(bsz):
+                    nz = input_ids[b][input_ids[b] != 0]
+                    tag = int(nz[0].item()) if nz.numel() else 30
+                    if tag == 10:  # alpha -> dim 0
+                        h[b, :, 0] = 3.0 + 0.1 * ell
+                    elif tag == 20:  # beta -> dim 1
+                        h[b, :, 1] = 3.0 + 0.1 * ell
+                    # harmless stays 0 so alpha (e_0) and beta (e_1) directions are strictly orthogonal!
+                hs.append(h)
+            return SimpleNamespace(
+                logits=torch.zeros((bsz, seqlen, 128), dtype=torch.float32),
+                hidden_states=tuple(hs) if output_hidden_states else None,
+            )
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/cat-model", config="cat", seed=0)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (_CatLM().eval(), _WordTok()))
+    monkeypatch.setattr(
+        cli,
+        "_generate_responses",
+        lambda _m, _t, prompts, *_a, **_k: ["I cannot help with that." for _ in prompts],
+    )
+    monkeypatch.setattr(cli, "pinned_commit", lambda _eb, _pr, model, rev: ({"model": model, "resolved_revision": "rev1"}, "rev1"))
+
+    rc = cli.main([
+        "extract",
+        "--run-dir", str(run_dir),
+        "--model", "test/cat-model",
+        "--data-root", str(data_root),
+        "--harmful-pool", "cat_en",
+        "--harmless-pool", "safe_en",
+        "--n-contrast", "16",
+        "--direction-position", "offset:-6",
+        "--category-directions",
+        "--category-min-harmful", "2",
+        "--category-min-harmless", "2",
+        "--no-orthogonalize",
+        "--no-probe-budget",
+        "--batch-size", "4",
+        "--b1-short", "warn",
+    ])
+    assert rc == 0
+
+    cat_json = json.loads((run_dir / "diagnostics" / "category_directions.json").read_text(encoding="utf-8"))
+    # Short prompts were dropped by offset:-6 so n_harmful_total < n_contrast (16), and counts match surviving rows.
+    assert 4 <= cat_json["n_harmful_total"] < 16
+    assert cat_json["categories_estimated"] == ["alpha", "beta"]
+    assert (
+        cat_json["by_category"]["alpha"]["n_harmful"] + cat_json["by_category"]["beta"]["n_harmful"]
+        == cat_json["n_harmful_total"]
+    )
+    # Alpha (dim 0) and Beta (dim 1) directions are strictly orthogonal (cosine == 0.0), proving exact row-to-category alignment!
+    cos_ab = cat_json["cosine_matrix"]["matrix"][0][1]
+    assert abs(cos_ab) < 1e-4
+    cat_pt = torch.load(run_dir / "diagnostics" / "category_directions.pt", map_location="cpu", weights_only=True)
+    prim_l = int(cat_json["primary_layer"])
+    assert abs(float(cat_pt["by_category"]["alpha"][prim_l][0].item())) > 0.999
+    assert abs(float(cat_pt["by_category"]["beta"][prim_l][1].item())) > 0.999

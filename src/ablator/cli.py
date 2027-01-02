@@ -6796,7 +6796,19 @@ def _cmd_extract_body(
                     "in harmful_pool (issue #937)"
                 )
             prompt_to_cat[p_text] = cat
-        kept_categories = [prompt_to_cat.get(p) for p in kept]
+        harmful_read_indexes = list((harmful_read.get(position) or {}).get("indexes", range(len(kept))))
+        if len(harmful_read_indexes) != int(harmful_states.shape[1]):
+            raise ValueError(
+                f"Collected harmful_states count ({int(harmful_states.shape[1])}) does not match "
+                f"harmful_read[{position!r}]['indexes'] length ({len(harmful_read_indexes)}) (issue #1511)"
+            )
+        if any(i < 0 or i >= len(kept) for i in harmful_read_indexes):
+            raise ValueError(
+                f"harmful_read[{position!r}]['indexes'] contains out-of-range index for kept prompts "
+                f"(len={len(kept)}) (issue #1511)"
+            )
+        resolved_kept = [kept[i] for i in harmful_read_indexes]
+        kept_categories = [prompt_to_cat.get(p) for p in resolved_kept]
         if any(c is None for c in kept_categories):
             raise ValueError(
                 "Some kept harmful contrast prompts could not be mapped to a category in harmful_pool (issue #937)"

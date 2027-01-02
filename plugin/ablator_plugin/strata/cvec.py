@@ -147,11 +147,9 @@ def check_cvec_ballast_safety(
                 or ballast_diagnostics.get("constants_by_layer")
                 or {}
             )
-        gw_by_layer = (
-            ballast_diagnostics.get("downstream_gate_write_by_layer")
-            or ballast_diagnostics.get("gate_write_matrices_by_layer")
-            or {}
-        )
+        # Fail closed: Strata cvec acts post-block (writer side) and must audit against downstream gate/write
+        # matrices, never silently falling back to same-layer `gate_write_matrices_by_layer` (issue #1511).
+        gw_by_layer = ballast_diagnostics.get("downstream_gate_write_by_layer") or {}
         early_layers = set(int(l) for l in (ballast_diagnostics.get("early_protected_layers") or ()))
         neg_layers = set(int(l) for l in (ballast_diagnostics.get("negligible_write_layers") or ()))
         summary_by_layer = summary.get("by_layer") or {}
@@ -210,6 +208,7 @@ def check_cvec_ballast_safety(
             no_downstream_expected = (
                 isinstance(layer_summary, Mapping)
                 and layer_summary.get("is_final_layer") is True
+                and layer_summary.get("has_final_mixer") is not True
             )
             missing_next_block_gw = (
                 isinstance(layer_summary, Mapping)

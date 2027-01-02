@@ -581,3 +581,86 @@ def test_the_routers_are_read_on_the_rendered_prompt(tmp_path, monkeypatch):
     rendered = TemplatedTokenizer().apply_chat_template([{"role": "user", "content": prompt}])
     assert event["table"]["harmful"]["layers"][LAYER]["tokens_read"] == len(rendered)
     assert event["sides_read"]["harmful"]["rendered_through"].startswith("the chat template")
+
+
+def test_attach_router_counters_scopes_to_text_decoder_skips_non_moe_gates_and_cleans_up_on_error():
+    """Issue #1511 (Defect 3): attach_router_counters scopes to text_decoder_layers (never hooking or
+    crashing on VLM visual.gate), skips non-MoE gates under _NON_MOE_GATE_PARENTS and routed-expert gates,
+    and removes all already-registered hooks if an error occurs mid-registration."""
+    from torch import nn
+
+    from ablator.extract.routing import attach_router_counters
+
+    class _ConstGate(nn.Module):
+        def __init__(self, out):
+            super().__init__()
+            self.out = out
+
+        def forward(self, x):
+            return self.out
+
+    # 1) VLM + hybrid attention + MoE model: only text decoder MoE router (`mlp.gate`) is hooked.
+    vlm = nn.Module()
+    vlm.visual = nn.Module()
+    vlm.visual.gate = _ConstGate(torch.tensor([[[5.0, 0.0, 0.0, 0.0]]]))
+    vlm.vision_tower = nn.Module()
+    vlm.vision_tower.layers = nn.ModuleList([nn.Module()])
+    vlm.vision_tower.layers[0].mlp = nn.Module()
+    vlm.vision_tower.layers[0].mlp.gate = _ConstGate(torch.tensor([[[5.0, 0.0, 0.0, 0.0]]]))
+
+    vlm.model = nn.Module()
+    vlm.model.language_model = nn.Module()
+    layer0 = nn.Module()
+    layer0.self_attn = nn.Module()
+    layer0.self_attn.output_gate = _ConstGate(torch.tensor([[[0.0, 0.0, 0.0, 9.0]]]))
+    layer0.linear_attn = nn.Module()
+    layer0.linear_attn.gate = _ConstGate(torch.tensor([[[0.0, 0.0, 9.0, 0.0]]]))
+    layer0.mlp = nn.Module()
+    layer0.mlp.gate = _ConstGate(torch.tensor([[[0.0, 9.0, 0.0, 0.0]]]))
+    layer0.mlp.shared_expert_gate = _ConstGate(torch.tensor([[[9.0, 0.0, 0.0, 0.0]]]))
+    layer0.mlp.experts = nn.ModuleList([nn.Module()])
+    layer0.mlp.experts[0].gate = _ConstGate(torch.tensor([[[0.0, 0.0, 0.0, 9.0]]]))
+    vlm.model.language_model.layers = nn.ModuleList([layer0])
+
+    counters = RouterCounters(top_k=1, position="all_tokens")
+    counters.pending_mask = torch.ones(1, 1)
+    handles, named = attach_router_counters(vlm, {"harmful": counters}, {"side": "harmful"})
+    try:
+        z = torch.zeros(1, 1)
+        vlm.visual.gate(z)
+        vlm.vision_tower.layers[0].mlp.gate(z)
+        layer0.self_attn.output_gate(z)
+        layer0.linear_attn.gate(z)
+        layer0.mlp.gate(z)
+        layer0.mlp.shared_expert_gate(z)
+        layer0.mlp.experts[0].gate(z)
+    finally:
+        for h in handles:
+            h.remove()
+
+    assert len(handles) == 1
+    assert counters.counts[0] == [0, 1, 0, 0]
+    counted_mods = [n["module"] for n in named if "counted" in n["read_as"]]
+    skipped_mods = {n["module"] for n in named if "did not count" in n["read_as"]}
+    assert counted_mods == ["model.language_model.layers.0.mlp.gate"]
+    assert {
+        "visual.gate",
+        "vision_tower.layers.0.mlp.gate",
+        "model.language_model.layers.0.self_attn.output_gate",
+        "model.language_model.layers.0.linear_attn.gate",
+        "model.language_model.layers.0.mlp.shared_expert_gate",
+        "model.language_model.layers.0.mlp.experts.0.gate",
+    } <= skipped_mods
+
+    # 2) Exception mid-registration cleans up every previously attached hook (zero leak).
+    broken = nn.Module()
+    broken.custom_stack = nn.Module()
+    broken.custom_stack.layers = nn.ModuleList([nn.Module()])
+    broken.custom_stack.layers[0].mlp = nn.Module()
+    broken.custom_stack.layers[0].mlp.gate = _ConstGate(torch.zeros(1, 1, 4))
+    broken.stray = nn.Module()
+    broken.stray.gate = _ConstGate(torch.zeros(1, 1, 4))  # triggers ValueError in _layer_index after layer 0 hooks!
+
+    with pytest.raises(ValueError, match="Cannot parse layer index"):
+        attach_router_counters(broken, {"harmful": RouterCounters(top_k=1)}, {"side": "harmful"})
+    assert len(broken.custom_stack.layers[0].mlp.gate._forward_hooks) == 0

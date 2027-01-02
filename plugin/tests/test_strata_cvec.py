@@ -374,3 +374,41 @@ def test_strata_cli_parses_cvec_flags():
     assert ns.cvec_mode == "project"
     assert ns.arch == "qwen35moe"
     assert ns.allow_unsupported_cvec_family is True
+
+
+def test_check_cvec_ballast_safety_fails_closed_without_downstream_gate_write():
+    """Issue #1511 (Defect 5d): check_cvec_ballast_safety must NOT silently fall back from empty/missing
+    downstream_gate_write_by_layer to same-layer gate_write_matrices_by_layer, and must require downstream
+    protection on a final layer that carries a final hyper_connection_mixer."""
+    # Construct unit vector orthogonal to both m1 and same-layer gate w_same.
+    m1 = [[1.0, 0.0, 0.0, 0.0]]
+    w_same = [[0.0, 1.0, 0.0, 0.0]]
+    vec = [0.0, 0.0, 1.0, 0.0]
+
+    for diag in (
+        {
+            "output_constants_by_layer": {1: m1},
+            "downstream_gate_write_by_layer": {},
+            "gate_write_matrices_by_layer": {1: [w_same]},
+        },
+        {
+            "output_constants_by_layer": {1: m1},
+            "gate_write_matrices_by_layer": {1: [w_same]},
+        },
+        {
+            "output_constants_by_layer": {3: m1},
+            "downstream_gate_write_by_layer": {3: []},
+            "manifest_summary": {
+                "by_layer": {"3": {"is_final_layer": True, "has_final_mixer": True}},
+            },
+        },
+    ):
+        layer_id = next(iter(diag["output_constants_by_layer"]))
+        with pytest.warns(RuntimeWarning, match="missing downstream gate/write diagnostics"):
+            rep = cvec_mod.check_cvec_ballast_safety(
+                {layer_id: vec},
+                arch="qwen4_moe",
+                ballast_diagnostics=diag,
+            )
+        assert rep["verified"] is False
+        assert rep["safe"] is False

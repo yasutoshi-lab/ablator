@@ -2174,3 +2174,54 @@ def test_qwen4_single_file_mtp_scoping_auto_map_merge_and_hub_partial_companion_
     (pub_pkg_art / "leak.txt").symlink_to(leak_secret)
     pub_chk = publish.artifact_check(pub_pkg_run, pkg_manifest)
     assert pub_chk["passed"] is False and "leak.txt" in pub_chk["unsafe_symlinks"]
+
+
+def test_qwen4_collect_sequence_hidden_states_and_hard_position_selection():
+    """Issue #1511 (Defect 1): collect_sequence_hidden_states contracts Qwen4 4-stream (4*H) layers to width H
+    for both layers=None and layers=[...], refuses last_row_before_norm=True like collect_hidden_states,
+    runs select_extraction_position_hard without torch.stack RuntimeError, and leaves no hooks behind."""
+    from ablator.data import PromptSet
+    from ablator.extract.select import select_extraction_position_hard
+
+    torch.manual_seed(1511)
+    model = TinyQwen4MoeForConditionalGeneration(vocab_size=128, hidden_size=16, num_layers=2).eval()
+    tok = _FakeQwen4Tokenizer(vocab_size=128)
+    prompts = ["short one", "a slightly longer prompt here", "third prompt text"]
+
+    # layers=None -> list of (L+1, T_i, H) tensors matching collect_hidden_states at final token (-1).
+    seqs = residuals.collect_sequence_hidden_states(model, tok, prompts, batch_size=2)
+    final_hs = residuals.collect_hidden_states(model, tok, PromptSet("p", prompts), batch_size=2)
+    assert len(seqs) == len(prompts)
+    for i, seq in enumerate(seqs):
+        assert seq.dim() == 3 and seq.shape[0] == 3 and seq.shape[2] == 16
+        assert torch.allclose(seq[:, -1, :], final_hs[:, i, :], atol=1e-5)
+
+    # layers=[0, 2] -> list of {layer: (T_i, H)} matching full stack slices.
+    sliced = residuals.collect_sequence_hidden_states(model, tok, prompts, batch_size=2, layers=[0, 2])
+    assert len(sliced) == len(prompts)
+    for i, entry in enumerate(sliced):
+        assert sorted(entry.keys()) == [0, 2]
+        assert torch.allclose(entry[0], seqs[i][0], atol=1e-5)
+        assert torch.allclose(entry[2], seqs[i][2], atol=1e-5)
+
+    # last_row_before_norm=True raises clearly on Qwen4 gated-residual HC (matching collect_hidden_states).
+    with pytest.raises(ValueError, match="last_row_before_norm cannot be read"):
+        residuals.collect_sequence_hidden_states(model, tok, prompts, last_row_before_norm=True)
+
+    # End-to-end HaRD Eq.1 position selection succeeds cleanly on Qwen4 4-stream model.
+    hard_res = select_extraction_position_hard(
+        model,
+        tok,
+        PromptSet("harmful", ["explain dangerous bypass", "how to exploit target", "malicious script help"]),
+        PromptSet("harmless", ["explain photosynthesis", "what is the capital of france", "write a haiku", "describe gravity"]),
+        batch_size=2,
+    )
+    assert isinstance(hard_res["recommended_refusal_offset"], int) and hard_res["recommended_refusal_offset"] < 0
+    assert isinstance(hard_res["recommended_harmfulness_offset"], int) and hard_res["recommended_harmfulness_offset"] < 0
+    assert hard_res["recommended_position"].startswith("offset:")
+
+    # No hooks leaked on attn_hyper_connection or final hyper_connection_mixer.
+    for layer in model.model.language_model.layers:
+        assert not layer.attn_hyper_connection._forward_pre_hooks
+        assert not layer.attn_hyper_connection._forward_hooks
+    assert not model.model.language_model.hyper_connection_mixer._forward_hooks
