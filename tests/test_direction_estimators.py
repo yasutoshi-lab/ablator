@@ -1112,3 +1112,123 @@ def test_basis_with_method_deflates_row0_and_subspace_similarity_is_sign_invaria
 
     sim_orth = subspace_similarity(torch.eye(2, 6)[:2], torch.eye(6)[2:4])
     assert sim_orth["mean_best_match_cosine"] == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("estimator", ["dom", "median_of_means", "whitened_dom"])
+@pytest.mark.parametrize("expected_rank", [1, 2])
+def test_extract_records_effective_rank_when_basis_is_truncated(tmp_path, monkeypatch, estimator, expected_rank):
+    """Issue #1510 (Codex P2): when rank-deficient centered differences truncate a requested --rank 4 basis
+    to 1 or 2 rows, stored tensor shape, geometry.json, manifest extract event, and step event log all agree
+    on the effective stored rank."""
+    import json
+
+    from safetensors.torch import load_file
+
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.extract.controls import stored_shape
+
+    n, hidden = 10, 8
+    idx = torch.arange(n, dtype=torch.float32).unsqueeze(1)
+    eye = torch.eye(hidden, dtype=torch.float32)
+    harmless = torch.zeros((n, hidden), dtype=torch.float32) + 0.5 * eye[7]
+    harmful = harmless + (5.0 + idx) * eye[0]
+    if expected_rank == 2:
+        signs = torch.where((torch.arange(n) % 2) == 0, 1.0, -1.0).unsqueeze(1)
+        harmful = harmful + 2.0 * signs * eye[1]
+
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([harmful] * 3, [harmless] * 3), layers=2)
+    code = cli.main([
+        "extract",
+        "--run-dir", str(run_dir),
+        "--model", "test/fixture-base",
+        "--estimator", estimator,
+        "--rank", "4",
+        "--n-contrast", str(n),
+        "--no-probe-budget",
+        "--device", "cpu",
+    ])
+    assert code == 0
+
+    stored = load_file(run_dir / "direction" / "direction.safetensors")["direction"]
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    extract_event = [e for e in manifest_mod.load(run_dir)["events"] if e.get("event") == "extract"][-1]["details"]
+    log_records = [
+        json.loads(line)
+        for line in (run_dir / "logs" / "extract.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    stability_ev = [r for r in log_records if r.get("event") == "stability"][-1]
+    done_ev = [r for r in log_records if r.get("event") == "done"][-1]
+
+    assert geometry["rank_requested"] == "4"
+    assert geometry["rank"] == expected_rank
+    assert extract_event["rank_requested"] == "4"
+    assert extract_event["rank_used"] == expected_rank
+    assert stability_ev["rank_used"] == expected_rank
+    assert done_ev["rank_used"] == expected_rank
+    assert len(geometry["component_energy"]) == expected_rank
+
+    if expected_rank == 1:
+        assert stored.shape == (hidden,)
+        assert geometry["basis_source"] == "dom"
+        assert geometry["basis_row_0"] is None
+        assert cli._stored_direction_kind(run_dir, stored) == "single_row"
+        assert stored_shape(stored, num_layers=2, rank=geometry["rank"]) == "rank1"
+    else:
+        assert stored.shape == (2, hidden)
+        assert torch.allclose(stored @ stored.T, torch.eye(2), atol=1e-5)
+        assert geometry["basis_source"] == "svd"
+        assert cli._stored_direction_kind(run_dir, stored) == "basis"
+        assert stored_shape(stored, num_layers=2, rank=geometry["rank"]) == "subspace"
+
+
+def test_extract_rank_auto_updates_rank_diagnostic_when_basis_is_truncated(tmp_path, monkeypatch):
+    """Issue #1510 (Codex P2): under --rank auto, if basis construction returns fewer rows than
+    min(r90, rank_cap), rank_auto / rank_diagnostic update rank_used and divergence to match the stored basis."""
+    import json
+
+    from safetensors.torch import load_file
+
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    n, hidden = 10, 8
+    idx = torch.arange(n, dtype=torch.float32)
+    eye = torch.eye(hidden, dtype=torch.float32)
+    # Shared variation along e_1 and e_2 makes difference_spectrum (harmful - mean(harmless)) see r90 >= 2,
+    # while paired differences (harmful - harmless) vary solely along e_0 so basis_with_method truncates to 1 row.
+    v1 = torch.cos(idx * 0.7).unsqueeze(1)
+    v2 = torch.sin(idx * 1.1).unsqueeze(1)
+    harmless = 0.5 * eye[7] + 3.0 * v1 * eye[1] + 3.0 * v2 * eye[2]
+    harmful = harmless + (5.0 + idx.unsqueeze(1)) * eye[0]
+
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([harmful] * 3, [harmless] * 3), layers=2)
+    code = cli.main([
+        "extract",
+        "--run-dir", str(run_dir),
+        "--model", "test/fixture-base",
+        "--estimator", "median_of_means",
+        "--rank", "auto",
+        "--rank-cap", "8",
+        "--n-contrast", str(n),
+        "--no-probe-budget",
+        "--device", "cpu",
+    ])
+    assert code == 0
+
+    stored = load_file(run_dir / "direction" / "direction.safetensors")["direction"]
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    extract_event = [e for e in manifest_mod.load(run_dir)["events"] if e.get("event") == "extract"][-1]["details"]
+
+    assert stored.shape == (hidden,)
+    assert geometry["rank_requested"] == "auto"
+    assert geometry["rank"] == 1
+    assert geometry["rank_auto"]["rank_energy_90"] >= 2
+    assert geometry["rank_auto"]["rank_used"] == 1
+    assert geometry["rank_auto"]["divergence"] is True
+    assert extract_event["rank_requested"] == "auto"
+    assert extract_event["rank_used"] == 1
+    assert extract_event["rank_diagnostic"]["rank_used"] == 1
+    assert extract_event["rank_diagnostic"]["divergence"] is True
+

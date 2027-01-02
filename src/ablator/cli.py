@@ -6441,12 +6441,11 @@ def _cmd_extract_body(
                 # gap between the two (issue #11).
                 rank_diagnostic = {**rank_diagnostic, "cap": args.rank_cap, "rank_used": rank_used,
                                    "divergence": rank_used != rank_diagnostic["rank_energy_90"]}
-                print(f"rank auto: r90={rank_diagnostic['rank_energy_90']} "
-                      f"(effective_rank {rank_diagnostic['effective_rank']}) at layer "
-                      f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
 
             basis_source = "dom"
             basis_note = None
+            requested_rank_before_svd = rank_used
+            truncated_basis = False
             if rank_used > 1:
                 from .extract.direction import orthogonalize_subspace, orthonormal_rows, subspace_basis
 
@@ -6468,9 +6467,36 @@ def _cmd_extract_body(
                 else:
                     # row 0 keeps pointing the way the basis's row 0 does (issue #843)
                     direction = orthonormal_rows(basis)
-                basis_source = "svd"
-                print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
-                      + (f". {basis_note}" if basis_note else ""))
+                # Derive the effective stored rank from the returned basis so rank-deficient centered
+                # differences keep stored tensor shape, geometry, diagnostics, and manifest consistent (#1510).
+                effective_rank = int(direction.shape[0]) if direction.ndim == 2 else 1
+                truncated_basis = effective_rank < requested_rank_before_svd
+                rank_used = effective_rank
+                if rank_used == 1:
+                    if direction.ndim == 2:
+                        direction = direction[0]
+                    basis_note = None
+                else:
+                    basis_source = "svd"
+                if rank_diagnostic is not None:
+                    rank_diagnostic = {
+                        **rank_diagnostic,
+                        "rank_used": rank_used,
+                        "divergence": rank_used != rank_diagnostic["rank_energy_90"],
+                    }
+            if rank_diagnostic is not None:
+                print(
+                    f"rank auto: r90={rank_diagnostic['rank_energy_90']} "
+                    f"(effective_rank {rank_diagnostic['effective_rank']}) at layer "
+                    f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})"
+                    + (f" (truncated from {requested_rank_before_svd})" if truncated_basis else "")
+                )
+            if requested_rank_before_svd > 1:
+                trunc_note = f" (truncated from {requested_rank_before_svd})" if truncated_basis else ""
+                print(
+                    f"subspace basis: rank={rank_used}{trunc_note} (SVD of centered difference samples)"
+                    + (f". {basis_note}" if basis_note else "")
+                )
 
             # Each recorded row's share of the energy in the samples the basis was built from (issue #44). A trial
             # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
