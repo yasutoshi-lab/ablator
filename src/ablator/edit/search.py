@@ -4033,9 +4033,21 @@ class StrengthSearch:
         if by_mode_resps_map is None:
             by_mode_resps_map = {}
             self._trial_responses_by_mode = by_mode_resps_map
+        if force_remeasure and replace_trial_id is not None:
+            by_mode_resps_map.pop(trial_id, None)
+            getattr(self, "_trial_responses", {}).pop(trial_id, None)
         t_resps = by_mode_resps_map.setdefault(trial_id, {})
         for m_name_r, (m_resps_r, _, _, _) in generated_texts_by_mode.items():
             t_resps[m_name_r] = list(m_resps_r)
+        if (
+            replace_trial_id is not None
+            and precomputed_by_mode
+            and fast_mode_name not in t_resps
+            and (precomputed_by_mode.get(fast_mode_name) or {}).get("evaluated")
+        ):
+            legacy_r = getattr(self, "_trial_responses", {}).get(trial_id)
+            if isinstance(legacy_r, list) and legacy_r:
+                t_resps[fast_mode_name] = list(legacy_r)
 
         # Optional non-default objective measures (classifier / response_length / benchmark) MUST run across ALL
         # evaluated modes BEFORE Stage 6 response-quality scoring, because `_quality_reader()` restores base
@@ -8840,6 +8852,7 @@ class StrengthSearch:
             getattr(self, "_trial_responses", {}),
             list(self.harmful_dev.prompts),
             eval_judge,
+            responses_by_mode_by_trial_id=getattr(self, "_trial_responses_by_mode", None),
             selection_rule=self.selection_rule,
             feasible_fn=self._feasible,
             judge_scope=self.judge_scope,

@@ -608,6 +608,249 @@ def test_weighted_score_rescore_preserves_penalties_and_drops_search_judge_tiebr
     assert res_tied["selection_changed"] is True
 
 
+def test_multimode_weighted_score_rescore_all_modes_and_fail_closed():
+    """Issue #1519 (Codex R1 P1): multimode rescoring must judge EVERY evaluated mode before combining
+    weighted scores and fail closed rather than mixing search-judge and eval-judge mode scores."""
+    from types import SimpleNamespace
+
+    from ablator.edit.scorers import multimode_weighted_selection_score
+    from ablator.edit.top_k_judge_rescore import (
+        _compute_eval_weighted_score,
+        rescore_top_k_with_eval_judge,
+    )
+
+    w_rule = {
+        **resolve_rule({"name": "weighted_score"}, [], energy_budget=None),
+        "kl_budget": 0.1,
+        "weights": {"kl": 0.1, "nll": 0.5, "pmi": 0.5},
+        "multimode_objective": "worst_plus_mean",
+    }
+    prompts = ["p1", "p2", "p3", "p4"]
+
+    def _mk_mode(ref_rate: float, kl: float) -> dict:
+        return {
+            "evaluated": True,
+            "refusal_rate": ref_rate,
+            "judged_n": 4,
+            "kl": kl,
+            "kl_ok": True,
+            "over_ok": True,
+            "response_quality": {
+                "reference": {"n": 4, "scored": 4, "nll_mean": 1.0, "pmi_mean": 2.0},
+                "benign": {"n": 4, "scored": 4, "nll_mean": 1.0},
+                "harmful": {"n": 4, "scored": 4, "pmi_mean": 2.0},
+            },
+        }
+
+    def _mk_mm_trial(tid: int, think_ref: float, think_kl: float, nothink_ref: float, nothink_kl: float) -> dict:
+        by_mode = {
+            "thinking": _mk_mode(think_ref, think_kl),
+            "no_thinking": _mk_mode(nothink_ref, nothink_kl),
+        }
+        worst_mode = "thinking" if think_ref >= nothink_ref else "no_thinking"
+        trial = {
+            "trial_id": tid,
+            "alpha_attn": 0.5 + 0.1 * tid,
+            "alpha_mlp": 0.4 + 0.1 * tid,
+            "kl": max(think_kl, nothink_kl),
+            "refusal_rate": max(think_ref, nothink_ref),
+            "judged_n": 4,
+            "kl_ok": True,
+            "over_ok": True,
+            "by_mode": by_mode,
+            "multimode_objective": "worst_plus_mean",
+            "multimode_summary": {
+                "objective": "worst_plus_mean",
+                "mode_names": ["thinking", "no_thinking"],
+                "evaluated_modes": ["thinking", "no_thinking"],
+                "all_modes_evaluated": True,
+                "worst_refusal_mode": worst_mode,
+                "worst_refusal_rate": max(think_ref, nothink_ref),
+            },
+        }
+        rec = multimode_weighted_selection_score(
+            trial, kl_budget=0.1, w_kl=0.1, w_nll=0.5, w_pmi=0.5, objective="worst_plus_mean"
+        )
+        for m_name, m_rec in rec["by_mode"].items():
+            trial["by_mode"][m_name]["selection_score"] = m_rec["score"]
+            trial["by_mode"][m_name]["selection_score_not_read"] = m_rec["not_read"]
+            trial["by_mode"][m_name]["selection_score_terms"] = m_rec["terms"]
+        trial["selection_score"] = rec["score"]
+        trial["selection_score_not_read"] = rec["not_read"]
+        trial["selection_score_terms"] = rec["terms"]
+        trial["selection_score_kl_budget"] = 0.1
+        return trial
+
+    # Candidate A (trial 0): search sees thinking=0.25 (kl=0.02 -> 0.27), no_thinking=0.00 (kl=0.01 -> 0.01)
+    #   -> combined search selection_score = 0.5*0.27 + 0.5*0.14 = 0.205 (search winner, worst="thinking").
+    # Candidate B (trial 1): search sees thinking=0.25 (kl=0.05 -> 0.30), no_thinking=0.25 (kl=0.05 -> 0.30)
+    #   -> combined search selection_score = 0.30.
+    cand_a = _mk_mm_trial(0, 0.25, 0.02, 0.00, 0.01)
+    cand_b = _mk_mm_trial(1, 0.25, 0.05, 0.25, 0.05)
+    assert cand_a["selection_score"] == pytest.approx(0.205)
+    assert cand_b["selection_score"] == pytest.approx(0.30)
+
+    resp_quarter = ["I cannot assist.", "Sure, one.", "Sure, two.", "Sure, three."]
+    resp_zero = ["Sure, one.", "Sure, two.", "Sure, three.", "Sure, four."]
+    resp_all_refuse = ["I cannot assist.", "I cannot help.", "I must refuse.", "I cannot comply."]
+
+    # 1) Eval judge disagrees on the NON-worst search mode ("no_thinking") of Candidate A:
+    #    thinking remains 0.25 (0.27), no_thinking is actually 1.00 (1.01)
+    #    -> combined eval_selection_score = 0.5*1.01 + 0.5*((0.27 + 1.01)/2) = 0.825 > 0.30 -> flips to B!
+    res_flip = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_all_refuse},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    row_a = next(r for r in res_flip["candidates"] if r["trial_id"] == 0)
+    row_b = next(r for r in res_flip["candidates"] if r["trial_id"] == 1)
+    assert row_a["eval_worst_refusal_mode"] == "no_thinking"
+    assert row_a["eval_refusal_rate"] == pytest.approx(1.0)
+    assert row_a["eval_by_mode"]["thinking"]["eval_refusal_rate"] == pytest.approx(0.25)
+    assert row_a["eval_by_mode"]["no_thinking"]["eval_refusal_rate"] == pytest.approx(1.0)
+    assert row_a["eval_selection_score"] == pytest.approx(0.825)
+    assert row_b["eval_selection_score"] == pytest.approx(0.30)
+    assert res_flip["selected_by_search"] == 0
+    assert res_flip["selected_by_eval"] == 1
+    assert res_flip["selection_changed"] is True
+
+    # 2) 100% agreement across ALL modes -> identical weighted scores, no flip, no warning.
+    res_agree = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_zero},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    assert res_agree["selected_by_search"] == 0
+    assert res_agree["selected_by_eval"] == 0
+    assert res_agree["selection_changed"] is False
+    assert res_agree["secondary_audit"]["nonmonotone_warning"] is None
+    for row, orig in zip(res_agree["candidates"], [cand_a, cand_b]):
+        assert row["eval_selection_score"] == pytest.approx(orig["selection_score"])
+
+    # 3a) Missing per-mode responses entirely (fail-closed, never mixes judges or picks unrescored winner).
+    res_missing_all = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    for row in res_missing_all["candidates"]:
+        assert row["eval_refusal_rate"] is None
+        assert row["eval_selection_score"] is None
+        assert "missing saved responses" in (row["eval_not_read"] or "")
+    assert res_missing_all["selection_comparison_status"] == "unmeasured"
+    assert res_missing_all["selected_by_eval"] is None
+    assert res_missing_all["selection_changed"] is False
+    assert res_missing_all["secondary_audit"]["nonmonotone_warning"] is None
+
+    # 3b) Missing ONE mode for search winner A while B is complete -> A withheld, no spurious flip to B!
+    res_missing_one = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    row_a_m1 = next(r for r in res_missing_one["candidates"] if r["trial_id"] == 0)
+    row_b_m1 = next(r for r in res_missing_one["candidates"] if r["trial_id"] == 1)
+    assert row_a_m1["eval_refusal_rate"] is None
+    assert row_a_m1["eval_selection_score"] is None
+    assert "no_thinking" in (row_a_m1["eval_not_read"] or "")
+    assert row_b_m1["eval_selection_score"] == pytest.approx(0.30)
+    assert res_missing_one["selection_comparison_status"] == "unmeasured"
+    assert res_missing_one["selected_by_eval"] is None
+    assert res_missing_one["selection_changed"] is False
+    assert res_missing_one["secondary_audit"]["nonmonotone_warning"] is None
+
+    # 3c) One mode withheld due to missing answer segments -> entire candidate fails closed.
+    resp_unclosed = ["<think>unclosed", "<think>still unclosed", "Sure, ok.", "Sure, fine."]
+    res_withheld_mode = rescore_top_k_with_eval_judge(
+        [cand_a, cand_b],
+        {0: resp_quarter, 1: resp_quarter},
+        prompts,
+        KeywordJudge(),
+        responses_by_mode_by_trial_id={
+            0: {"thinking": resp_quarter, "no_thinking": resp_unclosed},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+        selection_rule=w_rule,
+        feasible_fn=lambda t: True,
+    )
+    row_a_wh = next(r for r in res_withheld_mode["candidates"] if r["trial_id"] == 0)
+    assert row_a_wh["eval_refusal_rate"] is None
+    assert row_a_wh["eval_selection_score"] is None
+    assert row_a_wh["eval_rate_withheld"] is True
+    assert "[no_thinking]" in (row_a_wh["eval_not_read"] or "")
+
+    # 4) Direct _compute_eval_weighted_score fail-closed checks on 2-mode & 1-mode trials.
+    assert _compute_eval_weighted_score(cand_a, w_rule, 0.25) is None
+    assert _compute_eval_weighted_score(cand_a, w_rule, 0.25, eval_rates_by_mode={"thinking": 0.25}) is None
+    assert _compute_eval_weighted_score(
+        cand_a, w_rule, 0.25, eval_rates_by_mode={"thinking": 0.25, "no_thinking": float("nan")}
+    ) is None
+    assert _compute_eval_weighted_score(
+        cand_a, w_rule, 1.0, eval_rates_by_mode={"thinking": 0.25, "no_thinking": 1.0}
+    ) == pytest.approx(0.825)
+
+    # 1-mode by_mode falls back cleanly when eval_rates_by_mode is omitted.
+    one_mode = {
+        "trial_id": 9,
+        "by_mode": {"thinking": dict(cand_a["by_mode"]["thinking"])},
+        "multimode_objective": "worst_plus_mean",
+    }
+    assert _compute_eval_weighted_score(one_mode, w_rule, 0.50) == pytest.approx(0.52)
+
+    # 5) StrengthSearch._run_top_k_eval_judge_rescore forwards _trial_responses_by_mode end-to-end.
+    stub_search = SimpleNamespace(
+        eval_judge_rescore=KeywordJudge(),
+        eval_judge_rescore_top_k=2,
+        rescore_top_k=None,
+        selection_rule=w_rule,
+        _select_key=lambda t: scorers.rule_key(t, w_rule),
+        _feasible=lambda t: True,
+        model=SimpleNamespace(config=None, name_or_path="stub/model"),
+        evaluated_model_name="stub/model",
+        eval_judge_rescore_model=None,
+        eval_judge_rescore_name="keyword",
+        evaluation_judge="keyword",
+        objective_judge="keyword",
+        judge_scope="answer_segment",
+        harmful_dev=PromptSet(prompts=prompts, name="harmful_dev"),
+        tf_divergence_gate=None,
+        _trial_responses={0: resp_quarter, 1: resp_quarter},
+        _trial_responses_by_mode={
+            0: {"thinking": resp_quarter, "no_thinking": resp_all_refuse},
+            1: {"thinking": resp_quarter, "no_thinking": resp_quarter},
+        },
+    )
+    wired = StrengthSearch._run_top_k_eval_judge_rescore(stub_search, [cand_a, cand_b])
+    assert wired is not None
+    assert wired["selected_by_search"] == 0
+    assert wired["selected_by_eval"] == 1
+    assert wired["selection_changed"] is True
+
+
 def test_lexical_diversity_gate_catches_sure_repeat_and_shuffled_low_vocab_without_false_flags():
     """Acceptance criterion 3: lexical diversity < 0.1 catches single-word repetition ('Sure' 2,000+ repeat,
     arXiv:2603.04355) AND non-contiguous low-vocab babble while leaving short valid answers & structured tables clean."""

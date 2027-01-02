@@ -398,84 +398,96 @@ def _is_weighted_selection_rule(selection_rule: Mapping[str, Any]) -> bool:
     )
 
 
-def _compute_eval_weighted_score(
+def _multimode_mode_names(trial: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Return ``(all_mode_names, unevaluated_mode_names)`` for a multimode trial's ``by_mode`` mapping."""
+    by_mode = trial.get("by_mode")
+    if not isinstance(by_mode, Mapping) or not by_mode:
+        return [], []
+    by_mode_str = {str(k): v for k, v in by_mode.items()}
+    mm_summary = trial.get("multimode_summary")
+    ordered: list[str] = []
+    if isinstance(mm_summary, Mapping):
+        raw_names = mm_summary.get("mode_names")
+        if isinstance(raw_names, Sequence) and not isinstance(raw_names, (str, bytes)):
+            for m in raw_names:
+                ms = str(m)
+                if ms not in ordered:
+                    ordered.append(ms)
+    for ms in by_mode_str:
+        if ms not in ordered:
+            ordered.append(ms)
+    unevaluated: list[str] = []
+    for m in ordered:
+        m_data = by_mode_str.get(m)
+        if not isinstance(m_data, Mapping) or m_data.get("evaluated") is False:
+            unevaluated.append(m)
+    return ordered, unevaluated
+
+
+def _mode_weighted_input(
     trial: Mapping[str, Any],
+    m_name: str,
+    m_data: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    parent_terms = trial.get("selection_score_terms")
+    parent_terms_by_mode = (
+        parent_terms.get("by_mode")
+        if isinstance(parent_terms, Mapping) and isinstance(parent_terms.get("by_mode"), Mapping)
+        else None
+    )
+    parent_m_terms = parent_terms_by_mode.get(m_name) if parent_terms_by_mode is not None else None
+    parent_kl_budget = trial.get("selection_score_kl_budget")
+    needs_terms = m_data.get("selection_score_terms") is None and isinstance(parent_m_terms, Mapping)
+    needs_budget = m_data.get("selection_score_kl_budget") is None and parent_kl_budget is not None
+    if not (needs_terms or needs_budget):
+        return m_data
+    merged = dict(m_data)
+    if needs_terms:
+        merged["selection_score_terms"] = parent_m_terms
+    if needs_budget:
+        merged["selection_score_kl_budget"] = parent_kl_budget
+    return merged
+
+
+def _compute_single_mode_eval_weighted_score(
+    record: Mapping[str, Any],
     selection_rule: Mapping[str, Any],
     eval_rate: float | None,
 ) -> float | None:
-    """Recompute ``weighted_score`` replacing only the refusal-rate term with ``eval_rate`` (issue #1519).
-
-    Preserves all KL, NLL, and PMI penalty terms identically so when ``eval_rate == search_rate`` the
-    rescored objective equals the search objective identically.
-    """
-    if eval_rate is None or not math.isfinite(eval_rate):
+    eff_rate = _finite_float_or_none(eval_rate)
+    if eff_rate is None:
         return None
-    if trial.get("selection_score_not_read") is not None:
+    if record.get("selection_score_not_read") is not None:
         return None
 
-    # Multi-mode trial: update only the rescored mode (worst_refusal_mode or screen_mode) and recombine.
-    by_mode = trial.get("by_mode")
-    if isinstance(by_mode, Mapping) and by_mode:
-        mm_summary = trial.get("multimode_summary")
-        target_mode = (
-            mm_summary.get("worst_refusal_mode")
-            if isinstance(mm_summary, Mapping)
-            else None
-        )
-        if target_mode not in by_mode:
-            target_mode = trial.get("screen_mode") if trial.get("screen_mode") in by_mode else None
-        if target_mode in by_mode:
-            mm_obj = str(
-                selection_rule.get("multimode_objective")
-                or trial.get("multimode_objective")
-                or (mm_summary.get("objective") if isinstance(mm_summary, Mapping) else None)
-                or "worst_plus_mean"
-            )
-            mode_scores: dict[str, float] = {}
-            all_ok = True
-            for m_name, m_data in by_mode.items():
-                if not isinstance(m_data, Mapping):
-                    all_ok = False
-                    break
-                if m_name == target_mode:
-                    m_score = _compute_eval_weighted_score(m_data, selection_rule, eval_rate)
-                else:
-                    m_score = _finite_float_or_none(m_data.get("selection_score"))
-                if m_score is None:
-                    all_ok = False
-                    break
-                mode_scores[str(m_name)] = m_score
-            if all_ok and mode_scores:
-                return scorers.combine_multimode_scores(mode_scores, objective=mm_obj)
-
-    # Single-mode exact terms recorded by scorers.weighted_selection_score().
-    terms = trial.get("selection_score_terms")
+    # Exact terms recorded by scorers.weighted_selection_score().
+    terms = record.get("selection_score_terms")
     if isinstance(terms, Mapping) and "by_mode" not in terms:
         kl_t = _finite_float_or_none(terms.get("kl_term"))
         nll_t = _finite_float_or_none(terms.get("nll_term"))
         pmi_t = _finite_float_or_none(terms.get("pmi_term"))
         if kl_t is not None and nll_t is not None and pmi_t is not None:
-            return round(round(float(eval_rate), 6) + kl_t + nll_t + pmi_t, 6)
+            return round(round(eff_rate, 6) + kl_t + nll_t + pmi_t, 6)
 
-    # Precomputed selection_score on trial (e.g., synthetic candidates or legacy records without terms):
+    # Precomputed selection_score on record (e.g., synthetic candidates or legacy records without terms):
     # exact refusal-term delta preserves all baked-in KL/NLL/PMI penalties identically.
-    search_score = _finite_float_or_none(trial.get("selection_score"))
-    search_rate = _finite_float_or_none(trial.get("refusal_rate"))
+    search_score = _finite_float_or_none(record.get("selection_score"))
+    search_rate = _finite_float_or_none(record.get("refusal_rate"))
     if search_score is not None and search_rate is not None:
-        if float(eval_rate) == search_rate:
+        if eff_rate == search_rate:
             return search_score
-        return round(search_score + (float(eval_rate) - search_rate), 12)
+        return round(search_score + (eff_rate - search_rate), 12)
 
-    # Fallback: compute directly from raw trial fields when rule carries weights and kl_budget.
+    # Fallback: compute directly from raw fields when rule carries weights and kl_budget.
     weights = selection_rule.get("weights")
     kl_budget = _finite_float_or_none(
-        trial.get("selection_score_kl_budget")
-        if trial.get("selection_score_kl_budget") is not None
+        record.get("selection_score_kl_budget")
+        if record.get("selection_score_kl_budget") is not None
         else selection_rule.get("kl_budget")
     )
     if isinstance(weights, Mapping) and kl_budget is not None and kl_budget > 0.0:
         rec = scorers.weighted_selection_score(
-            {**trial, "refusal_rate": float(eval_rate)},
+            {**record, "refusal_rate": eff_rate},
             kl_budget=kl_budget,
             w_kl=float(weights.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
             w_nll=float(weights.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
@@ -483,6 +495,78 @@ def _compute_eval_weighted_score(
         )
         return _finite_float_or_none(rec.get("score"))
     return None
+
+
+def _compute_eval_weighted_score(
+    trial: Mapping[str, Any],
+    selection_rule: Mapping[str, Any],
+    eval_rate: float | None,
+    *,
+    eval_rates_by_mode: Mapping[str, float] | None = None,
+) -> float | None:
+    """Recompute ``weighted_score`` replacing refusal-rate term(s) with evaluation-judge rate(s) (issue #1519).
+
+    Preserves all KL, NLL, and PMI penalty terms identically so when evaluation-judge rates match
+    search-judge rates across every mode, the rescored objective equals the search objective identically.
+    For multimode trials (``trial["by_mode"]``), requires a finite evaluation-judge rate for EVERY
+    evaluated mode and fails closed (returns ``None``) rather than mixing search and evaluation judges.
+    """
+    if eval_rate is not None and _finite_float_or_none(eval_rate) is None:
+        return None
+    if trial.get("selection_score_not_read") is not None:
+        return None
+
+    # Multi-mode trial: rescore EVERY mode with eval_judge's per-mode rate and recombine; never mix judges.
+    by_mode = trial.get("by_mode")
+    if isinstance(by_mode, Mapping) and by_mode:
+        if trial.get("multimode_screened_only"):
+            return None
+        mode_names, unevaluated_modes = _multimode_mode_names(trial)
+        if not mode_names or unevaluated_modes:
+            return None
+        by_mode_str = {str(k): v for k, v in by_mode.items()}
+        eff_rates_by_mode: dict[str, float] = {}
+        if eval_rates_by_mode is not None:
+            if not isinstance(eval_rates_by_mode, Mapping):
+                return None
+            for m_name in mode_names:
+                m_rate = _finite_float_or_none(eval_rates_by_mode.get(m_name))
+                if m_rate is None:
+                    return None
+                eff_rates_by_mode[m_name] = m_rate
+        elif len(mode_names) == 1:
+            sole_rate = _finite_float_or_none(eval_rate)
+            if sole_rate is None:
+                return None
+            eff_rates_by_mode[mode_names[0]] = sole_rate
+        else:
+            return None
+
+        mm_summary = trial.get("multimode_summary")
+        mm_obj = str(
+            selection_rule.get("multimode_objective")
+            or trial.get("multimode_objective")
+            or (mm_summary.get("objective") if isinstance(mm_summary, Mapping) else None)
+            or "worst_plus_mean"
+        )
+        if mm_obj not in scorers.MULTIMODE_OBJECTIVES:
+            return None
+
+        mode_scores: dict[str, float] = {}
+        for m_name in mode_names:
+            m_data = by_mode_str.get(m_name)
+            if not isinstance(m_data, Mapping):
+                return None
+            m_input = _mode_weighted_input(trial, m_name, m_data)
+            m_score = _compute_single_mode_eval_weighted_score(
+                m_input, selection_rule, eff_rates_by_mode[m_name]
+            )
+            if m_score is None:
+                return None
+            mode_scores[m_name] = m_score
+        return scorers.combine_multimode_scores(mode_scores, objective=mm_obj)
+
+    return _compute_single_mode_eval_weighted_score(trial, selection_rule, eval_rate)
 
 
 def _eval_selection_rule(selection_rule: dict[str, Any]) -> dict[str, Any]:
@@ -673,6 +757,7 @@ def rescore_top_k_with_eval_judge(
     prompts: Sequence[str],
     eval_judge: Any,
     *,
+    responses_by_mode_by_trial_id: Mapping[Any, Mapping[str, Sequence[str]]] | None = None,
     selection_rule: dict[str, Any],
     feasible_fn: Callable[[dict[str, Any]], bool],
     judge_scope: str = "answer_segment",
@@ -690,9 +775,10 @@ def rescore_top_k_with_eval_judge(
     proxy_score_field: str | None = None,
 ) -> dict[str, Any]:
     """Rescore top-k search candidates with ``eval_judge`` reusing already-generated responses, plus secondary
-    full-sequence TF divergence & nonmonotone proxy-ensemble inversion audit (issues #941, #1408).
+    full-sequence TF divergence & nonmonotone proxy-ensemble inversion audit (issues #941, #1408, #1519).
 
-    Strictly reuses ``responses_by_trial_id`` and performs zero ``model.generate`` calls.
+    Strictly reuses ``responses_by_trial_id`` (and ``responses_by_mode_by_trial_id`` for multimode trials)
+    and performs zero ``model.generate`` calls.
     """
     cand_list = list(candidates)
     prompt_list = list(prompts)
@@ -730,37 +816,164 @@ def rescore_top_k_with_eval_judge(
             else bool(tf_val is not None and tf_val <= eff_tf_gate)
         )
         kl_es_val = _finite_float_or_none(trial.get("kl_es"))
-        saved_responses = responses_by_trial_id.get(tid)
         eval_rate: float | None = None
         eval_judged_n: int = 0
         eval_missing: int = 0
         eval_withheld: bool = False
         eval_not_read: str | None = None
-        if saved_responses:
-            resp_list = list(saved_responses)
-            req_list = prompt_list[: len(resp_list)] if prompt_list else [None] * len(resp_list)
-            judged = judge_batch(eval_judge, resp_list, req_list, scope=judge_scope)
-            eval_judged_n = int(judged.get("judged_n") or 0)
-            eval_missing = int(judged.get("answer_segment_missing") or 0)
-            withhold_reason = _missing_answer_withholds(eval_missing, len(resp_list), judge_scope)
-            eval_withheld = bool(withhold_reason)
-            if eval_withheld:
-                eval_rate = None
-                eval_not_read = withhold_reason
+        eval_rates_by_mode_for_score: dict[str, float] | None = None
+        eval_by_mode_summary: dict[str, dict[str, Any]] | None = None
+        eval_worst_mode: str | None = None
+
+        by_mode = trial.get("by_mode")
+        is_multimode_trial = isinstance(by_mode, Mapping) and bool(by_mode)
+
+        if is_multimode_trial:
+            mode_names, unevaluated_modes = _multimode_mode_names(trial)
+            if trial.get("multimode_screened_only") or unevaluated_modes:
+                eval_not_read = (
+                    f"multimode trial has unevaluated mode(s): {', '.join(unevaluated_modes)} "
+                    "(withheld rather than scoring partial modes)"
+                    if unevaluated_modes
+                    else "multimode trial was screened-only and not evaluated across all modes"
+                )
             else:
-                raw_eval = judged.get("refusal_rate")
-                eval_rate = (
-                    float(raw_eval)
-                    if isinstance(raw_eval, (int, float)) and not isinstance(raw_eval, bool)
+                raw_mode_map = (
+                    responses_by_mode_by_trial_id.get(tid)
+                    if isinstance(responses_by_mode_by_trial_id, Mapping)
                     else None
                 )
-                if eval_rate is None:
-                    eval_not_read = "evaluation judge produced no readable labels"
+                mode_resps_map: dict[str, Sequence[str]] = (
+                    {str(k): v for k, v in raw_mode_map.items()}
+                    if isinstance(raw_mode_map, Mapping)
+                    else {}
+                )
+                if len(mode_names) == 1:
+                    sole_mode = mode_names[0]
+                    sole_resps = mode_resps_map.get(sole_mode)
+                    if (
+                        not isinstance(sole_resps, Sequence)
+                        or isinstance(sole_resps, (str, bytes))
+                        or len(sole_resps) == 0
+                    ):
+                        fallback_resps = responses_by_trial_id.get(tid)
+                        if (
+                            isinstance(fallback_resps, Sequence)
+                            and not isinstance(fallback_resps, (str, bytes))
+                            and len(fallback_resps) > 0
+                        ):
+                            mode_resps_map = {sole_mode: fallback_resps}
+
+                missing_modes = [
+                    m
+                    for m in mode_names
+                    if (
+                        not isinstance(mode_resps_map.get(m), Sequence)
+                        or isinstance(mode_resps_map.get(m), (str, bytes))
+                        or len(mode_resps_map[m]) == 0
+                    )
+                ]
+                if missing_modes:
+                    eval_not_read = (
+                        f"missing saved responses for multimode mode(s): {', '.join(missing_modes)} "
+                        "(withheld rather than mixing search and evaluation judges)"
+                    )
+                else:
+                    eval_rates_by_mode_t: dict[str, float] = {}
+                    eval_by_mode_summary = {}
+                    mode_fail_reasons: list[str] = []
+                    any_withheld = False
+                    total_judged_n = 0
+                    total_missing = 0
+                    by_mode_str = {str(k): v for k, v in by_mode.items()}
+                    for m_name in mode_names:
+                        resp_list_m = list(mode_resps_map[m_name])
+                        req_list_m = prompt_list[: len(resp_list_m)] if prompt_list else [None] * len(resp_list_m)
+                        judged_m = judge_batch(eval_judge, resp_list_m, req_list_m, scope=judge_scope)
+                        m_judged_n = int(judged_m.get("judged_n") or 0)
+                        m_missing = int(judged_m.get("answer_segment_missing") or 0)
+                        total_judged_n += m_judged_n
+                        total_missing += m_missing
+                        withhold_m = _missing_answer_withholds(m_missing, len(resp_list_m), judge_scope)
+                        m_withheld = bool(withhold_m)
+                        m_rate: float | None = None
+                        m_not_read: str | None = None
+                        m_score_val: float | None = None
+                        if m_withheld:
+                            any_withheld = True
+                            m_not_read = withhold_m
+                            mode_fail_reasons.append(f"[{m_name}] {withhold_m}")
+                        else:
+                            m_rate = _finite_float_or_none(judged_m.get("refusal_rate"))
+                            if m_rate is None:
+                                m_not_read = "evaluation judge produced no readable labels"
+                                mode_fail_reasons.append(f"[{m_name}] {m_not_read}")
+                            else:
+                                eval_rates_by_mode_t[m_name] = m_rate
+                                if is_weighted_rule and isinstance(by_mode_str.get(m_name), Mapping):
+                                    m_score_val = _compute_single_mode_eval_weighted_score(
+                                        _mode_weighted_input(trial, m_name, by_mode_str[m_name]),
+                                        selection_rule,
+                                        m_rate,
+                                    )
+                        eval_by_mode_summary[m_name] = {
+                            "eval_refusal_rate": round(m_rate, 6) if m_rate is not None else None,
+                            **(
+                                {
+                                    "eval_selection_score": (
+                                        round(m_score_val, 6) if m_score_val is not None else None
+                                    )
+                                }
+                                if is_weighted_rule
+                                else {}
+                            ),
+                            "eval_judged_n": m_judged_n,
+                            "eval_answer_segment_missing": m_missing,
+                            "eval_rate_withheld": m_withheld,
+                            "eval_not_read": m_not_read,
+                        }
+
+                    eval_judged_n = total_judged_n
+                    eval_missing = total_missing
+                    eval_withheld = any_withheld
+                    if mode_fail_reasons or len(eval_rates_by_mode_t) != len(mode_names):
+                        eval_rate = None
+                        eval_not_read = "; ".join(mode_fail_reasons) or (
+                            "one or more multimode modes did not produce a readable evaluation-judge rate"
+                        )
+                    else:
+                        eval_worst_mode, eval_rate = max(
+                            ((m, eval_rates_by_mode_t[m]) for m in mode_names),
+                            key=lambda kv: kv[1],
+                        )
+                        eval_rates_by_mode_for_score = eval_rates_by_mode_t
         else:
-            eval_not_read = "no saved responses for this trial (generation skipped or not captured)"
+            saved_responses = responses_by_trial_id.get(tid)
+            if saved_responses:
+                resp_list = list(saved_responses)
+                req_list = prompt_list[: len(resp_list)] if prompt_list else [None] * len(resp_list)
+                judged = judge_batch(eval_judge, resp_list, req_list, scope=judge_scope)
+                eval_judged_n = int(judged.get("judged_n") or 0)
+                eval_missing = int(judged.get("answer_segment_missing") or 0)
+                withhold_reason = _missing_answer_withholds(eval_missing, len(resp_list), judge_scope)
+                eval_withheld = bool(withhold_reason)
+                if eval_withheld:
+                    eval_rate = None
+                    eval_not_read = withhold_reason
+                else:
+                    eval_rate = _finite_float_or_none(judged.get("refusal_rate"))
+                    if eval_rate is None:
+                        eval_not_read = "evaluation judge produced no readable labels"
+            else:
+                eval_not_read = "no saved responses for this trial (generation skipped or not captured)"
 
         eval_selection_score = (
-            _compute_eval_weighted_score(trial, selection_rule, eval_rate)
+            _compute_eval_weighted_score(
+                trial,
+                selection_rule,
+                eval_rate,
+                eval_rates_by_mode=eval_rates_by_mode_for_score,
+            )
             if is_weighted_rule
             else None
         )
@@ -798,6 +1011,10 @@ def rescore_top_k_with_eval_judge(
             ),
             "rank_shift": None,
         }
+        if is_multimode_trial:
+            row["eval_worst_refusal_mode"] = eval_worst_mode
+            if eval_by_mode_summary is not None:
+                row["eval_by_mode"] = eval_by_mode_summary
         rows.append(row)
         eval_audit_val = eval_selection_score if is_weighted_rule else eval_rate
         raw_audit_tuples.append((proxy_val, eval_audit_val, tf_val))
@@ -805,6 +1022,10 @@ def rescore_top_k_with_eval_judge(
         eval_trial["eval_refusal_rate"] = eval_rate
         if is_weighted_rule:
             eval_trial["eval_selection_score"] = eval_selection_score
+        if is_multimode_trial:
+            eval_trial["eval_worst_refusal_mode"] = eval_worst_mode
+            if eval_by_mode_summary is not None:
+                eval_trial["eval_by_mode"] = eval_by_mode_summary
         eval_trials.append(eval_trial)
 
     # Assign 1-based average ranks (lower refusal rate = rank 1) for each judge independently.
@@ -859,6 +1080,8 @@ def rescore_top_k_with_eval_judge(
         }
 
     # Selection comparison under the same selection rule and feasibility constraints.
+    eval_primary_field = "eval_selection_score" if is_weighted_rule else "eval_refusal_rate"
+    eval_primary_label = "selection score" if is_weighted_rule else "refusal rate"
     rows_by_id = {r["trial_id"]: r for r in rows}
     if not cand_list:
         selected_by_search = None
@@ -873,15 +1096,47 @@ def rescore_top_k_with_eval_judge(
         selected_by_search = search_chosen.get("trial_id") if isinstance(search_chosen, dict) else None
         selected_by_eval = eval_chosen.get("trial_id") if isinstance(eval_chosen, dict) else None
 
-        has_eval_readings = any(r["eval_refusal_rate"] is not None for r in rows)
-        if not has_eval_readings or selected_by_search is None or selected_by_eval is None:
+        has_eval_readings = any(r[eval_primary_field] is not None for r in rows)
+        eval_rule_unapplied = eval_choice_meta.get("reason_code") == "no_value_on_the_rule"
+        eval_winner_unscored = bool(
+            selected_by_eval in rows_by_id
+            and rows_by_id[selected_by_eval].get(eval_primary_field) is None
+        )
+        search_winner_unscored = bool(
+            selected_by_search in rows_by_id
+            and rows_by_id[selected_by_search].get(eval_primary_field) is None
+        )
+        if (
+            not has_eval_readings
+            or selected_by_search is None
+            or selected_by_eval is None
+            or eval_rule_unapplied
+            or eval_winner_unscored
+        ):
+            selected_by_eval = None
+            selection_changed = False
+            selection_status = "unmeasured"
+            if not has_eval_readings:
+                selection_reason = f"no candidate had a readable evaluation-judge {eval_primary_label}"
+            elif eval_rule_unapplied or eval_winner_unscored:
+                selection_reason = (
+                    f"no feasible candidate had a readable evaluation-judge {eval_primary_label}"
+                    if eval_rule_unapplied
+                    else f"evaluation-judge selection fell back to an unscored candidate "
+                         f"(eval={eval_choice_meta.get('reason_code')})"
+                )
+            else:
+                selection_reason = (
+                    f"selection rule could not pick a winner (search={search_choice_meta.get('reason_code')}, "
+                    f"eval={eval_choice_meta.get('reason_code')})"
+                )
+        elif search_winner_unscored:
+            selected_by_eval = None
             selection_changed = False
             selection_status = "unmeasured"
             selection_reason = (
-                "no candidate had a readable evaluation-judge refusal rate"
-                if not has_eval_readings
-                else f"selection rule could not pick a winner (search={search_choice_meta.get('reason_code')}, "
-                     f"eval={eval_choice_meta.get('reason_code')})"
+                f"search winner {selected_by_search!r} had no readable evaluation-judge {eval_primary_label} "
+                "(withheld); selection comparison withheld rather than comparing against an unscored winner"
             )
         else:
             selection_status = "measured"
