@@ -2619,3 +2619,75 @@ def test_refused_save_does_not_overwrite_accepted_projection_state(
     assert persisted_path.read_bytes() == accepted_bytes
     assert manifest_mod.load(run_dir)["edit"] == accepted_edit_block
 
+
+def test_local_base_fingerprint_handles_scalars_offloaded_weights_map_and_meta(tmp_path):
+    """Issue #1509: `_local_base_fingerprint` handles 0-D multi-byte scalars, empty/non-contiguous tensors,
+    accelerate CPU/disk offloaded `weights_map` (including `SequentialHook`), and returns `None` for data-less `meta`."""
+    import torch.nn as nn
+    from accelerate import cpu_offload, dispatch_model
+
+    class _MixedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(6, 4)
+            self.layers = nn.ModuleList([nn.Linear(4, 4)])
+            self.logit_scale = nn.Parameter(torch.tensor(2.5, dtype=torch.float32))
+            self.bf16_scale = nn.Parameter(torch.tensor(1.25, dtype=torch.bfloat16))
+            self.fp16_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float16))
+            self.register_buffer("num_batches_tracked", torch.tensor(7, dtype=torch.int64))
+            self.register_buffer("flag", torch.tensor(True, dtype=torch.bool))
+            self.register_buffer("empty_buf", torch.empty((0,), dtype=torch.float32))
+            self.register_buffer("noncontig_buf", torch.arange(6, dtype=torch.float32).reshape(2, 3).t())
+            self.head = nn.Linear(4, 6, bias=False)
+            self.head.weight = self.emb.weight
+
+    torch.manual_seed(0)
+    plain = _MixedModel()
+    fp_plain = cli._local_base_fingerprint("nonexistent-ref", plain, resolved_revision=None)
+    assert isinstance(fp_plain, str) and len(fp_plain) == 64
+
+    # Perturbing a 0-D multi-byte scalar must change the fingerprint.
+    perturbed = _MixedModel()
+    perturbed.load_state_dict(plain.state_dict())
+    with torch.no_grad():
+        perturbed.logit_scale.add_(0.25)
+    assert cli._local_base_fingerprint("nonexistent-ref", perturbed, resolved_revision=None) != fp_plain
+
+    # Real accelerate disk offload (PrefixedDataset + OffloadedWeightsLoader) matches plain model byte-for-byte.
+    disk_model = _MixedModel()
+    disk_model.load_state_dict(plain.state_dict())
+    disk_model = dispatch_model(
+        disk_model,
+        device_map={
+            "emb": "cpu",
+            "layers.0": "disk",
+            "head": "cpu",
+            "logit_scale": "cpu",
+            "bf16_scale": "cpu",
+            "fp16_scale": "cpu",
+            "num_batches_tracked": "cpu",
+            "flag": "cpu",
+            "empty_buf": "cpu",
+            "noncontig_buf": "cpu",
+        },
+        offload_dir=str(tmp_path / "offload"),
+    )
+    assert disk_model.layers[0].weight.is_meta
+    assert cli._local_base_fingerprint("nonexistent-ref", disk_model, resolved_revision=None) == fp_plain
+
+    # Real accelerate cpu_offload (meta params + SequentialHook on root 0-D scalar) matches plain model byte-for-byte.
+    cpu_off_model = _MixedModel()
+    cpu_off_model.load_state_dict(plain.state_dict())
+    cpu_off_model = cpu_offload(cpu_off_model, execution_device="cpu")
+    assert cpu_off_model.logit_scale.is_meta and cpu_off_model.layers[0].weight.is_meta
+    assert cli._local_base_fingerprint("nonexistent-ref", cpu_off_model, resolved_revision=None) == fp_plain
+
+    # Mutating a backing tensor inside weights_map changes the fingerprint.
+    layer_wmap = cpu_off_model.layers[0]._hf_hook.weights_map
+    layer_wmap.dataset["layers.0.weight"] = layer_wmap.dataset["layers.0.weight"] + 1.0
+    assert cli._local_base_fingerprint("nonexistent-ref", cpu_off_model, resolved_revision=None) != fp_plain
+
+    # Genuinely data-less meta model (no backing weights_map) returns None rather than crashing or faking a hash.
+    meta_only = _MixedModel().to("meta")
+    assert cli._local_base_fingerprint("nonexistent-ref", meta_only, resolved_revision=None) is None
+

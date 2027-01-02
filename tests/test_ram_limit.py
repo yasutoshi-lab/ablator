@@ -1005,3 +1005,107 @@ def test_live_cgroup_v2_enforcement_oom_detection_and_sigterm_propagation(tmp_pa
     assert term_flag.exists() and "got_term" in term_flag.read_text(encoding="utf-8")
     with pytest.raises(ProcessLookupError):
         os.kill(phase_pid, 0)
+
+
+def test_swap_headroom_and_device_filtered_in_process_offload(monkeypatch):
+    """Issue #1509: `_cpu_bounded_now` preserves `--allow-ram-swap` headroom consistently with `fallback_max_memory`,
+    and `turn_offload_on_in_process` / `run_with_in_process_offload_retry` filter GPU budgets by target `device`."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (48 * GIB, 48 * GIB))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.RAM_ALLOW_SWAP_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.RAM_SWAP_ALLOWED_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.RAM_LIMIT_BYTES_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "retry")
+
+    # 1. `_cpu_bounded_now` and `fallback_max_memory` agree on `--allow-ram-swap` headroom (Defect 1).
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 40 * GIB)
+    monkeypatch.setattr(cuda_oom, "_available_swap_bytes", lambda: 20 * GIB)
+
+    # Without swap opt-in (swap_allowed=None or False), swap is NOT added.
+    _, cap_none, _ = cuda_oom.plan_load("auto", {0: 20 * GIB, "cpu": 60 * GIB})
+    assert cap_none["cpu"] == int(40 * GIB * cuda_oom.FALLBACK_CPU_FRACTION)
+
+    monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(40 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_SWAP_ALLOWED_ENV, "0")
+    _, cap_disallowed, _ = cuda_oom.plan_load("auto", {0: 20 * GIB, "cpu": 60 * GIB})
+    assert cap_disallowed["cpu"] == int(40 * GIB * cuda_oom.FALLBACK_CPU_FRACTION)
+
+    # With ABULATOR_RAM_SWAP_ALLOWED=1 (or ABULATOR_ALLOW_RAM_SWAP=1), swap headroom is preserved through plan_load.
+    monkeypatch.setenv(cuda_oom.RAM_SWAP_ALLOWED_ENV, "1")
+    fb_budget = cuda_oom.fallback_max_memory()
+    expected_cpu = int(60 * GIB * cuda_oom.FALLBACK_CPU_FRACTION)
+    assert fb_budget["cpu"] == f"{expected_cpu // MIB}MiB"
+    _, cap_swap, _ = cuda_oom.plan_load("auto", {0: 20 * GIB, "cpu": fb_budget["cpu"]})
+    assert cap_swap["cpu"] == expected_cpu
+
+    monkeypatch.delenv(cuda_oom.RAM_SWAP_ALLOWED_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.RAM_ALLOW_SWAP_ENV, "1")
+    assert cuda_oom._cpu_bounded_now({"cpu": 60 * GIB})["cpu"] == expected_cpu
+
+    # Zero free RAM + swap headroom still computes swap * FALLBACK_CPU_FRACTION in both helpers.
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 0)
+    expected_zero = int(20 * GIB * cuda_oom.FALLBACK_CPU_FRACTION)
+    assert cuda_oom.fallback_max_memory()["cpu"] == f"{expected_zero // MIB}MiB"
+    assert cuda_oom._cpu_bounded_now({"cpu": 60 * GIB})["cpu"] == expected_zero
+
+    # Unknown host memory leaves cap["cpu"] untouched.
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: None)
+    assert cuda_oom._cpu_bounded_now({"cpu": 12 * GIB})["cpu"] == 12 * GIB
+
+    # 2. Shared `_gpu_budget_bytes_for_device` helper covers cpu/mps/single-GPU/auto/explicit-dict (Defect 2).
+    sample_budget = {"0": "20GiB", "1": "12GiB", "cpu": "30GiB"}
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "cpu") == 0
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "mps") == 0
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "mps:0") == 0
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "cuda:0") == 20 * GIB
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "cuda:1") == 12 * GIB
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "cuda:9") == 0
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "cuda") == 12 * GIB  # current_device == 1
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, "auto") == 32 * GIB
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, None) == 32 * GIB
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, {"a": 1, "b": "cpu"}) == 12 * GIB
+    assert cuda_oom._gpu_budget_bytes_for_device(sample_budget, {"a": "cpu"}) == 0
+
+    # 3. `turn_offload_on_in_process(..., device="cuda:0")` rejects a model that exceeds 1 GPU + RAM limit even on a
+    #    2-GPU host, without mutating env, while `device="auto"` accepts it using both GPUs.
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 25 * GIB)
+    monkeypatch.setattr(cuda_oom, "_cgroup_bytes_left", lambda: 25 * GIB)
+    monkeypatch.setattr(cuda_oom, "_host_mem_available_bytes", lambda: 25 * GIB)
+    monkeypatch.setenv(cuda_oom.RAM_LIMIT_BYTES_ENV, str(25 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_TOTAL_BYTES_ENV, str(32 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_EFFECTIVE_TOTAL_BYTES_ENV, str(32 * GIB))
+    monkeypatch.setenv(cuda_oom.RAM_SWAP_ALLOWED_ENV, "0")
+    monkeypatch.delenv(cuda_oom.RAM_ALLOW_SWAP_ENV, raising=False)
+    for var in ("ABULATOR_EXPERT_OFFLOAD", "ABULATOR_MAX_MEMORY", "ABULATOR_PIN_OFFLOADED", cuda_oom.FALLBACK_ENV):
+        monkeypatch.delenv(var, raising=False)
+
+    # Each GPU gets floor(48 * 0.6) = 28.8 GiB -> 2 GPUs = 57.6 GiB > 50 GiB, but 1 GPU = 28.8 GiB leaves 21.2 GiB
+    # offload + working buffer > 25 GiB RAM limit.
+    with pytest.raises(cuda_oom.RamLimitExceeded):
+        cuda_oom.turn_offload_on_in_process("post-release", model_bytes=50 * GIB, device="cuda:0", phase="extract")
+    assert "ABULATOR_EXPERT_OFFLOAD" not in os.environ
+
+    # `run_with_in_process_offload_retry` forwards `model_bytes` and `device` as well.
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    with pytest.raises(cuda_oom.RamLimitExceeded):
+        cuda_oom.run_with_in_process_offload_retry(
+            lambda: (_ for _ in ()).throw(cuda_oom.GpuOnlyLoadDoesNotFit("oom")),
+            reason="post-release",
+            model_bytes=50 * GIB,
+            device="cuda:0",
+            phase="extract",
+        )
+    assert "ABULATOR_EXPERT_OFFLOAD" not in os.environ
+
+    # Multi-GPU `device="auto"` fits across both cards and turns offload on.
+    budget_ok = cuda_oom.turn_offload_on_in_process(
+        "post-release", model_bytes=50 * GIB, device="auto", phase="extract"
+    )
+    assert "0" in budget_ok and "1" in budget_ok
+    assert os.environ["ABULATOR_EXPERT_OFFLOAD"] == "pinned"
