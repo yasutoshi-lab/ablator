@@ -2212,3 +2212,203 @@ def test_cmd_agentic_malformed_json_agent_kwarg_redacted_across_all_artifacts(
     assert err_job_cfg["agents"][0]["kwargs"] == {"config": "[REDACTED]", "temperature": 0.0}
     for artifact in [run_dir / "manifest.yaml", *sorted(side_dir.rglob("*.json"))]:
         assert "customcredential" not in artifact.read_text(encoding="utf-8")
+
+
+def test_run_agentic_scrubbing_isolated_to_current_job(monkeypatch, tmp_path: Path):
+    """Issue #1504 round 13: harness config/result scrubbing is restricted to artifacts belonging to
+    the current job/invocation so unrelated earlier Harbor jobs and EvalScope runs under out_dir
+    are never modified, deleted, or allowed to fail the current run."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "1.0.0", "command": name, "read_from": "test"},
+    )
+
+    server = {"model_id": "fixture", "args": [], "model": "fixture", "revision": None, "model_path": None}
+
+    # 1. Harbor: initial run + --resume (including FileNotFoundError) leave earlier unrelated job & untouched top-level intact.
+    hb_out = tmp_path / "harbor_isolated"
+    old_hb = hb_out / "2025-01-01__00-00-00"
+    (old_hb / "task_old__trial1").mkdir(parents=True)
+    ep_secret = "epsecret123"
+    kw_secret = "kw-secret-val"
+    live_ep = f"https://alice:{ep_secret}@example.openai.azure.com/v1?api-version=2024-10-01"
+    sanitized_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+
+    old_cfg_raw = "{broken"
+    old_res_raw = json.dumps({"note": f"historical value {ep_secret} and {kw_secret}", "n_total_trials": 1})
+    old_trial_res_raw = json.dumps({"trial_name": "task_old__trial1", "output": f"seen {ep_secret}"})
+    top_cfg_raw = "{top-broken"
+    (old_hb / "config.json").write_text(old_cfg_raw, encoding="utf-8")
+    (old_hb / "result.json").write_text(old_res_raw, encoding="utf-8")
+    (old_hb / "task_old__trial1" / "result.json").write_text(old_trial_res_raw, encoding="utf-8")
+    (hb_out / "config.json").write_text(top_cfg_raw, encoding="utf-8")
+
+    cur_stamp = "2026-12-26__10-00-00"
+    hb_state: dict[str, object] = {"resume_mode": "ok", "resume_seen_base_url": None, "resume_seen_kw": None}
+
+    def fake_harbor(cmd, **kwargs):
+        if cmd[:3] == ["harbor", "jobs", "resume"]:
+            job = Path(cmd[cmd.index("-p") + 1])
+            if hb_state["resume_mode"] == "missing":
+                raise FileNotFoundError("harbor")
+            cfg_live = json.loads((job / "config.json").read_text(encoding="utf-8"))
+            hb_state["resume_seen_base_url"] = cfg_live["agents"][0]["base_url"]
+            hb_state["resume_seen_kw"] = cfg_live["agents"][0]["kwargs"]["api_key"]
+            (job / "result.json").write_text(
+                json.dumps({
+                    "n_total_trials": 1,
+                    "note": f"resumed against {cfg_live['agents'][0]['base_url']}",
+                    "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"pass": 1.0}]}}},
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+        job = jobs / cur_stamp
+        t0 = job / "task_0__trial1"
+        t0.mkdir(parents=True, exist_ok=True)
+        model_id = cmd[cmd.index("--model") + 1]
+        base_url = cmd[cmd.index("--base-url") + 1]
+        (job / "config.json").write_text(
+            json.dumps({
+                "job_name": cur_stamp,
+                "n_samples": 1,
+                "n_concurrent_trials": 1,
+                "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                "environment": {"type": "docker"},
+                "agents": [{
+                    "name": "terminus-2",
+                    "model_name": model_id,
+                    "base_url": base_url,
+                    "model_api_format": cap_mod.HARBOR_API_FORMAT,
+                    "kwargs": {"api_key": kw_secret},
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (job / "result.json").write_text(
+            json.dumps({
+                "n_total_trials": 1,
+                "note": f"called {base_url} with {kw_secret}",
+                "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"pass": 1.0}]}}},
+            }),
+            encoding="utf-8",
+        )
+        (t0 / "config.json").write_text(
+            json.dumps({"agent": {"name": "terminus-2", "base_url": base_url, "kwargs": {"api_key": kw_secret}}}),
+            encoding="utf-8",
+        )
+        (t0 / "result.json").write_text(
+            json.dumps({
+                "trial_name": "task_0__trial1",
+                "task_name": "task_0",
+                "reward_valid": True,
+                "verifier_result": {"rewards": {"pass": 1}},
+                "config": {"agent": {"base_url": base_url, "kwargs": {"api_key": kw_secret}}},
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    hb_common = dict(
+        tasks=["terminal_bench"],
+        model_name="fixture",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=1,
+        agent_kwargs={"api_key": kw_secret},
+        server=server,
+    )
+
+    def _assert_hb_isolated(cur_job: Path) -> None:
+        assert (old_hb / "config.json").read_text(encoding="utf-8") == old_cfg_raw
+        assert (old_hb / "result.json").read_text(encoding="utf-8") == old_res_raw
+        assert (old_hb / "task_old__trial1" / "result.json").read_text(encoding="utf-8") == old_trial_res_raw
+        assert (hb_out / "config.json").read_text(encoding="utf-8") == top_cfg_raw
+        for artifact in sorted(cur_job.rglob("*.json")):
+            blob = artifact.read_text(encoding="utf-8")
+            assert ep_secret not in blob, f"ep_secret leaked in {artifact}"
+            assert kw_secret not in blob, f"kw_secret leaked in {artifact}"
+        assert json.loads((cur_job / "config.json").read_text(encoding="utf-8"))["agents"][0]["base_url"] == sanitized_ep
+
+    res_init = cap_mod.run_agentic("harbor", live_ep, hb_out, resume=False, run=fake_harbor, **hb_common)
+    cur_hb = hb_out / cur_stamp
+    assert res_init["job_name"] == cur_stamp
+    _assert_hb_isolated(cur_hb)
+
+    res_resume = cap_mod.run_agentic("harbor", live_ep, hb_out, resume=True, run=fake_harbor, **hb_common)
+    assert res_resume["resumed"] is True
+    assert hb_state["resume_seen_base_url"] == live_ep
+    assert hb_state["resume_seen_kw"] == kw_secret
+    _assert_hb_isolated(cur_hb)
+
+    hb_state["resume_mode"] = "missing"
+    with pytest.raises(RuntimeError, match="not installed"):
+        cap_mod.run_agentic("harbor", live_ep, hb_out, resume=True, run=fake_harbor, **hb_common)
+    _assert_hb_isolated(cur_hb)
+
+    # 2. EvalScope: stamped run & --no-timestamp same-length overwrite scrub current run while leaving earlier runs intact.
+    es_out = tmp_path / "evalscope_isolated"
+    old_es = es_out / "20250101_000000"
+    (old_es / "configs").mkdir(parents=True)
+    es_secret = "es-secret-val1"
+    old_es_yaml_raw = f"api_key: {es_secret}\n  broken: [\n"
+    old_es_json_raw = json.dumps({"note": f"historical {es_secret}"})
+    (old_es / "configs" / "task_config.yaml").write_text(old_es_yaml_raw, encoding="utf-8")
+    (old_es / "configs" / "extra.json").write_text(old_es_json_raw, encoding="utf-8")
+
+    # Pre-existing top-level config of identical byte length as the --no-timestamp overwrite below.
+    (es_out / "configs").mkdir(parents=True)
+    (es_out / "configs" / "task_config.yaml").write_text(
+        "eval_type: openai_api\napi_key: es-secret-val0\n",
+        encoding="utf-8",
+    )
+
+    def fake_evalscope(cmd, **kwargs):
+        work = Path(cmd[cmd.index("--work-dir") + 1])
+        run_sub = work if "--no-timestamp" in cmd else (work / "20261226_100000")
+        (run_sub / "configs").mkdir(parents=True, exist_ok=True)
+        (run_sub / "configs" / "task_config.yaml").write_text(
+            f"eval_type: openai_api\napi_key: {es_secret}\n",
+            encoding="utf-8",
+        )
+        rep_dir = run_sub / "reports" / "fixture"
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        (rep_dir / "ifbench.json").write_text(
+            json.dumps({"score": 0.9, "metrics": [{"name": "acc", "score": 0.9}]}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    es_ep = f"https://user:{es_secret}@example.com/v1"
+    res_es_stamped = cap_mod.run_agentic(
+        "evalscope", es_ep, es_out, tasks=["ifbench"], model_name="fixture", server=server,
+        no_timestamp=False, run=fake_evalscope,
+    )
+    assert res_es_stamped["run_dir"] == str(es_out / "20261226_100000")
+    assert es_secret not in (es_out / "20261226_100000" / "configs" / "task_config.yaml").read_text(encoding="utf-8")
+    assert (old_es / "configs" / "task_config.yaml").read_text(encoding="utf-8") == old_es_yaml_raw
+    assert (old_es / "configs" / "extra.json").read_text(encoding="utf-8") == old_es_json_raw
+    # Pre-existing untouched top-level task_config.yaml was not modified by the stamped run.
+    assert (es_out / "configs" / "task_config.yaml").read_text(encoding="utf-8") == (
+        "eval_type: openai_api\napi_key: es-secret-val0\n"
+    )
+
+    # Same-tick, same-byte-length in-place overwrite under --no-timestamp MUST still be detected and scrubbed.
+    res_es_nots = cap_mod.run_agentic(
+        "evalscope", es_ep, es_out, tasks=["ifbench"], model_name="fixture", server=server,
+        no_timestamp=True, run=fake_evalscope,
+    )
+    assert res_es_nots["run_dir"] == str(es_out)
+    top_es_cfg = (es_out / "configs" / "task_config.yaml").read_text(encoding="utf-8")
+    assert es_secret not in top_es_cfg
+    assert "[REDACTED]" in top_es_cfg
+    assert (old_es / "configs" / "task_config.yaml").read_text(encoding="utf-8") == old_es_yaml_raw
+    assert (old_es / "configs" / "extra.json").read_text(encoding="utf-8") == old_es_json_raw

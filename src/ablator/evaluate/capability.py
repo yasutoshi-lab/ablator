@@ -21,7 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -2631,22 +2631,68 @@ def _scrub_retained_config_file(
     return "unchanged"
 
 
-def _scrub_retained_harness_configs(
+_RetainedFileSignature = tuple[int, int, int, bytes | None]
+
+
+def _retained_file_digest(path: Path) -> bytes | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.digest()
+    except OSError:
+        return None
+
+
+def _retained_file_signature(path: Path) -> _RetainedFileSignature | None:
+    """Return ``(st_mtime_ns, st_size, st_ino, sha256_or_none)`` for a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, _retained_file_digest(path))
+
+
+def _matches_pre_existing_file(
+    path: Path,
+    prev_sig: tuple[int, int, int] | _RetainedFileSignature,
+) -> bool:
+    """Return True only when ``path`` still matches a pre-launch regular-file snapshot."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if len(prev_sig) == 3:
+        return stat_sig == prev_sig
+    if len(prev_sig) == 4:
+        if stat_sig != prev_sig[:3]:
+            return False
+        return _retained_file_digest(path) == prev_sig[3]
+    return False
+
+
+def _collect_retained_harness_config_targets(
     root_dir: Path,
     *,
     runner: str,
-    environ: Mapping[str, str] | None = None,
-    extra_secrets: Sequence[str] = (),
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
 ) -> list[Path]:
-    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504).
-
-    Returns the list of malformed/unreadable artifact paths that failed scrubbing and were removed (or
-    could not be removed) so callers can fail closed.
-    """
+    """Collect retained Harbor/EvalScope config/result file paths within ``root_dir`` (#1504)."""
     root = Path(root_dir)
     if not root.is_dir() or root.is_symlink():
         return []
-    root_resolved = root.resolve()
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+    excluded = set(exclude_dir_names) if exclude_dir_names else set()
 
     def _is_within_root(candidate: Path) -> bool:
         if candidate.is_symlink():
@@ -2657,39 +2703,79 @@ def _scrub_retained_harness_configs(
             return False
 
     targets: list[Path] = []
-    if runner == "harbor":
-        for name in ("config.json", "result.json"):
-            top_file = root / name
-            if top_file.is_file() and _is_within_root(top_file):
-                targets.append(top_file)
+    seen_targets: set[Path] = set()
+
+    def _add_target(candidate: Path) -> None:
+        if not candidate.is_file() or not _is_within_root(candidate):
+            return
         try:
-            children = sorted(root.iterdir())
+            resolved = candidate.resolve()
         except OSError:
-            children = []
-        for child in children:
-            if not child.is_dir() or not _is_within_root(child):
-                continue
-            if not (STAMP_RE.match(child.name) or (child / "config.json").is_file()):
-                continue
+            return
+        if resolved not in seen_targets:
+            seen_targets.add(resolved)
+            targets.append(candidate)
+
+    if runner == "harbor":
+        def _add_harbor_dir(job_dir: Path, *, include_trials: bool = True) -> None:
             for name in ("config.json", "result.json"):
-                p = child / name
-                if p.is_file() and _is_within_root(p):
-                    targets.append(p)
+                _add_target(job_dir / name)
+            if not include_trials:
+                return
             try:
-                grandchildren = sorted(child.iterdir())
+                grandchildren = sorted(job_dir.iterdir())
             except OSError:
                 grandchildren = []
             for trial_dir in grandchildren:
                 if not trial_dir.is_dir() or not _is_within_root(trial_dir):
                     continue
                 for name in ("config.json", "result.json"):
-                    p = trial_dir / name
-                    if p.is_file() and _is_within_root(p):
-                        targets.append(p)
+                    _add_target(trial_dir / name)
+
+        if only_dirs is not None:
+            for raw_dir in only_dirs:
+                target_dir = Path(raw_dir)
+                if not target_dir.is_dir() or not _is_within_root(target_dir):
+                    continue
+                target_resolved = target_dir.resolve()
+                if target_resolved != root_resolved and target_dir.name in excluded:
+                    continue
+                _add_harbor_dir(target_dir, include_trials=(target_resolved != root_resolved))
+        else:
+            _add_harbor_dir(root, include_trials=False)
+            try:
+                children = sorted(root.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.name in excluded or not child.is_dir() or not _is_within_root(child):
+                    continue
+                if not (STAMP_RE.match(child.name) or (child / "config.json").is_file()):
+                    continue
+                _add_harbor_dir(child, include_trials=True)
     elif runner == "evalscope":
-        stack: list[tuple[Path, int]] = [(root, 0)]
+        stack: list[tuple[Path, int]] = []
+        if only_dirs is not None:
+            for raw_dir in only_dirs:
+                target_dir = Path(raw_dir)
+                if not target_dir.is_dir() or not _is_within_root(target_dir):
+                    continue
+                target_resolved = target_dir.resolve()
+                if target_resolved != root_resolved and target_dir.name in excluded:
+                    continue
+                stack.append((target_dir, 0))
+        else:
+            stack.append((root, 0))
+        visited_dirs: set[Path] = set()
         while stack:
             current, depth = stack.pop()
+            try:
+                current_resolved = current.resolve()
+            except OSError:
+                continue
+            if current_resolved in visited_dirs:
+                continue
+            visited_dirs.add(current_resolved)
             configs_dir = current / "configs"
             if configs_dir.is_dir() and _is_within_root(configs_dir):
                 try:
@@ -2697,12 +2783,8 @@ def _scrub_retained_harness_configs(
                 except OSError:
                     cfg_files = []
                 for cfg in cfg_files:
-                    if (
-                        cfg.is_file()
-                        and cfg.suffix.lower() in (".yaml", ".yml", ".json")
-                        and _is_within_root(cfg)
-                    ):
-                        targets.append(cfg)
+                    if cfg.suffix.lower() in (".yaml", ".yml", ".json"):
+                        _add_target(cfg)
             if depth >= 3:
                 continue
             try:
@@ -2710,6 +2792,8 @@ def _scrub_retained_harness_configs(
             except OSError:
                 subdirs = []
             for sub in subdirs:
+                if current_resolved == root_resolved and sub.name in excluded:
+                    continue
                 if not sub.is_dir() or not _is_within_root(sub) or sub.name == "configs":
                     continue
                 if (
@@ -2720,8 +2804,83 @@ def _scrub_retained_harness_configs(
                 ):
                     stack.append((sub, depth + 1))
 
+    return targets
+
+
+def _snapshot_retained_harness_configs(
+    root_dir: Path,
+    *,
+    runner: str,
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
+) -> dict[Path, _RetainedFileSignature]:
+    """Snapshot pre-launch retained config/result files so untouched historical artifacts are skipped (#1504)."""
+    snapshot: dict[Path, _RetainedFileSignature] = {}
+    for target in _collect_retained_harness_config_targets(
+        root_dir,
+        runner=runner,
+        only_dirs=only_dirs,
+        exclude_dir_names=exclude_dir_names,
+    ):
+        sig = _retained_file_signature(target)
+        if sig is None:
+            continue
+        try:
+            key = target.resolve()
+        except OSError:
+            key = target
+        snapshot[key] = sig
+    return snapshot
+
+
+def _scrub_retained_harness_configs(
+    root_dir: Path,
+    *,
+    runner: str,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
+    pre_existing_files: Mapping[Path, tuple[int, int, int] | _RetainedFileSignature] | None = None,
+) -> list[Path]:
+    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504).
+
+    Optional scope filters restrict scrubbing to the current invocation's artifacts:
+    - ``only_dirs``: scrub only files under the given directories within ``root_dir``.
+    - ``exclude_dir_names``: skip top-level child directories under ``root_dir`` with matching names.
+    - ``pre_existing_files``: mapping of pre-launch file paths to stat (or stat+digest) signatures;
+      files whose signature is unchanged since before launch are left untouched.
+
+    Returns the list of malformed/unreadable artifact paths that failed scrubbing and were removed (or
+    could not be removed) so callers can fail closed.
+    """
+    targets = _collect_retained_harness_config_targets(
+        root_dir,
+        runner=runner,
+        only_dirs=only_dirs,
+        exclude_dir_names=exclude_dir_names,
+    )
+    pre_existing_lookup: dict[Path, tuple[int, int, int] | _RetainedFileSignature] = {}
+    if pre_existing_files:
+        for path_key, sig in pre_existing_files.items():
+            p = Path(path_key)
+            pre_existing_lookup[p] = sig
+            try:
+                pre_existing_lookup[p.resolve()] = sig
+            except OSError:
+                pass
+
     malformed_paths: list[Path] = []
     for target in targets:
+        if pre_existing_lookup:
+            prev_sig = pre_existing_lookup.get(target)
+            if prev_sig is None:
+                try:
+                    prev_sig = pre_existing_lookup.get(target.resolve())
+                except OSError:
+                    prev_sig = None
+            if prev_sig is not None and _matches_pre_existing_file(target, prev_sig):
+                continue
         status = _scrub_retained_config_file(
             target,
             environ=environ,
@@ -3576,6 +3735,15 @@ def run_agentic(
         else:
             launched_harness = False
             removed_malformed: list[Path] = []
+            scrub_only_dirs: list[Path] | None = None
+            scrub_pre_existing_files: dict[Path, _RetainedFileSignature] | None = None
+            if runner == "harbor" and resume and resume_job is not None:
+                scrub_only_dirs = [resume_job]
+            elif runner in ("harbor", "evalscope"):
+                scrub_pre_existing_files = _snapshot_retained_harness_configs(
+                    out_dir,
+                    runner=runner,
+                )
             try:
                 if runner == "harbor" and resume and resume_job is not None:
                     _restore_harbor_resume_endpoint_credentials(
@@ -3623,6 +3791,8 @@ def run_agentic(
                             runner=runner,
                             environ=launch_env,
                             extra_secrets=extra_secrets,
+                            only_dirs=scrub_only_dirs,
+                            pre_existing_files=scrub_pre_existing_files,
                         )
             if proc.returncode != 0:
                 safe_stderr = sanitize_secret_text(
