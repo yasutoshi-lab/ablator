@@ -1369,7 +1369,10 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             decision_ref = same_path_reference(reference, source_entry)
             if source_entry.get("status") == "measured":
                 source_entry["level"], source_entry["status"] = "source", "source"
-            block["levels"]["f16"] = source_entry
+            # Preserve the source reading under a dedicated non-colliding key so a requested lowercase
+            # `"f16"` level (on either success or failure) cannot overwrite the source entry (issue #1505).
+            block["source"] = source_entry
+            block["levels"]["f16"] = dict(source_entry)
             for level in levels:
                 out = out_dir / f"model-{level.strip().lower()}.gguf"
                 reusing_base, alias_error = _classify_base_gguf_target(f16, "f16", out, level)

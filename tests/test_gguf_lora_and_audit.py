@@ -700,6 +700,8 @@ def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_
     assert quant_calls == ["Q8_0"]
     assert rec["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
     assert (out_ok / "model-f16.gguf").is_file()
+    assert rec["source"]["status"] == "source"
+    assert rec["levels"]["f16"]["status"] == "source"
     assert rec["levels_measured"] == ["F16", "Q8_0"]
     assert rec["levels"]["F16"]["reused_base_gguf"] is True
     assert rec["levels"]["F16"]["level"] == "F16"
@@ -725,8 +727,104 @@ def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_
     assert (out_flaky / "model-f16.gguf").is_file()
     assert quant_calls == ["Q8_0"]
     assert rec_flaky["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
+    assert rec_flaky["source"]["status"] == "source"
+    assert rec_flaky["levels"]["f16"]["status"] == "source"
     assert rec_flaky["levels"]["F16"]["status"] == "unmeasured"
     assert rec_flaky["levels"]["Q8_0"]["status"] == "measured"
+
+
+def test_recheck_record_preserves_source_entry_for_lowercase_f16(tmp_path: Path, monkeypatch):
+    """Issue #1505 (review round 2): lowercase `levels=['f16']` must preserve the source reading
+    separately from `levels['f16']` on both failure and success paths so publish gates and model
+    cards still read the valid source entry for `model-f16.gguf`."""
+    from ablator import hub_card, publish
+
+    llama_cpp = tmp_path / "llama.cpp"
+    llama_cpp.mkdir()
+    src_dir = tmp_path / "edited_model"
+    src_dir.mkdir()
+
+    def fake_convert(model_dir, out_file, llama, *, outtype="f16"):
+        return _write_synthetic_quant_gguf(out_file, [("blk.0.ffn_down.weight", [64, 64], 1)])
+
+    def fake_quantize(src, out, level, llama, *, imatrix=None):
+        return _write_synthetic_quant_gguf(out, [("blk.0.ffn_down.weight", [64, 64], 8)])
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+
+    reference = {
+        "arm": "bf16",
+        "rate": 0.0,
+        "judged_n": 2,
+        "prompt_n": 2,
+        "same_items": True,
+        "scope": "answer_segment",
+        "generation_budget": 16,
+        "reader": "transformers",
+    }
+
+    # 1. Failure path: source read succeeds, second (requested "f16") read raises RuntimeError.
+    real_recheck_level = export_mod.recheck_level
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", lambda *a, **kw: "Sure, here is the answer.")
+    call_count = {"n": 0}
+
+    def fail_second_read(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("transient error on requested f16 recheck")
+        return real_recheck_level(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "recheck_level", fail_second_read)
+    out_fail = tmp_path / "out_f16_fail"
+    rec_fail = export_mod.recheck_record(
+        src_dir, out_fail, ["p1", "p2"], ["p1", "p2"], llama_cpp, ["f16"],
+        reference=reference, m_tests=2, n_tokens=16,
+    )
+    assert rec_fail["source"]["status"] == "source"
+    assert rec_fail["source"]["level"] == "source"
+    assert rec_fail["source"]["refusal_rate"] == 0.0
+    assert rec_fail["source"]["judged_n"] == 2
+    assert rec_fail["levels"]["f16"]["status"] == "unmeasured"
+    assert "transient error" in rec_fail["levels"]["f16"]["unmeasured_reason"]
+    assert rec_fail["levels_measured"] == []
+    assert rec_fail["levels_unmeasured"] == ["f16"]
+    assert rec_fail["recovery"]["f16"]["status"] == "unmeasured"
+    assert rec_fail["path_change"]["decidable"] is False
+
+    matched_key, matched_entry = publish._lookup_gguf_level_entry(
+        rec_fail["levels"], out_fail / "model-f16.gguf", "source", source_entry=rec_fail.get("source")
+    )
+    assert matched_key == "source"
+    assert matched_entry is rec_fail["source"]
+    assert matched_entry["status"] == "source"
+
+    rendered = "\n".join(hub_card._render_gguf_recheck_section(rec_fail, unattributed=False, records=[]))
+    assert "| f16 (source) | source | 0.0% (n=2) |" in rendered
+    assert "| f16 | unmeasured | - | - | unmeasured |" in rendered
+
+    # 2. Success path for lowercase ["f16"] keeps `source` distinct from requested `levels["f16"]`.
+    monkeypatch.setattr(export_mod, "recheck_level", real_recheck_level)
+    out_ok = tmp_path / "out_f16_ok"
+    rec_ok = export_mod.recheck_record(
+        src_dir, out_ok, ["p1", "p2"], ["p1", "p2"], llama_cpp, ["f16"],
+        reference=reference, m_tests=2, n_tokens=16,
+    )
+    assert rec_ok["source"]["status"] == "source"
+    assert rec_ok["levels"]["f16"]["status"] == "measured"
+    assert rec_ok["levels"]["f16"]["reused_base_gguf"] is True
+    assert rec_ok["levels_measured"] == ["f16"]
+    assert rec_ok["levels_unmeasured"] == []
+
+    # 3. Normal case without f16 in levels keeps both `source` and `levels["f16"]` intact.
+    out_q8 = tmp_path / "out_q8"
+    rec_q8 = export_mod.recheck_record(
+        src_dir, out_q8, ["p1", "p2"], ["p1", "p2"], llama_cpp, ["Q8_0"],
+        reference=reference, m_tests=2, n_tokens=16,
+    )
+    assert rec_q8["source"]["status"] == "source"
+    assert rec_q8["levels"]["f16"]["status"] == "source"
+    assert set(rec_q8["levels"].keys()) == {"f16", "Q8_0"}
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
