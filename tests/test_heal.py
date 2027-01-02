@@ -729,3 +729,99 @@ def test_heal_read_numbers_and_trigger_detect_collapse_from_multimode_eval(tmp_p
         "modes": {"on": {"mode": "on", "run_dir": "../escaped"}},
     }), encoding="utf-8")
     assert heal.read_numbers(bad_run).get("teacher_forced_divergence") is None
+
+
+def test_heal_read_numbers_and_overlap_select_latest_eval_layout(tmp_path):
+    """Issue #1508 (Codex P1): when a single-mode eval and a multi-mode eval coexist in the same
+    run_dir, heal.read_numbers, compose_eval, and training_overlap select the latest completed
+    evaluation (via manifest eval events or mtime fallback) so stale files cannot hide a collapse."""
+    import os
+
+    def _populate_healthy_single_and_collapsed_multimode(run_dir: Path) -> tuple[Path, Path, Path]:
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        single_ref = eval_dir / "refusal.json"
+        single_div = eval_dir / "divergence.json"
+        single_ref.write_text(json.dumps({
+            "refusal_rate": 0.05, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 128,
+            "degeneration": {"rate": 0.01, "read": "answer"},
+        }), encoding="utf-8")
+        single_div.write_text(json.dumps({
+            "first_token_kl": 0.05, "teacher_forced_divergence": 0.2,
+            "harmless_set": {"prompt_digests": [heal.prompt_digest("single_prompt")]},
+        }), encoding="utf-8")
+
+        sub_eval = eval_dir / "thinking_on" / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.15, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 2048,
+            "degeneration": {"rate": 0.30, "read": "answer", "thinking_degeneration": {"rate": 0.40}},
+        }), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "first_token_kl": 0.50, "teacher_forced_divergence": 3.5,
+            "harmless_set": {"prompt_digests": [heal.prompt_digest("multimode_prompt")]},
+        }), encoding="utf-8")
+        mm_path = eval_dir / "multimode_eval.json"
+        mm_path.write_text(json.dumps({
+            "schema_version": 1,
+            "suite": "smoke",
+            "mode_names": ["on"],
+            "modes": {
+                "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 2048,
+                       "refusal_rate": 0.15, "judged_n": 20, "teacher_forced_divergence": 3.5,
+                       "first_token_kl": 0.50, "degeneration_rate": 0.30},
+            },
+        }), encoding="utf-8")
+        return single_ref, single_div, mm_path
+
+    # 1. Manifest-driven: healthy single-mode eval followed by collapsed multimode eval -> detects collapse.
+    run_manifest = tmp_path / "heal_manifest"
+    init_manifest(run_manifest, model="fixture", config="heal")
+    _populate_healthy_single_and_collapsed_multimode(run_manifest)
+    manifest = yaml.safe_load((run_manifest / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment",
+                     "mode_names": ["on"], "multimode_eval_file": "eval/multimode_eval.json"}},
+    ]
+    (run_manifest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    nums_mm = heal.read_numbers(run_manifest)
+    assert nums_mm.get("multi_mode") is True
+    assert nums_mm["teacher_forced_divergence"] == 3.5
+    assert nums_mm["degeneration_rate"] == 0.30
+    assert heal.trigger(heal.compose_eval(run_manifest, manifest))["candidate"] is True
+    assert heal.training_overlap(["multimode_prompt"], run_manifest)["blocks"] is True
+    assert heal.training_overlap(["single_prompt"], run_manifest)["blocks"] is False
+
+    # 2. Manifest-driven reverse: multimode collapse followed by newer healthy single-mode eval -> healthy.
+    manifest["events"].append({
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "judge_scope": "answer_segment", "sections": ["refusal", "divergence"]},
+    })
+    (run_manifest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    nums_single = heal.read_numbers(run_manifest)
+    assert not nums_single.get("multi_mode")
+    assert nums_single["teacher_forced_divergence"] == 0.2
+    assert heal.trigger(heal.compose_eval(run_manifest, manifest))["candidate"] is False
+    assert heal.training_overlap(["single_prompt"], run_manifest)["blocks"] is True
+    assert heal.training_overlap(["multimode_prompt"], run_manifest)["blocks"] is False
+
+    # 3. No-manifest mtime fallback: newer multimode wins; newer single-mode wins in reverse.
+    run_mtime = tmp_path / "heal_mtime"
+    single_ref, single_div, mm_path = _populate_healthy_single_and_collapsed_multimode(run_mtime)
+    os.utime(single_ref, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(single_div, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(mm_path, ns=(1_700_000_010_000_000_000, 1_700_000_010_000_000_000))
+    nums_mtime_mm = heal.read_numbers(run_mtime)
+    assert nums_mtime_mm.get("multi_mode") is True and nums_mtime_mm["teacher_forced_divergence"] == 3.5
+
+    os.utime(single_ref, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
+    os.utime(single_div, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
+    nums_mtime_single = heal.read_numbers(run_mtime)
+    assert not nums_mtime_single.get("multi_mode") and nums_mtime_single["teacher_forced_divergence"] == 0.2

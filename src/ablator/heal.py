@@ -312,7 +312,12 @@ def training_evidence(trained_on: Path | None) -> dict[str, Any]:
     return {"prompts": rows, "training_set": str(trained_on)}
 
 
-def training_overlap(training_prompts: list[str], after_path: Path | None) -> dict[str, Any]:
+def training_overlap(
+    training_prompts: list[str],
+    after_path: Path | None,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """How many prompts the heal was trained on are in the set the post-training divergence was read on (issue
     #412).
 
@@ -327,16 +332,30 @@ def training_overlap(training_prompts: list[str], after_path: Path | None) -> di
     if after_path is None:
         return {"checked": False, "blocks": False, "reason": "no post-training eval was named"}
     path = Path(after_path)
-    divergence = path / "eval" / "divergence.json" if path.is_dir() else path
-    if divergence.is_file():
-        record = json.loads(divergence.read_text(encoding="utf-8"))
+    digests = None
+    if path.is_dir():
+        from .evaluate.thinking_modes import latest_eval_layout
+
+        layout = latest_eval_layout(path, manifest=manifest)
+        if layout == "multimode":
+            digests = _multimode_divergence_prompt_digests(path)
+        elif layout == "single":
+            from .edit.checkpoints import resolve_contained_path
+
+            try:
+                divergence = resolve_contained_path(path, "eval/divergence.json", label="eval/divergence.json")
+            except ValueError:
+                divergence = None
+            if divergence is not None and divergence.is_file():
+                record = json.loads(divergence.read_text(encoding="utf-8"))
+                digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
+                if digests is None and isinstance(record, dict):
+                    digests = record.get("prompt_digests")
+    elif path.is_file():
+        record = json.loads(path.read_text(encoding="utf-8"))
         digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
         if digests is None and isinstance(record, dict):
             digests = record.get("prompt_digests")
-    elif path.is_dir():
-        digests = _multimode_divergence_prompt_digests(path)
-    else:
-        digests = None
     if not isinstance(digests, list):
         return {"checked": False, "blocks": True, "training_prompts": len(set(training_prompts)),
                 "reason": ("the post-training divergence names no prompt digests, so its set cannot be shown apart "
@@ -2335,27 +2354,37 @@ def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
     return numbers
 
 
-def read_numbers(run_dir: Path) -> dict:
+def read_numbers(run_dir: Path, *, manifest: Mapping[str, Any] | None = None) -> dict:
     """The eval section files of a run, as one flat set of numbers.
 
     The refusal section names the count and the conditions the pass is read on, so a key both files carry (`n`,
     the scope, the budget) is read from the refusal section. The divergence section only adds the keys the refusal
     section does not name; it used to overwrite them because it was merged last (issue #193).
 
-    On multi-mode reasoning runs where no top-level `eval/refusal.json` or `eval/divergence.json` exists,
-    falls back to `eval/multimode_eval.json` and its contained per-mode section records, aggregating
-    conservative worst-case refusal, TFD, KL, and degeneration rates across modes (issue #1508).
+    Resolves whether the latest completed evaluation in `run_dir` is multi-mode or single-mode so stale files
+    from an earlier evaluation never shadow the current run (issue #1508). On multi-mode runs, aggregates
+    conservative worst-case refusal, TFD, KL, and degeneration rates across modes.
     """
+    from .evaluate.thinking_modes import latest_eval_layout
+
     run_dir = Path(run_dir)
+    layout = latest_eval_layout(run_dir, manifest=manifest)
+    if layout == "multimode":
+        return _read_multimode_numbers(run_dir)
+    if layout == "none":
+        return {}
+    from .edit.checkpoints import resolve_contained_path
+
     numbers: dict[str, Any] = {}
     for name in ("refusal", "divergence"):
-        path = run_dir / "eval" / f"{name}.json"
-        if path.exists():
+        try:
+            path = resolve_contained_path(run_dir, f"eval/{name}.json", label=f"eval/{name}.json")
+        except ValueError:
+            continue
+        if path.is_file():
             section = json.loads(path.read_text(encoding="utf-8"))
             for key, value in section.items():
                 numbers.setdefault(key, value)
-    if not numbers:
-        numbers = _read_multimode_numbers(run_dir)
     return numbers
 
 
@@ -2367,7 +2396,7 @@ def load_eval(path: Path, manifest: dict | None = None) -> dict:
     both, so a directory is read the same way the run's own eval is, and a single file is normalized.
     """
     path = Path(path)
-    numbers = read_numbers(path) if path.is_dir() else json.loads(path.read_text(encoding="utf-8"))
+    numbers = read_numbers(path, manifest=manifest) if path.is_dir() else json.loads(path.read_text(encoding="utf-8"))
     return normalize(numbers, eval_event(manifest))
 
 
@@ -2379,7 +2408,7 @@ def compose_eval(run_dir: Path, manifest: dict) -> dict:
     normalized to one flat shape so the trigger and the pass read the same for a run's own eval and for
     a post-training eval.
     """
-    return normalize(read_numbers(Path(run_dir)), eval_event(manifest))
+    return normalize(read_numbers(Path(run_dir), manifest=manifest), eval_event(manifest))
 
 
 # -- Pre-heal refusal mixing gate, behavioral audit contract, and SHRED logit demotion (issue #1168) --

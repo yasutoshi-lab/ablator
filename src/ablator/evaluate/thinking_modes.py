@@ -17,8 +17,11 @@ This module provides deterministic, zero-GPU helpers for:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import datetime
 import fnmatch
 from fractions import Fraction
+import json
+from pathlib import Path
 from typing import Any
 
 from ..vllm_determinism import (
@@ -558,3 +561,183 @@ def summarize_multimode_eval(
         ),
     }
     return summary, gate
+
+
+_MULTIMODE_SUMMARY_RELS: tuple[str, ...] = (
+    "eval/multimode_eval.json",
+    "eval/reasoning_effort_sweep.json",
+)
+_SINGLE_MODE_SECTION_RELS: tuple[str, ...] = (
+    "eval/refusal.json",
+    "eval/divergence.json",
+)
+
+
+def _is_multimode_eval_event(event: Mapping[str, Any]) -> bool:
+    """Return True when a completed manifest eval event represents a multi-mode evaluation (#1508)."""
+    ev_name = event.get("event")
+    if ev_name in ("eval_multimode", "eval_efforts"):
+        return True
+    if ev_name != "eval":
+        return False
+    details = event.get("details")
+    if not isinstance(details, Mapping):
+        return False
+    mode_names = details.get("mode_names")
+    sections = details.get("sections")
+    return bool(
+        details.get("multimode")
+        or details.get("multimode_eval_file")
+        or details.get("multimode_summary")
+        or details.get("effort_sweep")
+        or details.get("multi_mode") is True
+        or isinstance(details.get("multi_mode"), Mapping)
+        or (isinstance(details.get("modes"), Mapping) and bool(details.get("modes")))
+        or (
+            isinstance(mode_names, Sequence)
+            and not isinstance(mode_names, (str, bytes))
+            and len(mode_names) > 0
+        )
+        or (
+            isinstance(details.get("generation_budget_by_mode"), Mapping)
+            and bool(details.get("generation_budget_by_mode"))
+        )
+        or (
+            isinstance(sections, Sequence)
+            and not isinstance(sections, (str, bytes))
+            and "multimode_eval" in sections
+        )
+    )
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _latest_completed_eval_event(events: Any) -> Mapping[str, Any] | None:
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+        return None
+    completed = [
+        (idx, ev)
+        for idx, ev in enumerate(events)
+        if isinstance(ev, Mapping)
+        and ev.get("event") in ("eval", "eval_multimode", "eval_efforts")
+        and ev.get("status", "ok") == "ok"
+    ]
+    if not completed:
+        return None
+    parsed = [_parse_iso_timestamp(ev.get("time")) for _, ev in completed]
+    if all(ts is not None for ts in parsed):
+        _, (_, latest) = max(
+            zip(parsed, completed),
+            key=lambda item: (item[0], item[1][0]),  # type: ignore[arg-type]
+        )
+        return latest
+    return completed[-1][1]
+
+
+def _contained_eval_file(run_dir: Path, rel_path: str) -> Path | None:
+    from ..edit.checkpoints import resolve_contained_path
+
+    try:
+        target = resolve_contained_path(run_dir, rel_path, label=rel_path)
+    except ValueError:
+        return None
+    return target if target.is_file() else None
+
+
+def _max_json_timestamp(paths: Sequence[Path]) -> float | None:
+    best: float | None = None
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        for key in ("timestamp", "generated_at", "time"):
+            ts = _parse_iso_timestamp(data.get(key))
+            if ts is not None and (best is None or ts > best):
+                best = ts
+    return best
+
+
+def latest_eval_layout(run_dir: Path, manifest: Mapping[str, Any] | None = None) -> str:
+    """Resolve whether the latest completed evaluation in ``run_dir`` is ``'multimode'``, ``'single'``, or ``'none'``.
+
+    Uses the latest completed ``eval`` / ``eval_multimode`` / ``eval_efforts`` event in ``manifest.yaml``
+    (or caller-supplied ``manifest``) so stale files from an earlier single-mode or multi-mode evaluation
+    in the same run directory cannot shadow the current evaluation (#1508). When ``manifest.yaml`` is
+    absent or records no completed eval event, falls back to file existence and ``mtime_ns`` comparison
+    (breaking exact mtime ties with JSON ``timestamp`` metadata when available).
+    """
+    run_dir = Path(run_dir)
+    if manifest is None:
+        m_path = _contained_eval_file(run_dir, "manifest.yaml")
+        if m_path is not None:
+            try:
+                from ..manifest import load as _load_manifest
+
+                loaded = _load_manifest(run_dir)
+                manifest = loaded if isinstance(loaded, Mapping) else None
+            except Exception:  # noqa: BLE001
+                manifest = None
+
+    mm_files = [p for rel in _MULTIMODE_SUMMARY_RELS if (p := _contained_eval_file(run_dir, rel)) is not None]
+    single_files = [p for rel in _SINGLE_MODE_SECTION_RELS if (p := _contained_eval_file(run_dir, rel)) is not None]
+
+    latest_ev = _latest_completed_eval_event(manifest.get("events")) if isinstance(manifest, Mapping) else None
+    if latest_ev is not None:
+        if _is_multimode_eval_event(latest_ev):
+            return "multimode" if mm_files else "none"
+        return "single" if single_files else "none"
+
+    if mm_files and not single_files:
+        return "multimode"
+    if single_files and not mm_files:
+        return "single"
+    if not mm_files and not single_files:
+        return "none"
+
+    mm_mtimes: list[int] = []
+    for p in mm_files:
+        try:
+            mm_mtimes.append(p.stat().st_mtime_ns)
+        except OSError:
+            continue
+    single_mtimes: list[int] = []
+    for p in single_files:
+        try:
+            single_mtimes.append(p.stat().st_mtime_ns)
+        except OSError:
+            continue
+    if not mm_mtimes and not single_mtimes:
+        return "none"
+    if not single_mtimes:
+        return "multimode"
+    if not mm_mtimes:
+        return "single"
+
+    mm_mtime = max(mm_mtimes)
+    single_mtime = max(single_mtimes)
+    if mm_mtime > single_mtime:
+        return "multimode"
+    if mm_mtime == single_mtime:
+        mm_ts = _max_json_timestamp(mm_files)
+        single_ts = _max_json_timestamp(single_files)
+        if mm_ts is not None and (single_ts is None or mm_ts > single_ts):
+            return "multimode"
+    return "single"
