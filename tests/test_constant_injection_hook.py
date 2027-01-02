@@ -541,3 +541,172 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
                 assert torch.allclose(out_2d, out_1d, atol=1e-6)
             assert shapes_2d == [(2, 2), (2, 1), (2, 1), (2, 1)]
             assert c_2d.state == c_1d.state
+
+
+@pytest.mark.parametrize("operation", ["inject", "removal"])
+def test_ablation_hook_input_side_flattened_inputs_restore_batch_and_position_axes(operation: str):
+    """#1518: flattened (B*T, H) inputs restore (B, T, H) before clamp observation/gating on the input side."""
+    torch.manual_seed(29)
+    hidden = 16
+    batch_size, seq_len = 2, 3
+    model = _TinyInputOutputModel(hidden=hidden, n_layers=1).eval()
+    r = torch.randn(hidden)
+    r = r / r.norm()
+    alpha_in = 1.5
+    scale = 2.0
+    level = 1.0
+    expected_inject_shift = alpha_in * scale * r
+    v_name = "model.layers.0.self_attn.v_proj"
+    v_mod = model.model.layers[0].self_attn.v_proj
+
+    def _make_batch(projs: list[list[float]]) -> torch.Tensor:
+        t = torch.randn(len(projs), len(projs[0]), hidden)
+        for bi, row in enumerate(projs):
+            for ti, val in enumerate(row):
+                t[bi, ti] += (val - float(t[bi, ti] @ r)) * r
+        return t
+
+    # (B=2, T=3) batch with padding at (0, 0) and (1, 2) whose projections (5.0, 4.0) exceed both level and fire_above.
+    valid_2d = torch.tensor([[False, True, True], [True, True, False]])
+    x_3d = _make_batch([[5.0, 0.5, 2.5], [3.0, 0.2, 4.0]])
+    x_flat = x_3d.reshape(batch_size * seq_len, hidden)
+    inj_scale = scale if operation == "inject" else None
+
+    # 1) Flattened (B*T, H) with projection_form="clamped" + oracle_gate=True + observe=True:
+    #    2D valid_positions masks padding out of both clamp.components and output shifts, while active
+    #    unmasked tokens above level receive the exact expected shift reshaped back to (B*T, H).
+    clamp_flat = ClampReading(projection_form="clamped", reference={0: level}, oracle_gate=True)
+    clamp_flat.observe = True
+    clamp_flat.open_batch(batch_size)
+    clamp_flat.valid_positions = valid_2d
+    fn_flat = AblationHook(
+        model, [0], r, {0: 1.0},
+        targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=inj_scale, clamp=clamp_flat,
+    )._make_input_hook(0, v_name)
+    (out_flat,) = fn_flat(v_mod, (x_flat,))
+
+    assert out_flat.shape == (batch_size * seq_len, hidden)
+    assert clamp_flat.observations_not_masked == 0
+    assert clamp_flat.components[v_name] == pytest.approx([0.5, 2.5, 3.0, 0.2], abs=1e-5)
+    assert sorted(clamp_flat.state) == [0, 1]
+
+    out_view = out_flat.reshape(batch_size, seq_len, hidden)
+    # Padding positions ((0, 0)=5.0 and (1, 2)=4.0) are excluded from components and left unchanged.
+    assert torch.allclose(out_view[0, 0], x_3d[0, 0], atol=1e-5)
+    assert torch.allclose(out_view[1, 2], x_3d[1, 2], atol=1e-5)
+    # Active positions below clamped level ((0, 1)=0.5, (1, 1)=0.2) are left unchanged.
+    assert torch.allclose(out_view[0, 1], x_3d[0, 1], atol=1e-5)
+    assert torch.allclose(out_view[1, 1], x_3d[1, 1], atol=1e-5)
+    # Active unmasked positions above threshold ((0, 2)=2.5, (1, 0)=3.0) receive exact expected shift.
+    if operation == "inject":
+        assert torch.allclose(out_view[0, 2], x_3d[0, 2] + expected_inject_shift, atol=1e-5)
+        assert torch.allclose(out_view[1, 0], x_3d[1, 0] + expected_inject_shift, atol=1e-5)
+    else:
+        assert torch.allclose(out_view[0, 2], x_3d[0, 2] - alpha_in * (2.5 - level) * r, atol=1e-5)
+        assert torch.allclose(out_view[1, 0], x_3d[1, 0] - alpha_in * (3.0 - level) * r, atol=1e-5)
+
+    # Exact equivalence against unflattened 3D (B, T, H) input.
+    clamp_3d = ClampReading(projection_form="clamped", reference={0: level}, oracle_gate=True)
+    clamp_3d.observe = True
+    clamp_3d.open_batch(batch_size)
+    clamp_3d.valid_positions = valid_2d
+    fn_3d = AblationHook(
+        model, [0], r, {0: 1.0},
+        targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=inj_scale, clamp=clamp_3d,
+    )._make_input_hook(0, v_name)
+    (out_3d,) = fn_3d(v_mod, (x_3d,))
+    assert torch.allclose(out_flat, out_3d.reshape(batch_size * seq_len, hidden), atol=1e-6)
+    assert clamp_flat.state == clamp_3d.state
+
+    # 2) Flattened prefill (B*T, H) + decode (B, H) with fire_above + projection_form="clamped":
+    #    prefill aligns 2D valid_positions & per-item state across B items (not B*T), excludes padding from
+    #    clamp.components with observations_not_masked == 0, and leaves prefill untouched; subsequent decode
+    #    steps fire per item, leaving masked item 1 unchanged and shifting active item 0 above threshold.
+    fire_flat = ClampReading(projection_form="clamped", reference={0: level}, fire_above=2.0)
+    fire_flat.observe = True
+    fire_flat.open_batch(batch_size)
+    fire_flat.valid_positions = valid_2d
+    fire_fn_flat = AblationHook(
+        model, [0], r, {0: 1.0},
+        targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=inj_scale, clamp=fire_flat,
+    )._make_input_hook(0, v_name)
+    (pre_out_flat,) = fire_fn_flat(v_mod, (x_flat,))
+    assert pre_out_flat.shape == (batch_size * seq_len, hidden)
+    assert fire_flat.observations_not_masked == 0
+    assert fire_flat.components[v_name] == pytest.approx([0.5, 2.5, 3.0, 0.2], abs=1e-5)
+    assert sorted(fire_flat.state) == [0, 1]
+    assert fire_flat.state[0]["prompt_rows"] == seq_len and fire_flat.state[1]["prompt_rows"] == seq_len
+    assert torch.allclose(pre_out_flat, x_flat, atol=1e-5)
+
+    # Decode step 1 (T=1, flattened (B, H)): both exceed fire_above=2.0, item 1 masked out via valid_positions.
+    fire_flat.observe = False
+    fire_flat.valid_positions = torch.tensor([[True], [False]])
+    x_dec1_3d = _make_batch([[3.0], [3.0]])
+    x_dec1_flat = x_dec1_3d.reshape(batch_size, hidden)
+    (dec1_out_flat,) = fire_fn_flat(v_mod, (x_dec1_flat,))
+    assert dec1_out_flat.shape == (batch_size, hidden)
+    assert fire_flat.state[0]["fired"] is True and fire_flat.state[1]["fired"] is False
+    assert torch.allclose(dec1_out_flat[1], x_dec1_flat[1], atol=1e-5)
+    if operation == "inject":
+        assert torch.allclose(dec1_out_flat[0], x_dec1_flat[0] + expected_inject_shift, atol=1e-5)
+    else:
+        assert torch.allclose(dec1_out_flat[0], x_dec1_flat[0] - alpha_in * (3.0 - level) * r, atol=1e-5)
+
+    # Decode step 2 (T=1, flattened (B, H)): projection 1.5 (> level=1.0, < fire_above=2.0) shifts only fired item 0.
+    fire_flat.valid_positions = torch.tensor([[True], [True]])
+    x_dec2_3d = _make_batch([[1.5], [1.5]])
+    x_dec2_flat = x_dec2_3d.reshape(batch_size, hidden)
+    (dec2_out_flat,) = fire_fn_flat(v_mod, (x_dec2_flat,))
+    assert dec2_out_flat.shape == (batch_size, hidden)
+    assert torch.allclose(dec2_out_flat[1], x_dec2_flat[1], atol=1e-5)
+    if operation == "inject":
+        assert torch.allclose(dec2_out_flat[0], x_dec2_flat[0] + expected_inject_shift, atol=1e-5)
+    else:
+        assert torch.allclose(dec2_out_flat[0], x_dec2_flat[0] - alpha_in * (1.5 - level) * r, atol=1e-5)
+
+    # Compare the full flattened fire_above sequence directly against unflattened 3D inputs.
+    fire_3d = ClampReading(projection_form="clamped", reference={0: level}, fire_above=2.0)
+    fire_3d.observe = True
+    fire_3d.open_batch(batch_size)
+    fire_3d.valid_positions = valid_2d
+    fire_fn_3d = AblationHook(
+        model, [0], r, {0: 1.0},
+        targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=inj_scale, clamp=fire_3d,
+    )._make_input_hook(0, v_name)
+    (pre_out_3d,) = fire_fn_3d(v_mod, (x_3d,))
+    fire_3d.observe = False
+    fire_3d.valid_positions = torch.tensor([[True], [False]])
+    (dec1_out_3d,) = fire_fn_3d(v_mod, (x_dec1_3d,))
+    fire_3d.valid_positions = torch.tensor([[True], [True]])
+    (dec2_out_3d,) = fire_fn_3d(v_mod, (x_dec2_3d,))
+    assert torch.allclose(pre_out_flat, pre_out_3d.reshape(batch_size * seq_len, hidden), atol=1e-6)
+    assert torch.allclose(dec1_out_flat, dec1_out_3d.reshape(batch_size, hidden), atol=1e-6)
+    assert torch.allclose(dec2_out_flat, dec2_out_3d.reshape(batch_size, hidden), atol=1e-6)
+    assert fire_flat.state == fire_3d.state
+
+    # 3) 2D multi-row basis on flattened (B*T, H) also restores (B, T, H) and reshapes delta back identically.
+    q, _ = torch.linalg.qr(torch.randn(hidden, 2))
+    R2 = q.T.contiguous()
+    clamp_2d_flat = ClampReading(projection_form="clamped", reference={0: level}, oracle_gate=True)
+    clamp_2d_3d = ClampReading(projection_form="clamped", reference={0: level}, oracle_gate=True)
+    for cl in (clamp_2d_flat, clamp_2d_3d):
+        cl.observe = True
+        cl.open_batch(batch_size)
+        cl.valid_positions = valid_2d
+    scale_2d = [2.0, -1.5] if operation == "inject" else None
+    (out_2d_flat,) = AblationHook(
+        model, [0], R2, {0: 1.0}, targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=scale_2d, clamp=clamp_2d_flat,
+    )._make_input_hook(0, v_name)(v_mod, (x_flat,))
+    (out_2d_3d,) = AblationHook(
+        model, [0], R2, {0: 1.0}, targets="in", input_alphas={0: alpha_in}, normalize=False,
+        operation=operation, injection_scale=scale_2d, clamp=clamp_2d_3d,
+    )._make_input_hook(0, v_name)(v_mod, (x_3d,))
+    assert out_2d_flat.shape == (batch_size * seq_len, hidden)
+    assert clamp_2d_flat.observations_not_masked == 0
+    assert clamp_2d_flat.components[v_name] == pytest.approx(clamp_2d_3d.components[v_name], abs=1e-5)
+    assert torch.allclose(out_2d_flat, out_2d_3d.reshape(batch_size * seq_len, hidden), atol=1e-6)

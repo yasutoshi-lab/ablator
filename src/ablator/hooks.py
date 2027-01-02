@@ -473,7 +473,14 @@ class AblationHook:
             gain = self.input_gains.get(str(module_name))
             g_local = gain.to(dev).to(torch.float32) if isinstance(gain, torch.Tensor) and gain.numel() else None
             row_side = r_local * g_local if g_local is not None else r_local
-            if self.operation == "inject" and r_local.dim() != 0:
+            if r_local.dim() == 0:
+                # A scalar control is not a direction, so the component the gain reads is not formed here; the
+                # control is scaled as the hook scales it on the output side (issue #66, issue #152).
+                delta = alpha * (r_local * r_local) * x32
+                sign = -1.0 if self.operation == "removal" else 1.0
+                return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
+            scale_local: torch.Tensor | None = None
+            if self.operation == "inject":
                 # Constant-vector activation addition on the input side: z + alpha * c * (g * r), matching
                 # `_make_hook`'s constant-injection semantics and applying clamp observation/gating when a clamp
                 # is attached (issues #387, #1518).
@@ -482,45 +489,11 @@ class AblationHook:
                     if scale_local is None:
                         scale_local = scale.to(dev)
                         scale_by_dev[dev] = scale_local
-                else:
-                    scale_local = None
                 if self.clamp is None:
                     if alpha == 0.0:
                         return inputs
                     delta = _constant_injection_delta(row_side, alpha, scale_local)
                     return ((x32 + delta).to(x.dtype), *inputs[1:])
-                if ref is not None:
-                    ref_local = ref_by_dev.get(dev)
-                    if ref_local is None:
-                        ref_local = ref.to(dev)
-                        ref_by_dev[dev] = ref_local
-                else:
-                    ref_local = None
-                inv = safe_gain(g_local) if g_local is not None else None
-                read_on = x32 / inv if inv is not None else x32
-                if ref_local is not None:
-                    read_on = read_on - ref_local
-                component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
-                sizes = component_rows(component.abs(),
-                                       basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                       has_batch=x.dim() >= 2,
-                                       has_basis_axis=(r_local.dim() == 2))
-                key = self._module_key(module_name, layer)
-                self.clamp.observe_components(int(layer), component, module_key=key)
-                taken = self.clamp.take(int(layer), component, module_key=key)
-                changed = self.clamp.mask(sizes,
-                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
-                                          module_key=key)
-                level_gate = (
-                    (taken > 0).to(x32.dtype)
-                    if self.clamp.projection_form == "clamped" and not self.clamp.measuring
-                    else torch.ones_like(component, dtype=x32.dtype)
-                )
-                gate = apply_change(level_gate, changed)
-                if alpha == 0.0:
-                    return inputs
-                delta = _gated_constant_injection_delta(row_side, alpha, scale_local, gate)
-                return ((x32 + delta).to(x.dtype), *inputs[1:])
             if ref is not None:
                 ref_local = ref_by_dev.get(dev)
                 if ref_local is None:
@@ -529,43 +502,59 @@ class AblationHook:
             else:
                 ref_local = None
             inv = safe_gain(g_local) if g_local is not None else None
-            if r_local.dim() == 0:
-                # A scalar control is not a direction, so the component the gain reads is not formed here; the
-                # control is scaled as the hook scales it on the output side (issue #66, issue #152).
-                delta = alpha * (r_local * r_local) * x32
-            else:
-                read_on = x32 / inv if inv is not None else x32
-                if ref_local is not None:
-                    read_on = read_on - ref_local
-                if self.clamp is None:
-                    # No clamp was put, so the input side runs the whole projection, which is the path the weight
-                    # edit takes (issue #152, review round 1). The shape follows the direction's rank, not the
-                    # component's, so a multi-row basis is multiplied as a matrix (issue #152, review round 2).
-                    if r_local.dim() == 1:
-                        delta = alpha * (read_on @ r_local).unsqueeze(-1) * row_side
-                    else:
-                        delta = alpha * (read_on @ r_local.T) @ row_side
+            read_on = x32 / inv if inv is not None else x32
+            if ref_local is not None:
+                read_on = read_on - ref_local
+            if self.clamp is None:
+                # No clamp was put, so the input side runs the whole projection, which is the path the weight
+                # edit takes (issue #152, review round 1). The shape follows the direction's rank, not the
+                # component's, so a multi-row basis is multiplied as a matrix (issue #152, review round 2).
+                if r_local.dim() == 1:
+                    delta = alpha * (read_on @ r_local).unsqueeze(-1) * row_side
                 else:
-                    # The component the clamp reads is the coefficient on the residual side, which the gain sits on:
-                    # `(z / g) . r`, not `z . r` (issue #508, issue #479's per-module level).
-                    component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
-                    sizes = component_rows(component.abs(),
-                                           basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                           has_batch=x.dim() >= 2,
-                                           has_basis_axis=(r_local.dim() == 2))
-                    # The level is read and applied per module: each module's components sit on their own
-                    # scale (issue #479).
-                    key = self._module_key(module_name, layer)
-                    self.clamp.observe_components(int(layer), component, module_key=key)
-                    # A forward that put more than one position is the one that put the prompt, so the window is
-                    # read on the tokens the model generated after it. A forward that answered one position per
-                    # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
-                    taken = apply_change(self.clamp.take(int(layer), component, module_key=key),
-                                         self.clamp.mask(sizes,
-                                                         is_prefill=(int(sizes.shape[1]) > 1) or None,
-                                                         module_key=self._module_key(module_name, layer)))
-                    delta = (alpha * taken.unsqueeze(-1) * row_side if r_local.dim() == 1
-                             else alpha * taken @ row_side)
+                    delta = alpha * (read_on @ r_local.T) @ row_side
+            else:
+                # A module that reads the batch flattened to `(B·T, H)` hands one row per token, not per item.
+                # Restore `(B, T, H)` before clamp observation and gating so 2D `(B, T)` `valid_positions` and
+                # per-item firing state align, then reshape `delta` back to `x32.shape` (issues #470, #1518).
+                flat = flattened_items(x32, self.clamp)
+                read_on_eff = read_on.reshape(flat, -1, read_on.shape[-1]) if flat is not None else read_on
+                # The component the clamp reads is the coefficient on the residual side, which the gain sits on:
+                # `(z / g) . r`, not `z . r` (issue #508, issue #479's per-module level).
+                component = (read_on_eff @ r_local.T) if r_local.dim() == 2 else (read_on_eff @ r_local)
+                sizes = component_rows(component.abs(),
+                                       basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                       has_batch=read_on_eff.dim() >= 2,
+                                       has_basis_axis=(r_local.dim() == 2))
+                # The level is read and applied per module: each module's components sit on their own
+                # scale (issue #479).
+                key = self._module_key(module_name, layer)
+                self.clamp.observe_components(int(layer), component, module_key=key)
+                taken = self.clamp.take(int(layer), component, module_key=key)
+                # A forward that put more than one position is the one that put the prompt, so the window is
+                # read on the tokens the model generated after it. A forward that answered one position per
+                # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
+                changed = self.clamp.mask(sizes,
+                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
+                                          module_key=key)
+                if self.operation == "inject":
+                    level_gate = (
+                        (taken > 0).to(x32.dtype)
+                        if self.clamp.projection_form == "clamped" and not self.clamp.measuring
+                        else torch.ones_like(component, dtype=x32.dtype)
+                    )
+                    gate = apply_change(level_gate, changed)
+                    if alpha == 0.0:
+                        return inputs
+                    delta = _gated_constant_injection_delta(row_side, alpha, scale_local, gate)
+                    if flat is not None:
+                        delta = delta.reshape(x32.shape)
+                    return ((x32 + delta).to(x.dtype), *inputs[1:])
+                taken = apply_change(taken, changed)
+                delta = (alpha * taken.unsqueeze(-1) * row_side if r_local.dim() == 1
+                         else alpha * taken @ row_side)
+                if flat is not None:
+                    delta = delta.reshape(x32.shape)
             sign = -1.0 if self.operation == "removal" else 1.0
             return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
 
