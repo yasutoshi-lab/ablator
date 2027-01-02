@@ -575,6 +575,319 @@ def validate_requested_cap(
         )
 
 
+def _assert_no_env_provider_keys(
+    payload: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Fail fast if any active provider API key from `environ` appears anywhere in `payload` (#914)."""
+    from urllib.parse import unquote, unquote_plus
+
+    from ..api_provider import _collect_secrets_by_tier, _iter_strings
+
+    env_long_secrets, _, _ = _collect_secrets_by_tier(environ=environ, extra_secrets=())
+    if not env_long_secrets:
+        return
+    for loc, text in _iter_strings(payload):
+        decoded_candidates = (text, unquote(text), unquote_plus(text))
+        for secret in env_long_secrets:
+            if any(secret in cand for cand in decoded_candidates):
+                raise RuntimeError(
+                    f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                )
+
+
+def _extract_lm_eval_model_args_base_url_secrets(model_args: Any) -> list[str]:
+    """Extract URL credential substrings from `base_url` inside lm-eval `model_args`, if present (#1504)."""
+    if not model_args:
+        return []
+    from ..api_provider import extract_url_credentials
+
+    found: list[str] = []
+    if isinstance(model_args, Mapping):
+        raw_url = model_args.get("base_url")
+        if isinstance(raw_url, str):
+            found.extend(extract_url_credentials(raw_url))
+        return list(dict.fromkeys(found))
+    if not isinstance(model_args, str):
+        return []
+    text = model_args.strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            return []
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("base_url"), str):
+            found.extend(extract_url_credentials(parsed["base_url"]))
+        return list(dict.fromkeys(found))
+    from ..vllm_determinism import _split_model_args_string
+
+    for part in _split_model_args_string(text):
+        if "=" not in part:
+            continue
+        k, raw_v = part.split("=", 1)
+        if k.strip() != "base_url":
+            continue
+        val = raw_v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        found.extend(extract_url_credentials(val))
+    return list(dict.fromkeys(found))
+
+
+def _sanitize_lm_eval_model_args_base_url(
+    model_args: Any,
+    *,
+    preserve_non_secret_query: bool = False,
+) -> Any:
+    """Sanitize ONLY the `base_url` entry inside lm-eval `model_args`, leaving all other fields intact (#1504)."""
+    if not model_args:
+        return model_args
+    from ..api_provider import (
+        sanitize_url_preserving_non_secret_query,
+        sanitize_url_without_credentials,
+    )
+
+    sanitize_url = (
+        sanitize_url_preserving_non_secret_query
+        if preserve_non_secret_query
+        else sanitize_url_without_credentials
+    )
+    if isinstance(model_args, Mapping):
+        raw_url = model_args.get("base_url")
+        if isinstance(raw_url, str):
+            clean_url = sanitize_url(raw_url)
+            if clean_url != raw_url:
+                return {**model_args, "base_url": clean_url}
+        return model_args
+    if not isinstance(model_args, str):
+        return model_args
+    text = model_args.strip()
+    if not text:
+        return model_args
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            return model_args
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("base_url"), str):
+            raw_url = parsed["base_url"]
+            clean_url = sanitize_url(raw_url)
+            if clean_url != raw_url:
+                updated = dict(parsed)
+                updated["base_url"] = clean_url
+                return json.dumps(updated, ensure_ascii=False, sort_keys=True)
+        return model_args
+    from ..vllm_determinism import _split_model_args_string
+
+    parts = _split_model_args_string(text)
+    new_parts: list[str] = []
+    changed = False
+    for part in parts:
+        if "=" in part:
+            k, raw_v = part.split("=", 1)
+            if k.strip() == "base_url":
+                stripped_v = raw_v.strip()
+                quote = ""
+                inner = stripped_v
+                if len(stripped_v) >= 2 and stripped_v[0] == stripped_v[-1] and stripped_v[0] in ("'", '"'):
+                    quote = stripped_v[0]
+                    inner = stripped_v[1:-1]
+                clean_url = sanitize_url(inner)
+                if clean_url != inner:
+                    changed = True
+                    new_parts.append(f"{k}={quote}{clean_url}{quote}")
+                    continue
+        new_parts.append(part)
+    return ",".join(new_parts) if changed else model_args
+
+
+def _scrub_lm_eval_raw_results_file(path: Path, raw: Any) -> None:
+    """Sanitize credential-bearing `base_url` in persisted lm-eval `config.model_args` (#1504)."""
+    if not isinstance(raw, dict):
+        return
+    cfg = raw.get("config")
+    if not isinstance(cfg, dict) or "model_args" not in cfg:
+        return
+    clean_ma = _sanitize_lm_eval_model_args_base_url(cfg["model_args"])
+    if clean_ma != cfg["model_args"]:
+        from ..manifest import write_json
+
+        cfg["model_args"] = clean_ma
+        write_json(path, raw, ensure_ascii=False, indent=2)
+
+
+def _assert_no_provider_secrets_in_live_lm_eval(
+    payload: Sequence[str] | Mapping[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    owned_model_args_flag_idx: int | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Guard a live provider lm-eval command or worker spec before launch (#914, #1504).
+
+    Enforces two invariants:
+    A. Active provider API keys from `environ` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) must never appear
+       anywhere in the raw command or worker spec.
+    B. After sanitizing ONLY the intentional `base_url` value inside the owned `model_args` / `--model_args`
+       slot (leaving `--extra_args` and every other key/token untouched), the sanitized representation must
+       pass `assert_no_secrets_in_record(..., environ=environ, extra_secrets=extra_secrets)`.
+    """
+    from ..api_provider import assert_no_secrets_in_record
+
+    _assert_no_env_provider_keys(payload, environ=environ)
+
+    if isinstance(payload, Mapping):
+        sanitized_spec: dict[str, Any] = dict(payload)
+        for key in ("model_args", "effective_model_args"):
+            if key in sanitized_spec:
+                sanitized_spec[key] = _sanitize_lm_eval_model_args_base_url(sanitized_spec[key])
+        raw_base_argv = sanitized_spec.get("lm_eval_base_argv")
+        if isinstance(raw_base_argv, (list, tuple)):
+            argv_copy = list(raw_base_argv)
+            if (
+                owned_model_args_flag_idx is not None
+                and 0 <= owned_model_args_flag_idx
+                and owned_model_args_flag_idx + 1 < len(argv_copy)
+                and argv_copy[owned_model_args_flag_idx] == "--model_args"
+            ):
+                argv_copy[owned_model_args_flag_idx + 1] = _sanitize_lm_eval_model_args_base_url(
+                    argv_copy[owned_model_args_flag_idx + 1]
+                )
+            sanitized_spec["lm_eval_base_argv"] = argv_copy
+        assert_no_secrets_in_record(sanitized_spec, environ=environ, extra_secrets=extra_secrets)
+        return
+
+    sanitized_cmd = list(payload)
+    if (
+        owned_model_args_flag_idx is not None
+        and 0 <= owned_model_args_flag_idx
+        and owned_model_args_flag_idx + 1 < len(sanitized_cmd)
+        and sanitized_cmd[owned_model_args_flag_idx] == "--model_args"
+    ):
+        sanitized_cmd[owned_model_args_flag_idx + 1] = _sanitize_lm_eval_model_args_base_url(
+            sanitized_cmd[owned_model_args_flag_idx + 1]
+        )
+    assert_no_secrets_in_record(sanitized_cmd, environ=environ, extra_secrets=extra_secrets)
+
+
+def _assert_no_provider_secrets_in_live_command(
+    cmd: Sequence[str],
+    *,
+    environ: Mapping[str, str] | None = None,
+    owned_prefix_len: int | None = None,
+    model_endpoint: str | None = None,
+    judge: Any = None,
+    agent_kwargs: Mapping[str, Any] | None = None,
+    extra_secrets: Sequence[str] = (),
+    raw_guard_inputs: Mapping[str, Any] | None = None,
+) -> None:
+    """Guard a live provider agentic command before launch (#914, #1504).
+
+    Enforces two invariants without weakening `assert_no_secrets_in_record` for persisted records:
+    A. Active provider API keys from `environ` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) must never appear
+       anywhere in the raw live command or live inputs (even inside endpoint URLs, judge configs, or kwargs).
+    B. After sanitizing ONLY the intentional live endpoint, judge, and `--agent-kwarg` slots constructed by
+       `run_agentic` (never touching `--harness-args` or any other token), the sanitized command must pass
+       `assert_no_secrets_in_record(sanitized_cmd, environ=environ)`.
+    """
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        sanitize_judge_record,
+        sanitize_url_without_credentials,
+    )
+
+    _assert_no_env_provider_keys(cmd, environ=environ)
+    if raw_guard_inputs is not None:
+        _assert_no_env_provider_keys(raw_guard_inputs, environ=environ)
+
+    tokens = list(cmd)
+    limit = len(tokens) if owned_prefix_len is None else min(max(int(owned_prefix_len), 0), len(tokens))
+
+    live_ep = model_endpoint if isinstance(model_endpoint, str) and model_endpoint else None
+    safe_ep = sanitize_url_without_credentials(live_ep) if live_ep is not None else None
+
+    expected_judge_json = json.dumps(judge, ensure_ascii=False, sort_keys=True) if judge else None
+    sanitized_judge_json = (
+        json.dumps(
+            sanitize_judge_record(judge, extra_secrets=extra_secrets),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        if judge
+        else None
+    )
+
+    expected_agent_kwargs: dict[str, str] = {}
+    if isinstance(agent_kwargs, Mapping) and agent_kwargs:
+        for key, value in agent_kwargs.items():
+            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+            raw_pair = f"{key}={rendered}"
+            sanitized_entry = sanitize_judge_record(
+                {key: value},
+                extra_secrets=extra_secrets,
+                preserve_non_secret_query=True,
+            )
+            sanitized_val = next(iter(sanitized_entry.values()))
+            sanitized_rendered = (
+                json.dumps(sanitized_val, ensure_ascii=False)
+                if isinstance(sanitized_val, (dict, list))
+                else sanitized_val
+            )
+            expected_agent_kwargs[raw_pair] = f"{key}={sanitized_rendered}"
+
+    sanitized_cmd = list(tokens)
+    endpoint_flags = ("--api-url", "--base-url", "--endpoint")
+    judge_flags = ("--judge", "--judge-model-args")
+    idx = 0
+    while idx < limit:
+        tok = sanitized_cmd[idx]
+        if tok in endpoint_flags and idx + 1 < limit:
+            if live_ep is not None and sanitized_cmd[idx + 1] == live_ep and safe_ep is not None:
+                sanitized_cmd[idx + 1] = safe_ep
+            idx += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in endpoint_flags):
+            flag, val = tok.split("=", 1)
+            if live_ep is not None and val == live_ep and safe_ep is not None:
+                sanitized_cmd[idx] = f"{flag}={safe_ep}"
+            idx += 1
+            continue
+        if tok in judge_flags and idx + 1 < limit:
+            val = sanitized_cmd[idx + 1]
+            if sanitized_judge_json is not None and val == expected_judge_json:
+                sanitized_cmd[idx + 1] = sanitized_judge_json
+            elif isinstance(judge, str) and val == judge:
+                sanitized_cmd[idx + 1] = sanitize_judge_record(judge, extra_secrets=extra_secrets)
+            idx += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in judge_flags):
+            flag, val = tok.split("=", 1)
+            if sanitized_judge_json is not None and val == expected_judge_json:
+                sanitized_cmd[idx] = f"{flag}={sanitized_judge_json}"
+            elif isinstance(judge, str) and val == judge:
+                sanitized_cmd[idx] = f"{flag}={sanitize_judge_record(judge, extra_secrets=extra_secrets)}"
+            idx += 1
+            continue
+        if tok == "--agent-kwarg" and idx + 1 < limit:
+            val = sanitized_cmd[idx + 1]
+            if val in expected_agent_kwargs:
+                sanitized_cmd[idx + 1] = expected_agent_kwargs[val]
+            idx += 2
+            continue
+        if tok.startswith("--agent-kwarg="):
+            val = tok.split("=", 1)[1]
+            if val in expected_agent_kwargs:
+                sanitized_cmd[idx] = f"--agent-kwarg={expected_agent_kwargs[val]}"
+            idx += 1
+            continue
+        idx += 1
+
+    assert_no_secrets_in_record(sanitized_cmd, environ=environ, extra_secrets=extra_secrets)
+
+
 def build_normalized_lm_eval_record(
     *,
     raw: Mapping[str, Any],
@@ -604,6 +917,8 @@ def build_normalized_lm_eval_record(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Construct the canonical `normalized.json` dict for one lm-eval execution."""
+    safe_model_args = _sanitize_lm_eval_model_args_base_url(model_args)
+    base_url_secrets = _extract_lm_eval_model_args_base_url_secrets(model_args)
     results = raw.get("results", raw)
     normalized: dict[str, Any] = {
         "lm_eval_version": lm_eval_version,
@@ -612,7 +927,7 @@ def build_normalized_lm_eval_record(
         # The path the harness loaded through is part of the measurement, so the record names it rather than
         # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
         "model_backend": model_backend,
-        "model_args": model_args,
+        "model_args": safe_model_args,
         "prompt_format": prompt_format,
         # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
         # the edit was made from (issue #280).
@@ -663,7 +978,7 @@ def build_normalized_lm_eval_record(
         resp_model = extract_response_model_id(raw)
         if resp_model is not None:
             normalized["response_model"] = resp_model
-        assert_no_secrets_in_record(normalized, environ=env)
+        assert_no_secrets_in_record(normalized, environ=env, extra_secrets=base_url_secrets)
         if api_fail["all_failed"]:
             raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
     if eval_profile is not None:
@@ -791,11 +1106,16 @@ def _raise_lm_eval_subprocess_failure(
     *,
     provider: str | None,
     env: Mapping[str, str] | None,
+    extra_secrets: Sequence[str] = (),
 ) -> None:
     if provider is not None:
         from ..api_provider import classify_api_failures, sanitize_secret_text
 
-        safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
+        safe_stderr = sanitize_secret_text(
+            (getattr(proc, "stderr", "") or "")[-4000:],
+            environ=env,
+            extra_secrets=extra_secrets,
+        )
         api_fail = classify_api_failures(
             stderr=getattr(proc, "stderr", "") or "",
             stdout=getattr(proc, "stdout", "") or "",
@@ -1083,6 +1403,11 @@ def run_lm_eval(
     env = dict(extra_env) if extra_env is not None else None
     if visible_card is not None:
         env = {**(os.environ if env is None else env), "CUDA_VISIBLE_DEVICES": str(visible_card)}
+    base_url_secrets = list(dict.fromkeys([
+        *_extract_lm_eval_model_args_base_url_secrets(model_args),
+        *_extract_lm_eval_model_args_base_url_secrets(effective_model_args or base_model_args),
+    ]))
+    base_argv_model_args_flag_idx = base_argv.index("--model_args")
 
     use_task_checkpoints = bool((task_checkpoints or resume) and (provider is None or resume))
     if not use_task_checkpoints:
@@ -1099,12 +1424,17 @@ def run_lm_eval(
         before = results_files(out_dir)
         logs_before = results_files(out_dir, "samples_*.jsonl")
         if provider is not None:
-            from ..api_provider import assert_no_secrets_in_record
-
-            assert_no_secrets_in_record(cmd, environ=env)
+            _assert_no_provider_secrets_in_live_lm_eval(
+                cmd,
+                environ=env,
+                owned_model_args_flag_idx=3 + base_argv_model_args_flag_idx,
+                extra_secrets=base_url_secrets,
+            )
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
         if proc.returncode != 0:
-            _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+            _raise_lm_eval_subprocess_failure(
+                proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+            )
 
         # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
         written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
@@ -1119,6 +1449,7 @@ def run_lm_eval(
         chosen = latest_record(written)
         with open(chosen, encoding="utf-8") as f:
             raw = json.load(f)
+        _scrub_lm_eval_raw_results_file(chosen, raw)
 
         validate_requested_cap(
             raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
@@ -1205,7 +1536,10 @@ def run_lm_eval(
                     gen_kwargs=canonical_gen_kw,
                     batch_size=batch_size,
                     model_backend=eff_backend,
-                    model_args=effective_model_args or base_model_args,
+                    model_args=_sanitize_lm_eval_model_args_base_url(
+                        effective_model_args or base_model_args,
+                        preserve_non_secret_query=True,
+                    ),
                     device=device,
                     apply_chat_template=(prompt_format == "chat_template"),
                     chat_template_kwargs=effective_ct_kwargs,
@@ -1391,15 +1725,20 @@ def run_lm_eval(
                 "--log_samples",
             ]
             if provider is not None:
-                from ..api_provider import assert_no_secrets_in_record
-
-                assert_no_secrets_in_record(cmd, environ=env)
+                _assert_no_provider_secrets_in_live_lm_eval(
+                    cmd,
+                    environ=env,
+                    owned_model_args_flag_idx=3 + base_argv_model_args_flag_idx,
+                    extra_secrets=base_url_secrets,
+                )
             before = results_files(tdir)
             logs_before = results_files(tdir, "samples_*.jsonl")
             worker_invocations = 1
             proc = _run_managed_subprocess(cmd, env=env)
             if proc.returncode != 0:
-                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+                _raise_lm_eval_subprocess_failure(
+                    proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+                )
             written = [path for path, mtime in results_files(tdir).items() if before.get(path) != mtime]
             if not written:
                 raise FileNotFoundError(
@@ -1408,6 +1747,7 @@ def run_lm_eval(
             chosen = latest_record(written)
             with open(chosen, encoding="utf-8") as f:
                 raw = json.load(f)
+            _scrub_lm_eval_raw_results_file(chosen, raw)
             validate_requested_cap(
                 raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
             )
@@ -1497,9 +1837,12 @@ def run_lm_eval(
                 ],
             }
             if provider is not None:
-                from ..api_provider import assert_no_secrets_in_record
-
-                assert_no_secrets_in_record(worker_spec, environ=env)
+                _assert_no_provider_secrets_in_live_lm_eval(
+                    worker_spec,
+                    environ=env,
+                    owned_model_args_flag_idx=base_argv_model_args_flag_idx,
+                    extra_secrets=base_url_secrets,
+                )
             # Write temporary worker spec in system temp dir (never inside eval/capability/) so SIGKILL cannot
             # leave internal spec JSONs inside publishable run directories (issue #1431).
             with tempfile.NamedTemporaryFile(
@@ -1514,7 +1857,9 @@ def run_lm_eval(
             finally:
                 spec_path.unlink(missing_ok=True)
             if proc.returncode != 0:
-                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+                _raise_lm_eval_subprocess_failure(
+                    proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+                )
 
             # Verify every pending task produced a complete, valid on-disk result (fail-closed).
             for task_name in pending_tasks:
@@ -3530,10 +3875,70 @@ def run_agentic(
         if named_again:
             raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which decides the items the share "
                                "reads and is set by --sample-fraction and --seed (issue #831)")
+    owned_cmd_len = len(cmd)
     if not resume:
         cmd += extra_args or []
 
     import time
+
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
+    judge_secrets = extract_secret_values_from_judge(judge)
+    endpoint_secrets = extract_url_credentials(model_endpoint)
+    agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
+    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
+    persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
+    persisted_agent_kwargs = sanitize_judge_record(
+        agent_kwargs,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
+
+    if provider is not None:
+        from ..api_provider import (
+            classify_api_failures,
+            evalscope_uses_judge,
+            extract_response_model_id,
+        )
+
+        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
+        launch_env = dict(provider_env) if provider_env is not None else None
+        api_key_read_as = api_key_read_as_override
+        _assert_no_provider_secrets_in_live_command(
+            cmd,
+            environ=launch_env,
+            owned_prefix_len=owned_cmd_len,
+            model_endpoint=model_endpoint,
+            judge=judge,
+            agent_kwargs=agent_kwargs,
+            extra_secrets=extra_secrets,
+            raw_guard_inputs={
+                "model_endpoint": model_endpoint,
+                "judge": judge,
+                "agent_kwargs": agent_kwargs,
+                "extra_args": list(extra_args or ()),
+            },
+        )
+        if resume and extra_args:
+            assert_no_secrets_in_record(list(extra_args), environ=launch_env, extra_secrets=extra_secrets)
+    elif runner == "harbor":
+        launch_env, api_key_read_as = harbor_environment()
+    else:
+        launch_env, api_key_read_as = None, None
 
     # Each call that runs a Harbor job is written down before harbor starts and again when it ends, however it ends:
     # an interrupted call writes no record, and its time is still part of the job's (issue #905).
@@ -3590,48 +3995,6 @@ def run_agentic(
                 seen_top.add(candidate)
                 dirs_found.append(candidate)
         return dirs_found
-    from ..api_provider import (
-        assert_no_secrets_in_record,
-        extract_secret_values_from_judge,
-        extract_url_credentials,
-        sanitize_judge_record,
-        sanitize_secret_text,
-        sanitize_url_without_credentials,
-    )
-
-    judge_secrets = extract_secret_values_from_judge(judge)
-    endpoint_secrets = extract_url_credentials(model_endpoint)
-    agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
-    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
-    persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
-    persisted_agent_kwargs = sanitize_judge_record(
-        agent_kwargs,
-        extra_secrets=extra_secrets,
-        preserve_non_secret_query=True,
-    )
-    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
-
-    if provider is not None:
-        from ..api_provider import (
-            classify_api_failures,
-            evalscope_uses_judge,
-            extract_response_model_id,
-        )
-
-        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
-            raise RuntimeError(
-                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
-                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
-                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
-                "credentials (issue #914)"
-            )
-        launch_env = dict(provider_env) if provider_env is not None else None
-        api_key_read_as = api_key_read_as_override
-        assert_no_secrets_in_record(cmd, environ=launch_env)
-    elif runner == "harbor":
-        launch_env, api_key_read_as = harbor_environment()
-    else:
-        launch_env, api_key_read_as = None, None
     launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
     from ..manifest import write_json
 
@@ -3665,7 +4028,15 @@ def run_agentic(
                 repeat_cmd = list(cmd)
                 repeat_cmd[work_dir_idx] = str(repeat_work_dir)
                 if provider is not None:
-                    assert_no_secrets_in_record(repeat_cmd, environ=launch_env)
+                    _assert_no_provider_secrets_in_live_command(
+                        repeat_cmd,
+                        environ=launch_env,
+                        owned_prefix_len=owned_cmd_len,
+                        model_endpoint=model_endpoint,
+                        judge=judge,
+                        agent_kwargs=agent_kwargs,
+                        extra_secrets=extra_secrets,
+                    )
                 rep_started = time.monotonic()
                 removed_malformed: list[Path] = []
                 try:

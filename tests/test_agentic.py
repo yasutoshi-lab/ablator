@@ -2412,3 +2412,420 @@ def test_run_agentic_scrubbing_isolated_to_current_job(monkeypatch, tmp_path: Pa
     assert "[REDACTED]" in top_es_cfg
     assert (old_es / "configs" / "task_config.yaml").read_text(encoding="utf-8") == old_es_yaml_raw
     assert (old_es / "configs" / "extra.json").read_text(encoding="utf-8") == old_es_json_raw
+
+
+def test_provider_live_credential_urls_allowed_while_forbidding_env_keys_and_harness_arg_secrets(
+    monkeypatch,
+    tmp_path: Path,
+):
+    """Issue #1504 round 14: --provider runs allow credential-bearing endpoint/judge/agent-kwarg URLs
+    in live harness commands while keeping persisted records & retained configs secret-free and still
+    refusing provider env API keys anywhere and unauthorized secrets in --harness-args before launch."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    monkeypatch.setattr(
+        cap_mod,
+        "command_version",
+        lambda name: {"version": "1.0.0", "command": name, "read_from": "test"},
+    )
+
+    env_key = "sk-proj-providerenvsecret1234"
+    provider_env = {"OPENAI_API_KEY": env_key}
+    live_ep = "https://epuser:eppass123@proxy.example.com/v1?api_key=epqsec123&tenant=acme"
+    safe_ep = "https://proxy.example.com/v1"
+    live_judge_url = "https://juser:jpass123@judge.example.com/v1?api_key=jqsec123&mode=strict"
+    safe_judge_url = "https://judge.example.com/v1"
+    judge_api_key = "judge-custom-key-9999"
+    live_judge = {"models": [{"model_id": "judge-m", "api_url": live_judge_url, "api_key": judge_api_key}]}
+    kw_proxy_url = "https://kuser:kpass123@kw-proxy.example.com/v1?token=kqsec123&org=acme"
+    kw_api_key = "kw-custom-key-8888"
+    all_secrets = (
+        env_key,
+        "epuser",
+        "eppass123",
+        "epqsec123",
+        "juser",
+        "jpass123",
+        "jqsec123",
+        judge_api_key,
+        "kuser",
+        "kpass123",
+        "kqsec123",
+        kw_api_key,
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_harness(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd[0] == "evalscope":
+            work = Path(cmd[cmd.index("--work-dir") + 1])
+            model_id = cmd[cmd.index("--model") + 1]
+            api_url = cmd[cmd.index("--api-url") + 1]
+            judge_raw = json.loads(cmd[cmd.index("--judge") + 1])
+            run_sub = work / "20261227_100000"
+            (run_sub / "configs").mkdir(parents=True, exist_ok=True)
+            (run_sub / "configs" / "task_config.yaml").write_text(
+                yaml.safe_dump({"eval_type": "openai_api", "api_url": api_url, "judge": judge_raw}, sort_keys=False),
+                encoding="utf-8",
+            )
+            rep_dir = run_sub / "reports" / model_id
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / "aa_lcr.json").write_text(
+                json.dumps({"score": 0.75, "metrics": [{"name": "acc", "score": 0.75}]}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "harbor":
+            jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
+            job = jobs / "2026-12-27__10-00-00"
+            t0 = job / "task_0__trial1"
+            t0.mkdir(parents=True, exist_ok=True)
+            model_id = cmd[cmd.index("--model") + 1]
+            base_url = cmd[cmd.index("--base-url") + 1]
+            parsed_kw = {}
+            for i, tok in enumerate(cmd):
+                if tok == "--agent-kwarg" and i + 1 < len(cmd):
+                    k, v = cmd[i + 1].split("=", 1)
+                    parsed_kw[k] = cap_mod.harbor_kwarg_value(v)
+            (job / "config.json").write_text(
+                json.dumps({
+                    "job_name": job.name,
+                    "n_samples": 1,
+                    "n_concurrent_trials": 1,
+                    "datasets": [{"name": cap_mod.TERMINAL_BENCH["dataset"]}],
+                    "environment": {"type": "docker"},
+                    "agents": [{
+                        "name": "terminus-2",
+                        "model_name": model_id,
+                        "base_url": base_url,
+                        "model_api_format": "openai_chat_completions",
+                        "kwargs": parsed_kw,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            (job / "result.json").write_text(
+                json.dumps({
+                    "n_total_trials": 1,
+                    "note": f"called {base_url}",
+                    "stats": {"evals": {"tb": {"n_trials": 1, "metrics": [{"pass": 1.0}]}}},
+                }),
+                encoding="utf-8",
+            )
+            (t0 / "config.json").write_text(
+                json.dumps({"agent": {"name": "terminus-2", "base_url": base_url, "kwargs": parsed_kw}}),
+                encoding="utf-8",
+            )
+            (t0 / "result.json").write_text(
+                json.dumps({
+                    "trial_name": "task_0__trial1",
+                    "task_name": "task_0",
+                    "reward_valid": True,
+                    "verifier_result": {"rewards": {"pass": 1}},
+                    "config": {"agent": {"base_url": base_url, "kwargs": parsed_kw}},
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _assert_zero_secrets(blob: str, label: str) -> None:
+        for secret in all_secrets:
+            assert secret not in blob, f"{secret!r} leaked into {label}"
+
+    # 1a. EvalScope single run & --repeats 2 with authenticated endpoint + authenticated judge.
+    for repeats_val in (None, 2):
+        es_out = tmp_path / f"es_rep_{repeats_val or 1}"
+        before = len(seen_cmds)
+        res = cap_mod.run_agentic(
+            "evalscope",
+            live_ep,
+            es_out,
+            tasks=["aa_lcr"],
+            model_name="gpt-4o-2024-11-20",
+            judge=live_judge,
+            provider="openai",
+            provider_env=provider_env,
+            repeats=repeats_val,
+            run=fake_harness,
+        )
+        new_cmds = seen_cmds[before:]
+        assert len(new_cmds) == (repeats_val or 1)
+        for launched_cmd in new_cmds:
+            assert launched_cmd[launched_cmd.index("--api-url") + 1] == live_ep
+            assert json.loads(launched_cmd[launched_cmd.index("--judge") + 1]) == live_judge
+        assert res["model_endpoint"] == safe_ep
+        assert res["judge"] == {"models": [{"model_id": "judge-m", "api_url": safe_judge_url, "api_key": "[REDACTED]"}]}
+        _assert_zero_secrets(json.dumps(res), f"evalscope result repeats={repeats_val}")
+        for cfg_file in sorted(es_out.rglob("*.yaml")) + sorted(es_out.rglob("*.json")):
+            blob = cfg_file.read_text(encoding="utf-8")
+            _assert_zero_secrets(blob, str(cfg_file))
+            if cfg_file.name == "task_config.yaml":
+                loaded_cfg = yaml.safe_load(blob)
+                assert loaded_cfg["api_url"] == "https://proxy.example.com/v1?tenant=acme"
+                assert loaded_cfg["judge"]["models"][0]["api_url"] == "https://judge.example.com/v1?mode=strict"
+                assert loaded_cfg["judge"]["models"][0]["api_key"] == "[REDACTED]"
+
+    # 1b. Harbor with authenticated endpoint + credential-bearing --agent-kwarg.
+    hb_out = tmp_path / "hb_provider"
+    hb_res = cap_mod.run_agentic(
+        "harbor",
+        live_ep,
+        hb_out,
+        tasks=["terminal_bench"],
+        model_name="gpt-4o-2024-11-20",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=1,
+        agent_kwargs={"proxy_url": kw_proxy_url, "api_key": kw_api_key, "temperature": "0.0"},
+        provider="openai",
+        provider_env=provider_env,
+        api_format="openai_chat_completions",
+        run=fake_harness,
+    )
+    hb_cmd = seen_cmds[-1]
+    assert hb_cmd[hb_cmd.index("--base-url") + 1] == live_ep
+    kw_pairs = [hb_cmd[i + 1] for i, tok in enumerate(hb_cmd) if tok == "--agent-kwarg"]
+    assert f"proxy_url={kw_proxy_url}" in kw_pairs
+    assert f"api_key={kw_api_key}" in kw_pairs
+    assert hb_res["model_endpoint"] == safe_ep
+    assert hb_res["agent_kwargs"] == {
+        "proxy_url": "https://kw-proxy.example.com/v1?org=acme",
+        "api_key": "[REDACTED]",
+        "temperature": "0.0",
+    }
+    _assert_zero_secrets(json.dumps(hb_res), "harbor result")
+    for artifact in sorted(hb_out.rglob("*.json")):
+        _assert_zero_secrets(artifact.read_text(encoding="utf-8"), str(artifact))
+    hb_job_cfg = json.loads((hb_out / "2026-12-27__10-00-00" / "config.json").read_text(encoding="utf-8"))
+    assert hb_job_cfg["agents"][0]["base_url"] == "https://proxy.example.com/v1?tenant=acme"
+    assert hb_job_cfg["agents"][0]["kwargs"]["proxy_url"] == "https://kw-proxy.example.com/v1?org=acme"
+    assert hb_job_cfg["agents"][0]["kwargs"]["api_key"] == "[REDACTED]"
+
+    # 1c. CLI cmd_agentic passes live provider endpoint + judge URL through while persisting zero credentials.
+    cli_run = tmp_path / "cli_provider_run"
+    init_manifest(cli_run, model="Qwen/Qwen3-8B", config="agentic")
+    cfg_root = tmp_path / "cli_configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "capability:\n"
+        "  long_context:\n    enabled: true\n    judge_model: judge-m\n    max_context: 8192\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", env_key)
+    monkeypatch.setattr(cap_mod.subprocess, "run", fake_harness)
+    cli_before = len(seen_cmds)
+    rc_cli = main([
+        "agentic",
+        "--runner", "evalscope",
+        "--provider", "openai",
+        "--model", "gpt-4o-2024-11-20",
+        "--run-dir", str(cli_run),
+        "--config-root", str(cfg_root),
+        "--tasks", "aa_lcr",
+        "--endpoint", live_ep,
+        "--judge-api-url", live_judge_url,
+    ])
+    assert rc_cli == 0
+    assert len(seen_cmds) == cli_before + 1
+    cli_cmd = seen_cmds[-1]
+    assert cli_cmd[cli_cmd.index("--api-url") + 1] == live_ep
+    assert json.loads(cli_cmd[cli_cmd.index("--judge") + 1])["models"][0]["api_url"] == live_judge_url
+    for artifact in [
+        cli_run / "manifest.yaml",
+        *sorted((cli_run / "agentic").rglob("*.json")),
+        *sorted((cli_run / "agentic").rglob("*.yaml")),
+    ]:
+        _assert_zero_secrets(artifact.read_text(encoding="utf-8"), str(artifact))
+
+    # 2. OPENAI_API_KEY in model_endpoint, judge, agent_kwargs, or extra_args MUST be rejected before launch.
+    reject_calls = 0
+
+    def must_not_run(cmd, **kwargs):
+        nonlocal reject_calls
+        reject_calls += 1
+        raise AssertionError(f"harness must not launch on secret leak: {cmd}")
+
+    env_key_cases = [
+        ("evalscope", f"https://u:{env_key}@proxy.example.com/v1", live_judge, None, None),
+        ("evalscope", f"https://proxy.example.com/v1?api_key={env_key.replace('-', '%2D')}", live_judge, None, None),
+        (
+            "evalscope",
+            live_ep,
+            {"models": [{"model_id": "judge-m", "api_url": safe_judge_url, "api_key": env_key}]},
+            None,
+            None,
+        ),
+        ("evalscope", live_ep, live_judge, None, ["--extra-note", env_key]),
+        ("harbor", live_ep, None, {"api_key": env_key}, None),
+    ]
+    for idx, (runner_name, ep, jdg, akw, xtra) in enumerate(env_key_cases):
+        bad_dir = tmp_path / f"reject_env_{idx}"
+        kwargs_call: dict[str, object] = dict(
+            tasks=["terminal_bench"] if runner_name == "harbor" else ["aa_lcr"],
+            model_name="gpt-4o-2024-11-20",
+            provider="openai",
+            provider_env=provider_env,
+            extra_args=xtra,
+            run=must_not_run,
+        )
+        if runner_name == "harbor":
+            kwargs_call.update(
+                agent={"name": "terminus-2"},
+                environment={"type": "docker"},
+                agent_kwargs=akw,
+                api_format="openai_chat_completions",
+            )
+        else:
+            kwargs_call["judge"] = jdg
+        with pytest.raises(RuntimeError, match="API key leaked"):
+            cap_mod.run_agentic(runner_name, ep, bad_dir, **kwargs_call)
+        if runner_name == "harbor":
+            assert not (bad_dir / "harbor_sessions.json").exists()
+    assert reject_calls == 0
+
+    # 3. Unauthorized credential URL, sk-... token, or leaked secret in extra_args MUST be rejected before launch.
+    extra_arg_cases = [
+        (["--other-url", "https://u:pw@other.example.com/v1"], "URL credentials detected"),
+        (["--other-token", "sk-ant-unauthorized1234567890"], "secret token pattern detected"),
+        (["--leaked-judge-key", judge_api_key], "API key leaked"),
+        (["--agent-kwarg", "api_key=sk-unauthorized1234567890"], "secret token pattern detected"),
+    ]
+    for idx, (bad_extra, match_err) in enumerate(extra_arg_cases):
+        with pytest.raises(RuntimeError, match=match_err):
+            cap_mod.run_agentic(
+                "evalscope",
+                live_ep,
+                tmp_path / f"reject_extra_{idx}",
+                tasks=["aa_lcr"],
+                model_name="gpt-4o-2024-11-20",
+                judge=live_judge,
+                extra_args=bad_extra,
+                provider="openai",
+                provider_env=provider_env,
+                run=must_not_run,
+            )
+    assert reject_calls == 0
+
+
+def test_provider_lm_eval_live_base_url_credentials_guarded_and_sanitized(monkeypatch, tmp_path: Path):
+    """Issue #1504 round 14: lm-eval provider guard allows credential-bearing base_url in owned model_args
+    while rejecting env API keys / unauthorized secrets and sanitizing persisted normalized & raw outputs."""
+    import json
+
+    from ablator.evaluate import capability as cap_mod
+
+    env_key = "sk-proj-lmevalenvsecret1234"
+    env = {"OPENAI_API_KEY": env_key}
+    live_base_url = "https://lmuser:lmpass123@proxy.example.com/v1/chat/completions?api_key=lmqsec123&tenant=acme"
+    safe_base_url = "https://proxy.example.com/v1/chat/completions"
+    json_ma = json.dumps({"model": "gpt-4o-2024-11-20", "base_url": live_base_url}, sort_keys=True)
+    kv_ma = f"model=gpt-4o-2024-11-20,base_url={live_base_url}"
+
+    # 1. Unit checks for _assert_no_provider_secrets_in_live_lm_eval on CLI cmd and worker_spec.
+    for ma in (json_ma, kv_ma):
+        cmd = ["python", "-m", "lm_eval", "--model", "openai-chat-completions", "--model_args", ma, "--tasks", "gsm8k"]
+        cap_mod._assert_no_provider_secrets_in_live_lm_eval(
+            cmd, environ=env, owned_model_args_flag_idx=5,
+        )
+        worker_spec = {
+            "model_args": ma,
+            "effective_model_args": ma,
+            "lm_eval_base_argv": ["--model", "openai-chat-completions", "--model_args", ma],
+        }
+        cap_mod._assert_no_provider_secrets_in_live_lm_eval(
+            worker_spec, environ=env, owned_model_args_flag_idx=2,
+        )
+
+    # Env key in base_url, unauthorized credential URL in extra_args, or non-base_url secret in model_args all fail.
+    bad_env_ma = json.dumps({"model": "gpt-4o-2024-11-20", "base_url": f"https://u:{env_key}@proxy.example.com/v1"})
+    with pytest.raises(RuntimeError, match="API key leaked"):
+        cap_mod._assert_no_provider_secrets_in_live_lm_eval(
+            ["python", "-m", "lm_eval", "--model", "openai-chat-completions", "--model_args", bad_env_ma],
+            environ=env,
+            owned_model_args_flag_idx=5,
+        )
+    with pytest.raises(RuntimeError, match="URL credentials detected"):
+        cap_mod._assert_no_provider_secrets_in_live_lm_eval(
+            [
+                "python", "-m", "lm_eval", "--model", "openai-chat-completions", "--model_args", json_ma,
+                "--extra_url", "https://u:pw@other.example.com/v1",
+            ],
+            environ=env,
+            owned_model_args_flag_idx=5,
+        )
+    bad_other_key_ma = json.dumps({
+        "model": "gpt-4o-2024-11-20",
+        "base_url": live_base_url,
+        "api_key": "sk-unauthorized1234567890",
+    })
+    with pytest.raises(RuntimeError, match="secret token pattern detected"):
+        cap_mod._assert_no_provider_secrets_in_live_lm_eval(
+            ["python", "-m", "lm_eval", "--model", "openai-chat-completions", "--model_args", bad_other_key_ma],
+            environ=env,
+            owned_model_args_flag_idx=5,
+        )
+
+    # 2. run_lm_eval forwards live base_url to subprocess, sanitizes normalized.json + raw results, and redacts failures.
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    seen_lm_cmds: list[list[str]] = []
+    mode = {"rc": 0}
+
+    def fake_lm_eval(cmd, **kwargs):
+        seen_lm_cmds.append(list(cmd))
+        ma_seen = cmd[cmd.index("--model_args") + 1]
+        if mode["rc"] != 0:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr=f"failed calling {live_base_url} with key {env_key}",
+            )
+        out_path = Path(cmd[cmd.index("--output_path") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        (out_path.parent / "lm_eval_results_2026-12-27T00-00-00.json").write_text(
+            json.dumps({
+                "results": {"gsm8k_cot": {"exact_match,strict-match": 0.9}},
+                "config": {"model": "openai-chat-completions", "model_args": ma_seen},
+                "response_model": "gpt-4o-2024-11-20",
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cap_mod.subprocess, "run", fake_lm_eval)
+    out_dir = tmp_path / "lm_eval_provider"
+    norm = cap_mod.run_lm_eval(
+        "gpt-4o-2024-11-20",
+        out_dir,
+        tasks=["gsm8k_cot"],
+        model_args=json_ma,
+        model_backend="openai-chat-completions",
+        extra_env=env,
+        apply_chat_template=True,
+        provider="openai",
+    )
+    assert json.loads(seen_lm_cmds[-1][seen_lm_cmds[-1].index("--model_args") + 1])["base_url"] == live_base_url
+    assert json.loads(norm["model_args"])["base_url"] == safe_base_url
+    for artifact in sorted(out_dir.rglob("*.json")):
+        blob = artifact.read_text(encoding="utf-8")
+        for secret in (env_key, "lmuser", "lmpass123", "lmqsec123"):
+            assert secret not in blob, f"{secret!r} leaked into {artifact}"
+
+    mode["rc"] = 1
+    with pytest.raises(RuntimeError) as exc_info:
+        cap_mod.run_lm_eval(
+            "gpt-4o-2024-11-20",
+            tmp_path / "lm_eval_provider_fail",
+            tasks=["gsm8k_cot"],
+            model_args=json_ma,
+            model_backend="openai-chat-completions",
+            extra_env=env,
+            apply_chat_template=True,
+            provider="openai",
+        )
+    err_msg = str(exc_info.value)
+    for secret in (env_key, "lmuser", "lmpass123", "lmqsec123"):
+        assert secret not in err_msg

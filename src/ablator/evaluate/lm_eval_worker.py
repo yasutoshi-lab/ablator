@@ -427,6 +427,7 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         pass
 
     from .capability import (
+        _sanitize_lm_eval_model_args_base_url,
         build_normalized_lm_eval_record,
         latest_record,
         results_files,
@@ -479,9 +480,10 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         tracker = EvaluationTracker(**tracker_kwargs)
 
         resolved_tasks = _resolve_single_task_spec(task_name, task_manager)
+        safe_model_args = _sanitize_lm_eval_model_args_base_url(cfg.model_args)
         eval_kwargs: dict[str, Any] = dict(
             model=lm,
-            model_args=cfg.model_args,
+            model_args=safe_model_args,
             tasks=resolved_tasks,
             num_fewshot=cfg.num_fewshot,
             batch_size=cfg.batch_size,
@@ -536,7 +538,7 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         # given a pre-initialized LM object; keeping `cfg.model` preserves schema parity with `python -m lm_eval`).
         results.setdefault("config", {})
         results["config"]["model"] = cfg.model
-        results["config"]["model_args"] = cfg.model_args
+        results["config"]["model_args"] = safe_model_args
         if hasattr(tracker, "general_config_tracker"):
             tracker.general_config_tracker.model_source = cfg.model
 

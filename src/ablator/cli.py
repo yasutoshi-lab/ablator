@@ -23911,16 +23911,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         safe_endpoint = sanitize_url_without_credentials(live_endpoint)
     else:
         safe_endpoint = sanitize_url_without_credentials(endpoint_arg)
-        # Commercial API --provider runs keep credentials strictly in environment variables (never in CLI argv);
-        # local/custom server endpoints keep the live URL for the harness while persisted records store the
-        # credential-free URL (issues #914, #1259, #1504).
-        live_endpoint = safe_endpoint if provider_spec is not None else str(endpoint_arg).strip()
+        # Keep the live URL for the harness while persisted records store the credential-free URL;
+        # active provider API keys from the environment are still refused before launch (#914, #1259, #1504).
+        live_endpoint = str(endpoint_arg).strip()
     args.endpoint = safe_endpoint
 
     judge_api_url_arg = getattr(args, "judge_api_url", None)
     if judge_api_url_arg:
         safe_judge_api_url = sanitize_url_without_credentials(judge_api_url_arg)
-        live_judge_api_url = safe_judge_api_url if provider_spec is not None else str(judge_api_url_arg).strip()
+        live_judge_api_url = str(judge_api_url_arg).strip()
         args.judge_api_url = safe_judge_api_url
     else:
         safe_judge_api_url = None
