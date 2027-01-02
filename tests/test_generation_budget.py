@@ -62,7 +62,8 @@ def test_the_wider_probe_cap_stays_inside_the_context():
     tight = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=300))
     assert gb.wider_probe_cap(256, tight, tokenizer, ["a b c"])[0] is None
     roomy = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1 << 20))
-    assert gb.wider_probe_cap(2048, roomy, tokenizer, ["a"])[0] == gb.PROBE_CAP_CEILING
+    assert gb.wider_probe_cap(2048, roomy, tokenizer, ["a"])[0] == 8192
+    assert gb.wider_probe_cap(gb.PROBE_CAP_CEILING // 2, roomy, tokenizer, ["a"])[0] == gb.PROBE_CAP_CEILING
 
 
 def test_a_named_budget_is_the_one_read():
@@ -386,13 +387,63 @@ def test_effort_level_default_max_new_tokens_table_and_overrides():
     assert budget_for_effort("xhigh", default_budget=512, use_effort_default=True) == 512
     assert budget_for_effort("xhigh", budgets_by_effort={"xhigh": 2048}, default_budget=512, use_effort_default=True) == 2048
 
-    # 5. wider_probe_cap stays bounded by PROBE_CAP_CEILING (4096) for high budgets
+    # 5. wider_probe_cap accommodates all EFFORT_DEFAULT_BUDGETS up to PROBE_CAP_CEILING and stops at/above ceiling
+    # (issue #1520).
     from types import SimpleNamespace
 
+    assert gb.PROBE_CAP_CEILING >= max(gb.EFFORT_DEFAULT_BUDGETS.values()) * 2
     rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=32768, rope_theta=1e4))
-    for high_cap in (4096, 8192, 12288, 16384):
-        wider, reason = gb.wider_probe_cap(high_cap, rotary, _Tokenizer(None), ["a"])
+    for cap, expected_wider in ((4096, 16384), (8192, 32768), (12288, 32768), (16384, 32768)):
+        wider, reason = gb.wider_probe_cap(cap, rotary, _Tokenizer(None), ["a"])
+        assert wider == expected_wider and wider > cap and wider <= gb.PROBE_CAP_CEILING and reason == ""
+    for ceiling_or_above in (gb.PROBE_CAP_CEILING, gb.PROBE_CAP_CEILING * 2):
+        wider, reason = gb.wider_probe_cap(ceiling_or_above, rotary, _Tokenizer(None), ["a"])
         assert wider is None and str(gb.PROBE_CAP_CEILING) in reason
+
+
+def test_wider_probe_cap_accommodates_reasoning_budgets_and_respects_context():
+    """Issue #1520 (Defect 2): PROBE_CAP_CEILING must not disable wider_probe_cap for #1382 reasoning defaults,
+    while still respecting fixed/server context limits and returning None at/above the ceiling."""
+    from types import SimpleNamespace
+    from ablator.cli import build_parser
+
+    class _WordTokenizer:
+        chat_template = None
+
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [0] * len(text.split())}
+
+    tok = _WordTokenizer()
+    fixed_64k = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=65536))
+    fixed_128k = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=131072))
+    fixed_tight = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=16400))
+
+    # Every effort default gets a strictly wider probe cap when model context has room.
+    assert gb.wider_probe_cap(4096, fixed_64k, tok, ["a b c d"]) == (16384, "")
+    assert gb.wider_probe_cap(8192, fixed_64k, tok, ["a b c d"]) == (32768, "")
+    assert gb.wider_probe_cap(12288, fixed_64k, tok, ["a b c d"]) == (32768, "")
+    assert gb.wider_probe_cap(16384, fixed_128k, tok, ["a b c d"]) == (32768, "")
+
+    # Context window minus longest prompt still bounds the wider cap (both fixed-table and server_context).
+    assert gb.wider_probe_cap(8192, fixed_tight, tok, ["a b c d"]) == (16400 - 4, "")
+    assert gb.wider_probe_cap(8192, fixed_128k, tok, ["a b c d"], server_context=20000) == (20000 - 4, "")
+
+    # No room left in context (context - longest_prompt <= cap) returns (None, reason).
+    wider_no_room, why_no_room = gb.wider_probe_cap(16384, fixed_tight, tok, ["a " * 20])
+    assert wider_no_room is None and "16400" in why_no_room
+    wider_srv_tight, why_srv = gb.wider_probe_cap(8192, fixed_128k, tok, ["a " * 20], server_context=8200)
+    assert wider_srv_tight is None and "8200" in why_srv
+
+    # Cap at or above PROBE_CAP_CEILING returns (None, reason).
+    wider_at_ceil, why_ceil = gb.wider_probe_cap(gb.PROBE_CAP_CEILING, fixed_128k, tok, ["a"])
+    assert wider_at_ceil is None and str(gb.PROBE_CAP_CEILING) in why_ceil
+
+    # CLI help text reflects the raised PROBE_CAP_CEILING rather than stale 4096.
+    parser = build_parser()
+    subparsers_action = next(a for a in parser._actions if getattr(a, "choices", None) and "extract" in a.choices)
+    extract_parser = subparsers_action.choices["extract"]
+    probe_action = next(a for a in extract_parser._actions if "--probe-budget-tokens" in a.option_strings)
+    assert str(gb.PROBE_CAP_CEILING) in (probe_action.help or "")
 
 
 def test_reproduce_preserves_legacy_extract_n_contrast_and_budget():

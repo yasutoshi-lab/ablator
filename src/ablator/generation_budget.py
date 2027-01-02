@@ -327,9 +327,11 @@ def run_budget(named: int | None, manifest: dict[str, Any], tokenizer) -> tuple[
     return extract_budget(None, tokenizer)
 
 
-# The widest cap the budget probe is read under once more when its generations reached the cap (issue #611): four
-# times the thinking budget, so a remeasure stays one generation pass the run can afford.
-PROBE_CAP_CEILING = 4096
+# The widest cap the budget probe is read under once more when its generations reached the cap (issue #611, #1520):
+# at least twice the largest effort-default budget (`EFFORT_DEFAULT_BUDGETS["xhigh"] = 16384` -> 32768), so every
+# reasoning effort level can be remeasured under a wider cap while staying inside one affordable pass and the
+# model/server context window.
+PROBE_CAP_CEILING = max(32768, max(EFFORT_DEFAULT_BUDGETS.values()) * 2)
 
 
 def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str],
