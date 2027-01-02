@@ -1559,10 +1559,25 @@ def test_precomputed_phase1_resume_two_stage_gates_and_resident_mismatch(
     monkeypatch.setattr(StrengthSearch, "read_base_first", _spy_rbf)
     assert cli.main([*flags, "--resume"]) == 0
     assert rbf_calls == [True]
+    br_resumed = manifest_mod.load(run_dir)["edit"]["base_reading"]
+    assert br_resumed["served"]["values"] > 0
+    assert br_resumed["served"]["generations"] == 0
+
+    # Partial-recompute Phase 1 resume (--batch-size changed): capability generations populate
+    # `readings.generations` while degeneration stays only in `readings.values`; both must serve cleanly.
+    store = cp_mod.EditCheckpointStore(run_dir)
+    store.clear_post_phase1_checkpoints()
+    store.save_phase("1", p1_payload)
+    alt_bs = 2 if p1_payload.get("batch_size") != 2 else 1
+    rbf_calls.clear()
+    assert cli.main([*flags, "--batch-size", str(alt_bs), "--resume"]) == 0
+    assert rbf_calls == [True]
+    br_partial = manifest_mod.load(run_dir)["edit"]["base_reading"]
+    assert br_partial["served"]["generations"] > 0
+    assert br_partial["served"]["values"] > 0
 
     # Legacy/incomplete Phase 1 checkpoint missing capability_refs and base_degeneration_reference
     # cleanly re-measures Phase 1 on resume instead of crashing with BaseNotRead.
-    store = cp_mod.EditCheckpointStore(run_dir)
     store.clear_post_phase1_checkpoints()
     legacy_p1 = dict(p1_payload)
     legacy_p1["base_readings_values"] = [
@@ -1573,6 +1588,9 @@ def test_precomputed_phase1_resume_two_stage_gates_and_resident_mismatch(
     rbf_calls.clear()
     assert cli.main([*flags, "--resume"]) == 0
     assert rbf_calls == [True, False]
+    br_remeasured = manifest_mod.load(run_dir)["edit"]["base_reading"]
+    assert br_remeasured["served"]["generations"] > 0
+    assert br_remeasured["served"]["values"] > 0
 
     # Phase 1 saved with --base-reading resident refuses cleanly when resumed under --base-reading precomputed.
     res_dir = tmp_path / "run-resident-to-precomputed"

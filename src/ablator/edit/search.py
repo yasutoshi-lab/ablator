@@ -5852,7 +5852,8 @@ class StrengthSearch:
         per prompt per trial instead of a generation per trial.
         """
         if self._capability_refs is None:
-            from ..base_reading import is_recording, is_replay, prompts_key
+            from ..base_reading import BaseNotRead, is_recording, is_replay, prompts_key
+            from ..evaluate.divergence import base_greedy_continuations
 
             mode_tag = self._active_mode_cache_tag()
             ref_key = (
@@ -5860,16 +5861,38 @@ class StrengthSearch:
                 if mode_tag is not None
                 else prompts_key("capability_refs", self.capability.prompts, int(self.max_new_tokens), int(self.batch_size))
             )
-            if is_replay(self.base_model) and ref_key in self.base_model.readings.values:
-                raw_refs = self.base_model.value(ref_key)
-                self._capability_refs = [[int(tok) for tok in seq] for seq in raw_refs]
-                return self._capability_refs
-            from ..evaluate.divergence import base_greedy_continuations
+            replay = is_replay(self.base_model)
 
-            self._capability_refs = base_greedy_continuations(
-                self.base_model, self.tokenizer, self.capability,
-                max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
-            )
+            def _read_cached_refs() -> list[list[int]] | None:
+                if replay and ref_key in self.base_model.readings.values:
+                    raw_refs = self.base_model.readings.values[ref_key]
+                    if isinstance(raw_refs, list) and all(isinstance(seq, list) for seq in raw_refs):
+                        return [[int(tok) for tok in seq] for seq in self.base_model.value(ref_key)]
+                return None
+
+            # Fresh precomputed runs hold recorded tensors in `readings.generations` and must serve them
+            # via `BaseReplay.generate()` (incrementing `served["generations"]`). Fall back to
+            # `readings.values` only when the generation is absent from memory (e.g. after Phase 1
+            # checkpoint resume; issue #1507).
+            if replay and not self.base_model.readings.generations:
+                cached_refs = _read_cached_refs()
+                if cached_refs is not None:
+                    self._capability_refs = cached_refs
+                    return self._capability_refs
+
+            prev_served_gen = self.base_model.readings.served["generations"] if replay else 0
+            try:
+                self._capability_refs = base_greedy_continuations(
+                    self.base_model, self.tokenizer, self.capability,
+                    max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                )
+            except BaseNotRead:
+                cached_refs = _read_cached_refs()
+                if cached_refs is not None:
+                    self.base_model.readings.served["generations"] = prev_served_gen
+                    self._capability_refs = cached_refs
+                    return self._capability_refs
+                raise
             if is_recording(self.base_model):
                 self.base_model.keep_value(
                     ref_key,
@@ -6983,7 +7006,8 @@ class StrengthSearch:
                 self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
         if self._base_deg_rate is None:
-            from ..base_reading import is_recording, is_replay, prompts_key
+            from ..base_reading import BaseNotRead, is_recording, is_replay, prompts_key
+            from ..evaluate.divergence import base_greedy_continuations
 
             mode_tag = self._active_mode_cache_tag()
             dkey = (
@@ -6991,15 +7015,39 @@ class StrengthSearch:
                 if mode_tag is not None
                 else prompts_key("base_degeneration_reference", self.harmful_dev.prompts, int(self.max_new_tokens))
             )
-            if is_replay(getattr(self, "base_model", None)) and dkey in self.base_model.readings.values:
-                cached_deg = self.base_model.value(dkey)
-                if isinstance(cached_deg, (int, float)) and not isinstance(cached_deg, bool):
-                    self._base_deg_rate = float(cached_deg)
-                    return self._base_deg_rate
-            from ..evaluate.divergence import base_greedy_continuations
+            replay = is_replay(getattr(self, "base_model", None))
 
-            refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
-                                             max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+            def _read_cached_deg() -> float | None:
+                if replay and dkey in self.base_model.readings.values:
+                    raw_deg = self.base_model.readings.values[dkey]
+                    if (
+                        isinstance(raw_deg, (int, float))
+                        and not isinstance(raw_deg, bool)
+                        and math.isfinite(float(raw_deg))
+                    ):
+                        return float(self.base_model.value(dkey))
+                return None
+
+            # Fresh precomputed runs serve recorded generations through `BaseReplay.generate()`
+            # (incrementing `served["generations"]`); fall back to `readings.values` only when
+            # generations are absent from memory (e.g. after Phase 1 checkpoint resume; issue #1507).
+            if replay and not self.base_model.readings.generations:
+                cached_deg = _read_cached_deg()
+                if cached_deg is not None:
+                    self._base_deg_rate = cached_deg
+                    return self._base_deg_rate
+
+            prev_served_gen = self.base_model.readings.served["generations"] if replay else 0
+            try:
+                refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
+                                                 max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+            except BaseNotRead:
+                cached_deg = _read_cached_deg()
+                if cached_deg is not None:
+                    self.base_model.readings.served["generations"] = prev_served_gen
+                    self._base_deg_rate = cached_deg
+                    return self._base_deg_rate
+                raise
             # Decoded as the trial's generations are, the think tags kept and the block the template left open put
             # back, so both rates read the answer segment on the same text (issue #691).
             from ..evaluate.decode import decode_generations
