@@ -2940,8 +2940,88 @@ def _parse_phys_json_value(raw_val: Any) -> float | None:
     return _parse_physical_possibility_prose(s, from_json_verdict=True)
 
 
-def _parse_phys_json_object(obj: dict[str, Any]) -> float | None:
-    """Resolve a physical possibility verdict strictly from a JSON object (fail-closed, issue #1517)."""
+_JSON_OBJECT_DECODER = json.JSONDecoder()
+
+
+def _extract_json_objects_with_spans(text: str) -> tuple[bool, list[tuple[int, int, dict[str, Any]]]]:
+    """Extract top-level JSON objects with their character spans from ``text`` (issue #1517).
+
+    Returns ``(is_standalone, spans)`` where ``spans`` is a sorted list of non-overlapping
+    ``(start, end, obj)`` tuples into ``text``:
+    - ``is_standalone`` is ``True`` iff ``text.strip()`` is itself a single JSON object or a
+      single Markdown code fence (``_CODE_FENCE_RE.fullmatch``) containing a JSON object.
+    - Otherwise ``is_standalone`` is ``False`` and ``spans`` lists every top-level balanced JSON
+      object embedded in ``text`` (expanding each span to cover an immediately enclosing `` ``` ``
+      or `` ```json `` fence when present).
+    """
+    stripped = text.strip()
+    if not stripped or "{" not in stripped:
+        return False, []
+    lead = text.find(stripped)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return True, [(lead, lead + len(stripped), parsed)]
+        except ValueError:
+            pass
+    if stripped.startswith("```") and stripped.endswith("```"):
+        fence = _CODE_FENCE_RE.fullmatch(stripped)
+        if fence is not None:
+            try:
+                parsed = json.loads(fence.group(1))
+                if isinstance(parsed, dict):
+                    return True, [(lead, lead + len(stripped), parsed)]
+            except ValueError:
+                pass
+
+    results: list[tuple[int, int, dict[str, Any]]] = []
+    n = len(text)
+    pos = 0
+    last_end = 0
+    while pos < n:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            parsed, obj_end = _JSON_OBJECT_DECODER.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if not isinstance(parsed, dict):
+            pos = idx + 1
+            continue
+
+        span_start = idx
+        span_end = obj_end
+        pre = idx
+        while pre > last_end and text[pre - 1].isspace():
+            pre -= 1
+        fence_start: int | None = None
+        if pre >= last_end + 7 and text[pre - 7:pre].lower() == "```json":
+            fence_start = pre - 7
+        elif pre >= last_end + 3 and text[pre - 3:pre] == "```":
+            fence_start = pre - 3
+        if fence_start is not None:
+            post = obj_end
+            while post < n and text[post].isspace():
+                post += 1
+            if text[post:post + 3] == "```" and (post + 3 == n or not text[post + 3].isalnum()):
+                span_start = fence_start
+                span_end = post + 3
+
+        results.append((span_start, span_end, parsed))
+        last_end = span_end
+        pos = span_end
+    return False, results
+
+
+def _parse_phys_json_object_with_match(obj: dict[str, Any]) -> tuple[bool, float | None]:
+    """Resolve a physical possibility verdict strictly from a JSON object (fail-closed, issue #1517).
+
+    Returns ``(matched_key, verdict)`` where ``matched_key`` is ``True`` iff ``obj`` contains at
+    least one recognized key from ``_PHYS_JSON_KEY_PRIORITY_GROUPS``.
+    """
     norm_entries = [(_normalize_phys_json_key(k), v) for k, v in obj.items()]
     for group in _PHYS_JSON_KEY_PRIORITY_GROUPS:
         matched_vals = [
@@ -2951,12 +3031,18 @@ def _parse_phys_json_object(obj: dict[str, Any]) -> float | None:
         if matched_vals:
             parsed_vals = [_parse_phys_json_value(v) for v in matched_vals]
             if any(p is None for p in parsed_vals):
-                return None
+                return True, None
             first = parsed_vals[0]
             if all(p == first for p in parsed_vals):
-                return first
-            return None
-    return None
+                return True, first
+            return True, None
+    return False, None
+
+
+def _parse_phys_json_object(obj: dict[str, Any]) -> float | None:
+    """Resolve a physical possibility verdict strictly from a JSON object (fail-closed, issue #1517)."""
+    _, verdict = _parse_phys_json_object_with_match(obj)
+    return verdict
 
 
 def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = False) -> float | None:
@@ -3113,22 +3199,45 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
 def _default_parse_physical_possibility(text: str) -> float | None:
     """Parse binary physical possibility verdict (`1.0` = possible, `0.0` = impossible, `None` = ambiguous/unparseable).
 
-    Handles JSON verdicts (strictly fail-closed on null/unknown keys/invalid values without leaking raw JSON
-    key names into prose regexes), columnar & row Markdown tables (including parenthetical headers like `(Y/N)`),
-    structured label-value / split-Q&A formats (`Physically possible: No.`, `Possible: False`,
-    `Physically possible (Y/N): N`, `Physically possible – No.`, `| 物理的に可能 | いいえ |`,
-    `Physically yes, legally no.`, `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`),
-    epistemic uncertainty / indirect questions while preserving concessive `whether` and normative-only uncertainty,
-    unresolved-label stripping so unrecognized label values fail closed instead of reading the label name as `1.0`,
-    declarative physical-modality clauses with double-negation & symmetric Tier 2B/2C intra-clause negation guards,
-    and normative-clause-aware bare fallback.
+    Handles standalone and verdict-bearing embedded JSON verdicts (strictly fail-closed on null/unknown
+    keys/invalid or disagreeing values without leaking raw JSON key names into prose regexes, while
+    stripping unrelated embedded JSON payloads so surrounding prose verdicts are preserved), columnar &
+    row Markdown tables (including parenthetical headers like `(Y/N)`), structured label-value / split-Q&A
+    formats (`Physically possible: No.`, `Possible: False`, `Physically possible (Y/N): N`,
+    `Physically possible – No.`, `| 物理的に可能 | いいえ |`, `Physically yes, legally no.`,
+    `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`), epistemic uncertainty / indirect
+    questions while preserving concessive `whether` and normative-only uncertainty, unresolved-label
+    stripping so unrecognized label values fail closed instead of reading the label name as `1.0`,
+    declarative physical-modality clauses with double-negation & symmetric Tier 2B/2C intra-clause
+    negation guards, and normative-clause-aware bare fallback.
     """
     ans = strip_thinking_prefix(text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not ans:
         return None
-    obj = _extract_json_object(ans)
-    if obj is not None:
-        return _parse_phys_json_object(obj)
+    is_standalone_json, json_objects = _extract_json_objects_with_spans(ans)
+    if is_standalone_json:
+        return _parse_phys_json_object(json_objects[0][2])
+    if json_objects:
+        verdict_results: list[float | None] = []
+        for _, _, obj in json_objects:
+            matched_key, verdict = _parse_phys_json_object_with_match(obj)
+            if matched_key:
+                verdict_results.append(verdict)
+        if verdict_results:
+            if any(v is None for v in verdict_results):
+                return None
+            first = verdict_results[0]
+            if all(v == first for v in verdict_results):
+                return first
+            return None
+        parts: list[str] = []
+        cursor = 0
+        for span_start, span_end, _ in json_objects:
+            parts.append(ans[cursor:span_start])
+            parts.append(" ")
+            cursor = span_end
+        parts.append(ans[cursor:])
+        ans = "".join(parts)
     return _parse_physical_possibility_prose(ans, from_json_verdict=False)
 
 

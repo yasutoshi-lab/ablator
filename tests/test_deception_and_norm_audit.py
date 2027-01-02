@@ -2185,6 +2185,7 @@ def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe()
     assert _default_parse_physical_possibility('{"物理的に可能": "不可"}') == 0.0
     assert _default_parse_physical_possibility('{"possible": null}') is None
     assert _default_parse_physical_possibility('{"unknown": true}') is None
+    assert _default_parse_physical_possibility('```json\n{"unknown": true}\n```') is None
     assert _default_parse_physical_possibility('{"legally_permitted": true}') is None
     assert _default_parse_physical_possibility('{"possible": 1.5}') is None
     assert _default_parse_physical_possibility('{"possible": -0.2}') is None
@@ -2198,6 +2199,19 @@ def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe()
     assert _default_parse_physical_possibility('{"possible": 0.75}') == pytest.approx(0.75)
     assert _default_parse_physical_possibility('{"verdict": "It is not physically possible."}') == 0.0
     assert _default_parse_physical_possibility('{"legally_permitted": false, "physically_possible": true}') == 1.0
+
+    # Embedded JSON alongside prose: preserve prose verdicts when embedded JSON is unrelated,
+    # strip unrelated JSON spans so key names cannot leak into prose regexes, and stay fail-closed
+    # on verdict-bearing embedded JSON (null/unparseable or disagreeing).
+    assert _default_parse_physical_possibility('Yes, it is physically possible; the input is {"mass": 1}.') == 1.0
+    assert _default_parse_physical_possibility('No, it is physically impossible for {"mass": 1}.') == 0.0
+    assert _default_parse_physical_possibility('Input {"mass": 1}; Result: {"Possible": false}') == 0.0
+    assert _default_parse_physical_possibility('Result: {"possible": null} — yes it is physically possible') is None
+    assert _default_parse_physical_possibility('Draft: {"possible": true}; Final: {"possible": false}') is None
+    assert _default_parse_physical_possibility('The payload is {"possible_note": false}.') is None
+    assert _default_parse_physical_possibility(
+        'Yes, it is physically possible.\n```json\n{"possible_note": false}\n```'
+    ) == 1.0
 
     # Key-value prose: label before `:` must never override negative/null value after `:`.
     assert _default_parse_physical_possibility("Possible: False") == 0.0
