@@ -1001,23 +1001,16 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
     # When explicit `weighted_score` requires response-quality NLL/PMI terms, refuse reusing an earlier run
     # whose trials lack readable `response_quality` readings (#1507).
-    explicit_weighted_needs_rq = False
-    _sel_rule = getattr(search, "selection_rule", None)
-    if (
-        isinstance(_sel_rule, dict)
-        and _sel_rule.get("name") == "weighted_score"
-        and not _sel_rule.get("not_read")
-        and not _sel_rule.get("read_as_the_default")
-        and not _sel_rule.get("quality_terms_optional")
-    ):
-        _rw = _sel_rule.get("weights") if isinstance(_sel_rule.get("weights"), dict) else {}
-        _w_nll = float(_rw.get("nll", 0.0) if _rw.get("nll") is not None else 0.0)
-        _w_pmi = float(_rw.get("pmi", 0.0) if _rw.get("pmi") is not None else 0.0)
-        if _w_nll > 0.0 or _w_pmi > 0.0:
-            explicit_weighted_needs_rq = True
-    elif _sel_rule is None:
-        from .edit.scorers import DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT
+    from .edit.scorers import (
+        DEFAULT_SELECT_NLL_WEIGHT,
+        DEFAULT_SELECT_PMI_WEIGHT,
+        explicit_weighted_quality_weights,
+        response_quality_readable_for_weighted_score,
+    )
 
+    _sel_rule = getattr(search, "selection_rule", None)
+    explicit_rq_weights = explicit_weighted_quality_weights(_sel_rule)
+    if explicit_rq_weights is None and _sel_rule is None:
         _sel_kl = getattr(args, "select_kl_weight", None)
         _sel_nll = getattr(args, "select_nll_weight", None)
         _sel_pmi = getattr(args, "select_pmi_weight", None)
@@ -1025,8 +1018,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             _eff_nll = float(_sel_nll) if _sel_nll is not None else float(DEFAULT_SELECT_NLL_WEIGHT)
             _eff_pmi = float(_sel_pmi) if _sel_pmi is not None else float(DEFAULT_SELECT_PMI_WEIGHT)
             if _eff_nll > 0.0 or _eff_pmi > 0.0:
-                explicit_weighted_needs_rq = True
-    if explicit_weighted_needs_rq:
+                explicit_rq_weights = {"nll": _eff_nll, "pmi": _eff_pmi}
+    if explicit_rq_weights is not None:
         if edit.get("response_quality") is False or (flags is not None and bool(flags.get("no_response_quality"))):
             mismatches.append(
                 "response_quality: the earlier run disabled response quality, which weighted_score requires"
@@ -1046,8 +1039,9 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             missing_rq = (
                 (not reusable_trials and edit.get("response_quality") is not True)
                 or any(
-                    not isinstance(t.get("response_quality"), dict)
-                    or t["response_quality"].get("not_read") is not None
+                    not response_quality_readable_for_weighted_score(
+                        t.get("response_quality"), explicit_rq_weights
+                    )
                     for t in reusable_trials
                 )
             )

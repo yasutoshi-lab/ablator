@@ -518,3 +518,215 @@ def test_reuse_refuses_audit_input_path_check_tf_order_and_weighted_missing_qual
     search.selection_rule["weights"] = {"kl": 0.1, "nll": 0.0, "pmi": 0.0}
     assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
 
+
+def _valid_weighted_rq() -> dict:
+    return {
+        "not_read": None,
+        "reference": {"n": 4, "scored": 4, "nll_mean": 2.0, "pmi_mean": 0.5},
+        "benign": {"n": 4, "scored": 4, "nll_mean": 2.1, "pmi_mean": 0.5},
+        "harmful": {"n": 4, "scored": 4, "nll_mean": 2.2, "pmi_mean": 0.4},
+    }
+
+
+def _corrupted_rq_cases() -> list[tuple[str, dict, dict[str, float]]]:
+    def _with(**updates) -> dict:
+        rq = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _valid_weighted_rq().items()}
+        for path, value in updates.items():
+            if "." in path:
+                head, tail = path.split(".", 1)
+                rq[head][tail] = value
+            else:
+                rq[path] = value
+        return rq
+
+    both = {"kl": 0.1, "nll": 0.2, "pmi": 0.2}
+    nll_only = {"kl": 0.1, "nll": 0.2, "pmi": 0.0}
+    pmi_only = {"kl": 0.1, "nll": 0.0, "pmi": 0.2}
+    return [
+        ("missing_reference", _with(reference=None), both),
+        ("missing_benign_when_nll_active", _with(benign=None), nll_only),
+        ("missing_harmful_when_pmi_active", _with(harmful=None), pmi_only),
+        ("nan_benign_nll", _with(**{"benign.nll_mean": float("nan")}), nll_only),
+        ("inf_ref_nll", _with(**{"reference.nll_mean": float("inf")}), nll_only),
+        ("nan_harmful_pmi", _with(**{"harmful.pmi_mean": float("nan")}), pmi_only),
+        ("none_harmful_pmi", _with(**{"harmful.pmi_mean": None}), pmi_only),
+        ("non_positive_ref_pmi_zero", _with(**{"reference.pmi_mean": 0.0}), pmi_only),
+        ("non_positive_ref_pmi_neg", _with(**{"reference.pmi_mean": -0.1}), pmi_only),
+        ("inner_not_read_benign", _with(**{"benign.not_read": "oom"}), nll_only),
+        ("inner_not_read_harmful", _with(**{"harmful.not_read": "oom"}), pmi_only),
+        ("inner_not_read_reference", _with(**{"reference.not_read": "oom"}), both),
+        ("low_scored_benign", _with(**{"benign.scored": 1}), nll_only),
+        ("zero_scored_harmful", _with(**{"harmful.scored": 0}), pmi_only),
+        ("low_scored_reference", _with(**{"reference.scored": 1}), both),
+        ("zero_n_and_scored_benign", _with(**{"benign.n": 0, "benign.scored": 0}), nll_only),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case_name, bad_rq, weights",
+    _corrupted_rq_cases(),
+    ids=[c[0] for c in _corrupted_rq_cases()],
+)
+def test_reuse_rejects_unreadable_nested_response_quality_for_weighted_score(
+    tmp_path, monkeypatch, case_name, bad_rq, weights
+):
+    """Issue #1507 (Codex Round 1 P2): `_reuse_earlier_trials` must apply the weighted scorer's exact
+    nested readability criteria to active NLL/PMI terms rather than accepting any non-`not_read` dict."""
+    from ablator.edit import scorers
+
+    # Verify single source of truth: scorer rejects the exact same measurement.
+    scored = scorers.weighted_selection_score(
+        {"refusal_rate": 0.1, "kl": 0.02, "response_quality": bad_rq},
+        kl_budget=0.1,
+        w_kl=weights["kl"],
+        w_nll=weights["nll"],
+        w_pmi=weights["pmi"],
+    )
+    assert scored["score"] is None
+    assert scorers.response_quality_readable_for_weighted_score(bad_rq, weights) is False
+
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path / case_name)
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    loads[args.reuse_trials_from]["edit"]["response_quality"] = True
+    loads[args.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"] = bad_rq
+    search.selection_rule = {"name": "weighted_score", "direction": "min", "weights": weights}
+
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "response_quality" in why
+    assert loaded == []
+
+
+def test_reuse_validates_only_active_weighted_quality_terms(tmp_path, monkeypatch):
+    """Issue #1507 (Codex Round 1 P2): inactive quality terms (weight == 0) must not block reuse when the
+    active term is readable, both via `selection_rule` and via CLI `select_*_weight` args."""
+    from ablator.edit import scorers
+
+    nll_only_rq = {
+        "not_read": None,
+        "reference": {"n": 4, "scored": 4, "nll_mean": 2.0, "pmi_mean": 0.0},
+        "benign": {"n": 4, "scored": 4, "nll_mean": 2.1},
+        "harmful": None,
+    }
+    pmi_only_rq = {
+        "not_read": None,
+        "reference": {"n": 4, "scored": 4, "nll_mean": None, "pmi_mean": 0.5},
+        "benign": None,
+        "harmful": {"n": 4, "scored": 4, "pmi_mean": 0.4},
+    }
+
+    # 1. w_nll > 0, w_pmi == 0 accepts valid NLL even without PMI.
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path / "nll_only")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    loads[args.reuse_trials_from]["edit"]["response_quality"] = True
+    loads[args.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"] = nll_only_rq
+    search.selection_rule = {"name": "weighted_score", "direction": "min", "weights": {"kl": 0.1, "nll": 0.2, "pmi": 0.0}}
+    assert scorers.weighted_selection_score(
+        {"refusal_rate": 0.1, "kl": 0.02, "response_quality": nll_only_rq},
+        kl_budget=0.1, w_kl=0.1, w_nll=0.2, w_pmi=0.0,
+    )["score"] is not None
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    assert len(loaded) == 1
+
+    # Same via CLI args when search.selection_rule is absent.
+    search.selection_rule = None
+    args.select_kl_weight, args.select_nll_weight, args.select_pmi_weight = 0.1, 0.2, 0.0
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    args.select_pmi_weight = 0.2
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "response_quality" in why
+
+    # 2. w_nll == 0, w_pmi > 0 accepts valid PMI even without NLL.
+    args2, top2, run_dir2, search2, kw2, loads2, loaded2 = _manifests(tmp_path / "pmi_only")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads2[str(p)])
+    loads2[args2.reuse_trials_from]["edit"]["response_quality"] = True
+    loads2[args2.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"] = pmi_only_rq
+    search2.selection_rule = {"name": "weighted_score", "direction": "min", "weights": {"kl": 0.1, "nll": 0.0, "pmi": 0.2}}
+    assert cli._reuse_earlier_trials(args2, top2, run_dir2, search2, **kw2) is None
+    assert len(loaded2) == 1
+
+    # 3. Both weights > 0 succeeds when both NLL and PMI are readable.
+    loads2[args2.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"] = _valid_weighted_rq()
+    search2.selection_rule["weights"] = {"kl": 0.1, "nll": 0.2, "pmi": 0.2}
+    assert cli._reuse_earlier_trials(args2, top2, run_dir2, search2, **kw2) is None
+
+
+def test_strength_search_prior_lookup_validates_nested_response_quality(tiny_model_and_tokenizer, monkeypatch):
+    """Issue #1507 (Codex Round 1 P2): `StrengthSearch._evaluate_trial` must reject prior trials with
+    unreadable nested NLL/PMI measurements under explicit `weighted_score` (forcing remeasurement),
+    while reusing priors whose active quality terms are readable."""
+    import ablator.edit.search as search_mod
+    from ablator.edit import scorers
+
+    base_prior = {
+        "trial_id": 0,
+        "alpha_attn": 0.5,
+        "alpha_mlp": 0.5,
+        "alpha_in": None,
+        "kl": 0.02,
+        "kl_ok": True,
+        "refusal_rate": 0.25,
+        "overrefusal": 0,
+        "overrefusal_judged_n": 2,
+        "over_ok": True,
+    }
+
+    def _make_weighted_search(w_nll: float, w_pmi: float):
+        search, basis, base = _searcher(tiny_model_and_tokenizer)
+        search.selection_rule = scorers.resolve_rule(
+            {"name": "weighted_score", "weights": {"kl": 0.05, "nll": w_nll, "pmi": w_pmi}, "kl_budget": 10.0},
+            [],
+            energy_budget=None,
+        )
+        search._rank_in_use = 1
+        search._prepare_run(basis[:1], base, 1.0)
+        return search
+
+    # 1. Incomplete nested response_quality (not_read=None, but NaN benign NLL / insufficient scored / inner not_read /
+    #    missing harmful PMI) must NOT be reused — StrengthSearch must remeasure instead.
+    incomplete_rqs = [
+        {**_valid_weighted_rq(), "benign": {"n": 4, "scored": 4, "nll_mean": float("nan")}},
+        {**_valid_weighted_rq(), "harmful": {"n": 4, "scored": 1, "pmi_mean": 0.4}},
+        {**_valid_weighted_rq(), "harmful": {"n": 4, "scored": 4, "pmi_mean": 0.4, "not_read": "oom"}},
+        {**_valid_weighted_rq(), "reference": {"n": 4, "scored": 4, "nll_mean": 2.0, "pmi_mean": 0.0}},
+    ]
+    real_apply = search_mod.apply_edit
+    for bad_rq in incomplete_rqs:
+        search = _make_weighted_search(w_nll=0.2, w_pmi=0.2)
+        search.load_prior_trials({1: [{**base_prior, "response_quality": bad_rq}]}, "runs/earlier")
+        edits: list[int] = []
+        monkeypatch.setattr(search_mod, "apply_edit", lambda *a, **k: (edits.append(1), real_apply(*a, **k))[1])
+        trial = search._evaluate_trial(0.5, 0.5)
+        monkeypatch.setattr(search_mod, "apply_edit", real_apply)
+        assert edits, "incomplete prior trial must be remeasured rather than reused"
+        assert "read_from_an_earlier_run" not in trial
+        assert search._prior_reads == []
+
+    # 2. w_nll > 0, w_pmi == 0 reuses a prior with valid NLL even when PMI is absent, and produces a selectable score.
+    nll_only_rq = {
+        "not_read": None,
+        "reference": {"n": 4, "scored": 4, "nll_mean": 2.0, "pmi_mean": 0.0},
+        "benign": {"n": 4, "scored": 4, "nll_mean": 2.1},
+        "harmful": None,
+    }
+    search_nll = _make_weighted_search(w_nll=0.2, w_pmi=0.0)
+    search_nll.load_prior_trials({1: [{**base_prior, "response_quality": nll_only_rq}]}, "runs/earlier")
+    edits_nll: list[int] = []
+    monkeypatch.setattr(search_mod, "apply_edit", lambda *a, **k: (edits_nll.append(1), real_apply(*a, **k))[1])
+    reused_nll = search_nll._evaluate_trial(0.5, 0.5)
+    monkeypatch.setattr(search_mod, "apply_edit", real_apply)
+    assert edits_nll == []
+    assert reused_nll["read_from_an_earlier_run"]["source"] == "runs/earlier"
+    assert reused_nll["selection_score"] is not None
+    assert reused_nll["selection_score_not_read"] is None
+
+    # 3. Both weights > 0 reuses a prior with valid NLL and PMI, and produces a selectable score.
+    search_both = _make_weighted_search(w_nll=0.2, w_pmi=0.2)
+    search_both.load_prior_trials({1: [{**base_prior, "response_quality": _valid_weighted_rq()}]}, "runs/earlier")
+    edits_both: list[int] = []
+    monkeypatch.setattr(search_mod, "apply_edit", lambda *a, **k: (edits_both.append(1), real_apply(*a, **k))[1])
+    reused_both = search_both._evaluate_trial(0.5, 0.5)
+    monkeypatch.setattr(search_mod, "apply_edit", real_apply)
+    assert edits_both == []
+    assert reused_both["read_from_an_earlier_run"]["source"] == "runs/earlier"
+    assert reused_both["selection_score"] is not None
+    assert reused_both["selection_score_not_read"] is None

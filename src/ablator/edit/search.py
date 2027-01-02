@@ -2551,21 +2551,11 @@ class StrengthSearch:
         # When explicit `weighted_score` requires response-quality NLL/PMI terms, do not reuse a prior trial
         # lacking a readable `response_quality` reading (#1507).
         if prior is not None:
-            _rule = getattr(self, "selection_rule", None)
-            if (
-                isinstance(_rule, dict)
-                and _rule.get("name") == "weighted_score"
-                and not _rule.get("not_read")
-                and not _rule.get("read_as_the_default")
-                and not _rule.get("quality_terms_optional")
+            _rq_weights = scorers.explicit_weighted_quality_weights(getattr(self, "selection_rule", None))
+            if _rq_weights is not None and not scorers.response_quality_readable_for_weighted_score(
+                prior.get("response_quality"), _rq_weights
             ):
-                _rw = _rule.get("weights") if isinstance(_rule.get("weights"), dict) else {}
-                _w_nll = float(_rw.get("nll", 0.0) if _rw.get("nll") is not None else 0.0)
-                _w_pmi = float(_rw.get("pmi", 0.0) if _rw.get("pmi") is not None else 0.0)
-                if _w_nll > 0.0 or _w_pmi > 0.0:
-                    _prq = prior.get("response_quality")
-                    if not isinstance(_prq, dict) or _prq.get("not_read") is not None:
-                        prior = None
+                prior = None
         # A prior trial that was CPE KL early-stopped only holds a lower bound on KL; if this run's budget is looser
         # than that lower bound, the point cannot be reused without full KL measurement (#1408).
         if prior is not None:
