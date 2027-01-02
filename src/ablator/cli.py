@@ -8134,6 +8134,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "edit",
         enabled=(None if event_log.enabled else False),
     )
+    trial_servers_to_close: list[object] = []
     try:
         with hw_sampler, _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
             rc = _cmd_edit_body(
@@ -8141,6 +8142,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 runner_notes=runner_notes,
                 event_log=event_log,
                 terminal_state=terminal_state,
+                trial_servers_to_close=trial_servers_to_close,
             )
     except SystemExit as exc:
         if not terminal_state["logged"]:
@@ -8161,6 +8163,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             event_log.error(exc, status="error")
             terminal_state["logged"] = True
         raise
+    finally:
+        for srv in trial_servers_to_close:
+            close_fn = getattr(srv, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
     if not terminal_state["logged"]:
         diag_kind, diag_msg = _latest_diagnostic(stderr_diag, stdout_diag)
         diag_reason = terminal_state.get("reason") or diag_msg
@@ -8188,6 +8198,7 @@ def _cmd_edit_body(
     runner_notes: list[str],
     event_log: StepEventLogger,
     terminal_state: dict[str, Any],
+    trial_servers_to_close: list[object] | None = None,
 ) -> int:
     print(f"kl budget: {args.kl_budget} (from {args.kl_budget_named_by})")
     for note in runner_notes:
@@ -9578,6 +9589,9 @@ def _cmd_edit_body(
                   f"the reference, so a trial's rate inside the corrected floor for {args.m_tests} "
                   f"tests is recorded as not decidable rather than as a pass (issue #45)")
 
+        trial_srv = _trial_server(args, model, load_revision)
+        if trial_srv is not None and trial_servers_to_close is not None:
+            trial_servers_to_close.append(trial_srv)
         search_obj = StrengthSearch(
             model, tokenizer,
             kernel_weights=kernel,
@@ -9606,7 +9620,7 @@ def _cmd_edit_body(
             # The batch a trial's generations are read in (issue #1056).
             trial_batch=getattr(args, "trial_batch_size", None),
             # The server a trial's generations are read on, with its change as an adapter (issue #1058).
-            trial_server=_trial_server(args, model, load_revision),
+            trial_server=trial_srv,
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -10041,18 +10055,19 @@ def _cmd_edit_body(
     _search_sp_ctx = _use_sp_condition(search_sp)
     _search_sp_ctx.__enter__()
     try:
+        needs_kl_recheck = bool(getattr(args, "router_recheck_gates", False)) and (
+            getattr(args, "router_mode", "none") != "none"
+            or getattr(args, "transplant_blend", None) not in (None, 0.0)
+        )
+        kl_recheck_kw = {"force_local_kl": True} if needs_kl_recheck else {}
         if phase4_ready_data is not None:
             from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
             if base_first:
                 readings = BaseReadings()
-                needs_kl_recheck = bool(getattr(args, "router_recheck_gates", False)) and (
-                    getattr(args, "router_mode", "none") != "none"
-                    or getattr(args, "transplant_blend", None) not in (None, 0.0)
-                )
                 if needs_kl_recheck:
                     p1_recheck = _make_search(edit_stage="base_reading")
-                    p1_recheck.read_base_first(RecordingBase(model, readings), kl_only=True)
+                    p1_recheck.read_base_first(RecordingBase(model, readings), kl_only=True, force_local_kl=True)
                 base_model = BaseReplay(readings, config=model.config,
                                         generation_config=getattr(model, "generation_config", None),
                                         name_or_path=getattr(model, "name_or_path", None))
@@ -10067,7 +10082,7 @@ def _cmd_edit_body(
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
                 phase1_restored_state = checkpoint_store.load_phase("1")
                 rec_base = RecordingBase(model, readings)
-                p1_search.read_base_first(rec_base, kl_only=True)
+                p1_search.read_base_first(rec_base, kl_only=True, **kl_recheck_kw)
                 p1_search.restore_phase1_state(phase1_restored_state, base_readings=readings)
                 if p1_search.phase1_capability_batch_size_mismatch(phase1_restored_state):
                     # Recompute capability baselines at the new batch_size before releasing the base model so
@@ -10080,7 +10095,7 @@ def _cmd_edit_body(
                     # Legacy or incomplete Phase 1 checkpoint missing per-budget capability_refs or
                     # base_degeneration_reference: re-measure Phase 1 cleanly while base weights are loaded
                     # instead of crashing with BaseNotRead on trial 0 (issue #1507).
-                    p1_search.read_base_first(rec_base)
+                    p1_search.read_base_first(rec_base, **kl_recheck_kw)
                     phase1_restored_state = p1_search.export_phase1_state(base_readings=readings)
                     checkpoint_store.save_phase("1", phase1_restored_state)
                 print(
@@ -10088,7 +10103,7 @@ def _cmd_edit_body(
                     f"KL batches (issue #1383)"
                 )
             else:
-                p1_search.read_base_first(RecordingBase(model, readings))
+                p1_search.read_base_first(RecordingBase(model, readings), **kl_recheck_kw)
                 p1_payload = p1_search.export_phase1_state(base_readings=readings)
                 checkpoint_store.save_phase("1", p1_payload)
                 phase1_restored_state = p1_payload

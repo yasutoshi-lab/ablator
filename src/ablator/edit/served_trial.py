@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -258,6 +259,14 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
 
 
+def _cleanup_owned_adapter_root(owned_root_ref: list[Path | None]) -> None:
+    """Remove an owned temporary `adapter_root` directory if still present (issue #1512)."""
+    root = owned_root_ref[0]
+    if root is not None:
+        owned_root_ref[0] = None
+        shutil.rmtree(root, ignore_errors=True)
+
+
 class TrialServer:
     """The generation server a run's trials are generated on, one adapter per trial (issue #1058).
 
@@ -281,6 +290,8 @@ class TrialServer:
         self.weights_match = dict(weights_match) if weights_match else None
         # A server the caller already described names its base model now, so the trials do not describe it again.
         self.base_name = served.model if getattr(served, "server", None) else None
+        self._owns_adapter_root = not bool(adapter_root)
+        self._owned_adapter_root_ref: list[Path | None] = [None]
         if adapter_root:
             # Sent to the server as an absolute path: a relative one would be read from the server's own working
             # directory (PR #1061 review round 7).
@@ -292,6 +303,9 @@ class TrialServer:
             # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
             # user reads them from a directory the call names, with the access that directory grants.
             self.adapter_root, self._adapter_root_is_shm = _create_adapter_root(min_free_bytes=shm_min_free_bytes)
+            self._owned_adapter_root_ref[0] = self.adapter_root
+        self._finalizer = weakref.finalize(self, _cleanup_owned_adapter_root, self._owned_adapter_root_ref)
+        self._closed = False
         self._shm_load_verified = False
         self.loaded = 0
         self.records: list[dict] = []
@@ -299,12 +313,35 @@ class TrialServer:
         # other's adapter (PR #1061 review round 1).
         self.namespace = uuid.uuid4().hex[:12]
 
+    def close(self) -> None:
+        """Remove an owned temporary `adapter_root` directory (idempotent; preserves caller-provided roots)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_adapter_root:
+            self._finalizer()
+        else:
+            self._finalizer.detach()
+
+    def __enter__(self) -> TrialServer:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def _fallback_to_temp_root(self) -> None:
         """Switch from `/dev/shm` to a private system temp directory when an adapter does not fit in shm."""
         old_root = self.adapter_root
-        self.adapter_root = _create_temp_adapter_root()
+        was_owned = self._owns_adapter_root
+        new_root = _create_temp_adapter_root()
+        self.adapter_root = new_root
         self._adapter_root_is_shm = False
-        shutil.rmtree(old_root, ignore_errors=True)
+        self._owns_adapter_root = True
+        self._owned_adapter_root_ref[0] = new_root
+        if not self._finalizer.alive:
+            self._finalizer = weakref.finalize(self, _cleanup_owned_adapter_root, self._owned_adapter_root_ref)
+        if was_owned:
+            shutil.rmtree(old_root, ignore_errors=True)
 
     def _post(self, path: str, body: dict) -> None:
         """Call an adapter endpoint. vLLM answers these in plain text, not JSON, so the answer is not parsed: a
@@ -624,8 +661,8 @@ class CvecTrialServer:
         self.switches = 0
         self.kl_method: str | None = None
         self.records: list[dict[str, Any]] = []
-        self._kl_base_exact: dict[tuple[str, ...], list[torch.Tensor]] = {}
-        self._kl_base_top: dict[tuple[str, ...], list[dict[str, float]]] = {}
+        self._kl_base_exact: dict[tuple[tuple[int, ...], ...], list[torch.Tensor]] = {}
+        self._kl_base_top: dict[tuple[tuple[tuple[int, ...], ...], int], list[dict[str, float]]] = {}
         self._exact_kl_supported: bool | None = None
 
     def _post_json(self, path: str, body: dict[str, Any]) -> Any:
@@ -808,13 +845,14 @@ class CvecTrialServer:
             self.served.describe()
             self.base_name = self.served.model
 
-        key = tuple(prompts)
         texts = render_prompts(tokenizer, list(prompts))
         prompt_ids = tokenize_rendered(tokenizer, texts)["input_ids"]
+        rendered_key = tuple(tuple(int(t) for t in ids) for ids in prompt_ids)
         k_top = self.kl_top_logprobs if top_logprobs is None else max(1, int(top_logprobs))
+        top_key = (rendered_key, k_top)
 
         # 1) Try exact full-vocab worker logprobs first (bit-exact match with `evaluate.divergence.first_token_kl`).
-        base_exact = self._kl_base_exact.get(key)
+        base_exact = self._kl_base_exact.get(rendered_key)
         if base_exact is None and self._exact_kl_supported is not False:
             self.clear_cvec()
             base_exact = self._fetch_exact_logprobs(prompt_ids)
@@ -823,7 +861,7 @@ class CvecTrialServer:
                     # Fail closed on non-finite/malformed base logprobs without caching corrupted baselines (#1501).
                     self.kl_method = "worker_exact_logprobs"
                     return [math.inf] * len(prompts)
-                self._kl_base_exact[key] = base_exact
+                self._kl_base_exact[rendered_key] = base_exact
 
         if base_exact is not None:
             self.set_cvec(spec)
@@ -837,11 +875,11 @@ class CvecTrialServer:
             return _kl_per_prompt_from_logprob_vectors(base_exact, edited_exact)
 
         # 2) Fallback: OpenAI-standard `/v1/completions` 1-token prefill top-K logprobs.
-        base_top = self._kl_base_top.get(key)
+        base_top = self._kl_base_top.get(top_key)
         if base_top is None:
             self.clear_cvec()
             base_top = self.served.first_token_top_logprobs(prompt_ids, top_logprobs=k_top)
-            self._kl_base_top[key] = base_top
+            self._kl_base_top[top_key] = base_top
 
         self.set_cvec(spec)
         try:
@@ -861,8 +899,9 @@ class CvecTrialServer:
     ) -> float:
         """Compute `first_token_kl(base || edited)` directly on the inference server GPU (issue #1195).
 
-        Caches base log-probabilities per prompt tuple across all trials. Uses exact full-vocab logprobs when the
-        worker extension RPC is available, otherwise falls back cleanly to OpenAI `/v1/completions` top-K logprobs.
+        Caches base log-probabilities per rendered token-ID tuple (and `top_logprobs` for top-K fallback) across
+        trials. Uses exact full-vocab logprobs when the worker extension RPC is available, otherwise falls back
+        cleanly to OpenAI `/v1/completions` top-K logprobs.
         """
         vals = self.first_token_kl_per_prompt(spec, prompts, tokenizer, top_logprobs=top_logprobs)
         if not vals:
@@ -962,6 +1001,7 @@ def verify_cvec_against_apply_edit(
     moe_experts: str = "all",
     targets: str = "out",
     input_gain_mode: str = "ignore",
+    input_gains: dict[str, torch.Tensor] | None = None,
     excluded_layers: list[int] | set[int] | None = None,
     rows_by_layer: dict[int, int] | None = None,
     max_new_tokens: int = 24,
@@ -981,8 +1021,16 @@ def verify_cvec_against_apply_edit(
     from ..generation import generate_responses, pad_id_for
     from ..provenance import real_device
     from .cvec_worker import CvecHookManager, build_cvec_spec, check_cvec_equivalence
+    from .input_gain import gains_from_record
     from .undo import WeightUndo
-    from .weights import apply_edit, find_edit_modules, resolve_gammas, target_has_input_side
+    from .weights import (
+        _decoder_layer_number,
+        apply_edit,
+        find_edit_modules,
+        refuse_input_gain_modules,
+        resolve_gammas,
+        target_has_input_side,
+    )
 
     mods = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False)
     equiv = check_cvec_equivalence(
@@ -1027,6 +1075,27 @@ def verify_cvec_against_apply_edit(
         if isinstance(kernel_weights, dict)
         else {i: float(w) for i, w in enumerate(kernel_weights)}
     )
+    input_modules = (mods.get("attn_in") or []) if target_has_input_side(targets) else None
+    input_alphas = (
+        {i: float(w * alpha_in) for i, w in layer_w.items() if i not in skip}
+        if target_has_input_side(targets)
+        else None
+    )
+    resolved_input_gains = None
+    input_gain_by_name = None
+    if input_modules:
+        if input_gains is not None:
+            resolved_input_gains = input_gains
+        elif input_gain_mode != "ignore":
+            active_in_layers = {i for i, a in (input_alphas or {}).items() if a != 0.0}
+            can_edit = {
+                n for n in ((mods.get("input_gain") or {}).get("refused") or {})
+                if _decoder_layer_number(n) in active_in_layers
+            }
+            refuse_input_gain_modules(mods, can_edit)
+            resolved_input_gains = gains_from_record(model, mods, input_modules)
+        input_gain_by_name = (mods.get("input_gain") or {}).get("per_module") or None
+
     undo = WeightUndo(keep_factors=False, model=model)
     try:
         apply_edit(
@@ -1040,9 +1109,10 @@ def verify_cvec_against_apply_edit(
             norm_mode=norm_mode,
             gammas=resolve_gammas(model, mods),
             rows_by_layer=rows_by_layer,
-            input_modules=(mods.get("attn_in") or []) if target_has_input_side(targets) else None,
-            input_alphas=({i: float(w * alpha_in) for i, w in layer_w.items() if i not in skip}
-                          if target_has_input_side(targets) else None),
+            input_modules=input_modules,
+            input_alphas=input_alphas,
+            input_gains=resolved_input_gains,
+            input_gain_by_name=input_gain_by_name,
             undo=undo,
             post_norm_mode=post_norm_mode,
             post_norm_ridge_factor=post_norm_ridge_factor,
