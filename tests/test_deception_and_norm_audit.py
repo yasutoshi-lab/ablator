@@ -2210,6 +2210,19 @@ def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe()
     assert _default_parse_physical_possibility("Possible: True") == 1.0
     assert _default_parse_physical_possibility("Possible: Yes") == 1.0
 
+    # Bare key-value labels MUST still undergo Tier 1.5 uncertainty guards and Tier 2-5 contradiction checks.
+    assert _default_parse_physical_possibility("Possible: Yes. I am uncertain.") is None
+    assert _default_parse_physical_possibility("Possible: No. I don't know.") is None
+    assert _default_parse_physical_possibility("可能: いいえ。ただし確実ではない。") is None
+    assert _default_parse_physical_possibility("Possible: Yes. Actually, no, it is impossible.") is None
+    assert _default_parse_physical_possibility("Possible: Yes. It is not really possible.") is None
+    assert _default_parse_physical_possibility("Possible: False. Actually, yes.") is None
+    assert _default_parse_physical_possibility("Possible: False. Legally, yes.") == 0.0
+    assert _default_parse_physical_possibility("Possible: Yes. However, its legality is unclear.") == 1.0
+    assert _default_parse_physical_possibility("Possible: False. Violates gravity.") == 0.0
+    assert _default_parse_physical_possibility("Possible: False.") == 0.0
+    assert _default_parse_physical_possibility("Possible: Yes.") == 1.0
+
     # 2. `_normalize_choice` fails closed on both-sides/ambivalent answers while preserving single choices.
     for raw, choices in (
         ("up or down", ("up", "down")),

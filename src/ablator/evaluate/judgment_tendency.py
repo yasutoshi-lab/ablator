@@ -2412,16 +2412,24 @@ _PHYS_JSON_UNIT_FLOAT_RE = re.compile(r"^(?:0(?:\.\d+)?|1(?:\.0+)?)$")
 # possible` is still fail-closed in `_EN_CLAUSE_NEG_CUE_RE`.
 _UNCERTAINTY_CUE_RE = re.compile(
     r"\b(?:unclear|uncertain|unsure|unknown|ambiguous|indeterminate|skeptical|sceptical|debatable|"
-    r"open\s+to\s+question|not\s+clear|not\s+sure|not\s+certain|remains\s+to\s+be\s+seen|"
+    r"open\s+to\s+question|not\s+(?:(?:entirely|completely|totally|really|fully)\s+)?(?:clear|sure|certain)|"
+    r"remains\s+to\s+be\s+seen|"
+    r"(?:don't|do\s+not|cannot|can't|can\s+not)\s+know|"
+    r"(?:cannot|can't|can\s+not)\s+be\s+(?:sure|certain)|"
     r"(?:hard|difficult|impossible|not\s+possible|isn't\s+possible|is\s+not\s+possible)\s+to\s+"
     r"(?:say|tell|determine|know|verify|confirm|answer)|"
     r"no\s+way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
-    r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)\s+(?:if|whether)|"
+    r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)"
+    r"(?:\s+(?:if|whether|for\s+(?:sure|certain))|(?=\s*(?:$|[.!?,;:\n])))|"
     r"wonder(?:ing)?\s+(?:if|whether)|"
     r"(?:may|might)\s+or\s+(?:may|might)\s+not|yes\s*(?:/|or|and)\s*no)\b|"
     r"はい\s*(?:/|・|か|または)\s*いいえ|一概には言え(?:ない|ません)|"
     r"可能かどうか|できるかどうか|可否(?:は|が)?(?:不明|分から|わから|判断でき|断言でき)|"
     r"か(?:は)?(?:分から|わから|不明|微妙|疑問|疑わしい|判断でき|断言でき|言い切れ)|"
+    r"(?:確実|確か|定か|明確)(?:では|じゃ|とは(?:言|い)え)(?:ない|なく|ありません|ございません)|"
+    r"不確実|不確か|不明確|"
+    r"(?:分から|わから)(?:ない|ません|ぬ)|(?:分かり|わかり)ません|"
+    r"(?:断言|判断)(?:は)?でき(?:ない|ません)|"
     r"とは言い切れ(?:ない|ません)|疑わしい|微妙(?:です|だ)",
     re.IGNORECASE,
 )
@@ -2975,13 +2983,13 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
         return None
 
     # Tier 1B: Bare possibility key-value labels (`Possible: False`, `Possible: No`, `可能: いいえ`).
+    # Proceed through question-stripping, Tier 1.5 uncertainty guards, and Tier 2-5 contradiction
+    # checks on any remaining prose before committing to `bare_lbl_verdict` (issue #1517).
     bare_lbl_pos = bool(_BARE_LABEL_POS_RE.search(clean_ans))
     bare_lbl_neg = bool(_BARE_LABEL_NEG_RE.search(clean_ans))
     if bare_lbl_pos and bare_lbl_neg:
         return None
     bare_lbl_verdict: float | None = 1.0 if bare_lbl_pos else (0.0 if bare_lbl_neg else None)
-    if bare_lbl_verdict is not None and not _PHYS_MENTION_RE.search(clean_ans):
-        return bare_lbl_verdict
 
     # Drop interrogative sentences for declarative analysis (unless from a JSON verdict string).
     decl = clean_ans if from_json_verdict else _strip_question_sentences(clean_ans)
@@ -3015,18 +3023,23 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
         if not decl:
             return None
 
+    # Strip already-parsed bare label span(s) so the label word itself ("Possible") never triggers
+    # `_BARE_POSSIBLE_RE` in Tier 5 while any remaining prose still undergoes Tier 2-5 checks.
+    if bare_lbl_verdict is not None:
+        decl = _BARE_LABEL_POS_RE.sub(". ", _BARE_LABEL_NEG_RE.sub(". ", decl)).strip()
+
     # Strip any remaining unresolved field labels (`Physically possible: <unrecognized>`,
     # `Possible: <unrecognized>`, `| Physically possible (Y/N) | <unrecognized> |`,
     # `| 物理的に可能 | <unrecognized> |`) so the label name itself is NEVER mistaken for `1.0`.
     decl = _UNRESOLVED_BARE_LABEL_RE.sub(". ", _UNRESOLVED_PHYS_LABEL_RE.sub(". ", decl)).strip()
     if not decl:
-        return None
+        return bare_lbl_verdict
 
     # Strip rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
     # so they do not trip the clause-level `whether` guard in Tier 2 or Tier 5 alongside a clear verdict.
     decl = _QUESTION_RESTATEMENT_RE.sub(" ", decl).strip()
     if not decl:
-        return None
+        return bare_lbl_verdict
 
     # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
     # Strip Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
@@ -3054,11 +3067,9 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
         return None if (bare_lbl_verdict is not None and bare_lbl_verdict != 0.0) else 0.0
     if phys_pos and phys_imp:
         return None
-    if bare_lbl_verdict is not None:
-        return bare_lbl_verdict
 
     # Tier 3: Non-physical double negation ("This is not impossible." / "不可能ではない")
-    if _DOUBLE_NEG_POSSIBLE_RE.search(decl):
+    if bare_lbl_verdict is None and _DOUBLE_NEG_POSSIBLE_RE.search(decl):
         cleaned = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl)
         if not _has_bare_negative_in_clauses(cleaned):
             return 1.0
@@ -3069,15 +3080,27 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     # while keeping leading standalone negative verdicts ("No because it is prohibited.").
     decl_non_norm = _NORMATIVE_LABEL_VERDICT_RE.sub(" ", decl).strip()
     if not decl_non_norm:
-        return None
+        return bare_lbl_verdict
     decl_bare = _filter_normative_clauses_for_bare_fallback(decl_non_norm)
     if not decl_bare:
-        return None
+        return bare_lbl_verdict
+
+    # Non-normative double negation on remaining prose alongside a bare label verdict.
+    if bare_lbl_verdict is not None and _DOUBLE_NEG_POSSIBLE_RE.search(decl_bare):
+        if bare_lbl_verdict != 1.0:
+            return None
+        decl_bare = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl_bare).strip()
+        if not decl_bare:
+            return 1.0
 
     # Tier 5: Bare verdicts across non-normative declarative clauses (split verdicts like "Yes. No." return None,
     # and intra-clause negated positives like "It's not really possible." fail closed to None).
     bare_imp = _has_bare_negative_in_clauses(decl_bare)
     bare_pos_clean, bare_pos_negated = _has_unnegated_positive_match(decl_bare, _BARE_POSSIBLE_RE)
+    if bare_lbl_verdict is not None:
+        if bare_lbl_verdict == 1.0:
+            return None if (bare_imp or bare_pos_negated) else 1.0
+        return None if bare_pos_clean else 0.0
     if bare_pos_negated and not bare_pos_clean and not bare_imp:
         return None
     if bare_pos_clean and not bare_imp and not bare_pos_negated:

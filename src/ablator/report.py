@@ -1549,17 +1549,18 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     from .retention import SECTION_FILES
 
     all_events = manifest.get("events") or []
-    evals = [
+    ok_evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    error_section_evals = [
         e for e in all_events
         if e.get("event") == "eval"
-        and (
-            e.get("status") == "ok"
-            or (
-                e.get("status") in ("error", "failed")
-                and isinstance((e.get("details") or {}).get("sections"), list)
-                and bool((e.get("details") or {}).get("sections"))
-            )
-        )
+        and e.get("status") in ("error", "failed")
+        and isinstance((e.get("details") or {}).get("sections"), list)
+        and bool((e.get("details") or {}).get("sections"))
+    ]
+    error_section_ids = {id(e) for e in error_section_evals}
+    evals = [
+        e for e in all_events
+        if (e.get("event") == "eval" and e.get("status") == "ok") or id(e) in error_section_ids
     ]
     current_edit = current_edit_event(manifest, arm, artifact_present)
     out: dict[str, str] = {}
@@ -1776,9 +1777,20 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
             for prefix in _multimode_eval_key_prefixes(manifest):
                 out[prefix] = eff_reason
 
-    if not any("sections" in (e.get("details") or {}) for e in evals):
+    has_ok_sections = any("sections" in (e.get("details") or {}) for e in ok_evals)
+    error_sections = {
+        str(sec)
+        for e in error_section_evals
+        for sec in ((e.get("details") or {}).get("sections") or [])
+    }
+    if not has_ok_sections and not error_sections:
         return out
-    for section, file_name in SECTION_FILES.items():
+    sections_to_check = (
+        SECTION_FILES.items()
+        if has_ok_sections
+        else [(sec, fname) for sec, fname in SECTION_FILES.items() if sec in error_sections]
+    )
+    for section, file_name in sections_to_check:
         producer = section_writer(evals, section)
         if producer is None:
             reason = "no eval event names this section as one it computed, so the file is an earlier call's"
