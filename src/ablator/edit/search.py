@@ -422,6 +422,25 @@ def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int, rule: dic
     return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn) + unlabelled)[:k]
 
 
+def effective_trial_batch_size(
+    trial_batch: int | str | None,
+    *,
+    trial_server_enabled: bool = False,
+) -> int | str | None:
+    """Return the effective trial batch size used by `StrengthSearch` (#1056, #1058, #1507).
+
+    When a trial generation server is configured and `trial_batch` is omitted (`None`),
+    `StrengthSearch` defaults `self.trial_batch` to `"all"`.
+    """
+    if trial_batch is None:
+        return "all" if trial_server_enabled else None
+    if trial_batch == "all":
+        return "all"
+    if isinstance(trial_batch, int) and not isinstance(trial_batch, bool):
+        return int(trial_batch)
+    return None
+
+
 @dataclass
 class SearchTrace:
     trials: list[dict] = field(default_factory=list)
@@ -872,9 +891,9 @@ class StrengthSearch:
             raise ValueError("a trial generation server applies the trial's change as a low-rank adapter, and "
                              "--norm-mode full rescales every column, so its change is not low-rank: generate in the "
                              "process, or use --norm-mode none or pre (issue #1058)")
-        if trial_server is not None and trial_batch is None:
-            trial_batch = "all"
-        self.trial_batch = trial_batch
+        self.trial_batch = effective_trial_batch_size(
+            trial_batch, trial_server_enabled=(trial_server is not None)
+        )
         self._trial_served: dict | None = None
         self._current_cvec_spec = None
         # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so

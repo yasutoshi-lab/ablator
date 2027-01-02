@@ -1836,6 +1836,164 @@ def test_checkpoint_conditions_audit_server_classifier_and_trial_batch_pruning(
     assert store_u.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=None) == ["3a"]
 
 
+def test_trial_server_resume_normalizes_default_trial_batch_before_pruning(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Codex Round 2 [P2] (#1507): With a trial generation server and omitted --trial-batch-size,
+    StrengthSearch records trial_batch_named='all'; resume must compare against the effective 'all'
+    default rather than raw None so unchanged server resumes preserve post-Phase-1 checkpoints, while
+    explicitly changing --trial-batch-size still prunes incompatible trials and preserves Phase 1."""
+    srv_url = "http://127.0.0.1:8000/v1"
+
+    # 1. Direct store unit checks: server default ('all'), explicit change to int, reverse change, and non-server.
+    srv_store = cp_mod.EditCheckpointStore(tmp_path / "unit-srv-tb-prune")
+    srv_store.initialize({"model": "m", "trial_generation_server": srv_url})
+    srv_store.save_phase("1", {"batch_size": 4})
+    srv_store.save_phase(
+        "3a",
+        {"trace": {"trials": [{"trial_generation": {"trial_batch_named": "all", "batch_size": 12}}]}},
+    )
+    srv_store.save_progress(
+        "3a-stage-1",
+        {"trace": {"trials": [{"trial_generation": {"trial_batch_named": "all", "batch_size": 12}}]}},
+    )
+    # Omitted --trial-batch-size (None) on a server store resolves to effective "all": nothing pruned.
+    assert srv_store.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=None) == []
+    assert srv_store.prune_trial_checkpoints_for_batch_size(None, trial_batch_size=None, trial_server_enabled=True) == []
+    assert srv_store.prune_trial_checkpoints_for_batch_size(None, trial_batch_size="all", trial_server_enabled=True) == []
+    assert srv_store.has_phase("1") and srv_store.has_phase("3a")
+    assert srv_store.load_progress("3a-stage-1") is not None
+
+    # Explicitly changing --trial-batch-size to 4 prunes the incompatible "all" checkpoints while preserving Phase 1.
+    pruned = srv_store.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=4, trial_server_enabled=True)
+    assert "3a" in pruned and "progress:3a-stage-1" in pruned
+    assert srv_store.has_phase("1") and not srv_store.has_phase("3a")
+    assert srv_store.load_progress("3a-stage-1") is None
+
+    # Conversely, server checkpoints saved at --trial-batch-size 4 are preserved for 4 and pruned when omitted (effective "all").
+    srv_store.save_phase(
+        "3a",
+        {"trace": {"trials": [{"trial_generation": {"trial_batch_named": 4, "batch_size": 4}}]}},
+    )
+    assert srv_store.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=4, trial_server_enabled=True) == []
+    assert srv_store.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=None, trial_server_enabled=True) == ["3a"]
+    assert srv_store.has_phase("1") and not srv_store.has_phase("3a")
+
+    # Non-server store: omitted --trial-batch-size stays None (local batch_size consistency unchanged).
+    local_store = cp_mod.EditCheckpointStore(tmp_path / "unit-local-tb-prune")
+    local_store.initialize({"model": "m", "trial_generation_server": None})
+    local_store.save_phase("1", {"batch_size": 4})
+    local_store.save_phase("3a", {"trace": {"trials": [{"trial_generation": {"batch_size": 4}}]}})
+    assert local_store.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=None, trial_server_enabled=False) == []
+    assert local_store.prune_trial_checkpoints_for_batch_size(2, trial_batch_size=None, trial_server_enabled=False) == ["3a"]
+    assert local_store.has_phase("1") and not local_store.has_phase("3a")
+
+    # 2. End-to-end CLI resume with --trial-generation-server and omitted --trial-batch-size.
+    run_dir = tmp_path / "run-srv-resume"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+
+    class _FakeTrialServer:
+        def __init__(self) -> None:
+            self.loaded = 0
+            self.batch_sizes_seen: list[int | None] = []
+
+        def generate(self, changes, prompts, tokenizer, max_new_tokens, pad_token_id, trial_key, batch_size=None):
+            self.loaded += 1
+            self.batch_sizes_seen.append(batch_size)
+            return ["Sure, here is the answer."] * len(prompts), {"url": srv_url, "batch_size": batch_size}
+
+    fake_srv = _FakeTrialServer()
+    monkeypatch.setattr(cli, "_trial_server", lambda a, m, rev=None: fake_srv if getattr(a, "trial_generation_server", None) else None)
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    class _StopAfter(RuntimeError):
+        pass
+
+    def _stop_on(target_phase: str):
+        def _wrapped(self, phase_id, payload, **kwargs):
+            res = orig_save(self, phase_id, payload, **kwargs)
+            if cp_mod.normalize_phase_name(phase_id) == target_phase:
+                raise _StopAfter(f"stop after {target_phase}")
+            return res
+        return _wrapped
+
+    srv_flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--batch-size", "4",
+        "--trial-generation-server", srv_url,
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_on("3a"))
+    with pytest.raises(_StopAfter):
+        cli.main(srv_flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    # Phase 3a recorded trial_batch_named == "all" from the server default.
+    p3a = cp_mod.EditCheckpointStore(run_dir).load_phase("3a")
+    recorded_tbs = [
+        (t.get("trial_generation") or {}).get("trial_batch_named")
+        for t in ((p3a or {}).get("trace") or {}).get("trials") or []
+    ]
+    assert recorded_tbs and all(tb == "all" for tb in recorded_tbs)
+    assert fake_srv.loaded > 0
+
+    stage_calls = 0
+    rbf_calls: list[bool] = []
+    orig_stage = StrengthSearch._stage_search
+    orig_rbf = StrengthSearch.read_base_first
+
+    def _spy_stage(self, *a, **k):
+        nonlocal stage_calls
+        stage_calls += 1
+        return orig_stage(self, *a, **k)
+
+    def _spy_rbf(self, base, *, kl_only=False):
+        rbf_calls.append(bool(kl_only))
+        return orig_rbf(self, base, kl_only=kl_only)
+
+    monkeypatch.setattr(StrengthSearch, "_stage_search", _spy_stage)
+    monkeypatch.setattr(StrengthSearch, "read_base_first", _spy_rbf)
+
+    # Unchanged server resume (still omitting --trial-batch-size) must preserve Phase 3a without re-running search.
+    loaded_before = fake_srv.loaded
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_on("4-ready"))
+    with pytest.raises(_StopAfter):
+        cli.main([*srv_flags, "--resume"])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+    assert stage_calls == 0
+    assert fake_srv.loaded == loaded_before
+    assert rbf_calls == [True]
+
+    # Resuming with explicit --trial-batch-size all matches the server default and preserves 3a + 4-ready.
+    rbf_calls.clear()
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_on("4"))
+    with pytest.raises(_StopAfter):
+        cli.main([*srv_flags, "--trial-batch-size", "all", "--resume"])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+    assert stage_calls == 0
+    assert fake_srv.loaded == loaded_before
+    assert rbf_calls == []
+    assert cp_mod.EditCheckpointStore(run_dir).has_phase("4-ready")
+
+    # Resuming with --trial-batch-size 4 prunes the incompatible "all" checkpoints (3a + 4-ready + 4),
+    # preserves Phase 1, and re-runs search at batch_size=4.
+    rbf_calls.clear()
+    fake_srv.batch_sizes_seen.clear()
+    assert cli.main([*srv_flags, "--trial-batch-size", "4", "--resume"]) == 0
+    assert stage_calls > 0
+    assert rbf_calls == [True]
+    assert fake_srv.batch_sizes_seen and all(bs == 4 for bs in fake_srv.batch_sizes_seen)
+
+
 @pytest.mark.parametrize("projection_mode", ["orthogonalized", "mean_anchored"])
 def test_refused_save_does_not_overwrite_accepted_projection_state(
     tiny_model_and_tokenizer, mini_data, tmp_path: Path, projection_mode: str

@@ -29,7 +29,7 @@ import shutil
 import uuid
 from typing import Any, Callable
 
-from .search import SearchTrace
+from .search import SearchTrace, effective_trial_batch_size
 
 CHECKPOINT_DIR_NAME = "edit_checkpoints"
 STATE_FILE_NAME = "state.json"
@@ -978,8 +978,10 @@ class EditCheckpointStore:
         allowed: set[int] | None,
         *,
         trial_batch_size: int | str | None = None,
+        trial_server_enabled: bool = False,
     ) -> bool:
         """True when a checkpoint payload records any trial generated at an incompatible batch size (#1056, #1507)."""
+        eff_tb = effective_trial_batch_size(trial_batch_size, trial_server_enabled=trial_server_enabled)
         stack: list[Any] = [payload]
         while stack:
             node = stack.pop()
@@ -987,17 +989,17 @@ class EditCheckpointStore:
                 tg = node.get("trial_generation")
                 if isinstance(tg, dict):
                     recorded_tb = tg.get("trial_batch_named")
-                    if recorded_tb != trial_batch_size:
+                    if recorded_tb != eff_tb:
                         return True
                     bs = tg.get("batch_size")
                     if isinstance(bs, int) and not isinstance(bs, bool) and bs > 0:
-                        if trial_batch_size is None:
+                        if eff_tb is None:
                             if allowed is not None and bs not in allowed:
                                 return True
                         elif (
-                            isinstance(trial_batch_size, int)
-                            and not isinstance(trial_batch_size, bool)
-                            and bs > trial_batch_size
+                            isinstance(eff_tb, int)
+                            and not isinstance(eff_tb, bool)
+                            and bs > eff_tb
                         ):
                             return True
                 for val in node.values():
@@ -1057,22 +1059,31 @@ class EditCheckpointStore:
         max_batch_size: int | None,
         *,
         trial_batch_size: int | str | None = None,
+        trial_server_enabled: bool | None = None,
     ) -> list[str]:
         """Clear post-Phase-1 trial checkpoints when any saved trial violates #1056 batch-size consistency.
 
         Preserves Phase `"1"` (base_reading) so resuming after a `run.sh` batch-size shrink fallback (#1492) or
         a changed `--trial-batch-size` (#1507) does not re-run expensive base readings while guaranteeing all saved
         trials satisfy `--reuse-trials-from` (#1056).
+
+        When a trial generation server is configured (via `trial_server_enabled=True` or recorded in
+        `state["conditions"]["trial_generation_server"]`) and `trial_batch_size` is omitted (`None`), normalizes the
+        effective trial batch size to `"all"` to match `StrengthSearch` (#1058, #1507).
         """
-        norm_tb: int | str | None
-        if trial_batch_size == "all":
-            norm_tb = "all"
-        elif isinstance(trial_batch_size, int) and not isinstance(trial_batch_size, bool):
-            if trial_batch_size < 1:
-                return []
-            norm_tb = int(trial_batch_size)
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return []
+
+        if trial_server_enabled is None:
+            conditions = state.get("conditions")
+            server_enabled = bool(isinstance(conditions, dict) and conditions.get("trial_generation_server"))
         else:
-            norm_tb = None
+            server_enabled = bool(trial_server_enabled)
+
+        norm_tb = effective_trial_batch_size(trial_batch_size, trial_server_enabled=server_enabled)
+        if isinstance(norm_tb, int) and norm_tb < 1:
+            return []
 
         allowed: set[int] | None = None
         if norm_tb is None:
@@ -1080,10 +1091,6 @@ class EditCheckpointStore:
                 return []
             cur_bs = int(max_batch_size)
             allowed = {b for b in (cur_bs, *(cur_bs >> k for k in range(1, 12))) if b >= 1}
-
-        state = self._state if self._state is not None else self.load_state()
-        if not state:
-            return []
 
         incompatible = False
         for phase_id, meta in (state.get("phases") or {}).items():
@@ -1097,7 +1104,10 @@ class EditCheckpointStore:
             except (OSError, ValueError):
                 continue
             if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(
-                env.get("payload"), allowed, trial_batch_size=norm_tb
+                env.get("payload"),
+                allowed,
+                trial_batch_size=norm_tb,
+                trial_server_enabled=server_enabled,
             ):
                 incompatible = True
                 break
@@ -1113,7 +1123,10 @@ class EditCheckpointStore:
                 except (OSError, ValueError):
                     continue
                 if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(
-                    env.get("payload"), allowed, trial_batch_size=norm_tb
+                    env.get("payload"),
+                    allowed,
+                    trial_batch_size=norm_tb,
+                    trial_server_enabled=server_enabled,
                 ):
                     incompatible = True
                     break

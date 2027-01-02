@@ -9353,6 +9353,7 @@ def _cmd_edit_body(
         EditCheckpointStore,
         atomic_write_safetensors,
         build_candidate_snapshot,
+        effective_trial_batch_size,
         restore_result_types,
     )
     from .chat_template import active_chat_template_kwargs
@@ -9566,7 +9567,8 @@ def _cmd_edit_body(
                 print(f"REFUSED: {reason}", file=sys.stderr)
                 return 2
             checkpoint_resuming = True
-            _cur_trial_bs = getattr(args, "trial_batch_size", None)
+            _raw_trial_bs = getattr(args, "trial_batch_size", None)
+            _cur_trial_bs = effective_trial_batch_size(_raw_trial_bs, trial_server_enabled=_has_trial_srv)
             _eff_trial_max_bs: int | None = (
                 int(_cur_trial_bs)
                 if isinstance(_cur_trial_bs, int) and not isinstance(_cur_trial_bs, bool)
@@ -9580,6 +9582,7 @@ def _cmd_edit_body(
                 pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(
                     _eff_trial_max_bs,
                     trial_batch_size=_cur_trial_bs,
+                    trial_server_enabled=_has_trial_srv,
                 )
                 if pruned_cp:
                     _bs_label = (
