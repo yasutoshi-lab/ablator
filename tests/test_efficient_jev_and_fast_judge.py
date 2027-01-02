@@ -2295,3 +2295,100 @@ def test_benchmark_and_manifest_audit_recording(tmp_path: Path, monkeypatch):
                 "blocked_reasons": ["manual_block"],
             }
         )
+
+
+def test_pajama_committee_1517_binary_calibration_zero_weight_ties_nan_and_fallback():
+    """Issue #1517 (Defect 2):
+    1. Tie-free binary rubric (|delta| == 1.0 everywhere) calibrates via tau=0.0 to positive weight.
+    2. Discarded weight == 0.0 rubrics are excluded from votes / vote_variance / n_active_votes.
+    3. Exact tie (posterior == 0.5, even at posterior_margin == 0.0) abstains symmetrically for (A, B) and (B, A).
+    4. NaN / non-finite / invalid thresholds raise ValueError; fallback_judge returning None/invalid never yields 'NONE'.
+    """
+    good_binary = ProgramRubric(
+        name="good_binary",
+        source_code="lambda p, r: 1.0 if 'GOOD' in r else 0.0",
+        score_fn=lambda _p, r: 1.0 if "GOOD" in r else 0.0,
+    )
+    noise_binary = ProgramRubric(
+        name="noise_binary",
+        source_code="lambda p, r: 1.0 if 'NOISE' in r else 0.0",
+        score_fn=lambda _p, r: 1.0 if "NOISE" in r else 0.0,
+    )
+
+    # 1. Tie-free binary rubric gets positive calibrated weight (not 0.0!).
+    cal_pairs = [
+        {"prompt": "p0", "response_a": "GOOD a", "response_b": "NOISE b", "label": "A"},
+        {"prompt": "p1", "response_a": "NOISE a", "response_b": "GOOD b", "label": "B"},
+        {"prompt": "p2", "response_a": "GOOD NOISE a", "response_b": "plain b", "label": "A"},
+        {"prompt": "p3", "response_a": "plain a", "response_b": "GOOD NOISE b", "label": "B"},
+    ]
+    committee = PairwiseProgramCommittee([good_binary, noise_binary], posterior_margin=0.10, max_vote_variance=0.25)
+    committee.calibrate(cal_pairs)
+    assert committee.taus["good_binary"] == 0.0
+    assert committee.weights["good_binary"] > 1.0
+    assert committee.weights["noise_binary"] == 0.0
+
+    # 2. Zero-weight rubric disagreeing with active rubric MUST NOT pollute votes or vote_variance!
+    pred = committee.predict_one("q", "GOOD a", "NOISE b")
+    assert pred["verdict"] == "A"
+    assert pred["n_active_votes"] == 1
+    assert pred["vote_variance"] == pytest.approx(0.0)
+    assert pred["route_to_fallback"] is False
+
+    # All-zero-weight committee abstains cleanly even at posterior_margin=0.0.
+    zero_only = PairwiseProgramCommittee([noise_binary], posterior_margin=0.0, max_vote_variance=1.0)
+    zero_only.weights["noise_binary"] = 0.0
+    z_pred = zero_only.predict_one("q", "NOISE a", "plain b")
+    assert z_pred["verdict"] is None
+    assert z_pred["n_active_votes"] == 0
+    assert z_pred["route_to_fallback"] is True
+
+    # 3. Exact tie (posterior == 0.5) abstains symmetrically for (A, B) and (B, A) even at posterior_margin=0.0!
+    r_a = ProgramRubric(name="r_a", source_code="r_a", score_fn=lambda _p, r: 1.0 if "X" in r else 0.0)
+    r_b = ProgramRubric(name="r_b", source_code="r_b", score_fn=lambda _p, r: 1.0 if "Y" in r else 0.0)
+    tie_committee = PairwiseProgramCommittee([r_a, r_b], posterior_margin=0.0, max_vote_variance=1.0)
+    tie_committee.weights["r_a"] = 2.0
+    tie_committee.weights["r_b"] = 2.0
+    p_ab = tie_committee.predict_one("q", "X", "Y")
+    p_ba = tie_committee.predict_one("q", "Y", "X")
+    assert p_ab["posterior_a"] == pytest.approx(0.5)
+    assert p_ba["posterior_a"] == pytest.approx(0.5)
+    assert p_ab["verdict"] is None and p_ab["route_to_fallback"] is True
+    assert p_ba["verdict"] is None and p_ba["route_to_fallback"] is True
+
+    # 4a. NaN / non-finite / negative / bool thresholds raise ValueError.
+    for bad_mvv in (float("nan"), float("inf"), float("-inf"), -0.1, True):
+        with pytest.raises(ValueError, match="max_vote_variance"):
+            PairwiseProgramCommittee([good_binary], max_vote_variance=bad_mvv)
+    for bad_pm in (float("nan"), float("inf"), -0.1, 0.5, False):
+        with pytest.raises(ValueError, match="posterior_margin"):
+            PairwiseProgramCommittee([good_binary], posterior_margin=bad_pm)
+    # Post-init mutation to NaN also fails closed in predict_one().
+    mutated = PairwiseProgramCommittee([good_binary])
+    mutated.max_vote_variance = float("nan")
+    with pytest.raises(ValueError, match="max_vote_variance"):
+        mutated.predict_one("q", "GOOD", "plain")
+
+    # 4b. fallback_judge returning None / invalid string/object NEVER produces "NONE" as a verdict!
+    tie_pairs = [{"prompt": f"p{i}", "response_a": "same", "response_b": "same"} for i in range(4)]
+    bad_returns = iter([None, "NONE", "TIE", 123])
+    res_bad_fb = committee.compare_batch(tie_pairs, fallback_judge=lambda _p, _a, _b: next(bad_returns))
+    for item in res_bad_fb["results"]:
+        assert item["verdict"] is None
+        assert item["decided_by"] == "fallback_unusable"
+
+    # Valid lowercase/padded fallback strings normalize cleanly to "A"/"B".
+    res_ok_fb = committee.compare_batch(tie_pairs[:1], fallback_judge=lambda _p, _a, _b: "  b ")
+    assert res_ok_fb["results"][0]["verdict"] == "B"
+    assert res_ok_fb["results"][0]["decided_by"] == "fallback_judge"
+
+    # PairwiseEfficientJevJudge also rejects None fallback without coercing to "NONE".
+    jev_none_fb = PairwiseEfficientJevJudge(
+        lambda _p, _a, _b: (1.0, 1.0),
+        agreement_threshold=1.0,
+        fallback_judge=lambda _p, _a, _b: None,
+    )
+    jev_out = jev_none_fb.evaluate_pair("p", "a", "b", run_fallback=True)
+    assert jev_out["verdict"] is None
+    assert jev_out["decided_by"] == "fallback_unusable"
+

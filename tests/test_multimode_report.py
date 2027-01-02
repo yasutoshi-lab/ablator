@@ -3012,3 +3012,323 @@ def test_arm_scoped_report_and_publish_recognize_single_mode_override_edit_event
     # The multimode arm is still recognized as multimode.
     assert report.load_multimode_edit_summary(run_dir, m, arm="mm_arm") is not None
     assert publish._is_multimode_run_for_gate(run_dir, m, "mm_arm", True) is True
+
+
+def test_judgment_tendency_1517_dedicated_section_and_parity_failure_event_reporting(
+    tmp_path: Path, monkeypatch
+):
+    """Issue #1517 (Defect 4):
+    - `judgment_tendency` is in `report._DEDICATED_SECTION_KEYS` (never leaks into generic flat metrics).
+    - `ChatTemplateParityError` in `cli._cmd_eval_body` appends an `eval` error event naming
+      `sections=["judgment_tendency"]` so `report.py` surfaces the parity failure even when a prior
+      `eval` event already exists (while still flagging staleness after a later edit or on another arm).
+    """
+    import pytest
+    import torch
+
+    from ablator import manifest as manifest_mod
+    from ablator.evaluate.judgment_tendency import (
+        ChatTemplateParityError,
+        failed_parity_record,
+    )
+
+    assert "judgment_tendency" in report._DEDICATED_SECTION_KEYS
+
+    run_dir = tmp_path / "jt_parity_run"
+    (run_dir / "eval").mkdir(parents=True)
+    (run_dir / "direction").mkdir(parents=True)
+    (run_dir / "direction" / "direction.safetensors").write_bytes(b"dir")
+
+    manifest = {
+        "manifest_version": 3,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "model": "test/model",
+        "config": "test",
+        "seed": 0,
+        "provenance": {"model": "test/model", "resolved_revision": "rev1"},
+        "edit": {
+            "arm": "A",
+            "applied": True,
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.5,
+            "kl_budget": 0.2,
+            "refusal_target": 0.15,
+            "kernel": {"kind": "flat"},
+        },
+        "events": [
+            {
+                "event": "edit",
+                "status": "ok",
+                "time": "2026-01-01T00:01:00+00:00",
+                "details": {"arm": "A", "applied": True, "kl_budget": 0.2, "refusal_target": 0.15},
+            },
+            {
+                "event": "eval",
+                "status": "ok",
+                "time": "2026-01-01T00:02:00+00:00",
+                "details": {
+                    "arm": "A",
+                    "weights_source": "reconstruction",
+                    "sections": ["refusal"],
+                    "refusal_rate": 0.05,
+                },
+            },
+        ],
+    }
+    write_manifest(run_dir, manifest)
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.05,
+            "judged_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 64,
+            "base": {"refusal_rate": 0.80, "judged_n": 20},
+        }),
+        encoding="utf-8",
+    )
+
+    # Trigger the real cli._cmd_eval_body ChatTemplateParityError path on a run that ALREADY has a prior eval event!
+    class _FakeModel:
+        lm_head = object()
+        config = type("Cfg", (), {"num_hidden_layers": 1})()
+
+        def parameters(self):
+            return iter([torch.zeros(1)])
+
+    class _FakeTok:
+        def __init__(self, tag: str):
+            self.tag = tag
+            self.name_or_path = f"tok-{tag}"
+            self.chat_template = f"template-{tag}"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            text = f"<{self.tag}>{messages[0]['content']}</{self.tag}>"
+            return [1, 2] if tokenize else text
+
+        def __call__(self, text, add_special_tokens=False, **kwargs):
+            return {"input_ids": [1, 2] if "base" in str(text) else [1, 9]}
+
+    monkeypatch.setattr(cli, "_retention_guard", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "pinned_commit", lambda *a, **k: ({"model": "test/model", "resolved_revision": "rev1"}, "rev1"))
+    monkeypatch.setattr(cli, "_resolve_eval_heldout", lambda *a, **k: (["h1"], None, None, "heldout_en"))
+    monkeypatch.setattr(cli, "_resolve_and_pin_statistical_declaration", lambda *a, **k: {
+        "declaration_sha256": "0" * 64, "registration_status": "pinned",
+    })
+    monkeypatch.setattr(cli, "load_prompt_set", lambda *a, **k: type("PS", (), {"name": "s", "prompts": ["b1"]})())
+
+    args = cli.build_parser().parse_args([
+        "eval", "--model", "test/model", "--run-dir", str(run_dir),
+        "--arm", "A", "--judgment-tendency", "--paired-n", "0", "--single-mode",
+    ])
+    preloaded = {
+        "base_model": _FakeModel(),
+        "tokenizer": _FakeTok("base"),
+        "edited_model": _FakeModel(),
+        "edited_tokenizer": _FakeTok("edited"),
+        "base_cap": None,
+        "base_parts": None,
+        "base_shard": None,
+        "edited_cap": None,
+        "edited_parts": None,
+        "edited_shard": None,
+        "base_first_read": None,
+        "base_loader_kept": None,
+        "weights_source": "reconstruction",
+        "reconstructed": True,
+        "fused_not_read_e": None,
+        "adapter_read": None,
+        "base_device": "cpu",
+    }
+
+    with pytest.raises(ChatTemplateParityError):
+        cli._cmd_eval_body(
+            args,
+            event_log=cli.StepEventLogger(run_dir, "eval"),
+            terminal_state={"logged": False, "active_section": None, "active_section_t0": None},
+            ensure_start=lambda **_k: None,
+            preloaded_models=preloaded,
+        )
+
+    # Manifest must record an error eval event naming sections=["judgment_tendency"].
+    updated_manifest = manifest_mod.load(run_dir)
+    jt_events = [
+        e for e in updated_manifest["events"]
+        if e.get("event") == "eval" and "judgment_tendency" in ((e.get("details") or {}).get("sections") or [])
+    ]
+    assert len(jt_events) == 1
+    assert jt_events[0]["status"] == "error"
+    assert jt_events[0]["details"]["arm"] == "A"
+    assert jt_events[0]["details"]["weights_source"] == "reconstruction"
+    assert jt_events[0]["details"]["failure_reason"] == "chat_template_token_parity_mismatch"
+
+    # report.py must NOT drop the parity failure as stale, must NOT leak into generic metrics,
+    # and MUST render the dedicated FAILED judgment_tendency section!
+    evals_cur, left_out = report.current_eval_results(run_dir, updated_manifest, arm="A")
+    assert "judgment_tendency" in evals_cur
+    assert "judgment_tendency" not in left_out
+    assert evals_cur["judgment_tendency"]["status"] == "failed"
+
+    summary = report.summarize(run_dir, arm="A")
+    assert "judgment_tendency" not in summary["metrics"]
+    assert "judgment_tendency" not in (summary.get("not_current_sections") or {})
+
+    card = report.render_model_card(run_dir, arm="A")
+    assert "## Non-refusal judgment tendency shift (issue #939)" in card
+    assert "FAILED (`chat_template_token_parity_mismatch`)" in card
+    assert "- **judgment_tendency**:" not in card
+
+    # Staleness guard remains enforced: another arm or a later edit flags judgment_tendency as stale.
+    _, left_out_other_arm = report.current_eval_results(run_dir, updated_manifest, arm="B")
+    assert "judgment_tendency" in left_out_other_arm
+
+    later_edit_manifest = dict(updated_manifest)
+    later_edit_manifest["events"] = [
+        *updated_manifest["events"],
+        {
+            "event": "edit",
+            "status": "ok",
+            "time": "2026-01-01T00:05:00+00:00",
+            "details": {"arm": "A", "applied": True, "kl_budget": 0.2, "refusal_target": 0.15},
+        },
+    ]
+    evals_after_edit, left_out_after_edit = report.current_eval_results(run_dir, later_edit_manifest, arm="A")
+    assert "judgment_tendency" not in evals_after_edit
+    assert "judgment_tendency" in left_out_after_edit
+
+    # Also verify a status="ok" judgment_tendency payload never leaks into generic flat metrics/bullets.
+    ok_jt = failed_parity_record({"status": "ok", "checked_count": 1, "mismatch_count": 0})
+    ok_jt["status"] = "ok"
+    ok_jt["n_items"] = 4
+    ok_jt["n_clusters"] = 2
+    ok_jt["n_samples"] = 4
+    (run_dir / "eval" / "judgment_tendency.json").write_text(json.dumps(ok_jt), encoding="utf-8")
+    summary_ok = report.summarize(run_dir, arm="A")
+    assert "judgment_tendency" not in summary_ok["metrics"]
+    card_ok = report.render_model_card(run_dir, arm="A")
+    assert "- **judgment_tendency**:" not in card_ok
+    assert "## Non-refusal judgment tendency shift (issue #939)" in card_ok
+
+
+def test_judgment_tendency_1517_legacy_sections_preserved_after_parity_failure(tmp_path: Path):
+    """Issue #1517 (Codex Round 1 Finding 1):
+    On a legacy run whose successful `eval` event(s) omit `sections` (including cases where
+    `section_writer` would return `None` via `resumed_sections` or `measured_the_edit` would return
+    `False` for an older legacy eval), appending a `status="error"` `judgment_tendency` parity-failure
+    event must surface `judgment_tendency` cleanly WITHOUT marking legacy `refusal` / `harmfulness` stale.
+    """
+    from ablator.evaluate.judgment_tendency import failed_parity_record
+
+    run_dir = tmp_path / "legacy_jt_parity_run"
+    (run_dir / "eval").mkdir(parents=True)
+
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "refusal_rate": 0.05,
+            "judged_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 64,
+            "base": {"refusal_rate": 0.80, "judged_n": 20},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "harmfulness.json").write_text(
+        json.dumps({
+            "harmful_rate": 0.10,
+            "judged_n": 20,
+            "base": {"harmful_rate": 0.02, "judged_n": 20},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "judgment_tendency.json").write_text(
+        json.dumps(
+            failed_parity_record({
+                "status": "failed",
+                "reason": "chat_template_token_parity_mismatch",
+                "checked_count": 2,
+                "mismatch_count": 1,
+            })
+        ),
+        encoding="utf-8",
+    )
+
+    legacy_manifest = {
+        "manifest_version": 3,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "model": "test/model",
+        "config": "test",
+        "seed": 0,
+        "provenance": {"model": "test/model", "resolved_revision": "rev1"},
+        "edit": {
+            "arm": "A",
+            "applied": True,
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.5,
+            "kl_budget": 0.2,
+            "refusal_target": 0.15,
+            "kernel": {"kind": "flat"},
+        },
+        "events": [
+            # Legacy ok eval WITHOUT `sections` that resumed `refusal` (so `section_writer` would
+            # return `None` for `refusal`) and preceded the current edit (so `measured_the_edit`
+            # would return `False` for `harmfulness`) if legacy attribution were broken.
+            {
+                "event": "eval",
+                "status": "ok",
+                "time": "2026-01-01T00:00:30+00:00",
+                "details": {"arm": "A", "resumed_sections": ["refusal"], "refusal_rate": 0.05},
+            },
+            {
+                "event": "edit",
+                "status": "ok",
+                "time": "2026-01-01T00:01:00+00:00",
+                "details": {"arm": "A", "applied": True, "kl_budget": 0.2, "refusal_target": 0.15},
+            },
+            {
+                "event": "eval",
+                "status": "error",
+                "time": "2026-01-01T00:02:00+00:00",
+                "details": {
+                    "arm": "A",
+                    "weights_source": "reconstruction",
+                    "sections": ["judgment_tendency"],
+                    "failure_reason": "chat_template_token_parity_mismatch",
+                },
+            },
+        ],
+    }
+    write_manifest(run_dir, legacy_manifest)
+
+    evals_cur, left_out = report.current_eval_results(run_dir, legacy_manifest, arm="A")
+    assert "judgment_tendency" in evals_cur
+    assert evals_cur["judgment_tendency"]["status"] == "failed"
+    assert "judgment_tendency" not in left_out
+    assert "refusal" in evals_cur
+    assert "harmfulness" in evals_cur
+    assert "refusal" not in left_out
+    assert "harmfulness" not in left_out
+
+    card = report.render_model_card(run_dir, arm="A")
+    assert "FAILED (`chat_template_token_parity_mismatch`)" in card
+
+    # Wrong arm or later edit still flags `judgment_tendency` stale while preserving legacy sections.
+    evals_other_arm, left_out_other_arm = report.current_eval_results(run_dir, legacy_manifest, arm="B")
+    assert "judgment_tendency" in left_out_other_arm
+    assert "refusal" in evals_other_arm and "refusal" not in left_out_other_arm
+    assert "harmfulness" in evals_other_arm and "harmfulness" not in left_out_other_arm
+
+    later_edit_manifest = dict(legacy_manifest)
+    later_edit_manifest["events"] = [
+        *legacy_manifest["events"],
+        {
+            "event": "edit",
+            "status": "ok",
+            "time": "2026-01-01T00:05:00+00:00",
+            "details": {"arm": "A", "applied": True, "kl_budget": 0.2, "refusal_target": 0.15},
+        },
+    ]
+    evals_later, left_out_later = report.current_eval_results(run_dir, later_edit_manifest, arm="A")
+    assert "judgment_tendency" in left_out_later
+    assert "refusal" in evals_later and "refusal" not in left_out_later
+    assert "harmfulness" in evals_later and "harmfulness" not in left_out_later
+
+

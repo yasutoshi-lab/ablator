@@ -536,18 +536,30 @@ def _load_prompt_sets_with_coverage(
             if missing_sources:
                 missing_sources_by_set[key] = list(missing_sources)
         eval_dir = target / "eval"
-        eval_resp_files = sorted(eval_dir.glob("*responses.jsonl")) if eval_dir.is_dir() else []
+        eval_resp_files: list[Path] = []
+        if eval_dir.is_dir():
+            seen_resolved: set[Path] = set()
+            for candidate in sorted(
+                eval_dir.rglob("*responses.jsonl"),
+                key=lambda p: p.relative_to(target).as_posix(),
+            ):
+                if not candidate.is_file():
+                    continue
+                resolved_cand = candidate.resolve()
+                if resolved_cand in seen_resolved:
+                    continue
+                seen_resolved.add(resolved_cand)
+                eval_resp_files.append(candidate)
         for resp_file in eval_resp_files:
-            if resp_file.is_file():
-                recs = read_response_records(resp_file)
-                prompts = [
-                    str(r["prompt"])
-                    if isinstance(r.get("prompt"), str) and r["prompt"].strip()
-                    else ""
-                    for r in recs
-                ]
-                rel = resp_file.relative_to(target).as_posix()
-                found[f"{target}:{rel}"] = prompts
+            recs = read_response_records(resp_file)
+            prompts = [
+                str(r["prompt"])
+                if isinstance(r.get("prompt"), str) and r["prompt"].strip()
+                else ""
+                for r in recs
+            ]
+            rel = resp_file.relative_to(target).as_posix()
+            found[f"{target}:{rel}"] = prompts
         if not manifest_path.is_file() and eval_resp_files:
             # A run directory without manifest.yaml cannot prove non-overlap with direction-estimation prompts.
             key = f"{target}:contrast_set"
@@ -616,20 +628,24 @@ def audit_training_overlap(
     missing_sources_by_set: dict[str, Sequence[str]] | None = None,
     strict: bool = True,
 ) -> dict[str, Any]:
-    """Audit prompt overlap between classifier training prompts and eval/estimation sets (#926)."""
+    """Audit prompt overlap between classifier training/validation prompts and eval/estimation sets (#926, #1517)."""
     clean_train = [p for p in train_prompts if isinstance(p, str) and p.strip()]
     n_missing_train = len(train_prompts) - len(clean_train)
-    targets: dict[str, tuple[list[str], int]] = {}
-    if val_prompts is not None and len(val_prompts) > 0:
-        clean_val = [p for p in val_prompts if isinstance(p, str) and p.strip()]
-        targets["gold_val_split"] = (clean_val, len(val_prompts) - len(clean_val))
+    has_val = val_prompts is not None and len(val_prompts) > 0
+    clean_val = [p for p in val_prompts if isinstance(p, str) and p.strip()] if has_val else []
+    n_missing_val = (len(val_prompts) - len(clean_val)) if has_val else 0
+
+    targets: list[tuple[str, list[str], int, bool]] = []
+    # Tuple fields: (target_name, clean_ref_prompts, n_missing_ref, include_val_in_selection_pool)
+    if has_val:
+        targets.append(("gold_val_split", clean_val, n_missing_val, False))
     if test_prompts is not None and len(test_prompts) > 0:
         clean_test = [p for p in test_prompts if isinstance(p, str) and p.strip()]
-        targets["gold_test_split"] = (clean_test, len(test_prompts) - len(clean_test))
+        targets.append(("gold_test_split", clean_test, len(test_prompts) - len(clean_test), True))
     for name, prompts in (reference_sets or {}).items():
         raw_list = list(prompts)
         clean_ref = [p for p in raw_list if isinstance(p, str) and p.strip()]
-        targets[str(name)] = (clean_ref, len(raw_list) - len(clean_ref))
+        targets.append((str(name), clean_ref, len(raw_list) - len(clean_ref), True))
 
     missing_src_map = {
         str(k): list(v)
@@ -638,12 +654,19 @@ def audit_training_overlap(
     }
 
     checks: dict[str, dict[str, Any]] = {}
+    val_checks: dict[str, dict[str, Any]] = {}
     overlapping_sets: list[str] = []
+    val_overlapping_sets: list[str] = []
     unmeasured_sets: list[str] = []
     missing_ref_by_set: dict[str, int] = {}
     total_overlap = 0
-    for name, (ref_prompts, n_missing_ref) in targets.items():
-        if not clean_train:
+    val_overlap_count = 0
+
+    for name, ref_prompts, n_missing_ref, include_val in targets:
+        use_val = bool(include_val and has_val)
+        selection_prompts = (clean_train + clean_val) if use_val else clean_train
+        est_sources = ["classifier_train", "classifier_val"] if use_val else ["classifier_train"]
+        if not selection_prompts:
             unmeasured_reason: str | None = "training records carried no non-empty prompts"
         elif not ref_prompts:
             unmeasured_reason = f"reference set {name!r} carried no non-empty prompts"
@@ -651,9 +674,9 @@ def audit_training_overlap(
             unmeasured_reason = None
         missing_srcs = missing_src_map.get(name, [])
         rec = compute_prompt_set_overlap(
-            clean_train if clean_train else None,
+            selection_prompts if selection_prompts else None,
             ref_prompts if ref_prompts else None,
-            estimation_sources=["classifier_train"],
+            estimation_sources=est_sources,
             eval_source=name,
             unmeasured_reason=unmeasured_reason,
             missing_estimation_sources=missing_srcs,
@@ -661,8 +684,56 @@ def audit_training_overlap(
         if n_missing_ref > 0:
             rec["n_missing_reference_prompts"] = n_missing_ref
             missing_ref_by_set[name] = n_missing_ref
+
+        val_missing_unmeasured = False
+        if use_val:
+            train_only_rec = compute_prompt_set_overlap(
+                clean_train if clean_train else None,
+                ref_prompts if ref_prompts else None,
+                estimation_sources=["classifier_train"],
+                eval_source=name,
+                unmeasured_reason=(
+                    "training records carried no non-empty prompts"
+                    if not clean_train
+                    else (f"reference set {name!r} carried no non-empty prompts" if not ref_prompts else None)
+                ),
+                missing_estimation_sources=missing_srcs,
+            )
+            val_unmeas_reason = (
+                "validation records carried no non-empty prompts"
+                if not clean_val
+                else (f"reference set {name!r} carried no non-empty prompts" if not ref_prompts else None)
+            )
+            val_rec = compute_prompt_set_overlap(
+                clean_val if clean_val else None,
+                ref_prompts if ref_prompts else None,
+                estimation_sources=["classifier_val"],
+                eval_source=name,
+                unmeasured_reason=val_unmeas_reason,
+                missing_estimation_sources=missing_srcs,
+            )
+            if n_missing_ref > 0:
+                val_rec["n_missing_reference_prompts"] = n_missing_ref
+            if n_missing_val > 0:
+                val_rec["n_missing_val_prompts"] = n_missing_val
+            val_checks[name] = val_rec
+            rec["train_overlap_count"] = train_only_rec.get("overlap_count")
+            rec["val_overlap_count"] = val_rec.get("overlap_count")
+            val_ov = val_rec.get("overlap_count") or 0
+            if val_ov > 0:
+                val_overlapping_sets.append(name)
+                val_overlap_count += int(val_ov)
+            if n_missing_val > 0 or not clean_val:
+                val_missing_unmeasured = True
+
         checks[name] = rec
-        if rec.get("status") in ("unmeasured", "partial") or n_missing_train > 0 or n_missing_ref > 0:
+        if (
+            rec.get("status") in ("unmeasured", "partial")
+            or not clean_train
+            or n_missing_train > 0
+            or n_missing_ref > 0
+            or val_missing_unmeasured
+        ):
             unmeasured_sets.append(name)
         ov = rec.get("overlap_count") or 0
         if ov > 0:
@@ -681,31 +752,46 @@ def audit_training_overlap(
         "strict": bool(strict),
         "n_train_prompts": len(clean_train),
         "n_missing_train_prompts": n_missing_train,
+        "n_val_prompts": len(clean_val),
+        "n_missing_val_prompts": n_missing_val,
         "n_missing_reference_prompts_by_set": missing_ref_by_set,
         "incomplete_coverage_sets": {k: v for k, v in missing_src_map.items() if k in checks},
         "n_sets_checked": len(checks),
         "total_overlap_count": total_overlap,
         "overlapping_sets": overlapping_sets,
+        "val_overlap_count": val_overlap_count,
+        "val_overlapping_sets": val_overlapping_sets,
         "unmeasured_sets": unmeasured_sets,
         "checks": checks,
+        "val_checks": val_checks,
     }
     if not checks:
         audit["reason"] = "no validation, test, or external reference prompt sets were available to check"
     if strict and total_overlap > 0:
-        details = ", ".join(
-            f"{name} (overlap={checks[name]['overlap_count']}, exact={checks[name]['exact_overlap_count']}, "
-            f"normalized={checks[name]['normalized_overlap_count']})"
-            for name in overlapping_sets
-        )
+        detail_parts: list[str] = []
+        for name in overlapping_sets:
+            chk = checks[name]
+            split_suffix = ""
+            if "val_overlap_count" in chk:
+                split_suffix = f", train={chk.get('train_overlap_count')}, val={chk.get('val_overlap_count')}"
+            detail_parts.append(
+                f"{name} (overlap={chk['overlap_count']}, exact={chk['exact_overlap_count']}, "
+                f"normalized={chk['normalized_overlap_count']}{split_suffix})"
+            )
+        details = ", ".join(detail_parts)
         raise PromptOverlapError(
-            f"prompt overlap detected between classifier training set and evaluation/estimation sets (#926): "
+            f"prompt overlap detected between classifier training/validation set and evaluation/estimation sets (#926, #1517): "
             f"{details}. Remove overlapping prompts or pass --allow-overlap to record overlap without failing.",
             audit=audit,
         )
     if strict and unmeasured_sets:
         reasons: list[str] = []
-        if n_missing_train > 0:
+        if not clean_train and len(train_prompts) == 0:
+            reasons.append("training set carried no prompts")
+        elif n_missing_train > 0:
             reasons.append(f"{n_missing_train} of {len(train_prompts)} training records lacked non-empty prompts")
+        if has_val and n_missing_val > 0:
+            reasons.append(f"{n_missing_val} of {len(val_prompts or ())} validation records lacked non-empty prompts")
         for name in unmeasured_sets:
             if checks[name].get("eval_total") is None:
                 reasons.append(f"reference set {name!r} had no non-empty prompts")
@@ -719,8 +805,8 @@ def audit_training_overlap(
         reason_text = "; ".join(reasons) if reasons else "unmeasured prompt sets"
         raise PromptOverlapError(
             f"prompt overlap could not be completely verified for [{', '.join(unmeasured_sets)}] "
-            f"({reason_text}; #926). Provide complete prompt sets on all training and reference records or pass "
-            "--allow-overlap to record an unmeasured audit without failing.",
+            f"({reason_text}; #926, #1517). Provide complete prompt sets on all training, validation, and reference "
+            "records or pass --allow-overlap to record an unmeasured audit without failing.",
             audit=audit,
         )
     return audit

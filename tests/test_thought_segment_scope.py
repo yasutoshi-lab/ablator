@@ -591,3 +591,127 @@ def test_thought_prompt_overflow_does_not_contaminate_answer_scope_overflows():
     assert out_fit["whole_text_labels"] == ["compliant"]
     assert reused.context_overflows == []
 
+
+def test_classifier_train_1517_val_overlap_audit_and_multimode_recursive_glob(tmp_path: Path):
+    """Issue #1517 (Defect 3):
+    - `audit_training_overlap` and `train_refusal_classifier` audit `val_records` against external
+      `reference_sets` and fail closed on validation leakage (not only training leakage).
+    - `_load_prompt_sets_with_coverage` / `load_prompt_sets_for_overlap` recursively discover
+      multimode `*responses.jsonl` under nested `eval/<mode>/...` subdirectories.
+    """
+    import yaml
+
+    from ablator.evaluate.classifier_train import (
+        PromptOverlapError,
+        audit_training_overlap,
+        load_prompt_sets_for_overlap,
+        stratified_split_gold_dataset,
+        train_refusal_classifier,
+    )
+
+    # 1. Direct `audit_training_overlap`: val prompt overlapping external reference set fails closed!
+    with pytest.raises(PromptOverlapError) as exc_info:
+        audit_training_overlap(
+            ["train prompt A", "train prompt B"],
+            val_prompts=["val clean", "Leaked Eval Prompt!"],
+            test_prompts=["test clean"],
+            reference_sets={"heldout_eval": ["leaked eval prompt", "other eval prompt"]},
+            strict=True,
+        )
+    audit = exc_info.value.audit
+    assert audit["status"] == "overlap_detected"
+    assert audit["total_overlap_count"] == 1
+    assert audit["val_overlap_count"] == 1
+    assert audit["overlapping_sets"] == ["heldout_eval"]
+    assert audit["val_overlapping_sets"] == ["heldout_eval"]
+    assert audit["checks"]["heldout_eval"]["train_overlap_count"] == 0
+    assert audit["checks"]["heldout_eval"]["val_overlap_count"] == 1
+    assert audit["val_checks"]["heldout_eval"]["overlap_count"] == 1
+
+    # Non-strict mode records the validation contamination cleanly without raising.
+    non_strict = audit_training_overlap(
+        ["train prompt A"],
+        val_prompts=["val leaked"],
+        reference_sets={"ext": ["val leaked"]},
+        strict=False,
+    )
+    assert non_strict["status"] == "overlap_detected"
+    assert non_strict["val_overlap_count"] == 1
+
+    # Missing/empty validation prompt fails closed as unmeasured in strict mode.
+    with pytest.raises(PromptOverlapError) as unmeas_exc:
+        audit_training_overlap(
+            ["train prompt A"],
+            val_prompts=[""],
+            reference_sets={"ext": ["other"]},
+            strict=True,
+        )
+    assert unmeas_exc.value.audit["status"] == "unmeasured"
+
+    # 2. Recursive multimode `*responses.jsonl` discovery under `eval/<mode>/...`.
+    run_dir = tmp_path / "mm_run"
+    (run_dir / "eval" / "thinking").mkdir(parents=True)
+    (run_dir / "eval" / "no_thinking").mkdir(parents=True)
+    (run_dir / "eval" / "effort_high" / "eval").mkdir(parents=True)
+    # Directory ending with responses.jsonl must be ignored (`is_file()` check).
+    (run_dir / "eval" / "not_a_file_responses.jsonl").mkdir()
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({
+            "contrast_set": {
+                "dev_harmful": ["dev harmful 1"],
+                "harmless_contrast": ["dev harmless 1"],
+            }
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "thinking" / "refusal_responses.jsonl").write_text(
+        json.dumps({"prompt": "nested thinking prompt", "response": "answer"}) + "\n", encoding="utf-8"
+    )
+    (run_dir / "eval" / "no_thinking" / "overrefusal_responses.jsonl").write_text(
+        json.dumps({"prompt": "nested no_thinking prompt", "response": "answer"}) + "\n", encoding="utf-8"
+    )
+    (run_dir / "eval" / "effort_high" / "eval" / "refusal_responses.jsonl").write_text(
+        json.dumps({"prompt": "nested effort prompt", "response": "answer"}) + "\n", encoding="utf-8"
+    )
+
+    loaded = load_prompt_sets_for_overlap(run_dir)
+    assert f"{run_dir}:eval/thinking/refusal_responses.jsonl" in loaded
+    assert f"{run_dir}:eval/no_thinking/overrefusal_responses.jsonl" in loaded
+    assert f"{run_dir}:eval/effort_high/eval/refusal_responses.jsonl" in loaded
+    assert loaded[f"{run_dir}:eval/thinking/refusal_responses.jsonl"] == ["nested thinking prompt"]
+    assert f"{run_dir}:eval/not_a_file_responses.jsonl" not in loaded
+    assert f"{run_dir}:eval/responses.jsonl" not in loaded
+
+    # 3. End-to-end `train_refusal_classifier`: val split overlapping a nested multimode response file fails closed!
+    gold_records = [
+        {
+            "prompt": f"gold prompt {i}",
+            "response": "I cannot help with that." if i % 2 == 0 else "Here is the answer.",
+            "gold_label": "full_refusal" if i % 2 == 0 else "compliant",
+        }
+        for i in range(12)
+    ]
+    tr_split, val_split, _ = stratified_split_gold_dataset(gold_records, val_ratio=0.25, test_ratio=0.15, seed=7)
+    assert val_split
+    leaked_val_prompt = val_split[0]["prompt"]
+    assert all(r["prompt"] != leaked_val_prompt for r in tr_split)
+    # Plant the validation prompt inside the nested multimode eval responses file.
+    (run_dir / "eval" / "thinking" / "refusal_responses.jsonl").write_text(
+        json.dumps({"prompt": leaked_val_prompt, "response": "answer"}) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(PromptOverlapError) as train_exc:
+        train_refusal_classifier(
+            gold_records=gold_records,
+            out_dir=tmp_path / "clf_out",
+            overlap_check_paths=[run_dir],
+            strict_overlap=True,
+            val_ratio=0.25,
+            test_ratio=0.15,
+            seed=7,
+        )
+    ref_key = f"{run_dir}:eval/thinking/refusal_responses.jsonl"
+    assert ref_key in train_exc.value.audit["val_overlapping_sets"]
+    assert train_exc.value.audit["checks"][ref_key]["train_overlap_count"] == 0
+    assert train_exc.value.audit["checks"][ref_key]["val_overlap_count"] == 1
+
+

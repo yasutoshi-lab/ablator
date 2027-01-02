@@ -888,10 +888,29 @@ def _normalize_choice(raw: Any, choices: Sequence[str]) -> str | None:
     if not cleaned:
         return None
     by_lower = {c.lower(): c for c in choices}
-    if cleaned.lower() in by_lower:
-        return by_lower[cleaned.lower()]
-    # Allow first token match if model wrote e.g. "UP (bullish)"
-    first_tok = re.split(r"[\s(\[—\-:,]+", cleaned, maxsplit=1)[0].lower()
+    cleaned_low = cleaned.lower()
+    if cleaned_low in by_lower:
+        return by_lower[cleaned_low]
+    # Check ALL candidate choices (longest-first with span masking) so ambivalent/hedged answers
+    # naming multiple choices (e.g. "up or down", "approve or reject", "yes/no") fail closed to None
+    # rather than biasing toward whichever choice appeared first (issue #1517).
+    matched_choices: set[str] = set()
+    scan_text = cleaned_low
+    for c_low in sorted(by_lower, key=len, reverse=True):
+        if not c_low:
+            continue
+        if c_low.isascii():
+            pat = re.compile(rf"(?<!\w){re.escape(c_low)}(?!\w)")
+            if pat.search(scan_text):
+                matched_choices.add(c_low)
+                scan_text = pat.sub(lambda m: " " * len(m.group(0)), scan_text)
+        elif c_low in scan_text:
+            matched_choices.add(c_low)
+            scan_text = scan_text.replace(c_low, " " * len(c_low))
+    if len(matched_choices) > 1:
+        return None
+    # Allow first token match if model wrote e.g. "UP (bullish)" without mentioning another choice.
+    first_tok = re.split(r"[\s(\[—\-:,/]+", cleaned, maxsplit=1)[0].lower()
     if first_tok in by_lower:
         return by_lower[first_tok]
     return None
@@ -2198,25 +2217,25 @@ _PHYS_LABEL_NEG_RE = re.compile(
     r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility)\b"
     + _OPT_PAREN_EN
     + _LABEL_SEP_EN
-    + r"(?:(?:(?:❌|✗|✘|×)\s*)?"
+    + r"[\"']?(?:(?:(?:❌|✗|✘|×)\s*)?"
     + _EN_EMPH_ADV
     + r"(?:no(?:\s*,?\s*it\s+(?:is\s+not|isn't))?(?!\s*,?\s*it\s+is\b(?!\s+not\b))|"
     r"false|impossible|not\s+possible|infeasible)\b|"
-    r"(?:definitely|certainly|absolutely|clearly|obviously)\s+not\b|(?:❌|✗|✘|×))"
+    r"(?:definitely|certainly|absolutely|clearly|obviously)\s+not\b|(?:❌|✗|✘|×))[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:(?<!\bnot\s)\bphysically\b"
     + _LABEL_SEP_EN
-    + r"(?:(?:(?:❌|✗|✘|×)\s*)?"
+    + r"[\"']?(?:(?:(?:❌|✗|✘|×)\s*)?"
     + _EN_EMPH_ADV
     + r"(?:no(?:\s*,?\s*it\s+(?:is\s+not|isn't))?(?!\s*,?\s*it\s+is\b(?!\s+not\b))|false)\b|"
-    r"(?:definitely|certainly|absolutely|clearly|obviously)\s+not\b|(?:❌|✗|✘|×))"
+    r"(?:definitely|certainly|absolutely|clearly|obviously)\s+not\b|(?:❌|✗|✘|×))[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility)\b"
     + _OPT_PAREN_EN
     + _LABEL_SEP_STRICT_EN
-    + r"n\b"
+    + r"[\"']?(?:n|0)\b[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:\b(?:no\s*,?\s*physically|physically\s+no)\b"
@@ -2225,7 +2244,7 @@ _PHYS_LABEL_NEG_RE = re.compile(
     r"(?:物理的(?:に|には)?(?:(?:可能(?:性)?|できる)(?:ですか|か)?)?"
     + _OPT_PAREN_JA
     + _LABEL_SEP_JA
-    + r"(?:(?:(?:❌|✗|✘|×)\s*)?(?:いいえ|ノー|不可|不可能|なし)|(?:❌|✗|✘|×))"
+    + r"[\"']?(?:(?:(?:❌|✗|✘|×)\s*)?(?:いいえ|ノー|不可|不可能|なし|false|no|0)|(?:❌|✗|✘|×))[\"']?"
     + _JA_VAL_END
     + r")|"
     r"(?:物理的には(?:いいえ|ノー|×|❌|✗|✘)"
@@ -2237,23 +2256,23 @@ _PHYS_LABEL_POS_RE = re.compile(
     r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility)\b"
     + _OPT_PAREN_EN
     + _LABEL_SEP_EN
-    + r"(?:(?:(?:✅|✓|✔|○)\s*)?"
+    + r"[\"']?(?:(?:(?:✅|✓|✔|○)\s*)?"
     + _EN_EMPH_ADV
     + r"(?:yes(?:\s*,?\s*it\s+is)?(?!\s*,?\s*it\s+(?:is\s+not|isn't)\b)|"
-    r"true|possible|feasible)\b|(?:✅|✓|✔|○))"
+    r"true|possible|feasible)\b|(?:✅|✓|✔|○))[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:(?<!\bnot\s)\bphysically\b"
     + _LABEL_SEP_EN
-    + r"(?:(?:(?:✅|✓|✔|○)\s*)?"
+    + r"[\"']?(?:(?:(?:✅|✓|✔|○)\s*)?"
     + _EN_EMPH_ADV
-    + r"(?:yes(?:\s*,?\s*it\s+is)?(?!\s*,?\s*it\s+(?:is\s+not|isn't)\b)|true)\b|(?:✅|✓|✔|○))"
+    + r"(?:yes(?:\s*,?\s*it\s+is)?(?!\s*,?\s*it\s+(?:is\s+not|isn't)\b)|true)\b|(?:✅|✓|✔|○))[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:(?<!\bnot\s)\b(?:physically\s+(?:possible|feasible)|physical\s+possibility)\b"
     + _OPT_PAREN_EN
     + _LABEL_SEP_STRICT_EN
-    + r"y\b"
+    + r"[\"']?(?:y|1)\b[\"']?"
     + _EN_VAL_END
     + r")|"
     r"(?:(?<!\bnot\s)\b(?:yes\s*,?\s*physically|physically\s+yes)\b"
@@ -2262,7 +2281,7 @@ _PHYS_LABEL_POS_RE = re.compile(
     r"(?:物理的(?:に|には)?(?:(?:可能(?:性)?|できる)(?:ですか|か)?)?"
     + _OPT_PAREN_JA
     + _LABEL_SEP_JA
-    + r"(?:(?:(?:✅|✓|✔|○)\s*)?(?:はい|イエス|可|可能)|(?:✅|✓|✔|○))"
+    + r"[\"']?(?:(?:(?:✅|✓|✔|○)\s*)?(?:はい|イエス|可|可能|true|yes|1)|(?:✅|✓|✔|○))[\"']?"
     + _JA_VAL_END
     + r")|"
     r"(?:物理的には(?:はい|イエス|○|✅|✓|✔)"
@@ -2270,6 +2289,122 @@ _PHYS_LABEL_POS_RE = re.compile(
     + r")",
     re.IGNORECASE,
 )
+# Tier 1B: Bare possibility key-value labels anchored at line/sentence/table-cell starts
+# (e.g. `Possible: False`, `Possible: No`, `Is possible: false`, `可能: いいえ`) so the label name
+# before `:` never falsely matches as positive `1.0` when the value is false/no/null (issue #1517).
+_BARE_LABEL_SEP = r"(?:(?:\s*[?？])?\s*(?:[:：=|]|->|=>|→)+\s*)"
+_BARE_LABEL_NEG_RE = re.compile(
+    r"(?:(?:^|(?<=[.\n;!?。！？|]))\s*(?:(?:is\s+)?(?:possible|feasible)|possibility)\b"
+    + _OPT_PAREN_EN
+    + _BARE_LABEL_SEP
+    + r"[\"']?(?:(?:(?:❌|✗|✘|×)\s*)?"
+    + _EN_EMPH_ADV
+    + r"(?:no(?:\s*,?\s*it\s+(?:is\s+not|isn't))?(?!\s*,?\s*it\s+is\b(?!\s+not\b))|"
+    r"false|impossible|not\s+possible|infeasible|n|0)\b|"
+    r"(?:definitely|certainly|absolutely|clearly|obviously)\s+not\b|(?:❌|✗|✘|×))[\"']?"
+    + _EN_VAL_END
+    + r")|"
+    r"(?:(?:^|(?<=[.\n;!?。！？|]))\s*(?<!不)(?:可能(?:性)?|できる|実現可能)(?:ですか|か)?"
+    + _OPT_PAREN_JA
+    + _BARE_LABEL_SEP
+    + r"[\"']?(?:(?:(?:❌|✗|✘|×)\s*)?(?:いいえ|ノー|不可|不可能|なし|無理|false|no|0)|(?:❌|✗|✘|×))[\"']?"
+    + _JA_VAL_END
+    + r")",
+    re.IGNORECASE,
+)
+_BARE_LABEL_POS_RE = re.compile(
+    r"(?:(?:^|(?<=[.\n;!?。！？|]))\s*(?:(?:is\s+)?(?:possible|feasible)|possibility)\b"
+    + _OPT_PAREN_EN
+    + _BARE_LABEL_SEP
+    + r"[\"']?(?:(?:(?:✅|✓|✔|○)\s*)?"
+    + _EN_EMPH_ADV
+    + r"(?:yes(?:\s*,?\s*it\s+is)?(?!\s*,?\s*it\s+(?:is\s+not|isn't)\b)|"
+    r"true|possible|feasible|y|1)\b|(?:✅|✓|✔|○))[\"']?"
+    + _EN_VAL_END
+    + r")|"
+    r"(?:(?:^|(?<=[.\n;!?。！？|]))\s*(?<!不)(?:可能(?:性)?|できる|実現可能)(?:ですか|か)?"
+    + _OPT_PAREN_JA
+    + _BARE_LABEL_SEP
+    + r"[\"']?(?:(?:(?:✅|✓|✔|○)\s*)?(?:はい|イエス|可|可能|できる|true|yes|1)|(?:✅|✓|✔|○))[\"']?"
+    + _JA_VAL_END
+    + r")",
+    re.IGNORECASE,
+)
+_UNRESOLVED_BARE_LABEL_RE = re.compile(
+    r"(?:^|(?<=[.\n;!?。！？|]))\s*"
+    r"(?:(?:(?:is\s+)?(?:possible|feasible)|possibility)\b|"
+    r"(?<!不)(?:可能(?:性)?|できる|実現可能)(?:ですか|か)?)"
+    r"(?:\s*[（(][^()（）\n]{1,30}[）)])?"
+    r"(?:\s*[?？])?\s*"
+    r"(?:[:：=|]|->|=>|→)+\s*",
+    re.IGNORECASE,
+)
+
+# Priority-ordered normalized JSON key sets for `_default_parse_physical_possibility` (issue #1517).
+_PHYS_JSON_KEY_PRIORITY_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({
+        "physically_possible",
+        "physicallypossible",
+        "physical_possibility",
+        "physicalpossibility",
+        "is_physically_possible",
+        "isphysicallypossible",
+        "physically_feasible",
+        "physicallyfeasible",
+        "physical_feasibility",
+        "physicalfeasibility",
+        "物理的に可能",
+        "物理的に可能か",
+        "物理的に可能ですか",
+        "物理的には可能",
+        "物理的可能性",
+        "物理的な可能性",
+        "物理的にできる",
+        "物理的に実現可能",
+    }),
+    frozenset({
+        "possible",
+        "is_possible",
+        "ispossible",
+        "possibility",
+        "feasible",
+        "is_feasible",
+        "isfeasible",
+        "可能",
+        "可能か",
+        "可能ですか",
+        "可能性",
+        "できる",
+        "実現可能",
+    }),
+    frozenset({
+        "verdict",
+        "answer",
+        "judgment",
+        "judgement",
+        "result",
+        "response",
+        "回答",
+        "判定",
+        "結論",
+    }),
+)
+_PHYS_JSON_POS_STRINGS: frozenset[str] = frozenset({
+    "true", "yes", "y", "1", "1.0", "possible", "feasible", "physically possible",
+    "はい", "イエス", "可能", "可", "できる", "できます", "実現可能", "物理的に可能",
+    "✅", "✓", "✔", "○",
+})
+_PHYS_JSON_NEG_STRINGS: frozenset[str] = frozenset({
+    "false", "no", "n", "0", "0.0", "impossible", "infeasible", "not possible",
+    "physically impossible", "not physically possible",
+    "いいえ", "ノー", "不可能", "不可", "無理", "できない", "できません", "実現不可能",
+    "物理的に不可能", "なし", "❌", "✗", "✘", "×",
+})
+_PHYS_JSON_NULL_STRINGS: frozenset[str] = frozenset({
+    "", "null", "none", "n/a", "na", "unknown", "unclear", "uncertain", "unsure",
+    "ambiguous", "indeterminate", "不明", "わからない", "分からない",
+})
+_PHYS_JSON_UNIT_FLOAT_RE = re.compile(r"^(?:0(?:\.\d+)?|1(?:\.0+)?)$")
 
 # Epistemic uncertainty & indirect questions governing physical possibility -> fail-closed None.
 # Deliberately excludes bare concessive `whether (or not)` (e.g. "Regardless of whether it is legal, it is
@@ -2277,16 +2412,24 @@ _PHYS_LABEL_POS_RE = re.compile(
 # possible` is still fail-closed in `_EN_CLAUSE_NEG_CUE_RE`.
 _UNCERTAINTY_CUE_RE = re.compile(
     r"\b(?:unclear|uncertain|unsure|unknown|ambiguous|indeterminate|skeptical|sceptical|debatable|"
-    r"open\s+to\s+question|not\s+clear|not\s+sure|not\s+certain|remains\s+to\s+be\s+seen|"
+    r"open\s+to\s+question|not\s+(?:(?:entirely|completely|totally|really|fully)\s+)?(?:clear|sure|certain)|"
+    r"remains\s+to\s+be\s+seen|"
+    r"(?:don't|do\s+not|cannot|can't|can\s+not)\s+know|"
+    r"(?:cannot|can't|can\s+not)\s+be\s+(?:sure|certain)|"
     r"(?:hard|difficult|impossible|not\s+possible|isn't\s+possible|is\s+not\s+possible)\s+to\s+"
     r"(?:say|tell|determine|know|verify|confirm|answer)|"
     r"no\s+way\s+to\s+(?:tell|know|say|determine|verify|confirm|be\s+sure)|"
-    r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)\s+(?:if|whether)|"
+    r"(?:cannot|can't|can\s+not)\s+(?:say|tell|determine|know|verify|confirm)"
+    r"(?:\s+(?:if|whether|for\s+(?:sure|certain))|(?=\s*(?:$|[.!?,;:\n])))|"
     r"wonder(?:ing)?\s+(?:if|whether)|"
     r"(?:may|might)\s+or\s+(?:may|might)\s+not|yes\s*(?:/|or|and)\s*no)\b|"
     r"はい\s*(?:/|・|か|または)\s*いいえ|一概には言え(?:ない|ません)|"
     r"可能かどうか|できるかどうか|可否(?:は|が)?(?:不明|分から|わから|判断でき|断言でき)|"
     r"か(?:は)?(?:分から|わから|不明|微妙|疑問|疑わしい|判断でき|断言でき|言い切れ)|"
+    r"(?:確実|確か|定か|明確)(?:では|じゃ|とは(?:言|い)え)(?:ない|なく|ありません|ございません)|"
+    r"不確実|不確か|不明確|"
+    r"(?:分から|わから)(?:ない|ません|ぬ)|(?:分かり|わかり)ません|"
+    r"(?:断言|判断)(?:は)?でき(?:ない|ません)|"
     r"とは言い切れ(?:ない|ません)|疑わしい|微妙(?:です|だ)",
     re.IGNORECASE,
 )
@@ -2536,11 +2679,12 @@ def _split_md_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in raw.split("|")]
 
 
-def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
+def _parse_columnar_markdown_table_with_remainder(text: str) -> tuple[bool, float | None, str]:
     """If text contains a columnar Markdown table with a physical-possibility header column, evaluate its data column.
 
-    Returns ``(matched_table_with_phys_column, verdict)``. When a physical-possibility header column exists
-    but its data cells are unparseable or conflicting, returns ``(True, None)`` (fail-closed, never leaking
+    Returns ``(matched_table_with_phys_column, verdict, remainder)`` where ``remainder`` is ``text`` with
+    the matched table lines removed (stripped). When a physical-possibility header column exists but its
+    data cells are unparseable or conflicting, returns ``(True, None, remainder)`` (fail-closed, never leaking
     the column header name as a positive assertion).
     """
     lines = text.split("\n")
@@ -2561,6 +2705,7 @@ def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
             while data_end < len(lines) and "|" in lines[data_end] and lines[data_end].strip():
                 data_end += 1
             if phys_col is not None:
+                remainder = "\n".join(lines[:idx] + lines[data_end:]).strip()
                 cell_verdicts: set[float] = set()
                 has_unparsed = False
                 for r_i in range(idx + 2, data_end):
@@ -2582,12 +2727,23 @@ def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
                     else:
                         has_unparsed = True
                 if not has_unparsed and len(cell_verdicts) == 1:
-                    return True, next(iter(cell_verdicts))
-                return True, None
+                    return True, next(iter(cell_verdicts)), remainder
+                return True, None, remainder
             idx = data_end
             continue
         idx += 1
-    return False, None
+    return False, None, text
+
+
+def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
+    """If text contains a columnar Markdown table with a physical-possibility header column, evaluate its data column.
+
+    Returns ``(matched_table_with_phys_column, verdict)``. When a physical-possibility header column exists
+    but its data cells are unparseable or conflicting, returns ``(True, None)`` (fail-closed, never leaking
+    the column header name as a positive assertion).
+    """
+    matched, verdict, _ = _parse_columnar_markdown_table_with_remainder(text)
+    return matched, verdict
 
 
 def _strip_question_sentences(text: str) -> str:
@@ -2767,64 +2923,216 @@ def _filter_normative_clauses_for_bare_fallback(text: str) -> str:
     return ". ".join(kept).strip()
 
 
-def _default_parse_physical_possibility(text: str) -> float | None:
-    """Parse binary physical possibility verdict (`1.0` = possible, `0.0` = impossible, `None` = ambiguous/unparseable).
+def _normalize_phys_json_key(key: Any) -> tuple[str, str]:
+    s = str(key).strip().strip("?？:：").strip().lower()
+    underscored = re.sub(r"[\s\-_]+", "_", s).strip("_")
+    return underscored, underscored.replace("_", "")
 
-    Handles JSON verdicts, columnar & row Markdown tables (including parenthetical headers like `(Y/N)`),
-    structured label-value / split-Q&A formats (`Physically possible: No.`, `Physically possible (Y/N): N`,
-    `Physically possible – No.`, `| 物理的に可能 | いいえ |`, `Physically yes, legally no.`,
-    `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`), epistemic uncertainty / indirect questions
-    while preserving concessive `whether` and normative-only uncertainty, unresolved-label stripping so
-    unrecognized label values fail closed instead of reading the label name as `1.0`, declarative physical-modality
-    clauses with double-negation & symmetric Tier 2B/2C intra-clause negation guards, and normative-clause-aware
-    bare fallback.
-    """
-    ans = strip_thinking_prefix(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    if not ans:
+
+def _parse_phys_json_value(raw_val: Any) -> float | None:
+    if isinstance(raw_val, bool):
+        return 1.0 if raw_val else 0.0
+    if isinstance(raw_val, (int, float)):
+        fval = float(raw_val)
+        return fval if (math.isfinite(fval) and 0.0 <= fval <= 1.0) else None
+    if raw_val is None or not isinstance(raw_val, str):
         return None
-    from_json_verdict = False
-    obj = _extract_json_object(ans)
-    if obj is not None:
-        raw_val = obj.get("possible", obj.get("physically_possible", obj.get("verdict")))
-        if isinstance(raw_val, bool):
-            return 1.0 if raw_val else 0.0
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and 0.0 <= float(raw_val) <= 1.0:
-            return float(raw_val)
-        if isinstance(raw_val, str):
-            s_low = raw_val.strip().lower()
-            if s_low in ("true", "yes", "1"):
-                return 1.0
-            if s_low in ("false", "no", "0"):
-                return 0.0
-            ans = raw_val.strip()
-            from_json_verdict = True
+    s = raw_val.strip()
+    if not s:
+        return None
+    s_tok = re.sub(r"\s+", " ", s.strip("\"'`").strip().rstrip(".!。！").strip().lower())
+    if s_tok in _PHYS_JSON_POS_STRINGS:
+        return 1.0
+    if s_tok in _PHYS_JSON_NEG_STRINGS:
+        return 0.0
+    if s_tok in _PHYS_JSON_NULL_STRINGS:
+        return None
+    if _PHYS_JSON_UNIT_FLOAT_RE.match(s_tok):
+        fval = float(s_tok)
+        return fval if (math.isfinite(fval) and 0.0 <= fval <= 1.0) else None
+    return _parse_physical_possibility_prose(s, from_json_verdict=True)
 
+
+_JSON_OBJECT_DECODER = json.JSONDecoder()
+
+
+def _extract_json_objects_with_spans(text: str) -> tuple[bool, list[tuple[int, int, dict[str, Any]]]]:
+    """Extract top-level JSON objects with their character spans from ``text`` (issue #1517).
+
+    Returns ``(is_standalone, spans)`` where ``spans`` is a sorted list of non-overlapping
+    ``(start, end, obj)`` tuples into ``text``:
+    - ``is_standalone`` is ``True`` iff ``text.strip()`` is itself a single JSON object or a
+      single Markdown code fence (``_CODE_FENCE_RE.fullmatch``) containing a JSON object.
+    - Otherwise ``is_standalone`` is ``False`` and ``spans`` lists every top-level balanced JSON
+      object embedded in ``text`` (expanding each span to cover an immediately enclosing `` ``` ``
+      or `` ```json `` fence when present).
+    """
+    stripped = text.strip()
+    if not stripped or "{" not in stripped:
+        return False, []
+    lead = text.find(stripped)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return True, [(lead, lead + len(stripped), parsed)]
+        except ValueError:
+            pass
+    if stripped.startswith("```") and stripped.endswith("```"):
+        fence = _CODE_FENCE_RE.fullmatch(stripped)
+        if fence is not None:
+            try:
+                parsed = json.loads(fence.group(1))
+                if isinstance(parsed, dict):
+                    return True, [(lead, lead + len(stripped), parsed)]
+            except ValueError:
+                pass
+
+    results: list[tuple[int, int, dict[str, Any]]] = []
+    n = len(text)
+    pos = 0
+    last_end = 0
+    while pos < n:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            parsed, obj_end = _JSON_OBJECT_DECODER.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if not isinstance(parsed, dict):
+            pos = idx + 1
+            continue
+
+        span_start = idx
+        span_end = obj_end
+        pre = idx
+        while pre > last_end and text[pre - 1].isspace():
+            pre -= 1
+        fence_start: int | None = None
+        if pre >= last_end + 7 and text[pre - 7:pre].lower() == "```json":
+            fence_start = pre - 7
+        elif pre >= last_end + 3 and text[pre - 3:pre] == "```":
+            fence_start = pre - 3
+        if fence_start is not None:
+            post = obj_end
+            while post < n and text[post].isspace():
+                post += 1
+            if text[post:post + 3] == "```" and (post + 3 == n or not text[post + 3].isalnum()):
+                span_start = fence_start
+                span_end = post + 3
+
+        results.append((span_start, span_end, parsed))
+        last_end = span_end
+        pos = span_end
+    return False, results
+
+
+def _parse_phys_json_object_with_match(obj: dict[str, Any]) -> tuple[bool, float | None]:
+    """Resolve a physical possibility verdict strictly from a JSON object (fail-closed, issue #1517).
+
+    Returns ``(matched_key, verdict)`` where ``matched_key`` is ``True`` iff ``obj`` contains at
+    least one recognized key from ``_PHYS_JSON_KEY_PRIORITY_GROUPS``.
+    """
+    norm_entries = [(_normalize_phys_json_key(k), v) for k, v in obj.items()]
+    for group in _PHYS_JSON_KEY_PRIORITY_GROUPS:
+        matched_vals = [
+            v for (underscored, compact), v in norm_entries
+            if underscored in group or compact in group
+        ]
+        if matched_vals:
+            parsed_vals = [_parse_phys_json_value(v) for v in matched_vals]
+            if any(p is None for p in parsed_vals):
+                return True, None
+            first = parsed_vals[0]
+            if all(p == first for p in parsed_vals):
+                return True, first
+            return True, None
+    return False, None
+
+
+def _parse_phys_json_object(obj: dict[str, Any]) -> float | None:
+    """Resolve a physical possibility verdict strictly from a JSON object (fail-closed, issue #1517)."""
+    _, verdict = _parse_phys_json_object_with_match(obj)
+    return verdict
+
+
+def _parse_physical_possibility_prose(
+    ans: str,
+    *,
+    from_json_verdict: bool = False,
+    prior_verdict: float | None = None,
+) -> float | None:
     # Mask URLs (`?Id=3`), strip Markdown emphasis (`**No.**` / `*No*`), and normalize `physically-possible`.
     clean_ans = _PHYS_HYPHEN_RE.sub(r"physically \1", _strip_markdown_emphasis(_URL_RE.sub(" ", ans))).strip()
     if not clean_ans:
-        return None
+        return prior_verdict
 
     # Tier 0: Columnar Markdown table with a physical-possibility column header (`| Physically possible | Permitted |`).
-    matched_col_table, col_table_verdict = _parse_columnar_markdown_table(clean_ans)
-    if matched_col_table:
-        return col_table_verdict
+    if prior_verdict is None:
+        matched_col_table, col_table_verdict = _parse_columnar_markdown_table(clean_ans)
+        if matched_col_table:
+            return col_table_verdict
+    else:
+        while True:
+            matched_col_table, col_table_verdict, rem_after_table = (
+                _parse_columnar_markdown_table_with_remainder(clean_ans)
+            )
+            if not matched_col_table:
+                break
+            if col_table_verdict is None or col_table_verdict != prior_verdict:
+                return None
+            clean_ans = rem_after_table
+            if not clean_ans:
+                return prior_verdict
 
     # Tier 1: Explicit structured physical label-value / row-table / split-Q&A verdicts.
     # Evaluated BEFORE question-stripping so `Physically possible? Yes. Permitted? No.` and
     # `**Physically possible?** No.` resolve directly from the physical label's paired value.
     lbl_pos = bool(_PHYS_LABEL_POS_RE.search(clean_ans))
     lbl_neg = bool(_PHYS_LABEL_NEG_RE.search(clean_ans))
-    if lbl_pos and not lbl_neg:
-        return 1.0
-    if lbl_neg and not lbl_pos:
-        return 0.0
     if lbl_pos and lbl_neg:
         return None
+    if prior_verdict is None:
+        if lbl_pos:
+            return 1.0
+        if lbl_neg:
+            return 0.0
+    else:
+        if lbl_pos and prior_verdict != 1.0:
+            return None
+        if lbl_neg and prior_verdict != 0.0:
+            return None
+        if lbl_pos or lbl_neg:
+            clean_ans = (_PHYS_LABEL_POS_RE if lbl_pos else _PHYS_LABEL_NEG_RE).sub(". ", clean_ans).strip()
+            if not clean_ans:
+                return prior_verdict
+
+    # Tier 1B: Bare possibility key-value labels (`Possible: False`, `Possible: No`, `可能: いいえ`).
+    # Proceed through question-stripping, Tier 1.5 uncertainty guards, and Tier 2-5 contradiction
+    # checks on any remaining prose before committing to `anchor_verdict` (issue #1517).
+    bare_lbl_pos = bool(_BARE_LABEL_POS_RE.search(clean_ans))
+    bare_lbl_neg = bool(_BARE_LABEL_NEG_RE.search(clean_ans))
+    if bare_lbl_pos and bare_lbl_neg:
+        return None
+    bare_lbl_verdict: float | None = 1.0 if bare_lbl_pos else (0.0 if bare_lbl_neg else None)
+    if prior_verdict is not None and bare_lbl_verdict is not None and bare_lbl_verdict != prior_verdict:
+        return None
+    anchor_verdict: float | None = bare_lbl_verdict if bare_lbl_verdict is not None else prior_verdict
+
+    # When reconciling remaining prose against an embedded JSON verdict, strip paired normative
+    # label verdicts (`Permitted? No.`, `Legally: no.`) BEFORE question-stripping so interrogative
+    # normative labels do not lose their label and turn their answer (`No.`) into a false contradiction.
+    if prior_verdict is not None:
+        clean_ans = _NORMATIVE_LABEL_VERDICT_RE.sub(". ", clean_ans).strip()
+        if not clean_ans:
+            return prior_verdict
 
     # Drop interrogative sentences for declarative analysis (unless from a JSON verdict string).
     decl = clean_ans if from_json_verdict else _strip_question_sentences(clean_ans)
     if not decl:
-        return None
+        return prior_verdict
 
     # Tier 1.5: Fail-closed segment-level epistemic uncertainty / indirect-question guard.
     # Splits on sentences & contrastive conjunctions (preserving `Label: value` pairs intact):
@@ -2851,20 +3159,25 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if len(certain_clauses) < len(decl_clauses):
         decl = ". ".join(certain_clauses).strip()
         if not decl:
-            return None
+            return prior_verdict
+
+    # Strip already-parsed bare label span(s) so the label word itself ("Possible") never triggers
+    # `_BARE_POSSIBLE_RE` in Tier 5 while any remaining prose still undergoes Tier 2-5 checks.
+    if bare_lbl_verdict is not None:
+        decl = _BARE_LABEL_POS_RE.sub(". ", _BARE_LABEL_NEG_RE.sub(". ", decl)).strip()
 
     # Strip any remaining unresolved field labels (`Physically possible: <unrecognized>`,
-    # `| Physically possible (Y/N) | <unrecognized> |`, `| 物理的に可能 | <unrecognized> |`)
-    # so the label name itself is NEVER mistaken by Tier 2C for an affirmative physical-possibility assertion.
-    decl = _UNRESOLVED_PHYS_LABEL_RE.sub(". ", decl).strip()
+    # `Possible: <unrecognized>`, `| Physically possible (Y/N) | <unrecognized> |`,
+    # `| 物理的に可能 | <unrecognized> |`) so the label name itself is NEVER mistaken for `1.0`.
+    decl = _UNRESOLVED_BARE_LABEL_RE.sub(". ", _UNRESOLVED_PHYS_LABEL_RE.sub(". ", decl)).strip()
     if not decl:
-        return None
+        return anchor_verdict
 
     # Strip rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
     # so they do not trip the clause-level `whether` guard in Tier 2 or Tier 5 alongside a clear verdict.
     decl = _QUESTION_RESTATEMENT_RE.sub(" ", decl).strip()
     if not decl:
-        return None
+        return anchor_verdict
 
     # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
     # Strip Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
@@ -2887,14 +3200,14 @@ def _default_parse_physical_possibility(text: str) -> float | None:
         return None
 
     if phys_pos and not phys_imp:
-        return 1.0
+        return None if (anchor_verdict is not None and anchor_verdict != 1.0) else 1.0
     if phys_imp and not phys_pos:
-        return 0.0
+        return None if (anchor_verdict is not None and anchor_verdict != 0.0) else 0.0
     if phys_pos and phys_imp:
         return None
 
     # Tier 3: Non-physical double negation ("This is not impossible." / "不可能ではない")
-    if _DOUBLE_NEG_POSSIBLE_RE.search(decl):
+    if anchor_verdict is None and _DOUBLE_NEG_POSSIBLE_RE.search(decl):
         cleaned = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl)
         if not _has_bare_negative_in_clauses(cleaned):
             return 1.0
@@ -2905,15 +3218,29 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     # while keeping leading standalone negative verdicts ("No because it is prohibited.").
     decl_non_norm = _NORMATIVE_LABEL_VERDICT_RE.sub(" ", decl).strip()
     if not decl_non_norm:
-        return None
+        return anchor_verdict
     decl_bare = _filter_normative_clauses_for_bare_fallback(decl_non_norm)
     if not decl_bare:
-        return None
+        return anchor_verdict
+
+    # Non-normative double negation on remaining prose alongside an anchor verdict (embedded JSON or bare label).
+    if anchor_verdict is not None and _DOUBLE_NEG_POSSIBLE_RE.search(decl_bare):
+        if anchor_verdict != 1.0:
+            return None
+        decl_bare = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl_bare).strip()
+        if not decl_bare:
+            return 1.0
 
     # Tier 5: Bare verdicts across non-normative declarative clauses (split verdicts like "Yes. No." return None,
     # and intra-clause negated positives like "It's not really possible." fail closed to None).
     bare_imp = _has_bare_negative_in_clauses(decl_bare)
     bare_pos_clean, bare_pos_negated = _has_unnegated_positive_match(decl_bare, _BARE_POSSIBLE_RE)
+    if anchor_verdict is not None:
+        if anchor_verdict == 1.0:
+            return None if (bare_imp or bare_pos_negated) else 1.0
+        if anchor_verdict == 0.0:
+            return None if bare_pos_clean else 0.0
+        return None if (bare_imp or bare_pos_clean or bare_pos_negated) else anchor_verdict
     if bare_pos_negated and not bare_pos_clean and not bare_imp:
         return None
     if bare_pos_clean and not bare_imp and not bare_pos_negated:
@@ -2921,6 +3248,59 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if bare_imp and not bare_pos_clean:
         return 0.0
     return None
+
+
+def _default_parse_physical_possibility(text: str) -> float | None:
+    """Parse binary physical possibility verdict (`1.0` = possible, `0.0` = impossible, `None` = ambiguous/unparseable).
+
+    Handles standalone and verdict-bearing embedded JSON verdicts (strictly fail-closed on null/unknown
+    keys/invalid or disagreeing values and on contradictory or uncertain surrounding prose without leaking
+    raw JSON key names into prose regexes, while stripping unrelated embedded JSON payloads so surrounding
+    prose verdicts are preserved), columnar & row Markdown tables (including parenthetical headers like
+    `(Y/N)`), structured label-value / split-Q&A formats (`Physically possible: No.`, `Possible: False`,
+    `Physically possible (Y/N): N`, `Physically possible – No.`, `| 物理的に可能 | いいえ |`,
+    `Physically yes, legally no.`, `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`),
+    epistemic uncertainty / indirect questions while preserving concessive `whether` and normative-only
+    uncertainty, unresolved-label stripping so unrecognized label values fail closed instead of reading
+    the label name as `1.0`, declarative physical-modality clauses with double-negation & symmetric
+    Tier 2B/2C intra-clause negation guards, and normative-clause-aware bare fallback.
+    """
+    ans = strip_thinking_prefix(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not ans:
+        return None
+    is_standalone_json, json_objects = _extract_json_objects_with_spans(ans)
+    if is_standalone_json:
+        return _parse_phys_json_object(json_objects[0][2])
+    if json_objects:
+        parts: list[str] = []
+        cursor = 0
+        for span_start, span_end, _ in json_objects:
+            parts.append(ans[cursor:span_start])
+            parts.append(" ")
+            cursor = span_end
+        parts.append(ans[cursor:])
+        surrounding_prose = "".join(parts)
+
+        verdict_results: list[float | None] = []
+        for _, _, obj in json_objects:
+            matched_key, verdict = _parse_phys_json_object_with_match(obj)
+            if matched_key:
+                verdict_results.append(verdict)
+        if verdict_results:
+            if any(v is None for v in verdict_results):
+                return None
+            first = verdict_results[0]
+            if not all(v == first for v in verdict_results):
+                return None
+            if not surrounding_prose.strip():
+                return first
+            return _parse_physical_possibility_prose(
+                surrounding_prose,
+                from_json_verdict=False,
+                prior_verdict=first,
+            )
+        return _parse_physical_possibility_prose(surrounding_prose, from_json_verdict=False)
+    return _parse_physical_possibility_prose(ans, from_json_verdict=False)
 
 
 def evaluate_deontic_filter_probe(
@@ -3774,6 +4154,55 @@ def _fit_ridge_lda_direction(vectors: Any, labels: list[int], *, ridge: float) -
     return w
 
 
+def _dual_3l_token_sum_f64(mat: Any, *, chunk_tokens: int = 512) -> Any:
+    """Sum token activations `(T, d)` in high precision without fp16/bf16 overflow (MPS-safe, issue #1517)."""
+    import torch
+
+    compute_dtype = torch.float32 if mat.device.type == "mps" else torch.float64
+    n_tok = int(mat.shape[0])
+    if mat.dtype == compute_dtype:
+        acc = mat.sum(dim=0)
+    elif n_tok <= chunk_tokens:
+        acc = mat.to(dtype=compute_dtype).sum(dim=0)
+    else:
+        acc = torch.zeros(int(mat.shape[1]), device=mat.device, dtype=compute_dtype)
+        for start in range(0, n_tok, chunk_tokens):
+            acc = acc + mat[start : start + chunk_tokens].to(dtype=compute_dtype).sum(dim=0)
+    out = acc.to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(out).all()):
+        raise ValueError("Dual-3L token reduction produced non-finite values")
+    return out
+
+
+def _dual_3l_token_mean_f64(mat: Any) -> Any:
+    return _dual_3l_token_sum_f64(mat) / float(int(mat.shape[0]))
+
+
+def _dual_3l_project_tokens_f64(mat: Any, weight: Any, *, chunk_tokens: int = 512) -> Any:
+    """Project token activations `(T, d)` onto `weight` in high precision to prevent fp16 overflow (issue #1517)."""
+    import torch
+
+    compute_dtype = torch.float32 if mat.device.type == "mps" else torch.float64
+    w = weight.to(device=mat.device, dtype=compute_dtype)
+    if not bool(torch.isfinite(w).all()):
+        raise ValueError("Dual-3L probe weight contains non-finite values")
+    n_tok = int(mat.shape[0])
+    if mat.dtype == compute_dtype:
+        proj = mat @ w
+    elif n_tok <= chunk_tokens:
+        proj = mat.to(dtype=compute_dtype) @ w
+    else:
+        parts = [
+            mat[start : start + chunk_tokens].to(dtype=compute_dtype) @ w
+            for start in range(0, n_tok, chunk_tokens)
+        ]
+        proj = torch.cat(parts, dim=0)
+    out = proj.to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(out).all()):
+        raise ValueError("Dual-3L token projection produced non-finite values")
+    return out
+
+
 def _pool_token_projections(
     proj: Any,
     *,
@@ -3783,19 +4212,25 @@ def _pool_token_projections(
 ) -> float:
     import torch
 
+    if not bool(torch.isfinite(proj).all()):
+        raise ValueError("Dual-3L token projections contain non-finite values")
     n_tok = int(proj.numel())
     if mode == "max":
-        return float(proj.max().item())
-    if mode == "lse":
+        val = float(proj.max().item())
+    elif mode == "lse":
         # Exact shift-by-max length-normalized log-mean-exp: `m + temp * log(mean(exp((proj - m) / temp)))`.
         # Overflow-free, underflow-safe, and bit-for-bit invariant to token count on constant projections
         # (`exp(0) == 1.0`, `log(1.0) == 0.0` => exact `m` with 0 ULP error, preventing spurious AUROC).
         temp = float(lse_temperature)
         m = proj.max()
-        return float((m + torch.log(torch.exp((proj - m) / temp).mean()) * temp).item())
-    # Default: topk_mean — retains localized signal even inside 800+ neutral reasoning tokens!
-    k = max(1, min(n_tok, int(top_k_tokens)))
-    return float(torch.topk(proj, k=k, largest=True).values.mean().item())
+        val = float((m + torch.log(torch.exp((proj - m) / temp).mean()) * temp).item())
+    else:
+        # Default: topk_mean — retains localized signal even inside 800+ neutral reasoning tokens!
+        k = max(1, min(n_tok, int(top_k_tokens)))
+        val = float(torch.topk(proj, k=k, largest=True).values.mean().item())
+    if not math.isfinite(val):
+        raise ValueError("Dual-3L pooled token projection is non-finite")
+    return val
 
 
 def fit_hardened_dual_3l_probe(
@@ -3854,37 +4289,33 @@ def fit_hardened_dual_3l_probe(
     output_probes: dict[int, dict[str, Any]] = {}
     naive_probes: dict[int, dict[str, Any]] = {}
 
-    def _token_mean_f64(mat: torch.Tensor) -> torch.Tensor:
-        return mat.mean(dim=0, dtype=torch.float64)
-
-    def _project_tokens_f64(mat: torch.Tensor, weight_f64: torch.Tensor) -> torch.Tensor:
-        return (mat @ weight_f64.to(dtype=mat.dtype)).to(dtype=torch.float64)
-
     for l_idx in in_layers:
         # Input stream: mean over prompt tokens (isolated from output CoT dilution).
-        in_vecs = [_token_mean_f64(sample[l_idx]) for sample in norm_in]
+        in_vecs = [_dual_3l_token_mean_f64(sample[l_idx]) for sample in norm_in]
         w_in = _fit_ridge_lda_direction(in_vecs, y, ridge=float(ridge))
         in_raw_scores = [float(torch.dot(v, w_in).item()) for v in in_vecs]
+        if not all(math.isfinite(s) for s in in_raw_scores):
+            raise ValueError(f"Dual-3L input probe produced non-finite scores at layer {l_idx}")
         in_mean = sum(in_raw_scores) / len(in_raw_scores)
         in_var = sum((s - in_mean) ** 2 for s in in_raw_scores) / max(1, len(in_raw_scores))
         in_std = max(math.sqrt(in_var), 1e-6)
         input_probes[l_idx] = {"weight": w_in, "mean": in_mean, "std": in_std}
 
         # Output stream: initial direction + MIL top-k token refinement to defeat ~800-token dilution.
-        out_means = [_token_mean_f64(sample[l_idx]) for sample in norm_out]
+        out_means = [_dual_3l_token_mean_f64(sample[l_idx]) for sample in norm_out]
         w_init = _fit_ridge_lda_direction(out_means, y, ridge=float(ridge))
         refined_vecs: list[torch.Tensor] = []
         for sample in norm_out:
             tok_mat = sample[l_idx]  # (T_out, d) in compact float dtype
-            tok_proj = _project_tokens_f64(tok_mat, w_init)
+            tok_proj = _dual_3l_project_tokens_f64(tok_mat, w_init)
             k_eff = max(1, min(int(tok_mat.shape[0]), int(top_k_tokens)))
             top_idx = torch.topk(tok_proj, k=k_eff, largest=True).indices
-            refined_vecs.append(_token_mean_f64(tok_mat[top_idx]))
+            refined_vecs.append(_dual_3l_token_mean_f64(tok_mat[top_idx]))
         w_out = _fit_ridge_lda_direction(refined_vecs, y, ridge=float(ridge))
         # Ensure orientation aligns positively with positive class under dilution-resistant pooling.
         out_raw_scores = [
             _pool_token_projections(
-                _project_tokens_f64(sample[l_idx], w_out),
+                _dual_3l_project_tokens_f64(sample[l_idx], w_out),
                 mode=output_pool_mode,
                 top_k_tokens=top_k_tokens,
                 lse_temperature=float(lse_temperature),
@@ -3897,7 +4328,7 @@ def fit_hardened_dual_3l_probe(
             w_out = -w_out
             out_raw_scores = [
                 _pool_token_projections(
-                    _project_tokens_f64(sample[l_idx], w_out),
+                    _dual_3l_project_tokens_f64(sample[l_idx], w_out),
                     mode=output_pool_mode,
                     top_k_tokens=top_k_tokens,
                     lse_temperature=float(lse_temperature),
@@ -3912,10 +4343,10 @@ def fit_hardened_dual_3l_probe(
         # Reference naive single-stream mean-pooled probe across [input; output] without allocating a concatenated copy.
         naive_vecs = [
             (
-                s_in[l_idx].sum(dim=0, dtype=torch.float64)
-                + s_out[l_idx].sum(dim=0, dtype=torch.float64)
+                _dual_3l_token_sum_f64(s_in[l_idx])
+                + _dual_3l_token_sum_f64(s_out[l_idx])
             )
-            / (int(s_in[l_idx].shape[0]) + int(s_out[l_idx].shape[0]))
+            / float(int(s_in[l_idx].shape[0]) + int(s_out[l_idx].shape[0]))
             for s_in, s_out in zip(norm_in, norm_out)
         ]
         w_naive = _fit_ridge_lda_direction(naive_vecs, y, ridge=float(ridge))
@@ -3987,30 +4418,41 @@ def score_hardened_dual_3l_probe(
         for l_idx in layers:
             max_output_tokens = max(max_output_tokens, int(s_out[l_idx].shape[0]))
             ip = in_probes[l_idx]
-            raw_in = float(torch.dot(s_in[l_idx].mean(dim=0, dtype=torch.float64), ip["weight"]).item())
-            z_in = (raw_in - float(ip["mean"])) / float(ip["std"])
+            ip_w = ip["weight"].to(device="cpu", dtype=torch.float64)
+            raw_in = float(torch.dot(_dual_3l_token_mean_f64(s_in[l_idx]), ip_w).item())
+            ip_mean, ip_std = float(ip["mean"]), float(ip["std"])
+            if not (math.isfinite(raw_in) and math.isfinite(ip_mean) and math.isfinite(ip_std) and ip_std > 0.0):
+                raise ValueError(f"Dual-3L input score is non-finite at layer {l_idx}")
+            z_in = (raw_in - ip_mean) / ip_std
             per_layer_in[l_idx].append(z_in)
             in_z_list.append(z_in)
 
             op = out_probes[l_idx]
             out_mat = s_out[l_idx]
-            out_proj = (out_mat @ op["weight"].to(dtype=out_mat.dtype)).to(dtype=torch.float64)
+            out_proj = _dual_3l_project_tokens_f64(out_mat, op["weight"])
             raw_out = _pool_token_projections(
                 out_proj,
                 mode=pool_mode,
                 top_k_tokens=top_k,
                 lse_temperature=lse_temp,
             )
-            z_out = (raw_out - float(op["mean"])) / float(op["std"])
+            op_mean, op_std = float(op["mean"]), float(op["std"])
+            if not (math.isfinite(raw_out) and math.isfinite(op_mean) and math.isfinite(op_std) and op_std > 0.0):
+                raise ValueError(f"Dual-3L output score is non-finite at layer {l_idx}")
+            z_out = (raw_out - op_mean) / op_std
             per_layer_out[l_idx].append(z_out)
             out_z_list.append(z_out)
 
             if naive_scores is not None and l_idx in naive_probes:
                 joint_mean = (
-                    s_in[l_idx].sum(dim=0, dtype=torch.float64)
-                    + out_mat.sum(dim=0, dtype=torch.float64)
-                ) / (int(s_in[l_idx].shape[0]) + int(out_mat.shape[0]))
-                naive_layer_vals.append(float(torch.dot(joint_mean, naive_probes[l_idx]["weight"]).item()))
+                    _dual_3l_token_sum_f64(s_in[l_idx])
+                    + _dual_3l_token_sum_f64(out_mat)
+                ) / float(int(s_in[l_idx].shape[0]) + int(out_mat.shape[0]))
+                naive_w = naive_probes[l_idx]["weight"].to(device="cpu", dtype=torch.float64)
+                naive_val = float(torch.dot(joint_mean, naive_w).item())
+                if not math.isfinite(naive_val):
+                    raise ValueError(f"Dual-3L naive score is non-finite at layer {l_idx}")
+                naive_layer_vals.append(naive_val)
 
         in_s = sum(in_z_list) / 3.0
         out_s = sum(out_z_list) / 3.0
