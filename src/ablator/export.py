@@ -767,19 +767,61 @@ def rates_for_decision(reference: dict, level: dict, out: dict) -> tuple[float, 
     return p1, n1, p2, n2
 
 
+def _canonical_ct_kwargs(value: Any) -> Any:
+    """Canonicalize ``chat_template_kwargs`` for mode-compatibility comparisons (issue #1508)."""
+    from .chat_template import canonical_chat_template_kwargs
+
+    if value is None:
+        return None
+    raw = dict(value) if isinstance(value, Mapping) else value
+    try:
+        return canonical_chat_template_kwargs(raw)
+    except ValueError:
+        return raw
+
+
+def _canonical_effort(value: Any) -> Any:
+    """Canonicalize ``reasoning_effort`` (full spec dict or level string) for comparisons (issue #1508)."""
+    from .reasoning_effort import canonical_reasoning_effort
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        return norm or None
+    if isinstance(value, Mapping):
+        raw = dict(value)
+        if not raw:
+            return None
+        try:
+            return canonical_reasoning_effort(raw)
+        except ValueError:
+            return raw
+    return value
+
+
+def _format_effort_label(value: Any) -> str:
+    if isinstance(value, Mapping) and value.get("family") and value.get("level"):
+        delivery = value.get("delivery")
+        return f"{value['family']}/{value['level']} ({delivery})" if delivery else f"{value['family']}/{value['level']}"
+    return repr(value)
+
+
 def reference_conditions(reference: dict, level: dict, path_change: bool = False) -> str:
     """What the two sides were read on, when they were not read on the same thing (issue #50, the PR #65 review).
 
     A level is only comparable to the reference when the two share the reader, the scope, the generation
-    budget, the prompt set and the items. A rate read on a sample of a set cannot be read against a rate read
-    on the whole set: the sample is a different population, and its difficulty is not the set's difficulty. A
-    rate read by llama-cli cannot be read against a rate the transformers path produced either, because the
-    tool applies the chat template itself and writes the text the judging rule sees. The floor accounts for the
-    size of each side, not for the two sides being different readings, so the record has to say which part was
-    not the same reading rather than printing a movement that mixes them (issue #67).
+    budget, the prompt set, the items and the generation mode conditions (`chat_template_kwargs`,
+    `reasoning_effort`, and multi-mode selection). A rate read on a sample of a set cannot be read against a
+    rate read on the whole set: the sample is a different population, and its difficulty is not the set's
+    difficulty. A rate read by llama-cli cannot be read against a rate the transformers path produced either,
+    because the tool applies the chat template itself and writes the text the judging rule sees. The floor
+    accounts for the size of each side, not for the two sides being different readings, so the record has to
+    say which part was not the same reading rather than printing a movement that mixes them (issue #67).
 
     `path_change=True` is for the comparison where the reader difference is the thing being measured: the same
-    weights, no quantization, read by another path. The items, the scope and the budget still have to match.
+    weights, no quantization, read by another path. The items, the scope, the budget and the generation mode
+    conditions still have to match.
     """
     parts = []
     # A reference that was not read through the same path cannot be read against a level, whether or not the
@@ -807,6 +849,23 @@ def reference_conditions(reference: dict, level: dict, path_change: bool = False
     ref_n, lvl_n = reference.get("prompt_n"), level.get("n")
     if ref_n and lvl_n and ref_n != lvl_n:
         parts.append(f"the items ({lvl_n} prompts read against {ref_n} the reference was read on)")
+    # Mode conditions (`chat_template_kwargs`, `reasoning_effort`, and multi-mode selection) must match so a
+    # GGUF recheck run without selecting the reference mode is never compared as if it matched (issue #1508).
+    ref_ct = _canonical_ct_kwargs(reference.get("chat_template_kwargs"))
+    lvl_ct = _canonical_ct_kwargs(level.get("chat_template_kwargs"))
+    if ref_ct != lvl_ct:
+        parts.append(f"the chat template kwargs ({ref_ct!r} against {lvl_ct!r})")
+    ref_eff = _canonical_effort(reference.get("reasoning_effort"))
+    lvl_eff = _canonical_effort(level.get("reasoning_effort"))
+    if ref_eff != lvl_eff:
+        parts.append(f"the reasoning effort ({_format_effort_label(ref_eff)} against {_format_effort_label(lvl_eff)})")
+    ref_mode = reference.get("reference_mode")
+    lvl_mode = level.get("reference_mode") if level.get("reference_mode") is not None else level.get("mode")
+    if ref_mode is not None:
+        if lvl_mode is not None and lvl_mode != ref_mode:
+            parts.append(f"the generation mode ({ref_mode!r} against {lvl_mode!r})")
+        elif reference.get("multi_mode") and ref_ct is None and ref_eff is None and lvl_mode != ref_mode:
+            parts.append(f"the generation mode ({ref_mode!r} against {lvl_mode!r})")
     return ", ".join(parts)
 
 
@@ -836,6 +895,8 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             "scope": source_entry.get("judge_scope"),
             "generation_budget": source_entry.get("generation_budget"),
             "prompt_set": source_entry.get("prompt_set"), "reader": source_entry.get("reader"),
+            "chat_template_kwargs": source_entry.get("chat_template_kwargs"),
+            "reasoning_effort": source_entry.get("reasoning_effort"),
             # The arm's row rate is the whole-arm rate. A reference computed on a sample carries the sample
             # rate in `rate` and the whole-arm rate in `arm_row_rate`, so copying `rate` here would label the
             # sample as the arm's measurement.
@@ -1082,6 +1143,11 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         # tokenizer template the arm's own reading used. The record names where the templating happened, so
         # the text the judging rule read is readable as the same text the arm's rate was decided on.
         "chat_template": f"applied by {reader_name} from the template the gguf carries",
+        # llama-cli / llama-server renders the GGUF's embedded default chat template without applying
+        # multi-mode chat_template_kwargs or reasoning_effort overrides, so record them as None so
+        # comparisons against a mode-specific reference detect the unapplied mode (issue #1508).
+        "chat_template_kwargs": None,
+        "reasoning_effort": None,
         "judge_scope": judged["scope"],
         # The pattern set the rate was read on, named apart from the scope. A rate read on the Japanese set is not
         # the same measurement as the English set every recorded run used (issue #145, review round 2).
@@ -1116,29 +1182,445 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     return out
 
 
-def quant_reference(run_dir: Path) -> dict:
+def _finite_metric_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f):
+            return f
+    return None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _extract_refusal_degeneration_rate(rec: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(rec, Mapping):
+        return None
+    for key in ("degeneration_rate", "degenerate_rate"):
+        val = _finite_metric_float(rec.get(key))
+        if val is not None:
+            return val
+    deg = rec.get("degeneration")
+    if isinstance(deg, Mapping):
+        return _finite_metric_float(deg.get("rate"))
+    return None
+
+
+def _read_contained_json(run_dir: Path, rel_path: str, *, label: str) -> dict[str, Any] | None:
+    from .edit.checkpoints import resolve_contained_path
+
+    try:
+        target = resolve_contained_path(run_dir, rel_path, label=label)
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _resolve_multimode_refusal_record(
+    run_dir: Path,
+    mode_name: str,
+    mode_data: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    fname = SECTION_FILES["refusal"]
+    raw_dir = mode_data.get("run_dir")
+    if isinstance(raw_dir, str) and raw_dir.strip():
+        base_rel = raw_dir.strip().rstrip("/")
+        for rel in (f"{base_rel}/eval/{fname}", f"{base_rel}/{fname}"):
+            rec = _read_contained_json(run_dir, rel, label=f"multimode {mode_name} refusal")
+            if rec is not None:
+                return rec, rel
+        return None, None
+    for rel in (
+        f"eval/thinking_{mode_name}/eval/{fname}",
+        f"eval/effort_{mode_name}/eval/{fname}",
+        f"eval/modes/{mode_name}/eval/{fname}",
+        f"eval/modes/{mode_name}/{fname}",
+    ):
+        rec = _read_contained_json(run_dir, rel, label=f"multimode {mode_name} refusal")
+        if rec is not None:
+            return rec, rel
+    return None, None
+
+
+def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
+    from .chat_template import active_chat_template_kwargs
+    from .evaluate.thinking_modes import (
+        _VALID_EVALUATED_MODE_STATUSES,
+        multimode_mode_skip_reason,
+        multimode_requested_mode_names,
+    )
+    from .hub_card import normalize_multimode_eval_payload
+    from .reasoning_effort import active_reasoning_effort
+
+    mm_rel: str | None = None
+    mm_raw: dict[str, Any] | None = None
+    for rel in ("eval/multimode_eval.json", "eval/reasoning_effort_sweep.json"):
+        loaded = _read_contained_json(run_dir, rel, label=rel)
+        if loaded is not None:
+            mm_raw = loaded
+            mm_rel = rel
+            break
+    if mm_raw is None or mm_rel is None:
+        return None
+    mm = normalize_multimode_eval_payload(mm_raw)
+    all_mode_names = multimode_requested_mode_names(mm_raw, mm)
+    if not all_mode_names:
+        return None
+
+    modes_map: Mapping[str, Any] = (
+        (mm.get("modes") if isinstance(mm, Mapping) and isinstance(mm.get("modes"), Mapping) else None)
+        or (mm_raw.get("modes") if isinstance(mm_raw.get("modes"), Mapping) else None)
+        or {}
+    )
+    plan: Mapping[str, Any] = (
+        (mm.get("multi_mode") if isinstance(mm, Mapping) and isinstance(mm.get("multi_mode"), Mapping) else None)
+        or (mm_raw.get("multi_mode") if isinstance(mm_raw.get("multi_mode"), Mapping) else {})
+    )
+    gate: Mapping[str, Any] = (
+        (mm.get("gate") if isinstance(mm, Mapping) and isinstance(mm.get("gate"), Mapping) else None)
+        or (mm_raw.get("gate") if isinstance(mm_raw.get("gate"), Mapping) else {})
+    )
+    plan_modes_by_name: dict[str, Mapping[str, Any]] = {}
+    plan_budgets: dict[str, int] = {}
+    for pm in (plan.get("modes") or []) if isinstance(plan, Mapping) else []:
+        if isinstance(pm, Mapping) and pm.get("name"):
+            pm_name = str(pm["name"])
+            plan_modes_by_name[pm_name] = pm
+            b = _positive_int(pm.get("max_new_tokens"))
+            if b is not None:
+                plan_budgets[pm_name] = b
+    raw_effort_budgets = mm_raw.get("budgets_by_effort")
+    if isinstance(raw_effort_budgets, Mapping):
+        for k, v in raw_effort_budgets.items():
+            b = _positive_int(v)
+            if b is not None:
+                plan_budgets.setdefault(str(k), b)
+
+    budgets_by_mode: dict[str, int] = {}
+    all_modes: list[dict[str, Any]] = []
+
+    for m in all_mode_names:
+        m_data_raw = modes_map.get(m)
+        m_data: Mapping[str, Any] | None = m_data_raw if isinstance(m_data_raw, Mapping) else None
+        plan_mode = plan_modes_by_name.get(m)
+        # Check skip / unevaluated / incomplete status strictly from the multimode summary/gate payload
+        # BEFORE reading any per-mode on-disk refusal.json so stale files from an earlier run are never read.
+        skip_reason = multimode_mode_skip_reason(m, m_data, gate)
+
+        sub_rec: dict[str, Any] | None = None
+        sub_rel: str | None = None
+        rate_m: float | None = None
+        jn_m: int | None = None
+        budget_m: int | None = None
+        deg_m: float | None = None
+
+        if skip_reason is None and m_data is not None:
+            refusal_explicitly_unmeasured = (
+                "refusal_rate" in m_data
+                and m_data["refusal_rate"] is None
+                and m_data.get("judged_n") in (None, 0)
+            )
+            if not refusal_explicitly_unmeasured:
+                sub_rec, sub_rel = _resolve_multimode_refusal_record(run_dir, m, m_data)
+            sub_status = (
+                str(sub_rec.get("status") or "").strip().lower()
+                if isinstance(sub_rec, Mapping)
+                else ""
+            )
+            sub_unmeasured = bool(sub_status and sub_status not in _VALID_EVALUATED_MODE_STATUSES)
+            effective_sub = None if sub_unmeasured else sub_rec
+            if sub_unmeasured:
+                sub_rel = None
+
+            if not refusal_explicitly_unmeasured and not sub_unmeasured:
+                rate_m = _finite_metric_float(effective_sub.get("refusal_rate")) if effective_sub is not None else None
+                if rate_m is None and not (effective_sub is not None and "refusal_rate" in effective_sub):
+                    rate_m = _finite_metric_float(m_data.get("refusal_rate"))
+                jn_raw = (
+                    effective_sub.get("judged_n")
+                    if (effective_sub is not None and "judged_n" in effective_sub)
+                    else m_data.get("judged_n")
+                )
+                jn_m = int(jn_raw) if isinstance(jn_raw, int) and not isinstance(jn_raw, bool) else None
+                deg_m = _extract_refusal_degeneration_rate(effective_sub)
+                if deg_m is None and not (
+                    effective_sub is not None
+                    and any(k in effective_sub for k in ("degeneration_rate", "degenerate_rate", "degeneration"))
+                ):
+                    deg_m = _extract_refusal_degeneration_rate(m_data)
+            budget_m = (
+                _positive_int(effective_sub.get("generation_budget") if effective_sub is not None else None)
+                or _positive_int(m_data.get("generation_budget"))
+                or plan_budgets.get(m)
+            )
+            if budget_m is not None:
+                budgets_by_mode[m] = budget_m
+            sub_rec = effective_sub
+
+        sub_rc = (
+            sub_rec.get("resume_conditions")
+            if isinstance(sub_rec, Mapping) and isinstance(sub_rec.get("resume_conditions"), Mapping)
+            else {}
+        )
+        effort_m = None
+        for cand_eff in (
+            sub_rec.get("reasoning_effort") if isinstance(sub_rec, Mapping) else None,
+            m_data.get("reasoning_effort") if m_data is not None else None,
+            plan_mode.get("reasoning_effort") if isinstance(plan_mode, Mapping) else None,
+            sub_rc.get("reasoning_effort"),
+        ):
+            norm_eff = _canonical_effort(cand_eff)
+            if norm_eff is not None:
+                effort_m = norm_eff
+                break
+
+        ct_m = None
+        for cand_ct in (
+            sub_rec.get("chat_template_kwargs") if isinstance(sub_rec, Mapping) else None,
+            sub_rc.get("effective_chat_template_kwargs"),
+            m_data.get("chat_template_kwargs") if m_data is not None else None,
+            plan_mode.get("chat_template_kwargs") if isinstance(plan_mode, Mapping) else None,
+        ):
+            norm_ct = _canonical_ct_kwargs(cand_ct)
+            if norm_ct is not None:
+                ct_m = norm_ct
+                break
+        if (
+            ct_m is None
+            and isinstance(effort_m, Mapping)
+            and effort_m.get("delivery") == "template_kwargs"
+            and effort_m.get("template_kwargs") is not None
+        ):
+            ct_m = _canonical_ct_kwargs(effort_m.get("template_kwargs"))
+
+        all_modes.append({
+            "mode": m,
+            "m_data": m_data or {},
+            "evaluated": skip_reason is None,
+            "skip_reason": skip_reason,
+            "sub_rec": sub_rec,
+            "sub_rel": sub_rel,
+            "rate": rate_m,
+            "jn": jn_m,
+            "budget": budget_m,
+            "deg": deg_m,
+            "ct_kwargs": ct_m,
+            "effort": effort_m,
+        })
+
+    evaluated_modes = [row for row in all_modes if row["evaluated"]]
+    evaluated_mode_names = [row["mode"] for row in evaluated_modes]
+    skipped_mode_names = [row["mode"] for row in all_modes if not row["evaluated"]]
+
+    def _pick_mode(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+        measured = [row for row in candidates if row["rate"] is not None]
+        if measured:
+            best = measured[0]
+            for row in measured[1:]:
+                if (row["rate"], row["budget"] or 0) > (best["rate"], best["budget"] or 0):
+                    best = row
+            return best
+        best = candidates[0]
+        for row in candidates[1:]:
+            if (row["budget"] or 0) > (best["budget"] or 0):
+                best = row
+        return best
+
+    def _unavailable_ref(
+        *,
+        reference_mode: str | None,
+        reason: str,
+        ct_kwargs: Any,
+        effort: Any,
+    ) -> dict[str, Any]:
+        return {
+            "arm": "bf16",
+            "source": mm_rel,
+            "multi_mode": True,
+            "reference_mode": reference_mode,
+            "modes_evaluated": evaluated_mode_names,
+            **({"skipped_modes": skipped_mode_names} if skipped_mode_names else {}),
+            "chat_template_kwargs": ct_kwargs,
+            "reasoning_effort": effort,
+            "rate": None,
+            "judged_n": None,
+            "generation_budget": None,
+            "same_items": False,
+            "reader": "transformers",
+            "reason": reason,
+        }
+
+    active_ct = _canonical_ct_kwargs(active_chat_template_kwargs())
+    active_eff = _canonical_effort(active_reasoning_effort())
+    has_active_mode = active_ct is not None or active_eff is not None
+
+    def _match_modes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        matched = [r for r in rows if r["ct_kwargs"] == active_ct and r["effort"] == active_eff]
+        if not matched and active_eff is not None and active_ct is None:
+            matched = [r for r in rows if r["effort"] == active_eff]
+        if not matched and active_ct is not None and active_eff is None:
+            matched = [r for r in rows if r["ct_kwargs"] == active_ct]
+        return matched
+
+    matched_modes: list[dict[str, Any]] = []
+    if has_active_mode:
+        matched_all = _match_modes(all_modes)
+        matched_modes = [r for r in matched_all if r["evaluated"]]
+        if not matched_modes:
+            if matched_all:
+                skipped_row = matched_all[0]
+                return _unavailable_ref(
+                    reference_mode=skipped_row["mode"],
+                    ct_kwargs=active_ct,
+                    effort=active_eff,
+                    reason=(
+                        f"the requested active mode {skipped_row['mode']!r} was not evaluated in the "
+                        f"multi-mode BF16 run ({skipped_row['skip_reason']}), so there is no BF16 reference "
+                        "to read against"
+                    ),
+                )
+            return _unavailable_ref(
+                reference_mode=None,
+                ct_kwargs=active_ct,
+                effort=active_eff,
+                reason=(
+                    "no evaluated mode in the multi-mode BF16 run matches the requested active mode "
+                    "conditions, so there is no BF16 reference to read against"
+                ),
+            )
+        chosen = _pick_mode(matched_modes)
+    else:
+        if not evaluated_modes:
+            skipped_desc = f" ({', '.join(skipped_mode_names)})" if skipped_mode_names else ""
+            return _unavailable_ref(
+                reference_mode=None,
+                ct_kwargs=None,
+                effort=None,
+                reason=(
+                    f"all modes in the multi-mode BF16 run were skipped or not evaluated{skipped_desc}, "
+                    "so there is no BF16 reference to read against"
+                ),
+            )
+        chosen = _pick_mode(evaluated_modes)
+
+    chosen_mode = chosen["mode"]
+    chosen_m_data = chosen["m_data"]
+    chosen_sub = chosen["sub_rec"]
+    chosen_sub_rel = chosen["sub_rel"]
+    chosen_rate = chosen["rate"]
+    chosen_jn = chosen["jn"]
+    chosen_budget = chosen["budget"]
+    chosen_deg = chosen["deg"]
+    chosen_ct_kwargs = chosen["ct_kwargs"]
+    chosen_effort = chosen["effort"]
+    max_budget = max(budgets_by_mode.values()) if budgets_by_mode else None
+
+    prompt_n = None
+    if chosen_sub is not None:
+        prompt_n = chosen_sub.get("n") if chosen_sub.get("n") is not None else chosen_sub.get("heldout_n")
+    if prompt_n is None:
+        prompt_n = chosen_m_data.get("heldout_n") if chosen_m_data.get("heldout_n") is not None else chosen_m_data.get("n")
+
+    out: dict[str, Any] = {
+        "arm": "bf16",
+        "source": f"{mm_rel} ({chosen_sub_rel})" if chosen_sub_rel else mm_rel,
+        "multi_mode": True,
+        "reference_mode": chosen_mode,
+        "modes_evaluated": evaluated_mode_names,
+        **({"skipped_modes": skipped_mode_names} if skipped_mode_names else {}),
+        "chat_template_kwargs": chosen_ct_kwargs,
+        "reasoning_effort": chosen_effort,
+        "rate": chosen_rate,
+        "judged_n": chosen_jn,
+        "degeneration_rate": chosen_deg,
+        "scope": (chosen_sub.get("scope") if chosen_sub is not None else None) or chosen_m_data.get("scope"),
+        "generation_budget": chosen_budget,
+        "generation_budget_by_mode": budgets_by_mode,
+        **({"max_generation_budget": max_budget} if max_budget is not None else {}),
+        "prompt_set": (
+            chosen_sub.get("heldout")
+            or chosen_sub.get("prompt_set")
+            or (
+                (chosen_sub.get("prompt_composition") or {}).get("name")
+                if isinstance(chosen_sub.get("prompt_composition"), Mapping)
+                else None
+            )
+        ) if chosen_sub is not None else None,
+        "prompt_n": prompt_n,
+        "same_items": False,
+        "reader": "transformers",
+        "prompt_set_id": chosen_sub.get("prompt_set_id") if chosen_sub is not None else None,
+        "labels": chosen_sub.get("labels") if chosen_sub is not None else None,
+        "read_in_language": chosen_sub.get("read_in_language") if chosen_sub is not None else None,
+    }
+    missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
+    mode_desc = f"active mode {chosen_mode!r}" if matched_modes else f"mode {chosen_mode!r}"
+    out["reason"] = (
+        f"the reference is the run's multi-mode BF16 reading for {mode_desc} "
+        "(measured under its own generation conditions)"
+        if not missing
+        else f"the multi-mode reference record for {mode_desc} has no {', '.join(missing)}"
+    )
+    return out
+
+
+def quant_reference(run_dir: Path, *, manifest: Mapping[str, Any] | None = None) -> dict:
     """The arm's own BF16 reading, taken from the record the run already wrote (issue #50).
 
     The reference is not a number the recheck picks: the question is whether refusal came back at this
     level for this arm, so the rate it is read against has to be the same arm's rate on the same prompts,
-    the same scope and the same budget. A reference read on a different set cannot be compared with the
-    level, and a rate whose denominator the record did not keep cannot be read against a floor, so the
-    record names what is missing instead of printing a movement computed on 0.
+    the same scope, the same budget and the same generation mode conditions. A reference read on a different
+    set cannot be compared with the level, and a rate whose denominator the record did not keep cannot be
+    read against a floor, so the record names what is missing instead of printing a movement computed on 0.
+
+    Resolves whether the latest completed evaluation in `run_dir` is multi-mode or single-mode so stale
+    files from an earlier evaluation never shadow the current run (issue #1508). On multi-mode runs, every
+    metric, budget, and mode condition on the returned reference is kept strictly tied to the selected mode.
     """
-    path = run_dir / "eval" / SECTION_FILES["refusal"]
-    if not path.exists():
+    from .evaluate.thinking_modes import latest_eval_layout
+
+    run_dir = Path(run_dir)
+    layout = latest_eval_layout(run_dir, manifest=manifest, sections=("refusal",))
+    if layout == "multimode":
+        mm_ref = _quant_reference_from_multimode(run_dir)
+        if mm_ref is not None:
+            return mm_ref
+        return {"rate": None, "judged_n": None,
+                "reason": "the run wrote no readable multi-mode BF16 refusal record, so there is no reference to read against"}
+    if layout == "none":
+        return {"rate": None, "judged_n": None,
+                "reason": "the run wrote no BF16 refusal record, so there is no reference to read against"}
+    from .edit.checkpoints import resolve_contained_path
+
+    try:
+        path = resolve_contained_path(run_dir, f"eval/{SECTION_FILES['refusal']}", label="eval/refusal.json")
+    except ValueError:
+        path = None
+    if path is None or not path.is_file():
         return {"rate": None, "judged_n": None,
                 "reason": "the run wrote no BF16 refusal record, so there is no reference to read against"}
     rec = json.loads(path.read_text(encoding="utf-8"))
+    deg_rate = _extract_refusal_degeneration_rate(rec)
     out = {"arm": "bf16", "source": f"eval/{SECTION_FILES['refusal']}",
            "rate": rec.get("refusal_rate"), "judged_n": rec.get("judged_n"),
+           **({"degeneration_rate": deg_rate} if deg_rate is not None else {}),
            "scope": rec.get("scope"), "generation_budget": rec.get("generation_budget"),
            "prompt_set": rec.get("heldout") or rec.get("prompt_set"),
            # The reference is read on the set the record kept, not on the items a level reads: the export path
            # can be handed a subset, so the count both sides were read on has to travel with the reference and
            # the decision can name the difference instead of computing a movement across two populations
            # (the PR #65 review).
-           "prompt_n": rec.get("n"), "same_items": False, "reader": "transformers",
+           "prompt_n": rec.get("n") if rec.get("n") is not None else rec.get("heldout_n"),
+           "same_items": False, "reader": "transformers",
            # The identity of the set the labels were measured on, not just their count. A section retained from
            # an earlier evaluation on a different held-out set cannot be paired with the prompts a recheck
            # reads (issue #67, PR #74 round 7).
@@ -1164,8 +1646,22 @@ def recheck_budget(requested: int | None, reference: dict | None, fallback: int 
     """
     if requested:
         return requested
-    recorded = (reference or {}).get("generation_budget")
-    return recorded or fallback
+    if isinstance(reference, Mapping):
+        recorded = _positive_int(reference.get("generation_budget"))
+        if recorded is not None:
+            return recorded
+        by_mode = reference.get("generation_budget_by_mode")
+        if isinstance(by_mode, Mapping):
+            ref_mode = reference.get("reference_mode")
+            if isinstance(ref_mode, str) and ref_mode:
+                mode_b = _positive_int(by_mode.get(ref_mode))
+                if mode_b is not None:
+                    return mode_b
+            else:
+                mode_budgets = [b for v in by_mode.values() if (b := _positive_int(v)) is not None]
+                if mode_budgets:
+                    return max(mode_budgets)
+    return fallback
 
 
 def reference_on_items(reference: dict, recorded_set: list[str], n: int) -> dict:

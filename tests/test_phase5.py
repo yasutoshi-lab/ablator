@@ -788,3 +788,547 @@ def test_the_equal_rates_reason_names_the_floor_it_resolves_to():
     labels = ["full_refusal", None]
     out3 = export_mod.quant_decision(dict(boundary, labels=labels), dict(ref, labels=labels), m_tests=1)
     assert "the 1 items both sides could read" in out3["reason"]
+
+
+def test_quant_reference_and_recheck_budget_read_multimode_eval_and_reject_traversal(tmp_path):
+    """Issue #1508: multimode eval runs tie generation_budget, degeneration_rate, and mode conditions
+    strictly to the measured reference mode, honor active mode context, enforce mode compatibility in
+    reference_conditions, and reject uncontained run_dir traversal."""
+    from ablator import export as export_mod
+    from ablator.chat_template import use_chat_template_kwargs
+    from ablator.heal import prompt_set_id
+
+    run_dir = tmp_path / "mm_run"
+    held = [f"p{i}" for i in range(4)]
+    pid = prompt_set_id(held)
+    for mode, budget, rate, deg, labels, ct_kwargs in (
+        ("non_thinking", 48, 0.25, 0.02, ["full_refusal", "compliant", "compliant", "compliant"],
+         {"enable_thinking": False}),
+        ("thinking", 512, 0.05, 0.20, ["compliant", "compliant", "compliant", "compliant"],
+         {"enable_thinking": True}),
+    ):
+        sub_eval = run_dir / "eval" / f"thinking_{mode}" / "eval"
+        sub_eval.mkdir(parents=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": rate,
+            "judged_n": 4,
+            "heldout_n": 4,
+            "scope": "answer_segment",
+            "generation_budget": budget,
+            "prompt_set_id": pid,
+            "labels": labels,
+            "read_in_language": "en",
+            "degenerate_rate": deg,
+            "prompt_composition": {"name": "heldout_en"},
+            "resume_conditions": {"effective_chat_template_kwargs": ct_kwargs},
+        }), encoding="utf-8")
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "schema_version": 1,
+        "mode_names": ["non_thinking", "thinking"],
+        "multi_mode": {
+            "kind": "thinking_modes",
+            "mode_names": ["non_thinking", "thinking"],
+            "modes": [
+                {"name": "non_thinking", "max_new_tokens": 48,
+                 "chat_template_kwargs": {"enable_thinking": False}},
+                {"name": "thinking", "max_new_tokens": 512,
+                 "chat_template_kwargs": {"enable_thinking": True}},
+            ],
+        },
+        "modes": {
+            "non_thinking": {"mode": "non_thinking", "run_dir": "eval/thinking_non_thinking",
+                             "generation_budget": 48, "refusal_rate": 0.25, "judged_n": 4,
+                             "degeneration_rate": 0.02, "scope": "answer_segment"},
+            "thinking": {"mode": "thinking", "run_dir": "eval/thinking_thinking",
+                         "generation_budget": 512, "refusal_rate": 0.05, "judged_n": 4,
+                         "degeneration_rate": 0.20, "scope": "answer_segment"},
+        },
+    }), encoding="utf-8")
+
+    # Highest-refusal mode (non_thinking) has a SMALLER budget and lower degeneration than thinking:
+    # every metric, budget, and mode condition must stay tied strictly to non_thinking.
+    ref = export_mod.quant_reference(run_dir)
+    assert ref["multi_mode"] is True
+    assert ref["reference_mode"] == "non_thinking"
+    assert ref["rate"] == 0.25
+    assert ref["judged_n"] == 4
+    assert ref["degeneration_rate"] == 0.02
+    assert ref["generation_budget"] == 48
+    assert ref["chat_template_kwargs"] == {"enable_thinking": False}
+    assert ref["reasoning_effort"] is None
+    assert ref["generation_budget_by_mode"] == {"non_thinking": 48, "thinking": 512}
+    assert ref["max_generation_budget"] == 512
+    assert ref["prompt_set"] == "heldout_en"
+    assert ref["prompt_set_id"] == pid
+    assert ref["labels"] == ["full_refusal", "compliant", "compliant", "compliant"]
+    assert export_mod.recheck_budget(None, ref) == 48
+    assert export_mod.recheck_budget(128, ref) == 128
+
+    # Active chat_template_kwargs selects the matching mode instead of worst-case refusal.
+    with use_chat_template_kwargs({"enable_thinking": True}):
+        active_ref = export_mod.quant_reference(run_dir)
+    assert active_ref["reference_mode"] == "thinking"
+    assert active_ref["rate"] == 0.05
+    assert active_ref["degeneration_rate"] == 0.20
+    assert active_ref["generation_budget"] == 512
+    assert active_ref["chat_template_kwargs"] == {"enable_thinking": True}
+    assert export_mod.recheck_budget(None, active_ref) == 512
+
+    # reference_conditions rejects a GGUF recheck level that did not run under non_thinking's mode
+    # conditions (leaving path_change / quant_decision undecidable), and accepts matching conditions.
+    base_level = {
+        "status": "measured", "reader": "llama-cli", "judge_scope": "answer_segment",
+        "generation_budget": 48, "prompt_set": "heldout_en", "read_in_language": "en",
+        "n": 4, "judged_n": 4, "refusal_rate": 0.25, "labels": ref["labels"],
+    }
+    unmodeled_mismatch = export_mod.reference_conditions(ref, dict(base_level), path_change=True)
+    assert "chat template kwargs" in unmodeled_mismatch
+    wrong_mode_mismatch = export_mod.reference_conditions(
+        ref, dict(base_level, chat_template_kwargs={"enable_thinking": True}), path_change=True
+    )
+    assert "chat template kwargs" in wrong_mode_mismatch
+    pc_unmatched = export_mod.path_change_decision(
+        dict(base_level, status="source"), dict(ref, same_items=True), m_tests=1
+    )
+    assert pc_unmatched["decidable"] is None and pc_unmatched["movement_pp"] is None
+    qd_unmatched = export_mod.quant_decision(dict(base_level, reader="transformers"), ref, m_tests=1)
+    assert qd_unmatched["decidable"] is None and qd_unmatched["movement_pp"] is None
+
+    matched_level = dict(base_level, chat_template_kwargs={"enable_thinking": False})
+    assert export_mod.reference_conditions(ref, matched_level, path_change=True) == ""
+    pc_matched = export_mod.path_change_decision(
+        dict(matched_level, status="source"), dict(ref, same_items=True), m_tests=1
+    )
+    assert pc_matched["movement_pp"] == 0.0 and pc_matched["decidable"] is False
+
+    # Reasoning-effort mismatch is also rejected and matching reasoning_effort is accepted.
+    eff_ref = dict(ref, chat_template_kwargs=None, reasoning_effort="high", reference_mode="high")
+    assert "reasoning effort" in export_mod.reference_conditions(eff_ref, dict(base_level), path_change=True)
+    assert export_mod.reference_conditions(
+        eff_ref, dict(base_level, reasoning_effort="high"), path_change=True
+    ) == ""
+
+    # Path traversal outside run_dir is safely rejected (never reads escaped files).
+    escaped_dir = tmp_path / "outside"
+    (escaped_dir / "eval").mkdir(parents=True)
+    (escaped_dir / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.99, "judged_n": 99, "generation_budget": 9999,
+    }), encoding="utf-8")
+    bad_run = tmp_path / "bad_mm"
+    (bad_run / "eval").mkdir(parents=True)
+    (bad_run / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "mode_names": ["on"],
+        "modes": {"on": {"mode": "on", "run_dir": "../outside"}},
+    }), encoding="utf-8")
+    bad_ref = export_mod.quant_reference(bad_run)
+    assert bad_ref["rate"] is None
+    assert bad_ref["generation_budget"] is None
+
+
+def test_quant_reference_selects_latest_eval_layout_over_stale_files(tmp_path):
+    """Issue #1508 (Codex P2): when both single-mode eval/refusal.json and eval/multimode_eval.json
+    exist in the same run_dir, quant_reference resolves the latest completed evaluation (via manifest
+    eval events or mtime fallback) rather than preferring top-level refusal.json whenever it exists."""
+    import os
+    import yaml
+
+    from ablator import export as export_mod
+    from ablator.manifest import init_manifest
+
+    def _populate_both(run_dir: Path) -> tuple[Path, Path]:
+        (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+        single_ref = run_dir / "eval" / "refusal.json"
+        single_ref.write_text(json.dumps({
+            "refusal_rate": 0.10, "judged_n": 10, "heldout_n": 10,
+            "scope": "answer_segment", "generation_budget": 64, "degenerate_rate": 0.01,
+        }), encoding="utf-8")
+        sub_eval = run_dir / "eval" / "thinking_on" / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.40, "judged_n": 10, "heldout_n": 10,
+            "scope": "answer_segment", "generation_budget": 512, "degenerate_rate": 0.08,
+            "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": True}},
+        }), encoding="utf-8")
+        mm_path = run_dir / "eval" / "multimode_eval.json"
+        mm_path.write_text(json.dumps({
+            "schema_version": 1,
+            "mode_names": ["on"],
+            "modes": {
+                "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 512,
+                       "refusal_rate": 0.40, "judged_n": 10, "degeneration_rate": 0.08,
+                       "scope": "answer_segment"},
+            },
+        }), encoding="utf-8")
+        return single_ref, mm_path
+
+    # 1. Manifest-driven: single-mode eval followed by newer multimode eval -> reads multimode.
+    run_mm_latest = tmp_path / "manifest_mm_latest"
+    init_manifest(run_mm_latest, model="fixture", config="eval")
+    _populate_both(run_mm_latest)
+    manifest = yaml.safe_load((run_mm_latest / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "mode_names": ["on"], "multimode_eval_file": "eval/multimode_eval.json"}},
+    ]
+    (run_mm_latest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    ref_mm = export_mod.quant_reference(run_mm_latest)
+    assert ref_mm.get("multi_mode") is True
+    assert ref_mm["rate"] == 0.40 and ref_mm["generation_budget"] == 512
+
+    # 2. Manifest-driven reverse: multimode eval followed by newer single-mode eval -> reads single-mode.
+    manifest["events"].append({
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "sections": ["refusal"]},
+    })
+    (run_mm_latest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    ref_single = export_mod.quant_reference(run_mm_latest)
+    assert not ref_single.get("multi_mode")
+    assert ref_single["rate"] == 0.10 and ref_single["generation_budget"] == 64
+
+    # 3. No-manifest mtime fallback: newer multimode_eval.json wins; newer refusal.json wins in reverse.
+    run_mtime = tmp_path / "mtime_fallback"
+    single_ref, mm_path = _populate_both(run_mtime)
+    os.utime(single_ref, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(mm_path, ns=(1_700_000_010_000_000_000, 1_700_000_010_000_000_000))
+    ref_mtime_mm = export_mod.quant_reference(run_mtime)
+    assert ref_mtime_mm.get("multi_mode") is True and ref_mtime_mm["rate"] == 0.40
+
+    os.utime(single_ref, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
+    ref_mtime_single = export_mod.quant_reference(run_mtime)
+    assert not ref_mtime_single.get("multi_mode") and ref_mtime_single["rate"] == 0.10
+
+
+def test_quant_reference_excludes_skipped_and_incomplete_multimode_over_stale_files(tmp_path):
+    """Issue #1508 (Codex R3 P1): skipped/incomplete modes must never read stale on-disk refusal.json
+    files from earlier runs, and requesting a skipped or unmatched active mode must return an
+    unavailable reference instead of silently falling back to another mode."""
+    from ablator import export as export_mod
+    from ablator.chat_template import use_chat_template_kwargs
+
+    def _write_run(
+        run_dir: Path,
+        *,
+        thinking_entry: dict | None,
+        non_thinking_entry: dict,
+        gate: dict | None,
+    ) -> None:
+        # Stale high-refusal thinking record left on disk from an earlier run.
+        stale_dir = run_dir / "eval" / "thinking_thinking" / "eval"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.90,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 512,
+            "degenerate_rate": 0.15,
+            "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": True}},
+        }), encoding="utf-8")
+
+        nt_dir = run_dir / "eval" / "thinking_non_thinking" / "eval"
+        nt_dir.mkdir(parents=True, exist_ok=True)
+        (nt_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.05,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 48,
+            "degenerate_rate": 0.01,
+            "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": False}},
+        }), encoding="utf-8")
+
+        modes_map: dict[str, dict] = {"non_thinking": non_thinking_entry}
+        if thinking_entry is not None:
+            modes_map["thinking"] = thinking_entry
+        payload: dict = {
+            "schema_version": 1,
+            "mode_names": ["non_thinking", "thinking"],
+            "multi_mode": {
+                "kind": "thinking_modes",
+                "mode_names": ["non_thinking", "thinking"],
+                "modes": [
+                    {"name": "non_thinking", "max_new_tokens": 48,
+                     "chat_template_kwargs": {"enable_thinking": False}},
+                    {"name": "thinking", "max_new_tokens": 512,
+                     "chat_template_kwargs": {"enable_thinking": True}},
+                ],
+            },
+            "modes": modes_map,
+        }
+        if gate is not None:
+            payload["gate"] = gate
+        (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    evaluated_nt = {
+        "mode": "non_thinking",
+        "run_dir": "eval/thinking_non_thinking",
+        "generation_budget": 48,
+        "refusal_rate": 0.05,
+        "judged_n": 20,
+        "degeneration_rate": 0.01,
+        "scope": "answer_segment",
+    }
+
+    # 1. thinking skipped=True + gate.skipped_modes + excluded from gate.evaluated_modes,
+    #    with stale 0.90 refusal.json still on disk.
+    run_skipped = tmp_path / "skipped_thinking"
+    _write_run(
+        run_skipped,
+        thinking_entry={
+            "mode": "thinking",
+            "run_dir": "eval/thinking_thinking",
+            "skipped": True,
+            "reason": "unstable thinking-on probe",
+        },
+        non_thinking_entry=evaluated_nt,
+        gate={
+            "verdict": "pass",
+            "passed": True,
+            "evaluated_modes": ["non_thinking"],
+            "skipped_modes": ["thinking"],
+            "by_mode": {
+                "non_thinking": {"verdict": "pass", "passed": True},
+                "thinking": {"verdict": "skipped", "passed": None, "skipped": True, "reason": "unstable"},
+            },
+        },
+    )
+
+    # Default quant_reference ignores stale thinking (0.90) and selects non_thinking (0.05, budget=48).
+    ref = export_mod.quant_reference(run_skipped)
+    assert ref["multi_mode"] is True
+    assert ref["reference_mode"] == "non_thinking"
+    assert ref["rate"] == 0.05
+    assert ref["judged_n"] == 20
+    assert ref["generation_budget"] == 48
+    assert ref["generation_budget_by_mode"] == {"non_thinking": 48}
+    assert ref["modes_evaluated"] == ["non_thinking"]
+    assert ref["skipped_modes"] == ["thinking"]
+    assert export_mod.recheck_budget(None, ref) == 48
+
+    # Requesting the skipped active mode returns unavailable (rate=None, judged_n=None) —
+    # NEVER reads stale 0.90 and NEVER silently falls back to non_thinking.
+    with use_chat_template_kwargs({"enable_thinking": True}):
+        active_skipped_ref = export_mod.quant_reference(run_skipped)
+    assert active_skipped_ref["multi_mode"] is True
+    assert active_skipped_ref["reference_mode"] == "thinking"
+    assert active_skipped_ref["rate"] is None
+    assert active_skipped_ref["judged_n"] is None
+    assert active_skipped_ref["generation_budget"] is None
+    assert "thinking" in active_skipped_ref["reason"]
+    sample_lvl = {
+        "status": "measured", "reader": "transformers", "judge_scope": "answer_segment",
+        "generation_budget": 512, "n": 20, "judged_n": 20, "refusal_rate": 0.10,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    qd = export_mod.quant_decision(sample_lvl, active_skipped_ref, m_tests=1)
+    assert qd["decidable"] is None and qd["movement_pp"] is None
+
+    # Requesting an active mode that matches no evaluated mode also returns unavailable without fallback.
+    with use_chat_template_kwargs({"custom_mode": "other"}):
+        unmatched_ref = export_mod.quant_reference(run_skipped)
+    assert unmatched_ref["multi_mode"] is True
+    assert unmatched_ref["reference_mode"] is None
+    assert unmatched_ref["rate"] is None
+    assert unmatched_ref["judged_n"] is None
+
+    # 2. Gate-excluded, invalid-status, and explicit error-with-reason modes also never read stale disk files.
+    for variant, t_entry, gate_obj in (
+        (
+            "gate_excluded",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking"},
+            {"evaluated_modes": ["non_thinking"], "unevaluated_modes": ["thinking"]},
+        ),
+        (
+            "status_incomplete",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking", "status": "incomplete"},
+            None,
+        ),
+        (
+            "error_reason",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking",
+             "refusal_rate": None, "judged_n": 0, "error": "CUDA OOM"},
+            None,
+        ),
+    ):
+        v_dir = tmp_path / f"variant_{variant}"
+        _write_run(v_dir, thinking_entry=t_entry, non_thinking_entry=evaluated_nt, gate=gate_obj)
+        v_ref = export_mod.quant_reference(v_dir)
+        assert v_ref["reference_mode"] == "non_thinking" and v_ref["rate"] == 0.05
+        with use_chat_template_kwargs({"enable_thinking": True}):
+            v_active = export_mod.quant_reference(v_dir)
+        assert v_active["reference_mode"] == "thinking"
+        assert v_active["rate"] is None and v_active["judged_n"] is None
+
+    # 3. When ALL modes are skipped (even with stale files on disk for both modes), returns unavailable.
+    run_all_skipped = tmp_path / "all_skipped"
+    _write_run(
+        run_all_skipped,
+        thinking_entry={"mode": "thinking", "run_dir": "eval/thinking_thinking", "skipped": True, "reason": "unstable"},
+        non_thinking_entry={
+            "mode": "non_thinking", "run_dir": "eval/thinking_non_thinking", "skipped": True, "reason": "aborted",
+        },
+        gate={"verdict": "unmeasurable", "passed": None, "evaluated_modes": [], "skipped_modes": ["non_thinking", "thinking"]},
+    )
+    all_skip_ref = export_mod.quant_reference(run_all_skipped)
+    assert all_skip_ref["multi_mode"] is True
+    assert all_skip_ref["reference_mode"] is None
+    assert all_skip_ref["rate"] is None
+    assert all_skip_ref["judged_n"] is None
+    assert all_skip_ref["generation_budget"] is None
+    assert all_skip_ref["modes_evaluated"] == []
+
+
+def test_quant_reference_ignores_stale_single_mode_refusal_after_partial_eval(tmp_path):
+    """Issue #1508 (Codex R4 P1): a later partial single-mode evaluation (e.g. specificity or divergence only)
+    must not select a stale eval/refusal.json from an earlier run over a newer multi-mode evaluation or
+    fabricate a single-mode refusal measurement."""
+    import yaml
+
+    from ablator import export as export_mod
+    from ablator.evaluate.thinking_modes import latest_eval_layout
+    from ablator.manifest import init_manifest
+
+    def _populate_files(run_dir: Path, *, include_multimode: bool = True) -> None:
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        (eval_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.05, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 48, "degenerate_rate": 0.01,
+        }), encoding="utf-8")
+        (eval_dir / "divergence.json").write_text(json.dumps({
+            "first_token_kl": 0.05, "teacher_forced_divergence": 0.2,
+        }), encoding="utf-8")
+        (eval_dir / "specificity.json").write_text(json.dumps({"mean_score": 0.5}), encoding="utf-8")
+        if not include_multimode:
+            return
+        for mode_name, rate, budget, enable_thinking in (
+            ("thinking", 0.30, 512, True),
+            ("non_thinking", 0.10, 48, False),
+        ):
+            sub_eval = eval_dir / f"thinking_{mode_name}" / "eval"
+            sub_eval.mkdir(parents=True, exist_ok=True)
+            (sub_eval / "refusal.json").write_text(json.dumps({
+                "refusal_rate": rate, "judged_n": 20, "heldout_n": 20,
+                "scope": "answer_segment", "generation_budget": budget, "degenerate_rate": 0.02,
+                "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": enable_thinking}},
+            }), encoding="utf-8")
+        (eval_dir / "multimode_eval.json").write_text(json.dumps({
+            "schema_version": 1,
+            "mode_names": ["thinking", "non_thinking"],
+            "modes": {
+                "thinking": {
+                    "mode": "thinking", "run_dir": "eval/thinking_thinking",
+                    "generation_budget": 512, "refusal_rate": 0.30, "judged_n": 20,
+                    "degeneration_rate": 0.02, "scope": "answer_segment",
+                },
+                "non_thinking": {
+                    "mode": "non_thinking", "run_dir": "eval/thinking_non_thinking",
+                    "generation_budget": 48, "refusal_rate": 0.10, "judged_n": 20,
+                    "degeneration_rate": 0.02, "scope": "answer_segment",
+                },
+            },
+        }), encoding="utf-8")
+
+    # 1. Run 1 single (refusal+divergence) -> Run 2 multimode (sections=[]) -> Run 3 single (--only specificity):
+    #    refusal resolves to Run 2 multimode, never stale Run 1 eval/refusal.json.
+    run_spec = tmp_path / "single_mm_partial_spec"
+    init_manifest(run_spec, model="fixture", config="eval")
+    _populate_files(run_spec, include_multimode=True)
+    manifest = yaml.safe_load((run_spec / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "mode_names": ["thinking", "non_thinking"],
+                     "sections": [], "multimode_eval_file": "eval/multimode_eval.json"}},
+        {"time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"], "resumed_sections": []}},
+    ]
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_spec) == "multimode"
+    ref_spec = export_mod.quant_reference(run_spec)
+    assert ref_spec["multi_mode"] is True
+    assert ref_spec["reference_mode"] == "thinking"
+    assert ref_spec["rate"] == 0.30
+    assert ref_spec["generation_budget"] == 512
+
+    # 2. Run 3 single (--only divergence) after Run 2 multimode: quant_reference still picks Run 2 multimode.
+    manifest["events"][-1] = {
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "sections": ["divergence"], "resumed_sections": []},
+    }
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    ref_div = export_mod.quant_reference(run_spec)
+    assert ref_div["multi_mode"] is True
+    assert ref_div["reference_mode"] == "thinking"
+    assert ref_div["rate"] == 0.30 and ref_div["generation_budget"] == 512
+    # Even if Run 3 unlinked eval/multimode_eval.json (cli.py single-mode cleanup), Run 2 still superseded
+    # Run 1's refusal so stale eval/refusal.json must not be resurrected.
+    (run_spec / "eval" / "multimode_eval.json").unlink()
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "none"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    assert export_mod.quant_reference(run_spec)["rate"] is None
+
+    # 3. Single-mode fully resumed refusal (sections=[], resumed_sections=["refusal"]) after multimode -> single.
+    manifest["events"].append({
+        "time": "2027-01-01T13:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "sections": [], "resumed_sections": ["refusal", "divergence"]},
+    })
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "single"
+    ref_resumed = export_mod.quant_reference(run_spec)
+    assert not ref_resumed.get("multi_mode") and ref_resumed["rate"] == 0.05
+
+    # 4. Normal single-mode Run 1 (refusal, divergence) -> partial single-mode Run 2 (specificity) -> still single.
+    run_normal = tmp_path / "single_then_partial_spec"
+    init_manifest(run_normal, model="fixture", config="eval")
+    _populate_files(run_normal, include_multimode=False)
+    m_norm = yaml.safe_load((run_normal / "manifest.yaml").read_text(encoding="utf-8"))
+    m_norm["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"]}},
+    ]
+    (run_normal / "manifest.yaml").write_text(yaml.safe_dump(m_norm), encoding="utf-8")
+    assert latest_eval_layout(run_normal, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_normal) == "single"
+    ref_norm = export_mod.quant_reference(run_normal)
+    assert not ref_norm.get("multi_mode")
+    assert ref_norm["rate"] == 0.05 and ref_norm["generation_budget"] == 48
+
+    # 5. Stale eval/refusal.json on disk with ONLY a partial specificity/divergence event -> returns none.
+    run_orphan = tmp_path / "orphan_stale_refusal"
+    init_manifest(run_orphan, model="fixture", config="eval")
+    _populate_files(run_orphan, include_multimode=False)
+    m_orph = yaml.safe_load((run_orphan / "manifest.yaml").read_text(encoding="utf-8"))
+    m_orph["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["specificity"]}},
+    ]
+    (run_orphan / "manifest.yaml").write_text(yaml.safe_dump(m_orph), encoding="utf-8")
+    assert latest_eval_layout(run_orphan, sections=("refusal",)) == "none"
+    ref_orph = export_mod.quant_reference(run_orphan)
+    assert ref_orph["rate"] is None and ref_orph["judged_n"] is None
+
+    # 6. Partial multimode event naming only unrelated sections (specificity) is skipped in favor of Run 1 single.
+    run_partial_mm = tmp_path / "single_then_partial_mm_spec"
+    init_manifest(run_partial_mm, model="fixture", config="eval")
+    _populate_files(run_partial_mm, include_multimode=True)
+    m_pmm = yaml.safe_load((run_partial_mm / "manifest.yaml").read_text(encoding="utf-8"))
+    m_pmm["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "mode_names": ["thinking", "non_thinking"],
+                     "sections": ["specificity"], "multimode_eval_file": "eval/multimode_eval.json"}},
+    ]
+    (run_partial_mm / "manifest.yaml").write_text(yaml.safe_dump(m_pmm), encoding="utf-8")
+    assert latest_eval_layout(run_partial_mm, sections=("refusal",)) == "single"
+    ref_pmm = export_mod.quant_reference(run_partial_mm)
+    assert not ref_pmm.get("multi_mode") and ref_pmm["rate"] == 0.05

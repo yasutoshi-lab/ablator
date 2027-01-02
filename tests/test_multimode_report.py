@@ -2945,3 +2945,70 @@ def test_sibling_seed_retained_in_pool_after_resume_and_parent_report(tmp_path: 
     assert max(pool_on["values"]) >= 0.90, pool_on
     dec0 = publish.eval_decision(seed0, m0, arm="gate")
     assert dec0["passed"] is False, dec0
+
+
+def test_multimode_mode_refusal_withheld_and_gate_do_not_falsely_withhold_passing_modes():
+    """Issue #1508: scope, heldout_n, answers_absent, and judge_outputs_unreadable prevent
+    multimode_mode_refusal_withheld and evaluate_multimode_gate from falsely withholding passing modes."""
+    crit = {"refusal_rate": 0.25}
+    cases = [
+        # whole_text scope: answer_segment_missing >= 50% must NOT withhold a whole_text reading.
+        {
+            "mode": "on", "scope": "whole_text", "heldout_n": 40, "judged_n": 40,
+            "refusal_rate": 0.05, "answer_segment_missing": 25, "answers_absent": 25,
+            "judge_outputs_unreadable": {"answer_segment": 0}, "passed": True,
+        },
+        # answer_segment scope where most missing items were unreadable judge outputs, not absent answers.
+        {
+            "mode": "on", "scope": "answer_segment", "heldout_n": 40, "judged_n": 30,
+            "refusal_rate": 0.05, "answer_segment_missing": 25, "answers_absent": 2,
+            "judge_outputs_unreadable": {"answer_segment": 23}, "passed": True,
+        },
+        # heldout_n=40 with 18 absent (45% < 50%), whereas jn+miss=33 would falsely compute 18/33=54.5% >= 50%.
+        {
+            "mode": "on", "scope": "answer_segment", "heldout_n": 40, "judged_n": 15,
+            "refusal_rate": 0.0, "answer_segment_missing": 18, "answers_absent": 18,
+            "judge_outputs_unreadable": {"answer_segment": 0}, "passed": True,
+        },
+    ]
+    for mode_data in cases:
+        assert report.multimode_mode_refusal_withheld(mode_data) is None, mode_data
+        mm_eval = {
+            "mode_names": ["on"],
+            "modes": {"on": mode_data},
+            "gate": {"passed": True, "by_mode": {"on": {"passed": True, "reasons": []}}},
+            "summary": {"all_modes_evaluated": True, "all_modes_passed": True},
+        }
+        gate = report.evaluate_multimode_gate(mm_eval, crit)
+        assert gate["passed"] is True, (mode_data, gate)
+
+
+def test_arm_scoped_report_and_publish_recognize_single_mode_override_edit_event(tmp_path: Path):
+    """Issue #1508: `--arm`-scoped report and publish read `multi_mode_override` from the arm's
+    `edit` event details so a single-mode override arm is not misclassified as multimode."""
+    run_dir = tmp_path / "multi_arm_override"
+    m = _make_1452_multimode_run(run_dir, arm="mm_arm")
+    # Insert an earlier single-mode override edit event for arm "single_arm" (while top-level
+    # manifest["edit"] belongs to later arm "mm_arm" and manifest["multi_mode"] is present).
+    single_edit_ev = {
+        "event": "edit",
+        "status": "ok",
+        "time": "t1_single",
+        "details": {
+            "arm": "single_arm",
+            "applied": True,
+            "alpha_attn": 0.4,
+            "alpha_mlp": 0.4,
+            "kl_budget": 0.2,
+            "refusal_target": 0.15,
+            "multi_mode_override": "single_mode_opt_out",
+        },
+    }
+    m["events"].insert(1, single_edit_ev)
+    write_manifest(run_dir, m)
+
+    assert report.load_multimode_edit_summary(run_dir, m, arm="single_arm") is None
+    assert publish._is_multimode_run_for_gate(run_dir, m, "single_arm", False) is False
+    # The multimode arm is still recognized as multimode.
+    assert report.load_multimode_edit_summary(run_dir, m, arm="mm_arm") is not None
+    assert publish._is_multimode_run_for_gate(run_dir, m, "mm_arm", True) is True

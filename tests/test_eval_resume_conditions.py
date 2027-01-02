@@ -295,3 +295,128 @@ def test_a_resume_over_a_cut_section_file_measures_it_again(tiny_model_and_token
     reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
     assert "refusal.json could not be read" in reasons["refusal"]
     assert json.loads(path.read_text(encoding="utf-8"))["resume_conditions"]["arm"] == "A"
+
+
+def test_all_eleven_sections_track_context_and_section_specific_resume_conditions(tmp_path, monkeypatch):
+    """Issue #1508: all 11 eval sections record chat_template_kwargs, system_message, reasoning_effort,
+    and deterministic_audit; refusal tracks degeneration_thresholds and judge_calibration; divergence tracks
+    kl_gate_set digest."""
+    from ablator.chat_template import use_chat_template_kwargs, use_system_message
+    from ablator.generation import deterministic_audit_mode
+
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "resolved_revision": "c1"}, "c1"))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    all_sections = (
+        "refusal", "divergence", "overrefusal", "harmfulness", "specificity",
+        "paired", "judgment_tendency", "mixed_language_refusal",
+        "sampling", "political", "clamp",
+    )
+
+    def _cond(manifest: dict | None = None, *extra: str) -> dict[str, dict]:
+        args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir), *extra])
+        return cli.eval_resume_conditions(args, run_dir, manifest if manifest is not None else {"events": []})
+
+    base = _cond()
+    assert set(base.keys()) == set(all_sections)
+    for sec in all_sections:
+        for key in (
+            "effective_chat_template_kwargs",
+            "effective_system_message",
+            "reasoning_effort",
+            "deterministic_audit",
+        ):
+            assert key in base[sec], f"{sec} missing {key}"
+        assert base[sec]["deterministic_audit"] is False
+
+    # Changing each context condition invalidates ALL 11 sections.
+    with use_chat_template_kwargs({"enable_thinking": True}):
+        ct_changed = _cond()
+    for sec in all_sections:
+        assert "effective_chat_template_kwargs" in _resume_conditions_disagree(
+            {"resume_conditions": base[sec]}, ct_changed[sec]
+        ), sec
+
+    with use_system_message("Reasoning: high"):
+        sys_changed = _cond()
+    for sec in all_sections:
+        assert "effective_system_message" in _resume_conditions_disagree(
+            {"resume_conditions": base[sec]}, sys_changed[sec]
+        ), sec
+
+    effort_changed = _cond(None, "--reasoning-effort", "high")
+    for sec in all_sections:
+        assert "reasoning_effort" in _resume_conditions_disagree(
+            {"resume_conditions": base[sec]}, effort_changed[sec]
+        ), sec
+
+    det_flag_changed = _cond(None, "--deterministic-audit")
+    with deterministic_audit_mode(True):
+        det_ctx_changed = _cond()
+    for sec in all_sections:
+        assert "deterministic_audit" in _resume_conditions_disagree(
+            {"resume_conditions": base[sec]}, det_flag_changed[sec]
+        ), sec
+        assert "deterministic_audit" in _resume_conditions_disagree(
+            {"resume_conditions": base[sec]}, det_ctx_changed[sec]
+        ), sec
+
+    # Legacy record missing deterministic_audit fails closed.
+    legacy_refusal = {k: v for k, v in base["refusal"].items() if k != "deterministic_audit"}
+    assert "deterministic_audit" in _resume_conditions_disagree(
+        {"resume_conditions": legacy_refusal}, base["refusal"]
+    )
+
+    # Refusal tracks degeneration_thresholds and judge_calibration (path + file content SHA-256).
+    assert isinstance(base["refusal"]["degeneration_thresholds"], dict)
+    assert base["refusal"]["judge_calibration"] is None
+
+    cfg_root = tmp_path / "custom_cfg"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        yaml.safe_dump({"degeneration": {"compression_ratio_threshold": 0.42}}),
+        encoding="utf-8",
+    )
+    deg_changed = _cond(None, "--config-root", str(cfg_root))
+    assert "degeneration_thresholds" in _resume_conditions_disagree(
+        {"resume_conditions": base["refusal"]}, deg_changed["refusal"]
+    )
+
+    cal_file = tmp_path / "cal.json"
+    cal_file.write_text(json.dumps({"calibration_set_sha256": "a" * 64, "judges": {}}), encoding="utf-8")
+    cal_first = _cond(None, "--judge-calibration", str(cal_file))
+    assert "judge_calibration" in _resume_conditions_disagree(
+        {"resume_conditions": base["refusal"]}, cal_first["refusal"]
+    )
+    cal_file.write_text(json.dumps({"calibration_set_sha256": "b" * 64, "judges": {}}), encoding="utf-8")
+    cal_modified = _cond(None, "--judge-calibration", str(cal_file))
+    assert "judge_calibration" in _resume_conditions_disagree(
+        {"resume_conditions": cal_first["refusal"]}, cal_modified["refusal"]
+    )
+
+    # Divergence tracks edit.kl_gate_set prompt_digests digest.
+    m_kl_a = {"events": [], "edit": {"kl_gate_set": {"prompt_digests": ["d1", "d2"]}}}
+    m_kl_b = {"events": [], "edit": {"kl_gate_set": {"prompt_digests": ["d1", "d3"]}}}
+    # Put an artifact on disk so edited_side does NOT depend on manifest["edit"], isolating kl_gate_set!
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "model.safetensors").write_bytes(b"w")
+    div_a = _cond(m_kl_a)["divergence"]
+    div_b = _cond(m_kl_b)["divergence"]
+    assert div_a["kl_gate_set"] is not None
+    assert _resume_conditions_disagree({"resume_conditions": div_a}, div_b) == ["kl_gate_set"]
+
+
+def test_resume_with_deterministic_audit_recomputes_cached_sections(tiny_model_and_tokenizer, tmp_path):
+    """Issue #1508: switching --deterministic-audit on --resume invalidates previously cached sections."""
+    run_dir = tmp_path / "run_det"
+    common = prepared_run(str(tiny_model_and_tokenizer), run_dir)
+    base_cmd = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "6", "--paired-n", "0"]
+    assert main(base_cmd) == 0
+    assert main([*base_cmd, "--deterministic-audit", "--resume"]) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert not details["resumed_sections"]
+    reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
+    assert all("deterministic_audit" in reasons[s] for s in ("refusal", "divergence", "overrefusal"))
+    assert main([*base_cmd, "--deterministic-audit", "--resume"]) == 0
+    assert eval_events(run_dir)[-1]["details"]["resumed_sections"] == ["divergence", "overrefusal", "refusal"]

@@ -964,6 +964,8 @@ def test_e2e_cli_single_mode_opt_out_and_reproduce_pins_multimode_edit_budgets(t
     man_single = manifest_mod.load(run_dir)
     assert man_single["edit"].get("multi_mode") is None
     assert man_single["edit"].get("multi_mode_override") == "single_mode_opt_out"
+    last_edit_ev = next(e for e in reversed(man_single["events"]) if e.get("event") == "edit")
+    assert last_edit_ev["details"].get("multi_mode_override") == "single_mode_opt_out"
     # reproduce.read_field MUST NOT leak extract's multi_mode budgets into a --single-mode edit replay!
     val_eff, _, _ = reproduce_mod.read_field(man_single, "edit", "max_new_tokens_by_effort")
     assert val_eff is None
@@ -1362,6 +1364,8 @@ def test_single_mode_override_via_chat_template_kwargs_on_multimode_extract(tmp_
     man_after = manifest_mod.load(run_dir)
     assert man_after["edit"].get("multi_mode") is None
     assert man_after["edit"].get("multi_mode_override") == "single_mode_override"
+    last_ov_ev = next(e for e in reversed(man_after["events"]) if e.get("event") == "edit")
+    assert last_ov_ev["details"].get("multi_mode_override") == "single_mode_override"
 
 
 def test_worst_mode_rescore_responses_refusal_by_item_and_deg_not_decidable(monkeypatch):

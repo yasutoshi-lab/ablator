@@ -3016,9 +3016,13 @@ def _resolve_multimode_readme_context(
     has_single_safety: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Resolve `(mm_plan, mm_eval)` for multi-mode README rendering, or `(None, None)` on single-mode runs."""
-    from .report import has_single_mode_eval_override
+    from .report import edit_record, has_single_mode_eval_override
 
-    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if arm is not None:
+        edit_resolved = edit_record(manifest, arm)
+        edit = dict(edit_resolved) if isinstance(edit_resolved, dict) else {}
+    else:
+        edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
     if has_single_mode_eval_override(manifest, arm):
         return None, None
 

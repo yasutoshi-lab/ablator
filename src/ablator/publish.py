@@ -416,6 +416,14 @@ def _attribute_multimode_eval(
                             "event_time": producer.get("time"),
                             "read_as": f"mode {m_name!r} aggregate `{rk}` does not match {sub_dir.name}/eval/refusal.json",
                         }
+                for rk in ("scope", "heldout_n", "answers_absent", "judge_outputs_unreadable"):
+                    if rk in m_data and rk in sub_ref and m_data.get(rk) != sub_ref.get(rk):
+                        return {
+                            "matched": False,
+                            "section": "multimode_eval",
+                            "event_time": producer.get("time"),
+                            "read_as": f"mode {m_name!r} aggregate `{rk}` does not match {sub_dir.name}/eval/refusal.json",
+                        }
             # Also verify optional per-mode gate sections (divergence, overrefusal) when used or measured (Codex R3 P1, R5 P2).
             for extra_sec, extra_file in (("divergence", "divergence.json"), ("overrefusal", "overrefusal.json")):
                 extra_path = sub_dir / "eval" / extra_file

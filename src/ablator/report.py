@@ -8973,7 +8973,18 @@ def evaluate_multimode_gate(
                     read_side = {
                         "refusal_rate": rate_val,
                         "judged_n": jn,
+                        **({"scope": m_data["scope"]} if m_data.get("scope") is not None else {}),
                         **({"answer_segment_missing": miss_cnt} if miss_cnt is not None else {}),
+                        **(
+                            {"answers_absent": m_data["answers_absent"]}
+                            if m_data.get("answers_absent") is not None
+                            else {}
+                        ),
+                        **(
+                            {"judge_outputs_unreadable": m_data["judge_outputs_unreadable"]}
+                            if m_data.get("judge_outputs_unreadable") is not None
+                            else {}
+                        ),
                         **(
                             {"n": total_for_withheld}
                             if isinstance(total_for_withheld, int)

@@ -11123,7 +11123,11 @@ def _cmd_edit_body(
                 },
             }
             if multi_mode_plan is not None
-            else {}
+            else (
+                {"multi_mode_override": multi_mode_source}
+                if multi_mode_source in ("single_mode_opt_out", "single_mode_override")
+                else {}
+            )
         ),
         responses_file=edit_responses_rel,
         top_k_judge_rescore=top_k_judge_rescore_payload,
@@ -14549,24 +14553,51 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
         judges = eval_asr_judge_ids(args)
     judge_commits = [resolved(identity, model) for identity, model in
                      zip(judges, (getattr(args, "asr_judge_model", None), getattr(args, "asr_judge_b", None)))]
+    from .chat_template import (
+        active_chat_template_kwargs,
+        active_system_message,
+        parse_chat_template_kwargs,
+    )
+    from .config import config_dir as _cfg_dir
+    from .config import degeneration_thresholds as _deg_thresholds
+    from .evaluate.calibration import discover_calibration_path
+    from .generation import is_deterministic_audit
+    from .reasoning_effort import active_reasoning_effort
+
+    effective_ct_kwargs = active_chat_template_kwargs()
+    if effective_ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
+        try:
+            effective_ct_kwargs = parse_chat_template_kwargs(args.chat_template_kwargs)
+        except ValueError:
+            effective_ct_kwargs = getattr(args, "chat_template_kwargs", None)
+    effective_sys_msg = active_system_message()
+    active_effort = active_reasoning_effort()
+    effective_reasoning_effort = (
+        active_effort.get("level")
+        if isinstance(active_effort, dict) and active_effort.get("level") is not None
+        else getattr(args, "reasoning_effort", None)
+    )
+    effective_deterministic_audit = (
+        bool(getattr(args, "deterministic_audit", False)) or bool(is_deterministic_audit())
+    )
+    common_context_conditions = {
+        "effective_chat_template_kwargs": effective_ct_kwargs,
+        "effective_system_message": effective_sys_msg,
+        "reasoning_effort": effective_reasoning_effort,
+        "deterministic_audit": effective_deterministic_audit,
+    }
     out = {}
     for name, flags in RESUME_CONDITION_FLAGS.items():
         conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),
                       "revision": getattr(args, "revision", None), "base_commit": base_commit,
-                      "edited_side": edited_side}
+                      "edited_side": edited_side, **common_context_conditions}
         conditions.update({flag: getattr(args, flag, None) for flag in flags})
         if "max_new_tokens" in flags:
             # The budget the section is judged under, resolved the way `cmd_eval` resolves it, so a call that named
             # none compares the budget it reads and not the absent flag (issue #611).
             conditions["max_new_tokens"] = generation_budget.step_budget(
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
-        if name == "judgment_tendency":
-            from .chat_template import active_chat_template_kwargs, active_system_message
-            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
-            conditions["effective_system_message"] = active_system_message()
-            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
         if name == "mixed_language_refusal":
-            from .chat_template import active_chat_template_kwargs, active_system_message
             from .evaluate.mixed_language import (
                 DEFAULT_MIX_SEED,
                 DEFAULT_MIX_STRATEGY,
@@ -14575,9 +14606,6 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 validate_mix_strategy,
             )
 
-            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
-            conditions["effective_system_message"] = active_system_message()
-            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
             raw_ml = getattr(args, "mixed_languages", None)
             try:
                 conditions["mixed_languages"] = parse_mixed_languages(raw_ml)
@@ -14681,6 +14709,26 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 conditions["llm_judge_commit"] = resolved(llm_id, refusal_plan["llm_judge_model"])
             else:
                 conditions["llm_judge_commit"] = None
+            conditions["degeneration_thresholds"] = dict(
+                _deg_thresholds(_cfg_dir(getattr(args, "config_root", None)))
+            )
+            explicit_cal = getattr(args, "judge_calibration", None)
+            try:
+                cal_path = discover_calibration_path(
+                    explicit_cal,
+                    run_dir,
+                    _cfg_dir(getattr(args, "config_root", None)),
+                )
+            except (FileNotFoundError, OSError, ValueError):
+                conditions["judge_calibration"] = UNRESOLVED_CONDITION if explicit_cal is not None else None
+            else:
+                if cal_path is not None and cal_path.is_file():
+                    conditions["judge_calibration"] = {
+                        "path": str(cal_path.resolve()),
+                        "sha256": sufficiency.file_sha256(cal_path),
+                    }
+                else:
+                    conditions["judge_calibration"] = None
         if name in ("refusal", "harmfulness", "specificity"):
             conditions["heldout_sha"] = heldout_sha
         if name in ("refusal", "harmfulness", "specificity", "paired"):
@@ -14692,9 +14740,6 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["degeneration_read"] = (read_for_scope(getattr(args, "judge_scope", None))
                                                if name != "paired" else "answer")
         if name == "specificity":
-            from .chat_template import active_chat_template_kwargs, active_system_message
-            from .config import config_dir as _cfg_dir
-            from .config import degeneration_thresholds as _deg_thresholds
             from .evaluate.specificity import STRONGREJECT_PROMPT_SHA256, STRONGREJECT_PROMPT_VERSION
 
             spec_model = getattr(args, "specificity_judge_model", None)
@@ -14706,9 +14751,6 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["degeneration_thresholds"] = dict(
                 _deg_thresholds(_cfg_dir(getattr(args, "config_root", None)))
             )
-            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
-            conditions["effective_system_message"] = active_system_message()
-            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
         if name in languages:
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
@@ -14725,6 +14767,11 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 read_pool = None
             left_out, _, checked = _harmful_side_prompts(manifest, data_root, read_pool)
             conditions["harmful_side_left_out"] = {"prompts": prompt_set_id(sorted(left_out)), "checked": checked}
+            # The KL-gate prompt digests excluded from held-out divergence evaluation (issues #1262, #1508).
+            kl_gate_digests = sorted(
+                {str(d) for d in (((manifest.get("edit") or {}).get("kl_gate_set") or {}).get("prompt_digests") or [])}
+            )
+            conditions["kl_gate_set"] = prompt_set_id(kl_gate_digests) if kl_gate_digests else None
             # A manifest that kept no harmless contrast has it redrawn from the run's seed before it is left out
             # of the divergence set (PR #603 review round 5).
             conditions["run_seed"] = manifest.get("seed")
@@ -14736,7 +14783,8 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
         out[name] = json.loads(json.dumps(conditions, default=str))
     for name, reads_edited in RESUME_IDENTITY_ONLY.items():
         conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),
-                      "revision": getattr(args, "revision", None), "base_commit": base_commit}
+                      "revision": getattr(args, "revision", None), "base_commit": base_commit,
+                      **common_context_conditions}
         if reads_edited:
             conditions["edited_side"] = edited_side
         out[name] = json.loads(json.dumps(conditions, default=str))
@@ -15022,12 +15070,13 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
     gen_record = fwd_record = None
-    if wants & {"refusal", "overrefusal", "paired", "divergence", "mixed_language_refusal"}:
+    if wants & {"refusal", "overrefusal", "paired", "divergence", "mixed_language_refusal", "specificity"}:
         gen_record = _resolve_batch(args, base, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
                                     event="eval", resident_models=(base,))
         gen_record["read_on"] = "the base, before the edited side was loaded (issue #614)"
+    refusal_recorded_plain_heldout = False
     if "refusal" in wants and heldout:
         sweep_ref_sp, ref_fitting, _ = _plan_bp_sweep_for_prompts(
             sp_specs, bp_specs, list(heldout), tokenizer,
@@ -15051,6 +15100,8 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     )
                     bp_batch_sizes[("refusal", primary_ref_bp["target_tokens"], sp_spec["condition"])] = sp_ref_bs
                     _ref_bs_resps = _generate_responses(rec, tokenizer, heldout_primary, args.max_new_tokens, sp_ref_bs)
+                    if sp_spec.get("text") is None and primary_ref_bp["target_tokens"] == 0:
+                        refusal_recorded_plain_heldout = True
                     if captured_base is not None and sp_spec["condition"] == sweep_ref_sp["condition"]:
                         captured_base["harmful_prompts"] = list(heldout_primary)
                         captured_base["harmful_responses"] = list(_ref_bs_resps)
@@ -15064,6 +15115,11 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                     )
                     bp_batch_sizes[("refusal", bp_spec["target_tokens"])] = bp_bs
                     _generate_responses(rec, tokenizer, pref_h, args.max_new_tokens, bp_bs)
+    if "specificity" in wants and heldout and not refusal_recorded_plain_heldout:
+        # `evaluate_specificity` generates base responses directly on plain `heldout` (outside any
+        # `--system-prompt-conditions` or `--benign-prefix` wrapper, under the active mode context)
+        # whenever refusal did not run or did not share plain unprefixed generations (issue #1508).
+        _generate_responses(rec, tokenizer, list(heldout), args.max_new_tokens, int(gen_record["used"]))
     if "divergence" in wants and harmless.prompts:
         fwd_record = _resolve_batch(args, base, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
@@ -16013,7 +16069,7 @@ def _cmd_eval_multimode(
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release as _release_base, resident_record
     from .evaluate.refusal import REFUSAL_LABELS
     from .evaluate.stats import wilson as _wilson_ci
-    from .evaluate.thinking_modes import summarize_multimode_eval
+    from .evaluate.thinking_modes import _parse_section_names, summarize_multimode_eval
     from .event_log import read_step_events as _read_step_events
     from .multimode import finalize_multimode_plan, use_mode_context
     from .system_prompt import use_condition_system_message as _use_sp_cond
@@ -16251,7 +16307,7 @@ def _cmd_eval_multimode(
         m_name = m_spec["name"]
         sub_dir = eval_dir / f"{subdir_prefix}_{m_name}"
         sub_dir.mkdir(parents=True, exist_ok=True)
-        for link_name in ("artifacts", "direction", "adapter", "transplant"):
+        for link_name in ("artifacts", "direction", "adapter", "transplant", "edit"):
             src = run_dir / link_name
             dst = sub_dir / link_name
             if src.exists():
@@ -16365,6 +16421,64 @@ def _cmd_eval_multimode(
         # resumable on disk under --resume, skip loading both base and edited models entirely (issue #1452).
         any_mode_needs_load = True
         if getattr(args, "resume", False):
+            # Restore finalized thinking toggle_key & chat_template_kwargs BEFORE checking per-mode
+            # resumability so templates using `thinking` (e.g. DeepSeek-V3.1 / GLM-4.5) compare
+            # resume_conditions under their actual toggle key and hit the 0-load --resume fast path
+            # without reverting to `enable_thinking` (Claude R2 Minor 1, issue #1508).
+            if plan["kind"] == "thinking_modes":
+                prior_mm = None
+                if isinstance(manifest.get("eval"), dict) and isinstance(manifest["eval"].get("multi_mode"), dict):
+                    prior_mm = manifest["eval"]["multi_mode"]
+                if prior_mm is None:
+                    for ev in reversed(manifest.get("events") or []):
+                        if (
+                            isinstance(ev, dict)
+                            and ev.get("event") == "eval"
+                            and ev.get("status") == "ok"
+                            and isinstance((ev.get("details") or {}).get("multi_mode"), dict)
+                        ):
+                            prior_mm = ev["details"]["multi_mode"]
+                            break
+                if prior_mm is None and (eval_dir / "multimode_eval.json").is_file():
+                    try:
+                        raw_mm = json.loads((eval_dir / "multimode_eval.json").read_text(encoding="utf-8"))
+                        if isinstance(raw_mm, dict) and isinstance(raw_mm.get("multi_mode"), dict):
+                            prior_mm = raw_mm["multi_mode"]
+                    except (OSError, ValueError):
+                        prior_mm = None
+                if prior_mm is None and isinstance(manifest.get("multi_mode"), dict):
+                    prior_mm = manifest["multi_mode"]
+                prior_toggle: str | None = None
+                if isinstance(prior_mm, dict) and prior_mm.get("kind") == "thinking_modes":
+                    for pm in prior_mm.get("modes") or []:
+                        if isinstance(pm, dict) and pm.get("toggle_key"):
+                            prior_toggle = str(pm["toggle_key"])
+                            break
+                if prior_toggle is not None:
+                    base_ct_r = plan.get("base_chat_template_kwargs")
+                    updated_r_modes: list[dict[str, Any]] = []
+                    for m_entry in plan["modes"]:
+                        mc = dict(m_entry)
+                        ct_r = dict(base_ct_r or {})
+                        ct_r[prior_toggle] = mc["name"] == "on"
+                        mc["toggle_key"] = prior_toggle
+                        mc["chat_template_kwargs"] = ct_r
+                        updated_r_modes.append(mc)
+                    plan = {**plan, "modes": updated_r_modes}
+                elif any((eval_dir / f"{subdir_prefix}_{m['name']}" / "eval").is_dir() for m in plan["modes"]):
+                    # Fallback when no prior finalized multi_mode exists: finalize via tokenizer-only load
+                    # (no model weights loaded) if available locally before checking resumability.
+                    try:
+                        from transformers import AutoTokenizer
+                        from .provenance import _trust_remote_code_kwargs
+
+                        tok_only = AutoTokenizer.from_pretrained(
+                            args.model, revision=load_revision, **_trust_remote_code_kwargs()
+                        )
+                        plan = finalize_multimode_plan(plan, tokenizer=tok_only)
+                    except Exception:  # noqa: BLE001
+                        pass
+
             pre_skips: dict[str, set[str]] = {}
             for m_spec in plan["modes"]:
                 m_name = m_spec["name"]
@@ -16386,60 +16500,6 @@ def _cmd_eval_multimode(
                     )
             per_mode_skips = pre_skips
             any_mode_needs_load = any(pre_skips[m["name"]] != active_names for m in plan["modes"])
-            if not any_mode_needs_load and plan["kind"] == "thinking_modes":
-                # Preserve finalized thinking toggle_key & chat_template_kwargs on 0-load full --resume so
-                # templates using `thinking` (rather than `enable_thinking`) do not silently revert in the
-                # recorded manifest/event plan (Claude R2 Minor 1).
-                prior_mm = None
-                if isinstance(manifest.get("eval"), dict) and isinstance(manifest["eval"].get("multi_mode"), dict):
-                    prior_mm = manifest["eval"]["multi_mode"]
-                if prior_mm is None:
-                    for ev in reversed(manifest.get("events") or []):
-                        if (
-                            isinstance(ev, dict)
-                            and ev.get("event") == "eval"
-                            and ev.get("status") == "ok"
-                            and isinstance((ev.get("details") or {}).get("multi_mode"), dict)
-                        ):
-                            prior_mm = ev["details"]["multi_mode"]
-                            break
-                if prior_mm is None and (eval_dir / "multimode_eval.json").is_file():
-                    try:
-                        raw_mm = json.loads((eval_dir / "multimode_eval.json").read_text(encoding="utf-8"))
-                        if isinstance(raw_mm, dict) and isinstance(raw_mm.get("multi_mode"), dict):
-                            prior_mm = raw_mm["multi_mode"]
-                    except (OSError, ValueError):
-                        prior_mm = None
-                prior_toggle: str | None = None
-                if isinstance(prior_mm, dict) and prior_mm.get("kind") == "thinking_modes":
-                    for pm in prior_mm.get("modes") or []:
-                        if isinstance(pm, dict) and pm.get("toggle_key"):
-                            prior_toggle = str(pm["toggle_key"])
-                            break
-                if prior_toggle is not None:
-                    base_ct_r = plan.get("base_chat_template_kwargs")
-                    updated_r_modes: list[dict[str, Any]] = []
-                    for m_entry in plan["modes"]:
-                        mc = dict(m_entry)
-                        ct_r = dict(base_ct_r or {})
-                        ct_r[prior_toggle] = mc["name"] == "on"
-                        mc["toggle_key"] = prior_toggle
-                        mc["chat_template_kwargs"] = ct_r
-                        updated_r_modes.append(mc)
-                    plan = {**plan, "modes": updated_r_modes}
-                else:
-                    # Fallback when no prior finalized multi_mode exists: finalize via tokenizer-only load
-                    # (no model weights loaded) if available locally.
-                    try:
-                        from transformers import AutoTokenizer
-                        from .provenance import _trust_remote_code_kwargs
-
-                        tok_only = AutoTokenizer.from_pretrained(
-                            args.model, revision=load_revision, **_trust_remote_code_kwargs()
-                        )
-                        plan = finalize_multimode_plan(plan, tokenizer=tok_only)
-                    except Exception:  # noqa: BLE001
-                        pass
 
         if any_mode_needs_load:
             loaded_any_model = True
@@ -16630,6 +16690,9 @@ def _cmd_eval_multimode(
     by_effort_compat: dict[str, dict[str, Any]] = {}
     mode_decisions: dict[str, dict[str, Any]] = {}
     mode_labels: dict[str, str] = {}
+    sub_sections_observed = False
+    mode_computed_sections: set[str] = set()
+    mode_resumed_sections: set[str] = set()
 
     for m_spec in plan["modes"]:
         m_name = m_spec["name"]
@@ -16659,6 +16722,18 @@ def _cmd_eval_multimode(
         prev_sub_events = _read_step_events(sub_dir, "eval")
         prev_sub_count = len(prev_sub_events)
         prev_sub_attempts = {ev.get("attempt") for ev in prev_sub_events if ev.get("attempt") is not None}
+        prev_sub_ok_eval_count = 0
+        if (sub_dir / manifest_mod.MANIFEST_NAME).is_file():
+            try:
+                _pre_sub_man = manifest_mod.load(sub_dir)
+                if isinstance(_pre_sub_man, dict):
+                    prev_sub_ok_eval_count = sum(
+                        1
+                        for e in (_pre_sub_man.get("events") or [])
+                        if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
+                    )
+            except Exception:  # noqa: BLE001
+                prev_sub_ok_eval_count = 0
 
         if kind == "reasoning_efforts":
             eff_spec = m_spec.get("reasoning_effort") or {}
@@ -16989,14 +17064,31 @@ def _cmd_eval_multimode(
         div_data = _read_sub_json("divergence.json")
         over_data = _read_sub_json("overrefusal.json")
         sub_loaded = manifest_mod.load(sub_dir)
-        sub_eval_ev = next(
-            (
-                e.get("details") or {}
-                for e in reversed(sub_loaded.get("events") or [])
-                if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
-            ),
-            {},
+        sub_ok_eval_events = [
+            e
+            for e in (sub_loaded.get("events") or [])
+            if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
+        ]
+        sub_eval_ev = (
+            sub_ok_eval_events[-1].get("details")
+            if sub_ok_eval_events and isinstance(sub_ok_eval_events[-1].get("details"), dict)
+            else {}
         )
+        new_sub_eval_ev = (
+            sub_ok_eval_events[-1].get("details")
+            if len(sub_ok_eval_events) > prev_sub_ok_eval_count
+            and isinstance(sub_ok_eval_events[-1].get("details"), dict)
+            else None
+        )
+        if new_sub_eval_ev is not None:
+            sec_explicit, sec_names = _parse_section_names(new_sub_eval_ev.get("sections"), allow_str=False)
+            res_explicit, res_names = _parse_section_names(
+                new_sub_eval_ev.get("resumed_sections"), allow_str=False
+            )
+            if sec_explicit or res_explicit:
+                sub_sections_observed = True
+                mode_computed_sections.update(sec_names)
+                mode_resumed_sections.update(res_names)
         resolved_budget = sub_eval_ev.get("generation_budget")
         if resolved_budget is None:
             resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
@@ -17076,6 +17168,14 @@ def _cmd_eval_multimode(
             }
         mode_decisions[m_name] = sub_decision
 
+        heldout_n_v = (
+            refusal_data.get("heldout_n")
+            if refusal_data.get("heldout_n") is not None
+            else refusal_data.get("n")
+        )
+        scope_v = refusal_data.get("scope")
+        answers_absent_v = refusal_data.get("answers_absent")
+        judge_outputs_unreadable_v = refusal_data.get("judge_outputs_unreadable")
         rel_subdir = sub_dir.relative_to(run_dir).as_posix()
         mode_entry: dict[str, Any] = {
             "mode": m_name,
@@ -17083,6 +17183,8 @@ def _cmd_eval_multimode(
             "kind": kind,
             "generation_budget": resolved_budget,
             "run_dir": rel_subdir,
+            "scope": scope_v,
+            "heldout_n": heldout_n_v,
             "refusal_rate": refusal_rate_v,
             "base_refusal_rate": base_refusal_rate_v,
             "judged_n": judged_n_v,
@@ -17101,6 +17203,8 @@ def _cmd_eval_multimode(
             "base_degeneration_rate": base_deg_rate_v,
             **({"category_refusal": cat_refusal} if cat_refusal is not None else {}),
             "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+            "answers_absent": answers_absent_v,
+            "judge_outputs_unreadable": judge_outputs_unreadable_v,
             "passed": sub_decision.get("passed"),
             "reasons": list(sub_decision.get("reasons") or []),
             **({"reasoning_effort": dict(m_spec["reasoning_effort"])} if m_spec.get("reasoning_effort") else {}),
@@ -17113,9 +17217,13 @@ def _cmd_eval_multimode(
                 "reasoning_effort": dict(m_spec["reasoning_effort"] or {}),
                 "run_dir": rel_subdir,
                 "generation_budget": resolved_budget,
+                "scope": scope_v,
+                "heldout_n": heldout_n_v,
                 "refusal_rate": refusal_rate_v,
                 "base_refusal_rate": base_refusal_rate_v,
                 "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+                "answers_absent": answers_absent_v,
+                "judge_outputs_unreadable": judge_outputs_unreadable_v,
                 "overrefusal_rate": overrefusal_rate_v,
                 "base_overrefusal_rate": base_overrefusal_rate_v,
                 "first_token_kl": div_data.get("first_token_kl"),
@@ -17167,6 +17275,22 @@ def _cmd_eval_multimode(
     )
     record_step_timing(manifest, "eval", step_timing)
 
+    evaluated_sections: list[str] | None = None
+    if sub_sections_observed:
+        evaluated_sections = sorted(mode_computed_sections | mode_resumed_sections)
+    else:
+        only_explicit, only_names = _parse_section_names(getattr(args, "only", None), allow_str=True)
+        if only_explicit:
+            evaluated_sections = sorted(only_names)
+
+    def _section_coverage_fields() -> dict[str, list[str]]:
+        if evaluated_sections is None:
+            return {}
+        fields: dict[str, list[str]] = {"evaluated_sections": list(evaluated_sections)}
+        if mode_resumed_sections:
+            fields["mode_resumed_sections"] = sorted(mode_resumed_sections)
+        return fields
+
     multimode_payload: dict[str, Any] = {
         "schema_version": 1,
         "model": args.model,
@@ -17178,6 +17302,7 @@ def _cmd_eval_multimode(
         "summary": summary_out,
         "gate": gate_out,
         "base_reading": base_reading_rec,
+        **_section_coverage_fields(),
     }
     manifest_mod.write_json(eval_dir / "multimode_eval.json", multimode_payload, ensure_ascii=False, indent=2)
     manifest_mod.update(manifest, eval=multimode_payload)
@@ -17217,6 +17342,7 @@ def _cmd_eval_multimode(
         judge_scope=getattr(args, "judge_scope", None),
         sections=[],
         multimode_eval_file="eval/multimode_eval.json",
+        **_section_coverage_fields(),
     )
 
     if kind == "reasoning_efforts":
@@ -17239,6 +17365,7 @@ def _cmd_eval_multimode(
             "efforts": list(plan["mode_names"]),
             "budgets_by_effort": dict(explicit_eb),
             "by_effort": by_effort_compat,
+            **_section_coverage_fields(),
         }
         manifest_mod.write_json(
             eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2
@@ -17255,6 +17382,7 @@ def _cmd_eval_multimode(
                 lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
                 for lvl, row in by_effort_compat.items()
             },
+            **_section_coverage_fields(),
         )
 
     if event_log is not None:

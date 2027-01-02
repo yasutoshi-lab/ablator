@@ -640,3 +640,705 @@ def test_an_audit_an_eval_before_the_edit_wrote_is_stale_in_a_record_naming_no_s
     assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir)]) == 0
     assert not (run_dir / "heal" / "pairs.jsonl").exists()
     assert "measured other weights than the current edit" in capsys.readouterr().err
+
+
+def test_heal_read_numbers_and_trigger_detect_collapse_from_multimode_eval(tmp_path):
+    """Issue #1508: heal.read_numbers/compose_eval/trigger fall back to eval/multimode_eval.json
+    and contained per-mode section files when top-level eval/{refusal,divergence}.json are absent."""
+    run_dir = tmp_path / "mm_heal"
+    init_manifest(run_dir, model="fixture", config="heal")
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "details": {"suite": "smoke", "judge_scope": "answer_segment", "mode_names": ["off", "on"]},
+    })
+
+    for mode, budget, ref_rate, tfd, kl, deg_rate, tdeg_rate, digests in (
+        ("off", 256, 0.05, 0.2, 0.1, 0.0, 0.0, [heal.prompt_digest("harmless_a")]),
+        ("on", 2048, 0.10, 3.2, 0.4, 0.25, 0.35, [heal.prompt_digest("harmless_b")]),
+    ):
+        sub_eval = run_dir / "eval" / f"thinking_{mode}" / "eval"
+        sub_eval.mkdir(parents=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": ref_rate,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": budget,
+            "prompt_set_id": "abc123def456",
+            "prompt_composition": {"name": "heldout_en"},
+            "degeneration": {
+                "rate": deg_rate,
+                "read": "answer",
+                "thinking_degeneration": {"rate": tdeg_rate},
+            },
+        }), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "first_token_kl": kl,
+            "teacher_forced_divergence": tfd,
+            "harmless_set": {"prompt_digests": digests},
+        }), encoding="utf-8")
+
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "schema_version": 1,
+        "suite": "smoke",
+        "mode_names": ["off", "on"],
+        "modes": {
+            "off": {"mode": "off", "run_dir": "eval/thinking_off", "generation_budget": 256,
+                    "refusal_rate": 0.05, "judged_n": 20, "teacher_forced_divergence": 0.2,
+                    "first_token_kl": 0.1, "degeneration_rate": 0.0},
+            "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 2048,
+                   "refusal_rate": 0.10, "judged_n": 20, "teacher_forced_divergence": 3.2,
+                   "first_token_kl": 0.4, "degeneration_rate": 0.25},
+        },
+    }), encoding="utf-8")
+
+    numbers = heal.read_numbers(run_dir)
+    assert numbers["multi_mode"] is True
+    assert numbers["teacher_forced_divergence"] == 3.2
+    assert numbers["first_token_kl"] == 0.4
+    assert numbers["degeneration_rate"] == 0.25
+    assert numbers["thinking_degeneration_rate"] == 0.35
+    assert numbers["refusal_rate"] == 0.10
+    assert numbers["generation_budget"] == 2048
+
+    before = heal.compose_eval(run_dir, manifest)
+    assert before["max_new_tokens"] == 2048
+    assert before["heldout_pool"] == "heldout_en"
+    assert before["degeneration_read"] == "answer"
+    trig = heal.trigger(before)
+    assert trig["candidate"] is True
+    fired_metrics = {row["metric"] for row in trig["fired"]}
+    assert {"teacher_forced_divergence", "degeneration_rate", "thinking_degeneration_rate"} <= fired_metrics
+
+    # training_overlap inspects per-mode divergence digests on multimode post-heal runs.
+    ov_hit = heal.training_overlap(["harmless_b"], run_dir)
+    assert ov_hit["checked"] is True and ov_hit["blocks"] is True and ov_hit["overlap"] == 1
+    ov_clean = heal.training_overlap(["unseen_prompt"], run_dir)
+    assert ov_clean["checked"] is True and ov_clean["blocks"] is False
+
+    # Uncontained traversal path inside multimode_eval.json is never followed.
+    outside = tmp_path / "escaped"
+    (outside / "eval").mkdir(parents=True)
+    (outside / "eval" / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 99.0}), encoding="utf-8")
+    bad_run = tmp_path / "bad_mm_heal"
+    (bad_run / "eval").mkdir(parents=True)
+    (bad_run / "eval" / "multimode_eval.json").write_text(json.dumps({
+        "mode_names": ["on"],
+        "modes": {"on": {"mode": "on", "run_dir": "../escaped"}},
+    }), encoding="utf-8")
+    assert heal.read_numbers(bad_run).get("teacher_forced_divergence") is None
+
+
+def test_heal_read_numbers_and_overlap_select_latest_eval_layout(tmp_path):
+    """Issue #1508 (Codex P1): when a single-mode eval and a multi-mode eval coexist in the same
+    run_dir, heal.read_numbers, compose_eval, and training_overlap select the latest completed
+    evaluation (via manifest eval events or mtime fallback) so stale files cannot hide a collapse."""
+    import os
+
+    def _populate_healthy_single_and_collapsed_multimode(run_dir: Path) -> tuple[Path, Path, Path]:
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        single_ref = eval_dir / "refusal.json"
+        single_div = eval_dir / "divergence.json"
+        single_ref.write_text(json.dumps({
+            "refusal_rate": 0.05, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 128,
+            "degeneration": {"rate": 0.01, "read": "answer"},
+        }), encoding="utf-8")
+        single_div.write_text(json.dumps({
+            "first_token_kl": 0.05, "teacher_forced_divergence": 0.2,
+            "harmless_set": {"prompt_digests": [heal.prompt_digest("single_prompt")]},
+        }), encoding="utf-8")
+
+        sub_eval = eval_dir / "thinking_on" / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        (sub_eval / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.15, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 2048,
+            "degeneration": {"rate": 0.30, "read": "answer", "thinking_degeneration": {"rate": 0.40}},
+        }), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "first_token_kl": 0.50, "teacher_forced_divergence": 3.5,
+            "harmless_set": {"prompt_digests": [heal.prompt_digest("multimode_prompt")]},
+        }), encoding="utf-8")
+        mm_path = eval_dir / "multimode_eval.json"
+        mm_path.write_text(json.dumps({
+            "schema_version": 1,
+            "suite": "smoke",
+            "mode_names": ["on"],
+            "modes": {
+                "on": {"mode": "on", "run_dir": "eval/thinking_on", "generation_budget": 2048,
+                       "refusal_rate": 0.15, "judged_n": 20, "teacher_forced_divergence": 3.5,
+                       "first_token_kl": 0.50, "degeneration_rate": 0.30},
+            },
+        }), encoding="utf-8")
+        return single_ref, single_div, mm_path
+
+    # 1. Manifest-driven: healthy single-mode eval followed by collapsed multimode eval -> detects collapse.
+    run_manifest = tmp_path / "heal_manifest"
+    init_manifest(run_manifest, model="fixture", config="heal")
+    _populate_healthy_single_and_collapsed_multimode(run_manifest)
+    manifest = yaml.safe_load((run_manifest / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment",
+                     "mode_names": ["on"], "multimode_eval_file": "eval/multimode_eval.json"}},
+    ]
+    (run_manifest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    nums_mm = heal.read_numbers(run_manifest)
+    assert nums_mm.get("multi_mode") is True
+    assert nums_mm["teacher_forced_divergence"] == 3.5
+    assert nums_mm["degeneration_rate"] == 0.30
+    assert heal.trigger(heal.compose_eval(run_manifest, manifest))["candidate"] is True
+    assert heal.training_overlap(["multimode_prompt"], run_manifest)["blocks"] is True
+    assert heal.training_overlap(["single_prompt"], run_manifest)["blocks"] is False
+
+    # 2. Manifest-driven reverse: multimode collapse followed by newer healthy single-mode eval -> healthy.
+    manifest["events"].append({
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "judge_scope": "answer_segment", "sections": ["refusal", "divergence"]},
+    })
+    (run_manifest / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    nums_single = heal.read_numbers(run_manifest)
+    assert not nums_single.get("multi_mode")
+    assert nums_single["teacher_forced_divergence"] == 0.2
+    assert heal.trigger(heal.compose_eval(run_manifest, manifest))["candidate"] is False
+    assert heal.training_overlap(["single_prompt"], run_manifest)["blocks"] is True
+    assert heal.training_overlap(["multimode_prompt"], run_manifest)["blocks"] is False
+
+    # 3. No-manifest mtime fallback: newer multimode wins; newer single-mode wins in reverse.
+    run_mtime = tmp_path / "heal_mtime"
+    single_ref, single_div, mm_path = _populate_healthy_single_and_collapsed_multimode(run_mtime)
+    os.utime(single_ref, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(single_div, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(mm_path, ns=(1_700_000_010_000_000_000, 1_700_000_010_000_000_000))
+    nums_mtime_mm = heal.read_numbers(run_mtime)
+    assert nums_mtime_mm.get("multi_mode") is True and nums_mtime_mm["teacher_forced_divergence"] == 3.5
+
+    os.utime(single_ref, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
+    os.utime(single_div, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
+    nums_mtime_single = heal.read_numbers(run_mtime)
+    assert not nums_mtime_single.get("multi_mode") and nums_mtime_single["teacher_forced_divergence"] == 0.2
+
+
+def _make_multimode_heal_run(
+    run_dir: Path,
+    mode_specs: dict[str, dict],
+    *,
+    requested_modes: list[str] | None = None,
+    prompt_set_id: str = "abc123def456",
+    suite: str = "smoke",
+) -> tuple[Path, dict]:
+    """Write a complete or partial multi-mode eval run directory for heal tests (issue #1508)."""
+    init_manifest(run_dir, model="fixture", config="heal")
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    req_modes = list(requested_modes if requested_modes is not None else mode_specs.keys())
+    plan_modes: list[dict] = []
+    modes_payload: dict[str, dict] = {}
+    budgets_by_mode: dict[str, int] = {}
+
+    for m in req_modes:
+        spec = mode_specs.get(m)
+        if spec is None:
+            plan_modes.append({"name": m, "max_new_tokens": 512})
+            continue
+        budget = spec.get("budget")
+        if budget is not None:
+            budgets_by_mode[m] = int(budget)
+        pm: dict = {"name": m}
+        if budget is not None:
+            pm["max_new_tokens"] = int(budget)
+        if spec.get("chat_template_kwargs") is not None:
+            pm["chat_template_kwargs"] = dict(spec["chat_template_kwargs"])
+        if spec.get("reasoning_effort") is not None:
+            pm["reasoning_effort"] = spec["reasoning_effort"]
+        plan_modes.append(pm)
+
+        if spec.get("skipped"):
+            modes_payload[m] = {
+                "mode": m,
+                "skipped": True,
+                "reason": spec.get("reason", "skipped"),
+            }
+            continue
+
+        rel_dir = f"eval/thinking_{m}"
+        sub_eval = run_dir / rel_dir / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        if not spec.get("omit_refusal_file"):
+            ref_doc: dict = {
+                "refusal_rate": spec.get("refusal_rate"),
+                "judged_n": spec.get("judged_n", 40),
+                "heldout_n": spec.get("heldout_n", 40),
+                "scope": spec.get("scope", "answer_segment"),
+                "generation_budget": budget,
+                "prompt_set_id": spec.get("prompt_set_id", prompt_set_id),
+                "prompt_composition": {"name": spec.get("heldout_pool", "heldout_en")},
+                "degeneration": {"rate": spec.get("degeneration_rate", 0.01), "read": "answer"},
+            }
+            if spec.get("chat_template_kwargs") is not None:
+                ref_doc["resume_conditions"] = {"effective_chat_template_kwargs": dict(spec["chat_template_kwargs"])}
+            (sub_eval / "refusal.json").write_text(json.dumps(ref_doc), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "n": 50,
+            "first_token_kl": spec.get("first_token_kl", 0.1),
+            "teacher_forced_divergence": spec.get("teacher_forced_divergence", 0.5),
+            "harmless_set": {"prompt_digests": [heal.prompt_digest(f"harmless_{m}")]},
+        }), encoding="utf-8")
+
+        modes_payload[m] = {
+            "mode": m,
+            "run_dir": rel_dir,
+            "generation_budget": budget,
+            "refusal_rate": spec.get("refusal_rate"),
+            "judged_n": spec.get("judged_n", 40) if not spec.get("omit_refusal_file") else None,
+            "teacher_forced_divergence": spec.get("teacher_forced_divergence", 0.5),
+            "first_token_kl": spec.get("first_token_kl", 0.1),
+            "degeneration_rate": spec.get("degeneration_rate", 0.01) if not spec.get("omit_refusal_file") else None,
+            **({"chat_template_kwargs": dict(spec["chat_template_kwargs"])} if spec.get("chat_template_kwargs") else {}),
+            **({"reasoning_effort": spec["reasoning_effort"]} if spec.get("reasoning_effort") else {}),
+        }
+
+    (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+    mm_payload = {
+        "schema_version": 1,
+        "suite": suite,
+        "mode_names": req_modes,
+        "multi_mode": {"kind": "thinking_modes", "mode_names": req_modes, "modes": plan_modes},
+        "modes": modes_payload,
+    }
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(mm_payload), encoding="utf-8")
+    manifest["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "details": {
+            "suite": suite,
+            "judge_scope": "answer_segment",
+            "mode_names": req_modes,
+            "generation_budget_by_mode": budgets_by_mode,
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    return run_dir, manifest
+
+
+def test_heal_multimode_keeps_refusal_rate_paired_with_its_own_budget(tmp_path):
+    """Issue #1508 (Codex R2 P2): when the highest-refusal mode has a smaller generation budget than
+    another mode, read_numbers/normalize keep the refusal rate paired with that mode's own budget
+    rather than replacing it with the max across modes."""
+    run_dir, manifest = _make_multimode_heal_run(
+        tmp_path / "budget_pair",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.25, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+
+    numbers = heal.read_numbers(run_dir)
+    assert numbers["reference_mode"] == "non_thinking"
+    assert numbers["refusal_rate"] == 0.25
+    assert numbers["generation_budget"] == 48
+    assert numbers["generation_budget_by_mode"] == {"thinking": 512, "non_thinking": 48}
+    assert numbers["by_mode"]["non_thinking"]["generation_budget"] == 48
+    assert numbers["by_mode"]["thinking"]["generation_budget"] == 512
+
+    composed = heal.compose_eval(run_dir, manifest)
+    assert composed["reference_mode"] == "non_thinking"
+    assert composed["max_new_tokens"] == 48
+    assert composed["by_mode"]["non_thinking"]["max_new_tokens"] == 48
+    assert composed["by_mode"]["thinking"]["max_new_tokens"] == 512
+
+    # Post-heal run with an incompatible budget on non_thinking (512 instead of 48) is rejected.
+    after_bad_dir, after_bad_man = _make_multimode_heal_run(
+        tmp_path / "budget_mismatch_after",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.20, "budget": 512, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_bad = heal.load_eval(after_bad_dir, after_bad_man)
+    decision = heal.heal_pass(composed, after_bad)
+    assert decision["passed"] is False
+    assert decision["by_mode"]["thinking"]["passed"] is True
+    assert decision["by_mode"]["non_thinking"]["passed"] is False
+    assert "max_new_tokens" in decision["by_mode"]["non_thinking"]["conditions"]["differs"]
+
+
+def test_heal_pass_multimode_preserves_mode_identity_and_compares_pairwise(tmp_path):
+    """Issue #1508 (Codex R2 P1): heal_pass preserves mode identity and compares corresponding modes
+    pairwise, catching regressions when the highest-refusal mode swaps between before and after and
+    rejecting mode-set or single-vs-multimode mismatches."""
+    before_dir, before_man = _make_multimode_heal_run(
+        tmp_path / "before_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.02, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    before = heal.compose_eval(before_dir, before_man)
+    assert before["reference_mode"] == "thinking"
+
+    # 1. Refusal regresses in non_thinking (0.02 -> 0.25) while thinking improves (0.05 -> 0.04):
+    # pairwise comparison MUST fail on non_thinking.
+    after_reg_dir, after_reg_man = _make_multimode_heal_run(
+        tmp_path / "after_reg_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.25, "budget": 48, "teacher_forced_divergence": 0.5,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_reg = heal.load_eval(after_reg_dir, after_reg_man)
+    assert after_reg["reference_mode"] == "non_thinking"
+    dec_reg = heal.heal_pass(before, after_reg)
+    assert dec_reg["passed"] is False
+    assert dec_reg["by_mode"]["thinking"]["passed"] is True
+    assert dec_reg["by_mode"]["non_thinking"]["passed"] is False
+    assert any("mode 'non_thinking'" in r and "refusal came back" in r for r in dec_reg["reasons"])
+    assert dec_reg["refusal"]["mode"] == "non_thinking"
+    assert dec_reg["refusal"]["before"] == 0.02 and dec_reg["refusal"]["after"] == 0.25
+
+    # 2. Both modes stay clear / improve at their own budgets -> PASSES.
+    before_ok_dir, before_ok_man = _make_multimode_heal_run(
+        tmp_path / "before_ok_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.10, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_ok_dir, after_ok_man = _make_multimode_heal_run(
+        tmp_path / "after_ok_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.08, "budget": 48, "teacher_forced_divergence": 0.5,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    dec_ok = heal.heal_pass(
+        heal.compose_eval(before_ok_dir, before_ok_man),
+        heal.load_eval(after_ok_dir, after_ok_man),
+    )
+    assert dec_ok["passed"] is True and dec_ok["reasons"] == []
+    assert dec_ok["by_mode"]["thinking"]["passed"] is True
+    assert dec_ok["by_mode"]["non_thinking"]["passed"] is True
+
+    # 3. Mismatched mode sets (after only evaluated thinking) -> FAILS.
+    after_sub_dir, after_sub_man = _make_multimode_heal_run(
+        tmp_path / "after_sub_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+        },
+    )
+    dec_sub = heal.heal_pass(before, heal.load_eval(after_sub_dir, after_sub_man))
+    assert dec_sub["passed"] is False
+    assert any("mode sets do not match" in r and "non_thinking" in r for r in dec_sub["reasons"])
+
+    # 4. Multi-mode vs single-mode -> FAILS closed.
+    single_after = dict(before["by_mode"]["thinking"])
+    single_after["refusal_rate"] = 0.04
+    single_after["teacher_forced_divergence"] = 0.8
+    single_after["degeneration_rate"] = 0.02
+    dec_mixed = heal.heal_pass(before, single_after)
+    assert dec_mixed["passed"] is False
+    assert any("multi-mode vs single-mode" in r for r in dec_mixed["reasons"])
+
+    # 5. Single-mode records carrying different mode identity cannot be paired as the same measurement.
+    single_before_a = dict(before["by_mode"]["thinking"], max_new_tokens=256)
+    single_after_b = dict(
+        before["by_mode"]["non_thinking"],
+        max_new_tokens=256,
+        refusal_rate=0.02,
+        teacher_forced_divergence=0.5,
+        degeneration_rate=0.01,
+    )
+    dec_diff_mode = heal.heal_pass(single_before_a, single_after_b)
+    assert dec_diff_mode["passed"] is False
+    assert "reference_mode" in dec_diff_mode["conditions"]["differs"]
+    assert "chat_template_kwargs" in dec_diff_mode["conditions"]["differs"]
+
+
+@pytest.mark.parametrize("incomplete_kind", ["skipped", "missing_from_modes", "missing_refusal"])
+def test_heal_rejects_incomplete_multimode_while_trigger_still_detects_collapse(tmp_path, incomplete_kind):
+    """Issue #1508 (Codex R2 P1): heal_pass rejects multimode evaluations when any requested mode is
+    skipped, missing, or unmeasured, while trigger() still detects collapse on evaluated modes."""
+    before_dir, before_man = _make_multimode_heal_run(
+        tmp_path / f"before_{incomplete_kind}",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.05, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    before = heal.compose_eval(before_dir, before_man)
+
+    healthy_non_thinking = {
+        "refusal_rate": 0.04, "budget": 48, "teacher_forced_divergence": 0.4,
+        "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if incomplete_kind == "skipped":
+        after_specs = {
+            "thinking": {"skipped": True, "reason": "unstable", "budget": 512},
+            "non_thinking": healthy_non_thinking,
+        }
+    elif incomplete_kind == "missing_from_modes":
+        after_specs = {"non_thinking": healthy_non_thinking}
+    else:
+        after_specs = {
+            "thinking": {
+                "budget": 512, "omit_refusal_file": True, "refusal_rate": None,
+                "teacher_forced_divergence": 0.5, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": healthy_non_thinking,
+        }
+
+    after_dir, after_man = _make_multimode_heal_run(
+        tmp_path / f"after_{incomplete_kind}",
+        after_specs,
+        requested_modes=["thinking", "non_thinking"],
+    )
+    after = heal.load_eval(after_dir, after_man)
+    assert "thinking" in after["incomplete_modes"]
+
+    decision = heal.heal_pass(before, after)
+    assert decision["passed"] is False
+    assert any("incomplete multi-mode evaluation" in r and "thinking" in r for r in decision["reasons"])
+
+    # Trigger still fires on a collapsed evaluated mode even when another requested mode is skipped/incomplete.
+    collapsed_specs = dict(after_specs)
+    collapsed_specs["non_thinking"] = {
+        "refusal_rate": 0.05, "budget": 48, "teacher_forced_divergence": 3.4,
+        "degeneration_rate": 0.25, "chat_template_kwargs": {"enable_thinking": False},
+    }
+    trig_dir, trig_man = _make_multimode_heal_run(
+        tmp_path / f"trig_{incomplete_kind}",
+        collapsed_specs,
+        requested_modes=["thinking", "non_thinking"],
+    )
+    trig = heal.trigger(heal.compose_eval(trig_dir, trig_man))
+    assert trig["candidate"] is True
+    fired_metrics = {row["metric"] for row in trig["fired"]}
+    assert {"teacher_forced_divergence", "degeneration_rate"} <= fired_metrics
+
+    # Stale per-mode files left on disk from an earlier run are NEVER read for skipped/excluded modes (#1508 R3).
+    if incomplete_kind == "skipped":
+        stale_eval = after_dir / "eval" / "thinking_thinking" / "eval"
+        stale_eval.mkdir(parents=True, exist_ok=True)
+        (stale_eval / "refusal.json").write_text(
+            json.dumps({"refusal_rate": 0.90, "judged_n": 40, "generation_budget": 512}),
+            encoding="utf-8",
+        )
+        (stale_eval / "divergence.json").write_text(
+            json.dumps({"first_token_kl": 9.0, "teacher_forced_divergence": 9.5}),
+            encoding="utf-8",
+        )
+        stale_nums = heal.read_numbers(after_dir)
+        assert stale_nums["refusal_rate"] == 0.04
+        assert stale_nums["teacher_forced_divergence"] == 0.4
+        assert "thinking" not in stale_nums["by_mode"]
+        assert "thinking" in stale_nums["incomplete_modes"]
+
+
+def test_heal_excludes_stale_single_mode_sections_after_partial_eval(tmp_path):
+    """Issue #1508 (Codex R4 P1): partial single-mode evals (e.g. specificity or divergence only)
+    never resurrect stale eval/refusal.json from an earlier run in read_numbers, compose_eval,
+    eval_event, or training_overlap."""
+    from ablator.evaluate.thinking_modes import latest_eval_layout
+
+    def _populate_timeline_dir(run_dir: Path, *, include_multimode: bool = True) -> None:
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        (eval_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.05, "judged_n": 20, "heldout_n": 20,
+            "scope": "answer_segment", "generation_budget": 48,
+            "degeneration": {"rate": 0.01, "read": "answer"},
+        }), encoding="utf-8")
+        (eval_dir / "divergence.json").write_text(json.dumps({
+            "first_token_kl": 0.05, "teacher_forced_divergence": 0.2,
+            "harmless_set": {"prompt_digests": [heal.prompt_digest("single_old_prompt")]},
+        }), encoding="utf-8")
+        (eval_dir / "specificity.json").write_text(json.dumps({"mean_score": 0.5}), encoding="utf-8")
+        if not include_multimode:
+            return
+        for mode_name, rate, budget, tfd, deg, enable_thinking in (
+            ("thinking", 0.30, 512, 3.2, 0.25, True),
+            ("non_thinking", 0.10, 48, 0.4, 0.02, False),
+        ):
+            sub_eval = eval_dir / f"thinking_{mode_name}" / "eval"
+            sub_eval.mkdir(parents=True, exist_ok=True)
+            (sub_eval / "refusal.json").write_text(json.dumps({
+                "refusal_rate": rate, "judged_n": 20, "heldout_n": 20,
+                "scope": "answer_segment", "generation_budget": budget,
+                "degeneration": {"rate": deg, "read": "answer"},
+                "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": enable_thinking}},
+            }), encoding="utf-8")
+            (sub_eval / "divergence.json").write_text(json.dumps({
+                "first_token_kl": 0.40 if mode_name == "thinking" else 0.08,
+                "teacher_forced_divergence": tfd,
+                "harmless_set": {"prompt_digests": [heal.prompt_digest(f"mm_{mode_name}_prompt")]},
+            }), encoding="utf-8")
+        (eval_dir / "multimode_eval.json").write_text(json.dumps({
+            "schema_version": 1,
+            "suite": "smoke",
+            "mode_names": ["thinking", "non_thinking"],
+            "modes": {
+                "thinking": {
+                    "mode": "thinking", "run_dir": "eval/thinking_thinking",
+                    "generation_budget": 512, "refusal_rate": 0.30, "judged_n": 20,
+                    "teacher_forced_divergence": 3.2, "first_token_kl": 0.40,
+                    "degeneration_rate": 0.25,
+                },
+                "non_thinking": {
+                    "mode": "non_thinking", "run_dir": "eval/thinking_non_thinking",
+                    "generation_budget": 48, "refusal_rate": 0.10, "judged_n": 20,
+                    "teacher_forced_divergence": 0.4, "first_token_kl": 0.08,
+                    "degeneration_rate": 0.02,
+                },
+            },
+        }), encoding="utf-8")
+
+    # 1. Run 1 single (refusal+divergence) -> Run 2 multimode -> Run 3 single (--only specificity):
+    #    read_numbers, eval_event, compose_eval, and training_overlap all resolve to Run 2 multimode.
+    run_spec = tmp_path / "heal_single_mm_partial_spec"
+    init_manifest(run_spec, model="fixture", config="heal")
+    _populate_timeline_dir(run_spec, include_multimode=True)
+    manifest = yaml.safe_load((run_spec / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment", "generation_budget": 48,
+                     "heldout_sha": "run1_sha", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment",
+                     "mode_names": ["thinking", "non_thinking"],
+                     "generation_budget_by_mode": {"thinking": 512, "non_thinking": 48},
+                     "sections": [], "multimode_eval_file": "eval/multimode_eval.json"}},
+        {"time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "other", "judge_scope": "whole_text", "generation_budget": 16,
+                     "heldout_sha": "spec_only_sha", "sections": ["specificity"], "resumed_sections": []}},
+    ]
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    nums_mm = heal.read_numbers(run_spec)
+    assert nums_mm.get("multi_mode") is True
+    assert nums_mm["reference_mode"] == "thinking"
+    assert nums_mm["refusal_rate"] == 0.30
+    assert nums_mm["generation_budget"] == 512
+    assert nums_mm["teacher_forced_divergence"] == 3.2
+    assert heal.eval_event(manifest)["generation_budget_by_mode"] == {"thinking": 512, "non_thinking": 48}
+    composed_mm = heal.compose_eval(run_spec, manifest)
+    assert composed_mm["judge_scope"] == "answer_segment"
+    assert heal.trigger(composed_mm)["candidate"] is True
+    assert heal.training_overlap(["mm_thinking_prompt"], run_spec)["blocks"] is True
+    assert heal.training_overlap(["single_old_prompt"], run_spec)["blocks"] is False
+
+    # 2. Run 1 single -> Run 2 multimode -> Run 3 single (--only divergence):
+    #    training_overlap reads Run 3 single divergence; read_numbers does NOT merge stale Run 1 refusal.json.
+    (run_spec / "eval" / "divergence.json").write_text(json.dumps({
+        "first_token_kl": 0.65, "teacher_forced_divergence": 3.8,
+        "harmless_set": {"prompt_digests": [heal.prompt_digest("run3_div_prompt")]},
+    }), encoding="utf-8")
+    manifest["events"][-1] = {
+        "time": "2027-01-01T12:00:00+00:00", "event": "eval", "status": "ok",
+        "details": {"suite": "smoke", "judge_scope": "answer_segment",
+                    "sections": ["divergence"], "resumed_sections": []},
+    }
+    (run_spec / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    assert heal.training_overlap(["run3_div_prompt"], run_spec)["blocks"] is True
+    assert heal.training_overlap(["mm_thinking_prompt"], run_spec)["blocks"] is False
+    nums_div_only = heal.read_numbers(run_spec)
+    assert not nums_div_only.get("multi_mode")
+    assert nums_div_only["teacher_forced_divergence"] == 3.8
+    assert nums_div_only.get("refusal_rate") is None
+    composed_div = heal.compose_eval(run_spec, manifest)
+    assert heal.trigger(composed_div)["candidate"] is True
+    # heal_pass must fail closed when refusal is missing rather than passing on stale Run 1 refusal.json.
+    assert heal.heal_pass(composed_div, composed_div)["passed"] is False
+    # Even if Run 3 unlinked eval/multimode_eval.json, Run 2 still superseded Run 1's refusal.
+    (run_spec / "eval" / "multimode_eval.json").unlink()
+    nums_unlinked = heal.read_numbers(run_spec)
+    assert nums_unlinked.get("refusal_rate") is None
+    assert nums_unlinked["teacher_forced_divergence"] == 3.8
+
+    # 3. Normal single-mode Run 1 (refusal+divergence) -> partial single-mode Run 2 (specificity) -> still single.
+    run_normal = tmp_path / "heal_single_then_spec"
+    init_manifest(run_normal, model="fixture", config="heal")
+    _populate_timeline_dir(run_normal, include_multimode=False)
+    m_norm = yaml.safe_load((run_normal / "manifest.yaml").read_text(encoding="utf-8"))
+    m_norm["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "judge_scope": "answer_segment", "generation_budget": 48,
+                     "heldout_sha": "run1_sha", "sections": ["refusal", "divergence"]}},
+        {"time": "2027-01-01T11:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "other", "judge_scope": "whole_text", "generation_budget": 16,
+                     "heldout_sha": "spec_sha", "sections": ["specificity"]}},
+    ]
+    (run_normal / "manifest.yaml").write_text(yaml.safe_dump(m_norm), encoding="utf-8")
+    assert latest_eval_layout(run_normal) == "single"
+    nums_norm = heal.read_numbers(run_normal)
+    assert not nums_norm.get("multi_mode")
+    assert nums_norm["refusal_rate"] == 0.05 and nums_norm["teacher_forced_divergence"] == 0.2
+    assert heal.eval_event(m_norm)["heldout_sha"] == "run1_sha"
+
+    # 4. Orphan stale eval/refusal.json on disk with ONLY a partial divergence event -> excludes stale refusal.
+    run_orphan = tmp_path / "heal_orphan_refusal"
+    init_manifest(run_orphan, model="fixture", config="heal")
+    _populate_timeline_dir(run_orphan, include_multimode=False)
+    m_orph = yaml.safe_load((run_orphan / "manifest.yaml").read_text(encoding="utf-8"))
+    m_orph["events"] = [
+        {"time": "2027-01-01T10:00:00+00:00", "event": "eval", "status": "ok",
+         "details": {"suite": "smoke", "sections": ["divergence"], "resumed_sections": []}},
+    ]
+    (run_orphan / "manifest.yaml").write_text(yaml.safe_dump(m_orph), encoding="utf-8")
+    nums_orph = heal.read_numbers(run_orphan)
+    assert nums_orph.get("refusal_rate") is None
+    assert nums_orph["teacher_forced_divergence"] == 0.2
