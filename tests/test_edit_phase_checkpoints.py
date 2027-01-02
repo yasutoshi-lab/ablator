@@ -1495,3 +1495,408 @@ def test_shape_search_updates_and_restores_checkpoint_kernel_shape(
     assert empty_res["chosen"] is None
     assert search.checkpoint_kernel_shape == orig_shape
     assert torch.equal(search.kernel, orig_kernel)
+
+
+def test_precomputed_phase1_resume_two_stage_gates_and_resident_mismatch(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Issue #1507 (Defect 1): Two-stage precomputed search with capability + degeneration gates resumes from
+    Phase 1 without BaseNotRead (including legacy Phase 1 fallback), and resident -> precomputed refuses cleanly."""
+    import json
+
+    run_dir = tmp_path / "run-two-stage"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+
+    orig_save_phase = cp_mod.EditCheckpointStore.save_phase
+
+    class _StopP1(RuntimeError):
+        pass
+
+    def _stop_after_p1(self, phase_id, payload, **kwargs):
+        res = orig_save_phase(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "1":
+            raise _StopP1("stop after phase 1")
+        return res
+
+    flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--explore-budget", "3",
+        "--rescore-top-k", "1",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--capability-gate", "10.0",
+        "--capability-pool", "gate_en",
+        "--degeneration-gate", "0.99",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(_StopP1):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save_phase)
+
+    # Phase 1 checkpoint must persist per-budget capability_refs and base_degeneration_reference.
+    p1_payload = cp_mod.EditCheckpointStore(run_dir).load_phase("1")
+    recorded_kinds = [e["key"][0] for e in (p1_payload.get("base_readings_values") or []) if isinstance(e, dict)]
+    assert recorded_kinds.count("capability_refs") == 2
+    assert recorded_kinds.count("capability_scores") == 2
+    assert recorded_kinds.count("base_degeneration_reference") == 2
+
+    # Resume runs fast kl_only=True once and finishes cleanly with zero BaseNotRead.
+    rbf_calls: list[bool] = []
+    orig_rbf = StrengthSearch.read_base_first
+
+    def _spy_rbf(self, base, *, kl_only=False):
+        rbf_calls.append(bool(kl_only))
+        return orig_rbf(self, base, kl_only=kl_only)
+
+    monkeypatch.setattr(StrengthSearch, "read_base_first", _spy_rbf)
+    assert cli.main([*flags, "--resume"]) == 0
+    assert rbf_calls == [True]
+
+    # Legacy/incomplete Phase 1 checkpoint missing capability_refs and base_degeneration_reference
+    # cleanly re-measures Phase 1 on resume instead of crashing with BaseNotRead.
+    store = cp_mod.EditCheckpointStore(run_dir)
+    store.clear_post_phase1_checkpoints()
+    legacy_p1 = dict(p1_payload)
+    legacy_p1["base_readings_values"] = [
+        e for e in (p1_payload.get("base_readings_values") or [])
+        if e["key"][0] not in ("capability_refs", "base_degeneration_reference")
+    ]
+    store.save_phase("1", legacy_p1)
+    rbf_calls.clear()
+    assert cli.main([*flags, "--resume"]) == 0
+    assert rbf_calls == [True, False]
+
+    # Phase 1 saved with --base-reading resident refuses cleanly when resumed under --base-reading precomputed.
+    res_dir = tmp_path / "run-resident-to-precomputed"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, res_dir, mini_data, rank=1)
+    res_flags = [f if f != str(run_dir) else str(res_dir) for f in flags]
+    res_flags_resident = [f if f != "precomputed" else "resident" for f in res_flags]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(_StopP1):
+        cli.main(res_flags_resident)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save_phase)
+    st = json.loads((res_dir / "edit_checkpoints" / "state.json").read_text(encoding="utf-8"))
+    assert st["conditions"]["base_reading"] == "resident"
+    assert cli.main([*res_flags, "--resume"]) == 2
+
+
+def test_4_ready_resume_restores_int_rows_by_layer_and_marks_is_chosen(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Issue #1507 (Defect 2): 4-ready resume restores int keys in rows_by_layer_of_winner (no KeyError: 0)
+    and restores chosen_search_id so edit/responses.jsonl marks chosen trial rows is_chosen=True."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from ablator.evaluate.rescore import read_response_records
+
+    # 1. Unit verification of restore_result_types int-key restoration.
+    restored = cp_mod.restore_result_types({
+        "rows_by_layer_of_winner": {"0": 1, "1": 2, "2": 3},
+        "monotonicity_by_stage": {"1": "checked"},
+        "shape_trials": [{
+            "rows_by_layer": {"0": 1, "1": 2},
+            "monotonicity_by_stage": {"1": "checked"},
+            "chosen": {"layer_gains": {"attn": {"0": 1.1}, "mlp": {"0": 0.9}}},
+            "trials": [{"layer_gains": {"attn": {"0": 1.1}, "mlp": {"0": 0.9}}}],
+        }],
+    })
+    assert restored["rows_by_layer_of_winner"] == {0: 1, 1: 2, 2: 3}
+    assert restored["monotonicity_by_stage"] == {1: "checked"}
+    assert restored["shape_trials"][0]["rows_by_layer"] == {0: 1, 1: 2}
+    assert restored["shape_trials"][0]["chosen"]["layer_gains"]["attn"] == {0: 1.1}
+
+    # 2. E2E per_layer shape-search winner interrupted after 4-ready: resumes without KeyError: 0 AND
+    # marks chosen trial rows is_chosen=True in edit/responses.jsonl!
+    run_dir = tmp_path / "run-4ready-per-layer"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+    m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    n_layers = int(m.config.num_hidden_layers)
+    hidden = int(m.config.hidden_size)
+    torch.manual_seed(19)
+    stack = torch.randn(n_layers + 1, hidden, dtype=torch.float32)
+    stack = stack / stack.norm(dim=-1, keepdim=True)
+    save_file({"direction": stack}, str(run_dir / "direction" / "direction.safetensors"))
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+    geo["stored_as"] = "per_layer_stack"
+    geo_path.write_text(json.dumps(geo, indent=2), encoding="utf-8")
+
+    # Force shape search to pick `per_layer` acquisition so `rows_by_layer_of_winner` is populated (`{0: 1, 1: 2, 2: 3}`).
+    flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--direction-mode", "per_layer",
+        "--shape-trials", "1",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--save",
+        "--seed", "0",
+    ]
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    class _Stop4Ready(RuntimeError):
+        pass
+
+    def _crash_4ready(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "4-ready":
+            raise _Stop4Ready("stop after 4-ready")
+        return res
+
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _crash_4ready)
+    with pytest.raises(_Stop4Ready):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    p4_payload = cp_mod.EditCheckpointStore(run_dir).load_phase("4-ready")
+    assert p4_payload["chosen_search_id"] == 2
+    assert p4_payload["result"]["rows_by_layer_of_winner"] == {"0": 1, "1": 2, "2": 3}
+
+    # Resume from 4-ready: must NOT raise KeyError: 0, and edit/responses.jsonl MUST mark chosen rows is_chosen=True.
+    assert cli.main([*flags, "--resume"]) == 0
+    m_after = manifest_mod.load(run_dir)
+    assert m_after["edit"]["rows_by_layer"] == {0: 1, 1: 2, 2: 3}
+    ev = [e for e in m_after["events"] if e["event"] == "edit" and e["status"] == "ok"][-1]
+    recs = read_response_records(run_dir / ev["details"]["responses_file"])
+    assert recs
+    chosen_recs = [r for r in recs if (r.get("meta") or {}).get("is_chosen") is True]
+    assert len(chosen_recs) > 0
+    chosen_t = ev["details"]["chosen"]
+    for r in recs:
+        meta = r["meta"]
+        expected = (
+            meta.get("search_id") == 2
+            and meta.get("put_by_run") == chosen_t.get("put_by_run")
+            and meta.get("trial_id") == chosen_t.get("trial_id")
+        )
+        assert meta.get("is_chosen") is expected
+
+    # Legacy 4-ready checkpoint without chosen_search_id still infers search_id from edit_response_records.
+    legacy_p4 = {k: v for k, v in p4_payload.items() if k != "chosen_search_id"}
+    store = cp_mod.EditCheckpointStore(run_dir)
+    store.save_phase("4-ready", legacy_p4)
+    st = store.load_state()
+    st["completed"] = False
+    cp_mod.atomic_write_json(store.state_path, st)
+    assert cli.main([*flags, "--resume"]) == 0
+    ev2 = [e for e in manifest_mod.load(run_dir)["events"] if e["event"] == "edit" and e["status"] == "ok"][-1]
+    recs2 = read_response_records(run_dir / ev2["details"]["responses_file"])
+    assert any((r.get("meta") or {}).get("is_chosen") is True for r in recs2)
+
+
+def test_checkpoint_conditions_audit_server_classifier_and_trial_batch_pruning(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Issue #1507 (Defect 3): checkpoint_conditions guards deterministic_audit, trial_generation_server*
+    (credential-free), base_reading, and classifier_judge_unavailable; changing --trial-batch-size prunes
+    incompatible trial checkpoints while preserving Phase 1."""
+    import json
+
+    from ablator import reproduce as reproduce_mod
+
+    # 1. Credential-free trial_generation_server sanitization and condition diff checks.
+    raw_url = "http://user:s3cr3t@127.0.0.1:8000/v1?api_key=tok#frag"
+    clean_url = reproduce_mod.without_credentials(raw_url)
+    assert clean_url == "http://127.0.0.1:8000/v1"
+    assert "s3cr3t" not in clean_url and "tok" not in clean_url
+
+    base_cond = {
+        "model": "m",
+        "base_reading": "precomputed",
+        "deterministic_audit": False,
+        "trial_generation_server": None,
+        "trial_server_mode": None,
+        "classifier_judge_unavailable": False,
+    }
+    assert cp_mod.diff_conditions(base_cond, {**base_cond, "deterministic_audit": True})
+    assert cp_mod.diff_conditions(base_cond, {**base_cond, "base_reading": "resident"})
+    assert cp_mod.diff_conditions(base_cond, {**base_cond, "trial_generation_server": clean_url, "trial_server_mode": "lora"})
+    assert cp_mod.diff_conditions(base_cond, {**base_cond, "classifier_judge_unavailable": True})
+    # Legacy checkpoints without the new optional keys remain compatible when defaults are active.
+    assert cp_mod.diff_conditions(
+        {"model": "m", "base_reading": "precomputed"},
+        base_cond,
+    ) == []
+
+    # 2. E2E CLI guard for --deterministic-audit and classifier_judge_unavailable.
+    run_dir = tmp_path / "run-cond-guards"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    class _StopAfter(RuntimeError):
+        pass
+
+    def _stop_on(target_phase: str):
+        def _wrapped(self, phase_id, payload, **kwargs):
+            res = orig_save(self, phase_id, payload, **kwargs)
+            if cp_mod.normalize_phase_name(phase_id) == target_phase:
+                raise _StopAfter(f"stop after {target_phase}")
+            return res
+        return _wrapped
+
+    flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--batch-size", "4",
+        "--trial-batch-size", "4",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_on("3a"))
+    with pytest.raises(_StopAfter):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    state_json = json.loads((run_dir / "edit_checkpoints" / "state.json").read_text(encoding="utf-8"))
+    conds = state_json["conditions"]
+    assert conds["deterministic_audit"] is False
+    assert conds["base_reading"] == "precomputed"
+    assert conds["classifier_judge_unavailable"] is False
+    assert conds["trial_generation_server"] is None
+
+    # Resuming with --deterministic-audit must refuse with exit 2.
+    assert cli.main([*flags, "--deterministic-audit", "--resume"]) == 2
+    # Flipping classifier_judge_unavailable in state.json must refuse with exit 2.
+    tampered = json.loads(json.dumps(state_json))
+    tampered["conditions"]["classifier_judge_unavailable"] = True
+    (run_dir / "edit_checkpoints" / "state.json").write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    assert cli.main([*flags, "--resume"]) == 2
+    (run_dir / "edit_checkpoints" / "state.json").write_text(json.dumps(state_json, indent=2), encoding="utf-8")
+
+    # 3. Changing --trial-batch-size prunes incompatible Phase 3a trial checkpoint while preserving Phase 1!
+    stage_calls = 0
+    rbf_calls: list[bool] = []
+    orig_stage = StrengthSearch._stage_search
+    orig_rbf = StrengthSearch.read_base_first
+
+    def _spy_stage(self, *a, **k):
+        nonlocal stage_calls
+        stage_calls += 1
+        return orig_stage(self, *a, **k)
+
+    def _spy_rbf(self, base, *, kl_only=False):
+        rbf_calls.append(bool(kl_only))
+        return orig_rbf(self, base, kl_only=kl_only)
+
+    monkeypatch.setattr(StrengthSearch, "_stage_search", _spy_stage)
+    monkeypatch.setattr(StrengthSearch, "read_base_first", _spy_rbf)
+
+    # First verify resuming with the SAME --trial-batch-size 4 preserves Phase 3a (0 stage calls),
+    # by stopping at 4-ready so Phase 3a remains inspectable.
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_on("4-ready"))
+    with pytest.raises(_StopAfter):
+        cli.main([*flags, "--resume"])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+    assert stage_calls == 0
+    assert rbf_calls == [True]
+
+    # Now resume with a CHANGED --trial-batch-size 2: must prune 3a + 4-ready, preserve Phase 1, and re-run search!
+    rbf_calls.clear()
+    stage_calls = 0
+    changed_flags = [*flags]
+    tb_idx = changed_flags.index("--trial-batch-size")
+    changed_flags[tb_idx + 1] = "2"
+    assert cli.main([*changed_flags, "--resume"]) == 0
+    assert stage_calls > 0
+    assert rbf_calls == [True]
+
+    # Direct store checks for all --trial-batch-size transitions (None <-> N <-> all).
+    store_u = cp_mod.EditCheckpointStore(tmp_path / "unit-tb-prune")
+    store_u.initialize({"model": "m"})
+    store_u.save_phase("1", {"batch_size": 4})
+    store_u.save_phase("3a", {"trace": {"trials": [{"trial_generation": {"trial_batch_named": 8, "batch_size": 6}}]}})
+    assert store_u.prune_trial_checkpoints_for_batch_size(8, trial_batch_size=8) == []
+    assert store_u.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=4) == ["3a"]
+    assert store_u.has_phase("1") and not store_u.has_phase("3a")
+    store_u.save_phase("3a", {"trace": {"trials": [{"trial_generation": {"trial_batch_named": "all", "batch_size": 10}}]}})
+    assert store_u.prune_trial_checkpoints_for_batch_size(None, trial_batch_size="all") == []
+    assert store_u.prune_trial_checkpoints_for_batch_size(4, trial_batch_size=None) == ["3a"]
+
+
+@pytest.mark.parametrize("projection_mode", ["orthogonalized", "mean_anchored"])
+def test_refused_save_does_not_overwrite_accepted_projection_state(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, projection_mode: str
+):
+    """Issue #1507 (Defect 5): A subsequent refused edit must NOT overwrite the accepted
+    edit/effective_direction.safetensors or edit/anchor_mean.safetensors on disk."""
+    from safetensors.torch import load_file, save_file
+
+    run_dir = tmp_path / f"refused-proj-{projection_mode}"
+    _run_provenance_and_extract(
+        tiny_model_and_tokenizer,
+        run_dir,
+        mini_data,
+        rank=1,
+        extra_extract=(["--no-orthogonalize"] if projection_mode == "orthogonalized" else None),
+    )
+    hidden = int(load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"].shape[-1])
+
+    anchor_a = tmp_path / f"anchor_a_{projection_mode}.safetensors"
+    anchor_b = tmp_path / f"anchor_b_{projection_mode}.safetensors"
+    torch.manual_seed(101)
+    mu_a = torch.randn(hidden, dtype=torch.float32)
+    torch.manual_seed(202)
+    mu_b = torch.randn(hidden, dtype=torch.float32) * 3.0 + 1.0
+    save_file({"anchor_mean": mu_a}, str(anchor_a))
+    save_file({"anchor_mean": mu_b}, str(anchor_b))
+
+    common = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--projection-mode", projection_mode,
+        "--base-reading", "precomputed",
+        "--seed", "0",
+    ]
+    # 1. Accepted edit with anchor_a -> persists edit/effective_direction.safetensors or edit/anchor_mean.safetensors.
+    assert cli.main([*common, "--anchor-mean-path", str(anchor_a), "--target-miss", "save"]) == 0
+    expected_rel = (
+        "edit/effective_direction.safetensors"
+        if projection_mode == "orthogonalized"
+        else "edit/anchor_mean.safetensors"
+    )
+    persisted_path = run_dir / expected_rel
+    assert persisted_path.is_file()
+    accepted_bytes = persisted_path.read_bytes()
+    accepted_edit_block = manifest_mod.load(run_dir)["edit"]
+
+    # 2. Subsequent edit with anchor_b that is refused (refusal_target=-1.0 with --target-miss refuse -> exit 3).
+    rc = cli.main([
+        *common,
+        "--anchor-mean-path", str(anchor_b),
+        "--refusal-target", "-1.0",
+        "--target-miss", "refuse",
+        "--discard-checkpoints",
+    ])
+    assert rc == 3
+    # Accepted projection file and manifest edit block MUST remain completely untouched!
+    assert persisted_path.read_bytes() == accepted_bytes
+    assert manifest_mod.load(run_dir)["edit"] == accepted_edit_block
+

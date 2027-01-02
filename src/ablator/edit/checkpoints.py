@@ -244,6 +244,76 @@ def deserialize_measured_points(items: list[dict[str, Any]] | None) -> dict[tupl
     return out
 
 
+def relink_measured_points(
+    trace: SearchTrace | None,
+    points: dict[tuple, dict[str, Any]] | None,
+) -> dict[tuple, dict[str, Any]]:
+    """Re-link deserialized `_measured_by_point` values to matching trial dicts in `trace.trials` (#1507).
+
+    Preserves object identity (`is`) across JSON checkpoint roundtrips so in-place mutations
+    such as clearing `floor_probe_only` on `_measured_by_point[key]` propagate to `trace.trials`.
+    """
+    if not isinstance(points, dict) or not points:
+        return {}
+    trials = [t for t in (getattr(trace, "trials", None) or ()) if isinstance(t, dict)]
+    if not trials:
+        return dict(points)
+    by_run_tid: dict[tuple[Any, int], dict[str, Any]] = {}
+    by_tid: dict[int, dict[str, Any]] = {}
+    by_coords: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for t in trials:
+        tid = t.get("trial_id")
+        if tid is not None and not isinstance(tid, bool):
+            try:
+                tid_int = int(tid)
+            except (TypeError, ValueError):
+                tid_int = None
+            if tid_int is not None:
+                by_run_tid[(t.get("put_by_run"), tid_int)] = t
+                by_tid[tid_int] = t
+        if t.get("alpha_attn") is not None and t.get("alpha_mlp") is not None:
+            ain = t.get("alpha_in")
+            coord = (
+                round(float(t["alpha_attn"]), 12),
+                round(float(t["alpha_mlp"]), 12),
+                (None if ain is None else round(float(ain), 12)),
+            )
+            by_coords.setdefault(coord, []).append(t)
+
+    out: dict[tuple, dict[str, Any]] = {}
+    for key, pt in points.items():
+        linked = pt
+        if isinstance(pt, dict):
+            matched: dict[str, Any] | None = None
+            tid = pt.get("trial_id")
+            if tid is not None and not isinstance(tid, bool):
+                try:
+                    tid_int = int(tid)
+                except (TypeError, ValueError):
+                    tid_int = None
+                if tid_int is not None:
+                    matched = by_run_tid.get((pt.get("put_by_run"), tid_int)) or by_tid.get(tid_int)
+            if matched is None and pt.get("alpha_attn") is not None and pt.get("alpha_mlp") is not None:
+                ain = pt.get("alpha_in")
+                coord = (
+                    round(float(pt["alpha_attn"]), 12),
+                    round(float(pt["alpha_mlp"]), 12),
+                    (None if ain is None else round(float(ain), 12)),
+                )
+                cands = by_coords.get(coord) or []
+                if len(cands) == 1:
+                    matched = cands[0]
+                else:
+                    for cand in cands:
+                        if cand == pt:
+                            matched = cand
+                            break
+            if matched is not None:
+                linked = matched
+        out[key] = linked
+    return out
+
+
 def serialize_bisection_points(
     points: dict[int, list[tuple[float, bool, bool]]] | None,
 ) -> dict[str, list[list[Any]]]:
@@ -425,6 +495,27 @@ def serialize_carry(carry: dict[int, dict[str, Any]] | None) -> dict[str, dict[s
     return out
 
 
+def _deserialize_int_int_map(raw: Any) -> dict[int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[int, int] = {}
+    for k, v in raw.items():
+        out[int(k)] = int(v)
+    return out
+
+
+def _restore_monotonicity_dict(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    out: dict[Any, Any] = {}
+    for k, v in raw.items():
+        key: Any = k
+        if isinstance(k, str) and (k.isdigit() or (k.startswith("-") and k[1:].isdigit())):
+            key = int(k)
+        out[key] = _restore_monotonicity_dict(v) if isinstance(v, dict) else v
+    return out
+
+
 def deserialize_carry(data: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
     if not isinstance(data, dict):
         return {}
@@ -432,9 +523,11 @@ def deserialize_carry(data: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
     for k, held in data.items():
         if not isinstance(held, dict):
             continue
+        trace = deserialize_trace(held.get("trace"))
+        points = relink_measured_points(trace, deserialize_measured_points(held.get("points")))
         entry: dict[str, Any] = {
-            "trace": deserialize_trace(held.get("trace")),
-            "points": deserialize_measured_points(held.get("points")),
+            "trace": trace,
+            "points": points,
             "responses": deserialize_trial_responses(held.get("responses")),
         }
         if "responses_by_mode" in held:
@@ -455,6 +548,28 @@ def restore_rank_trials(raw_entries: list[dict[str, Any]] | None) -> list[dict[s
             item["chosen"] = _restore_trial_types(item["chosen"])
         if isinstance(item.get("trials"), list):
             item["trials"] = [_restore_trial_types(t) for t in item["trials"] if isinstance(t, dict)]
+        if isinstance(item.get("monotonicity_by_stage"), dict):
+            item["monotonicity_by_stage"] = _restore_monotonicity_dict(item["monotonicity_by_stage"])
+        restored.append(item)
+    return restored
+
+
+def _restore_shape_trials(raw_entries: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not isinstance(raw_entries, list):
+        return []
+    restored: list[dict[str, Any]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        if isinstance(item.get("chosen"), dict):
+            item["chosen"] = _restore_trial_types(item["chosen"])
+        if isinstance(item.get("trials"), list):
+            item["trials"] = [_restore_trial_types(t) for t in item["trials"] if isinstance(t, dict)]
+        if isinstance(item.get("rows_by_layer"), dict):
+            item["rows_by_layer"] = _deserialize_int_int_map(item["rows_by_layer"])
+        if isinstance(item.get("monotonicity_by_stage"), dict):
+            item["monotonicity_by_stage"] = _restore_monotonicity_dict(item["monotonicity_by_stage"])
         restored.append(item)
     return restored
 
@@ -467,10 +582,16 @@ def restore_result_types(result: dict[str, Any] | None) -> dict[str, Any] | None
         out["chosen"] = _restore_trial_types(out["chosen"])
     if out.get("layer_gains") is not None:
         out["layer_gains"] = deserialize_layer_gains(out["layer_gains"])
+    if isinstance(out.get("rows_by_layer_of_winner"), dict):
+        out["rows_by_layer_of_winner"] = _deserialize_int_int_map(out["rows_by_layer_of_winner"])
+    if isinstance(out.get("monotonicity_by_stage"), dict):
+        out["monotonicity_by_stage"] = _restore_monotonicity_dict(out["monotonicity_by_stage"])
     if isinstance(out.get("trace"), list):
         out["trace"] = [_restore_trial_types(t) for t in out["trace"] if isinstance(t, dict)]
     if isinstance(out.get("rank_trials"), list):
         out["rank_trials"] = restore_rank_trials(out["rank_trials"])
+    if isinstance(out.get("shape_trials"), list):
+        out["shape_trials"] = _restore_shape_trials(out["shape_trials"])
     return out
 
 
@@ -515,6 +636,19 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "multimode_objective": "worst_plus_mean",
     "multimode_two_stage_screen": True,
     "multimode_screen_top_k": 3,
+    "deterministic_audit": False,
+    "trial_generation_server": None,
+    "trial_generation_server_model": None,
+    "trial_generation_server_trust_model": False,
+    "trial_generation_server_concurrency": None,
+    "trial_generation_server_audit": False,
+    "trial_generation_server_record": None,
+    "trial_generation_server_record_sha256": None,
+    "trial_server_mode": None,
+    "trial_server_cvec_rpc": None,
+    "no_trial_server_kl": False,
+    "trial_server_kl_top_logprobs": None,
+    "classifier_judge_unavailable": False,
 }
 
 
@@ -839,17 +973,33 @@ class EditCheckpointStore:
         return payload if isinstance(payload, dict) else None
 
     @staticmethod
-    def _payload_has_incompatible_trial_batch_size(payload: Any, allowed: set[int]) -> bool:
-        """True when a checkpoint payload records any trial generated at a batch size outside `allowed` (#1056)."""
+    def _payload_has_incompatible_trial_batch_size(
+        payload: Any,
+        allowed: set[int] | None,
+        *,
+        trial_batch_size: int | str | None = None,
+    ) -> bool:
+        """True when a checkpoint payload records any trial generated at an incompatible batch size (#1056, #1507)."""
         stack: list[Any] = [payload]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
                 tg = node.get("trial_generation")
                 if isinstance(tg, dict):
-                    bs = tg.get("batch_size")
-                    if isinstance(bs, int) and not isinstance(bs, bool) and bs > 0 and bs not in allowed:
+                    recorded_tb = tg.get("trial_batch_named")
+                    if recorded_tb != trial_batch_size:
                         return True
+                    bs = tg.get("batch_size")
+                    if isinstance(bs, int) and not isinstance(bs, bool) and bs > 0:
+                        if trial_batch_size is None:
+                            if allowed is not None and bs not in allowed:
+                                return True
+                        elif (
+                            isinstance(trial_batch_size, int)
+                            and not isinstance(trial_batch_size, bool)
+                            and bs > trial_batch_size
+                        ):
+                            return True
                 for val in node.values():
                     if isinstance(val, (dict, list)):
                         stack.append(val)
@@ -902,19 +1052,38 @@ class EditCheckpointStore:
         atomic_write_json(self.state_path, state)
         return removed
 
-    def prune_trial_checkpoints_for_batch_size(self, max_batch_size: int) -> list[str]:
+    def prune_trial_checkpoints_for_batch_size(
+        self,
+        max_batch_size: int | None,
+        *,
+        trial_batch_size: int | str | None = None,
+    ) -> list[str]:
         """Clear post-Phase-1 trial checkpoints when any saved trial violates #1056 batch-size consistency.
 
-        Preserves Phase `"1"` (base_reading) so resuming after a `run.sh` batch-size shrink fallback (#1492) does not
-        re-run expensive base readings while guaranteeing all saved trials satisfy `--reuse-trials-from` (#1056).
+        Preserves Phase `"1"` (base_reading) so resuming after a `run.sh` batch-size shrink fallback (#1492) or
+        a changed `--trial-batch-size` (#1507) does not re-run expensive base readings while guaranteeing all saved
+        trials satisfy `--reuse-trials-from` (#1056).
         """
-        cur_bs = int(max_batch_size)
-        if cur_bs < 1:
-            return []
+        norm_tb: int | str | None
+        if trial_batch_size == "all":
+            norm_tb = "all"
+        elif isinstance(trial_batch_size, int) and not isinstance(trial_batch_size, bool):
+            if trial_batch_size < 1:
+                return []
+            norm_tb = int(trial_batch_size)
+        else:
+            norm_tb = None
+
+        allowed: set[int] | None = None
+        if norm_tb is None:
+            if max_batch_size is None or int(max_batch_size) < 1:
+                return []
+            cur_bs = int(max_batch_size)
+            allowed = {b for b in (cur_bs, *(cur_bs >> k for k in range(1, 12))) if b >= 1}
+
         state = self._state if self._state is not None else self.load_state()
         if not state:
             return []
-        allowed = {b for b in (cur_bs, *(cur_bs >> k for k in range(1, 12))) if b >= 1}
 
         incompatible = False
         for phase_id, meta in (state.get("phases") or {}).items():
@@ -927,7 +1096,9 @@ class EditCheckpointStore:
                 env = read_json(path)
             except (OSError, ValueError):
                 continue
-            if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(env.get("payload"), allowed):
+            if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(
+                env.get("payload"), allowed, trial_batch_size=norm_tb
+            ):
                 incompatible = True
                 break
         if not incompatible:
@@ -941,7 +1112,9 @@ class EditCheckpointStore:
                     env = read_json(path)
                 except (OSError, ValueError):
                     continue
-                if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(env.get("payload"), allowed):
+                if isinstance(env, dict) and self._payload_has_incompatible_trial_batch_size(
+                    env.get("payload"), allowed, trial_batch_size=norm_tb
+                ):
                     incompatible = True
                     break
         if not incompatible:

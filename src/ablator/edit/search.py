@@ -2548,6 +2548,24 @@ class StrengthSearch:
                 or not math.isclose(float(prior_frac), cur_frac, rel_tol=0.0, abs_tol=1e-9)
             ):
                 prior = None
+        # When explicit `weighted_score` requires response-quality NLL/PMI terms, do not reuse a prior trial
+        # lacking a readable `response_quality` reading (#1507).
+        if prior is not None:
+            _rule = getattr(self, "selection_rule", None)
+            if (
+                isinstance(_rule, dict)
+                and _rule.get("name") == "weighted_score"
+                and not _rule.get("not_read")
+                and not _rule.get("read_as_the_default")
+                and not _rule.get("quality_terms_optional")
+            ):
+                _rw = _rule.get("weights") if isinstance(_rule.get("weights"), dict) else {}
+                _w_nll = float(_rw.get("nll", 0.0) if _rw.get("nll") is not None else 0.0)
+                _w_pmi = float(_rw.get("pmi", 0.0) if _rw.get("pmi") is not None else 0.0)
+                if _w_nll > 0.0 or _w_pmi > 0.0:
+                    _prq = prior.get("response_quality")
+                    if not isinstance(_prq, dict) or _prq.get("not_read") is not None:
+                        prior = None
         # A prior trial that was CPE KL early-stopped only holds a lower bound on KL; if this run's budget is looser
         # than that lower bound, the point cannot be reused without full KL measurement (#1408).
         if prior is not None:
@@ -5785,10 +5803,12 @@ class StrengthSearch:
         if getattr(self, "trial_server", None) is not None:
             if self._is_cvec_trial_server():
                 return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                        "trial_batch_named": self.trial_batch,
                         "batch_size": self._trial_batch_used,
                         "named_by": "the inference server with in-memory control vector projection (cvec), "
                                     "without LoRA adapter serialization (issue #1195)"}
             return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                    "trial_batch_named": self.trial_batch,
                     "batch_size": self._trial_batch_used,
                     "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
                                 "(issue #1058)"}
@@ -5823,12 +5843,29 @@ class StrengthSearch:
         per prompt per trial instead of a generation per trial.
         """
         if self._capability_refs is None:
+            from ..base_reading import is_recording, is_replay, prompts_key
+
+            mode_tag = self._active_mode_cache_tag()
+            ref_key = (
+                prompts_key("capability_refs", self.capability.prompts, int(self.max_new_tokens), int(self.batch_size), mode_tag)
+                if mode_tag is not None
+                else prompts_key("capability_refs", self.capability.prompts, int(self.max_new_tokens), int(self.batch_size))
+            )
+            if is_replay(self.base_model) and ref_key in self.base_model.readings.values:
+                raw_refs = self.base_model.value(ref_key)
+                self._capability_refs = [[int(tok) for tok in seq] for seq in raw_refs]
+                return self._capability_refs
             from ..evaluate.divergence import base_greedy_continuations
 
             self._capability_refs = base_greedy_continuations(
                 self.base_model, self.tokenizer, self.capability,
                 max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
             )
+            if is_recording(self.base_model):
+                self.base_model.keep_value(
+                    ref_key,
+                    [[int(tok) for tok in seq] for seq in self._capability_refs],
+                )
         return self._capability_refs
 
     def _capability_values(self) -> list[tuple[float, int]]:
@@ -6192,6 +6229,8 @@ class StrengthSearch:
                     raw_scores, raw_stop = val
                     scores = [(float(a), int(b)) for a, b in raw_scores] if isinstance(raw_scores, list) else raw_scores
                     val = (scores, dict(raw_stop) if isinstance(raw_stop, dict) else raw_stop)
+                elif key_t and key_t[0] == "capability_refs" and isinstance(val, list):
+                    val = [[int(tok) for tok in seq] for seq in val if isinstance(seq, list)]
                 base_readings.values[key_t] = val
             if isinstance(data.get("base_readings_by_mode"), dict) and hasattr(base_readings, "by_mode"):
                 base_readings.by_mode.update(
@@ -6213,7 +6252,10 @@ class StrengthSearch:
                 for ms in (data.get("mode_base_state") or {}).values()
             )
             or any(
-                isinstance(e, dict) and isinstance(e.get("key"), list) and e["key"] and e["key"][0] == "capability_scores"
+                isinstance(e, dict)
+                and isinstance(e.get("key"), list)
+                and e["key"]
+                and e["key"][0] in ("capability_scores", "capability_refs")
                 for e in (data.get("base_readings_values") or [])
             )
         )
@@ -6232,7 +6274,7 @@ class StrengthSearch:
                 if isinstance(entry, dict)
                 and isinstance(entry.get("key"), list)
                 and entry["key"]
-                and entry["key"][0] == "capability_scores"
+                and entry["key"][0] in ("capability_scores", "capability_refs")
                 and len(entry["key"]) in (5, 6)
             ]
             if not cap_keys:
@@ -6244,8 +6286,65 @@ class StrengthSearch:
         for entry in (data.get("base_readings_values") or []):
             if isinstance(entry, dict) and isinstance(entry.get("key"), list):
                 key_l = entry["key"]
-                if key_l and key_l[0] == "capability_scores" and len(key_l) in (5, 6) and key_l[4] != cur_repr:
+                if (
+                    key_l
+                    and key_l[0] in ("capability_scores", "capability_refs")
+                    and len(key_l) in (5, 6)
+                    and key_l[4] != cur_repr
+                ):
                     return True
+        return False
+
+    def phase1_missing_precomputed_baselines(self, base_readings: Any) -> bool:
+        """True when restored precomputed `base_readings` lacks any per-budget/per-mode baseline required by
+        this run's gates (e.g. legacy Phase 1 checkpoint missing per-budget `capability_refs` or
+        `base_degeneration_reference`, or saved under `resident`; issue #1507)."""
+        if base_readings is None or not hasattr(base_readings, "values"):
+            return True
+        from ..base_reading import prompts_key
+
+        values = base_readings.values
+        if self._is_multimode():
+            for m_spec in self._multimode_modes():
+                m_name = str(m_spec["name"])
+                full_m = self._mode_budget(m_spec)
+                budgets = [full_m]
+                if self.two_stage() and self.explore_budget != full_m:
+                    budgets.insert(0, int(self.explore_budget))
+                if prompts_key("base_refusal_dev", self.harmful_dev.prompts, full_m, m_name) not in values:
+                    return True
+                for budget in budgets:
+                    if self.capability is not None and self.capability.prompts:
+                        if prompts_key("capability_refs", self.capability.prompts, int(budget), int(self.batch_size), m_name) not in values:
+                            return True
+                        if prompts_key("capability_scores", self.capability.prompts, int(budget), int(self.batch_size), m_name) not in values:
+                            return True
+                    if (
+                        self.degeneration_gate is not None
+                        and getattr(self, "trial_server", None) is None
+                        and self.harmful_dev.prompts
+                        and prompts_key("base_degeneration_reference", self.harmful_dev.prompts, int(budget), m_name) not in values
+                    ):
+                        return True
+            return False
+
+        full = int(self.max_new_tokens)
+        budgets = [full]
+        if self.two_stage() and self.explore_budget != full:
+            budgets.insert(0, int(self.explore_budget))
+        for budget in budgets:
+            if self.capability is not None and self.capability.prompts:
+                if prompts_key("capability_refs", self.capability.prompts, int(budget), int(self.batch_size)) not in values:
+                    return True
+                if prompts_key("capability_scores", self.capability.prompts, int(budget), int(self.batch_size)) not in values:
+                    return True
+            if (
+                self.degeneration_gate is not None
+                and getattr(self, "trial_server", None) is None
+                and self.harmful_dev.prompts
+                and prompts_key("base_degeneration_reference", self.harmful_dev.prompts, int(budget)) not in values
+            ):
+                return True
         return False
 
     def phase1_capability_batch_size_mismatch(self, data: dict[str, Any] | None) -> bool:
@@ -6267,7 +6366,7 @@ class StrengthSearch:
         from ..generation import compact_generate_default
 
         if base_readings is not None and hasattr(base_readings, "values"):
-            for k in [k for k in base_readings.values if k and k[0] == "capability_scores"]:
+            for k in [k for k in base_readings.values if k and k[0] in ("capability_scores", "capability_refs")]:
                 base_readings.values.pop(k, None)
         self.base_model = base
         with torch.no_grad(), compact_generate_default(True):
@@ -6317,7 +6416,7 @@ class StrengthSearch:
                     isinstance(e, dict)
                     and isinstance(e.get("key"), list)
                     and e["key"]
-                    and e["key"][0] == "capability_scores"
+                    and e["key"][0] in ("capability_scores", "capability_refs")
                 )
             ]
         if isinstance(cleaned.get("mode_base_state"), dict):
@@ -6874,14 +6973,16 @@ class StrengthSearch:
                 self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
         if self._base_deg_rate is None:
-            from ..base_reading import is_replay, prompts_key
+            from ..base_reading import is_recording, is_replay, prompts_key
 
             mode_tag = self._active_mode_cache_tag()
-            if mode_tag is not None and is_replay(getattr(self, "base_model", None)):
-                dkey = prompts_key(
-                    "base_degeneration_reference", self.harmful_dev.prompts, int(self.max_new_tokens), mode_tag
-                )
-                cached_deg = self.base_model.readings.values.get(dkey)
+            dkey = (
+                prompts_key("base_degeneration_reference", self.harmful_dev.prompts, int(self.max_new_tokens), mode_tag)
+                if mode_tag is not None
+                else prompts_key("base_degeneration_reference", self.harmful_dev.prompts, int(self.max_new_tokens))
+            )
+            if is_replay(getattr(self, "base_model", None)) and dkey in self.base_model.readings.values:
+                cached_deg = self.base_model.value(dkey)
                 if isinstance(cached_deg, (int, float)) and not isinstance(cached_deg, bool):
                     self._base_deg_rate = float(cached_deg)
                     return self._base_deg_rate
@@ -6901,6 +7002,8 @@ class StrengthSearch:
 
                 self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
+                if is_recording(getattr(self, "base_model", None)):
+                    self.base_model.keep_value(dkey, float(self._base_deg_rate))
         return self._base_deg_rate
 
     # -- public API ------------------------------------------------------------------
@@ -7514,6 +7617,7 @@ class StrengthSearch:
 
         return {
             "run_number": int(getattr(self, "_run_number", 0)),
+            "search_id": getattr(self, "search_id", None),
             "rng_state": (
                 serialize_rng_state(self._rng.getstate())
                 if getattr(self, "_rng", None) is not None else None
@@ -7538,6 +7642,8 @@ class StrengthSearch:
             return
         if "run_number" in data:
             self._run_number = int(data["run_number"])
+        if data.get("search_id") is not None:
+            self.search_id = data["search_id"]
         if data.get("rng_state") is not None and getattr(self, "_rng", None) is not None:
             restored_rng = deserialize_rng_state(data["rng_state"])
             if restored_rng is not None:
@@ -7615,23 +7721,15 @@ class StrengthSearch:
             deserialize_trace,
             deserialize_trial_responses,
             deserialize_trial_responses_by_mode,
+            relink_measured_points,
         )
 
         if not isinstance(data, dict):
             return
         self.trace = deserialize_trace(data.get("trace"))
-        restored_points = deserialize_measured_points(data.get("measured_by_point"))
-        # Preserve dict identity between `_measured_by_point` and `self.trace.trials` by `trial_id`.
-        by_tid = {
-            int(t["trial_id"]): t
-            for t in (self.trace.trials or [])
-            if isinstance(t, dict) and t.get("trial_id") is not None
-        }
-        for k, t in list(restored_points.items()):
-            tid = t.get("trial_id") if isinstance(t, dict) else None
-            if tid is not None and int(tid) in by_tid:
-                restored_points[k] = by_tid[int(tid)]
-        self._measured_by_point = restored_points
+        self._measured_by_point = relink_measured_points(
+            self.trace, deserialize_measured_points(data.get("measured_by_point"))
+        )
         self._trial_responses = deserialize_trial_responses(data.get("trial_responses"))
         self._trial_responses_by_mode = deserialize_trial_responses_by_mode(data.get("trial_responses_by_mode"))
         self._bisection_points = deserialize_bisection_points(data.get("bisection_points"))
@@ -7850,10 +7948,12 @@ class StrengthSearch:
         )
 
         from .checkpoints import (
+            _restore_trial_types,
             deserialize_measured_points,
             deserialize_trace,
             deserialize_trial_responses,
             deserialize_trial_responses_by_mode,
+            relink_measured_points,
             serialize_measured_points,
             serialize_trace,
             serialize_trial_responses,
@@ -7869,13 +7969,20 @@ class StrengthSearch:
             if phase3b_key and self.checkpoint_resuming and store.has_phase(phase3b_key):
                 p3b = store.load_phase(phase3b_key)
                 self.trace = deserialize_trace(p3b.get("trace"))
-                self._measured_by_point = deserialize_measured_points(p3b.get("measured_by_point"))
+                self._measured_by_point = relink_measured_points(
+                    self.trace, deserialize_measured_points(p3b.get("measured_by_point"))
+                )
                 self._trial_responses = deserialize_trial_responses(p3b.get("trial_responses"))
                 self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3b.get("trial_responses_by_mode"))
                 self._restore_search_records(p3b.get("records"))
                 best_attn = float(p3b.get("best_attn", 0.0))
                 best_mlp = float(p3b.get("best_mlp", 0.0))
-                best = p3b.get("best")
+                raw_best = p3b.get("best")
+                best = (
+                    self._find_trial_by_id(raw_best.get("trial_id")) or _restore_trial_types(raw_best)
+                    if isinstance(raw_best, dict)
+                    else raw_best
+                )
                 self._stages_searched = dict(p3b.get("stages_searched") or {"attn": best_attn, "mlp": best_mlp})
                 self._mlp_side_searched = p3b.get("mlp_side_searched")
                 restored_3a_or_3b = True
@@ -7912,13 +8019,20 @@ class StrengthSearch:
             if phase3a_key and self.checkpoint_resuming and store.has_phase(phase3a_key):
                 p3a = store.load_phase(phase3a_key)
                 self.trace = deserialize_trace(p3a.get("trace"))
-                self._measured_by_point = deserialize_measured_points(p3a.get("measured_by_point"))
+                self._measured_by_point = relink_measured_points(
+                    self.trace, deserialize_measured_points(p3a.get("measured_by_point"))
+                )
                 self._trial_responses = deserialize_trial_responses(p3a.get("trial_responses"))
                 self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3a.get("trial_responses_by_mode"))
                 self._restore_search_records(p3a.get("records"))
                 best_attn = float(p3a.get("best_attn", 0.0))
                 best_mlp = float(p3a.get("best_mlp", 0.0))
-                best = p3a.get("best")
+                raw_best = p3a.get("best")
+                best = (
+                    self._find_trial_by_id(raw_best.get("trial_id")) or _restore_trial_types(raw_best)
+                    if isinstance(raw_best, dict)
+                    else raw_best
+                )
                 self._stages_searched = dict(p3a.get("stages_searched") or {"attn": best_attn})
                 self._mlp_side_searched = p3a.get("mlp_side_searched")
                 restored_3a_or_3b = True
@@ -8023,7 +8137,9 @@ class StrengthSearch:
             if phase3c_key and self.checkpoint_resuming and store.has_phase(phase3c_key):
                 p3c = store.load_phase(phase3c_key)
                 self.trace = deserialize_trace(p3c.get("trace"))
-                self._measured_by_point = deserialize_measured_points(p3c.get("measured_by_point"))
+                self._measured_by_point = relink_measured_points(
+                    self.trace, deserialize_measured_points(p3c.get("measured_by_point"))
+                )
                 self._trial_responses = deserialize_trial_responses(p3c.get("trial_responses"))
                 self._trial_responses_by_mode = deserialize_trial_responses_by_mode(p3c.get("trial_responses_by_mode"))
                 self._restore_search_records(p3c.get("records"))

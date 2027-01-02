@@ -372,3 +372,149 @@ def test_a_two_budget_rank_search_recorded_per_rank_is_refused(tmp_path, monkeyp
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
     assert "two-budget" in why and "--explore-budget" in why
+
+
+def test_reuse_ignores_trailing_refused_or_not_applied_event_mode_and_effort(tmp_path, monkeypatch):
+    """Issue #1507 (Defect 4): mode and reasoning_effort must be read from `_edit_event`, not a trailing
+    `refused` or `not applied` edit event."""
+    from ablator.chat_template import use_chat_template_kwargs
+    from ablator.reasoning_effort import parse_reasoning_efforts, use_reasoning_effort
+
+    eff_high = parse_reasoning_efforts("high", "qwen4")[0]
+    eff_low = parse_reasoning_efforts("low", "qwen4")[0]
+
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    earlier = loads[args.reuse_trials_from]
+    earlier["events"][0]["details"]["chat_template_kwargs"] = {"enable_thinking": True, "reasoning_effort": "high"}
+    earlier["events"][0]["details"]["reasoning_effort"] = eff_high
+    earlier["events"].append({
+        "event": "edit",
+        "status": "refused",
+        "time": "3000-01-02T00:00:00+00:00",
+        "details": {
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+            "reasoning_effort": eff_low,
+        },
+    })
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+
+    # Current run matching the trailing refused event (False/low) must be REFUSED against the ok event (True/high).
+    with use_chat_template_kwargs({"enable_thinking": False}), use_reasoning_effort(eff_low):
+        why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+        assert why is not None and "chat template kwargs" in why and "reasoning effort" in why
+    assert loaded == []
+
+    # Same check with trailing `not applied` event.
+    earlier["events"][-1]["status"] = "not applied"
+    with use_chat_template_kwargs({"enable_thinking": False}), use_reasoning_effort(eff_low):
+        why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+        assert why is not None and "chat template kwargs" in why and "reasoning effort" in why
+
+    # Current run matching the ok event (True/high) succeeds.
+    with use_chat_template_kwargs({"enable_thinking": True}), use_reasoning_effort(eff_high):
+        assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    assert len(loaded) == 1
+
+    # Also verify a trailing refused event polluting top-level manifest chat_template_kwargs does not
+    # override an ok event whose call_flags had chat_template_kwargs=None.
+    args2, top2, run_dir2, search2, kw2, loads2, loaded2 = _manifests(tmp_path / "polluted_top")
+    earlier2 = loads2[args2.reuse_trials_from]
+    earlier2["chat_template_kwargs"] = {"enable_thinking": False}
+    earlier2["events"][0]["details"]["call_flags"]["chat_template_kwargs"] = None
+    earlier2["events"].append({
+        "event": "edit",
+        "status": "refused",
+        "time": "3000-01-02T00:00:00+00:00",
+        "details": {"chat_template_kwargs": {"enable_thinking": False}},
+    })
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads2[str(p)])
+    with use_chat_template_kwargs({"enable_thinking": False}):
+        why2 = cli._reuse_earlier_trials(args2, top2, run_dir2, search2, **kw2)
+        assert why2 is not None and "chat template kwargs" in why2
+    assert loaded2 == []
+
+
+def test_reuse_refuses_audit_input_path_check_tf_order_and_weighted_missing_quality(tmp_path, monkeypatch):
+    """Issue #1507 (Defect 4): fail-closed checks for deterministic_audit, no_input_path_check,
+    ordered TF divergence prompts, and response_quality presence under explicit weighted_score."""
+    # 1. deterministic_audit mismatch (both directions).
+    args, top, run_dir, search, kw, loads, _loaded = _manifests(tmp_path / "det")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    args.deterministic_audit = True
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "deterministic audit" in why
+    args.deterministic_audit = False
+    loads[args.reuse_trials_from]["events"][0]["details"]["call_flags"]["deterministic_audit"] = True
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "deterministic audit" in why
+
+    # 2. no_input_path_check mismatch (both directions).
+    args, top, run_dir, search, kw, loads, _loaded = _manifests(tmp_path / "ipc")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    args.no_input_path_check = True
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "no-input-path-check" in why
+    args.no_input_path_check = False
+    loads[args.reuse_trials_from]["events"][0]["details"]["call_flags"]["no_input_path_check"] = True
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "no-input-path-check" in why
+
+    # 3. TF divergence prompt order: reordered harmless prompts (same unordered set) must be refused.
+    args, top, run_dir, search, kw, loads, _loaded = _manifests(tmp_path / "tf")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    prompts_abc = ["p1", "p2", "p3"]
+    prompts_cba = ["p3", "p2", "p1"]
+    earlier_edit = loads[args.reuse_trials_from]["edit"]
+    earlier_edit["kl_gate_set"] = {
+        "prompt_digests": cli._prompt_digests(prompts_abc),
+        "prompt_order_sha256": cli._prompt_set_identity(prompts_abc)["sha256"],
+        "n": 3,
+    }
+    earlier_edit["tf_divergence_prompts"] = 2
+    earlier_edit["tf_divergence_max_new_tokens"] = 8
+    earlier_edit["tf_divergence_prompt_order_sha256"] = cli._prompt_set_identity(prompts_abc[:2])["sha256"]
+    search._needs_tf_divergence = lambda: True
+    search.tf_divergence_prompts = 2
+    search.tf_divergence_max_new_tokens = 8
+
+    # Reordered prompts share identical unordered prompt_digests, but must fail on TF prompt order.
+    kw["harmless"] = SimpleNamespace(prompts=prompts_cba)
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "TF divergence prompt order" in why
+    # Matching order succeeds.
+    kw["harmless"] = SimpleNamespace(prompts=prompts_abc)
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    # Legacy manifest with no ordered digest fails closed when len(harmless) > 1.
+    del earlier_edit["tf_divergence_prompt_order_sha256"]
+    del earlier_edit["kl_gate_set"]["prompt_order_sha256"]
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "TF divergence prompt order" in why
+
+    # 4. Explicit weighted_score requiring response_quality refuses trials lacking readable response_quality.
+    args, top, run_dir, search, kw, loads, _loaded = _manifests(tmp_path / "wq")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    search.selection_rule = {
+        "name": "weighted_score",
+        "direction": "min",
+        "weights": {"kl": 0.1, "nll": 0.05, "pmi": 0.05},
+    }
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "response_quality" in why
+    # With response_quality disabled on earlier run -> also refused.
+    loads[args.reuse_trials_from]["edit"]["response_quality"] = False
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert why is not None and "response_quality" in why
+    # With response_quality enabled AND readable on trials -> allowed.
+    loads[args.reuse_trials_from]["edit"]["response_quality"] = True
+    loads[args.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"] = {
+        "reference": {"n": 2, "scored": 2, "nll_mean": 2.0, "pmi_mean": 0.5},
+        "harmful": {"n": 2, "scored": 2, "nll_mean": 2.1, "pmi_mean": 0.5},
+        "benign": {"n": 2, "scored": 2, "nll_mean": 2.1, "pmi_mean": 0.5},
+    }
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    # Explicit weighted_score with nll=0, pmi=0 does not require response_quality.
+    loads[args.reuse_trials_from]["edit"]["response_quality"] = False
+    del loads[args.reuse_trials_from]["edit"]["rank_trials"][0]["trials"][0]["response_quality"]
+    search.selection_rule["weights"] = {"kl": 0.1, "nll": 0.0, "pmi": 0.0}
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+
