@@ -1536,6 +1536,7 @@ def topk_kl_jsd_loss(
             teacher_topk_logprobs,
             demote_token_ids=shred_demote_token_ids,
             teacher_p_tail=teacher_p_tail,
+            valid_mask=mask,
         )
 
     valid_idx = mask.to(dtype=torch.bool).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
@@ -1902,7 +1903,7 @@ def _resolve_router_projection(
         return isinstance(tensor, torch.Tensor) and tensor.ndim == 2 and tensor.shape[0] >= 2
 
     direct_w = getattr(mod, "weight", None)
-    if _valid_weight(direct_w):
+    if _valid_weight(direct_w) and (expert_count is None or int(direct_w.shape[0]) == int(expert_count)):
         return mod_name, mod, direct_w, getattr(mod, "bias", None)
 
     for attr in ("proj", "gate", "linear", "classifier", "router", "wg"):
@@ -1925,12 +1926,15 @@ def _resolve_router_projection(
         return None
     if expert_count is not None:
         matched = [c for c in candidates if int(c[2].shape[0]) == int(expert_count)]
-        if matched:
-            candidates = matched
+        if not matched:
+            return None
+        candidates = matched
+    if len(candidates) == 1:
+        return candidates[0]
     linear_cands = [c for c in candidates if isinstance(c[1], torch.nn.Linear)]
-    if linear_cands:
+    if len(linear_cands) == 1:
         return linear_cands[0]
-    return candidates[0]
+    return None
 
 
 def _make_centering_pre_hook(mu_tensor):
@@ -3597,48 +3601,94 @@ def shred_demote_teacher_topk(
     teacher_p_tail=None,
     student_topk_logprobs=None,
     decision_gap_threshold: float | None = None,
+    valid_mask=None,
 ):
     """SHRED-style logit demotion on cached teacher Top-K distributions (arXiv:2605.07482, issue #1168).
 
     Masks specified refusal-head token IDs (and optionally tokens where ``teacher_prob - student_prob >=
     decision_gap_threshold``) to near-zero probability in the teacher Top-K distribution and renormalizes
-    remaining mass to suppress refusal re-import through logits.
+    remaining mass to suppress refusal re-import through logits. Raises ``ValueError`` if all cached
+    tokens on an active row with zero tail probability mass (full-vocabulary cache) are demoted
+    (issue #1513).
     """
     import torch
 
     idx = teacher_topk_indices
     lp = teacher_topk_logprobs.to(dtype=torch.float32)
+    leading = lp.shape[:-1]
+    if teacher_p_tail is not None and teacher_p_tail.shape != leading:
+        raise ValueError(
+            f"teacher_p_tail shape {tuple(teacher_p_tail.shape)} must match teacher top-k leading shape {tuple(leading)}"
+        )
+    if valid_mask is not None:
+        if valid_mask.shape != leading:
+            raise ValueError(
+                f"valid_mask shape {tuple(valid_mask.shape)} must match teacher top-k leading shape {tuple(leading)}"
+            )
+        active_mask = valid_mask.to(dtype=torch.bool, device=lp.device)
+    else:
+        active_mask = torch.ones(leading, dtype=torch.bool, device=lp.device)
+
     demote_mask = torch.zeros_like(idx, dtype=torch.bool)
 
     demote_ids = [int(t) for t in demote_token_ids]
     if demote_ids:
         demote_tensor = torch.tensor(demote_ids, dtype=idx.dtype, device=idx.device)
         demote_mask = demote_mask | torch.isin(idx, demote_tensor)
+    demote_mask = demote_mask.to(device=lp.device)
 
     if student_topk_logprobs is not None and decision_gap_threshold is not None:
         gap = torch.exp(lp) - torch.exp(student_topk_logprobs.to(dtype=torch.float32, device=lp.device))
         demote_mask = demote_mask | (gap >= float(decision_gap_threshold))
 
+    demote_mask = demote_mask & active_mask.unsqueeze(-1)
     if not bool(demote_mask.any().item()):
         return teacher_topk_logprobs, teacher_p_tail
 
     p_orig = torch.exp(lp)
     p_topk = p_orig.masked_fill(demote_mask, 0.0)
     if teacher_p_tail is not None:
-        p_tail = teacher_p_tail.to(dtype=torch.float32, device=lp.device).clamp(min=1e-8, max=1.0 - 1e-8)
+        raw_tail = teacher_p_tail.to(dtype=torch.float32, device=lp.device).clamp(min=0.0, max=1.0 - 1e-8)
     else:
-        p_tail = (1.0 - p_orig.sum(dim=-1)).clamp(min=1e-8, max=1.0 - 1e-8)
+        raw_tail = (1.0 - p_orig.sum(dim=-1)).clamp(min=0.0, max=1.0 - 1e-8)
 
+    row_has_demote = demote_mask.any(dim=-1)
+    no_tail = raw_tail <= 1e-6
+    all_demoted = demote_mask.all(dim=-1)
+    if bool((all_demoted & no_tail & active_mask).any().item()):
+        raise ValueError(
+            "shred_demote_teacher_topk cannot demote all cached tokens on a row with zero tail "
+            "probability mass (full-vocabulary cache): no surviving tokens exist to receive "
+            "redistributed probability mass (issue #1513)"
+        )
+
+    p_tail = torch.where(no_tail, torch.zeros_like(raw_tail), raw_tail)
     total = p_topk.sum(dim=-1) + p_tail
     safe_total = total.clamp(min=1e-12)
     p_topk_renorm = p_topk / safe_total.unsqueeze(-1)
-    p_tail_renorm = (p_tail / safe_total).clamp(min=1e-8, max=1.0 - 1e-8)
+    p_tail_renorm = torch.where(
+        no_tail,
+        torch.zeros_like(raw_tail),
+        (p_tail / safe_total).clamp(min=1e-8, max=1.0 - 1e-8),
+    )
+
+    no_tail_demote = row_has_demote & no_tail
+    surviving_lp_raw = lp.masked_fill(demote_mask, float("-inf"))
+    has_finite_surviving = torch.isfinite(surviving_lp_raw).any(dim=-1)
+    safe_no_tail = no_tail_demote & has_finite_surviving
+    if bool(safe_no_tail.any().item()):
+        safe_input = torch.where(safe_no_tail.unsqueeze(-1), surviving_lp_raw, torch.zeros_like(lp))
+        no_tail_renorm_lp = torch.nn.functional.log_softmax(safe_input, dim=-1).clamp(min=-27.631021)
+    else:
+        no_tail_renorm_lp = lp
+
+    base_renorm_lp = torch.log(p_topk_renorm.clamp(min=1e-12))
+    surviving_renorm_lp = torch.where(safe_no_tail.unsqueeze(-1), no_tail_renorm_lp, base_renorm_lp)
     demoted_lp = torch.where(
         demote_mask,
         torch.full_like(lp, -27.631021),
-        torch.log(p_topk_renorm.clamp(min=1e-12)),
+        surviving_renorm_lp,
     )
-    row_has_demote = demote_mask.any(dim=-1)
     new_lp = torch.where(
         row_has_demote.unsqueeze(-1),
         demoted_lp.to(dtype=teacher_topk_logprobs.dtype),

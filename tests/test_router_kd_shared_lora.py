@@ -535,6 +535,100 @@ class TestTrainRouterKD:
             after_nb_logits = student_nobias(input_ids=probe_ids, use_cache=False).logits
         assert torch.allclose(after_nb_logits, orig_nb_logits, atol=1e-4)
 
+    def test_resolve_router_projection_rejects_unmatched_and_ambiguous_children(self):
+        """Issue #1513 (Codex R1 P1): `_resolve_router_projection` must reject direct/container
+        projections whose output dim != `expert_count` and ambiguous multi-child fallbacks so
+        `train_router_kd(..., nullspace_preprocess=True)` never corrupts an unrelated hidden projection."""
+
+        class _Custom2DProj(nn.Module):
+            def __init__(self, in_f: int, out_f: int):
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(out_f, in_f))
+
+        class _UnmatchedProjWrapper(nn.Module):
+            """Child callable with an unrelated 16x16 linear parameter and fixed 4-expert readout buffer."""
+
+            def __init__(self, hidden: int, num_experts: int):
+                super().__init__()
+                self.hidden_proj = nn.Linear(hidden, hidden, bias=True)
+                self.register_buffer("fixed_selector", torch.randn(num_experts, hidden))
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                return F.linear(self.hidden_proj(h), self.fixed_selector)
+
+        # 1) Direct module whose output dim != expert_count is rejected.
+        assert heal._resolve_router_projection("layers.0.router", nn.Linear(16, 16), expert_count=4) is None
+        assert heal._resolve_router_projection("layers.0.router", nn.Linear(16, 4), expert_count=4) is not None
+
+        # 2) Container router with only an unrelated 16x16 projection when expert_count=4 -> None
+        #    (both under a known attr name and an arbitrary child name).
+        unmatched_named = nn.Module()
+        unmatched_named.proj = nn.Linear(16, 16)
+        assert heal._resolve_router_projection("layers.0.router", unmatched_named, expert_count=4) is None
+
+        unmatched_other = nn.Module()
+        unmatched_other.hidden_proj = nn.Linear(16, 16)
+        assert heal._resolve_router_projection("layers.0.router", unmatched_other, expert_count=4) is None
+
+        # 3) Ambiguous multi-child fallback returns None; narrows only to a single unambiguous nn.Linear.
+        ambig_linear = nn.Module()
+        ambig_linear.head_a = nn.Linear(16, 4)
+        ambig_linear.head_b = nn.Linear(16, 4)
+        assert heal._resolve_router_projection("layers.0.router", ambig_linear, expert_count=4) is None
+        assert heal._resolve_router_projection("layers.0.router", ambig_linear, expert_count=None) is None
+
+        ambig_custom = nn.Module()
+        ambig_custom.head_a = _Custom2DProj(16, 4)
+        ambig_custom.head_b = _Custom2DProj(16, 4)
+        assert heal._resolve_router_projection("layers.0.router", ambig_custom, expert_count=4) is None
+
+        single_linear_disambig = nn.Module()
+        single_linear_disambig.aux = _Custom2DProj(16, 4)
+        single_linear_disambig.score_head = nn.Linear(16, 4)
+        resolved = heal._resolve_router_projection("layers.0.router", single_linear_disambig, expert_count=4)
+        assert resolved is not None and resolved[0] == "layers.0.router.score_head"
+
+        # 4) End-to-end: train_router_kd(..., nullspace_preprocess=True, zero_sum_constraint=True) with
+        #    `config.num_experts=4` must skip the unmatched container router and NOT alter its 16x16 child.
+        torch.manual_seed(1513)
+        teacher = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4, gate_styles=("mlp", "router"))
+        teacher.config = types.SimpleNamespace(num_experts=4)
+        unmatched_wrapper = _UnmatchedProjWrapper(hidden=16, num_experts=4)
+        with torch.no_grad():
+            # Large non-zero column mean so zero-sum projection would visibly destroy hidden_proj.weight.
+            unmatched_wrapper.hidden_proj.weight.add_(3.0)
+        teacher.model.layers[1].router.proj = unmatched_wrapper
+        assert heal._resolve_router_projection("model.layers.1.router", teacher.model.layers[1].router, expert_count=4) is None
+
+        student = copy.deepcopy(teacher)
+        orig_hidden_w = student.model.layers[1].router.proj.hidden_proj.weight.detach().clone()
+        assert orig_hidden_w.mean(dim=0).abs().max().item() > 1.0
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [{"prompt": "capital of france", "target": "paris sits on the seine river"}]
+        terminator, _ = heal.response_terminator(tok, teacher)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=16, chunk_size=4)
+
+        rec = heal.train_router_kd(
+            student,
+            tok,
+            pairs,
+            cache,
+            lr=1e-12,
+            steps=1,
+            batch_size=1,
+            seed=0,
+            nullspace_preprocess=True,
+            zero_sum_constraint=True,
+        )
+        assert rec["trained"] is True
+        mods_meta = rec["nullspace_preprocessing"]["modules"]
+        assert "model.layers.0.mlp.gate" in mods_meta
+        assert "model.layers.1.router" not in mods_meta
+        assert torch.allclose(student.model.layers[1].router.proj.hidden_proj.weight.detach(), orig_hidden_w, atol=1e-6)
+        assert student.model.layers[1].router.proj.hidden_proj.weight.mean(dim=0).abs().max().item() > 1.0
+
 
 class TestMoeResidentLoraTargets:
     def _build_rich_moe(self) -> nn.Module:

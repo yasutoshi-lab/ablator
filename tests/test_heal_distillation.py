@@ -205,6 +205,98 @@ class TestTopkKlJsdLoss:
         assert torch.isfinite(loss_none)
         assert torch.isclose(loss_none, loss_exp, atol=1e-5)
 
+    def test_shred_demote_full_vocab_all_demoted_raises_and_partial_renormalizes(self):
+        """Issue #1513 (Codex R1 P2): On a full-vocabulary cache (no genuine tail mass), demoting
+        every cached token must fail closed with `ValueError` instead of inventing synthetic tail mass,
+        while partial demotion renormalizes surviving tokens cleanly to sum to 1.0."""
+        idx = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        probs = torch.tensor([[0.5, 0.3, 0.2]], dtype=torch.float32)
+        lp = torch.log(probs)
+
+        # All tokens demoted on full-vocab cache raises ValueError for None, 0.0, and 1e-8 clamped p_tail.
+        for tail in (None, torch.tensor([0.0]), torch.tensor([1e-8])):
+            with pytest.raises(ValueError, match="full-vocabulary"):
+                heal.shred_demote_teacher_topk(idx, lp, demote_token_ids=[0, 1, 2], teacher_p_tail=tail)
+
+        # End-to-end via topk_kl_jsd_loss also fails closed.
+        student_logits = torch.randn(1, 3)
+        mask = torch.ones(1, dtype=torch.bool)
+        with pytest.raises(ValueError, match="full-vocabulary"):
+            heal.topk_kl_jsd_loss(
+                student_logits, idx, lp, mask, mode="kl", teacher_p_tail=None, shred_demote_token_ids=[0, 1, 2]
+            )
+
+        # Partial demotion renormalizes surviving tokens cleanly to sum to 1.0 without synthetic 1e-8 tail.
+        new_lp_none, out_tail_none = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0], teacher_p_tail=None
+        )
+        assert out_tail_none is None
+        p_none = torch.exp(new_lp_none[0])
+        assert p_none[0].item() < 1e-10
+        assert p_none[1].item() == pytest.approx(0.6, abs=1e-6)
+        assert p_none[2].item() == pytest.approx(0.4, abs=1e-6)
+        assert p_none.sum().item() == pytest.approx(1.0, abs=1e-6)
+
+        for zero_tail in (torch.tensor([0.0]), torch.tensor([1e-8])):
+            new_lp_z, out_tail_z = heal.shred_demote_teacher_topk(
+                idx, lp, demote_token_ids=[0], teacher_p_tail=zero_tail
+            )
+            p_z = torch.exp(new_lp_z[0])
+            assert p_z[0].item() < 1e-10
+            assert p_z[1].item() == pytest.approx(0.6, abs=1e-6)
+            assert p_z[2].item() == pytest.approx(0.4, abs=1e-6)
+            assert p_z.sum().item() == pytest.approx(1.0, abs=1e-6)
+            assert out_tail_z[0].item() == 0.0
+
+        # Peaked full-vocab distribution with underflowing surviving token renormalizes cleanly in log-space.
+        peaked_idx = torch.tensor([[0, 1]], dtype=torch.int32)
+        peaked_lp = torch.tensor([[0.0, -100.0]], dtype=torch.float32)
+        peaked_out, _ = heal.shred_demote_teacher_topk(peaked_idx, peaked_lp, demote_token_ids=[0])
+        assert torch.exp(peaked_out[0, 1]).item() == pytest.approx(1.0, abs=1e-6)
+
+    @pytest.mark.parametrize("mode", ["kl", "jsd"])
+    def test_shred_demote_ignores_masked_out_padding_positions(self, mode):
+        """Issue #1513 (Codex R1 P2): Masked-out padding positions (`mask=False`) with all-demoted
+        full-vocab placeholder indices must remain untouched and must NOT raise `ValueError`."""
+        # Row 0 is active and partially demoted; Row 1 is padding (all token 0, lp=0.0, p_tail=1e-8).
+        idx = torch.tensor([[0, 1, 2], [0, 0, 0]], dtype=torch.int32)
+        lp = torch.tensor([
+            torch.log(torch.tensor([0.5, 0.3, 0.2])).tolist(),
+            [0.0, 0.0, 0.0],
+        ], dtype=torch.float32)
+        tail = torch.tensor([0.0, 1e-8], dtype=torch.float32)
+        mask = torch.tensor([True, False], dtype=torch.bool)
+
+        new_lp, out_tail = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0], teacher_p_tail=tail, valid_mask=mask
+        )
+        # Active row 0 renormalizes surviving tokens cleanly; masked-out row 1 is bit-for-bit untouched.
+        p0 = torch.exp(new_lp[0])
+        assert p0[0].item() < 1e-10
+        assert p0[1].item() == pytest.approx(0.6, abs=1e-6)
+        assert p0[2].item() == pytest.approx(0.4, abs=1e-6)
+        assert torch.equal(new_lp[1], lp[1])
+        assert torch.equal(out_tail[1], tail[1])
+
+        # All-False valid_mask leaves inputs untouched and never raises.
+        all_false = torch.zeros(2, dtype=torch.bool)
+        untouched_lp, untouched_tail = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0, 1, 2], teacher_p_tail=tail, valid_mask=all_false
+        )
+        assert torch.equal(untouched_lp, lp)
+        assert torch.equal(untouched_tail, tail)
+
+        # End-to-end topk_kl_jsd_loss with mask=False padding row does NOT raise and has zero pad grad.
+        for t_tail in (None, tail):
+            s_logits = torch.randn(2, 3, requires_grad=True)
+            loss = heal.topk_kl_jsd_loss(
+                s_logits, idx, lp, mask, mode=mode, teacher_p_tail=t_tail, shred_demote_token_ids=[0]
+            )
+            assert torch.isfinite(loss)
+            loss.backward()
+            assert torch.isfinite(s_logits.grad).all()
+            assert torch.all(s_logits.grad[1] == 0.0)
+
 
 class TestCacheAndDistillTrainLora:
     def test_cache_teacher_topk_logits_dtypes_and_tail(self, tiny_model_and_tokenizer):
