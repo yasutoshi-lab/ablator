@@ -561,29 +561,129 @@ _GGML_DTYPE_MAP: dict[torch.dtype, tuple[int, str]] = {
     torch.float16: (1, "<f2"),
 }
 
-_CHECKPOINT_LAYER_RE = re.compile(r"^(?:language_model\.)?model\.layers\.(\d+)\.(.+)$")
+_CHECKPOINT_LAYER_RE = re.compile(
+    r"^(?:"
+    r"model\.language_model\.layers"
+    r"|language_model\.model\.layers"
+    r"|language_model\.layers"
+    r"|model\.layers"
+    r"|layers"
+    r"|transformer\.(?:h|blocks)"
+    r"|gpt_neox\.layers"
+    r"|model\.decoder\.layers"
+    r"|backbone\.layers"
+    r")\.(\d+)\.(.+)$"
+)
 _CHECKPOINT_SUBMODULE_TO_GGUF: dict[str, str] = {
+    # Standard self-attention (Llama, Qwen2/3/3.5/4, Gemma2/3/4, Mistral, DeepSeek, Phi3, Muse-Glimmer, etc.)
     "self_attn.q_proj": "attn_q.weight",
     "self_attn.k_proj": "attn_k.weight",
     "self_attn.v_proj": "attn_v.weight",
     "self_attn.o_proj": "attn_output.weight",
+    "self_attn.out_proj": "attn_output.weight",
+    "self_attn.dense": "attn_output.weight",
+    "self_attn.qkv_proj": "attn_qkv.weight",
+    "self_attn.q_a_proj": "attn_q_a.weight",
+    "self_attn.kv_a_proj_with_mqa": "attn_kv_a_mqa.weight",
+    # Alternate attention container names (Mistral/Llama native, Falcon, GPT-NeoX)
+    "attention.wq": "attn_q.weight",
+    "attention.wk": "attn_k.weight",
+    "attention.wv": "attn_v.weight",
+    "attention.wo": "attn_output.weight",
+    "attention.o_proj": "attn_output.weight",
+    "attention.out_proj": "attn_output.weight",
+    "attention.dense": "attn_output.weight",
+    "attention.query_key_value": "attn_qkv.weight",
+    "self_attention.dense": "attn_output.weight",
+    "self_attention.query_key_value": "attn_qkv.weight",
+    # Hybrid linear-attention / SSM / shortconv layers (Qwen3-Next, Qwen3.5, Qwen4, LFM2, Mamba)
+    "linear_attn.out_proj": "ssm_out.weight",
+    "linear_attn.in_proj_qkv": "attn_qkv.weight",
+    "mixer.out_proj": "ssm_out.weight",
+    "conv.out_proj": "shortconv.out_proj.weight",
+    # Dense MLP / feed-forward projections (standard nn.Linear (out_features, in_features) only;
+    # GPT-2's HF Conv1D `mlp.c_proj` uses reversed (in_features, out_features) layout and is
+    # intentionally omitted so it is rejected rather than emitting swapped LoRA factors)
     "mlp.gate_proj": "ffn_gate.weight",
     "mlp.up_proj": "ffn_up.weight",
     "mlp.down_proj": "ffn_down.weight",
+    "mlp.fc2": "ffn_down.weight",
+    "mlp.dense_4h_to_h": "ffn_down.weight",
+    "feed_forward.w1": "ffn_gate.weight",
+    "feed_forward.w2": "ffn_down.weight",
+    "feed_forward.w3": "ffn_up.weight",
+    "feed_forward.gate_proj": "ffn_gate.weight",
+    "feed_forward.up_proj": "ffn_up.weight",
+    "feed_forward.down_proj": "ffn_down.weight",
+    "ffn.gate_proj": "ffn_gate.weight",
+    "ffn.up_proj": "ffn_up.weight",
+    "ffn.down_proj": "ffn_down.weight",
+    # MoE shared experts (singular & plural, across Qwen/DeepSeek/GLM/Mistral/Granite/LFM2)
     "mlp.shared_expert.gate_proj": "ffn_gate_shexp.weight",
     "mlp.shared_expert.up_proj": "ffn_up_shexp.weight",
     "mlp.shared_expert.down_proj": "ffn_down_shexp.weight",
+    "mlp.shared_experts.gate_proj": "ffn_gate_shexp.weight",
+    "mlp.shared_experts.up_proj": "ffn_up_shexp.weight",
+    "mlp.shared_experts.down_proj": "ffn_down_shexp.weight",
+    "mlp.shared_mlp.gate_proj": "ffn_gate_shexp.weight",
+    "mlp.shared_mlp.up_proj": "ffn_up_shexp.weight",
+    "mlp.shared_mlp.down_proj": "ffn_down_shexp.weight",
+    "shared_mlp.output_linear": "ffn_down_shexp.weight",
+    "feed_forward.shared_expert.gate_proj": "ffn_gate_shexp.weight",
+    "feed_forward.shared_expert.up_proj": "ffn_up_shexp.weight",
+    "feed_forward.shared_expert.down_proj": "ffn_down_shexp.weight",
+    "feed_forward.shared_experts.gate_proj": "ffn_gate_shexp.weight",
+    "feed_forward.shared_experts.up_proj": "ffn_up_shexp.weight",
+    "feed_forward.shared_experts.down_proj": "ffn_down_shexp.weight",
+    "feed_forward.shared_experts.w1": "ffn_gate_shexp.weight",
+    "feed_forward.shared_experts.w2": "ffn_down_shexp.weight",
+    "feed_forward.shared_experts.w3": "ffn_up_shexp.weight",
+    "shared_expert.gate_proj": "ffn_gate_shexp.weight",
+    "shared_expert.up_proj": "ffn_up_shexp.weight",
+    "shared_expert.down_proj": "ffn_down_shexp.weight",
+    "shared_experts.gate_proj": "ffn_gate_shexp.weight",
+    "shared_experts.up_proj": "ffn_up_shexp.weight",
+    "shared_experts.down_proj": "ffn_down_shexp.weight",
+    "shared_experts.w1": "ffn_gate_shexp.weight",
+    "shared_experts.w2": "ffn_down_shexp.weight",
+    "shared_experts.w3": "ffn_up_shexp.weight",
+    # MoE fused routed experts
     "mlp.experts.gate_proj": "ffn_gate_exps.weight",
     "mlp.experts.up_proj": "ffn_up_exps.weight",
     "mlp.experts.down_proj": "ffn_down_exps.weight",
+    "experts.gate_proj": "ffn_gate_exps.weight",
+    "experts.up_proj": "ffn_up_exps.weight",
+    "experts.down_proj": "ffn_down_exps.weight",
+    "feed_forward.experts.gate_proj": "ffn_gate_exps.weight",
+    "feed_forward.experts.up_proj": "ffn_up_exps.weight",
+    "feed_forward.experts.down_proj": "ffn_down_exps.weight",
+    "feed_forward.experts.w1": "ffn_gate_exps.weight",
+    "feed_forward.experts.w2": "ffn_down_exps.weight",
+    "feed_forward.experts.w3": "ffn_up_exps.weight",
     "block_sparse_moe.experts.gate_proj": "ffn_gate_exps.weight",
     "block_sparse_moe.experts.up_proj": "ffn_up_exps.weight",
     "block_sparse_moe.experts.down_proj": "ffn_down_exps.weight",
+    "block_sparse_moe.experts.w1": "ffn_gate_exps.weight",
+    "block_sparse_moe.experts.w2": "ffn_down_exps.weight",
+    "block_sparse_moe.experts.w3": "ffn_up_exps.weight",
+    "block_sparse_moe.output_linear": "ffn_down_exps.weight",
 }
 _CHECKPOINT_TOP_TO_GGUF: dict[str, str] = {
     "model.embed_tokens": "token_embd.weight",
+    "model.language_model.embed_tokens": "token_embd.weight",
+    "language_model.model.embed_tokens": "token_embd.weight",
+    "language_model.embed_tokens": "token_embd.weight",
+    "transformer.wte": "token_embd.weight",
+    "gpt_neox.embed_in": "token_embd.weight",
     "lm_head": "output.weight",
+    "language_model.lm_head": "output.weight",
+    "embed_out": "output.weight",
     "model.norm": "output_norm.weight",
+    "model.language_model.norm": "output_norm.weight",
+    "language_model.model.norm": "output_norm.weight",
+    "language_model.norm": "output_norm.weight",
+    "transformer.ln_f": "output_norm.weight",
+    "gpt_neox.final_layer_norm": "output_norm.weight",
 }
 
 

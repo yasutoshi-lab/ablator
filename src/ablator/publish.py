@@ -1583,9 +1583,19 @@ def _gguf_export_event_status(
     return events[gguf_at], None
 
 
-def _lookup_gguf_level_entry(levels_map: dict[str, Any], gguf_file: Path, level_key: str) -> tuple[str | None, dict | None]:
+def _lookup_gguf_level_entry(
+    levels_map: dict[str, Any],
+    gguf_file: Path,
+    level_key: str,
+    *,
+    source_entry: dict[str, Any] | None = None,
+) -> tuple[str | None, dict | None]:
     """Resolve the recheck level entry in `gguf_recheck.json` corresponding to an uploaded `.gguf` file."""
     if level_key == "source":
+        if isinstance(source_entry, dict):
+            return "source", source_entry
+        if isinstance(levels_map.get("source"), dict):
+            return "source", levels_map["source"]
         if isinstance(levels_map.get("f16"), dict):
             return "f16", levels_map["f16"]
     elif isinstance(levels_map.get(level_key), dict):
@@ -1656,6 +1666,7 @@ def gguf_recheck_gate(run_dir: Path, manifest: dict, arm: str | None = None) -> 
                 "path": str(recheck_path), "passed": False, "could_not_read": True}
 
     levels_map = data["levels"]
+    source_entry = data.get("source") if isinstance(data.get("source"), dict) else None
     recovery_map = data.get("recovery") if isinstance(data.get("recovery"), dict) else {}
     present = artifact_on_disk(run_dir)
     crit = criteria(manifest, arm, present)
@@ -1692,7 +1703,9 @@ def gguf_recheck_gate(run_dir: Path, manifest: dict, arm: str | None = None) -> 
 
     for gguf_file in gguf_files:
         lvl = level_name(gguf_file)
-        matched_key, entry = _lookup_gguf_level_entry(levels_map, gguf_file, lvl)
+        matched_key, entry = _lookup_gguf_level_entry(
+            levels_map, gguf_file, lvl, source_entry=source_entry
+        )
         display_key = matched_key or ("f16" if lvl == "source" else lvl)
         if not isinstance(entry, dict):
             unreadable_levels.append(display_key)

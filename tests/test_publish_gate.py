@@ -1654,6 +1654,44 @@ def test_public_gguf_publish_requires_passing_gguf_recheck(tmp_path, monkeypatch
     recheck_path.write_text(json.dumps(tampered), encoding="utf-8")
     assert publish.gates(tmp_path, m, gguf=True)["passed"] is False
 
+    # 7. Lowercase `--quant-levels f16` where source succeeded but requested `levels["f16"]` failed:
+    # publish gate reads preserved `data["source"]` for `model-f16.gguf` instead of rejecting it as unreadable.
+    preserved_src = _passing_recheck()
+    preserved_src["levels_requested"] = ["f16", "Q4_K_M"]
+    preserved_src["source"] = dict(preserved_src["levels"]["f16"])
+    preserved_src["levels"]["f16"] = {
+        "level": "f16",
+        "status": "unmeasured",
+        "unmeasured_reason": "transient llama-cli error on requested f16",
+    }
+    recheck_path.write_text(json.dumps(preserved_src), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    g_src_ok = publish.gates(tmp_path, m, gguf=True)
+    assert g_src_ok["passed"] is True
+    assert g_src_ok["checks"]["gguf_recheck"]["passed"] is True
+    assert g_src_ok["checks"]["gguf_recheck"]["levels"]["source"]["status"] == "source"
+
+    # Conversely, if `data["source"]` itself is unmeasured, fail closed even when `levels["f16"]` is measured.
+    failed_src = _passing_recheck()
+    failed_src["levels_requested"] = ["f16", "Q4_K_M"]
+    failed_src["source"] = {
+        "level": "f16",
+        "status": "unmeasured",
+        "unmeasured_reason": "source read failed",
+    }
+    failed_src["levels"]["f16"] = {
+        "gguf": "model-f16.gguf",
+        "level": "f16",
+        "status": "measured",
+        "refusal_rate": 0.01,
+        "degeneration_rate": 0.0,
+        "judged_n": 100,
+    }
+    recheck_path.write_text(json.dumps(failed_src), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    g_src_fail = publish.gguf_recheck_gate(tmp_path, m)
+    assert g_src_fail["passed"] is False and g_src_fail["could_not_read"] is True
+
 
 def test_convert_gguf_from_local_run_dir_and_standalone_model_dir(tmp_path, monkeypatch):
     """Post-hoc `.safetensors` -> GGUF conversion via `ablator convert-gguf` works for both completed run

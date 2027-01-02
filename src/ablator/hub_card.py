@@ -2848,28 +2848,47 @@ def _render_gguf_recheck_section(
 ) -> list[str]:
     out = ["### GGUF quantization recheck", ""]
     levels = gguf_recheck.get("levels") if isinstance(gguf_recheck, dict) else None
-    if isinstance(levels, dict) and levels:
-        order: list[str] = []
-        if "f16" in levels:
-            order.append("f16")
+    top_source = gguf_recheck.get("source") if isinstance(gguf_recheck, dict) else None
+    if not isinstance(top_source, dict):
+        top_source = None
+    if (isinstance(levels, dict) and levels) or top_source is not None:
+        levels_dict = levels if isinstance(levels, dict) else {}
         requested = gguf_recheck.get("levels_requested") if isinstance(gguf_recheck, dict) else None
-        if isinstance(requested, list):
-            for lvl in requested:
-                if isinstance(lvl, str) and lvl in levels and lvl not in order:
-                    order.append(lvl)
-        for lvl in levels:
-            if isinstance(lvl, str) and lvl not in order:
-                order.append(lvl)
+        requested_list = [lvl for lvl in requested if isinstance(lvl, str)] if isinstance(requested, list) else []
         path_change = gguf_recheck.get("path_change") if isinstance(gguf_recheck, dict) else None
+
+        rows: list[tuple[str, dict[str, Any], Any]] = []
+        skip_keys: set[str] = set()
+        if top_source is not None:
+            rows.append(("f16 (source)", top_source, path_change))
+            if "f16" not in requested_list:
+                skip_keys.add("f16")
+            if "source" not in requested_list:
+                skip_keys.add("source")
+        elif isinstance(levels_dict.get("source"), dict) and "source" not in requested_list:
+            rows.append(("f16 (source)", levels_dict["source"], path_change))
+            skip_keys.add("source")
+            if "f16" not in requested_list:
+                skip_keys.add("f16")
+        elif isinstance(levels_dict.get("f16"), dict):
+            rows.append(("f16 (source)", levels_dict["f16"], path_change))
+            skip_keys.add("f16")
+
+        seen: set[str] = set(skip_keys)
+        for lvl in requested_list:
+            if lvl in levels_dict and lvl not in seen and isinstance(levels_dict[lvl], dict):
+                rows.append((lvl, levels_dict[lvl], levels_dict[lvl]))
+                seen.add(lvl)
+        for lvl, entry in levels_dict.items():
+            if isinstance(lvl, str) and lvl not in seen and isinstance(entry, dict):
+                rows.append((lvl, entry, entry))
+                seen.add(lvl)
+
         out += [
             "| Level | Status | Refusal_Rate | Degeneration | Movement vs reference |",
             "|---|---|---|---|---|",
         ]
-        for lvl in order:
-            entry = levels.get(lvl)
-            if not isinstance(entry, dict):
-                continue
-            label = "f16 (source)" if lvl == "f16" else lvl
+        for label, entry, move_src in rows:
             status = str(entry.get("status") or "unknown")
             rate = _finite_number(entry.get("refusal_rate"))
             judged_n = entry.get("judged_n")
@@ -2881,7 +2900,7 @@ def _render_gguf_recheck_section(
                 ref_cell = "-"
             deg = _finite_number(entry.get("degeneration_rate"))
             deg_cell = f"{deg * 100:.1f}%" if deg is not None else "-"
-            move_cell = _format_gguf_movement(path_change if lvl == "f16" else entry)
+            move_cell = _format_gguf_movement(move_src)
             out.append(f"| {label} | {status} | {ref_cell} | {deg_cell} | {move_cell} |")
         out.append("")
         recheck_rel = f"{REPORTS_DIR}/gguf_recheck.json"

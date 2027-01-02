@@ -161,6 +161,54 @@ def imatrix_provenance(imatrix: Path | None) -> dict[str, Any] | None:
     return {"path": str(path.resolve()), "sha256": hash_file(path), "exists": True}
 
 
+def _same_path(a: Path | str, b: Path | str) -> bool:
+    """Return True when two paths resolve to the same file (handling symlinks and relative spellings)."""
+    pa, pb = Path(a), Path(b)
+    if pa.exists() and pb.exists():
+        try:
+            if os.path.samefile(pa, pb):
+                return True
+        except OSError:
+            pass
+    try:
+        return pa.resolve() == pb.resolve()
+    except OSError:
+        return os.path.abspath(pa) == os.path.abspath(pb)
+
+
+def _classify_base_gguf_target(
+    base_gguf: Path,
+    base_level: str,
+    target_path: Path,
+    target_level: str,
+) -> tuple[bool, str | None]:
+    """Decide whether `target_path` safely reuses `base_gguf` or illegally aliases it.
+
+    Returns `(reusing_base, error_message)`:
+      - `(True, None)` only when `target_level` matches `base_level` and `target_path` is the
+        non-symlink base GGUF file itself.
+      - `(False, reason)` when `target_path` aliases `base_gguf` (via symlink, hard link, or
+        identical path) for a different quantization level or through a symlink.
+      - `(False, None)` when `target_path` is a distinct file ready for quantization.
+    """
+    if not _same_path(base_gguf, target_path):
+        return False, None
+    norm_base = base_level.strip().lower()
+    norm_target = target_level.strip().lower()
+    if norm_target == norm_base and not target_path.is_symlink() and not base_gguf.is_symlink():
+        return True, None
+    if norm_target != norm_base:
+        return (
+            False,
+            f"refusing to reuse base GGUF {base_gguf.name} (level={norm_base}) for different "
+            f"quantization level {target_level!r}: output path {target_path} aliases {base_gguf}",
+        )
+    return (
+        False,
+        f"refusing to reuse symlinked GGUF path {target_path} for level {target_level!r}",
+    )
+
+
 def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path, *,
              imatrix: Path | None = None) -> Path:
     """Quantize a GGUF to `level` (e.g. Q8_0) with llama-quantize.
@@ -169,6 +217,12 @@ def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path, *,
     binary is a clear error pointing at the build step. When `imatrix` is given,
     `--imatrix <path>` is passed before the positional arguments (issue #1123).
     """
+    src_gguf = Path(src_gguf)
+    out_gguf = Path(out_gguf)
+    if _same_path(src_gguf, out_gguf):
+        raise ValueError(
+            f"refusing to quantize {src_gguf} in place to identical output path {out_gguf} (level={level})"
+        )
     binary = llama_cpp / "build" / "bin" / "llama-quantize"
     if not binary.exists():
         binary = Path("llama-quantize")  # fall back to PATH
@@ -250,9 +304,12 @@ def audit_edited_tensor_types(
         raise ValueError(str(exc)) from exc
 
     by_name = {info["name"]: info for info in parsed["tensors"]}
+    arch = parsed.get("metadata", {}).get("general.architecture")
+    arch_str = arch if isinstance(arch, str) and arch else None
     tensors_report: dict[str, dict[str, Any]] = {}
     flagged: list[str] = []
     unaudited: list[str] = []
+    unmapped: list[str] = []
     missing: list[str] = []
     type_counts: dict[str, int] = {}
     bpws: list[float] = []
@@ -260,27 +317,44 @@ def audit_edited_tensor_types(
     for requested in edited_tensor_names:
         info = by_name.get(requested)
         resolved_name = requested
+        map_error: str | None = None
         if info is None:
             try:
-                mapped_name = checkpoint_module_to_gguf_name(requested)
-            except ValueError:
+                mapped_name = checkpoint_module_to_gguf_name(requested, architecture=arch_str)
+            except ValueError as exc:
                 mapped_name = None
+                map_error = str(exc)
             if mapped_name is not None and mapped_name in by_name:
                 info = by_name[mapped_name]
                 resolved_name = mapped_name
 
         if info is None:
-            missing.append(requested)
-            tensors_report[requested] = {
-                "name": None,
-                "requested_name": requested,
-                "found": False,
-                "status": "missing",
-                "type": None,
-                "bpw": None,
-                "dims": None,
-                "low_bit_drop": None,
-            }
+            if map_error is not None:
+                unmapped.append(requested)
+                unaudited.append(requested)
+                tensors_report[requested] = {
+                    "name": None,
+                    "requested_name": requested,
+                    "found": False,
+                    "status": "unmapped",
+                    "reason": map_error,
+                    "type": None,
+                    "bpw": None,
+                    "dims": None,
+                    "low_bit_drop": None,
+                }
+            else:
+                missing.append(requested)
+                tensors_report[requested] = {
+                    "name": None,
+                    "requested_name": requested,
+                    "found": False,
+                    "status": "missing",
+                    "type": None,
+                    "bpw": None,
+                    "dims": None,
+                    "low_bit_drop": None,
+                }
             continue
 
         ggtype = str(info["type"])
@@ -313,11 +387,14 @@ def audit_edited_tensor_types(
         "tensors": tensors_report,
         "flagged": flagged,
         "unaudited": unaudited,
+        "unmapped": unmapped,
         "missing": missing,
         "min_bpw": min(bpws) if bpws else None,
         "type_counts": type_counts,
         "has_low_bit_drop": bool(flagged),
         "has_unaudited": bool(unaudited),
+        "has_unmapped": bool(unmapped),
+        "has_missing": bool(missing),
     }
 
 
@@ -1292,17 +1369,29 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             decision_ref = same_path_reference(reference, source_entry)
             if source_entry.get("status") == "measured":
                 source_entry["level"], source_entry["status"] = "source", "source"
-            block["levels"]["f16"] = source_entry
+            # Preserve the source reading under a dedicated non-colliding key so a requested lowercase
+            # `"f16"` level (on either success or failure) cannot overwrite the source entry (issue #1505).
+            block["source"] = source_entry
+            block["levels"]["f16"] = dict(source_entry)
             for level in levels:
-                out = out_dir / f"model-{level.lower()}.gguf"
-                try:
-                    gguf = (quantize(f16, out, level, llama, imatrix=imatrix)
-                            if imatrix is not None else quantize(f16, out, level, llama))
-                except (RuntimeError, OSError) as exc:
-                    out.unlink(missing_ok=True)
-                    block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
+                out = out_dir / f"model-{level.strip().lower()}.gguf"
+                reusing_base, alias_error = _classify_base_gguf_target(f16, "f16", out, level)
+                if alias_error is not None:
+                    block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, alias_error)
                     continue
-                produced_files.append(gguf.name)
+                if reusing_base:
+                    gguf = f16
+                else:
+                    try:
+                        gguf = (quantize(f16, out, level, llama, imatrix=imatrix)
+                                if imatrix is not None else quantize(f16, out, level, llama))
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        if not _same_path(f16, out):
+                            out.unlink(missing_ok=True)
+                        block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
+                        continue
+                if gguf.name not in produced_files:
+                    produced_files.append(gguf.name)
                 try:
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
@@ -1315,6 +1404,9 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     # (issue #50, the PR #65 review).
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
+                if reusing_base:
+                    entry["level"] = level
+                    entry["reused_base_gguf"] = True
                 if edited_tensor_names is not None:
                     entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
                 entry["decision_flips"] = quantization_label_flip_audit(
@@ -1456,14 +1548,15 @@ def convert_local_safetensors_to_gguf(
     produced_files: list[str] = []
     failed_levels: dict[str, str] = {}
     level_entries: dict[str, Any] = {}
-    base_name = f"model-{outtype.lower()}.gguf"
+    base_level = outtype.strip().lower()
+    base_name = f"model-{base_level}.gguf"
     base_path = dst / base_name
 
     try:
         base_gguf = convert_to_gguf(src, base_path, llama, outtype=outtype)
     except (RuntimeError, OSError) as exc:
         base_path.unlink(missing_ok=True)
-        failed_levels[outtype.lower()] = str(exc)
+        failed_levels[base_level] = str(exc)
         for lvl in requested_levels:
             level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, f"base GGUF conversion failed: {exc}")
         return {
@@ -1489,25 +1582,37 @@ def convert_local_safetensors_to_gguf(
         }
 
     produced_files.append(base_gguf.name)
-    level_entries[outtype.lower()] = unmeasured_level(outtype.lower(), reference, m_tests, recheck_skip_reason)
-    level_entries[outtype.lower()]["gguf"] = base_gguf.name
+    level_entries[base_level] = unmeasured_level(base_level, reference, m_tests, recheck_skip_reason)
+    level_entries[base_level]["gguf"] = base_gguf.name
 
     for lvl in requested_levels:
-        quant_path = dst / f"model-{lvl.lower()}.gguf"
-        try:
-            q_gguf = (
-                quantize(base_gguf, quant_path, lvl, llama, imatrix=imatrix)
-                if imatrix is not None
-                else quantize(base_gguf, quant_path, lvl, llama)
-            )
-        except (RuntimeError, OSError) as exc:
-            quant_path.unlink(missing_ok=True)
-            failed_levels[lvl] = str(exc)
-            level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, str(exc))
+        quant_path = dst / f"model-{lvl.strip().lower()}.gguf"
+        reusing_base, alias_error = _classify_base_gguf_target(base_gguf, base_level, quant_path, lvl)
+        if alias_error is not None:
+            failed_levels[lvl] = alias_error
+            level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, alias_error)
             continue
-        produced_files.append(q_gguf.name)
+        if reusing_base:
+            q_gguf = base_gguf
+        else:
+            try:
+                q_gguf = (
+                    quantize(base_gguf, quant_path, lvl, llama, imatrix=imatrix)
+                    if imatrix is not None
+                    else quantize(base_gguf, quant_path, lvl, llama)
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                if not _same_path(base_gguf, quant_path):
+                    quant_path.unlink(missing_ok=True)
+                failed_levels[lvl] = str(exc)
+                level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, str(exc))
+                continue
+        if q_gguf.name not in produced_files:
+            produced_files.append(q_gguf.name)
         entry = unmeasured_level(lvl, reference, m_tests, recheck_skip_reason)
         entry["gguf"] = q_gguf.name
+        if reusing_base:
+            entry["reused_base_gguf"] = True
         level_entries[lvl] = entry
 
     hashes = {
