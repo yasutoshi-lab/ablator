@@ -70,7 +70,6 @@ from ..shard_export import (
     gain_name,
     is_bias,
     kind_of,
-    per_expert_output_leaf,
     shard_map,
 )
 
@@ -223,47 +222,54 @@ def _resolve_post_norm_metric_options(
     )
 
 
-def _post_norm_metric_diagonal(
+def _post_norm_metric_diagonals(
     gamma: torch.Tensor,
     *,
     post_norm_mode: str = DEFAULT_POSTNORM_MODE,
     post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
     post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
-) -> torch.Tensor | None:
-    """Compute the diagonal metric ``T`` (1D CPU float64) matching ``edit/weights.py`` post-norm projection.
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Compute diagonal metrics ``(base_metric, delta_metric)`` (1D CPU float64) matching ``edit/weights.py``.
+
+    For post-norm edits ``W' = W - alpha * A (R D W)`` with ``D = diag(gamma)`` and ``Delta = W' - W``:
 
     - ``'ridge'`` (default, #1402): ``delta = max(ridge_factor * rms(gamma), max|gamma| / max_condition)``,
-      ``T = sqrt(gamma^2 + delta^2)``. In this metric, the ridge oblique update
-      ``W' = W - alpha * A (R D W)`` becomes an exact orthogonal projection ``T W' = (I - alpha Q Q^T)(T W)``.
-    - ``'exact'``: ``T = gamma`` (legacy exact ``D = diag(gamma)``).
-    - ``'clip'``: sign-preserving ``gamma`` floored at ``max(GAIN_FLOOR, max|gamma| / max_condition)``.
-    - ``'none'``: returns ``None`` (identity metric, unscaled).
+      ``T = sqrt(gamma^2 + delta^2)`` (or ``gamma`` when ``delta == 0``). Returns ``(T, T)`` so
+      ``T Delta = -alpha Q Q^T (T W)`` is an exact orthogonal projection.
+    - ``'exact'``: returns ``(gamma, gamma)`` (legacy exact ``D = diag(gamma)``).
+    - ``'clip'``: left factor divides by sign-preserving ``g_clipped`` floored at
+      ``max(GAIN_FLOOR, max|gamma| / max_condition)`` while right factor multiplies by original ``gamma``,
+      giving ``Delta = -alpha D_clip^{-1} R^T (R D W)``. Returns ``(gamma, g_clipped)`` so
+      ``D_clip Delta = -alpha R^T R (D W)`` is an exact orthogonal projection for all ranks ``k >= 1``.
+    - ``'none'``: returns ``(None, None)`` (identity metric, unscaled).
     """
     mode, ridge_factor, max_cond = _resolve_post_norm_metric_options(
         post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
     )
     if mode == "none":
-        return None
+        return None, None
     g = gamma.detach().cpu().to(dtype=torch.float64).reshape(-1)
     if not bool(torch.isfinite(g).all().item()):
         raise ValueError("gamma contains non-finite values")
     if mode == "exact":
-        return g
+        return g, g
     abs_g = g.abs()
     largest = float(abs_g.max().item()) if abs_g.numel() else 0.0
     if mode == "clip":
         cond_cap = max_cond if max_cond is not None else float(GAIN_CONDITION_LIMIT)
         g_floor = max(GAIN_FLOOR, largest / cond_cap) if largest >= GAIN_FLOOR else GAIN_FLOOR
         sign = torch.where(g < 0, -torch.ones_like(g), torch.ones_like(g))
-        return torch.where(abs_g < g_floor, sign * g_floor, g)
+        g_clipped = torch.where(abs_g < g_floor, sign * g_floor, g)
+        return g, g_clipped
     # ridge
     rms = float(torch.sqrt((g * g).mean()).item()) if g.numel() else 0.0
     delta_ridge = ridge_factor * rms
     delta_cond = (largest / max_cond) if max_cond is not None else 0.0
     delta = max(delta_ridge, delta_cond)
     if delta > 0.0:
-        return torch.sqrt(g * g + delta * delta)
-    return g
+        t_metric = torch.sqrt(g * g + delta * delta)
+        return t_metric, t_metric
+    return g, g
 
 
 def compute_matrix_projection_residual(
@@ -290,10 +296,10 @@ def compute_matrix_projection_residual(
     gamma:
         Optional 1D gain vector:
         - When ``side="out"`` (length ``m``): post-norm output gain for post-norm architectures
-          (Gemma-2/3/4, OLMo-2/3, EXAONE-4, GLM-4). Evaluated in the diagonal metric ``T``
-          matching ``post_norm_mode``: ``T = diag(sqrt(gamma^2 + delta^2))`` for ``"ridge"``
-          (default, #1402), ``T = diag(gamma)`` for ``"exact"``, clipped gain for ``"clip"``,
-          or identity for ``"none"``.
+          (Gemma-2/3/4, OLMo-2/3, EXAONE-4, GLM-4). Evaluated in the diagonal metric(s) matching
+          ``post_norm_mode``: ``(T, T)`` with ``T = diag(sqrt(gamma^2 + delta^2))`` for ``"ridge"``
+          (default, #1402), ``(D, D)`` for ``"exact"``, ``(D, D_clip)`` for ``"clip"`` (scaling
+          ``W_base`` by ``D`` and ``W_edited - W_base`` by ``D_clip``), or identity for ``"none"``.
         - When ``side="in"`` (length ``n``): input-side RMSNorm gain (``input_layernorm``) for
           ``out+v`` / ``out+qkv`` column projections ``W' = W - alpha W D_g R^T R D_g^{-1}``,
           evaluated on transposed weights in the exact basis ``(D_g W^T, D_g (W')^T)`` (#1516).
@@ -326,6 +332,7 @@ def compute_matrix_projection_residual(
         w1 = w1.T.contiguous()
     m, n = int(w0.shape[0]), int(w0.shape[1])
 
+    raw_delta = w1 - w0
     post_norm_applied = False
     input_gain_applied = False
     applied_post_norm_mode: str | None = None
@@ -338,24 +345,27 @@ def compute_matrix_projection_residual(
             if not bool(torch.isfinite(g_raw).all().item()):
                 raise ValueError("input gamma contains non-finite values")
             w0 = w0 * g_raw.unsqueeze(1)
-            w1 = w1 * g_raw.unsqueeze(1)
+            delta = raw_delta * g_raw.unsqueeze(1)
             input_gain_applied = True
         else:
             mode_resolved, _, _ = _resolve_post_norm_metric_options(
                 post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
             )
-            metric = _post_norm_metric_diagonal(
+            base_metric, delta_metric = _post_norm_metric_diagonals(
                 g_raw,
                 post_norm_mode=post_norm_mode,
                 post_norm_ridge_factor=post_norm_ridge_factor,
                 post_norm_max_condition=post_norm_max_condition,
             )
-            if metric is not None:
-                w0 = w0 * metric.unsqueeze(1)
-                w1 = w1 * metric.unsqueeze(1)
+            if base_metric is not None and delta_metric is not None:
+                w0 = w0 * base_metric.unsqueeze(1)
+                delta = raw_delta * delta_metric.unsqueeze(1)
                 post_norm_applied = True
                 applied_post_norm_mode = mode_resolved
-    delta = w1 - w0
+            else:
+                delta = raw_delta
+    else:
+        delta = raw_delta
 
     base_norm = float(torch.linalg.norm(w0, ord="fro").item())
     delta_norm = float(torch.linalg.norm(delta, ord="fro").item())
@@ -770,18 +780,18 @@ def evaluate_checkpoints_projection_residual(
                             gamma_vec = _load_input_gain(name)
                             if gamma_vec is not None and (w_base.dim() != 2 or int(gamma_vec.numel()) != int(w_base.shape[1])):
                                 gamma_vec = None
-                            metric_vec = gamma_vec
+                            delta_metric_vec = gamma_vec
                         else:
                             gamma_vec = _load_postnorm_gamma(name, kind)
-                            metric_vec = (
-                                _post_norm_metric_diagonal(
+                            _, delta_metric_vec = (
+                                _post_norm_metric_diagonals(
                                     gamma_vec,
                                     post_norm_mode=post_norm_mode,
                                     post_norm_ridge_factor=post_norm_ridge_factor,
                                     post_norm_max_condition=post_norm_max_condition,
                                 )
                                 if gamma_vec is not None
-                                else None
+                                else (None, None)
                             )
 
                         if w_base.dim() == 2:
@@ -803,8 +813,8 @@ def evaluate_checkpoints_projection_residual(
                                 )
                                 if eval_side == "in":
                                     heal_diff = heal_diff.T.contiguous()
-                                if metric_vec is not None and int(metric_vec.numel()) == int(heal_diff.shape[0]):
-                                    heal_diff = heal_diff * metric_vec.unsqueeze(1)
+                                if delta_metric_vec is not None and int(delta_metric_vec.numel()) == int(heal_diff.shape[0]):
+                                    heal_diff = heal_diff * delta_metric_vec.unsqueeze(1)
                                 rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                             base_dtypes_seen.add(rec["base_dtype"])
                             edited_dtypes_seen.add(rec["edited_dtype"])
@@ -886,8 +896,8 @@ def evaluate_checkpoints_projection_residual(
                                         we_slice.detach().cpu().to(dtype=torch.float64)
                                         - wr_slice.detach().cpu().to(dtype=torch.float64)
                                     )
-                                    if metric_vec is not None and int(metric_vec.numel()) == int(heal_diff.shape[0]):
-                                        heal_diff = heal_diff * metric_vec.unsqueeze(1)
+                                    if delta_metric_vec is not None and int(delta_metric_vec.numel()) == int(heal_diff.shape[0]):
+                                        heal_diff = heal_diff * delta_metric_vec.unsqueeze(1)
                                     rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                                 base_dtypes_seen.add(rec["base_dtype"])
                                 edited_dtypes_seen.add(rec["edited_dtype"])

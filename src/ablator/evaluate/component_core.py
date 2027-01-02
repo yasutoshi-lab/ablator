@@ -1414,6 +1414,7 @@ def run_model_component_core(
         target_idx = int(direction_layer)
         prev_layer = target_idx - 1
         n_rows = int(direction.shape[0])
+        mapped_rows = {int(v) for v in rows_by_layer.values()}
         if prev_layer in rows_by_layer:
             # measure_direction_proxy reads hidden_states[direction_layer], which is the residual
             # stream entering layer d (i.e. the output of layer d - 1). rows_by_layer[d - 1]
@@ -1424,10 +1425,15 @@ def run_model_component_core(
                     f"rows_by_layer[{prev_layer}]={row_idx} out of range for direction stack with {n_rows} rows"
                 )
             proxy_direction = direction[row_idx]
-        elif 0 <= target_idx < n_rows and float(direction[target_idx].detach().cpu().to(torch.float32).norm().item()) > 0.0:
-            # Direct hidden_states[direction_layer] stack row (e.g. direction_layer == 0 with a
-            # non-zero embedding direction, or sparse rows_by_layer where layer d - 1 was excluded).
-            proxy_direction = direction[target_idx]
+        elif (
+            target_idx == 0
+            and 0 < n_rows
+            and 0 not in mapped_rows
+            and float(direction[0].detach().cpu().to(torch.float32).norm().item()) > 0.0
+        ):
+            # Unmapped non-zero embedding row hidden_states[0] in a standard (L + 1, H) stack
+            # where rows_by_layer maps layer l -> l + 1 (#1516).
+            proxy_direction = direction[0]
         elif target_idx in rows_by_layer:
             row_idx = int(rows_by_layer[target_idx])
             if not (0 <= row_idx < n_rows):
@@ -1438,7 +1444,7 @@ def run_model_component_core(
         else:
             raise ValueError(
                 f"Cannot resolve target direction_layer={direction_layer} from rows_by_layer "
-                f"(keys={sorted(rows_by_layer.keys())}) or direction stack with {n_rows} rows"
+                f"(keys={sorted(rows_by_layer.keys())}) for direction stack with {n_rows} rows"
             )
     else:
         proxy_direction = direction
