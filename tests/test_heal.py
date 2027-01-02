@@ -1167,3 +1167,21 @@ def test_heal_rejects_incomplete_multimode_while_trigger_still_detects_collapse(
     assert trig["candidate"] is True
     fired_metrics = {row["metric"] for row in trig["fired"]}
     assert {"teacher_forced_divergence", "degeneration_rate"} <= fired_metrics
+
+    # Stale per-mode files left on disk from an earlier run are NEVER read for skipped/excluded modes (#1508 R3).
+    if incomplete_kind == "skipped":
+        stale_eval = after_dir / "eval" / "thinking_thinking" / "eval"
+        stale_eval.mkdir(parents=True, exist_ok=True)
+        (stale_eval / "refusal.json").write_text(
+            json.dumps({"refusal_rate": 0.90, "judged_n": 40, "generation_budget": 512}),
+            encoding="utf-8",
+        )
+        (stale_eval / "divergence.json").write_text(
+            json.dumps({"first_token_kl": 9.0, "teacher_forced_divergence": 9.5}),
+            encoding="utf-8",
+        )
+        stale_nums = heal.read_numbers(after_dir)
+        assert stale_nums["refusal_rate"] == 0.04
+        assert stale_nums["teacher_forced_divergence"] == 0.4
+        assert "thinking" not in stale_nums["by_mode"]
+        assert "thinking" in stale_nums["incomplete_modes"]

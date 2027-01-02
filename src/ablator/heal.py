@@ -2634,45 +2634,9 @@ def _requested_multimode_names(
     mm: Mapping[str, Any] | None,
 ) -> list[str]:
     """Collect every requested mode in deterministic order, including missing or skipped modes (issue #1508)."""
-    names: list[str] = []
+    from .evaluate.thinking_modes import multimode_requested_mode_names
 
-    def _add(val: Any) -> None:
-        if isinstance(val, str):
-            s = val.strip()
-            if s and s not in names:
-                names.append(s)
-
-    def _add_seq(seq: Any) -> None:
-        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
-            for item in seq:
-                _add(item)
-
-    for payload in (raw, mm):
-        if not isinstance(payload, Mapping):
-            continue
-        _add_seq(payload.get("mode_names"))
-        plan = payload.get("multi_mode")
-        if isinstance(plan, Mapping):
-            _add_seq(plan.get("mode_names"))
-            plan_modes = plan.get("modes")
-            if isinstance(plan_modes, Sequence) and not isinstance(plan_modes, (str, bytes)):
-                for pm in plan_modes:
-                    if isinstance(pm, Mapping):
-                        _add(pm.get("name"))
-        _add_seq(payload.get("efforts"))
-        gate = payload.get("gate")
-        if isinstance(gate, Mapping):
-            _add_seq(gate.get("skipped_modes"))
-            gate_by_mode = gate.get("by_mode")
-            if isinstance(gate_by_mode, Mapping):
-                for k in gate_by_mode:
-                    _add(k)
-        for map_key in ("modes", "by_effort"):
-            m_map = payload.get(map_key)
-            if isinstance(m_map, Mapping):
-                for k in m_map:
-                    _add(k)
-    return names
+    return multimode_requested_mode_names(raw, mm)
 
 
 def _read_multimode_section(
@@ -2703,19 +2667,30 @@ def _read_multimode_section(
 
 
 def _multimode_divergence_prompt_digests(run_dir: Path) -> list[str] | None:
+    from .evaluate.thinking_modes import multimode_mode_skip_reason
+
     raw, mm = _load_contained_multimode_eval_raw(run_dir)
     if raw is None or mm is None:
         return None
     mode_names = _requested_multimode_names(raw, mm)
     modes_map: Mapping[str, Any] = mm.get("modes") or {}
+    gate: Mapping[str, Any] = (
+        (mm.get("gate") if isinstance(mm.get("gate"), Mapping) else None)
+        or (raw.get("gate") if isinstance(raw.get("gate"), Mapping) else {})
+    )
     if not mode_names:
         return None
     combined: set[str] = set()
     for m in mode_names:
         m_data = modes_map.get(m)
-        if not isinstance(m_data, Mapping):
+        if not isinstance(m_data, Mapping) or multimode_mode_skip_reason(m, m_data, gate) is not None:
             return None
-        if m_data.get("skipped") or m_data.get("thinking_on_skipped"):
+        if (
+            "teacher_forced_divergence" in m_data
+            and m_data["teacher_forced_divergence"] is None
+            and "first_token_kl" in m_data
+            and m_data["first_token_kl"] is None
+        ):
             return None
         div = _read_multimode_section(run_dir, m, m_data, "divergence")
         if not isinstance(div, dict):
@@ -2771,7 +2746,8 @@ def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
         (mm.get("summary") if isinstance(mm, Mapping) and isinstance(mm.get("summary"), Mapping) else None)
         or (raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {})
     )
-    gate_skipped = {str(s) for s in (gate.get("skipped_modes") or []) if isinstance(s, str)}
+    from .evaluate.thinking_modes import _VALID_EVALUATED_MODE_STATUSES, multimode_mode_skip_reason
+
     gate_by_mode = gate.get("by_mode") if isinstance(gate.get("by_mode"), Mapping) else {}
 
     plan_modes_by_name: dict[str, Mapping[str, Any]] = {}
@@ -2802,45 +2778,34 @@ def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
     worst_thinking_deg: float | None = None
 
     for m in requested_modes:
-        m_data = modes_map.get(m)
+        m_data_raw = modes_map.get(m)
+        m_data: Mapping[str, Any] | None = m_data_raw if isinstance(m_data_raw, Mapping) else None
         gate_m = gate_by_mode.get(m) if isinstance(gate_by_mode.get(m), Mapping) else None
-        if not isinstance(m_data, Mapping):
-            if m in gate_skipped or (
-                gate_m is not None and (gate_m.get("skipped") or gate_m.get("verdict") == "skipped")
-            ):
-                skip_why = (gate_m or {}).get("reason") or "mode was skipped"
-                incomplete_modes[m] = str(skip_why) if "skip" in str(skip_why).lower() else f"skipped ({skip_why})"
-            else:
-                incomplete_modes[m] = "mode missing from multimode evaluation"
+        # Check skip / unevaluated / incomplete status strictly from the multimode summary/gate payload
+        # BEFORE reading any per-mode on-disk section files so stale files from an earlier run are never read.
+        skip_reason = multimode_mode_skip_reason(m, m_data, gate)
+        if skip_reason is not None or m_data is None:
+            incomplete_modes[m] = skip_reason or "mode missing from multimode evaluation"
             continue
 
         m_status = str(m_data.get("status") or "").strip().lower()
-        is_skipped = bool(
-            m_data.get("skipped")
-            or m_data.get("thinking_on_skipped")
-            or m in gate_skipped
-            or m_status == "skipped"
-            or (gate_m is not None and (gate_m.get("skipped") or gate_m.get("verdict") == "skipped"))
+        refusal_explicitly_unmeasured = (
+            "refusal_rate" in m_data
+            and m_data["refusal_rate"] is None
+            and m_data.get("judged_n") in (None, 0)
         )
-        if is_skipped:
-            skip_why = (
-                m_data.get("reason")
-                or m_data.get("skip_reason")
-                or m_data.get("thinking_on_skip_reason")
-                or (gate_m or {}).get("reason")
-                or "mode was skipped"
-            )
-            incomplete_modes[m] = str(skip_why) if "skip" in str(skip_why).lower() else f"skipped ({skip_why})"
-            continue
-
-        sub_ref = _read_multimode_section(run_dir, m, m_data, "refusal")
-        sub_div = _read_multimode_section(run_dir, m, m_data, "divergence")
-        sub_ref_unmeasured = (
-            isinstance(sub_ref, Mapping) and str(sub_ref.get("status") or "").strip().lower() == "unmeasured"
+        divergence_explicitly_unmeasured = (
+            "teacher_forced_divergence" in m_data
+            and m_data["teacher_forced_divergence"] is None
+            and "first_token_kl" in m_data
+            and m_data["first_token_kl"] is None
         )
-        sub_div_unmeasured = (
-            isinstance(sub_div, Mapping) and str(sub_div.get("status") or "").strip().lower() == "unmeasured"
-        )
+        sub_ref = None if refusal_explicitly_unmeasured else _read_multimode_section(run_dir, m, m_data, "refusal")
+        sub_div = None if divergence_explicitly_unmeasured else _read_multimode_section(run_dir, m, m_data, "divergence")
+        sub_ref_status = str(sub_ref.get("status") or "").strip().lower() if isinstance(sub_ref, Mapping) else ""
+        sub_div_status = str(sub_div.get("status") or "").strip().lower() if isinstance(sub_div, Mapping) else ""
+        sub_ref_unmeasured = bool(sub_ref_status and sub_ref_status not in _VALID_EVALUATED_MODE_STATUSES)
+        sub_div_unmeasured = bool(sub_div_status and sub_div_status not in _VALID_EVALUATED_MODE_STATUSES)
 
         combined_m: dict[str, Any] = {}
         if isinstance(sub_ref, dict) and not sub_ref_unmeasured:

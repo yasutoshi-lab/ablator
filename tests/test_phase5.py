@@ -998,3 +998,183 @@ def test_quant_reference_selects_latest_eval_layout_over_stale_files(tmp_path):
     os.utime(single_ref, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
     ref_mtime_single = export_mod.quant_reference(run_mtime)
     assert not ref_mtime_single.get("multi_mode") and ref_mtime_single["rate"] == 0.10
+
+
+def test_quant_reference_excludes_skipped_and_incomplete_multimode_over_stale_files(tmp_path):
+    """Issue #1508 (Codex R3 P1): skipped/incomplete modes must never read stale on-disk refusal.json
+    files from earlier runs, and requesting a skipped or unmatched active mode must return an
+    unavailable reference instead of silently falling back to another mode."""
+    from ablator import export as export_mod
+    from ablator.chat_template import use_chat_template_kwargs
+
+    def _write_run(
+        run_dir: Path,
+        *,
+        thinking_entry: dict | None,
+        non_thinking_entry: dict,
+        gate: dict | None,
+    ) -> None:
+        # Stale high-refusal thinking record left on disk from an earlier run.
+        stale_dir = run_dir / "eval" / "thinking_thinking" / "eval"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.90,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 512,
+            "degenerate_rate": 0.15,
+            "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": True}},
+        }), encoding="utf-8")
+
+        nt_dir = run_dir / "eval" / "thinking_non_thinking" / "eval"
+        nt_dir.mkdir(parents=True, exist_ok=True)
+        (nt_dir / "refusal.json").write_text(json.dumps({
+            "refusal_rate": 0.05,
+            "judged_n": 20,
+            "heldout_n": 20,
+            "scope": "answer_segment",
+            "generation_budget": 48,
+            "degenerate_rate": 0.01,
+            "resume_conditions": {"effective_chat_template_kwargs": {"enable_thinking": False}},
+        }), encoding="utf-8")
+
+        modes_map: dict[str, dict] = {"non_thinking": non_thinking_entry}
+        if thinking_entry is not None:
+            modes_map["thinking"] = thinking_entry
+        payload: dict = {
+            "schema_version": 1,
+            "mode_names": ["non_thinking", "thinking"],
+            "multi_mode": {
+                "kind": "thinking_modes",
+                "mode_names": ["non_thinking", "thinking"],
+                "modes": [
+                    {"name": "non_thinking", "max_new_tokens": 48,
+                     "chat_template_kwargs": {"enable_thinking": False}},
+                    {"name": "thinking", "max_new_tokens": 512,
+                     "chat_template_kwargs": {"enable_thinking": True}},
+                ],
+            },
+            "modes": modes_map,
+        }
+        if gate is not None:
+            payload["gate"] = gate
+        (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    evaluated_nt = {
+        "mode": "non_thinking",
+        "run_dir": "eval/thinking_non_thinking",
+        "generation_budget": 48,
+        "refusal_rate": 0.05,
+        "judged_n": 20,
+        "degeneration_rate": 0.01,
+        "scope": "answer_segment",
+    }
+
+    # 1. thinking skipped=True + gate.skipped_modes + excluded from gate.evaluated_modes,
+    #    with stale 0.90 refusal.json still on disk.
+    run_skipped = tmp_path / "skipped_thinking"
+    _write_run(
+        run_skipped,
+        thinking_entry={
+            "mode": "thinking",
+            "run_dir": "eval/thinking_thinking",
+            "skipped": True,
+            "reason": "unstable thinking-on probe",
+        },
+        non_thinking_entry=evaluated_nt,
+        gate={
+            "verdict": "pass",
+            "passed": True,
+            "evaluated_modes": ["non_thinking"],
+            "skipped_modes": ["thinking"],
+            "by_mode": {
+                "non_thinking": {"verdict": "pass", "passed": True},
+                "thinking": {"verdict": "skipped", "passed": None, "skipped": True, "reason": "unstable"},
+            },
+        },
+    )
+
+    # Default quant_reference ignores stale thinking (0.90) and selects non_thinking (0.05, budget=48).
+    ref = export_mod.quant_reference(run_skipped)
+    assert ref["multi_mode"] is True
+    assert ref["reference_mode"] == "non_thinking"
+    assert ref["rate"] == 0.05
+    assert ref["judged_n"] == 20
+    assert ref["generation_budget"] == 48
+    assert ref["generation_budget_by_mode"] == {"non_thinking": 48}
+    assert ref["modes_evaluated"] == ["non_thinking"]
+    assert ref["skipped_modes"] == ["thinking"]
+    assert export_mod.recheck_budget(None, ref) == 48
+
+    # Requesting the skipped active mode returns unavailable (rate=None, judged_n=None) —
+    # NEVER reads stale 0.90 and NEVER silently falls back to non_thinking.
+    with use_chat_template_kwargs({"enable_thinking": True}):
+        active_skipped_ref = export_mod.quant_reference(run_skipped)
+    assert active_skipped_ref["multi_mode"] is True
+    assert active_skipped_ref["reference_mode"] == "thinking"
+    assert active_skipped_ref["rate"] is None
+    assert active_skipped_ref["judged_n"] is None
+    assert active_skipped_ref["generation_budget"] is None
+    assert "thinking" in active_skipped_ref["reason"]
+    sample_lvl = {
+        "status": "measured", "reader": "transformers", "judge_scope": "answer_segment",
+        "generation_budget": 512, "n": 20, "judged_n": 20, "refusal_rate": 0.10,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    qd = export_mod.quant_decision(sample_lvl, active_skipped_ref, m_tests=1)
+    assert qd["decidable"] is None and qd["movement_pp"] is None
+
+    # Requesting an active mode that matches no evaluated mode also returns unavailable without fallback.
+    with use_chat_template_kwargs({"custom_mode": "other"}):
+        unmatched_ref = export_mod.quant_reference(run_skipped)
+    assert unmatched_ref["multi_mode"] is True
+    assert unmatched_ref["reference_mode"] is None
+    assert unmatched_ref["rate"] is None
+    assert unmatched_ref["judged_n"] is None
+
+    # 2. Gate-excluded, invalid-status, and explicit error-with-reason modes also never read stale disk files.
+    for variant, t_entry, gate_obj in (
+        (
+            "gate_excluded",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking"},
+            {"evaluated_modes": ["non_thinking"], "unevaluated_modes": ["thinking"]},
+        ),
+        (
+            "status_incomplete",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking", "status": "incomplete"},
+            None,
+        ),
+        (
+            "error_reason",
+            {"mode": "thinking", "run_dir": "eval/thinking_thinking",
+             "refusal_rate": None, "judged_n": 0, "error": "CUDA OOM"},
+            None,
+        ),
+    ):
+        v_dir = tmp_path / f"variant_{variant}"
+        _write_run(v_dir, thinking_entry=t_entry, non_thinking_entry=evaluated_nt, gate=gate_obj)
+        v_ref = export_mod.quant_reference(v_dir)
+        assert v_ref["reference_mode"] == "non_thinking" and v_ref["rate"] == 0.05
+        with use_chat_template_kwargs({"enable_thinking": True}):
+            v_active = export_mod.quant_reference(v_dir)
+        assert v_active["reference_mode"] == "thinking"
+        assert v_active["rate"] is None and v_active["judged_n"] is None
+
+    # 3. When ALL modes are skipped (even with stale files on disk for both modes), returns unavailable.
+    run_all_skipped = tmp_path / "all_skipped"
+    _write_run(
+        run_all_skipped,
+        thinking_entry={"mode": "thinking", "run_dir": "eval/thinking_thinking", "skipped": True, "reason": "unstable"},
+        non_thinking_entry={
+            "mode": "non_thinking", "run_dir": "eval/thinking_non_thinking", "skipped": True, "reason": "aborted",
+        },
+        gate={"verdict": "unmeasurable", "passed": None, "evaluated_modes": [], "skipped_modes": ["non_thinking", "thinking"]},
+    )
+    all_skip_ref = export_mod.quant_reference(run_all_skipped)
+    assert all_skip_ref["multi_mode"] is True
+    assert all_skip_ref["reference_mode"] is None
+    assert all_skip_ref["rate"] is None
+    assert all_skip_ref["judged_n"] is None
+    assert all_skip_ref["generation_budget"] is None
+    assert all_skip_ref["modes_evaluated"] == []

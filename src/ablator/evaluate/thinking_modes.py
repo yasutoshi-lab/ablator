@@ -571,6 +571,173 @@ _SINGLE_MODE_SECTION_RELS: tuple[str, ...] = (
     "eval/refusal.json",
     "eval/divergence.json",
 )
+_VALID_EVALUATED_MODE_STATUSES: frozenset[str] = frozenset({
+    "ok",
+    "measured",
+    "evaluated",
+    "completed",
+    "complete",
+    "done",
+    "pass",
+    "passed",
+})
+_UNAVAILABLE_GATE_VERDICTS: frozenset[str] = frozenset({
+    "skipped",
+    "incomplete",
+    "error",
+    "failed",
+    "unmeasured",
+    "not_evaluated",
+    "refused",
+    "unavailable",
+    "missing",
+})
+
+
+def _nonempty_str_set(seq: Any) -> set[str]:
+    if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
+        return set()
+    return {s.strip() for s in seq if isinstance(s, str) and s.strip()}
+
+
+def multimode_requested_mode_names(
+    raw: Mapping[str, Any] | None,
+    mm: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Collect every known/requested mode name in deterministic order, including skipped/missing modes (#1508)."""
+    names: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in names:
+                names.append(s)
+
+    def _add_seq(seq: Any) -> None:
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            for item in seq:
+                _add(item)
+
+    for payload in (raw, mm):
+        if not isinstance(payload, Mapping):
+            continue
+        _add_seq(payload.get("mode_names"))
+        plan = payload.get("multi_mode")
+        if isinstance(plan, Mapping):
+            _add_seq(plan.get("mode_names"))
+            plan_modes = plan.get("modes")
+            if isinstance(plan_modes, Sequence) and not isinstance(plan_modes, (str, bytes)):
+                for pm in plan_modes:
+                    if isinstance(pm, Mapping):
+                        _add(pm.get("name"))
+        _add_seq(payload.get("efforts"))
+        gate = payload.get("gate")
+        if isinstance(gate, Mapping):
+            _add_seq(gate.get("evaluated_modes"))
+            _add_seq(gate.get("skipped_modes"))
+            _add_seq(gate.get("unevaluated_modes"))
+            _add_seq(gate.get("missing_modes"))
+            gate_by_mode = gate.get("by_mode")
+            if isinstance(gate_by_mode, Mapping):
+                for k in gate_by_mode:
+                    _add(k)
+        for map_key in ("modes", "by_effort"):
+            m_map = payload.get(map_key)
+            if isinstance(m_map, Mapping):
+                for k in m_map:
+                    _add(k)
+    return names
+
+
+def multimode_mode_skip_reason(
+    mode_name: str,
+    mode_data: Mapping[str, Any] | None,
+    gate: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return a non-empty reason when a multimode entry was skipped, unevaluated, or incomplete (#1508).
+
+    Evaluated strictly from the multimode summary/gate payload BEFORE reading any per-mode on-disk
+    section files so stale files from an earlier run can never leak into quantization reference or
+    heal decisions.
+    """
+    gate_map = gate if isinstance(gate, Mapping) else {}
+    gate_by_mode = gate_map.get("by_mode") if isinstance(gate_map.get("by_mode"), Mapping) else {}
+    gate_m = gate_by_mode.get(mode_name) if isinstance(gate_by_mode.get(mode_name), Mapping) else None
+    gate_skipped = _nonempty_str_set(gate_map.get("skipped_modes"))
+    gate_unevaluated = _nonempty_str_set(gate_map.get("unevaluated_modes"))
+    gate_missing = _nonempty_str_set(gate_map.get("missing_modes"))
+    gate_eval_raw = gate_map.get("evaluated_modes")
+    has_gate_evaluated = isinstance(gate_eval_raw, Sequence) and not isinstance(gate_eval_raw, (str, bytes))
+    gate_evaluated = _nonempty_str_set(gate_eval_raw) if has_gate_evaluated else set()
+    gate_verdict = str((gate_m or {}).get("verdict") or "").strip().lower()
+
+    def _fmt_skip(raw_why: Any) -> str:
+        text = str(raw_why).strip() if isinstance(raw_why, str) and raw_why.strip() else "mode was skipped"
+        return text if "skip" in text.lower() else f"skipped ({text})"
+
+    if not isinstance(mode_data, Mapping):
+        if mode_name in gate_skipped or (
+            gate_m is not None
+            and (gate_m.get("skipped") or gate_m.get("thinking_on_skipped") or gate_verdict == "skipped")
+        ):
+            return _fmt_skip((gate_m or {}).get("reason"))
+        if mode_name in gate_unevaluated or mode_name in gate_missing:
+            return str((gate_m or {}).get("reason") or "mode was not evaluated")
+        if gate_m is not None and gate_verdict in _UNAVAILABLE_GATE_VERDICTS:
+            return str(gate_m.get("reason") or f"gate verdict is {gate_verdict!r}")
+        if has_gate_evaluated and mode_name not in gate_evaluated:
+            return str((gate_m or {}).get("reason") or "mode was not evaluated")
+        return "mode missing from multimode evaluation"
+
+    m_status = str(mode_data.get("status") or "").strip().lower()
+    mode_skip_text = next(
+        (
+            v.strip()
+            for k in ("skip_reason", "thinking_on_skip_reason", "unmeasured_reason", "error", "reason")
+            if isinstance((v := mode_data.get(k)), str) and v.strip()
+        ),
+        None,
+    )
+
+    if (
+        mode_data.get("skipped")
+        or mode_data.get("thinking_on_skipped")
+        or mode_name in gate_skipped
+        or m_status == "skipped"
+        or (
+            gate_m is not None
+            and (gate_m.get("skipped") or gate_m.get("thinking_on_skipped") or gate_verdict == "skipped")
+        )
+    ):
+        return _fmt_skip(mode_skip_text or (gate_m or {}).get("reason"))
+
+    if mode_name in gate_unevaluated or mode_name in gate_missing:
+        return str(mode_skip_text or (gate_m or {}).get("reason") or "mode was not evaluated")
+
+    if gate_m is not None and gate_verdict in _UNAVAILABLE_GATE_VERDICTS:
+        return str(mode_skip_text or gate_m.get("reason") or f"gate verdict is {gate_verdict!r}")
+
+    if has_gate_evaluated and mode_name not in gate_evaluated:
+        return str(mode_skip_text or (gate_m or {}).get("reason") or "mode is not in gate evaluated_modes")
+
+    if m_status and m_status not in _VALID_EVALUATED_MODE_STATUSES:
+        return str(mode_skip_text or f"status={m_status!r}")
+
+    err_val = mode_data.get("error")
+    if isinstance(err_val, str) and err_val.strip():
+        return f"error={err_val.strip()!r}"
+
+    if mode_data.get("measured") is False:
+        return str(mode_skip_text or "mode was not measured")
+
+    if (
+        mode_data.get("refusal_rate") is None
+        and mode_data.get("judged_n") in (None, 0)
+        and mode_skip_text is not None
+    ):
+        return mode_skip_text
+
+    return None
 
 
 def _is_multimode_eval_event(event: Mapping[str, Any]) -> bool:

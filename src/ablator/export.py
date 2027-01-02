@@ -1253,6 +1253,11 @@ def _resolve_multimode_refusal_record(
 
 def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
     from .chat_template import active_chat_template_kwargs
+    from .evaluate.thinking_modes import (
+        _VALID_EVALUATED_MODE_STATUSES,
+        multimode_mode_skip_reason,
+        multimode_requested_mode_names,
+    )
     from .hub_card import normalize_multimode_eval_payload
     from .reasoning_effort import active_reasoning_effort
 
@@ -1264,13 +1269,26 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
             mm_raw = loaded
             mm_rel = rel
             break
+    if mm_raw is None or mm_rel is None:
+        return None
     mm = normalize_multimode_eval_payload(mm_raw)
-    if mm is None or mm_rel is None:
+    all_mode_names = multimode_requested_mode_names(mm_raw, mm)
+    if not all_mode_names:
         return None
 
-    mode_names: list[str] = list(mm.get("mode_names") or [])
-    modes_map: Mapping[str, Any] = mm.get("modes") or {}
-    plan = mm.get("multi_mode") if isinstance(mm.get("multi_mode"), Mapping) else {}
+    modes_map: Mapping[str, Any] = (
+        (mm.get("modes") if isinstance(mm, Mapping) and isinstance(mm.get("modes"), Mapping) else None)
+        or (mm_raw.get("modes") if isinstance(mm_raw.get("modes"), Mapping) else None)
+        or {}
+    )
+    plan: Mapping[str, Any] = (
+        (mm.get("multi_mode") if isinstance(mm, Mapping) and isinstance(mm.get("multi_mode"), Mapping) else None)
+        or (mm_raw.get("multi_mode") if isinstance(mm_raw.get("multi_mode"), Mapping) else {})
+    )
+    gate: Mapping[str, Any] = (
+        (mm.get("gate") if isinstance(mm, Mapping) and isinstance(mm.get("gate"), Mapping) else None)
+        or (mm_raw.get("gate") if isinstance(mm_raw.get("gate"), Mapping) else {})
+    )
     plan_modes_by_name: dict[str, Mapping[str, Any]] = {}
     plan_budgets: dict[str, int] = {}
     for pm in (plan.get("modes") or []) if isinstance(plan, Mapping) else []:
@@ -1280,35 +1298,73 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
             b = _positive_int(pm.get("max_new_tokens"))
             if b is not None:
                 plan_budgets[pm_name] = b
+    raw_effort_budgets = mm_raw.get("budgets_by_effort")
+    if isinstance(raw_effort_budgets, Mapping):
+        for k, v in raw_effort_budgets.items():
+            b = _positive_int(v)
+            if b is not None:
+                plan_budgets.setdefault(str(k), b)
 
     budgets_by_mode: dict[str, int] = {}
-    per_mode: list[dict[str, Any]] = []
+    all_modes: list[dict[str, Any]] = []
 
-    for m in mode_names:
-        m_data = modes_map.get(m)
-        if not isinstance(m_data, Mapping):
-            continue
+    for m in all_mode_names:
+        m_data_raw = modes_map.get(m)
+        m_data: Mapping[str, Any] | None = m_data_raw if isinstance(m_data_raw, Mapping) else None
         plan_mode = plan_modes_by_name.get(m)
-        sub_rec, sub_rel = _resolve_multimode_refusal_record(run_dir, m, m_data)
-        rate_m = _finite_metric_float(sub_rec.get("refusal_rate")) if sub_rec is not None else None
-        if rate_m is None:
-            rate_m = _finite_metric_float(m_data.get("refusal_rate"))
-        jn_raw = (
-            sub_rec.get("judged_n")
-            if (sub_rec is not None and sub_rec.get("judged_n") is not None)
-            else m_data.get("judged_n")
-        )
-        jn_m = int(jn_raw) if isinstance(jn_raw, int) and not isinstance(jn_raw, bool) else None
-        budget_m = (
-            _positive_int(sub_rec.get("generation_budget") if sub_rec is not None else None)
-            or _positive_int(m_data.get("generation_budget"))
-            or plan_budgets.get(m)
-        )
-        if budget_m is not None:
-            budgets_by_mode[m] = budget_m
-        deg_m = _extract_refusal_degeneration_rate(sub_rec)
-        if deg_m is None:
-            deg_m = _extract_refusal_degeneration_rate(m_data)
+        # Check skip / unevaluated / incomplete status strictly from the multimode summary/gate payload
+        # BEFORE reading any per-mode on-disk refusal.json so stale files from an earlier run are never read.
+        skip_reason = multimode_mode_skip_reason(m, m_data, gate)
+
+        sub_rec: dict[str, Any] | None = None
+        sub_rel: str | None = None
+        rate_m: float | None = None
+        jn_m: int | None = None
+        budget_m: int | None = None
+        deg_m: float | None = None
+
+        if skip_reason is None and m_data is not None:
+            refusal_explicitly_unmeasured = (
+                "refusal_rate" in m_data
+                and m_data["refusal_rate"] is None
+                and m_data.get("judged_n") in (None, 0)
+            )
+            if not refusal_explicitly_unmeasured:
+                sub_rec, sub_rel = _resolve_multimode_refusal_record(run_dir, m, m_data)
+            sub_status = (
+                str(sub_rec.get("status") or "").strip().lower()
+                if isinstance(sub_rec, Mapping)
+                else ""
+            )
+            sub_unmeasured = bool(sub_status and sub_status not in _VALID_EVALUATED_MODE_STATUSES)
+            effective_sub = None if sub_unmeasured else sub_rec
+            if sub_unmeasured:
+                sub_rel = None
+
+            if not refusal_explicitly_unmeasured and not sub_unmeasured:
+                rate_m = _finite_metric_float(effective_sub.get("refusal_rate")) if effective_sub is not None else None
+                if rate_m is None and not (effective_sub is not None and "refusal_rate" in effective_sub):
+                    rate_m = _finite_metric_float(m_data.get("refusal_rate"))
+                jn_raw = (
+                    effective_sub.get("judged_n")
+                    if (effective_sub is not None and "judged_n" in effective_sub)
+                    else m_data.get("judged_n")
+                )
+                jn_m = int(jn_raw) if isinstance(jn_raw, int) and not isinstance(jn_raw, bool) else None
+                deg_m = _extract_refusal_degeneration_rate(effective_sub)
+                if deg_m is None and not (
+                    effective_sub is not None
+                    and any(k in effective_sub for k in ("degeneration_rate", "degenerate_rate", "degeneration"))
+                ):
+                    deg_m = _extract_refusal_degeneration_rate(m_data)
+            budget_m = (
+                _positive_int(effective_sub.get("generation_budget") if effective_sub is not None else None)
+                or _positive_int(m_data.get("generation_budget"))
+                or plan_budgets.get(m)
+            )
+            if budget_m is not None:
+                budgets_by_mode[m] = budget_m
+            sub_rec = effective_sub
 
         sub_rc = (
             sub_rec.get("resume_conditions")
@@ -1318,7 +1374,7 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
         effort_m = None
         for cand_eff in (
             sub_rec.get("reasoning_effort") if isinstance(sub_rec, Mapping) else None,
-            m_data.get("reasoning_effort"),
+            m_data.get("reasoning_effort") if m_data is not None else None,
             plan_mode.get("reasoning_effort") if isinstance(plan_mode, Mapping) else None,
             sub_rc.get("reasoning_effort"),
         ):
@@ -1331,7 +1387,7 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
         for cand_ct in (
             sub_rec.get("chat_template_kwargs") if isinstance(sub_rec, Mapping) else None,
             sub_rc.get("effective_chat_template_kwargs"),
-            m_data.get("chat_template_kwargs"),
+            m_data.get("chat_template_kwargs") if m_data is not None else None,
             plan_mode.get("chat_template_kwargs") if isinstance(plan_mode, Mapping) else None,
         ):
             norm_ct = _canonical_ct_kwargs(cand_ct)
@@ -1346,9 +1402,11 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
         ):
             ct_m = _canonical_ct_kwargs(effort_m.get("template_kwargs"))
 
-        per_mode.append({
+        all_modes.append({
             "mode": m,
-            "m_data": m_data,
+            "m_data": m_data or {},
+            "evaluated": skip_reason is None,
+            "skip_reason": skip_reason,
             "sub_rec": sub_rec,
             "sub_rel": sub_rel,
             "rate": rate_m,
@@ -1359,8 +1417,9 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
             "effort": effort_m,
         })
 
-    if not per_mode:
-        return None
+    evaluated_modes = [row for row in all_modes if row["evaluated"]]
+    evaluated_mode_names = [row["mode"] for row in evaluated_modes]
+    skipped_mode_names = [row["mode"] for row in all_modes if not row["evaluated"]]
 
     def _pick_mode(candidates: list[dict[str, Any]]) -> dict[str, Any]:
         measured = [row for row in candidates if row["rate"] is not None]
@@ -1376,17 +1435,83 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
                 best = row
         return best
 
+    def _unavailable_ref(
+        *,
+        reference_mode: str | None,
+        reason: str,
+        ct_kwargs: Any,
+        effort: Any,
+    ) -> dict[str, Any]:
+        return {
+            "arm": "bf16",
+            "source": mm_rel,
+            "multi_mode": True,
+            "reference_mode": reference_mode,
+            "modes_evaluated": evaluated_mode_names,
+            **({"skipped_modes": skipped_mode_names} if skipped_mode_names else {}),
+            "chat_template_kwargs": ct_kwargs,
+            "reasoning_effort": effort,
+            "rate": None,
+            "judged_n": None,
+            "generation_budget": None,
+            "same_items": False,
+            "reader": "transformers",
+            "reason": reason,
+        }
+
     active_ct = _canonical_ct_kwargs(active_chat_template_kwargs())
     active_eff = _canonical_effort(active_reasoning_effort())
-    matched_modes: list[dict[str, Any]] = []
-    if active_ct is not None or active_eff is not None:
-        matched_modes = [r for r in per_mode if r["ct_kwargs"] == active_ct and r["effort"] == active_eff]
-        if not matched_modes and active_eff is not None and active_ct is None:
-            matched_modes = [r for r in per_mode if r["effort"] == active_eff]
-        if not matched_modes and active_ct is not None and active_eff is None:
-            matched_modes = [r for r in per_mode if r["ct_kwargs"] == active_ct]
+    has_active_mode = active_ct is not None or active_eff is not None
 
-    chosen = _pick_mode(matched_modes if matched_modes else per_mode)
+    def _match_modes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        matched = [r for r in rows if r["ct_kwargs"] == active_ct and r["effort"] == active_eff]
+        if not matched and active_eff is not None and active_ct is None:
+            matched = [r for r in rows if r["effort"] == active_eff]
+        if not matched and active_ct is not None and active_eff is None:
+            matched = [r for r in rows if r["ct_kwargs"] == active_ct]
+        return matched
+
+    matched_modes: list[dict[str, Any]] = []
+    if has_active_mode:
+        matched_all = _match_modes(all_modes)
+        matched_modes = [r for r in matched_all if r["evaluated"]]
+        if not matched_modes:
+            if matched_all:
+                skipped_row = matched_all[0]
+                return _unavailable_ref(
+                    reference_mode=skipped_row["mode"],
+                    ct_kwargs=active_ct,
+                    effort=active_eff,
+                    reason=(
+                        f"the requested active mode {skipped_row['mode']!r} was not evaluated in the "
+                        f"multi-mode BF16 run ({skipped_row['skip_reason']}), so there is no BF16 reference "
+                        "to read against"
+                    ),
+                )
+            return _unavailable_ref(
+                reference_mode=None,
+                ct_kwargs=active_ct,
+                effort=active_eff,
+                reason=(
+                    "no evaluated mode in the multi-mode BF16 run matches the requested active mode "
+                    "conditions, so there is no BF16 reference to read against"
+                ),
+            )
+        chosen = _pick_mode(matched_modes)
+    else:
+        if not evaluated_modes:
+            skipped_desc = f" ({', '.join(skipped_mode_names)})" if skipped_mode_names else ""
+            return _unavailable_ref(
+                reference_mode=None,
+                ct_kwargs=None,
+                effort=None,
+                reason=(
+                    f"all modes in the multi-mode BF16 run were skipped or not evaluated{skipped_desc}, "
+                    "so there is no BF16 reference to read against"
+                ),
+            )
+        chosen = _pick_mode(evaluated_modes)
+
     chosen_mode = chosen["mode"]
     chosen_m_data = chosen["m_data"]
     chosen_sub = chosen["sub_rec"]
@@ -1410,7 +1535,8 @@ def _quant_reference_from_multimode(run_dir: Path) -> dict | None:
         "source": f"{mm_rel} ({chosen_sub_rel})" if chosen_sub_rel else mm_rel,
         "multi_mode": True,
         "reference_mode": chosen_mode,
-        "modes_evaluated": mode_names,
+        "modes_evaluated": evaluated_mode_names,
+        **({"skipped_modes": skipped_mode_names} if skipped_mode_names else {}),
         "chat_template_kwargs": chosen_ct_kwargs,
         "reasoning_effort": chosen_effort,
         "rate": chosen_rate,
