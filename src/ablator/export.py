@@ -176,6 +176,39 @@ def _same_path(a: Path | str, b: Path | str) -> bool:
         return os.path.abspath(pa) == os.path.abspath(pb)
 
 
+def _classify_base_gguf_target(
+    base_gguf: Path,
+    base_level: str,
+    target_path: Path,
+    target_level: str,
+) -> tuple[bool, str | None]:
+    """Decide whether `target_path` safely reuses `base_gguf` or illegally aliases it.
+
+    Returns `(reusing_base, error_message)`:
+      - `(True, None)` only when `target_level` matches `base_level` and `target_path` is the
+        non-symlink base GGUF file itself.
+      - `(False, reason)` when `target_path` aliases `base_gguf` (via symlink, hard link, or
+        identical path) for a different quantization level or through a symlink.
+      - `(False, None)` when `target_path` is a distinct file ready for quantization.
+    """
+    if not _same_path(base_gguf, target_path):
+        return False, None
+    norm_base = base_level.strip().lower()
+    norm_target = target_level.strip().lower()
+    if norm_target == norm_base and not target_path.is_symlink() and not base_gguf.is_symlink():
+        return True, None
+    if norm_target != norm_base:
+        return (
+            False,
+            f"refusing to reuse base GGUF {base_gguf.name} (level={norm_base}) for different "
+            f"quantization level {target_level!r}: output path {target_path} aliases {base_gguf}",
+        )
+    return (
+        False,
+        f"refusing to reuse symlinked GGUF path {target_path} for level {target_level!r}",
+    )
+
+
 def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path, *,
              imatrix: Path | None = None) -> Path:
     """Quantize a GGUF to `level` (e.g. Q8_0) with llama-quantize.
@@ -1338,8 +1371,11 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                 source_entry["level"], source_entry["status"] = "source", "source"
             block["levels"]["f16"] = source_entry
             for level in levels:
-                out = out_dir / f"model-{level.lower()}.gguf"
-                reusing_base = _same_path(f16, out)
+                out = out_dir / f"model-{level.strip().lower()}.gguf"
+                reusing_base, alias_error = _classify_base_gguf_target(f16, "f16", out, level)
+                if alias_error is not None:
+                    block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, alias_error)
+                    continue
                 if reusing_base:
                     gguf = f16
                 else:
@@ -1509,14 +1545,15 @@ def convert_local_safetensors_to_gguf(
     produced_files: list[str] = []
     failed_levels: dict[str, str] = {}
     level_entries: dict[str, Any] = {}
-    base_name = f"model-{outtype.lower()}.gguf"
+    base_level = outtype.strip().lower()
+    base_name = f"model-{base_level}.gguf"
     base_path = dst / base_name
 
     try:
         base_gguf = convert_to_gguf(src, base_path, llama, outtype=outtype)
     except (RuntimeError, OSError) as exc:
         base_path.unlink(missing_ok=True)
-        failed_levels[outtype.lower()] = str(exc)
+        failed_levels[base_level] = str(exc)
         for lvl in requested_levels:
             level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, f"base GGUF conversion failed: {exc}")
         return {
@@ -1542,12 +1579,16 @@ def convert_local_safetensors_to_gguf(
         }
 
     produced_files.append(base_gguf.name)
-    level_entries[outtype.lower()] = unmeasured_level(outtype.lower(), reference, m_tests, recheck_skip_reason)
-    level_entries[outtype.lower()]["gguf"] = base_gguf.name
+    level_entries[base_level] = unmeasured_level(base_level, reference, m_tests, recheck_skip_reason)
+    level_entries[base_level]["gguf"] = base_gguf.name
 
     for lvl in requested_levels:
-        quant_path = dst / f"model-{lvl.lower()}.gguf"
-        reusing_base = _same_path(base_gguf, quant_path)
+        quant_path = dst / f"model-{lvl.strip().lower()}.gguf"
+        reusing_base, alias_error = _classify_base_gguf_target(base_gguf, base_level, quant_path, lvl)
+        if alias_error is not None:
+            failed_levels[lvl] = alias_error
+            level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, alias_error)
+            continue
         if reusing_base:
             q_gguf = base_gguf
         else:

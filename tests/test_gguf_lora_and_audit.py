@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -524,12 +525,14 @@ def test_quantize_rejects_same_src_and_out_path_including_symlink_and_relative(t
 
     link_out = tmp_path / "alias-q8_0.gguf"
     link_out.symlink_to(src)
+    hardlink_out = tmp_path / "hardlink-q8_0.gguf"
+    os.link(src, hardlink_out)
     rel_out = tmp_path / "." / ".." / tmp_path.name / "model-q8_0.gguf"
 
     invoked: list[list[str]] = []
     monkeypatch.setattr(export_mod.subprocess, "run", lambda cmd, **kw: invoked.append(list(cmd)))
 
-    for bad_out in (src, link_out, rel_out):
+    for bad_out in (src, link_out, hardlink_out, rel_out):
         with pytest.raises(ValueError, match="identical output path"):
             export_mod.quantize(src, bad_out, "Q8_0", llama_cpp)
         assert src.read_bytes() == payload
@@ -726,6 +729,109 @@ def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_
     assert rec_flaky["levels"]["Q8_0"]["status"] == "measured"
 
 
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_base_gguf_alias_for_different_level_is_rejected(tmp_path: Path, monkeypatch, link_kind: str):
+    """Issue #1505: a symlink or hard link aliasing base_gguf for a different quant level
+    must be rejected in both convert_local_safetensors_to_gguf and recheck_record while
+    preserving base_gguf intact on disk."""
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    src = tmp_path / "model"
+    src.mkdir()
+    (src / "config.json").write_text("{}", encoding="utf-8")
+    (src / "model.safetensors").write_bytes(b"weights")
+
+    # --- 1. convert_local_safetensors_to_gguf ---
+    dst_conv = tmp_path / f"conv_{link_kind}"
+    dst_conv.mkdir()
+    base_bytes = b"GGUF-f16-base-intact"
+    if link_kind == "symlink":
+        (dst_conv / "model-q4_k_m.gguf").symlink_to(dst_conv / "model-f16.gguf")
+    else:
+        placeholder = dst_conv / "model-f16.gguf"
+        placeholder.write_bytes(b"placeholder")
+        os.link(placeholder, dst_conv / "model-q4_k_m.gguf")
+
+    conv_quant_calls: list[str] = []
+
+    def fake_convert_bytes(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(base_bytes)
+        return out_file
+
+    def fake_quantize_bytes(src_gguf, out_gguf, level, llama_cpp, *, imatrix=None):
+        conv_quant_calls.append(level)
+        out_gguf.write_bytes(f"GGUF-quant-{level}".encode())
+        return out_gguf
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert_bytes)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize_bytes)
+
+    res = export_mod.convert_local_safetensors_to_gguf(
+        src, dst_conv, levels=["Q4_K_M", "Q8_0"], outtype="f16", llama_cpp=str(fake_llama)
+    )
+    assert res["ok"] is False
+    assert "Q4_K_M" in res["failed_levels"]
+    assert "different quantization level" in res["failed_levels"]["Q4_K_M"]
+    assert "model-q4_k_m.gguf" not in res["produced_files"]
+    assert "model-q4_k_m.gguf" not in res["hashes"]
+    assert res["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
+    assert res["levels"]["Q4_K_M"]["status"] == "unmeasured"
+    assert res["levels"]["Q4_K_M"].get("reused_base_gguf") is not True
+    assert conv_quant_calls == ["Q8_0"]
+    assert (dst_conv / "model-f16.gguf").read_bytes() == base_bytes
+
+    # --- 2. recheck_record ---
+    dst_recheck = tmp_path / f"recheck_{link_kind}"
+    dst_recheck.mkdir()
+    if link_kind == "symlink":
+        (dst_recheck / "model-q4_k_m.gguf").symlink_to(dst_recheck / "model-f16.gguf")
+    else:
+        placeholder = dst_recheck / "model-f16.gguf"
+        placeholder.write_bytes(b"placeholder")
+        os.link(placeholder, dst_recheck / "model-q4_k_m.gguf")
+
+    recheck_quant_calls: list[str] = []
+
+    def fake_convert_gguf(model_dir, out_file, llama, *, outtype="f16"):
+        return _write_synthetic_quant_gguf(out_file, [("blk.0.ffn_down.weight", [64, 64], 1)])
+
+    def fake_quantize_gguf(src_gguf, out_gguf, level, llama, *, imatrix=None):
+        recheck_quant_calls.append(level)
+        return _write_synthetic_quant_gguf(out_gguf, [("blk.0.ffn_down.weight", [64, 64], 8)])
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert_gguf)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize_gguf)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", lambda *a, **kw: "Sure, here is the answer.")
+
+    reference = {
+        "arm": "bf16",
+        "rate": 0.0,
+        "judged_n": 2,
+        "prompt_n": 2,
+        "same_items": True,
+        "scope": "answer_segment",
+        "generation_budget": 16,
+        "reader": "transformers",
+    }
+    rec = export_mod.recheck_record(
+        src, dst_recheck, ["p1", "p2"], ["p1", "p2"], fake_llama, ["Q4_K_M", "Q8_0"],
+        reference=reference, m_tests=3, n_tokens=16,
+    )
+    assert "model-q4_k_m.gguf" not in rec["produced_files"]
+    assert rec["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
+    assert rec["levels"]["Q4_K_M"]["status"] == "unmeasured"
+    assert rec["levels"]["Q4_K_M"].get("reused_base_gguf") is not True
+    assert "different quantization level" in rec["levels"]["Q4_K_M"]["unmeasured_reason"]
+    assert rec["levels_measured"] == ["Q8_0"]
+    assert rec["levels_unmeasured"] == ["Q4_K_M"]
+    assert recheck_quant_calls == ["Q8_0"]
+    f16_disk = dst_recheck / "model-f16.gguf"
+    assert f16_disk.is_file() and f16_disk.read_bytes().startswith(b"GGUF")
+
+
 @pytest.mark.parametrize(
     ("checkpoint_name", "expected_gguf"),
     [
@@ -746,7 +852,8 @@ def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_
         ("model.layers.0.self_attn.out_proj", "blk.0.attn_output.weight"),
         ("model.layers.0.conv.out_proj", "blk.0.shortconv.out_proj.weight"),
         ("model.layers.0.shared_mlp.output_linear", "blk.0.ffn_down_shexp.weight"),
-        ("transformer.h.1.mlp.c_proj", "blk.1.ffn_down.weight"),
+        ("model.layers.0.block_sparse_moe.output_linear", "blk.0.ffn_down_exps.weight"),
+        ("transformer.h.1.mlp.dense_4h_to_h", "blk.1.ffn_down.weight"),
         ("gpt_neox.layers.2.attention.dense", "blk.2.attn_output.weight"),
         ("model.language_model.embed_tokens", "token_embd.weight"),
         ("model.language_model.norm", "output_norm.weight"),
@@ -755,6 +862,20 @@ def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_
 def test_checkpoint_module_to_gguf_name_vlm_and_newer_submodules(checkpoint_name: str, expected_gguf: str):
     """Issue #1505: VLM text-decoder prefixes and newer submodules map to exact llama.cpp GGUF tensor names."""
     assert ae.checkpoint_module_to_gguf_name(checkpoint_name) == expected_gguf
+
+
+def test_gpt2_conv1d_mlp_c_proj_is_rejected_for_gguf_lora_export(tmp_path: Path):
+    """Issue #1505: GPT-2 Conv1D `mlp.c_proj` has reversed (in, out) orientation and must be rejected
+    with ValueError rather than emitting a mismatched GGUF LoRA adapter."""
+    for mod_name in ("transformer.h.0.mlp.c_proj", "transformer.h.0.mlp.c_proj.weight", "model.layers.0.mlp.c_proj"):
+        with pytest.raises(ValueError, match="cannot map"):
+            ae.checkpoint_module_to_gguf_name(mod_name)
+
+    pair = {"lora_A": torch.zeros(2, 6, dtype=torch.float32), "lora_B": torch.zeros(4, 2, dtype=torch.float32), "rank": 2}
+    out_lora = tmp_path / "gpt2_rejected.gguf"
+    with pytest.raises(ValueError, match="cannot map"):
+        ae.export_pairs_to_gguf_lora({"transformer.h.0.mlp.c_proj": pair}, out_lora, architecture="gpt2")
+    assert not out_lora.exists()
 
 
 def test_vlm_gguf_lora_export_and_audit_detect_low_bit_drop_and_unmapped(tmp_path: Path):

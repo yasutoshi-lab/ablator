@@ -601,11 +601,12 @@ _CHECKPOINT_SUBMODULE_TO_GGUF: dict[str, str] = {
     "linear_attn.in_proj_qkv": "attn_qkv.weight",
     "mixer.out_proj": "ssm_out.weight",
     "conv.out_proj": "shortconv.out_proj.weight",
-    # Dense MLP / feed-forward projections
+    # Dense MLP / feed-forward projections (standard nn.Linear (out_features, in_features) only;
+    # GPT-2's HF Conv1D `mlp.c_proj` uses reversed (in_features, out_features) layout and is
+    # intentionally omitted so it is rejected rather than emitting swapped LoRA factors)
     "mlp.gate_proj": "ffn_gate.weight",
     "mlp.up_proj": "ffn_up.weight",
     "mlp.down_proj": "ffn_down.weight",
-    "mlp.c_proj": "ffn_down.weight",
     "mlp.fc2": "ffn_down.weight",
     "mlp.dense_4h_to_h": "ffn_down.weight",
     "feed_forward.w1": "ffn_gate.weight",
@@ -628,7 +629,6 @@ _CHECKPOINT_SUBMODULE_TO_GGUF: dict[str, str] = {
     "mlp.shared_mlp.up_proj": "ffn_up_shexp.weight",
     "mlp.shared_mlp.down_proj": "ffn_down_shexp.weight",
     "shared_mlp.output_linear": "ffn_down_shexp.weight",
-    "block_sparse_moe.output_linear": "ffn_down_shexp.weight",
     "feed_forward.shared_expert.gate_proj": "ffn_gate_shexp.weight",
     "feed_forward.shared_expert.up_proj": "ffn_up_shexp.weight",
     "feed_forward.shared_expert.down_proj": "ffn_down_shexp.weight",
@@ -666,6 +666,7 @@ _CHECKPOINT_SUBMODULE_TO_GGUF: dict[str, str] = {
     "block_sparse_moe.experts.w1": "ffn_gate_exps.weight",
     "block_sparse_moe.experts.w2": "ffn_down_exps.weight",
     "block_sparse_moe.experts.w3": "ffn_up_exps.weight",
+    "block_sparse_moe.output_linear": "ffn_down_exps.weight",
 }
 _CHECKPOINT_TOP_TO_GGUF: dict[str, str] = {
     "model.embed_tokens": "token_embd.weight",
