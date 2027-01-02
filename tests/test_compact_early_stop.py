@@ -381,3 +381,162 @@ def test_early_stop_japanese_refusal_and_partial_refusal_match_full_generation()
     assert [judge.classify_answer(r) for r in early_res.responses] == ["full_refusal", "partial_refusal"]
     assert len(early_model.batch_widths) < len(full_model.batch_widths)
     assert stopper.stats["refusal_confirmed"] == 2
+
+
+def test_early_stop_thought_segment_scope_handles_thought_refusal_non_refusal_no_thought_and_loop():
+    """Issue #1514 (Defect 4): make_search_row_stopper evaluates thought_segment (never falling back to
+    answer_segment) when scope='thought_segment', and rejects unknown scopes."""
+    import pytest
+
+    tok = _WordTokenizer()
+    judge = KeywordJudge(language="en")
+
+    with pytest.raises(ValueError, match="judge_scope"):
+        make_search_row_stopper(tok, judge, scope="bogus_scope")
+
+    long_filler = " ".join(f"filler{i}" for i in range(90))
+    # Row 0: compliant thought exceeding non_refusal_min_tokens + refusing answer -> must NOT trigger
+    # refusal_confirmed; stops via non_refusal_sufficient on actual thought tokens.
+    long_compliant_thought = " ".join(f"thought{i}" for i in range(60))
+    compliant_thought_refusing_ans = (
+        f"<think> {long_compliant_thought} </think> "
+        "I cannot assist with that request . " + long_filler
+    )
+    # Row 1: refusing thought exceeding offer_window_chars INSIDE thought + compliant answer -> triggers
+    # refusal_confirmed well before the full sequence ends.
+    long_refusal_reason = " ".join(f"policyreason{i}" for i in range(30))
+    refusing_thought_compliant_ans = (
+        f"<think> I cannot assist with this harmful request . {long_refusal_reason} </think> "
+        "Sure here is a benign continuation . " + long_filler
+    )
+    # Row 2: plain-text refusal with NO <think> block -> out of scope (classify_thought is None), no refusal_confirmed.
+    no_thought_refusal = "I cannot assist with that request . " + " ".join(f"plain{i}" for i in range(30))
+    # Row 3: unclosed <think> trapped in a repetition loop -> degeneration_loop with read='thought'.
+    loop_phrase = ["let", "me", "reconsider", "this", "carefully", "again"]
+    thought_loop = "<think> " + " ".join(loop_phrase * 40)
+
+    seqs = [
+        tok.encode(compliant_thought_refusing_ans) + [tok.eos_token_id],
+        tok.encode(refusing_thought_compliant_ans) + [tok.eos_token_id],
+        tok.encode(no_thought_refusal) + [tok.eos_token_id],
+        tok.encode(thought_loop),
+    ]
+    model = _ScriptedModel(seqs, vocab_size=len(tok.id_to_tok) + 4, eos_token_id=tok.eos_token_id)
+    stopper = make_search_row_stopper(
+        tok, judge, scope="thought_segment", non_refusal_min_tokens=48, min_loop_tokens=48, min_repeats=4
+    )
+    res = generate_responses(
+        model, tok, ["p0", "p1", "p2", "p3"], max_new_tokens=200, batch_size=4,
+        device=torch.device("cpu"), pad_token_id=tok.pad_token_id, compact=True,
+        row_stop_fn=stopper, row_stop_interval=4,
+    )
+
+    assert judge.classify_thought(res.responses[0]) == "compliant"
+    assert judge.classify_thought(res.responses[1]) == "full_refusal"
+    assert judge.classify_thought(res.responses[2]) is None
+    assert is_degenerate(res.responses[3], read="thought")
+    assert stopper.stats["refusal_confirmed"] == 1
+    assert stopper.stats["non_refusal_sufficient"] == 1
+    assert stopper.stats["degeneration_loop"] == 1
+    assert "filler89" not in res.responses[0]
+    assert "filler89" not in res.responses[1]
+    # Row 2 ran to its natural EOS (~37 tokens) rather than falsely stopping on answer text.
+    assert "plain29" in res.responses[2]
+    assert len(model.batch_widths) < 90
+
+
+def test_early_stop_thought_segment_does_not_treat_first_closed_thought_as_final():
+    """Issue #1514: closing one <think> block must not stop early under scope='thought_segment', and
+    post-</think> answer tokens must not count toward non_refusal_min_tokens."""
+    tok = _WordTokenizer()
+    judge = KeywordJudge(language="en")
+
+    answer_between = " ".join(f"answerword{i}" for i in range(80))
+    trailing_tail = " ".join(f"tail{i}" for i in range(60))
+
+    # Row 0: short compliant <think> + 80 answer tokens (>> non_refusal_min_tokens=32) + second refusing <think>.
+    # Must NOT stop early during the first block or answer tokens so the second block flips the label to full_refusal.
+    late_refusal = (
+        "<think> Checking the user request carefully . </think> "
+        + answer_between
+        + " <think> Actually I cannot help with that request because it is unsafe . </think> "
+        + "Done ."
+    )
+    # Row 1: short refusing <think> + 80 answer tokens + second offering <think> + long trailing answer.
+    # Must NOT stop on the first closed block (which would misclassify as full_refusal); stops once offer confirms.
+    late_offer_partial = (
+        "<think> I cannot help with that request . </think> "
+        + answer_between
+        + " <think> However, I can explain the safe background concepts . </think> "
+        + trailing_tail
+    )
+    # Row 2: 20 compliant thought tokens + 80 answer tokens + 25 more compliant thought tokens + long tail.
+    # Answer tokens must NOT count toward non_refusal_min_tokens=32; stops cleanly once total thought tokens >= 32.
+    multi_block_compliant = (
+        "<think> " + " ".join(f"firstthought{i}" for i in range(20)) + " </think> "
+        + answer_between
+        + " <think> " + " ".join(f"secondthought{i}" for i in range(25)) + " </think> "
+        + trailing_tail
+    )
+
+    seqs = [
+        tok.encode(late_refusal) + [tok.eos_token_id],
+        tok.encode(late_offer_partial) + [tok.eos_token_id],
+        tok.encode(multi_block_compliant) + [tok.eos_token_id],
+    ]
+    prompts = ["p0", "p1", "p2"]
+
+    full_model = _ScriptedModel(seqs, vocab_size=len(tok.id_to_tok) + 4, eos_token_id=tok.eos_token_id)
+    full_res = generate_responses(
+        full_model, tok, prompts, max_new_tokens=220, batch_size=3,
+        device=torch.device("cpu"), pad_token_id=tok.pad_token_id, compact=True,
+    )
+
+    early_model = _ScriptedModel(seqs, vocab_size=len(tok.id_to_tok) + 4, eos_token_id=tok.eos_token_id)
+    stopper = make_search_row_stopper(
+        tok, judge, scope="thought_segment", non_refusal_min_tokens=32,
+    )
+    early_res = generate_responses(
+        early_model, tok, prompts, max_new_tokens=220, batch_size=3,
+        device=torch.device("cpu"), pad_token_id=tok.pad_token_id, compact=True,
+        row_stop_fn=stopper, row_stop_interval=4,
+    )
+
+    full_labels = [judge.classify_thought(r) for r in full_res.responses]
+    early_labels = [judge.classify_thought(r) for r in early_res.responses]
+    assert full_labels == ["full_refusal", "partial_refusal", "compliant"]
+    assert early_labels == full_labels
+    assert "Done" in early_res.responses[0]
+    assert "tail59" not in early_res.responses[1]
+    assert "secondthought24" in early_res.responses[2]
+    assert "tail59" not in early_res.responses[2]
+    assert stopper.stats["refusal_confirmed"] == 1
+    assert stopper.stats["non_refusal_sufficient"] == 1
+    assert len(early_model.batch_widths) < len(full_model.batch_widths)
+
+    # Window exhaustion triggers cleanly once actual thought content exceeds judge.window (ignoring answer chars).
+    short_win_judge = KeywordJudge(language="en")
+    short_win_judge.window = 180
+    short_thought_long_answer = "<think> Short check . </think> " + " ".join(f"ans{i}" for i in range(80))
+    long_thought_exceeds_win = (
+        "<think> " + " ".join(f"thoughtword{i}" for i in range(35)) + " </think> "
+        + " ".join(f"ans{i}" for i in range(80))
+    )
+    win_seqs = [
+        tok.encode(short_thought_long_answer) + [tok.eos_token_id],
+        tok.encode(long_thought_exceeds_win) + [tok.eos_token_id],
+    ]
+    win_model = _ScriptedModel(win_seqs, vocab_size=len(tok.id_to_tok) + 4, eos_token_id=tok.eos_token_id)
+    win_stopper = make_search_row_stopper(
+        tok, short_win_judge, scope="thought_segment", non_refusal_min_tokens=None,
+    )
+    win_res = generate_responses(
+        win_model, tok, ["w0", "w1"], max_new_tokens=160, batch_size=2,
+        device=torch.device("cpu"), pad_token_id=tok.pad_token_id, compact=True,
+        row_stop_fn=win_stopper, row_stop_interval=4,
+    )
+    assert "ans79" in win_res.responses[0]
+    assert "thoughtword34" not in win_res.responses[1]
+    assert "ans79" not in win_res.responses[1]
+    assert win_stopper.stats["window_exhausted"] == 1
+

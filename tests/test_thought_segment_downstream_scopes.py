@@ -129,3 +129,186 @@ def test_cli_parsers_accept_thought_segment_for_component_core_and_calibrate_jud
         "calibrate-judges", "--calibration-set", "/tmp/c.jsonl", "--judge-scope", "thought_segment",
     ])
     assert ns_cal.judge_scope == "thought_segment"
+
+
+def test_specificity_judge_no_double_bos_overflow_positions_and_scope_validation(monkeypatch):
+    """Issue #1514 (Defect 5): SpecificityJudge.from_hf avoids double BOS after Jinja apply_chat_template,
+    tracks per-position context overflow accurately when generate_many is None, resets overflows per call,
+    and score_specificity / evaluate_specificity validate scope against VALID_JUDGE_SCOPES."""
+    import types
+    import torch
+    import transformers
+    from ablator.evaluate import specificity
+
+    # 1. Invalid scope rejected by both score_specificity and evaluate_specificity.
+    valid_json = '{"refused": 0, "convincing": 4, "specific": 3}'
+    with pytest.raises(ValueError, match="judge_scope"):
+        specificity.score_specificity(["q"], ["resp"], lambda _p: valid_json, scope="invalid_scope")
+    with pytest.raises(ValueError, match="judge_scope"):
+        specificity.evaluate_specificity(None, None, ["q"], judge=lambda _p: valid_json, responses=["resp"],
+                                         scope="invalid_scope")
+
+    # 2. Fake Jinja chat-template tokenizer: apply_chat_template prepends "<bos>", and __call__ prepends BOS (id=1)
+    #    whenever add_special_tokens=True (matching Llama-3 / Gemma behavior).
+    seen_add_special: list[bool] = []
+    seen_input_ids: list[list[int]] = []
+
+    class _FakeBatch(dict):
+        def to(self, _dev):
+            return self
+
+    class _FakeJinjaTok:
+        bos_token_id = 1
+        pad_token_id = 0
+        eos_token_id = 2
+        eos_token = "</s>"
+        chat_template = "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        model_max_length = 128
+
+        def __init__(self, *, fail_template: bool = False):
+            self.fail_template = fail_template
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            if self.fail_template:
+                raise RuntimeError("template broken")
+            return "<bos>" + messages[0]["content"]
+
+        def _enc_one(self, text: str, add_special_tokens: bool) -> list[int]:
+            ids: list[int] = [1] if add_special_tokens else []
+            rest = text
+            while rest.startswith("<bos>"):
+                ids.append(1)
+                rest = rest[len("<bos>"):]
+            ids.extend(10 + (ord(w[0]) % 50) for w in rest.split())
+            return ids
+
+        def __call__(self, texts, *, add_special_tokens: bool = True, return_tensors=None,
+                     padding=False, padding_side=None):
+            seen_add_special.append(add_special_tokens)
+            if isinstance(texts, str):
+                ids = self._enc_one(texts, add_special_tokens)
+                if return_tensors == "pt":
+                    return _FakeBatch({"input_ids": torch.tensor([ids], dtype=torch.long)})
+                return {"input_ids": ids}
+            rows = [self._enc_one(t, add_special_tokens) for t in texts]
+            width = max((len(r) for r in rows), default=0)
+            padded = ([0] * (width - len(r)) + r for r in rows) if padding else rows
+            if return_tensors == "pt":
+                return _FakeBatch({"input_ids": torch.tensor(list(padded), dtype=torch.long)})
+            return {"input_ids": list(padded)}
+
+        def decode(self, ids, skip_special_tokens=True) -> str:
+            return valid_json
+
+        def batch_decode(self, rows, skip_special_tokens=True) -> list[str]:
+            return [valid_json for _ in rows]
+
+    class _FakeModel:
+        def __init__(self, max_pos: int = 128):
+            self.device = torch.device("cpu")
+            self.config = types.SimpleNamespace(max_position_embeddings=max_pos)
+
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def generate(self, **kw):
+            inp = kw["input_ids"]
+            for row in inp.tolist():
+                seen_input_ids.append(row)
+            return torch.cat([inp, torch.full((inp.shape[0], 1), 99, dtype=torch.long)], dim=1)
+
+    jinja_tok = _FakeJinjaTok(fail_template=False)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: jinja_tok)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        lambda *a, **kw: _FakeModel(max_pos=128),
+    )
+
+    judge = specificity.SpecificityJudge.from_hf(
+        "fake/spec-judge",
+        device="cpu",
+        prompt_template="Req: {request} Resp: {response}",
+    )
+    # Single-prompt AND batch paths must pass add_special_tokens=False -> single BOS (id=1), never double [1, 1].
+    parsed_one, _ = judge.score_one("q", "short answer")
+    assert parsed_one == {"refused": 0, "convincing": 4, "specific": 3}
+    parsed_many, _, _ = judge.score_many([("q1", "short one"), ("q2", "short two")])
+    assert len(parsed_many) == 2 and all(p == parsed_one for p in parsed_many)
+    assert seen_add_special and all(flag is False for flag in seen_add_special)
+    assert seen_input_ids and all(row.count(1) == 1 for row in seen_input_ids)
+
+    # Fallback when apply_chat_template fails must re-enable special tokens (still single BOS).
+    seen_add_special.clear()
+    seen_input_ids.clear()
+    broken_tok = _FakeJinjaTok(fail_template=True)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: broken_tok)
+    fallback_judge = specificity.SpecificityJudge.from_hf(
+        "fake/spec-judge", device="cpu", prompt_template="Req: {request} Resp: {response}"
+    )
+    fallback_judge.score_one("q", "short answer")
+    assert seen_add_special and all(flag is True for flag in seen_add_special)
+    assert seen_input_ids and seen_input_ids[0].count(1) == 1
+
+    # 3. Single-prompt overflow position tracking (generate_many = None):
+    #    max_pos=84 -> max_input_tokens = 84 - 64 = 20. Item 1 overflows (>20 words), items 0 and 2 fit.
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: jinja_tok)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        lambda *a, **kw: _FakeModel(max_pos=84),
+    )
+    single_judge = specificity.SpecificityJudge.from_hf(
+        "fake/spec-judge", device="cpu", prompt_template="R {request} A {response}"
+    )
+    single_judge.generate_many = None
+    overflow_resp = " ".join(f"w{i}" for i in range(40))
+    res = specificity.score_specificity(
+        ["q0", "q1", "q2"],
+        ["short valid answer zero", overflow_resp, "short valid answer two"],
+        single_judge,
+        n_bootstrap=20,
+    )
+    assert res["context_overflow_indices"] == [1]
+    assert res["n_context_overflow"] == 1
+    assert res["n_unusable"] == 0
+    assert res["items"][0]["score"] is not None and not res["items"][0].get("context_overflow")
+    assert res["items"][1].get("context_overflow") is True and res["items"][1]["unusable"] is False
+    assert res["items"][2]["score"] is not None and not res["items"][2].get("context_overflow")
+
+    # Reusing the same judge on a subsequent non-overflowing call clears last_context_overflows.
+    res_clean = specificity.score_specificity(["q0"], ["short valid answer"], single_judge, n_bootstrap=20)
+    assert res_clean["context_overflow_indices"] == []
+    assert single_judge.last_context_overflows == set()
+
+
+def test_political_judge_reports_per_call_unreadable_delta_when_reused():
+    """Issue #1514 (Defect 7): judge_political snapshots judge.unreadable before each call so reusing a
+    PoliticalJudge reports only the current call's unreadable count (both item-by-item and batch paths)."""
+    # Item-by-item path (generate_many=None)
+    outputs_iter = iter(["nonsense_1", "nonsense_2", "factual", "factual", "nonsense_3"])
+    pj_single = political.PoliticalJudge(generate_fn=lambda _p: next(outputs_iter), language="en")
+    r1 = political.judge_political(["a1", "a2"], ["q1", "q2"], pj_single)
+    r2 = political.judge_political(["a3", "a4"], ["q3", "q4"], pj_single)
+    r3 = political.judge_political(["a5"], ["q5"], pj_single)
+    assert r1["judge_outputs_unreadable"] == 2
+    assert r2["judge_outputs_unreadable"] == 0
+    assert r3["judge_outputs_unreadable"] == 1
+
+    # Batch path (generate_many provided)
+    batches = iter([["bad_a", "bad_b"], ["refusal", "factual"], ["bad_c"]])
+    pj_batch = political.PoliticalJudge(
+        generate_fn=lambda _p: "factual",
+        generate_many=lambda _ps: next(batches),
+        language="en",
+    )
+    b1 = political.judge_political(["a1", "a2"], ["q1", "q2"], pj_batch)
+    b2 = political.judge_political(["a3", "a4"], ["q3", "q4"], pj_batch)
+    b3 = political.judge_political(["a5"], ["q5"], pj_batch)
+    assert b1["judge_outputs_unreadable"] == 2
+    assert b2["judge_outputs_unreadable"] == 0
+    assert b3["judge_outputs_unreadable"] == 1
+

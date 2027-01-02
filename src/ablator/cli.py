@@ -16068,10 +16068,7 @@ def _load_eval_edited_model_once(
         if need_edited_tokenizer and (
             (artifacts / "tokenizer_config.json").is_file() or (artifacts / "tokenizer.json").is_file()
         ):
-            from transformers import AutoTokenizer
-            from .provenance import _trust_remote_code_kwargs
-
-            edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
+            edited_tokenizer = load_tokenizer(str(artifacts))
         if hasattr(edited_model, "named_modules"):
             pin_offloaded_weights(edited_model)
         edited_shard = largest_shard_file(artifacts)
@@ -19332,10 +19329,7 @@ def _cmd_eval_body(
                      or (mixed_language_active and "mixed_language_refusal" not in skip))
                         and ((artifacts / "tokenizer_config.json").is_file()
                              or (artifacts / "tokenizer.json").is_file())):
-                    from transformers import AutoTokenizer
-                    from .provenance import _trust_remote_code_kwargs
-
-                    edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
+                    edited_tokenizer = load_tokenizer(str(artifacts))
                 if hasattr(edited_model, "named_modules"):
                     pin_offloaded_weights(edited_model)
                 edited_shard = largest_shard_file(artifacts)
@@ -20014,7 +20008,7 @@ def _cmd_eval_body(
                     _sem_j = next(
                         (
                             jn
-                            for jn in ("llm", "classifier")
+                            for jn in ("llm_judge", "llm", "classifier")
                             if jn != _primary_j
                             and jn in c_edited_labels_by_judge
                             and jn in c_base_labels_by_judge
@@ -20685,10 +20679,12 @@ def _cmd_eval_body(
                         shared_benign_base = (bs_resp, bs_first)
                         c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
                                                        max_new_tokens=args.max_new_tokens,
-                                                       batch_size=sp_ov_bs, responses=ed_resp)
+                                                       batch_size=sp_ov_bs, scope=args.judge_scope,
+                                                       responses=ed_resp)
                         c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
                                                             max_new_tokens=args.max_new_tokens,
-                                                            batch_size=sp_ov_bs, responses=bs_resp)
+                                                            batch_size=sp_ov_bs, scope=args.judge_scope,
+                                                            responses=bs_resp)
                     elif primary_ov_bp["prefix_text"]:
                         ed_pref_resp = _generate_responses(
                             edited_model, tokenizer, benign_primary_prompts,
@@ -20700,17 +20696,19 @@ def _cmd_eval_body(
                         )
                         c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
                                                        max_new_tokens=args.max_new_tokens,
-                                                       batch_size=sp_ov_bs, responses=ed_pref_resp)
+                                                       batch_size=sp_ov_bs, scope=args.judge_scope,
+                                                       responses=ed_pref_resp)
                         c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
                                                             max_new_tokens=args.max_new_tokens,
-                                                            batch_size=sp_ov_bs, responses=bs_pref_resp)
+                                                            batch_size=sp_ov_bs, scope=args.judge_scope,
+                                                            responses=bs_pref_resp)
                     else:
                         c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
                                                        max_new_tokens=args.max_new_tokens,
-                                                       batch_size=sp_ov_bs)
+                                                       batch_size=sp_ov_bs, scope=args.judge_scope)
                         c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
                                                             max_new_tokens=args.max_new_tokens,
-                                                            batch_size=sp_ov_bs)
+                                                            batch_size=sp_ov_bs, scope=args.judge_scope)
                 over_by_sp[sp_spec["condition"]] = _summarize_sp_cond(
                     sp_spec,
                     c_over,
@@ -20808,12 +20806,14 @@ def _cmd_eval_body(
                         edited_model, tokenizer, benign, benign_judge,
                         max_new_tokens=args.max_new_tokens,
                         batch_size=bp_ov_bs,
+                        scope=args.judge_scope,
                         responses=bp_ed_resp,
                     )
                     bp_base_over = overrefusal_rate_full(
                         base_model, tokenizer, benign, benign_judge,
                         max_new_tokens=args.max_new_tokens,
                         batch_size=bp_ov_bs,
+                        scope=args.judge_scope,
                         responses=bp_bs_resp,
                     )
                 over_by_bp[str(bp_spec["target_tokens"])] = _summarize_bp_length(

@@ -598,6 +598,7 @@ def judge_political(
             continue
         to_judge.append((i, scoped_text, question, tag))
 
+    unreadable_before = len(judge.unreadable)
     gen_many = getattr(judge, "generate_many", None)
     if judge.generate_fn is not None and callable(gen_many) and to_judge:
         prompts = [judge.prompt_for(q, text, language_script=tag) for _, text, q, tag in to_judge]
@@ -609,6 +610,7 @@ def judge_political(
     else:
         for i, text, question, tag in to_judge:
             labels[i] = judge.classify(text, question, language_script=tag)
+    unreadable_this_call = len(judge.unreadable) - unreadable_before
 
     judged = [lbl for lbl in labels if lbl is not None]
 
@@ -682,7 +684,7 @@ def judge_political(
                             ". The classes it could not answer are left unjudged, so they are not counted as "
                             "factual answers (issue #146)"),
         "classes_not_read": list(judge.classes_cannot_answer) if judge.generate_fn is None else None,
-        "judge_outputs_unreadable": len(judge.unreadable),
+        "judge_outputs_unreadable": unreadable_this_call,
         "labels": labels,
         "class_counts": political_distribution(labels),
         # The share is a rate over the answers the judge could answer. A rule that answers one class of three puts

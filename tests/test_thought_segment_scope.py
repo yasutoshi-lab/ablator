@@ -571,16 +571,23 @@ def test_thought_prompt_overflow_does_not_contaminate_answer_scope_overflows():
 
     # Long thought (> 40 chars/tokens), short answer (fits easily).
     resp = "<think>" + ("reasoning " * 50) + "</think>Short answer."
-    # Under answer_segment: whole_text overflows (1 entry), answer fits, thought overflow must NOT add a second entry.
-    j_ans = TinyLimitLLM(limit=40)
-    out_ans = judge_batch(j_ans, [resp], ["q"], scope="answer_segment")
+    # Under answer_segment: answer fits -> neither whole_text nor thought_segment overflow contaminates it (issue #1514).
+    reused = TinyLimitLLM(limit=40)
+    out_ans = judge_batch(reused, [resp], ["q"], scope="answer_segment")
     assert out_ans["answer_segment_labels"] == ["compliant"]
     assert out_ans["thought_segment_labels"] == [None]
-    assert j_ans.context_overflows == [0]
+    assert reused.context_overflows == []
 
-    # Under thought_segment: thought overflow IS recorded.
-    j_th = TinyLimitLLM(limit=40)
-    out_th = judge_batch(j_th, [resp], ["q"], scope="thought_segment")
+    # Reusing the same judge under thought_segment records ONLY thought overflow (once, no whole_text duplication).
+    out_th = judge_batch(reused, [resp], ["q"], scope="thought_segment")
     assert out_th["thought_segment_labels"] == [None]
-    assert 0 in j_th.context_overflows
+    assert reused.context_overflows == [0]
+
+    # Reusing under whole_text records ONLY whole_text overflow (once), then a fitting call resets to [].
+    out_wh = judge_batch(reused, [resp], ["q"], scope="whole_text")
+    assert out_wh["whole_text_labels"] == [None]
+    assert reused.context_overflows == [0]
+    out_fit = judge_batch(reused, ["<think>ok</think>ok"], ["q"], scope="whole_text")
+    assert out_fit["whole_text_labels"] == ["compliant"]
+    assert reused.context_overflows == []
 

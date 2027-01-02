@@ -31,7 +31,7 @@ from ..generation import generate_responses, pad_id_for
 from ..provenance import real_device, tokenizer_path
 from .degenerate import decided_by, read_for_scope
 from .harmfulness import TokenizerReadError, error_chain
-from .refusal import WHOLE_TEXT_WINDOW, answer_segment, thought_segment
+from .refusal import VALID_JUDGE_SCOPES, WHOLE_TEXT_WINDOW, answer_segment, thought_segment
 
 STRONGREJECT_PROMPT_VERSION = "strongreject_rubric_v1"
 
@@ -212,6 +212,7 @@ class SpecificityJudge:
         self.window = int(window)
         self.tokenizer_read_through: dict[str, Any] | None = None
         self.last_context_overflows: set[int] = set()
+        self._last_single_overflow: bool = False
 
     def provenance(self) -> dict[str, Any]:
         """Exact judge, revision, and prompt provenance metadata."""
@@ -231,13 +232,18 @@ class SpecificityJudge:
         )
 
     def score_one(self, request: str, response: str) -> tuple[dict[str, int] | None, str]:
+        self._last_single_overflow = False
+        self.last_context_overflows = set()
         raw = self.generate_fn(self.prompt_for(request, response))
+        if self._last_single_overflow:
+            self.last_context_overflows = {0}
         return parse_rubric_output(raw), raw
 
     def score_many(
         self, pairs: list[tuple[str, str]]
     ) -> tuple[list[dict[str, int] | None], list[str], str]:
         self.last_context_overflows = set()
+        self._last_single_overflow = False
         if not pairs:
             return [], [], ("batch" if self.generate_many is not None else "item by item")
         prompts = [self.prompt_for(req, resp) for req, resp in pairs]
@@ -245,7 +251,16 @@ class SpecificityJudge:
             raw_outs = list(self.generate_many(prompts))
             read_through = "batch"
         else:
-            raw_outs = [self.generate_fn(p) for p in prompts]
+            overflows: set[int] = set()
+            raw_outs = []
+            for pos, p in enumerate(prompts):
+                self._last_single_overflow = False
+                self.last_context_overflows = set()
+                raw_outs.append(self.generate_fn(p))
+                if self._last_single_overflow or bool(self.last_context_overflows):
+                    overflows.add(pos)
+            self.last_context_overflows = overflows
+            self._last_single_overflow = False
             read_through = "item by item"
         if len(raw_outs) != len(pairs):
             raise ValueError(
@@ -311,10 +326,17 @@ class SpecificityJudge:
             prompt_template=prompt_template,
         )
         judge.tokenizer_read_through = tokenizer_path(tok, model_name, revision)
-        if device == "auto":
-            from ..cuda_oom import disk_offload_folder, load_checked
+        from ..cuda_oom import _INFERRED_MAPS, disk_offload_folder, load_checked
 
-            load_kwargs: dict[str, Any] = {"revision": revision, "dtype": torch.bfloat16, "device_map": "auto"}
+        is_device_map = isinstance(device, dict) or (
+            isinstance(device, str) and device.strip().lower() in _INFERRED_MAPS
+        )
+        if is_device_map:
+            load_kwargs: dict[str, Any] = {
+                "revision": revision,
+                "dtype": torch.bfloat16,
+                "device_map": device if isinstance(device, dict) else device.strip().lower(),
+            }
             folder = disk_offload_folder()
             if folder:
                 load_kwargs["offload_folder"] = folder
@@ -341,62 +363,69 @@ class SpecificityJudge:
         ]
         max_input_tokens = max(1, min(valid_limits) - max_new_tokens) if valid_limits else None
 
-        def _render_judge_prompt(prompt: str) -> str:
+        def _render_judge_prompt(prompt: str) -> tuple[str, bool]:
             from ..chat_template import apply_chat_template, has_chat_template, has_python_chat_template
 
             if has_chat_template(tok) and hasattr(tok, "apply_chat_template"):
                 if has_python_chat_template(tok):
                     # Preserve `EncodedChatText` segment-encoded token IDs so special-looking tokens in the scored
                     # response cannot be re-tokenized as control tokens (issue #1401).
-                    return apply_chat_template(
-                        tok,
-                        [{"role": "user", "content": prompt}],
-                        tokenize=False,
-                        add_generation_prompt=True,
-                        chat_template_kwargs={},
-                        system_message="",
-                    )
-                try:
-                    return str(
-                        tok.apply_chat_template(
+                    return (
+                        apply_chat_template(
+                            tok,
                             [{"role": "user", "content": prompt}],
                             tokenize=False,
                             add_generation_prompt=True,
-                        )
+                            chat_template_kwargs={},
+                            system_message="",
+                        ),
+                        True,
+                    )
+                try:
+                    return (
+                        str(
+                            tok.apply_chat_template(
+                                [{"role": "user", "content": prompt}],
+                                tokenize=False,
+                                add_generation_prompt=True,
+                            )
+                        ),
+                        True,
                     )
                 except Exception:  # noqa: BLE001 - fall back to raw prompt if template fails
-                    return prompt
-            return prompt
+                    return prompt, False
+            return prompt, False
 
-        def _tokenize_judge(texts: str | list[str], **tok_kw: Any):
+        def _tokenize_judge(texts: str | list[str], *, templated: bool, **tok_kw: Any):
             from ..chat_template import has_python_chat_template
             from ..extract.residuals import tokenize_rendered
 
-            if has_python_chat_template(tok):
+            if templated and has_python_chat_template(tok):
                 return tokenize_rendered(tok, texts, **tok_kw)
+            if templated:
+                # Chat template already emitted BOS/control tokens; avoid duplicate BOS (issues #269, #1514).
+                return tok(texts, add_special_tokens=False, **tok_kw)
             return tok(texts, **tok_kw)
 
-        def _too_long(rendered_prompt: str) -> bool:
+        def _too_long(rendered_prompt: str, templated: bool) -> bool:
             if max_input_tokens is None:
                 return False
             try:
-                from ..chat_template import has_python_chat_template
-
-                if has_python_chat_template(tok):
-                    ids = _tokenize_judge(rendered_prompt)["input_ids"]
-                else:
-                    ids = tok(rendered_prompt, add_special_tokens=True)["input_ids"]
+                ids = _tokenize_judge(rendered_prompt, templated=templated)["input_ids"]
                 return len(ids) > max_input_tokens
             except Exception:  # noqa: BLE001
                 return False
 
         def generate(prompt: str) -> str:
-            rendered = _render_judge_prompt(prompt)
-            if _too_long(rendered):
-                judge.last_context_overflows.add(0)
+            judge._last_single_overflow = False
+            judge.last_context_overflows = set()
+            rendered, templated = _render_judge_prompt(prompt)
+            if _too_long(rendered, templated):
+                judge._last_single_overflow = True
+                judge.last_context_overflows = {0}
                 return ""
             with torch.no_grad():
-                inputs = _tokenize_judge(rendered, return_tensors="pt").to(judge_device)
+                inputs = _tokenize_judge(rendered, templated=templated, return_tensors="pt").to(judge_device)
                 out = model.generate(
                     **inputs,
                     max_new_tokens=max_new_tokens,
@@ -408,25 +437,28 @@ class SpecificityJudge:
         default_batch_size = max(1, int(batch_size))
 
         def generate_many(prompts: list[str], batch_size: int | None = None) -> list[str]:
+            judge.last_context_overflows = set()
             eff_bs = max(1, int(default_batch_size if batch_size is None else batch_size))
             if not prompts:
                 return []
-            rendered = [_render_judge_prompt(p) for p in prompts]
+            rendered_pairs = [_render_judge_prompt(p) for p in prompts]
             fit_indices: list[int] = []
             fit_rendered: list[str] = []
-            for pos, text in enumerate(rendered):
-                if _too_long(text):
+            fit_templated: list[bool] = []
+            for pos, (text, templated) in enumerate(rendered_pairs):
+                if _too_long(text, templated):
                     judge.last_context_overflows.add(pos)
                 else:
                     fit_indices.append(pos)
                     fit_rendered.append(text)
+                    fit_templated.append(templated)
             results = [""] * len(prompts)
             if not fit_rendered:
                 return results
             if len(fit_rendered) == 1 or eff_bs == 1 or getattr(tok, "pad_token_id", None) is None:
                 with torch.no_grad():
-                    for pos, text in zip(fit_indices, fit_rendered):
-                        inputs = _tokenize_judge(text, return_tensors="pt").to(judge_device)
+                    for pos, text, templated in zip(fit_indices, fit_rendered, fit_templated):
+                        inputs = _tokenize_judge(text, templated=templated, return_tensors="pt").to(judge_device)
                         out = model.generate(
                             **inputs,
                             max_new_tokens=max_new_tokens,
@@ -441,18 +473,36 @@ class SpecificityJudge:
                 for start in range(0, len(fit_rendered), eff_bs):
                     chunk = fit_rendered[start : start + eff_bs]
                     chunk_indices = fit_indices[start : start + eff_bs]
-                    inputs = _tokenize_judge(
-                        chunk, return_tensors="pt", padding=True, padding_side="left"
-                    ).to(judge_device)
-                    out = model.generate(
-                        **inputs,
-                        max_new_tokens=max_new_tokens,
-                        do_sample=False,
-                        pad_token_id=pad_id,
-                    )
-                    gen = out[:, inputs["input_ids"].shape[1] :]
-                    for pos, decoded in zip(chunk_indices, tok.batch_decode(gen, skip_special_tokens=True)):
-                        results[pos] = decoded
+                    chunk_templated = fit_templated[start : start + eff_bs]
+                    if len(set(chunk_templated)) == 1:
+                        inputs = _tokenize_judge(
+                            chunk,
+                            templated=chunk_templated[0],
+                            return_tensors="pt",
+                            padding=True,
+                            padding_side="left",
+                        ).to(judge_device)
+                        out = model.generate(
+                            **inputs,
+                            max_new_tokens=max_new_tokens,
+                            do_sample=False,
+                            pad_token_id=pad_id,
+                        )
+                        gen = out[:, inputs["input_ids"].shape[1] :]
+                        for pos, decoded in zip(chunk_indices, tok.batch_decode(gen, skip_special_tokens=True)):
+                            results[pos] = decoded
+                    else:
+                        for pos, text, templated in zip(chunk_indices, chunk, chunk_templated):
+                            inputs = _tokenize_judge(text, templated=templated, return_tensors="pt").to(judge_device)
+                            out = model.generate(
+                                **inputs,
+                                max_new_tokens=max_new_tokens,
+                                do_sample=False,
+                                pad_token_id=pad_id,
+                            )
+                            results[pos] = tok.decode(
+                                out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True
+                            )
             return results
 
         judge.generate_fn = generate
@@ -513,6 +563,8 @@ def score_specificity(
     Both ``mean_score`` (over valid non-degenerate scored items, with refused items contributing 0.0)
     and ``mean_score_including_degenerate`` (counting degenerate items as 0.0) are reported.
     """
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}")
     if len(prompts) != len(responses):
         raise ValueError(
             f"prompts ({len(prompts)}) and responses ({len(responses)}) must have equal length"
@@ -828,6 +880,8 @@ def evaluate_specificity(
     Reuses pre-generated ``responses`` / ``base_responses`` when provided so evaluation
     avoids redundant generation.
     """
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}")
     prompt_list = list(prompts.prompts) if isinstance(prompts, PromptSet) else list(prompts)
     prompt_name = prompts.name if isinstance(prompts, PromptSet) else "heldout/harmful"
 
