@@ -704,19 +704,207 @@ def _sanitize_lm_eval_model_args_base_url(
     return ",".join(new_parts) if changed else model_args
 
 
-def _scrub_lm_eval_raw_results_file(path: Path, raw: Any) -> None:
-    """Sanitize credential-bearing `base_url` in persisted lm-eval `config.model_args` (#1504)."""
-    if not isinstance(raw, dict):
-        return
-    cfg = raw.get("config")
-    if not isinstance(cfg, dict) or "model_args" not in cfg:
-        return
-    clean_ma = _sanitize_lm_eval_model_args_base_url(cfg["model_args"])
-    if clean_ma != cfg["model_args"]:
-        from ..manifest import write_json
+def _scrub_lm_eval_results_record(
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[Any, bool]:
+    """Scrub credential-bearing `base_url` and provider secrets from an lm-eval results JSON object (#1504)."""
+    from ..api_provider import sanitize_secret_text, sanitize_url_without_credentials
 
-        cfg["model_args"] = clean_ma
-        write_json(path, raw, ensure_ascii=False, indent=2)
+    changed = False
+
+    def _walk(node: Any) -> Any:
+        nonlocal changed
+        if isinstance(node, Mapping):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                if isinstance(k, str):
+                    out_k: Any = sanitize_secret_text(k, environ=env, extra_secrets=extra_secrets)
+                    if out_k != k:
+                        changed = True
+                else:
+                    out_k = k
+                val = v
+                if k == "model_args":
+                    cleaned_ma = _sanitize_lm_eval_model_args_base_url(val)
+                    if cleaned_ma != val:
+                        changed = True
+                        val = cleaned_ma
+                elif k == "base_url" and isinstance(val, str):
+                    cleaned_url = sanitize_url_without_credentials(val)
+                    if cleaned_url != val:
+                        changed = True
+                        val = cleaned_url
+                out[out_k] = _walk(val)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_walk(item) for item in node]
+        if isinstance(node, str):
+            cleaned_s = sanitize_secret_text(node, environ=env, extra_secrets=extra_secrets)
+            if cleaned_s != node:
+                changed = True
+            return cleaned_s
+        return node
+
+    return _walk(raw), changed
+
+
+def _scrub_lm_eval_raw_results_file(
+    path: Path,
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> bool:
+    """Sanitize credential-bearing `base_url` and provider secrets in persisted lm-eval results JSON (#1504)."""
+    if not isinstance(raw, dict):
+        return False
+    scrubbed, changed = _scrub_lm_eval_results_record(raw, env=env, extra_secrets=extra_secrets)
+    if changed:
+        raw.clear()
+        raw.update(scrubbed)
+        _atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        return True
+    return False
+
+
+def _scrub_newly_written_lm_eval_results(
+    root_dir: Path,
+    before: Mapping[Path, tuple[int, int, str]],
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[list[Path], list[Path]]:
+    """Scrub all newly written/modified lm-eval results JSON files under `root_dir` (#1504).
+
+    Leaves untouched pre-existing files (matching `before`) and symlinks / out-of-root paths intact.
+    For each newly written/modified results file:
+    - Loads JSON and scrubs credential-bearing `base_url` and provider/URL secrets in place via
+      `_atomic_write_text` (preserving file permissions).
+    - Fails closed by unlinking files that are unreadable, non-UTF-8, truncated/malformed JSON,
+      non-object JSON, or cannot be atomically rewritten, so credentials cannot survive on disk.
+
+    Returns `(written_valid_paths, removed_malformed_paths)`.
+    """
+    import hashlib
+
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return [], []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return [], []
+
+    before_lookup: dict[Path, tuple[int, int, str]] = {}
+    for prev_path, prev_sig in before.items():
+        p = Path(prev_path)
+        before_lookup[p] = prev_sig
+        try:
+            before_lookup[p.resolve()] = prev_sig
+        except OSError:
+            pass
+
+    def _is_contained_non_symlink(candidate: Path) -> bool:
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError:
+            return False
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False
+        try:
+            return candidate.resolve().is_relative_to(root_resolved)
+        except OSError:
+            return False
+
+    written_valid: list[Path] = []
+    removed_malformed: list[Path] = []
+
+    def _fail_closed_remove(candidate: Path) -> None:
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+        removed_malformed.append(candidate)
+
+    for path in sorted(root.rglob("*results*.json")):
+        if not _is_contained_non_symlink(path):
+            continue
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _fail_closed_remove(path)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+
+        prev_sig = before_lookup.get(path)
+        if prev_sig is None:
+            try:
+                prev_sig = before_lookup.get(path.resolve())
+            except OSError:
+                prev_sig = None
+
+        if prev_sig is not None and (st.st_mtime_ns, st.st_size) == (prev_sig[0], prev_sig[1]):
+            try:
+                digest = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        digest.update(chunk)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _fail_closed_remove(path)
+                continue
+            if (st.st_mtime_ns, st.st_size, digest.hexdigest()) == prev_sig:
+                continue
+
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (UnicodeDecodeError, OSError):
+            _fail_closed_remove(path)
+            continue
+
+        try:
+            raw = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError):
+            _fail_closed_remove(path)
+            continue
+        if not isinstance(raw, dict):
+            _fail_closed_remove(path)
+            continue
+
+        try:
+            scrubbed, changed = _scrub_lm_eval_results_record(
+                raw,
+                env=env,
+                extra_secrets=extra_secrets,
+            )
+        except RecursionError:
+            _fail_closed_remove(path)
+            continue
+
+        if changed:
+            try:
+                _atomic_write_text(
+                    path,
+                    json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n",
+                )
+            except OSError:
+                _fail_closed_remove(path)
+                continue
+        written_valid.append(path)
+
+    return written_valid, removed_malformed
 
 
 def _assert_no_provider_secrets_in_live_lm_eval(
@@ -1127,7 +1315,12 @@ def _raise_lm_eval_subprocess_failure(
                 f"exit {proc.returncode}):\n{safe_stderr}"
             )
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
-    raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+    stderr_tail = (getattr(proc, "stderr", "") or "")[-4000:]
+    if extra_secrets:
+        from ..api_provider import sanitize_secret_text
+
+        stderr_tail = sanitize_secret_text(stderr_tail, environ=env, extra_secrets=extra_secrets)
+    raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{stderr_tail}")
 
 
 _GPT_OSS_OFFICIAL_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high"})
@@ -1430,14 +1623,26 @@ def run_lm_eval(
                 owned_model_args_flag_idx=3 + base_argv_model_args_flag_idx,
                 extra_secrets=base_url_secrets,
             )
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+        written: list[Path] = []
+        removed_malformed: list[Path] = []
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+        finally:
+            written, removed_malformed = _scrub_newly_written_lm_eval_results(
+                out_dir,
+                before,
+                env=env,
+                extra_secrets=base_url_secrets,
+            )
         if proc.returncode != 0:
             _raise_lm_eval_subprocess_failure(
                 proc, provider=provider, env=env, extra_secrets=base_url_secrets,
             )
-
+        if removed_malformed:
+            raise RuntimeError(
+                _format_malformed_retained_config_error("lm_eval", removed_malformed, out_dir)
+            )
         # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
-        written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
         if not written:
             raise FileNotFoundError(
                 f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
@@ -1449,7 +1654,6 @@ def run_lm_eval(
         chosen = latest_record(written)
         with open(chosen, encoding="utf-8") as f:
             raw = json.load(f)
-        _scrub_lm_eval_raw_results_file(chosen, raw)
 
         validate_requested_cap(
             raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
@@ -1734,12 +1938,25 @@ def run_lm_eval(
             before = results_files(tdir)
             logs_before = results_files(tdir, "samples_*.jsonl")
             worker_invocations = 1
-            proc = _run_managed_subprocess(cmd, env=env)
+            written: list[Path] = []
+            removed_malformed: list[Path] = []
+            try:
+                proc = _run_managed_subprocess(cmd, env=env)
+            finally:
+                written, removed_malformed = _scrub_newly_written_lm_eval_results(
+                    tdir,
+                    before,
+                    env=env,
+                    extra_secrets=base_url_secrets,
+                )
             if proc.returncode != 0:
                 _raise_lm_eval_subprocess_failure(
                     proc, provider=provider, env=env, extra_secrets=base_url_secrets,
                 )
-            written = [path for path, mtime in results_files(tdir).items() if before.get(path) != mtime]
+            if removed_malformed:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error("lm_eval", removed_malformed, tdir)
+                )
             if not written:
                 raise FileNotFoundError(
                     f"lm_eval wrote no results JSON under {tdir} for task {task_name!r} (issue #175, #1431)"
@@ -1747,7 +1964,6 @@ def run_lm_eval(
             chosen = latest_record(written)
             with open(chosen, encoding="utf-8") as f:
                 raw = json.load(f)
-            _scrub_lm_eval_raw_results_file(chosen, raw)
             validate_requested_cap(
                 raw, requested_cap=requested_cap, model_backend=eff_backend, results_location=str(chosen),
             )
@@ -1852,13 +2068,38 @@ def run_lm_eval(
             manifest_mod.write_json(spec_path, worker_spec, ensure_ascii=False, indent=2)
             worker_cmd = [sys.executable, "-m", "ablator.evaluate.lm_eval_worker", "--spec", str(spec_path)]
             worker_invocations = 1
+            should_scrub_worker = bool(provider is not None or base_url_secrets)
+            before_by_task: dict[str, dict[Path, tuple[int, int, str]]] = (
+                {
+                    t: (results_files(dirs_by_task[t]) if dirs_by_task[t].is_dir() else {})
+                    for t in pending_tasks
+                }
+                if should_scrub_worker
+                else {}
+            )
+            removed_malformed_worker: list[Path] = []
             try:
                 proc = _run_managed_subprocess(worker_cmd, env=env)
             finally:
                 spec_path.unlink(missing_ok=True)
+                if should_scrub_worker:
+                    for t in pending_tasks:
+                        _, t_removed = _scrub_newly_written_lm_eval_results(
+                            dirs_by_task[t],
+                            before_by_task.get(t, {}),
+                            env=env,
+                            extra_secrets=base_url_secrets,
+                        )
+                        removed_malformed_worker.extend(t_removed)
             if proc.returncode != 0:
                 _raise_lm_eval_subprocess_failure(
                     proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+                )
+            if removed_malformed_worker:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error(
+                        "lm_eval_worker", removed_malformed_worker, out_dir,
+                    )
                 )
 
             # Verify every pending task produced a complete, valid on-disk result (fail-closed).

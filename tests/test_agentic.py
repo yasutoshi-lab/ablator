@@ -2774,26 +2774,61 @@ def test_provider_lm_eval_live_base_url_credentials_guarded_and_sanitized(monkey
     # 2. run_lm_eval forwards live base_url to subprocess, sanitizes normalized.json + raw results, and redacts failures.
     monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
     seen_lm_cmds: list[list[str]] = []
-    mode = {"rc": 0}
+    mode = {"rc": 0, "write_valid": True, "write_malformed": False}
+    seen_worker_specs: list[Path] = []
+    leaked_secrets = (env_key, "lmuser", "lmpass123", "lmqsec123")
 
     def fake_lm_eval(cmd, **kwargs):
         seen_lm_cmds.append(list(cmd))
-        ma_seen = cmd[cmd.index("--model_args") + 1]
-        if mode["rc"] != 0:
+        if "ablator.evaluate.lm_eval_worker" in cmd:
+            spec_p = Path(cmd[cmd.index("--spec") + 1])
+            seen_worker_specs.append(spec_p)
+            spec_data = json.loads(spec_p.read_text(encoding="utf-8"))
+            ma_seen = spec_data["effective_model_args"]
+            for idx, item in enumerate(spec_data["tasks"]):
+                tdir = Path(item["task_dir"])
+                tdir.mkdir(parents=True, exist_ok=True)
+                if idx == 0:
+                    (tdir / "lm_eval_results_2026-12-27T00-00-01.json").write_text(
+                        json.dumps({
+                            "results": {item["task"]: {"exact_match,strict-match": 0.9}},
+                            "config": {"model": "openai-chat-completions", "model_args": ma_seen},
+                            "configs": {item["task"]: {"metadata": {"base_url": live_base_url}}},
+                            "response_model": "gpt-4o-2024-11-20",
+                        }),
+                        encoding="utf-8",
+                    )
+                else:
+                    (tdir / "lm_eval_results_2026-12-27T00-00-02.json").write_text(
+                        f'{{"config": {{"model_args": "{live_base_url}',
+                        encoding="utf-8",
+                    )
             return subprocess.CompletedProcess(
-                cmd, 1, stdout="", stderr=f"failed calling {live_base_url} with key {env_key}",
+                cmd, mode["rc"], stdout="", stderr=f"worker failed calling {live_base_url} with key {env_key}",
             )
+
+        ma_seen = cmd[cmd.index("--model_args") + 1]
         out_path = Path(cmd[cmd.index("--output_path") + 1])
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        (out_path.parent / "lm_eval_results_2026-12-27T00-00-00.json").write_text(
-            json.dumps({
-                "results": {"gsm8k_cot": {"exact_match,strict-match": 0.9}},
-                "config": {"model": "openai-chat-completions", "model_args": ma_seen},
-                "response_model": "gpt-4o-2024-11-20",
-            }),
-            encoding="utf-8",
-        )
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if mode["write_valid"]:
+            valid_file = out_path.parent / "lm_eval_results_2026-12-27T00-00-00.json"
+            valid_file.write_text(
+                json.dumps({
+                    "results": {"gsm8k_cot": {"exact_match,strict-match": 0.9}},
+                    "config": {"model": "openai-chat-completions", "model_args": ma_seen},
+                    "configs": {"gsm8k_cot": {"metadata": {"base_url": live_base_url}}},
+                    "response_model": "gpt-4o-2024-11-20",
+                }),
+                encoding="utf-8",
+            )
+            valid_file.chmod(0o640)
+        if mode["write_malformed"]:
+            (out_path.parent / "lm_eval_results_2026-12-27T00-00-01.json").write_text(
+                f'{{"config": {{"model_args": "{live_base_url}',
+                encoding="utf-8",
+            )
+        stderr_txt = f"failed calling {live_base_url} with key {env_key}" if mode["rc"] != 0 else ""
+        return subprocess.CompletedProcess(cmd, mode["rc"], stdout="", stderr=stderr_txt)
 
     monkeypatch.setattr(cap_mod.subprocess, "run", fake_lm_eval)
     out_dir = tmp_path / "lm_eval_provider"
@@ -2811,14 +2846,91 @@ def test_provider_lm_eval_live_base_url_credentials_guarded_and_sanitized(monkey
     assert json.loads(norm["model_args"])["base_url"] == safe_base_url
     for artifact in sorted(out_dir.rglob("*.json")):
         blob = artifact.read_text(encoding="utf-8")
-        for secret in (env_key, "lmuser", "lmpass123", "lmqsec123"):
+        for secret in leaked_secrets:
             assert secret not in blob, f"{secret!r} leaked into {artifact}"
 
-    mode["rc"] = 1
-    with pytest.raises(RuntimeError) as exc_info:
+    # 3. Round 15: failing lm_eval (exit 1) that wrote valid + truncated credential-bearing results JSONs
+    #    must still scrub valid newly written files, unlink malformed newly written files, and leave
+    #    unrelated pre-existing files untouched (across task_checkpoints=False, task_checkpoints=True direct,
+    #    and task_checkpoints=True multi-task worker paths).
+    preexisting_sentinel = json.dumps({
+        "results": {"historical": {"acc": 0.5}},
+        "sentinel": "untouched-preexisting-record",
+        "config": {"model_args": json_ma},
+    })
+    for task_checkpoints, resume_flag, run_tasks in (
+        (False, False, ["gsm8k_cot"]),
+        (True, True, ["gsm8k_cot"]),
+        (True, True, ["gsm8k_cot", "ifeval"]),
+    ):
+        fail_dir = tmp_path / f"lm_eval_fail_ckpt_{int(task_checkpoints)}_{len(run_tasks)}"
+        fail_dir.mkdir(parents=True, exist_ok=True)
+        preexisting = fail_dir / "lm_eval_results_2026-12-01T00-00-00.json"
+        preexisting.write_text(preexisting_sentinel, encoding="utf-8")
+
+        mode.update({"rc": 1, "write_valid": True, "write_malformed": True})
+        with pytest.raises(RuntimeError) as exc_info:
+            cap_mod.run_lm_eval(
+                "gpt-4o-2024-11-20",
+                fail_dir,
+                tasks=run_tasks,
+                model_args=json_ma,
+                model_backend="openai-chat-completions",
+                extra_env=env,
+                apply_chat_template=True,
+                provider="openai",
+                task_checkpoints=task_checkpoints,
+                resume=resume_flag,
+            )
+        err_msg = str(exc_info.value)
+        for secret in leaked_secrets:
+            assert secret not in err_msg
+
+        # Pre-existing unrelated file must be completely untouched.
+        assert preexisting.read_text(encoding="utf-8") == preexisting_sentinel
+
+        # Newly written valid file must remain, keep permissions (where set), and contain zero credentials;
+        # newly written truncated/malformed file must be unlinked.
+        new_files = [
+            p for p in sorted(fail_dir.rglob("*results*.json"))
+            if p != preexisting and not p.is_symlink()
+        ]
+        assert len(new_files) == 1
+        scrubbed_raw = json.loads(new_files[0].read_text(encoding="utf-8"))
+        assert json.loads(scrubbed_raw["config"]["model_args"])["base_url"] == safe_base_url
+        assert scrubbed_raw["configs"]["gsm8k_cot"]["metadata"]["base_url"] == safe_base_url
+        if len(run_tasks) == 1:
+            assert (new_files[0].stat().st_mode & 0o777) == 0o640
+        scrubbed_blob = new_files[0].read_text(encoding="utf-8")
+        for secret in leaked_secrets:
+            assert secret not in scrubbed_blob, f"{secret!r} survived failure in {new_files[0]}"
+        assert not list(fail_dir.rglob("*00-00-02.json"))
+        if len(run_tasks) == 1:
+            assert not list(fail_dir.rglob("*00-00-01.json"))
+
+    assert seen_worker_specs and all(not p.exists() for p in seen_worker_specs)
+
+    # 3b. Symlink pointing outside root_dir is never read, modified, or unlinked by the scrubber.
+    outside_target = tmp_path / "outside_results.json"
+    outside_target.write_text(preexisting_sentinel, encoding="utf-8")
+    sym_dir = tmp_path / "lm_eval_symlink_guard"
+    sym_dir.mkdir()
+    escape_link = sym_dir / "escape_results.json"
+    escape_link.symlink_to(outside_target)
+    valid_paths, removed_paths = cap_mod._scrub_newly_written_lm_eval_results(
+        sym_dir, {}, env=env, extra_secrets=leaked_secrets,
+    )
+    assert valid_paths == [] and removed_paths == []
+    assert outside_target.read_text(encoding="utf-8") == preexisting_sentinel
+    assert escape_link.is_symlink()
+
+    # 4. Exit 0 with a newly written truncated/malformed results JSON fails closed and unlinks the malformed file.
+    mode.update({"rc": 0, "write_valid": True, "write_malformed": True})
+    zero_malformed_dir = tmp_path / "lm_eval_rc0_malformed"
+    with pytest.raises(RuntimeError, match="malformed/unreadable"):
         cap_mod.run_lm_eval(
             "gpt-4o-2024-11-20",
-            tmp_path / "lm_eval_provider_fail",
+            zero_malformed_dir,
             tasks=["gsm8k_cot"],
             model_args=json_ma,
             model_backend="openai-chat-completions",
@@ -2826,6 +2938,8 @@ def test_provider_lm_eval_live_base_url_credentials_guarded_and_sanitized(monkey
             apply_chat_template=True,
             provider="openai",
         )
-    err_msg = str(exc_info.value)
-    for secret in (env_key, "lmuser", "lmpass123", "lmqsec123"):
-        assert secret not in err_msg
+    assert not list(zero_malformed_dir.rglob("*00-00-01.json"))
+    for artifact in sorted(zero_malformed_dir.rglob("*.json")):
+        blob = artifact.read_text(encoding="utf-8")
+        for secret in leaked_secrets:
+            assert secret not in blob

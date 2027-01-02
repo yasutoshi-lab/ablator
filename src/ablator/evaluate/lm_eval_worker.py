@@ -427,7 +427,9 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         pass
 
     from .capability import (
+        _extract_lm_eval_model_args_base_url_secrets,
         _sanitize_lm_eval_model_args_base_url,
+        _scrub_lm_eval_raw_results_file,
         build_normalized_lm_eval_record,
         latest_record,
         results_files,
@@ -454,15 +456,21 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     _apply_initial_seeds(list(seeds) if isinstance(seeds, (list, tuple)) else None)
 
     lm = _initialize_lm(cfg)
+    safe_metadata = _sanitize_lm_eval_model_args_base_url(getattr(cfg, "metadata", None) or {})
     task_manager = TaskManager(
         include_path=getattr(cfg, "include_path", None),
-        metadata=getattr(cfg, "metadata", None) or {},
+        metadata=safe_metadata,
     )
 
     cache_req = getattr(cfg, "cache_requests", None) or {}
     completed: list[str] = []
     total = len(task_items)
     provider = spec.get("provider")
+    base_url_secrets = list(dict.fromkeys([
+        *_extract_lm_eval_model_args_base_url_secrets(spec.get("model_args")),
+        *_extract_lm_eval_model_args_base_url_secrets(spec.get("effective_model_args")),
+        *_extract_lm_eval_model_args_base_url_secrets(cfg.model_args),
+    ]))
 
     for idx, item in enumerate(task_items, start=1):
         task_name = str(item["task"])
@@ -511,7 +519,7 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
             torch_random_seed=torch_seed,
             fewshot_random_seed=fewshot_seed,
             confirm_run_unsafe_code=getattr(cfg, "confirm_run_unsafe_code", False),
-            metadata=getattr(cfg, "metadata", None) or {},
+            metadata=safe_metadata,
         )
         sig = inspect.signature(simple_evaluate)
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -558,6 +566,13 @@ def run_worker_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
             )
         chosen = latest_record(written)
         raw = json.loads(chosen.read_text(encoding="utf-8"))
+        if provider is not None or base_url_secrets:
+            _scrub_lm_eval_raw_results_file(
+                chosen,
+                raw,
+                env=os.environ,
+                extra_secrets=base_url_secrets,
+            )
         validate_requested_cap(
             raw,
             requested_cap=spec.get("requested_cap"),
