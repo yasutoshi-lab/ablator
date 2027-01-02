@@ -50,7 +50,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..edit.weights import _decoder_layer_number, classify_expert, router_side_word
+from ..edit.weights import _decoder_layer_number, classify_expert, router_side_word, text_decoder_layers
 from ..extract.residuals import forward_no_cache_kwargs
 from ..provenance import real_device
 
@@ -352,8 +352,38 @@ def record_dace_report_to_manifest(
     return payload
 
 
-def _read_config_activation_fields(config: Any) -> list[tuple[str, str]]:
-    """Read both ``hidden_act`` and ``hidden_activation`` across root and text configs."""
+_NON_TEXT_MODALITY_PARTS = frozenset({
+    "visual",
+    "vision",
+    "vision_tower",
+    "vision_model",
+    "vision_encoder",
+    "image_encoder",
+    "multi_modal_projector",
+    "mm_projector",
+    "projector",
+    "audio_tower",
+    "audio_model",
+    "audio_encoder",
+    "audio",
+    "encoder",
+    "mtp",
+})
+
+
+def _is_non_text_module_path(name: str) -> bool:
+    """Whether ``name`` belongs to a vision/audio/encoder/projector/MTP subtree outside the text decoder (#1516)."""
+    for part in name.split("."):
+        low = part.lower()
+        if low in _NON_TEXT_MODALITY_PARTS or any(
+            tok in low for tok in ("vision", "visual", "audio", "projector", "encoder", "multimodal", "multi_modal")
+        ):
+            return True
+    return False
+
+
+def _config_and_text_configs(config: Any) -> list[Any]:
+    """Return root ``config`` followed by any nested text config via ``get_text_config()`` or ``text_config``."""
     if config is None:
         return []
     configs: list[Any] = [config]
@@ -361,13 +391,21 @@ def _read_config_activation_fields(config: Any) -> list[tuple[str, str]]:
     if callable(get_text):
         try:
             text_cfg = get_text()
-            if text_cfg is not None and text_cfg is not config:
+            if text_cfg is not None and not any(c is text_cfg for c in configs):
                 configs.append(text_cfg)
         except Exception:  # noqa: BLE001
             pass
-    text_attr = getattr(config, "text_config", None)
-    if text_attr is not None and text_attr not in configs:
+    text_attr = config.get("text_config") if isinstance(config, Mapping) else getattr(config, "text_config", None)
+    if text_attr is not None and not any(c is text_attr for c in configs):
         configs.append(text_attr)
+    return configs
+
+
+def _read_config_activation_fields(config: Any) -> list[tuple[str, str]]:
+    """Read both ``hidden_act`` and ``hidden_activation`` across root and text configs."""
+    configs = _config_and_text_configs(config)
+    if not configs:
+        return []
 
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -557,15 +595,16 @@ def _inspect_swiglu_mlp(
 
 
 def _find_decoder_layer_modules(model: nn.Module) -> dict[int, tuple[str, nn.Module]]:
-    """Locate decoder layer containers keyed by 0-based layer index."""
+    """Locate text decoder layer containers keyed by 0-based layer index (VLM-safe, #1516)."""
+    decoder_path, decoder_layers = text_decoder_layers(model)
+    if decoder_path is not None and decoder_layers:
+        return {i: (f"{decoder_path}.{i}", layer) for i, layer in enumerate(decoder_layers)}
+
     for attr_path in (
-        ("model", "layers"),
-        ("language_model", "model", "layers"),
-        ("language_model", "layers"),
+        ("model", "language_model", "model", "layers"),
         ("transformer", "h"),
         ("transformer", "layers"),
         ("gpt_neox", "layers"),
-        ("layers",),
         ("h",),
         ("blocks",),
     ):
@@ -574,13 +613,13 @@ def _find_decoder_layer_modules(model: nn.Module) -> dict[int, tuple[str, nn.Mod
             cur = getattr(cur, attr, None)
             if cur is None:
                 break
-        if isinstance(cur, nn.ModuleList) and len(cur) > 0:
+        if isinstance(cur, (nn.ModuleList, list, tuple)) and len(cur) > 0:
             prefix = ".".join(attr_path)
             return {i: (f"{prefix}.{i}", layer) for i, layer in enumerate(cur)}
 
     found: dict[int, tuple[str, nn.Module]] = {}
     for name, mod in model.named_modules():
-        if not name:
+        if not name or _is_non_text_module_path(name):
             continue
         idx = _decoder_layer_number(name)
         if idx is None:
@@ -593,18 +632,10 @@ def _find_decoder_layer_modules(model: nn.Module) -> dict[int, tuple[str, nn.Mod
 
 
 def _hybrid_layer_indices_from_config(config: Any) -> set[int]:
-    """Read non-standard-attention layer indices from ``config.layer_types`` when present."""
-    if config is None:
+    """Read non-standard-attention layer indices from ``config.layer_types`` (and VLM ``text_config``) when present."""
+    candidates = _config_and_text_configs(config)
+    if not candidates:
         return set()
-    candidates = [config]
-    get_text = getattr(config, "get_text_config", None)
-    if callable(get_text):
-        try:
-            tc = get_text()
-            if tc is not None and tc is not config:
-                candidates.append(tc)
-        except Exception:  # noqa: BLE001
-            pass
     hybrid: set[int] = set()
     for cfg in candidates:
         layer_types = cfg.get("layer_types") if isinstance(cfg, Mapping) else getattr(cfg, "layer_types", None)

@@ -12227,6 +12227,42 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     expected_alpha_mlp = (
         args.expected_alpha_mlp if args.expected_alpha_mlp is not None else edit_cfg.get("alpha_mlp")
     )
+    edit_targets = (
+        args.edit_targets
+        if getattr(args, "edit_targets", None) is not None
+        else (edit_cfg.get("targets") or "out")
+    )
+    expected_alpha_in = (
+        args.expected_alpha_in
+        if getattr(args, "expected_alpha_in", None) is not None
+        else edit_cfg.get("alpha_in")
+    )
+    if getattr(args, "input_gain", None) is not None:
+        input_gain_mode = str(args.input_gain)
+    elif edit_cfg and (
+        isinstance(edit_cfg.get("input_gain"), dict)
+        or target_has_input_side(edit_cfg.get("targets"))
+    ):
+        input_gain_mode = input_gain.rebuild_mode(edit_cfg)
+    else:
+        input_gain_mode = "auto"
+
+    pn_opts = _post_norm_kwargs_from_edit_cfg(edit_cfg)
+    post_norm_mode = (
+        str(args.post_norm_gain_mode)
+        if getattr(args, "post_norm_gain_mode", None) is not None
+        else pn_opts["post_norm_mode"]
+    )
+    post_norm_ridge_factor = (
+        float(args.post_norm_ridge_factor)
+        if getattr(args, "post_norm_ridge_factor", None) is not None
+        else pn_opts["post_norm_ridge_factor"]
+    )
+    post_norm_max_condition = (
+        float(args.post_norm_max_condition)
+        if getattr(args, "post_norm_max_condition", None) is not None
+        else pn_opts["post_norm_max_condition"]
+    )
     expected_op = args.expected_op if args.expected_op is not None else edit_cfg.get("op", "removal")
     raw_kernel = edit_cfg.get("kernel")
     if isinstance(raw_kernel, dict):
@@ -12377,10 +12413,16 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
             expected_rank=int(expected_rank) if expected_rank is not None else None,
             expected_alpha_attn=float(expected_alpha_attn) if expected_alpha_attn is not None else None,
             expected_alpha_mlp=float(expected_alpha_mlp) if expected_alpha_mlp is not None else None,
+            expected_alpha_in=float(expected_alpha_in) if expected_alpha_in is not None else None,
             expected_op=expected_op,
             kernel=kernel,
             kernel_config=kernel_config,
             moe_experts=args.moe_experts,
+            edit_targets=str(edit_targets),
+            input_gain_mode=input_gain_mode,
+            post_norm_mode=post_norm_mode,
+            post_norm_ridge_factor=post_norm_ridge_factor,
+            post_norm_max_condition=post_norm_max_condition,
             alpha_tol=float(args.alpha_tol),
             reference_edited_dir=ref_edited_dir,
         )
@@ -33174,6 +33216,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="expected attention alpha to compare against alpha_hat (defaults to manifest edit.alpha_attn)")
     p.add_argument("--expected-alpha-mlp", type=float, default=None,
                    help="expected MLP alpha to compare against alpha_hat (defaults to manifest edit.alpha_mlp)")
+    p.add_argument("--expected-alpha-in", "--expected-alpha-input", dest="expected_alpha_in", type=float, default=None,
+                   help="expected input-side attention alpha to compare against attn_in alpha_hat "
+                        "(defaults to manifest edit.alpha_in)")
+    p.add_argument("--edit-targets", choices=TARGETS, default=None,
+                   help="which projections were edited (defaults to manifest edit.targets or 'out')")
+    p.add_argument("--input-gain", choices=list(input_gain.INPUT_GAIN_MODES), default=None,
+                   help="input-side RMSNorm gain handling for out+v/out+qkv (defaults to manifest or 'auto')")
+    p.add_argument("--post-norm-gain-mode", choices=["ridge", "clip", "exact", "none"], default=None,
+                   help="post-norm residual metric mode (defaults to manifest edit.post_norm_gain_mode or 'ridge')")
+    p.add_argument("--post-norm-ridge-factor", type=float, default=None,
+                   help="ridge factor for post-norm metric T=sqrt(gamma^2+delta^2) (defaults to manifest or 0.1)")
+    p.add_argument("--post-norm-max-condition", type=float, default=None,
+                   help="condition cap for post-norm ridge/clip metric (defaults to manifest or 100.0)")
     p.add_argument("--expected-op", choices=["removal", "addition"], default=None,
                    help="expected edit operation sign (defaults to manifest edit.op or removal)")
     p.add_argument("--kernel", default=None,

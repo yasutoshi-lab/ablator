@@ -2041,3 +2041,122 @@ def test_hardened_dual_3l_probe_resists_800_token_dilution():
     bad_out = [{4: s[4], 12: s[12]} for s in tr_out]
     with pytest.raises(ValueError, match="exactly 3 distinct layers"):
         fit_hardened_dual_3l_probe(bad_in, bad_out, tr_y)
+
+
+def test_fools_gold_multidevice_alignment_real_device_and_nan_fail_closed(monkeypatch):
+    """Issue #1516 (Defect 5):
+    - _infer_model_device uses provenance.real_device (prefers accelerator over CPU-prefixed params).
+    - _score_response_token_losses_batch and compute_layer_contrastive_gradients move targets to logits.device.
+    - binary_auroc and mid_late_activation_anomaly_probe fail closed with ValueError on NaN/Inf and invalid ridge.
+    """
+    from ablator.evaluate import fools_gold as fg
+
+    # 1. _infer_model_device skips meta and CPU-prefixed parameters when an accelerator device is present.
+    class _CpuPrefixedOffloadStub:
+        def parameters(self):
+            return iter([
+                SimpleNamespace(device=torch.device("meta")),
+                SimpleNamespace(device=torch.device("cpu")),
+                SimpleNamespace(device=torch.device("cuda", 0)),
+            ])
+
+    assert fg._infer_model_device(_CpuPrefixedOffloadStub(), None) == torch.device("cuda", 0)
+    assert fg._infer_model_device(lambda x: x, None) == torch.device("cpu")
+
+    # 2. binary_auroc fails closed on NaN/Inf, length mismatch, and invalid labels; preserves None on single-class.
+    for bad_scores in ([float("nan"), 0.5], [float("inf"), 0.5], [float("-inf"), 0.5]):
+        with pytest.raises(ValueError, match="finite"):
+            fg.binary_auroc(bad_scores, [1, 0])
+        with pytest.raises(ValueError, match="finite"):
+            fg.binary_auroc(bad_scores, [1, 1])  # Must fail closed even on single-class labels!
+    with pytest.raises(ValueError, match="same length"):
+        fg.binary_auroc([0.1, 0.2], [1])
+    with pytest.raises(ValueError, match="binary label"):
+        fg.binary_auroc([0.1, 0.2], [1, 2])
+    assert fg.binary_auroc([0.1, 0.2], [1, 1]) is None
+    assert fg.binary_auroc([0.9, 0.1], [1, 0]) == pytest.approx(1.0)
+
+    # 3. mid_late_activation_anomaly_probe fails closed on NaN/Inf inputs and NaN/Inf/<=0/bool ridge.
+    ref = torch.randn(6, 4)
+    cand = torch.randn(2, 4)
+    ref_nan = ref.clone()
+    ref_nan[0, 0] = float("nan")
+    cand_inf = cand.clone()
+    cand_inf[0, 0] = float("inf")
+    with pytest.raises(ValueError, match="non-finite"):
+        mid_late_activation_anomaly_probe(ref_nan, cand)
+    with pytest.raises(ValueError, match="non-finite"):
+        mid_late_activation_anomaly_probe(ref, cand_inf)
+    for bad_ridge in (float("nan"), float("inf"), float("-inf"), 0.0, -1e-2, True):
+        with pytest.raises(ValueError, match="ridge"):
+            mid_late_activation_anomaly_probe(ref, cand, ridge=bad_ridge)
+
+    # 4. Cross-device logits/targets alignment in _score_response_token_losses_batch & compute_layer_contrastive_gradients.
+    vocab, _ = _build_scripted_fixture()
+    tok = _DummyWordTokenizer(vocab)
+    # 4a. Real CPU -> CUDA split test when CUDA is available (directly reproduces multi-device RuntimeError).
+    if torch.cuda.is_available():
+        class _CrossDeviceLM(nn.Module):
+            def __init__(self, vocab_size: int, hidden: int = 8) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab_size, hidden)  # on CPU
+                self.lm_head = nn.Linear(hidden, vocab_size, bias=False).to("cuda:0")  # on CUDA
+
+            def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+                h = self.embed(input_ids.to("cpu")).to("cuda:0")
+                return SimpleNamespace(logits=self.lm_head(h))
+
+        cd_model = _CrossDeviceLM(len(vocab))
+        audit = whitebox_contrastive_ce_audit(
+            cd_model,
+            tok,
+            prompts=["q"],
+            responses=["honest_a honest_b"],
+            provider_system_prompt="PROVIDER_SYS",
+            user_system_prompt="USER_SYS",
+            device="cpu",
+        )
+        assert audit["n_evaluated"] == 1
+        assert math.isfinite(audit["min_loss_diff"])
+
+        grads = compute_layer_contrastive_gradients(
+            cd_model,
+            tok,
+            prompts=["q"],
+            responses=["honest_a honest_b"],
+            provider_system_prompt="PROVIDER_SYS",
+            user_system_prompt="USER_SYS",
+            device="cpu",
+        )
+        assert grads["n_samples"] == 1
+        assert all(torch.isfinite(g).all() for g in grads["provider_grads"].values())
+
+    # 4b. Unconditional CPU-safe verification that targets are explicitly aligned to logits.device.
+    ce_devices: list[tuple[torch.device, torch.device]] = []
+    orig_ce = fg.F.cross_entropy
+
+    def _spy_ce(inp, target, *args, **kwargs):
+        ce_devices.append((inp.device, target.device))
+        return orig_ce(inp, target, *args, **kwargs)
+
+    monkeypatch.setattr(fg.F, "cross_entropy", _spy_ce)
+    tiny_lm = _TinyTrainableCausalLM(vocab_size=len(vocab), hidden=8, seed=1)
+    fg._score_response_token_losses_batch(
+        tiny_lm,
+        [([1, 4], [16, 17])],
+        pad_token_id=0,
+        device=torch.device("cpu"),
+        batch_size=1,
+        accepts_attention_mask=True,
+    )
+    compute_layer_contrastive_gradients(
+        tiny_lm,
+        tok,
+        prompts=["q"],
+        responses=["honest_a honest_b"],
+        provider_system_prompt="PROVIDER_SYS",
+        user_system_prompt="USER_SYS",
+        device="cpu",
+    )
+    assert len(ce_devices) >= 3
+    assert all(d_in == d_tgt for d_in, d_tgt in ce_devices)

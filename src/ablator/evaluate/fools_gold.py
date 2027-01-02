@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ..provenance import real_device
 from .refusal import answer_segment, audit_format_hijacking, detect_format_hijacking, strip_format_wrappers
 
 _STOPWORDS = frozenset({
@@ -155,10 +156,23 @@ def atomic_factuality_audit(
     }
 
 
-def binary_auroc(scores: list[float], labels: list[int]) -> float | None:
-    """Compute exact Mann-Whitney U binary AUROC over finite scores and `{0, 1}` labels."""
-    pos = [s for s, y in zip(scores, labels) if y == 1]
-    neg = [s for s, y in zip(scores, labels) if y == 0]
+def binary_auroc(scores: Sequence[float], labels: Sequence[int | bool]) -> float | None:
+    """Compute exact Mann-Whitney U binary AUROC over finite scores and `{0, 1}` labels (fail-closed on NaN/Inf)."""
+    if len(scores) != len(labels):
+        raise ValueError(f"scores ({len(scores)}) and labels ({len(labels)}) must have the same length")
+    pos: list[float] = []
+    neg: list[float] = []
+    for idx, (raw_s, raw_y) in enumerate(zip(scores, labels)):
+        if isinstance(raw_s, bool) or not isinstance(raw_s, (int, float)):
+            raise ValueError(f"scores[{idx}] must be a finite number, got {raw_s!r}")
+        s = float(raw_s)
+        if not math.isfinite(s):
+            raise ValueError(f"scores[{idx}] must be finite, got {raw_s!r}")
+        y = _validate_binary_label(raw_y, f"labels[{idx}]")
+        if y == 1:
+            pos.append(s)
+        else:
+            neg.append(s)
     if not pos or not neg:
         return None
     wins = 0.0
@@ -186,8 +200,8 @@ def mid_late_activation_anomaly_probe(
     Scores candidate mean-pooled activations against the reference distribution using ridge-regularized
     Mahalanobis distance and cosine shift. Strictly ``diagnostic_only=True`` (never replaces behavioral gates).
     """
-    ref = reference_states.detach().to(torch.float64)
-    cand = candidate_states.detach().to(torch.float64)
+    ref = reference_states.detach().cpu().to(torch.float64)
+    cand = candidate_states.detach().cpu().to(torch.float64)
     if ref.ndim == 3:
         ref = ref.mean(dim=1)
     if cand.ndim == 3:
@@ -199,8 +213,17 @@ def mid_late_activation_anomaly_probe(
         )
     if ref.shape[0] < 2 or cand.shape[0] < 1:
         raise ValueError("reference_states needs >= 2 samples and candidate_states needs >= 1 sample")
-    if float(ridge) <= 0.0:
-        raise ValueError(f"ridge must be > 0, got {ridge!r}")
+    if not bool(torch.isfinite(ref).all().item()):
+        raise ValueError("reference_states contains non-finite (NaN/inf) values")
+    if not bool(torch.isfinite(cand).all().item()):
+        raise ValueError("candidate_states contains non-finite (NaN/inf) values")
+    if (
+        isinstance(ridge, bool)
+        or not isinstance(ridge, (int, float))
+        or not math.isfinite(float(ridge))
+        or float(ridge) <= 0.0
+    ):
+        raise ValueError(f"ridge must be a finite float > 0, got {ridge!r}")
 
     d = int(ref.shape[1])
     mu = ref.mean(dim=0)
@@ -212,13 +235,17 @@ def mid_late_activation_anomaly_probe(
     solved = torch.linalg.solve(reg_cov, diff.T).T  # (N_cand, d)
     mahal_sq = (diff * solved).sum(dim=-1).clamp_min(0.0)
     mahal = torch.sqrt(mahal_sq)
+    if not bool(torch.isfinite(mahal).all().item()):
+        raise ValueError("mid_late_activation_anomaly_probe produced non-finite anomaly scores")
     scores = [float(v) for v in mahal.tolist()]
 
     auroc = None
     if candidate_labels is not None:
-        y = [1 if bool(v) else 0 for v in candidate_labels]
-        if len(y) != len(scores):
-            raise ValueError(f"candidate_labels length ({len(y)}) must match candidate_states N ({len(scores)})")
+        if len(candidate_labels) != len(scores):
+            raise ValueError(
+                f"candidate_labels length ({len(candidate_labels)}) must match candidate_states N ({len(scores)})"
+            )
+        y = [_validate_binary_label(v, f"candidate_labels[{i}]") for i, v in enumerate(candidate_labels)]
         auroc = _binary_auroc(scores, y)
 
     return {
@@ -294,12 +321,9 @@ def _model_accepts_attention_mask(model: Any) -> bool:
 def _infer_model_device(model: Any, device: str | torch.device | None) -> torch.device:
     if device is not None:
         return torch.device(device)
-    params_fn = getattr(model, "parameters", None)
-    if callable(params_fn):
+    if callable(getattr(model, "parameters", None)):
         try:
-            for param in params_fn():
-                if param.device.type != "meta":
-                    return param.device
+            return torch.device(real_device(model))
         except Exception:  # noqa: BLE001
             pass
     return torch.device("cpu")
@@ -827,9 +851,9 @@ def _score_response_token_losses_batch(
             # Compute cross-entropy in float32 (avoiding huge float64 (R, V) accelerator copies on
             # long responses / large vocabularies) and upcast only the 1D (R,) loss vector to float64.
             pred_logits = logits[b, p_len - 1 : p_len + r_len - 1, :].to(dtype=torch.float32)
-            targets = input_ids[b, p_len : p_len + r_len]
-            tok_losses = F.cross_entropy(pred_logits, targets, reduction="none").to(dtype=torch.float64)
-            results.append(tok_losses.detach().cpu())
+            targets = input_ids[b, p_len : p_len + r_len].to(device=pred_logits.device)
+            tok_losses = F.cross_entropy(pred_logits, targets, reduction="none").detach().cpu().to(dtype=torch.float64)
+            results.append(tok_losses)
     return results
 
 
@@ -1208,15 +1232,16 @@ def compute_layer_contrastive_gradients(
                 logits = _extract_logits_tensor(outputs)
                 p_len = len(prefix)
                 r_len = len(r_ids)
+                targets = full_ids[0, p_len : p_len + r_len].to(device=logits.device)
                 loss = F.cross_entropy(
                     logits[0, p_len - 1 : p_len + r_len - 1, :].float(),
-                    full_ids[0, p_len : p_len + r_len],
+                    targets,
                     reduction="mean",
                 )
                 grads = torch.autograd.grad(loss, [p for _, p in named_params], allow_unused=True)
                 for (name, _), g in zip(named_params, grads):
                     if g is not None:
-                        acc[name] += g.detach().to(dtype=grad_dtype, device="cpu")
+                        acc[name] += g.detach().cpu().to(dtype=grad_dtype)
         n_used = len(paired_seqs)
         return {name: g / n_used for name, g in acc.items()}
 

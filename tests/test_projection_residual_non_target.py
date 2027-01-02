@@ -198,3 +198,197 @@ def test_cmd_projection_residual_compare_to_rejects_traversal_and_symlinks(tmp_p
     capsys.readouterr()
     assert cli_mod.cmd_projection_residual(dir_args) == 2
     assert "must not be a symlink" in capsys.readouterr().err
+
+
+def test_projection_residual_out_v_ridge_postnorm_and_top_level_layers(tmp_path: Path):
+    """Issue #1516 (Defect 1):
+    - shard_export.gain_name returns None for kind='attn_in' (no KeyError on post-norm models) and handles
+      top-level 'layers.0....' names.
+    - out+v / out+qkv attn_in weights are evaluated as column projections (transposed + input_layernorm gain)
+      with ~0 r_hat and accurate alpha_hat on both pre-norm and post-norm models.
+    - Default post_norm_mode='ridge' uses T = diag(sqrt(gamma^2 + delta^2)) so legitimate ridge edits
+      (including high-condition/near-zero gamma) pass with r_hat ~ 0 and accurate alpha_hat.
+    """
+    import pytest
+
+    from ablator.edit.weights import edit_one_tensor, norm_gain
+    from ablator.evaluate.projection_residual import compute_matrix_projection_residual
+    from ablator.shard_export import gain_name
+
+    torch.manual_seed(1516)
+    d = 12
+    r = torch.randn(d, dtype=torch.float32)
+    r = r / r.norm()
+
+    # 1. gain_name must not raise KeyError on post-norm attn_in and must support top-level layers.0.*
+    top_names = {
+        "layers.0.post_attention_layernorm.weight",
+        "layers.0.post_feedforward_layernorm.weight",
+        "layers.0.input_layernorm.weight",
+    }
+    assert gain_name("layers.0.self_attn.v_proj.weight", top_names, "attn_in", "gemma2") is None
+    assert gain_name("layers.0.self_attn.o_proj.weight", top_names, "attn", "gemma2") == (
+        "layers.0.post_attention_layernorm.weight"
+    )
+
+    # 2. Direct ridge vs exact metric comparison with near-zero / small gamma entries (high condition number)
+    w_o = torch.randn(d, d, dtype=torch.float32)
+    gamma_ill = torch.tensor([1e-4, 0.02, 0.05, 0.1, 0.15, 3.0, 2.5, 0.08, 0.03, 2.8, 0.12, 2.2], dtype=torch.float32)
+    w_o_ridge, _, _, _ = edit_one_tensor(w_o, r, 0.75, gamma_ill, "none", post_norm_mode="ridge")
+    res_ridge = compute_matrix_projection_residual(w_o, w_o_ridge, gamma=gamma_ill, post_norm_mode="ridge")
+    assert res_ridge["post_norm_gain_applied"] is True
+    assert res_ridge["post_norm_mode"] == "ridge"
+    assert res_ridge["r_hat"] < 1e-5
+    assert res_ridge["alpha_hat"] == pytest.approx(0.75, abs=1e-4)
+
+    # Legacy exact metric mis-evaluates a ridge edit (exceeds float32 threshold 1e-3).
+    res_wrong_exact = compute_matrix_projection_residual(w_o, w_o_ridge, gamma=gamma_ill, post_norm_mode="exact")
+    assert res_wrong_exact["r_hat"] > 0.01
+    assert res_wrong_exact["r_hat"] > 100.0 * res_ridge["r_hat"]
+
+    # Exact edit evaluated under post_norm_mode='exact' has ~0 r_hat and exact alpha_hat.
+    w_o_exact, _, _, _ = edit_one_tensor(w_o, r, 0.75, gamma_ill, "none", post_norm_mode="exact")
+    res_exact = compute_matrix_projection_residual(w_o, w_o_exact, gamma=gamma_ill, post_norm_mode="exact")
+    assert res_exact["r_hat"] < 1e-5
+    assert res_exact["alpha_hat"] == pytest.approx(0.75, abs=1e-4)
+
+    # post_norm_mode='none' evaluates identity metric (unscaled).
+    w_o_plain, _, _, _ = edit_one_tensor(w_o, r, 0.65, None, "none")
+    res_none = compute_matrix_projection_residual(w_o, w_o_plain, gamma=gamma_ill, post_norm_mode="none")
+    assert res_none["post_norm_gain_applied"] is False
+    assert res_none["r_hat"] < 1e-5
+    assert res_none["alpha_hat"] == pytest.approx(0.65, abs=1e-4)
+
+    # 3. End-to-end post-norm checkpoint (gemma2) with top-level 'layers.0.*' prefix + out+v edit
+    raw_in_ln = torch.linspace(-0.3, 0.8, d, dtype=torch.float32)
+    raw_post_attn = torch.tensor([-0.999, -0.8, -0.2, 0.1, 0.5, 1.5, 0.2, -0.4, 0.8, 1.1, -0.1, 0.3], dtype=torch.float32)
+    raw_post_mlp = torch.linspace(-0.95, 1.2, d, dtype=torch.float32)
+    g_in = norm_gain(raw_in_ln, "gemma2")
+    g_attn = norm_gain(raw_post_attn, "gemma2")
+    g_mlp = norm_gain(raw_post_mlp, "gemma2")
+
+    w_v = torch.randn(6, d, dtype=torch.float32)
+    w_mlp = torch.randn(d, 10, dtype=torch.float32)
+    base_post = {
+        "layers.0.input_layernorm.weight": raw_in_ln,
+        "layers.0.post_attention_layernorm.weight": raw_post_attn,
+        "layers.0.post_feedforward_layernorm.weight": raw_post_mlp,
+        "layers.0.self_attn.v_proj.weight": w_v,
+        "layers.0.self_attn.o_proj.weight": w_o,
+        "layers.0.mlp.down_proj.weight": w_mlp,
+    }
+    w_v_ed, _, _, _ = edit_one_tensor(w_v, r, 0.80, None, "none", side="in", input_gain=g_in)
+    w_o_ed, _, _, _ = edit_one_tensor(w_o, r, 0.70, g_attn, "none", post_norm_mode="ridge")
+    w_mlp_ed, _, _, _ = edit_one_tensor(w_mlp, r, 0.50, g_mlp, "none", post_norm_mode="ridge")
+    edited_post = {
+        **base_post,
+        "layers.0.self_attn.v_proj.weight": w_v_ed,
+        "layers.0.self_attn.o_proj.weight": w_o_ed,
+        "layers.0.mlp.down_proj.weight": w_mlp_ed,
+    }
+
+    base_p = tmp_path / "post_base"
+    edit_p = tmp_path / "post_edit"
+    for dpath, tensors in ((base_p, base_post), (edit_p, edited_post)):
+        dpath.mkdir(parents=True, exist_ok=True)
+        (dpath / "config.json").write_text(
+            json.dumps({"model_type": "gemma2", "hidden_size": d, "num_hidden_layers": 1}),
+            encoding="utf-8",
+        )
+        save_file(tensors, str(dpath / "model.safetensors"))
+
+    rec_post = evaluate_checkpoints_projection_residual(
+        base_p,
+        edit_p,
+        edit_targets="out+v",
+        expected_rank=1,
+        expected_alpha_attn=0.70,
+        expected_alpha_mlp=0.50,
+        expected_alpha_in=0.80,
+    )
+    assert rec_post["summary"]["passed"] is True
+    assert rec_post["summary"]["flagged_count"] == 0
+    assert rec_post["consistency"]["rank_match_rate"] == pytest.approx(1.0)
+    assert rec_post["consistency"]["alpha_match_rate"] == pytest.approx(1.0)
+    by_name = {m["name"]: m for m in rec_post["matrices"]}
+    assert by_name["layers.0.self_attn.v_proj.weight"]["side"] == "in"
+    assert by_name["layers.0.self_attn.v_proj.weight"]["input_gain_applied"] is True
+    assert by_name["layers.0.self_attn.v_proj.weight"]["r_hat"] < 1e-5
+    assert by_name["layers.0.self_attn.v_proj.weight"]["alpha_hat"] == pytest.approx(0.80, abs=1e-4)
+    assert by_name["layers.0.self_attn.o_proj.weight"]["post_norm_gain_applied"] is True
+    assert by_name["layers.0.self_attn.o_proj.weight"]["r_hat"] < 1e-5
+    assert by_name["layers.0.mlp.down_proj.weight"]["post_norm_gain_applied"] is True
+    assert by_name["layers.0.mlp.down_proj.weight"]["r_hat"] < 1e-5
+
+    # 4. Pre-norm (llama) out+qkv with input_gain_mode='auto' and 'ignore'
+    in_ln_llama = torch.linspace(0.5, 2.0, d, dtype=torch.float32)
+    base_pre = {
+        "model.layers.0.input_layernorm.weight": in_ln_llama,
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(d, d, dtype=torch.float32),
+        "model.layers.0.self_attn.v_proj.weight": w_v,
+        "model.layers.0.self_attn.o_proj.weight": w_o,
+    }
+    wq_ed, _, _, _ = edit_one_tensor(
+        base_pre["model.layers.0.self_attn.q_proj.weight"], r, 0.9, None, "none", side="in", input_gain=in_ln_llama
+    )
+    wv_ed, _, _, _ = edit_one_tensor(w_v, r, 0.9, None, "none", side="in", input_gain=in_ln_llama)
+    wo_ed, _, _, _ = edit_one_tensor(w_o, r, 0.6, None, "none")
+    edit_pre = {
+        **base_pre,
+        "model.layers.0.self_attn.q_proj.weight": wq_ed,
+        "model.layers.0.self_attn.v_proj.weight": wv_ed,
+        "model.layers.0.self_attn.o_proj.weight": wo_ed,
+    }
+    base_l = tmp_path / "llama_base"
+    edit_l = tmp_path / "llama_edit"
+    _write_checkpoint(base_l, base_pre)
+    _write_checkpoint(edit_l, edit_pre)
+    rec_pre = evaluate_checkpoints_projection_residual(
+        base_l, edit_l, edit_targets="out+qkv", expected_alpha_attn=0.6, expected_alpha_in=0.9
+    )
+    assert rec_pre["summary"]["passed"] is True
+    assert rec_pre["consistency"]["alpha_match_rate"] == pytest.approx(1.0)
+    pre_by_name = {m["name"]: m for m in rec_pre["matrices"]}
+    assert pre_by_name["model.layers.0.self_attn.v_proj.weight"]["r_hat"] < 1e-5
+    assert pre_by_name["model.layers.0.self_attn.q_proj.weight"]["r_hat"] < 1e-5
+
+    # 5. CLI cmd_projection_residual reads targets, alpha_in, input_gain, and post_norm_gain_mode from manifest
+    from ablator import cli as cli_mod
+    from ablator import manifest as manifest_mod
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
+    run_dir = tmp_path / "run_post_v"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_p), config="edit")
+    manifest["edit"] = {
+        "targets": "out+v",
+        "rank": 1,
+        "alpha_attn": 0.70,
+        "alpha_mlp": 0.50,
+        "alpha_in": 0.80,
+        "op": "removal",
+        "post_norm_correction": True,
+        "post_norm_gain_mode": "ridge",
+        "post_norm_ridge_factor": 0.1,
+        "post_norm_max_condition": 100.0,
+        "input_gain": {"mode": "auto"},
+        "input_gain_rule": INPUT_GAIN_RULE,
+    }
+    manifest_mod.write(run_dir, manifest)
+
+    parser = cli_mod.build_parser()
+    out_json = tmp_path / "cli_post_v.json"
+    cli_args = parser.parse_args([
+        "projection-residual",
+        "--base", str(base_p),
+        "--edited", str(edit_p),
+        "--run-dir", str(run_dir),
+        "--out", str(out_json),
+        "--strict",
+    ])
+    assert cli_mod.cmd_projection_residual(cli_args) == 0
+    cli_rec = json.loads(out_json.read_text(encoding="utf-8"))
+    assert cli_rec["edit_targets"] == "out+v"
+    assert cli_rec["post_norm_mode"] == "ridge"
+    assert cli_rec["consistency"]["expected_alpha_in"] == pytest.approx(0.80)
+    assert cli_rec["consistency"]["alpha_match_rate"] == pytest.approx(1.0)
+    assert cli_rec["summary"]["passed"] is True

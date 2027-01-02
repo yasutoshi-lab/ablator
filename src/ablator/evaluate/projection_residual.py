@@ -35,9 +35,21 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from ..edit.input_gain import (
+    ATTENTION_INPUT_NORM_FORMS,
+    ATTENTION_INPUT_NORMS,
+    GAIN_CONDITION_LIMIT,
+    INPUT_GAIN_MODES,
+    input_norm_name,
+)
 from ..edit.kernel import kernel_weights
 from ..edit.weights import (
+    DEFAULT_POSTNORM_MAX_CONDITION,
+    DEFAULT_POSTNORM_MODE,
+    DEFAULT_POSTNORM_RIDGE_FACTOR,
+    GAIN_FLOOR,
     POSTNORM_ARCHS,
+    TARGETS,
     _layer_index,
     classify_expert,
     expert_axis,
@@ -49,6 +61,7 @@ from ..edit.weights import (
     layer_count_from,
     model_types_of,
     norm_gain,
+    validate_post_norm_options,
 )
 from ..shard_export import (
     _hash_file_sha256,
@@ -188,6 +201,71 @@ def _top_k_left_singular_vectors(
     return (q_mat @ u_small[:, :k]).contiguous()
 
 
+def _layer_path_of(tensor_name: str) -> str | None:
+    """Return the decoder layer prefix (e.g. ``'model.layers.0'`` or ``'layers.0'``) for ``tensor_name``."""
+    parts = tensor_name.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part in ("layers", "h", "blocks") and parts[i + 1].isdigit():
+            return ".".join(parts[: i + 2])
+    return None
+
+
+def _resolve_post_norm_metric_options(
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> tuple[str, float, float | None]:
+    """Validate post-norm metric options, also accepting ``'none'`` for unscaled identity evaluation."""
+    if post_norm_mode == "none":
+        return "none", float(post_norm_ridge_factor), post_norm_max_condition
+    return validate_post_norm_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+
+
+def _post_norm_metric_diagonal(
+    gamma: torch.Tensor,
+    *,
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
+) -> torch.Tensor | None:
+    """Compute the diagonal metric ``T`` (1D CPU float64) matching ``edit/weights.py`` post-norm projection.
+
+    - ``'ridge'`` (default, #1402): ``delta = max(ridge_factor * rms(gamma), max|gamma| / max_condition)``,
+      ``T = sqrt(gamma^2 + delta^2)``. In this metric, the ridge oblique update
+      ``W' = W - alpha * A (R D W)`` becomes an exact orthogonal projection ``T W' = (I - alpha Q Q^T)(T W)``.
+    - ``'exact'``: ``T = gamma`` (legacy exact ``D = diag(gamma)``).
+    - ``'clip'``: sign-preserving ``gamma`` floored at ``max(GAIN_FLOOR, max|gamma| / max_condition)``.
+    - ``'none'``: returns ``None`` (identity metric, unscaled).
+    """
+    mode, ridge_factor, max_cond = _resolve_post_norm_metric_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+    if mode == "none":
+        return None
+    g = gamma.detach().cpu().to(dtype=torch.float64).reshape(-1)
+    if not bool(torch.isfinite(g).all().item()):
+        raise ValueError("gamma contains non-finite values")
+    if mode == "exact":
+        return g
+    abs_g = g.abs()
+    largest = float(abs_g.max().item()) if abs_g.numel() else 0.0
+    if mode == "clip":
+        cond_cap = max_cond if max_cond is not None else float(GAIN_CONDITION_LIMIT)
+        g_floor = max(GAIN_FLOOR, largest / cond_cap) if largest >= GAIN_FLOOR else GAIN_FLOOR
+        sign = torch.where(g < 0, -torch.ones_like(g), torch.ones_like(g))
+        return torch.where(abs_g < g_floor, sign * g_floor, g)
+    # ridge
+    rms = float(torch.sqrt((g * g).mean()).item()) if g.numel() else 0.0
+    delta_ridge = ridge_factor * rms
+    delta_cond = (largest / max_cond) if max_cond is not None else 0.0
+    delta = max(delta_ridge, delta_cond)
+    if delta > 0.0:
+        return torch.sqrt(g * g + delta * delta)
+    return g
+
+
 def compute_matrix_projection_residual(
     w_base: torch.Tensor,
     w_edited: torch.Tensor,
@@ -195,23 +273,36 @@ def compute_matrix_projection_residual(
     max_k: int = DEFAULT_MAX_K,
     exact_svd_threshold: int = EXACT_SVD_THRESHOLD,
     gamma: torch.Tensor | None = None,
+    side: str = "out",
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
 ) -> dict[str, Any]:
     """Compute projection residual ``(r_hat, k_hat, alpha_hat)`` for one 2D matrix pair on CPU.
 
     Parameters
     ----------
     w_base, w_edited:
-        2D tensors of identical shape ``(m, n)`` where ``m`` is the output (residual)
-        dimension and ``n`` is the input dimension.
+        2D tensors of identical shape ``(m, n)`` where ``m`` is the output dimension and ``n``
+        is the input dimension.
     max_k:
         Maximum rank ``K`` to sweep (clamped to ``min(m, n)``).
     gamma:
-        Optional 1D post-norm gain vector of length ``m`` for post-norm architectures
-        (e.g. Gemma-2/3/4, OLMo-2/3, GLM-4). When supplied, both matrices are evaluated in
-        the post-norm residual basis ``(D W, D W')`` with ``D = diag(gamma)``, where the
-        gain-corrected edit ``W' = D^{-1}(I - alpha U U^T) D W`` is an exact orthogonal
-        projection removal.
+        Optional 1D gain vector:
+        - When ``side="out"`` (length ``m``): post-norm output gain for post-norm architectures
+          (Gemma-2/3/4, OLMo-2/3, EXAONE-4, GLM-4). Evaluated in the diagonal metric ``T``
+          matching ``post_norm_mode``: ``T = diag(sqrt(gamma^2 + delta^2))`` for ``"ridge"``
+          (default, #1402), ``T = diag(gamma)`` for ``"exact"``, clipped gain for ``"clip"``,
+          or identity for ``"none"``.
+        - When ``side="in"`` (length ``n``): input-side RMSNorm gain (``input_layernorm``) for
+          ``out+v`` / ``out+qkv`` column projections ``W' = W - alpha W D_g R^T R D_g^{-1}``,
+          evaluated on transposed weights in the exact basis ``(D_g W^T, D_g (W')^T)`` (#1516).
+    side:
+        ``"out"`` for row/output-side projections (``o_proj``, ``down_proj``) or ``"in"`` for
+        column/input-side projections (``v_proj``, ``q_proj``, ``k_proj``, etc.).
     """
+    if side not in ("out", "in"):
+        raise ValueError(f"side must be 'out' or 'in', got {side!r}")
     if w_base.dim() != 2 or w_edited.dim() != 2:
         raise ValueError(
             f"expected 2D tensors, got shapes {tuple(w_base.shape)} and {tuple(w_edited.shape)}"
@@ -225,18 +316,45 @@ def compute_matrix_projection_residual(
 
     base_dtype = normalize_dtype_name(w_base.dtype)
     edited_dtype = normalize_dtype_name(w_edited.dtype)
-    m, n = int(w_base.shape[0]), int(w_base.shape[1])
+    orig_m, orig_n = int(w_base.shape[0]), int(w_base.shape[1])
 
-    w0 = w_base.detach().to(device="cpu", dtype=torch.float64)
-    w1 = w_edited.detach().to(device="cpu", dtype=torch.float64)
+    # Move to CPU before promoting to float64 so MPS tensors never hit float64-on-MPS errors (#1516).
+    w0 = w_base.detach().cpu().to(dtype=torch.float64)
+    w1 = w_edited.detach().cpu().to(dtype=torch.float64)
+    if side == "in":
+        w0 = w0.T.contiguous()
+        w1 = w1.T.contiguous()
+    m, n = int(w0.shape[0]), int(w0.shape[1])
+
     post_norm_applied = False
+    input_gain_applied = False
+    applied_post_norm_mode: str | None = None
     if gamma is not None:
-        g = gamma.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
-        if int(g.numel()) != m:
-            raise ValueError(f"gamma length {int(g.numel())} does not match matrix output dim {m}")
-        w0 = w0 * g.unsqueeze(1)
-        w1 = w1 * g.unsqueeze(1)
-        post_norm_applied = True
+        g_raw = gamma.detach().cpu().to(dtype=torch.float64).reshape(-1)
+        if int(g_raw.numel()) != m:
+            axis_label = "input" if side == "in" else "output"
+            raise ValueError(f"gamma length {int(g_raw.numel())} does not match matrix {axis_label} dim {m}")
+        if side == "in":
+            if not bool(torch.isfinite(g_raw).all().item()):
+                raise ValueError("input gamma contains non-finite values")
+            w0 = w0 * g_raw.unsqueeze(1)
+            w1 = w1 * g_raw.unsqueeze(1)
+            input_gain_applied = True
+        else:
+            mode_resolved, _, _ = _resolve_post_norm_metric_options(
+                post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+            )
+            metric = _post_norm_metric_diagonal(
+                g_raw,
+                post_norm_mode=post_norm_mode,
+                post_norm_ridge_factor=post_norm_ridge_factor,
+                post_norm_max_condition=post_norm_max_condition,
+            )
+            if metric is not None:
+                w0 = w0 * metric.unsqueeze(1)
+                w1 = w1 * metric.unsqueeze(1)
+                post_norm_applied = True
+                applied_post_norm_mode = mode_resolved
     delta = w1 - w0
 
     base_norm = float(torch.linalg.norm(w0, ord="fro").item())
@@ -247,10 +365,13 @@ def compute_matrix_projection_residual(
         return {
             "status": "unchanged",
             "modified": False,
-            "shape": [m, n],
+            "side": side,
+            "shape": [orig_m, orig_n],
             "base_dtype": base_dtype,
             "edited_dtype": edited_dtype,
             "post_norm_gain_applied": post_norm_applied,
+            "post_norm_mode": applied_post_norm_mode,
+            "input_gain_applied": input_gain_applied,
             "base_norm": base_norm,
             "delta_norm": 0.0,
             "delta_relative_norm": 0.0,
@@ -310,10 +431,13 @@ def compute_matrix_projection_residual(
     return {
         "status": "measured",
         "modified": True,
-        "shape": [m, n],
+        "side": side,
+        "shape": [orig_m, orig_n],
         "base_dtype": base_dtype,
         "edited_dtype": edited_dtype,
         "post_norm_gain_applied": post_norm_applied,
+        "post_norm_mode": applied_post_norm_mode,
+        "input_gain_applied": input_gain_applied,
         "base_norm": base_norm,
         "delta_norm": delta_norm,
         "delta_relative_norm": delta_rel,
@@ -408,10 +532,16 @@ def _expected_alpha_for_entry(
     *,
     expected_alpha_attn: float | None,
     expected_alpha_mlp: float | None,
+    expected_alpha_in: float | None = None,
     expected_op: str | None,
     layer_weights: list[float] | None,
 ) -> float | None:
-    base = expected_alpha_attn if kind in ("attn", "attn_in") else expected_alpha_mlp
+    if kind == "attn_in":
+        base = expected_alpha_in
+    elif kind == "attn":
+        base = expected_alpha_attn
+    else:
+        base = expected_alpha_mlp
     if base is None:
         return None
     val = float(base)
@@ -435,11 +565,16 @@ def evaluate_checkpoints_projection_residual(
     expected_rank: int | None = None,
     expected_alpha_attn: float | None = None,
     expected_alpha_mlp: float | None = None,
+    expected_alpha_in: float | None = None,
     expected_op: str | None = "removal",
     kernel: str | None = None,
     kernel_config: Mapping[str, Any] | None = None,
     moe_experts: str = "all",
     edit_targets: str = "out",
+    input_gain_mode: str = "auto",
+    post_norm_mode: str = DEFAULT_POSTNORM_MODE,
+    post_norm_ridge_factor: float = DEFAULT_POSTNORM_RIDGE_FACTOR,
+    post_norm_max_condition: float | None = DEFAULT_POSTNORM_MAX_CONDITION,
     scan_non_target_changes: bool = True,
     alpha_tol: float = DEFAULT_ALPHA_TOL,
     exact_svd_threshold: int = EXACT_SVD_THRESHOLD,
@@ -451,6 +586,14 @@ def evaluate_checkpoints_projection_residual(
     ``safetensors.safe_open(..., device='cpu')`` and reads a single tensor pair per step.
     Fused 3D MoE expert tensors are sliced and evaluated per expert.
     """
+    if edit_targets not in TARGETS:
+        raise ValueError(f"edit_targets must be one of {TARGETS}, got {edit_targets!r}")
+    if input_gain_mode not in INPUT_GAIN_MODES:
+        raise ValueError(f"input_gain_mode must be one of {INPUT_GAIN_MODES}, got {input_gain_mode!r}")
+    post_norm_mode, post_norm_ridge_factor, post_norm_max_condition = _resolve_post_norm_metric_options(
+        post_norm_mode, post_norm_ridge_factor, post_norm_max_condition
+    )
+
     base_path = Path(base_dir)
     edited_path = Path(edited_dir)
     if not base_path.is_dir():
@@ -475,20 +618,45 @@ def evaluate_checkpoints_projection_residual(
     model_types = model_types_of(config) if config is not None else []
     model_type = model_types[0] if model_types else None
     postnorm_type = next((t for t in model_types if t in POSTNORM_ARCHS), None)
+    input_norm_arch = next((t for t in model_types if t in ATTENTION_INPUT_NORMS), None)
     base_names_set = set(base_map.keys())
-    gain_cache: dict[str, torch.Tensor] = {}
+    gain_cache: dict[tuple[str, str], torch.Tensor] = {}
 
     def _load_postnorm_gamma(tensor_name: str, tensor_kind: str) -> torch.Tensor | None:
-        if postnorm_type is None or ".layers." not in tensor_name:
+        if postnorm_type is None or post_norm_mode == "none" or tensor_kind not in ("attn", "mlp"):
+            return None
+        if _layer_path_of(tensor_name) is None:
             return None
         g_name = gain_name(tensor_name, base_names_set, tensor_kind, model_type=postnorm_type)
         if g_name is None or g_name not in base_map:
             return None
-        if g_name not in gain_cache:
+        cache_key = (postnorm_type, g_name)
+        if cache_key not in gain_cache:
             with safe_open(base_path / base_map[g_name], framework="pt", device="cpu") as gf:
-                raw_g = gf.get_tensor(g_name).detach().to(device="cpu", dtype=torch.float64)
-            gain_cache[g_name] = norm_gain(raw_g, postnorm_type)
-        return gain_cache[g_name]
+                raw_g = gf.get_tensor(g_name).detach().cpu()
+            gain_cache[cache_key] = norm_gain(raw_g, postnorm_type).detach().cpu().to(dtype=torch.float64)
+        return gain_cache[cache_key]
+
+    def _load_input_gain(tensor_name: str) -> torch.Tensor | None:
+        if input_gain_mode == "ignore" or input_norm_arch is None:
+            return None
+        if ATTENTION_INPUT_NORM_FORMS.get(input_norm_arch) != "rmsnorm":
+            return None
+        layer_path = _layer_path_of(tensor_name)
+        if layer_path is None:
+            return None
+        norm_attr, _, state = input_norm_name(input_norm_arch, layer_path, base_names_set)
+        if state != "held" or not norm_attr:
+            return None
+        g_name = f"{layer_path}.{norm_attr}.weight"
+        if g_name not in base_map:
+            return None
+        cache_key = (input_norm_arch, g_name)
+        if cache_key not in gain_cache:
+            with safe_open(base_path / base_map[g_name], framework="pt", device="cpu") as gf:
+                raw_g = gf.get_tensor(g_name).detach().cpu()
+            gain_cache[cache_key] = norm_gain(raw_g, input_norm_arch).detach().cpu().to(dtype=torch.float64)
+        return gain_cache[cache_key]
     expert_count, expert_count_named_by = expert_count_from(config) if config is not None else (None, None)
     hidden_size, _ = hidden_size_from(config) if config is not None else (None, None)
     num_layers, _ = layer_count_from(config) if config is not None else (None, None)
@@ -597,7 +765,24 @@ def evaluate_checkpoints_projection_residual(
                         if layer is None:
                             layer = _layer_index(name)
 
-                        gamma_vec = _load_postnorm_gamma(name, kind)
+                        eval_side = "in" if kind == "attn_in" else "out"
+                        if eval_side == "in":
+                            gamma_vec = _load_input_gain(name)
+                            if gamma_vec is not None and (w_base.dim() != 2 or int(gamma_vec.numel()) != int(w_base.shape[1])):
+                                gamma_vec = None
+                            metric_vec = gamma_vec
+                        else:
+                            gamma_vec = _load_postnorm_gamma(name, kind)
+                            metric_vec = (
+                                _post_norm_metric_diagonal(
+                                    gamma_vec,
+                                    post_norm_mode=post_norm_mode,
+                                    post_norm_ridge_factor=post_norm_ridge_factor,
+                                    post_norm_max_condition=post_norm_max_condition,
+                                )
+                                if gamma_vec is not None
+                                else None
+                            )
 
                         if w_base.dim() == 2:
                             rec = compute_matrix_projection_residual(
@@ -606,14 +791,20 @@ def evaluate_checkpoints_projection_residual(
                                 max_k=effective_max_k,
                                 exact_svd_threshold=exact_svd_threshold,
                                 gamma=gamma_vec,
+                                side=eval_side,
+                                post_norm_mode=post_norm_mode,
+                                post_norm_ridge_factor=post_norm_ridge_factor,
+                                post_norm_max_condition=post_norm_max_condition,
                             )
                             if w_ref is not None and w_ref.shape == w_edited.shape:
                                 heal_diff = (
-                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
-                                    - w_ref.detach().to(device="cpu", dtype=torch.float64)
+                                    w_edited.detach().cpu().to(dtype=torch.float64)
+                                    - w_ref.detach().cpu().to(dtype=torch.float64)
                                 )
-                                if gamma_vec is not None:
-                                    heal_diff = heal_diff * gamma_vec.unsqueeze(1)
+                                if eval_side == "in":
+                                    heal_diff = heal_diff.T.contiguous()
+                                if metric_vec is not None and int(metric_vec.numel()) == int(heal_diff.shape[0]):
+                                    heal_diff = heal_diff * metric_vec.unsqueeze(1)
                                 rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                             base_dtypes_seen.add(rec["base_dtype"])
                             edited_dtypes_seen.add(rec["edited_dtype"])
@@ -685,14 +876,18 @@ def evaluate_checkpoints_projection_residual(
                                     max_k=effective_max_k,
                                     exact_svd_threshold=exact_svd_threshold,
                                     gamma=gamma_vec,
+                                    side="out",
+                                    post_norm_mode=post_norm_mode,
+                                    post_norm_ridge_factor=post_norm_ridge_factor,
+                                    post_norm_max_condition=post_norm_max_condition,
                                 )
                                 if wr_slice is not None:
                                     heal_diff = (
-                                        we_slice.detach().to(device="cpu", dtype=torch.float64)
-                                        - wr_slice.detach().to(device="cpu", dtype=torch.float64)
+                                        we_slice.detach().cpu().to(dtype=torch.float64)
+                                        - wr_slice.detach().cpu().to(dtype=torch.float64)
                                     )
-                                    if gamma_vec is not None:
-                                        heal_diff = heal_diff * gamma_vec.unsqueeze(1)
+                                    if metric_vec is not None and int(metric_vec.numel()) == int(heal_diff.shape[0]):
+                                        heal_diff = heal_diff * metric_vec.unsqueeze(1)
                                     rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                                 base_dtypes_seen.add(rec["base_dtype"])
                                 edited_dtypes_seen.add(rec["edited_dtype"])
@@ -741,6 +936,7 @@ def evaluate_checkpoints_projection_residual(
     # Evaluate pass/flag and rank/alpha consistency per matrix
     modified_r_hats: list[float] = []
     attn_r_hats: list[float] = []
+    attn_in_r_hats: list[float] = []
     mlp_r_hats: list[float] = []
     routed_r_hats: list[float] = []
     flagged_matrices: list[str] = []
@@ -779,6 +975,8 @@ def evaluate_checkpoints_projection_residual(
         modified_r_hats.append(r_hat)
         if rec["component"] in ("attn", "attn_in"):
             attn_r_hats.append(r_hat)
+            if rec["component"] == "attn_in":
+                attn_in_r_hats.append(r_hat)
         else:
             mlp_r_hats.append(r_hat)
             if rec.get("expert_kind") == "routed":
@@ -808,6 +1006,7 @@ def evaluate_checkpoints_projection_residual(
             rec["layer"],
             expected_alpha_attn=expected_alpha_attn,
             expected_alpha_mlp=expected_alpha_mlp,
+            expected_alpha_in=expected_alpha_in,
             expected_op=expected_op,
             layer_weights=layer_weights,
         )
@@ -834,6 +1033,7 @@ def evaluate_checkpoints_projection_residual(
 
     dist_all = summarize_distribution(modified_r_hats)
     dist_attn = summarize_distribution(attn_r_hats)
+    dist_attn_in = summarize_distribution(attn_in_r_hats)
     dist_mlp = summarize_distribution(mlp_r_hats)
     dist_routed = summarize_distribution(routed_r_hats)
 
@@ -895,8 +1095,8 @@ def evaluate_checkpoints_projection_residual(
                             delta_norm: float | None = None
                             if w_base.shape == w_edited.shape and w_base.is_floating_point() and w_edited.is_floating_point():
                                 diff = (
-                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
-                                    - w_base.detach().to(device="cpu", dtype=torch.float64)
+                                    w_edited.detach().cpu().to(dtype=torch.float64)
+                                    - w_base.detach().cpu().to(dtype=torch.float64)
                                 )
                                 delta_norm = float(torch.linalg.norm(diff.reshape(-1)).item())
                                 non_target_norm_sq += delta_norm * delta_norm
@@ -908,8 +1108,8 @@ def evaluate_checkpoints_projection_residual(
                                 and w_edited.is_floating_point()
                             ):
                                 hdiff = (
-                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
-                                    - w_ref.detach().to(device="cpu", dtype=torch.float64)
+                                    w_edited.detach().cpu().to(dtype=torch.float64)
+                                    - w_ref.detach().cpu().to(dtype=torch.float64)
                                 )
                                 heal_norm = float(torch.linalg.norm(hdiff.reshape(-1)).item())
                                 non_target_heal_norm_sq += heal_norm * heal_norm
@@ -947,6 +1147,10 @@ def evaluate_checkpoints_projection_residual(
         "max_k": effective_max_k,
         "moe_experts": moe_experts,
         "edit_targets": edit_targets,
+        "input_gain_mode": input_gain_mode,
+        "post_norm_mode": post_norm_mode,
+        "post_norm_ridge_factor": post_norm_ridge_factor if post_norm_mode == "ridge" else None,
+        "post_norm_max_condition": post_norm_max_condition,
         "measured_dtypes": {
             "base": sorted(base_dtypes_seen),
             "edited": sorted(edited_dtypes_seen),
@@ -969,6 +1173,7 @@ def evaluate_checkpoints_projection_residual(
             "distribution": dist_all,
             "by_component": {
                 "attn": dist_attn,
+                "attn_in": dist_attn_in,
                 "mlp": dist_mlp,
                 "routed_experts": dist_routed,
             },
@@ -985,6 +1190,7 @@ def evaluate_checkpoints_projection_residual(
             "rank_mismatched_matrices": rank_mismatched_names,
             "expected_alpha_attn": expected_alpha_attn,
             "expected_alpha_mlp": expected_alpha_mlp,
+            "expected_alpha_in": expected_alpha_in,
             "kernel": kernel_name,
             "alpha_tol": float(alpha_tol),
             "alpha_match_count": alpha_matches,

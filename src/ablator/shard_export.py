@@ -397,12 +397,29 @@ def gain_name(tensor_name: str, names: set[str], kind: str, model_type: str | No
 
     A family `POSTNORM_NORMS` names is read by its own norm for the side, the one the whole-model path reads: GLM-4's
     `post_attention_layernorm` is the norm before its MLP, not after it (issue #380).
+
+    Post-norm gains only apply to output-side projections (`kind in ('attn', 'mlp')`). Input-side attention
+    projections (`kind == 'attn_in'`) read their input-side norm via `edit.input_gain.input_norm_name`, so this
+    function returns `None` rather than indexing `POSTNORM_NORMS[family]['attn_in']` (issue #1516).
     """
+    if kind not in ("attn", "mlp"):
+        return None
     parts = tensor_name.split(".")
-    layer = ".".join(parts[:parts.index("layers") + 2])
+    layer_idx_pos = next(
+        (i for i, part in enumerate(parts[:-1]) if part == "layers" and parts[i + 1].isdigit()),
+        None,
+    )
+    if layer_idx_pos is None:
+        return None
+    layer = ".".join(parts[:layer_idx_pos + 2])
     family = POSTNORM_NORMS.get((model_type or "").lower())
-    order = (family[kind],) if family else ("post_attention_layernorm",) if kind == "attn" else (
-        "post_feedforward_layernorm", "post_attention_layernorm")
+    if family is not None:
+        attr = family.get(kind)
+        order: tuple[str, ...] = (attr,) if attr else ()
+    elif kind == "attn":
+        order = ("post_attention_layernorm",)
+    else:
+        order = ("post_feedforward_layernorm", "post_attention_layernorm")
     for attr in order:
         candidate = f"{layer}.{attr}.weight"
         if candidate in names:

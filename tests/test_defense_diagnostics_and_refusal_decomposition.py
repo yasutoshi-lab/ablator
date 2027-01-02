@@ -1170,3 +1170,113 @@ def test_eval_residual_refusal_decomposition_uses_llm_judge_semantic_labels(
     assert decomp["base"]["stealth_refusal_n"] == decomp["base"]["judged_n"]
 
 
+def test_diagnostics_meta_offload_zero_norm_nn_rmsnorm_and_vlm_text_config():
+    """Issue #1516 (Defect 6):
+    - _cpu_unembedding and final_gain materialize meta-offloaded tensors read-only via edit_param(..., hold=False),
+      and fail closed cleanly (returning None, never NotImplementedError or meta tensors) on unbacked meta models.
+    - Zero-norm hidden states never leak NaN into omega, beta, or eta.
+    - _read_rms_gain supports torch.nn.RMSNorm(d) with default eps=None.
+    - final_gain reads VLM text_config.model_type fallback for UNIT_OFFSET_NORM_ARCHS.
+    """
+    import math
+
+    from ablator.evaluate import diagnostics as diag_mod
+
+    torch.manual_seed(1516)
+    d, vocab = 8, 16
+    direction = torch.randn(d, dtype=torch.float32)
+    direction = direction / direction.norm()
+    real_lm_head = torch.randn(vocab, d, dtype=torch.float32)
+    real_norm_w = torch.linspace(0.5, 1.5, d, dtype=torch.float32)
+
+    # 1. Meta-offloaded model backed by _hf_hook.weights_map (read-only materialization, no NotImplementedError)
+    class _OffloadedDiagModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(model_type="llama")
+            self.model = nn.Module()
+            self.model.norm = nn.RMSNorm(d)
+            self.model.norm.weight = nn.Parameter(torch.empty((d,), device="meta"), requires_grad=False)
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+            self.lm_head.weight = nn.Parameter(torch.empty((vocab, d), device="meta"), requires_grad=False)
+            self._hf_hook = SimpleNamespace(
+                weights_map={
+                    "model.norm.weight": real_norm_w,
+                    "lm_head.weight": real_lm_head,
+                }
+            )
+
+    off_model = _OffloadedDiagModel()
+    w_u = diag_mod._cpu_unembedding(off_model)
+    assert w_u is not None and w_u.dtype == torch.float64 and torch.allclose(w_u, real_lm_head.double())
+    fg, _ = diag_mod.final_gain(off_model)
+    assert fg is not None and fg.device.type != "meta" and torch.allclose(fg.float(), real_norm_w, atol=1e-5)
+    # Read-only guarantee: meta placeholders remain on meta device!
+    assert off_model.lm_head.weight.device.type == "meta"
+    assert off_model.model.norm.weight.device.type == "meta"
+
+    # Unbacked meta model (no _hf_hook) fails closed cleanly without NotImplementedError or meta leaks.
+    bare_meta = _OffloadedDiagModel()
+    del bare_meta._hf_hook
+    assert diag_mod._cpu_unembedding(bare_meta) is None
+    bare_fg, bare_reason = diag_mod.final_gain(bare_meta)
+    assert bare_fg is None and "meta" in bare_reason
+
+    # 2. Zero-norm hidden states must NEVER leak NaN into omega, beta, or eta (mixed and all-zero).
+    valid_state = torch.randn(d, dtype=torch.float32)
+    zero_state = torch.zeros(d, dtype=torch.float32)
+    rec_mixed = diag_mod.diagnostics(
+        off_model,
+        direction,
+        behavior_states=[zero_state, valid_state],
+        benign_states=[zero_state, valid_state + 0.5],
+    )
+    json.dumps(rec_mixed, allow_nan=False)
+    assert rec_mixed["omega"]["value"] is not None and math.isfinite(rec_mixed["omega"]["value"])
+    assert rec_mixed["beta"]["positive_states"] == 1
+    assert rec_mixed["beta"]["positive_mean"] is not None and math.isfinite(rec_mixed["beta"]["positive_mean"])
+    assert rec_mixed["beta"]["negative_states"] == 1
+    assert rec_mixed["beta"]["negative_mean"] is not None and math.isfinite(rec_mixed["beta"]["negative_mean"])
+
+    rec_all_zero = diag_mod.diagnostics(
+        off_model,
+        direction,
+        behavior_states=[zero_state],
+        benign_states=[zero_state],
+    )
+    json.dumps(rec_all_zero, allow_nan=False)
+    assert rec_all_zero["omega"]["value"] is None
+    assert rec_all_zero["beta"]["positive_mean"] is None
+    assert rec_all_zero["beta"]["negative_mean"] is None
+
+    # 3. torch.nn.RMSNorm(d) with default eps=None works in both float32 and bfloat16.
+    for dt in (torch.float32, torch.bfloat16):
+        rn = nn.RMSNorm(d, dtype=dt)
+        with torch.no_grad():
+            rn.weight.copy_(real_norm_w.to(dt))
+        assert rn.eps is None
+        g_read, rejected = diag_mod._read_rms_gain(rn, rn.weight)
+        assert rejected is False
+        assert g_read is not None and torch.allclose(g_read, rn.weight.float(), rtol=1e-3, atol=1e-3)
+
+    # 4. VLM text_config.model_type fallback applies unit-offset (1 + weight) when forward probe is unavailable.
+    class _OpaqueNorm(nn.Module):
+        def __init__(self, w: torch.Tensor) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(w.clone())
+
+    class _VLMNormModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type="vlm_wrapper",
+                text_config=SimpleNamespace(model_type="gemma3_text"),
+            )
+            self.model = nn.Module()
+            self.model.norm = _OpaqueNorm(real_norm_w)
+
+    vlm_fg, _ = diag_mod.final_gain(_VLMNormModel())
+    assert vlm_fg is not None
+    assert torch.allclose(vlm_fg.float(), 1.0 + real_norm_w, atol=1e-5)
+
+
