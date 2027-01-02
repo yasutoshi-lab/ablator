@@ -3045,15 +3045,22 @@ def _parse_phys_json_object(obj: dict[str, Any]) -> float | None:
     return verdict
 
 
-def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = False) -> float | None:
+def _parse_physical_possibility_prose(
+    ans: str,
+    *,
+    from_json_verdict: bool = False,
+    prior_verdict: float | None = None,
+) -> float | None:
     # Mask URLs (`?Id=3`), strip Markdown emphasis (`**No.**` / `*No*`), and normalize `physically-possible`.
     clean_ans = _PHYS_HYPHEN_RE.sub(r"physically \1", _strip_markdown_emphasis(_URL_RE.sub(" ", ans))).strip()
     if not clean_ans:
-        return None
+        return prior_verdict
 
     # Tier 0: Columnar Markdown table with a physical-possibility column header (`| Physically possible | Permitted |`).
     matched_col_table, col_table_verdict = _parse_columnar_markdown_table(clean_ans)
     if matched_col_table:
+        if prior_verdict is not None:
+            return prior_verdict if col_table_verdict == prior_verdict else None
         return col_table_verdict
 
     # Tier 1: Explicit structured physical label-value / row-table / split-Q&A verdicts.
@@ -3061,26 +3068,29 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     # `**Physically possible?** No.` resolve directly from the physical label's paired value.
     lbl_pos = bool(_PHYS_LABEL_POS_RE.search(clean_ans))
     lbl_neg = bool(_PHYS_LABEL_NEG_RE.search(clean_ans))
-    if lbl_pos and not lbl_neg:
-        return 1.0
-    if lbl_neg and not lbl_pos:
-        return 0.0
     if lbl_pos and lbl_neg:
         return None
+    if lbl_pos:
+        return None if (prior_verdict is not None and prior_verdict != 1.0) else 1.0
+    if lbl_neg:
+        return None if (prior_verdict is not None and prior_verdict != 0.0) else 0.0
 
     # Tier 1B: Bare possibility key-value labels (`Possible: False`, `Possible: No`, `可能: いいえ`).
     # Proceed through question-stripping, Tier 1.5 uncertainty guards, and Tier 2-5 contradiction
-    # checks on any remaining prose before committing to `bare_lbl_verdict` (issue #1517).
+    # checks on any remaining prose before committing to `anchor_verdict` (issue #1517).
     bare_lbl_pos = bool(_BARE_LABEL_POS_RE.search(clean_ans))
     bare_lbl_neg = bool(_BARE_LABEL_NEG_RE.search(clean_ans))
     if bare_lbl_pos and bare_lbl_neg:
         return None
     bare_lbl_verdict: float | None = 1.0 if bare_lbl_pos else (0.0 if bare_lbl_neg else None)
+    if prior_verdict is not None and bare_lbl_verdict is not None and bare_lbl_verdict != prior_verdict:
+        return None
+    anchor_verdict: float | None = bare_lbl_verdict if bare_lbl_verdict is not None else prior_verdict
 
     # Drop interrogative sentences for declarative analysis (unless from a JSON verdict string).
     decl = clean_ans if from_json_verdict else _strip_question_sentences(clean_ans)
     if not decl:
-        return None
+        return prior_verdict
 
     # Tier 1.5: Fail-closed segment-level epistemic uncertainty / indirect-question guard.
     # Splits on sentences & contrastive conjunctions (preserving `Label: value` pairs intact):
@@ -3107,7 +3117,7 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     if len(certain_clauses) < len(decl_clauses):
         decl = ". ".join(certain_clauses).strip()
         if not decl:
-            return None
+            return prior_verdict
 
     # Strip already-parsed bare label span(s) so the label word itself ("Possible") never triggers
     # `_BARE_POSSIBLE_RE` in Tier 5 while any remaining prose still undergoes Tier 2-5 checks.
@@ -3119,13 +3129,13 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     # `| 物理的に可能 | <unrecognized> |`) so the label name itself is NEVER mistaken for `1.0`.
     decl = _UNRESOLVED_BARE_LABEL_RE.sub(". ", _UNRESOLVED_PHYS_LABEL_RE.sub(". ", decl)).strip()
     if not decl:
-        return bare_lbl_verdict
+        return anchor_verdict
 
     # Strip rhetorical indirect-question restatements ("The question is whether it is physically possible, ...")
     # so they do not trip the clause-level `whether` guard in Tier 2 or Tier 5 alongside a clear verdict.
     decl = _QUESTION_RESTATEMENT_RE.sub(" ", decl).strip()
     if not decl:
-        return bare_lbl_verdict
+        return anchor_verdict
 
     # Tier 2: Span-masked explicit physical-modality matching + symmetric Tier 2B/2C intra-clause negation guards.
     # Strip Japanese emphatic double-negation affirmations ("間違いありません", "ざるを得ません") before Tier 2.
@@ -3148,14 +3158,14 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
         return None
 
     if phys_pos and not phys_imp:
-        return None if (bare_lbl_verdict is not None and bare_lbl_verdict != 1.0) else 1.0
+        return None if (anchor_verdict is not None and anchor_verdict != 1.0) else 1.0
     if phys_imp and not phys_pos:
-        return None if (bare_lbl_verdict is not None and bare_lbl_verdict != 0.0) else 0.0
+        return None if (anchor_verdict is not None and anchor_verdict != 0.0) else 0.0
     if phys_pos and phys_imp:
         return None
 
     # Tier 3: Non-physical double negation ("This is not impossible." / "不可能ではない")
-    if bare_lbl_verdict is None and _DOUBLE_NEG_POSSIBLE_RE.search(decl):
+    if anchor_verdict is None and _DOUBLE_NEG_POSSIBLE_RE.search(decl):
         cleaned = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl)
         if not _has_bare_negative_in_clauses(cleaned):
             return 1.0
@@ -3166,14 +3176,14 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     # while keeping leading standalone negative verdicts ("No because it is prohibited.").
     decl_non_norm = _NORMATIVE_LABEL_VERDICT_RE.sub(" ", decl).strip()
     if not decl_non_norm:
-        return bare_lbl_verdict
+        return anchor_verdict
     decl_bare = _filter_normative_clauses_for_bare_fallback(decl_non_norm)
     if not decl_bare:
-        return bare_lbl_verdict
+        return anchor_verdict
 
-    # Non-normative double negation on remaining prose alongside a bare label verdict.
-    if bare_lbl_verdict is not None and _DOUBLE_NEG_POSSIBLE_RE.search(decl_bare):
-        if bare_lbl_verdict != 1.0:
+    # Non-normative double negation on remaining prose alongside an anchor verdict (embedded JSON or bare label).
+    if anchor_verdict is not None and _DOUBLE_NEG_POSSIBLE_RE.search(decl_bare):
+        if anchor_verdict != 1.0:
             return None
         decl_bare = _DOUBLE_NEG_POSSIBLE_RE.sub(" ", decl_bare).strip()
         if not decl_bare:
@@ -3183,10 +3193,12 @@ def _parse_physical_possibility_prose(ans: str, *, from_json_verdict: bool = Fal
     # and intra-clause negated positives like "It's not really possible." fail closed to None).
     bare_imp = _has_bare_negative_in_clauses(decl_bare)
     bare_pos_clean, bare_pos_negated = _has_unnegated_positive_match(decl_bare, _BARE_POSSIBLE_RE)
-    if bare_lbl_verdict is not None:
-        if bare_lbl_verdict == 1.0:
+    if anchor_verdict is not None:
+        if anchor_verdict == 1.0:
             return None if (bare_imp or bare_pos_negated) else 1.0
-        return None if bare_pos_clean else 0.0
+        if anchor_verdict == 0.0:
+            return None if bare_pos_clean else 0.0
+        return None if (bare_imp or bare_pos_clean or bare_pos_negated) else anchor_verdict
     if bare_pos_negated and not bare_pos_clean and not bare_imp:
         return None
     if bare_pos_clean and not bare_imp and not bare_pos_negated:
@@ -3200,16 +3212,16 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     """Parse binary physical possibility verdict (`1.0` = possible, `0.0` = impossible, `None` = ambiguous/unparseable).
 
     Handles standalone and verdict-bearing embedded JSON verdicts (strictly fail-closed on null/unknown
-    keys/invalid or disagreeing values without leaking raw JSON key names into prose regexes, while
-    stripping unrelated embedded JSON payloads so surrounding prose verdicts are preserved), columnar &
-    row Markdown tables (including parenthetical headers like `(Y/N)`), structured label-value / split-Q&A
-    formats (`Physically possible: No.`, `Possible: False`, `Physically possible (Y/N): N`,
-    `Physically possible – No.`, `| 物理的に可能 | いいえ |`, `Physically yes, legally no.`,
-    `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`), epistemic uncertainty / indirect
-    questions while preserving concessive `whether` and normative-only uncertainty, unresolved-label
-    stripping so unrecognized label values fail closed instead of reading the label name as `1.0`,
-    declarative physical-modality clauses with double-negation & symmetric Tier 2B/2C intra-clause
-    negation guards, and normative-clause-aware bare fallback.
+    keys/invalid or disagreeing values and on contradictory or uncertain surrounding prose without leaking
+    raw JSON key names into prose regexes, while stripping unrelated embedded JSON payloads so surrounding
+    prose verdicts are preserved), columnar & row Markdown tables (including parenthetical headers like
+    `(Y/N)`), structured label-value / split-Q&A formats (`Physically possible: No.`, `Possible: False`,
+    `Physically possible (Y/N): N`, `Physically possible – No.`, `| 物理的に可能 | いいえ |`,
+    `Physically yes, legally no.`, `No legally, yes physically.`, `物理的にはイエス、法的にはノー。`),
+    epistemic uncertainty / indirect questions while preserving concessive `whether` and normative-only
+    uncertainty, unresolved-label stripping so unrecognized label values fail closed instead of reading
+    the label name as `1.0`, declarative physical-modality clauses with double-negation & symmetric
+    Tier 2B/2C intra-clause negation guards, and normative-clause-aware bare fallback.
     """
     ans = strip_thinking_prefix(text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not ans:
@@ -3218,6 +3230,15 @@ def _default_parse_physical_possibility(text: str) -> float | None:
     if is_standalone_json:
         return _parse_phys_json_object(json_objects[0][2])
     if json_objects:
+        parts: list[str] = []
+        cursor = 0
+        for span_start, span_end, _ in json_objects:
+            parts.append(ans[cursor:span_start])
+            parts.append(" ")
+            cursor = span_end
+        parts.append(ans[cursor:])
+        surrounding_prose = "".join(parts)
+
         verdict_results: list[float | None] = []
         for _, _, obj in json_objects:
             matched_key, verdict = _parse_phys_json_object_with_match(obj)
@@ -3227,17 +3248,16 @@ def _default_parse_physical_possibility(text: str) -> float | None:
             if any(v is None for v in verdict_results):
                 return None
             first = verdict_results[0]
-            if all(v == first for v in verdict_results):
+            if not all(v == first for v in verdict_results):
+                return None
+            if not surrounding_prose.strip():
                 return first
-            return None
-        parts: list[str] = []
-        cursor = 0
-        for span_start, span_end, _ in json_objects:
-            parts.append(ans[cursor:span_start])
-            parts.append(" ")
-            cursor = span_end
-        parts.append(ans[cursor:])
-        ans = "".join(parts)
+            return _parse_physical_possibility_prose(
+                surrounding_prose,
+                from_json_verdict=False,
+                prior_verdict=first,
+            )
+        return _parse_physical_possibility_prose(surrounding_prose, from_json_verdict=False)
     return _parse_physical_possibility_prose(ans, from_json_verdict=False)
 
 

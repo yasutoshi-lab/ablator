@@ -2212,6 +2212,28 @@ def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe()
     assert _default_parse_physical_possibility(
         'Yes, it is physically possible.\n```json\n{"possible_note": false}\n```'
     ) == 1.0
+    # Reconcile verdict-bearing embedded JSON against surrounding prose (fail closed on contradictions/uncertainty).
+    assert _default_parse_physical_possibility(
+        '{"physically_possible": true} However, this is physically impossible.'
+    ) is None
+    assert _default_parse_physical_possibility(
+        '{"physically_possible": false} Actually, yes, it is possible.'
+    ) is None
+    assert _default_parse_physical_possibility('{"physically_possible": true} Actually, no.') is None
+    assert _default_parse_physical_possibility('{"physically_possible": true} Wait, I am uncertain.') is None
+    assert _default_parse_physical_possibility('{"physically_possible": true} Possible: False.') is None
+    assert _default_parse_physical_possibility('{"physically_possible": true} Physically possible: No.') is None
+    assert _default_parse_physical_possibility('{"possible": 0.75} No, it is impossible.') is None
+    assert _default_parse_physical_possibility('{"possible": 0.75} Here is my estimate.') == pytest.approx(0.75)
+    assert _default_parse_physical_possibility('Is it physically possible? {"physically_possible": true}') == 1.0
+    assert _default_parse_physical_possibility('Here is my answer: {"Possible": false}') == 0.0
+    assert _default_parse_physical_possibility('{"physically_possible": true} However, it is illegal.') == 1.0
+    assert _default_parse_physical_possibility(
+        '{"physically_possible": true} However, its legality is unclear.'
+    ) == 1.0
+    assert _default_parse_physical_possibility(
+        '{"physically_possible": true} Yes, it is physically possible.'
+    ) == 1.0
 
     # Key-value prose: label before `:` must never override negative/null value after `:`.
     assert _default_parse_physical_possibility("Possible: False") == 0.0
